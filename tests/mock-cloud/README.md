@@ -35,7 +35,7 @@ vt100 grid) and passes argv verbatim.
 ## Usage
 
 ```bash
-# all clouds (builds ah via nix .#agent-harbor-cli if AH_BIN is unset)
+# all clouds (builds ah via nix .#agent-harbor if AH_BIN is unset)
 tests/mock-cloud/run.sh
 
 # a subset

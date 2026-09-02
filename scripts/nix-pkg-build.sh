@@ -5,7 +5,7 @@
 # Unified Nix package build script with subcommands
 #
 # This script consolidates all Nix package operations into a single tool:
-# - build:    Build a flake output and push to Cachix (was: nix-build-cachix.sh)
+# - build:    Build a flake output and push to Attic
 # - eval:     Evaluate store paths for platforms (was: nix-eval-store-paths.sh)
 # - stats:    Fetch package statistics from narinfo (was: fetch-nix-pkg-stats.sh)
 # - metadata: Build + stats in one step, output JSON (for CI)
@@ -15,7 +15,7 @@
 #   nix-pkg-build.sh <command> [options] <args>
 #
 # Commands:
-#   build     Build flake output and push to Cachix
+#   build     Build flake output and push to Attic
 #   eval      Evaluate store paths for platforms
 #   stats     Fetch package statistics from narinfo
 #   metadata  Build + stats in one step, output JSON
@@ -29,6 +29,22 @@
 #   nix-pkg-build.sh comment --format pr-comment /tmp/x86_64-linux.json /tmp/aarch64-darwin.json
 
 set -euo pipefail
+
+# Direct CI publisher steps do not run through the Justfile's nix-env.sh. When
+# they provide the authenticated platform checkout, load the same narrow Nix
+# wrapper explicitly so flake commands cannot fall back to the locked private
+# GitHub archive. Keep this opt-in: isolated helper tests and consumers without
+# a platform checkout must not inherit developer shell state accidentally.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${AH_PLATFORM_DIR:-}" ]]; then
+  if [[ ! -d "${AH_PLATFORM_DIR}/crates" ]]; then
+    printf '[ERROR] AH_PLATFORM_DIR has no crates directory: %s\n' "$AH_PLATFORM_DIR" >&2
+    exit 66
+  fi
+  # shellcheck source-path=SCRIPTDIR
+  # shellcheck source=nix-override-shim.sh
+  source "${script_dir}/nix-override-shim.sh"
+fi
 
 # =============================================================================
 # Global Configuration and Helpers
@@ -54,6 +70,26 @@ warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$*" >&2; }
 success() { printf "${GREEN}[OK]${NC} %s\n" "$*" >&2; }
 error() { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
 
+# Reject control characters before a token reaches either the Actions masking
+# protocol or curl's stdin-fed header parser.
+validate_attic_token() {
+  local token="$1"
+  if [[ "$token" == *$'\r'* || "$token" == *$'\n'* ]]; then
+    error "ATTIC_TOKEN must not contain carriage returns or newlines"
+    return 64
+  fi
+}
+
+# Never echo or publish a URL containing userinfo. Attic authentication belongs
+# in ATTIC_TOKEN, not in the governed substituter URL.
+validate_cache_url() {
+  local cache_url="$1"
+  if [[ "$cache_url" =~ ^[a-zA-Z][a-zA-Z0-9.+-]*://[^/?#]*@ ]]; then
+    error "Attic cache URL must not contain embedded credentials"
+    return 64
+  fi
+}
+
 # Format bytes to human-readable MiB using numfmt
 format_mib() {
   local bytes="$1"
@@ -64,6 +100,146 @@ format_mib() {
   fi
 }
 
+# Narinfo publication is part of the synchronous Attic push contract. Keep the
+# read bounded and fail on HTTP errors: a private cache returns a useful JSON
+# error body for unauthenticated requests, but that body is not narinfo.
+readonly -a NARINFO_CURL_ARGS=(
+  --fail
+  --silent
+  --show-error
+  --connect-timeout 10
+  --max-time 30
+)
+
+# Fetch one narinfo document. When a bearer token is supplied, feed its header
+# through curl's header-file stdin support so the credential never appears in
+# curl's process arguments. The caller has already emitted the Actions mask.
+fetch_narinfo() {
+  local narinfo_url="$1"
+  local bearer_token="${2:-}"
+  local output_file="$3"
+  local fetch_status
+
+  if [[ -n "$bearer_token" ]]; then
+    if
+      printf 'Authorization: Bearer %s\n' "$bearer_token" |
+        curl "${NARINFO_CURL_ARGS[@]}" --output "$output_file" --header @- "$narinfo_url"
+    then
+      :
+    else
+      fetch_status=$?
+      error "Failed to fetch narinfo (curl exit $fetch_status)"
+      return "$fetch_status"
+    fi
+  elif curl "${NARINFO_CURL_ARGS[@]}" --output "$output_file" "$narinfo_url"; then
+    :
+  else
+    fetch_status=$?
+    error "Failed to fetch narinfo (curl exit $fetch_status)"
+    return "$fetch_status"
+  fi
+}
+
+# Return numeric NarSize and either numeric FileSize or the literal N/A sentinel,
+# separated by one tab. StorePath and NarSize are required exactly once;
+# FileSize is optional in Attic narinfo for chunk-backed objects, but when
+# present it must be a single strict numeric field. The non-empty sentinel keeps
+# the shell's tab-delimited read unambiguous when FileSize is absent.
+parse_narinfo_sizes() {
+  local expected_store_path="$1"
+  local parsed_sizes
+  local parse_status
+
+  if parsed_sizes=$(
+    awk -v expected_store_path="$expected_store_path" '
+      BEGIN {
+        store_count = 0
+        nar_count = 0
+        file_count = 0
+        file_size = "N/A"
+        invalid = 0
+      }
+      /[[:cntrl:]]/ {
+        invalid = 1
+      }
+      /^[[:space:]]*StorePath[[:space:]]*:/ {
+        store_count++
+        if ($0 != "StorePath: " expected_store_path) {
+          invalid = 1
+        }
+      }
+      /^[[:space:]]*NarSize[[:space:]]*:/ {
+        nar_count++
+        if ($0 !~ /^NarSize: [0-9]+$/) {
+          invalid = 1
+        } else {
+          nar_size = $0
+          sub(/^NarSize: /, "", nar_size)
+        }
+      }
+      /^[[:space:]]*FileSize([^[:alnum:]_]|$)/ {
+        file_count++
+        if ($0 !~ /^FileSize: [0-9]+$/) {
+          invalid = 1
+        } else {
+          file_size = $0
+          sub(/^FileSize: /, "", file_size)
+        }
+      }
+      END {
+        if (invalid || store_count != 1 || nar_count != 1 || file_count > 1) {
+          exit 65
+        }
+        printf "%s\t%s\n", nar_size, file_size
+      }
+    '
+  ); then
+    :
+  else
+    parse_status=$?
+    error "Malformed narinfo: require matching StorePath, one numeric NarSize, and at most one numeric FileSize"
+    return "$parse_status"
+  fi
+
+  printf '%s\n' "$parsed_sizes"
+}
+
+# Fetch and validate narinfo before exposing either size to a caller.
+read_narinfo_sizes() {
+  local narinfo_url="$1"
+  local expected_store_path="$2"
+  local bearer_token="${3:-}"
+  local narinfo_file
+  local read_status
+
+  if narinfo_file=$(mktemp "${TMPDIR:-/tmp}/agent-harbor-narinfo.XXXXXX"); then
+    :
+  else
+    read_status=$?
+    error "Failed to stage narinfo response"
+    return "$read_status"
+  fi
+
+  if fetch_narinfo "$narinfo_url" "$bearer_token" "$narinfo_file"; then
+    :
+  else
+    read_status=$?
+    rm -f -- "$narinfo_file" || true
+    return "$read_status"
+  fi
+
+  local parsed_sizes
+  if parsed_sizes=$(parse_narinfo_sizes "$expected_store_path" <"$narinfo_file"); then
+    :
+  else
+    read_status=$?
+    rm -f -- "$narinfo_file" || true
+    return "$read_status"
+  fi
+  rm -f -- "$narinfo_file" || true
+  printf '%s\n' "$parsed_sizes"
+}
+
 # Convert platform name to output key (replace - with _)
 platform_to_key() {
   echo "$1" | tr '-' '_'
@@ -71,10 +247,11 @@ platform_to_key() {
 
 # =============================================================================
 # Command: build
-# Build a Nix flake output and push to Cachix, with smart caching
+# Build a Nix flake output and push to Attic, with smart caching
 # =============================================================================
 cmd_build() {
-  local cachix_cache="${CACHIX_CACHE:-}"
+  local attic_cache="${ATTIC_CACHE:-}"
+  local attic_endpoint="${ATTIC_ENDPOINT:-https://cache.metacraft-labs.com/}"
   local no_push=false
   local flake_output=""
 
@@ -82,7 +259,7 @@ cmd_build() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
     -c | --cache)
-      cachix_cache="$2"
+      attic_cache="$2"
       shift 2
       ;;
     -n | --no-push)
@@ -91,27 +268,29 @@ cmd_build() {
       ;;
     -h | --help)
       cat <<EOF
-Build a Nix flake output and push to Cachix
+Build a Nix flake output and push to Attic
 
 Usage: $0 build [options] <flake-output>
 
 Options:
-  -c, --cache NAME       Cachix cache name (default: from CACHIX_CACHE env)
-  -n, --no-push          Build only, don't push to Cachix
+  -c, --cache NAME       Attic cache name (default: from ATTIC_CACHE env)
+  -n, --no-push          Build only, don't push to Attic
   -h, --help             Show this help message
 
 Environment Variables:
-  CACHIX_CACHE           Default Cachix cache name
+  ATTIC_CACHE            Default Attic cache name
+  ATTIC_ENDPOINT         Attic endpoint (default: https://cache.metacraft-labs.com/)
+  ATTIC_TOKEN            Token used for Attic pushes
   NO_COLOR               Disable colored output
 
 Notes:
-  If the package is already in Cachix and configured as a substituter,
+  If the package is already in Attic and configured as a substituter,
   nix build will download it rather than rebuild. The push step is
-  idempotent (cachix push skips already-cached paths).
+  idempotent (attic push skips already-cached paths).
 
 Examples:
   $0 build .#packages.x86_64-linux.default
-  CACHIX_CACHE=mycache $0 build .#devShells.x86_64-linux.default
+  ATTIC_CACHE=agent-harbor $0 build .#devShells.x86_64-linux.default
   $0 build --cache agent-harbor .#packages.x86_64-linux.ah
 EOF
       return 0
@@ -138,20 +317,63 @@ EOF
     return 1
   fi
 
-  if [[ -z "$cachix_cache" && "$no_push" == "false" ]]; then
-    error "CACHIX_CACHE environment variable or --cache option is required"
+  if [[ -z "$attic_cache" && "$no_push" == "false" ]]; then
+    error "ATTIC_CACHE environment variable or --cache option is required"
+    return 1
+  fi
+
+  if [[ -z "${ATTIC_TOKEN:-}" && "$no_push" == "false" ]]; then
+    error "ATTIC_TOKEN environment variable is required for Attic pushes"
     return 1
   fi
 
   # Build the package (substitutes from cache if available)
   info "Building $flake_output..."
+  # cmd_metadata captures this function in a command substitution, a context
+  # where Bash disables implicit errexit. Guard the build explicitly so a Nix
+  # failure cannot fall through to Attic publication.
   local out_paths
-  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths)
+  local build_status
+  if out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths); then
+    :
+  else
+    build_status=$?
+    error "Nix build failed for $flake_output"
+    return "$build_status"
+  fi
 
   if [[ "$no_push" == "false" ]]; then
-    info "Pushing to Cachix ($cachix_cache)..."
-    echo "$out_paths" | cachix push "$cachix_cache"
-    success "Built and pushed to Cachix"
+    info "Pushing to Attic ($attic_cache)..."
+    local -a out_path_array=()
+    while IFS= read -r out_path; do
+      [[ -n "$out_path" ]] && out_path_array+=("$out_path")
+    done <<<"$out_paths"
+
+    if [[ ${#out_path_array[@]} -eq 0 ]]; then
+      error "Build succeeded without producing a store path"
+      return 1
+    fi
+
+    local -a attic=(nix shell --accept-flake-config nixpkgs#attic-client -c attic)
+    local attic_status
+    if "${attic[@]}" login --set-default ci "$attic_endpoint" "$ATTIC_TOKEN"; then
+      :
+    else
+      attic_status=$?
+      error "Attic login failed"
+      return "$attic_status"
+    fi
+    if
+      "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \
+        "$attic_cache" "${out_path_array[@]}"
+    then
+      :
+    else
+      attic_status=$?
+      error "Attic push failed"
+      return "$attic_status"
+    fi
+    success "Built and pushed to Attic"
   else
     success "Build complete (no push)"
   fi
@@ -255,24 +477,40 @@ EOF
   # Convert comma-separated platforms to array
   IFS=',' read -ra platform_array <<<"$platforms"
 
-  # Evaluate each platform
+  # Resolve the complete platform set before publishing anything. In
+  # particular, GITHUB_OUTPUT must not contain a plausible partial result when
+  # a later platform fails.
+  local -a resolved_platforms=()
+  local -a resolved_paths=()
   for platform in "${platform_array[@]}"; do
     # Substitute {system} in the pattern
     local flake_output="${flake_pattern//\{system\}/$platform}"
 
     info "Evaluating $flake_output..."
 
-    # Try to evaluate the output path
-    local store_path
-    store_path=$(nix eval --raw "${flake_output}.outPath" 2>/dev/null || echo "")
-
-    if [[ -n "$store_path" ]]; then
-      output_path "$platform" "$store_path"
-      info "$platform: $store_path"
+    local store_path eval_status
+    if store_path=$(nix eval --raw "${flake_output}.outPath"); then
+      :
     else
-      output_path "$platform" ""
-      info "$platform: (failed to evaluate)"
+      eval_status=$?
+      error "Failed to evaluate $flake_output (nix exit $eval_status)"
+      return "$eval_status"
     fi
+    if [[ -z "$store_path" ]]; then
+      error "Failed to evaluate $flake_output: nix returned an empty outPath"
+      return 1
+    fi
+
+    resolved_platforms+=("$platform")
+    resolved_paths+=("$store_path")
+  done
+
+  local index
+  for index in "${!resolved_platforms[@]}"; do
+    local platform="${resolved_platforms[$index]}"
+    local store_path="${resolved_paths[$index]}"
+    output_path "$platform" "$store_path"
+    info "$platform: $store_path"
   done
 
   # Output JSON if that format was selected
@@ -297,12 +535,13 @@ EOF
 
 # =============================================================================
 # Command: stats
-# Fetch Nix package statistics from Cachix narinfo
+# Fetch Nix package statistics from binary-cache narinfo
 # =============================================================================
 cmd_stats() {
-  # No public Agent Harbor cache exists post-decommission; pass --cachix-url
-  # (or set CACHIX_URL) to point at a cache when one is available.
-  local cachix_url="${CACHIX_URL:-}"
+  # No public Agent Harbor cache exists post-decommission. Callers must select
+  # the governed Attic substituter explicitly instead of relying on a public
+  # fallback.
+  local cache_url="${ATTIC_SUBSTITUTER:-}"
   local output_format="github"
   local store_path=""
   local output_prefix=""
@@ -310,8 +549,8 @@ cmd_stats() {
   # Parse arguments
   while [[ $# -gt 0 ]]; do
     case "$1" in
-    -c | --cachix-url)
-      cachix_url="$2"
+    -c | --cache-url | --attic-url)
+      cache_url="$2"
       shift 2
       ;;
     -o | --output-format)
@@ -320,17 +559,17 @@ cmd_stats() {
       ;;
     -h | --help)
       cat <<EOF
-Fetch Nix package statistics from Cachix narinfo
+Fetch Nix package statistics from binary-cache narinfo
 
 Usage: $0 stats [options] <store-path> [prefix]
 
 Options:
-  -c, --cachix-url URL   Cachix cache URL (no default; required for stats)
+  -c, --cache-url URL    Cache URL (default: from ATTIC_SUBSTITUTER; required)
   -o, --output-format    Output format: 'github' (default), 'json', or 'human'
   -h, --help             Show this help message
 
 Environment Variables:
-  CACHIX_URL             Override the Cachix cache URL
+  ATTIC_SUBSTITUTER      Binary-cache URL
   GITHUB_OUTPUT          GitHub Actions output file (for github format)
 
 Examples:
@@ -362,6 +601,13 @@ EOF
     echo "Usage: $0 stats [options] <store-path> [prefix]" >&2
     return 1
   fi
+
+  if [[ -z "$cache_url" ]]; then
+    error "ATTIC_SUBSTITUTER environment variable or --cache-url option is required"
+    return 1
+  fi
+  cache_url="${cache_url%/}"
+  validate_cache_url "$cache_url" || return
 
   # Set default prefix if not provided
   if [[ -z "$output_prefix" ]]; then
@@ -403,32 +649,30 @@ EOF
     return 0
   fi
 
-  # Output narinfo URL
-  output_stat "narinfo_url" "${cachix_url}/${hash}.narinfo"
-
-  # Fetch narinfo from Cachix
-  local narinfo
-  narinfo=$(curl -sL "$cachix_url/$hash.narinfo" 2>/dev/null || echo "")
-
-  if [[ -n "$narinfo" ]]; then
-    # Parse narinfo fields
-    local nar_size file_size
-    nar_size=$(echo "$narinfo" | grep "^NarSize:" | awk '{print $2}')
-    file_size=$(echo "$narinfo" | grep "^FileSize:" | awk '{print $2}')
-
-    # Output formatted sizes
-    output_stat "nar_size" "$(format_mib "$nar_size")"
-    output_stat "file_size" "$(format_mib "$file_size")"
+  local narinfo_url="${cache_url}/${hash}.narinfo"
+  local size_fields
+  local read_status
+  if size_fields=$(read_narinfo_sizes "$narinfo_url" "$store_path"); then
+    :
   else
-    output_stat "nar_size" "N/A"
-    output_stat "file_size" "N/A"
+    read_status=$?
+    return "$read_status"
   fi
 
+  local nar_size file_size
+  IFS=$'\t' read -r nar_size file_size <<<"$size_fields"
+
+  # Publish only after the complete narinfo document has passed validation.
+  output_stat "narinfo_url" "$narinfo_url"
+  output_stat "nar_size" "$(format_mib "$nar_size")"
+  output_stat "file_size" "$(format_mib "$file_size")"
+
   # Get closure size (requires package to be in local store)
-  # When called standalone, the package may only exist in Cachix, so download if needed
+  # When called standalone, the package may only exist in the binary cache, so
+  # download it if needed.
   if ! nix path-info "$store_path" >/dev/null 2>&1; then
-    info "Package not in local store, downloading from Cachix..."
-    nix copy --from "$cachix_url" "$store_path" 2>/dev/null || true
+    info "Package not in local store, downloading from cache..."
+    nix copy --from "$cache_url" "$store_path" 2>/dev/null || true
   fi
 
   local closure_info
@@ -459,7 +703,7 @@ EOF
     cat <<EOF
 {
   "store_path": "$store_path",
-  "cachix_url": "$cachix_url",
+  "cache_url": "$cache_url",
   $stats_joined
 }
 EOF
@@ -471,22 +715,21 @@ EOF
 # Build + stats in one step, output JSON (for CI)
 # =============================================================================
 cmd_metadata() {
-  local cachix_cache="${CACHIX_CACHE:-}"
-  local cachix_url="${CACHIX_URL:-}"
+  local attic_cache="${ATTIC_CACHE:-}"
+  local cache_url="${ATTIC_SUBSTITUTER:-}"
   local output_file=""
   local no_push=false
   local flake_output=""
-  local wait_time=2 # seconds to wait for Cachix indexing
 
   # Parse arguments
   while [[ $# -gt 0 ]]; do
     case "$1" in
     -c | --cache)
-      cachix_cache="$2"
+      attic_cache="$2"
       shift 2
       ;;
-    -u | --cachix-url)
-      cachix_url="$2"
+    -u | --cache-url | --attic-url)
+      cache_url="$2"
       shift 2
       ;;
     -o | --output)
@@ -497,37 +740,34 @@ cmd_metadata() {
       no_push=true
       shift
       ;;
-    -w | --wait)
-      wait_time="$2"
-      shift 2
-      ;;
     -h | --help)
       cat <<EOF
 Build + stats in one step, output JSON (for CI)
 
-This command builds a package, pushes it to Cachix, fetches narinfo stats,
+This command builds a package, pushes it to Attic, fetches narinfo stats,
 and outputs combined metadata as JSON.
 
 Usage: $0 metadata [options] <flake-output>
 
 Options:
-  -c, --cache NAME       Cachix cache name (default: from CACHIX_CACHE env)
-  -u, --cachix-url URL   Cachix cache URL (default: https://{cache}.cachix.org)
+  -c, --cache NAME       Attic cache name (default: from ATTIC_CACHE env)
+  -u, --cache-url URL    Cache URL (default: ATTIC_SUBSTITUTER or endpoint/cache)
   -o, --output FILE      Output JSON file (default: stdout)
-  -n, --no-push          Build only, don't push to Cachix
-  -w, --wait SECONDS     Wait time for Cachix indexing (default: 2)
+  -n, --no-push          Build only, don't push to Attic
   -h, --help             Show this help message
 
 Environment Variables:
-  CACHIX_CACHE           Default Cachix cache name
-  CACHIX_URL             Default Cachix cache URL
+  ATTIC_CACHE            Default Attic cache name
+  ATTIC_ENDPOINT         Attic endpoint (default: https://cache.metacraft-labs.com/)
+  ATTIC_SUBSTITUTER      Binary-cache URL
+  ATTIC_TOKEN            Token used for Attic pushes
   NO_COLOR               Disable colored output
 
 Output JSON structure:
   {
     "system": "x86_64-linux",
     "store_path": "/nix/store/xxx-pkg",
-    "narinfo_url": "https://cache.cachix.org/xxx.narinfo",
+    "narinfo_url": "https://cache.metacraft-labs.com/agent-harbor/xxx.narinfo",
     "nar_size": "40.2 MiB",
     "file_size": "15.5 MiB",
     "closure_size": "196.7 MiB",
@@ -536,7 +776,7 @@ Output JSON structure:
 
 Examples:
   $0 metadata -o /tmp/meta.json .#packages.x86_64-linux.default
-  CACHIX_CACHE=mycache $0 metadata .#packages.x86_64-linux.default
+  ATTIC_CACHE=agent-harbor $0 metadata .#packages.x86_64-linux.default
 EOF
       return 0
       ;;
@@ -562,14 +802,25 @@ EOF
     return 1
   fi
 
-  if [[ -z "$cachix_cache" && "$no_push" == "false" ]]; then
-    error "CACHIX_CACHE environment variable or --cache option is required"
+  if [[ -z "$attic_cache" && "$no_push" == "false" ]]; then
+    error "ATTIC_CACHE environment variable or --cache option is required"
     return 1
   fi
 
-  # Set default cachix_url if not provided
-  if [[ -z "$cachix_url" && -n "$cachix_cache" ]]; then
-    cachix_url="https://${cachix_cache}.cachix.org"
+  if [[ -z "${ATTIC_TOKEN:-}" && "$no_push" == "false" ]]; then
+    error "ATTIC_TOKEN environment variable is required for Attic pushes"
+    return 1
+  fi
+
+  # Derive the read URL from the governed endpoint and cache only when the
+  # repository did not supply the canonical substituter directly.
+  if [[ -z "$cache_url" && -n "$attic_cache" ]]; then
+    local attic_endpoint="${ATTIC_ENDPOINT:-https://cache.metacraft-labs.com/}"
+    cache_url="${attic_endpoint%/}/${attic_cache}"
+  fi
+  cache_url="${cache_url%/}"
+  if [[ -n "$cache_url" ]]; then
+    validate_cache_url "$cache_url" || return
   fi
 
   # Extract system from flake output (e.g., .#packages.x86_64-linux.default -> x86_64-linux)
@@ -583,45 +834,56 @@ EOF
   # Build the package using cmd_build (always builds or substitutes, ensuring local store presence)
   info "Building package..."
   local build_args=()
-  [[ -n "$cachix_cache" ]] && build_args+=(-c "$cachix_cache")
+  [[ -n "$attic_cache" ]] && build_args+=(-c "$attic_cache")
   [[ "$no_push" == "true" ]] && build_args+=(-n)
   build_args+=("$flake_output")
 
+  # Preserve the build status across the metadata command-substitution boundary
+  # instead of turning a failed build into a generic empty-store-path error.
   local store_path
-  store_path=$(cmd_build "${build_args[@]}")
+  local build_status
+  if store_path=$(cmd_build "${build_args[@]}"); then
+    :
+  else
+    build_status=$?
+    return "$build_status"
+  fi
 
   if [[ -z "$store_path" ]]; then
     error "Build failed, no store path returned"
     return 1
   fi
 
-  # Wait briefly for Cachix to index the narinfo
-  if [[ "$no_push" == "false" && "$wait_time" -gt 0 ]]; then
-    info "Waiting ${wait_time}s for Cachix indexing..."
-    sleep "$wait_time"
-  fi
-
   # Extract hash and compute narinfo URL
   local hash
   hash=$(basename "$store_path" | cut -d'-' -f1)
-  local narinfo_url="${cachix_url}/${hash}.narinfo"
+  local narinfo_url="N/A"
+  if [[ -n "$cache_url" ]]; then
+    narinfo_url="${cache_url}/${hash}.narinfo"
+  fi
 
   # Fetch narinfo stats
   local nar_size="N/A"
   local file_size="N/A"
 
-  if [[ -n "$cachix_url" ]]; then
+  if [[ -n "$cache_url" ]]; then
     info "Fetching narinfo from $narinfo_url..."
-    local narinfo
-    narinfo=$(curl -sL "$narinfo_url" 2>/dev/null || echo "")
+    local bearer_token=""
+    [[ "$no_push" == "false" ]] && bearer_token="$ATTIC_TOKEN"
 
-    if [[ -n "$narinfo" ]]; then
-      local nar_bytes file_bytes
-      nar_bytes=$(echo "$narinfo" | grep "^NarSize:" | awk '{print $2}')
-      file_bytes=$(echo "$narinfo" | grep "^FileSize:" | awk '{print $2}')
-      nar_size=$(format_mib "$nar_bytes")
-      file_size=$(format_mib "$file_bytes")
+    local size_fields
+    local read_status
+    if size_fields=$(read_narinfo_sizes "$narinfo_url" "$store_path" "$bearer_token"); then
+      :
+    else
+      read_status=$?
+      return "$read_status"
     fi
+
+    local nar_bytes file_bytes
+    IFS=$'\t' read -r nar_bytes file_bytes <<<"$size_fields"
+    nar_size=$(format_mib "$nar_bytes")
+    file_size=$(format_mib "$file_bytes")
   fi
 
   # Get closure info (package is always in local store after cmd_build)
@@ -654,9 +916,41 @@ EOF
 
   # Output to file or stdout
   if [[ -n "$output_file" ]]; then
-    # Ensure parent directory exists
-    mkdir -p "$(dirname "$output_file")"
-    echo "$json_output" >"$output_file"
+    # Publish atomically only after every remote read and local stat succeeds.
+    local output_dir
+    local staged_output
+    local publish_status
+    output_dir=$(dirname "$output_file")
+    if mkdir -p -- "$output_dir"; then
+      :
+    else
+      publish_status=$?
+      error "Failed to create metadata directory for $output_file"
+      return "$publish_status"
+    fi
+    if staged_output=$(mktemp "${output_file}.tmp.XXXXXX"); then
+      :
+    else
+      publish_status=$?
+      error "Failed to stage metadata for $output_file"
+      return "$publish_status"
+    fi
+    if printf '%s\n' "$json_output" >"$staged_output"; then
+      :
+    else
+      publish_status=$?
+      rm -f -- "$staged_output" || true
+      error "Failed to write staged metadata for $output_file"
+      return "$publish_status"
+    fi
+    if mv -- "$staged_output" "$output_file"; then
+      :
+    else
+      publish_status=$?
+      rm -f -- "$staged_output" || true
+      error "Failed to publish metadata to $output_file"
+      return "$publish_status"
+    fi
     success "Metadata written to $output_file"
   else
     echo "$json_output"
@@ -710,7 +1004,7 @@ Input JSON structure (per metadata file):
   {
     "system": "x86_64-linux",
     "store_path": "/nix/store/xxx-pkg",
-    "narinfo_url": "https://cache.cachix.org/xxx.narinfo",
+    "narinfo_url": "https://cache.metacraft-labs.com/agent-harbor/xxx.narinfo",
     "nar_size": "40.2 MiB",
     "file_size": "15.5 MiB",
     "closure_size": "196.7 MiB",
@@ -800,7 +1094,7 @@ generate_pr_comment() {
 
   comment+="<details>\n"
   comment+="<summary>Alternative: Install directly via Nix</summary>\n\n"
-  comment+="If the store paths are already in Cachix, you can install directly:\n"
+  comment+="If the store paths are already in Attic, you can install directly:\n"
   comment+="\`\`\`bash\n"
 
   # Add install commands for each platform
@@ -903,7 +1197,7 @@ Unified Nix package build script with subcommands
 Usage: $0 <command> [options] <args>
 
 Commands:
-  build     Build flake output and push to Cachix
+  build     Build flake output and push to Attic
   eval      Evaluate store paths for platforms
   stats     Fetch package statistics from narinfo
   metadata  Build + stats in one step, output JSON
@@ -923,6 +1217,18 @@ EOF
 main() {
   local command="${1:-}"
   shift || true
+
+  # Emit the documented workflow command before dispatch. Keeping it outside
+  # cmd_build is important because cmd_metadata captures cmd_build's stdout as
+  # the built store path.
+  if [[ "$command" == "build" || "$command" == "metadata" ]]; then
+    if [[ -n "${ATTIC_TOKEN:-}" ]]; then
+      validate_attic_token "$ATTIC_TOKEN" || return
+      if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+        printf '::add-mask::%s\n' "$ATTIC_TOKEN"
+      fi
+    fi
+  fi
 
   case "$command" in
   build)

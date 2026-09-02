@@ -72,6 +72,7 @@ use ah_source_snapshot::{IsolatedGitSnapshot, build_isolated_git_snapshot};
 use crate::git_seed::{
     Layer3SourcePlan, capture_layer3_source_plan, materialize_layer3_dependency_context_from_plan,
 };
+use crate::host_file::resolve_host_file_source;
 use crate::schema::{BaseFlavor, BaseKind, Recipe};
 
 const PRECOMPUTED_DIRTY_PATCH: &str = ".ah-vm-dirty.patch";
@@ -1408,34 +1409,17 @@ fn materialize_stage_host_files(
     let mut files = DockerStageHostFiles::new();
     for stage in recipe.execution_stages() {
         for (index, host_file) in stage.host_files.iter().enumerate() {
-            let Some(source_path) = resolve_env_path(&host_file.source) else {
-                if host_file.optional {
-                    continue;
-                }
-                return Err(DockerBuildError::Io {
-                    message: format!(
-                        "stage '{}': host_file source '{}' has unresolved ${{VAR}} substitution",
-                        stage.name, host_file.source
-                    ),
-                });
-            };
-            let source_path = if source_path.is_relative() {
-                recipe_root.join(source_path)
-            } else {
-                source_path
-            };
-            if host_file.optional && !source_path.exists() {
+            let Some(source_path) =
+                resolve_host_file_source(&host_file.source, recipe_root, host_file.optional)
+                    .map_err(|error| DockerBuildError::Io {
+                        message: format!(
+                            "stage '{}': resolve host_file source '{}': {error}",
+                            stage.name, host_file.source
+                        ),
+                    })?
+            else {
                 continue;
-            }
-            if !source_path.is_file() {
-                return Err(DockerBuildError::Io {
-                    message: format!(
-                        "stage '{}': host_file source '{}' is not a readable file",
-                        stage.name,
-                        source_path.display()
-                    ),
-                });
-            }
+            };
 
             let file_name =
                 source_path.file_name().and_then(|name| name.to_str()).unwrap_or("blob");
@@ -1515,35 +1499,6 @@ fn sanitize_context_component(value: &str) -> String {
 
 fn docker_context_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
-}
-
-fn resolve_env_path(src: &str) -> Option<PathBuf> {
-    let mut out = String::with_capacity(src.len());
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(end_rel) = src[i + 2..].find('}') {
-                let var = &src[i + 2..i + 2 + end_rel];
-                let val = std::env::var(var).ok()?;
-                out.push_str(&val);
-                i = i + 2 + end_rel + 1;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    if let Some(stripped) = out.strip_prefix('~') {
-        if let Some(home) = std::env::var_os("HOME") {
-            let mut buf = PathBuf::from(home);
-            if let Some(rest) = stripped.strip_prefix('/') {
-                buf.push(rest);
-            }
-            return Some(buf);
-        }
-    }
-    Some(PathBuf::from(out))
 }
 
 /// Generate a Dockerfile that wraps the recipe's `[[stage]]` blocks

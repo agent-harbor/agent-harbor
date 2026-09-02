@@ -2,26 +2,33 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Regression tests for the `cargo metadata --locked` gate.
+"""Regression tests for the cross-platform Cargo lock gate.
 
-The unit cases build a real (tiny) cargo workspace and run a real cargo, so
-they exercise the actual failure mode rather than a mock of it. They are
-skipped when no cargo is on PATH.
-
-The last case is the one that matters most: it asserts THIS repository's lock
-satisfies `--locked`, which is the condition that has silently broken five
-times.
+The fixture cases run a real Cargo against a target-specific dependency graph
+that has the same shape as the workspace's pinned ``detours-rs`` dependency.
+They exercise both directions of the historical lock ping-pong: an edge left in
+the lock after its manifest declaration is removed, and a declaration added
+without regenerating the lock. The repository case checks the real lock under
+every supported target family.
 """
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
+import tomllib
 import unittest
 from pathlib import Path
+
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,7 +39,33 @@ check_cargo_lock = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(check_cargo_lock)
 
 
-CARGO = shutil.which("cargo")
+CARGO = os.environ.get("CARGO") or shutil.which("cargo")
+if CARGO is None:
+    raise RuntimeError("cargo is required to verify the Cargo.lock gate")
+
+DETOURS_REV = "d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
+DETOURS_GIT = "https://github.com/blocksense-network/detours-rs.git"
+DETOURS_LOCK_SOURCE = f"git+{DETOURS_GIT}?rev={DETOURS_REV}#{DETOURS_REV}"
+EXPECTED_PORTABILITY_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+)
+HOOK_CONFIGS = (
+    ROOT / ".pre-commit-config.yaml",
+    ROOT / "scripts" / "windows-devenv" / "pre-commit-config.yaml",
+)
+CARGO_FILES_PATTERN = r"^(?:.*/)?Cargo\.(?:lock|toml)$"
+GUARD_FILES_PATTERN = (
+    r"^(?:\.pre-commit-config\.yaml|scripts/hooks/check-cargo-lock\.py|"
+    r"scripts/test_check_cargo_lock\.py|"
+    r"scripts/windows-devenv/pre-commit-config\.yaml)$"
+)
 
 ROOT_MANIFEST = """\
 [package]
@@ -41,108 +74,526 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-lock-gate-helper = { path = "helper" }
+# Keep cc in the lock independently of detours-rs, matching the real workspace.
+cc = { git = "SOURCE_URI", rev = "SOURCE_REV" }
+
+[target.'cfg(windows)'.dependencies]
+detours-rs = { git = "SOURCE_URI", rev = "SOURCE_REV" }
 """
 
-HELPER_MANIFEST = """\
+DETOURS_MANIFEST = """\
 [package]
-name = "lock-gate-helper"
-version = "0.1.0"
+name = "detours-rs"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+windows = { path = "support/windows", version = "=0.48.0" }
+
+[workspace]
+members = ["support/cc", "support/windows"]
+resolver = "2"
+"""
+
+DETOURS_CC_BUILD_DEPENDENCY = """\
+
+[build-dependencies]
+cc = { path = "support/cc", version = "=1.2.63" }
+"""
+
+CC_MANIFEST = """\
+[package]
+name = "cc"
+version = "1.2.63"
+edition = "2021"
+"""
+
+WINDOWS_MANIFEST = """\
+[package]
+name = "windows"
+version = "0.48.0"
 edition = "2021"
 """
 
 
-def _make_workspace(directory: Path) -> Path:
-    """Build a two-crate, network-free workspace with a real lock file."""
+def _write_crate(directory: Path, manifest: str) -> None:
+    """Create a minimal Cargo package."""
 
     (directory / "src").mkdir(parents=True, exist_ok=True)
     (directory / "src" / "lib.rs").write_text("", encoding="utf-8", newline="\n")
-    (directory / "helper" / "src").mkdir(parents=True, exist_ok=True)
-    (directory / "helper" / "src" / "lib.rs").write_text("", encoding="utf-8", newline="\n")
-    (directory / "helper" / "Cargo.toml").write_text(
-        HELPER_MANIFEST, encoding="utf-8", newline="\n"
-    )
-    manifest = directory / "Cargo.toml"
-    manifest.write_text(ROOT_MANIFEST, encoding="utf-8", newline="\n")
-    subprocess.run(
-        [CARGO, "generate-lockfile", "--offline", "--manifest-path", str(manifest)],
-        cwd=directory,
+    (directory / "Cargo.toml").write_text(manifest, encoding="utf-8", newline="\n")
+
+
+def _log_size(log_path: Path) -> int:
+    return log_path.stat().st_size if log_path.exists() else 0
+
+
+def _failure(log_path: Path, message: str) -> AssertionError:
+    return AssertionError(f"{message}; log={log_path} ({_log_size(log_path)} bytes)")
+
+
+def _record_result(
+    log_path: Path,
+    label: str,
+    result: subprocess.CompletedProcess,
+) -> None:
+    with log_path.open("a", encoding="utf-8", newline="\n") as log:
+        log.write(
+            f"\n[{label}]\ncommand={result.args!r}\nreturncode={result.returncode}\n"
+            f"--- stdout ---\n{result.stdout or ''}\n"
+            f"--- stderr ---\n{result.stderr or ''}\n"
+        )
+
+
+def _run_fixture_command(
+    command: list[str],
+    *,
+    cwd: Path,
+    log_path: Path,
+    label: str,
+) -> subprocess.CompletedProcess:
+    result = subprocess.run(
+        command,
+        cwd=cwd,
         capture_output=True,
-        check=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    _record_result(log_path, label, result)
+    if result.returncode != 0:
+        raise _failure(log_path, f"fixture command failed: {command!r}")
+    return result
+
+
+def _make_workspace(
+    directory: Path,
+    *,
+    log_path: Path,
+    with_cc: bool = False,
+) -> Path:
+    """Build a target-specific consumer of an immutable local Git workspace."""
+
+    source = directory / "source"
+    detours_manifest = DETOURS_MANIFEST
+    if with_cc:
+        detours_manifest += DETOURS_CC_BUILD_DEPENDENCY
+    _write_crate(source, detours_manifest)
+    _write_crate(source / "support" / "cc", CC_MANIFEST)
+    _write_crate(source / "support" / "windows", WINDOWS_MANIFEST)
+    for index, command in enumerate(
+        (
+            ["git", "init", "--quiet"],
+            ["git", "config", "user.name", "Cargo lock fixture"],
+            ["git", "config", "user.email", "fixture@example.invalid"],
+            ["git", "config", "commit.gpgsign", "false"],
+            ["git", "config", "core.hooksPath", ".git/no-hooks"],
+            ["git", "add", "."],
+            ["git", "commit", "--quiet", "-m", "fixture"],
+        )
+    ):
+        _run_fixture_command(
+            command,
+            cwd=source,
+            log_path=log_path,
+            label=f"git fixture setup {index + 1}",
+        )
+    revision = _run_fixture_command(
+        ["git", "rev-parse", "HEAD"],
+        cwd=source,
+        log_path=log_path,
+        label="git fixture revision",
+    ).stdout.strip()
+
+    consumer = directory / "consumer"
+    manifest_text = ROOT_MANIFEST.replace("SOURCE_URI", source.as_uri()).replace(
+        "SOURCE_REV", revision
+    )
+    _write_crate(consumer, manifest_text)
+    manifest = consumer / "Cargo.toml"
+    _run_fixture_command(
+        [CARGO, "generate-lockfile", "--manifest-path", str(manifest)],
+        cwd=consumer,
+        log_path=log_path,
+        label="cargo generate-lockfile",
     )
     return manifest
 
 
-@unittest.skipIf(CARGO is None, "cargo is not on PATH")
-class CargoLockGateTests(unittest.TestCase):
-    def test_a_consistent_lock_passes(self) -> None:
+def _rewrite_locked_dependency(lock: Path, dependency: str, *, present: bool) -> None:
+    """Change one dependency in a structurally identified package block.
+
+    Python's standard TOML parser is intentionally read-only. We therefore use
+    it to identify and validate the exact generated ``detours-rs`` block, then
+    make one line-level change inside that block and parse the result again.
+    This avoids relying on package order or a repository-specific lock layout.
+    """
+
+    text = lock.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    starts = [index for index, line in enumerate(lines) if line.strip() == "[[package]]"]
+    starts.append(len(lines))
+    matching_ranges: list[tuple[int, int]] = []
+    for start, end in zip(starts, starts[1:]):
+        block = "".join(lines[start:end])
+        parsed = tomllib.loads(block).get("package", [{}])[0]
+        if parsed.get("name") == "detours-rs":
+            matching_ranges.append((start, end))
+    if len(matching_ranges) != 1:
+        raise AssertionError(
+            f"expected one generated detours-rs lock block, found {len(matching_ranges)}"
+        )
+
+    start, end = matching_ranges[0]
+    dependency_line = f' "{dependency}",\n'
+    current = dependency_line in lines[start:end]
+    if current == present:
+        raise AssertionError(
+            f"detours-rs dependency {dependency!r} already has present={present}"
+        )
+    if present:
+        dependencies_start = next(
+            index
+            for index in range(start, end)
+            if lines[index].strip() == "dependencies = ["
+        )
+        closing = next(
+            index
+            for index in range(dependencies_start + 1, end)
+            if lines[index].strip() == "]"
+        )
+        insertion = next(
+            (
+                index
+                for index in range(dependencies_start + 1, closing)
+                if lines[index].strip().strip('",') > dependency
+            ),
+            closing,
+        )
+        lines.insert(insertion, dependency_line)
+    else:
+        dependency_index = next(
+            index for index in range(start, end) if lines[index] == dependency_line
+        )
+        del lines[dependency_index]
+    lock.write_text("".join(lines), encoding="utf-8", newline="\n")
+
+    updated = _locked_package(lock, "detours-rs").get("dependencies", [])
+    if (dependency in updated) != present:
+        raise AssertionError(f"failed to set detours-rs dependency {dependency!r}")
+
+
+def _locked_package(lock: Path, name: str) -> dict:
+    """Return one package from a Cargo lock parsed as TOML."""
+
+    document = tomllib.loads(lock.read_text(encoding="utf-8"))
+    matches = [package for package in document.get("package", []) if package.get("name") == name]
+    if len(matches) != 1:
+        raise AssertionError(f"expected one {name!r} package in {lock}, found {len(matches)}")
+    return matches[0]
+
+
+class LoggedCargoTestCase(unittest.TestCase):
+    """Capture complete command output without printing it on success."""
+
+    def setUp(self) -> None:
+        log_dir = ROOT / "target" / "test-logs" / "cargo-lock-gate"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = self.id().rsplit(".", 1)[-1]
+        self.log_path = log_dir / f"{safe_name}-{os.getpid()}-{time.time_ns()}.log"
+        self.log_path.write_text(f"test={self.id()}\n", encoding="utf-8", newline="\n")
+        self.addCleanup(self._report_log_on_failure)
+
+    def _report_log_on_failure(self) -> None:
+        result = self._outcome.result
+        failed_tests = (*result.failures, *result.errors)
+        if any(test is self for test, _ in failed_tests):
+            print(
+                f"log={self.log_path} ({_log_size(self.log_path)} bytes)",
+                file=sys.stderr,
+            )
+
+    def record(self, label: str, result: subprocess.CompletedProcess) -> None:
+        _record_result(self.log_path, label, result)
+
+    def note(self, label: str, value: object) -> None:
+        with self.log_path.open("a", encoding="utf-8", newline="\n") as log:
+            log.write(f"\n[{label}]\n{value}\n")
+
+    def detail(self, message: str) -> str:
+        return f"{message}; log={self.log_path} ({_log_size(self.log_path)} bytes)"
+
+
+class CargoLockGateTests(LoggedCargoTestCase):
+    def assert_locked_status(
+        self,
+        manifest: Path,
+        *,
+        target: str | None,
+        success: bool,
+    ) -> None:
+        result = check_cargo_lock.check_locked(
+            manifest,
+            cargo=CARGO,
+            filter_platform=target,
+        )
+        self.record(target or "complete graph", result)
+        self.assertEqual(
+            result.returncode == 0,
+            success,
+            self.detail(
+                f"expected target {target or 'complete graph'} to "
+                f"{'accept' if success else 'reject'} the lock"
+            ),
+        )
+
+    def test_a_consistent_target_specific_lock_passes_every_target(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
-            manifest = _make_workspace(Path(raw))
+            manifest = _make_workspace(Path(raw), log_path=self.log_path)
+            for target in (None, *check_cargo_lock.PORTABILITY_TARGETS):
+                self.assert_locked_status(manifest, target=target, success=True)
+
+    def test_a_stale_dependency_edge_is_rejected_for_every_target_filter(
+        self,
+    ) -> None:
+        """An undeclared cc edge left in the lock is rejected."""
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            manifest = _make_workspace(root, log_path=self.log_path)
+            lock = manifest.parent / "Cargo.lock"
+            before = _locked_package(lock, "detours-rs")
+            self.assertNotIn(
+                "cc",
+                before.get("dependencies", []),
+                self.detail("fresh fixture unexpectedly contains the stale edge"),
+            )
+            _rewrite_locked_dependency(lock, "cc", present=True)
+
+            for target in (None, *check_cargo_lock.PORTABILITY_TARGETS):
+                self.assert_locked_status(manifest, target=target, success=False)
+
+    def test_a_missing_dependency_edge_is_rejected_for_every_target_filter(
+        self,
+    ) -> None:
+        """A declared cc edge missing from the lock is rejected."""
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            manifest = _make_workspace(root, log_path=self.log_path, with_cc=True)
+            lock = manifest.parent / "Cargo.lock"
+            before = _locked_package(lock, "detours-rs")
+            self.assertIn(
+                "cc",
+                before.get("dependencies", []),
+                self.detail("fresh fixture is missing its declared cc edge"),
+            )
+            _rewrite_locked_dependency(lock, "cc", present=False)
+
+            for target in (None, *check_cargo_lock.PORTABILITY_TARGETS):
+                self.assert_locked_status(manifest, target=target, success=False)
+
+    def test_failure_diagnostic_preserves_the_rejected_lock(self) -> None:
+        """The CLI explains exact resolver drift without repairing it in place."""
+
+        with tempfile.TemporaryDirectory() as raw:
+            manifest = _make_workspace(Path(raw), log_path=self.log_path)
+            lock = manifest.parent / "Cargo.lock"
+            _rewrite_locked_dependency(lock, "cc", present=True)
+            rejected = lock.read_bytes()
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                status = check_cargo_lock.main([str(manifest), "--cargo", CARGO])
+            result = subprocess.CompletedProcess(
+                args=["check-cargo-lock", str(manifest)],
+                returncode=status,
+                stdout=stdout.getvalue(),
+                stderr=stderr.getvalue(),
+            )
+            self.record("rejected lock diagnostic", result)
+
+            self.assertEqual(status, 1, self.detail("stale lock must fail the CLI"))
+            self.assertIn(
+                "complete graph",
+                result.stderr,
+                self.detail("the failing graph was not identified"),
+            )
+            self.assertIn(
+                "Cargo resolves a different lock",
+                result.stderr,
+                self.detail("the resolver drift was not explained"),
+            )
+            self.assertIn(
+                '- "cc",',
+                result.stderr,
+                self.detail("the stale detours-rs edge was not identified"),
+            )
             self.assertEqual(
-                check_cargo_lock.check_locked(manifest, cargo=CARGO).returncode,
-                0,
-                "a freshly generated lock must satisfy --locked",
-            )
-            self.assertEqual(check_cargo_lock.main([str(manifest), "--cargo", CARGO]), 0)
-
-    def test_a_spurious_dependency_edge_is_refused(self) -> None:
-        """The exact shape of the recurring detours-rs -> cc defect."""
-
-        with tempfile.TemporaryDirectory() as raw:
-            manifest = _make_workspace(Path(raw))
-            lock = manifest.parent / "Cargo.lock"
-            text = lock.read_text(encoding="utf-8")
-            # Give the leaf package a dependency edge its manifest does not
-            # declare — precisely what the stray `"cc",` line in the
-            # `detours-rs` block is.
-            needle = 'name = "lock-gate-helper"\nversion = "0.1.0"\n'
-            self.assertIn(needle, text, f"unexpected lock layout:\n{text}")
-            text = text.replace(
-                needle,
-                needle + 'dependencies = [\n "lock-gate-fixture",\n]\n',
-            )
-            lock.write_text(text, encoding="utf-8", newline="\n")
-
-            result = check_cargo_lock.check_locked(manifest, cargo=CARGO)
-            self.assertNotEqual(
-                result.returncode,
-                0,
-                f"a lock with an undeclared edge must fail --locked; lock was:\n{text}",
-            )
-            self.assertEqual(check_cargo_lock.main([str(manifest), "--cargo", CARGO]), 1)
-
-    def test_a_missing_dependency_edge_is_refused(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            manifest = _make_workspace(Path(raw))
-            lock = manifest.parent / "Cargo.lock"
-            text = lock.read_text(encoding="utf-8")
-            needle = 'dependencies = [\n "lock-gate-helper",\n]\n'
-            self.assertIn(needle, text, f"unexpected lock layout:\n{text}")
-            lock.write_text(text.replace(needle, ""), encoding="utf-8", newline="\n")
-            self.assertNotEqual(
-                check_cargo_lock.check_locked(manifest, cargo=CARGO).returncode, 0
+                lock.read_bytes(),
+                rejected,
+                self.detail("the diagnostic modified the rejected lock"),
             )
 
-    def test_a_missing_manifest_is_skipped_not_failed(self) -> None:
-        """An un-initialised `platform/` submodule is not a lock defect."""
+    def test_a_missing_manifest_fails_closed(self) -> None:
+        """Every configured workspace must be present for verification."""
 
         with tempfile.TemporaryDirectory() as raw:
             absent = Path(raw) / "nowhere" / "Cargo.toml"
-            self.assertEqual(check_cargo_lock.main([str(absent), "--cargo", CARGO or "cargo"]), 0)
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                status = check_cargo_lock.main([str(absent), "--cargo", CARGO])
+            result = subprocess.CompletedProcess(
+                args=["check-cargo-lock", str(absent)],
+                returncode=status,
+                stdout=stdout.getvalue(),
+                stderr=stderr.getvalue(),
+            )
+            self.record("missing manifest", result)
+            self.assertEqual(status, 1, self.detail("missing manifest must fail closed"))
+            self.assertIn(
+                "not present",
+                result.stderr,
+                self.detail("missing workspace must be diagnosed explicitly"),
+            )
+            self.assertEqual(
+                result.stdout,
+                "",
+                self.detail("missing workspace failure must not be reported as success"),
+            )
 
 
-@unittest.skipIf(CARGO is None, "cargo is not on PATH")
-class ThisRepositoryTests(unittest.TestCase):
-    def test_the_workspace_lock_satisfies_locked(self) -> None:
-        manifest = ROOT / "Cargo.toml"
-        result = check_cargo_lock.check_locked(manifest, cargo=CARGO)
+class ThisRepositoryTests(LoggedCargoTestCase):
+    def test_both_hook_configs_enforce_the_same_lock_contract(self) -> None:
+        expected = {
+            "cargo-lock-is-locked": {
+                "entry": "python3 scripts/hooks/check-cargo-lock.py",
+                "language": "system",
+                "files": CARGO_FILES_PATTERN,
+                "pass_filenames": False,
+            },
+            "verify-cargo-lock-guard": {
+                "entry": "python3 -m unittest scripts.test_check_cargo_lock",
+                "language": "system",
+                "files": GUARD_FILES_PATTERN,
+                "pass_filenames": False,
+            },
+        }
+        for config_path in HOOK_CONFIGS:
+            document = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            self.note(str(config_path.relative_to(ROOT)), document)
+            local_repositories = [
+                repository
+                for repository in document.get("repos", [])
+                if repository.get("repo") == "local"
+            ]
+            self.assertEqual(
+                len(local_repositories),
+                1,
+                self.detail(f"expected one local hook repository in {config_path}"),
+            )
+            hooks = {
+                hook.get("id"): hook for hook in local_repositories[0].get("hooks", [])
+            }
+            for hook_id, fields in expected.items():
+                self.assertIn(
+                    hook_id,
+                    hooks,
+                    self.detail(f"{config_path} does not enforce {hook_id}"),
+                )
+                for field, value in fields.items():
+                    self.assertEqual(
+                        hooks[hook_id].get(field),
+                        value,
+                        self.detail(f"{config_path}: {hook_id}.{field} drifted"),
+                    )
+
+        cargo_files = re.compile(CARGO_FILES_PATTERN)
+        for candidate in ("Cargo.toml", "Cargo.lock", "platform/Cargo.toml", "x/Cargo.lock"):
+            self.assertIsNotNone(
+                cargo_files.search(candidate),
+                self.detail(f"Cargo hook does not match {candidate}"),
+            )
+        for candidate in ("Cargo.toml.bak", "Cargo.lock.txt", "x/not-Cargo.toml"):
+            self.assertIsNone(
+                cargo_files.search(candidate),
+                self.detail(f"Cargo hook unexpectedly matches {candidate}"),
+            )
+
+        guard_files = re.compile(GUARD_FILES_PATTERN)
+        for config_path in HOOK_CONFIGS:
+            candidate = str(config_path.relative_to(ROOT))
+            self.assertIsNotNone(
+                guard_files.search(candidate),
+                self.detail(f"guard hook does not match {candidate}"),
+            )
+        for candidate in (
+            "scripts/hooks/check-cargo-lock.py",
+            "scripts/test_check_cargo_lock.py",
+        ):
+            self.assertIsNotNone(
+                guard_files.search(candidate),
+                self.detail(f"guard hook does not match {candidate}"),
+            )
+
+    def test_the_pinned_detours_manifest_and_lock_graph_agree(self) -> None:
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        detours_patch = root_manifest["patch"]["crates-io"]["detours-rs"]
+        self.note("detours patch", detours_patch)
         self.assertEqual(
-            result.returncode,
-            0,
-            "Cargo.lock does not satisfy --locked:\n"
-            + (result.stderr or "")
-            + "\n"
-            + check_cargo_lock.explain(manifest, cargo=CARGO),
+            detours_patch.get("git"),
+            DETOURS_GIT,
+            self.detail("detours-rs Git source changed"),
+        )
+        self.assertEqual(
+            detours_patch.get("rev"),
+            DETOURS_REV,
+            self.detail("detours-rs revision changed"),
+        )
+
+        detours = _locked_package(ROOT / "Cargo.lock", "detours-rs")
+        self.note("detours lock package", detours)
+        self.assertEqual(
+            detours.get("source"),
+            DETOURS_LOCK_SOURCE,
+            self.detail("detours-rs lock source changed"),
+        )
+        self.assertEqual(
+            detours.get("dependencies"),
+            ["windows 0.48.0"],
+            self.detail("the immutable d2551ceb manifest declares only windows 0.48"),
+        )
+
+    def test_portability_matrix_covers_every_production_target(self) -> None:
+        self.note("actual targets", check_cargo_lock.PORTABILITY_TARGETS)
+        self.assertEqual(
+            check_cargo_lock.PORTABILITY_TARGETS,
+            EXPECTED_PORTABILITY_TARGETS,
+            self.detail("Cargo metadata portability matrix drifted"),
+        )
+
+    def test_the_workspace_lock_satisfies_every_supported_target(self) -> None:
+        manifest = ROOT / "Cargo.toml"
+        lock = ROOT / "Cargo.lock"
+        before = lock.read_bytes()
+        checks = check_cargo_lock.check_portable(manifest, cargo=CARGO)
+        for target, result in checks:
+            self.record(target or "complete graph", result)
+            self.assertEqual(
+                result.returncode,
+                0,
+                self.detail(
+                    f"Cargo.lock does not satisfy --locked for "
+                    f"{target or 'the complete graph'}"
+                ),
+            )
+        self.assertEqual(
+            lock.read_bytes(),
+            before,
+            self.detail("the read-only lock gate modified Cargo.lock"),
         )
 
 

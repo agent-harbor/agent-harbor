@@ -16,6 +16,7 @@
 //! that a prompt reached an agent AND that the agent spoke its own API dialect.
 
 use anyhow::{Context, Result};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,17 +34,36 @@ pub struct LlmProxy {
     server_log: Arc<Mutex<String>>,
 }
 
+/// Resolve `llm-api-proxy` from explicit, Cargo, target, and PATH inputs.
+pub(crate) fn resolve_proxy_binary(
+    explicit_override: Option<&OsStr>,
+    cargo_bin_exe: Option<&OsStr>,
+    target_dir: &Path,
+    path_fallback: Option<&Path>,
+) -> Option<PathBuf> {
+    crate::resolve_harness_binary(
+        "llm-api-proxy",
+        explicit_override,
+        cargo_bin_exe,
+        target_dir,
+        path_fallback,
+    )
+}
+
 /// The `llm-api-proxy` binary, or `None` when it has not been built.
 pub fn proxy_binary() -> Option<PathBuf> {
-    let name = format!("llm-api-proxy{}", std::env::consts::EXE_SUFFIX);
-    let root = crate::workspace_root();
-    for profile in ["debug", "release"] {
-        let path = root.join("target").join(profile).join(&name);
-        if path.exists() {
-            return Some(path);
-        }
-    }
-    which::which("llm-api-proxy").ok()
+    let explicit_override = std::env::var_os("LLM_API_PROXY_BIN");
+    let cargo_bin_exe = std::env::var_os("CARGO_BIN_EXE_llm-api-proxy");
+    let path_fallback = explicit_override
+        .is_none()
+        .then(|| which::which("llm-api-proxy").ok())
+        .flatten();
+    resolve_proxy_binary(
+        explicit_override.as_deref(),
+        cargo_bin_exe.as_deref(),
+        ah_test_paths::target_dir(),
+        path_fallback.as_deref(),
+    )
 }
 
 impl LlmProxy {

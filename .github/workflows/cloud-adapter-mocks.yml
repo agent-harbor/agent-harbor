@@ -49,21 +49,38 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
         with:
           submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
 
       - name: Build ah
+        env:
+          AH_PLATFORM_DIR: ${{ github.workspace }}/platform
         run: |
-          nix build .#agent-harbor-cli --print-build-logs
+          source ./scripts/nix-override-shim.sh
+          nix build .#agent-harbor --print-build-logs
           echo "AH_BIN=$(realpath result/bin/ah)" >> "$GITHUB_ENV"
 
       # The harness needs nix + jq + curl + coreutils + gawk on PATH; the

@@ -85,7 +85,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -261,12 +261,18 @@ pub struct TerminalHandle {
     /// This buffer is populated in real-time as the command runs.
     output_buffer: Arc<std::sync::Mutex<Vec<u8>>>,
 
-    /// Shutdown handle for the underlying `PassthroughRecorder`, populated once
-    /// the recorder has started inside its dedicated thread. Used by
-    /// `terminal/kill` (ACP) to terminate the running child WITHOUT releasing
-    /// the terminal, so `terminal/output` / `terminal/wait_for_exit` can still
-    /// return the recorded exit status afterwards.
-    shutdown_handle: Arc<Mutex<Option<PassthroughRecorderShutdown>>>,
+    /// Monotonic recorder lifecycle. The initial `Starting` state lets a kill
+    /// synchronize with shutdown-handle publication, while retained watch values
+    /// prevent missed completion wakeups for already-exited terminals.
+    lifecycle: watch::Receiver<TerminalLifecycle>,
+}
+
+#[derive(Debug, Clone)]
+enum TerminalLifecycle {
+    Starting,
+    Running(PassthroughRecorderShutdown),
+    Finished(ExitStatus),
+    Failed(Arc<str>),
 }
 
 impl TerminalHandle {
@@ -288,6 +294,59 @@ impl TerminalHandle {
     /// Get the captured output content as raw bytes.
     pub fn get_output_bytes(&self) -> Vec<u8> {
         self.output_buffer.lock().ok().map(|buf| buf.clone()).unwrap_or_default()
+    }
+
+    /// Request termination and wait until all final terminal state is visible.
+    ///
+    /// The lifecycle watch deliberately covers recorder startup as well as
+    /// completion. A kill that observes `Starting` waits for either a shutdown
+    /// handle or a terminal startup failure instead of returning a transient
+    /// "handle unavailable" error.
+    pub(crate) async fn kill(&self) -> Result<ExitStatus> {
+        let mut lifecycle = self.lifecycle.clone();
+        let mut shutdown_requested = false;
+
+        loop {
+            match lifecycle.borrow().clone() {
+                TerminalLifecycle::Starting => {}
+                TerminalLifecycle::Running(shutdown) => {
+                    if !shutdown_requested {
+                        shutdown.shutdown();
+                        shutdown_requested = true;
+                    }
+                }
+                TerminalLifecycle::Finished(exit_status) => {
+                    return Ok(exit_status);
+                }
+                TerminalLifecycle::Failed(error) => {
+                    return Err(anyhow::anyhow!("terminal recorder failed: {error}"));
+                }
+            }
+
+            lifecycle
+                .changed()
+                .await
+                .context("Terminal recorder stopped without publishing a final lifecycle state")?;
+        }
+    }
+
+    #[cfg(test)]
+    async fn wait_for_completion(&self) -> Result<ExitStatus> {
+        let mut lifecycle = self.lifecycle.clone();
+        loop {
+            match lifecycle.borrow().clone() {
+                TerminalLifecycle::Finished(exit_status) => return Ok(exit_status),
+                TerminalLifecycle::Failed(error) => {
+                    return Err(anyhow::anyhow!("terminal recorder failed: {error}"));
+                }
+                TerminalLifecycle::Starting | TerminalLifecycle::Running(_) => {}
+            }
+
+            lifecycle
+                .changed()
+                .await
+                .context("Terminal recorder stopped without publishing a final lifecycle state")?;
+        }
     }
 }
 
@@ -671,13 +730,7 @@ impl TerminalCommandExecutor {
         let exit_status_thread = exit_status.clone();
         let output_stats = Arc::new(Mutex::new(None));
         let output_stats_thread = output_stats.clone();
-
-        // Shared slot for the recorder shutdown handle. Populated inside the
-        // spawned thread once the recorder is created so `terminal/kill` can
-        // request termination of the child without releasing the terminal.
-        let shutdown_handle: Arc<Mutex<Option<PassthroughRecorderShutdown>>> =
-            Arc::new(Mutex::new(None));
-        let shutdown_handle_thread = shutdown_handle.clone();
+        let (lifecycle_tx, lifecycle) = watch::channel(TerminalLifecycle::Starting);
 
         // Clone values for the spawned thread
         let exec_id_clone = execution_id.clone();
@@ -700,7 +753,11 @@ impl TerminalCommandExecutor {
                         error = %e,
                         "Failed to create runtime for terminal executor"
                     );
-                    let _ = ready_tx.send(Err(anyhow::anyhow!("Failed to create runtime: {}", e)));
+                    let error = anyhow::anyhow!("Failed to create runtime: {}", e);
+                    lifecycle_tx.send_replace(TerminalLifecycle::Failed(Arc::<str>::from(
+                        error.to_string(),
+                    )));
+                    let _ = ready_tx.send(Err(error));
                     return;
                 }
             };
@@ -746,10 +803,12 @@ impl TerminalCommandExecutor {
                 };
                 match recorder_start {
                     Ok(mut recorder) => {
-                        // Publish the shutdown handle so `terminal/kill` can
-                        // terminate this child without releasing the terminal.
-                        *shutdown_handle_thread.lock().await =
-                            Some(recorder.shutdown_handle());
+                        // Publish the shutdown handle before reporting startup.
+                        // A lifecycle waiter that arrived in `Starting` cannot
+                        // miss this transition even if completion follows at once.
+                        lifecycle_tx.send_replace(TerminalLifecycle::Running(
+                            recorder.shutdown_handle(),
+                        ));
 
                         // Verify the session socket is ready.
                         // On Unix, IpcListener creates a socket file on disk, so
@@ -794,6 +853,9 @@ impl TerminalCommandExecutor {
                             );
                             let _ = ready_tx.send(Ok(()));
                         } else {
+                            lifecycle_tx.send_replace(TerminalLifecycle::Failed(Arc::<str>::from(
+                                "session socket file was not created",
+                            )));
                             let _ = ready_tx
                                 .send(Err(anyhow::anyhow!("Session socket file not created")));
                             return;
@@ -810,7 +872,8 @@ impl TerminalCommandExecutor {
                                     "Terminal execution completed"
                                 );
                                 // Capture the exit status
-                                *exit_status_thread.lock().await = Some(result.exit_status);
+                                let completed_exit_status = result.exit_status;
+                                *exit_status_thread.lock().await = Some(completed_exit_status);
 
                                 // Convert recording stats to OutputStats
                                 // Note: PTY output combines stdout/stderr, so we report all bytes
@@ -821,6 +884,14 @@ impl TerminalCommandExecutor {
                                     total_lines: result.stats.total_lines,
                                     estimated_tokens: None, // Token estimation not implemented yet
                                 });
+
+                                // Publish only after every completion field is
+                                // observable. `send_replace` retains the value
+                                // for waiters that subscribe after this point.
+                                *running_thread.lock().await = false;
+                                lifecycle_tx.send_replace(TerminalLifecycle::Finished(
+                                    completed_exit_status,
+                                ));
                             }
                             Err(e) => {
                                 warn!(
@@ -828,14 +899,15 @@ impl TerminalCommandExecutor {
                                     error = %e,
                                     "Terminal execution error"
                                 );
-                                // Even on error, we might have partial exit status
-                                // Leave it as None if we don't have it
+                                // A recorder error cannot be represented as a
+                                // successful ACP terminal exit. Wake every
+                                // waiter with the concrete failure instead.
+                                *running_thread.lock().await = false;
+                                lifecycle_tx.send_replace(TerminalLifecycle::Failed(
+                                    Arc::<str>::from(e.to_string()),
+                                ));
                             }
                         }
-
-                        // Mark as not running (but keep in active_terminals so exit status can be retrieved)
-                        // The terminal is only removed when release() is called
-                        *running_thread.lock().await = false;
 
                         debug!(
                             execution_id = %exec_id_clone,
@@ -849,6 +921,9 @@ impl TerminalCommandExecutor {
                             error = %e,
                             "Failed to start terminal execution"
                         );
+                        lifecycle_tx.send_replace(TerminalLifecycle::Failed(Arc::<str>::from(
+                            e.to_string(),
+                        )));
                         let _ = ready_tx.send(Err(e));
                     }
                 }
@@ -874,7 +949,7 @@ impl TerminalCommandExecutor {
             exit_status,
             output_stats,
             output_buffer,
-            shutdown_handle,
+            lifecycle,
         };
 
         // Store in active terminals
@@ -934,25 +1009,24 @@ impl TerminalCommandExecutor {
     /// handle, so a subsequent `wait_for_exit` observes `running == false` and
     /// returns the recorded status.
     ///
-    /// Returns `true` if a terminal with `execution_id` existed (whether or not
-    /// a shutdown handle was available yet), `false` otherwise.
-    pub async fn kill(&self, execution_id: &str) -> bool {
-        let handle = match self.get_terminal(execution_id).await {
-            Some(handle) => handle,
-            None => return false,
-        };
-        // Request child termination if the recorder has started. The terminal is
-        // NOT removed from the map — that is what distinguishes kill from release.
-        if let Some(shutdown) = handle.shutdown_handle.lock().await.as_ref() {
-            shutdown.shutdown();
-            debug!(execution_id = %execution_id, "Killed terminal child (kept terminal)");
-        } else {
-            debug!(
-                execution_id = %execution_id,
-                "terminal/kill before recorder start; terminal retained"
-            );
-        }
-        true
+    /// Returns only after the recorder publishes the terminal's final status.
+    /// Missing terminals and recorder failures are returned to the ACP
+    /// dispatcher instead of being acknowledged as successful kills.
+    pub async fn kill(&self, execution_id: &str) -> Result<ExitStatus> {
+        let handle = self
+            .get_terminal(execution_id)
+            .await
+            .with_context(|| format!("Terminal {execution_id} does not exist"))?;
+        let was_running = handle.is_running().await;
+        let exit_status = handle.kill().await?;
+
+        debug!(
+            execution_id = %execution_id,
+            was_running,
+            exit_code = ?exit_status.code,
+            "Terminal child stopped (kept terminal)"
+        );
+        Ok(exit_status)
     }
 
     /// Get the number of active terminal executions.
@@ -1033,6 +1107,8 @@ impl TerminalCommandExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::io::Write as _;
     use std::time::Duration;
 
     // Only called from the `#[cfg(unix)]` tests below (the ones that need a
@@ -1050,6 +1126,31 @@ mod tests {
     fn terminal_executor_log_hint(log_path: &Path) -> String {
         let size = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
         format!("{} ({size} bytes)", log_path.display())
+    }
+
+    #[cfg(unix)]
+    struct TerminalExecutorRegressionLog {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl TerminalExecutorRegressionLog {
+        fn new(path: PathBuf) -> Self {
+            Self { path }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TerminalExecutorRegressionLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {}",
+                    terminal_executor_log_hint(&self.path)
+                );
+            }
+        }
     }
 
     // Only called from `#[cfg(unix)]` tests below (the sun_path length
@@ -1138,6 +1239,7 @@ mod tests {
     #[tokio::test]
     async fn test_terminal_handle_running_state() {
         let running = Arc::new(Mutex::new(true));
+        let (_lifecycle_tx, lifecycle) = watch::channel(TerminalLifecycle::Starting);
         let handle = TerminalHandle {
             execution_id: "test-123".to_string(),
             session_socket_path: PathBuf::from("/tmp/test.sock"),
@@ -1147,13 +1249,138 @@ mod tests {
             exit_status: Arc::new(Mutex::new(None)),
             output_stats: Arc::new(Mutex::new(None)),
             output_buffer: Arc::new(std::sync::Mutex::new(Vec::new())),
-            shutdown_handle: Arc::new(Mutex::new(None)),
+            lifecycle,
         };
 
         assert!(handle.is_running().await);
 
         *running.lock().await = false;
         assert!(!handle.is_running().await);
+    }
+
+    /// A kill already waiting in `Starting` must consume the subsequently
+    /// published shutdown handle and observe final status/statistics.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_kill_synchronizes_with_shutdown_handle_publication() {
+        use std::io::Write as _;
+        use std::task::Poll;
+
+        let log_path = unique_terminal_executor_test_log("terminal-kill-startup-race");
+        let _log_guard = TerminalExecutorRegressionLog::new(log_path.clone());
+        let mut log = std::fs::File::create(&log_path).unwrap_or_else(|error| {
+            panic!("create startup-race log {}: {error}", log_path.display())
+        });
+        writeln!(log, "phase=setup").expect("write startup-race setup log");
+
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let output_buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let recorder_config =
+                    ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+                        command: "sleep".to_string(),
+                        args: vec!["30".to_string()],
+                        output_buffer: Some(Arc::clone(&output_buffer)),
+                        session_socket_grace_period_ms: 0,
+                        ..Default::default()
+                    };
+                let mut recorder =
+                    ah_recorder::passthrough_recorder::PassthroughRecorder::start(recorder_config)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "start delayed-publication recorder: {error:#}; log={}",
+                                terminal_executor_log_hint(&log_path)
+                            )
+                        });
+                let shutdown = recorder.shutdown_handle();
+
+                let running = Arc::new(Mutex::new(true));
+                let exit_status = Arc::new(Mutex::new(None));
+                let output_stats = Arc::new(Mutex::new(None));
+                let (lifecycle_tx, lifecycle) = watch::channel(TerminalLifecycle::Starting);
+                let terminal_id = "startup-race-terminal".to_string();
+                let handle = TerminalHandle {
+                    execution_id: terminal_id.clone(),
+                    session_socket_path: PathBuf::new(),
+                    command: "sleep 30".to_string(),
+                    cwd: None,
+                    running: Arc::clone(&running),
+                    exit_status: Arc::clone(&exit_status),
+                    output_stats: Arc::clone(&output_stats),
+                    output_buffer,
+                    lifecycle,
+                };
+                let mut executor = TerminalCommandExecutor::new(TerminalExecConfig::default());
+                executor.active_terminals.lock().await.insert(terminal_id.clone(), handle);
+
+                let mut kill = Box::pin(executor.kill(&terminal_id));
+                assert!(
+                    matches!(futures::poll!(kill.as_mut()), Poll::Pending),
+                    "kill must wait while recorder lifecycle is Starting; log={}",
+                    terminal_executor_log_hint(&log_path)
+                );
+                writeln!(log, "phase=kill-waiting-in-starting")
+                    .expect("write startup-race pending log");
+
+                let lifecycle_complete = lifecycle_tx.clone();
+                let running_complete = Arc::clone(&running);
+                let exit_status_complete = Arc::clone(&exit_status);
+                let output_stats_complete = Arc::clone(&output_stats);
+                let recorder_task = tokio::task::spawn_local(async move {
+                    match recorder.run().await {
+                        Ok(result) => {
+                            let status = result.exit_status;
+                            *exit_status_complete.lock().await = Some(status);
+                            *output_stats_complete.lock().await = Some(OutputStats {
+                                stdout_bytes: result.stats.total_output_bytes,
+                                stderr_bytes: 0,
+                                total_lines: result.stats.total_lines,
+                                estimated_tokens: None,
+                            });
+                            *running_complete.lock().await = false;
+                            lifecycle_complete.send_replace(TerminalLifecycle::Finished(status));
+                        }
+                        Err(error) => {
+                            *running_complete.lock().await = false;
+                            lifecycle_complete.send_replace(TerminalLifecycle::Failed(
+                                Arc::<str>::from(error.to_string()),
+                            ));
+                        }
+                    }
+                });
+
+                lifecycle_tx.send_replace(TerminalLifecycle::Running(shutdown));
+                let result = kill.await.unwrap_or_else(|error| {
+                    panic!(
+                        "kill after shutdown publication failed: {error:#}; log={}",
+                        terminal_executor_log_hint(&log_path)
+                    )
+                });
+                recorder_task.await.expect("delayed-publication recorder task");
+                writeln!(
+                    log,
+                    "phase=complete result={result:?} status={:?} stats={:?}",
+                    executor.get_exit_status(&terminal_id).await,
+                    executor.get_output_stats(&terminal_id).await
+                )
+                .expect("write startup-race completion log");
+                log.flush().expect("flush startup-race log");
+                let log_hint = terminal_executor_log_hint(&log_path);
+
+                assert!(!executor.is_running(&terminal_id).await, "log={log_hint}");
+                assert_eq!(
+                    executor.get_exit_status(&terminal_id).await,
+                    Some(result),
+                    "log={log_hint}"
+                );
+                assert!(
+                    executor.get_output_stats(&terminal_id).await.is_some(),
+                    "final statistics must precede completion publication; log={log_hint}"
+                );
+                executor.release(&terminal_id).await;
+            })
+            .await;
     }
 
     /// Verifies exit code 0 captured correctly.
@@ -1267,6 +1494,119 @@ mod tests {
         // Cleanup
         executor.release(&execution_id).await;
         let _ = fs::remove_dir_all(&session_socket_dir);
+    }
+
+    /// A kill requested immediately after startup must not return until the
+    /// retained terminal exposes final status. Repeated and post-exit kills are
+    /// idempotent, while an unknown id is an explicit error.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_kill_confirms_completion_and_keeps_terminal_state() {
+        use std::io::Write as _;
+
+        let log_path = unique_terminal_executor_test_log("terminal-kill-completion");
+        let _log_guard = TerminalExecutorRegressionLog::new(log_path.clone());
+        let mut log = std::fs::File::create(&log_path)
+            .unwrap_or_else(|error| panic!("create test log {}: {error}", log_path.display()));
+        let temp_dir = test_socket_tempdir();
+        let config = TerminalExecConfig {
+            session_socket_dir: temp_dir.path().to_path_buf(),
+            session_socket_grace_period: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let mut executor = TerminalCommandExecutor::new(config);
+
+        let (execution_id, _) = executor
+            .create_terminal("sleep", &["30".to_string()], None, &[])
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "start terminal: {error}; log={}",
+                    terminal_executor_log_hint(&log_path)
+                )
+            });
+        assert!(
+            executor.is_running(&execution_id).await,
+            "fixture command must be running before the first kill; log={}",
+            terminal_executor_log_hint(&log_path)
+        );
+        let first = executor.kill(&execution_id).await.unwrap_or_else(|error| {
+            panic!(
+                "kill running terminal: {error}; log={}",
+                terminal_executor_log_hint(&log_path)
+            )
+        });
+        writeln!(
+            log,
+            "first={first:?} running={} active={} status={:?}",
+            executor.is_running(&execution_id).await,
+            executor.active_count().await,
+            executor.get_exit_status(&execution_id).await
+        )
+        .expect("write first kill diagnostics");
+        log.flush().expect("flush first kill diagnostics");
+        let log_hint = terminal_executor_log_hint(&log_path);
+        assert!(
+            !executor.is_running(&execution_id).await,
+            "successful kill must publish completion before returning; log={log_hint}"
+        );
+        assert_eq!(
+            executor.get_exit_status(&execution_id).await,
+            Some(first),
+            "successful kill must publish its retained exit status; log={log_hint}"
+        );
+        assert_eq!(
+            executor.active_count().await,
+            1,
+            "kill must keep the TerminalId registered; log={log_hint}"
+        );
+
+        let repeated = executor
+            .kill(&execution_id)
+            .await
+            .unwrap_or_else(|error| panic!("repeat terminal kill: {error}; log={log_hint}"));
+        writeln!(log, "repeated={repeated:?}").expect("write repeated kill diagnostics");
+        log.flush().expect("flush repeated kill diagnostics");
+        let log_hint = terminal_executor_log_hint(&log_path);
+        assert_eq!(repeated, first, "log={log_hint}");
+
+        let (exited_id, _) = executor
+            .create_terminal("sh", &["-c".to_string(), "exit 23".to_string()], None, &[])
+            .await
+            .unwrap_or_else(|error| panic!("start short terminal: {error}; log={log_hint}"));
+        let natural_status = executor
+            .get_terminal(&exited_id)
+            .await
+            .expect("short terminal remains registered")
+            .wait_for_completion()
+            .await
+            .unwrap_or_else(|error| panic!("wait for short terminal: {error}; log={log_hint}"));
+        let after_exit = executor
+            .kill(&exited_id)
+            .await
+            .unwrap_or_else(|error| panic!("kill exited terminal: {error}; log={log_hint}"));
+        writeln!(log, "natural={natural_status:?} after_exit={after_exit:?}")
+            .expect("write natural exit diagnostics");
+        log.flush().expect("flush natural exit diagnostics");
+        let log_hint = terminal_executor_log_hint(&log_path);
+        assert_eq!(natural_status.code, Some(23), "log={log_hint}");
+        assert_eq!(after_exit, natural_status, "log={log_hint}");
+
+        let missing_error = executor
+            .kill("missing-terminal")
+            .await
+            .expect_err("unknown terminal kill must fail");
+        writeln!(log, "missing_error={missing_error:#}")
+            .expect("write missing-terminal diagnostics");
+        log.flush().expect("flush missing-terminal diagnostics");
+        let log_hint = terminal_executor_log_hint(&log_path);
+        assert!(
+            missing_error.to_string().contains("does not exist"),
+            "unknown terminal error must be actionable: {missing_error:#}; log={log_hint}"
+        );
+
+        executor.release(&execution_id).await;
+        executor.release(&exited_id).await;
     }
 
     // Note: Full integration tests for TerminalCommandExecutor with actual

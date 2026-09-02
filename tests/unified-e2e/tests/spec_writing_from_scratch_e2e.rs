@@ -79,10 +79,11 @@
 //! a convenience.
 
 use loop_modes_e2e::proxy::LlmProxy;
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -96,17 +97,19 @@ const AGENT: &str = "claude";
 // Helpers
 // ---------------------------------------------------------------------------
 
-static TEST_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+thread_local! {
+    static TEST_LOG_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
 
 /// Owns the per-test diagnostic log and advertises it only when the test fails.
 ///
-/// This integration binary contains one end-to-end test. Keeping its complete
-/// child-process output in a file prevents a failed real refinement loop from
-/// flooding the test runner while preserving every byte for diagnosis.
+/// Keeping each test's complete diagnostic output in a file prevents a failed
+/// real refinement loop from flooding the test runner while preserving every
+/// byte for diagnosis.
 struct TestLogGuard;
 
 impl TestLogGuard {
-    fn new() -> Self {
+    fn new(test_name: &str) -> Self {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
         let log_dir = repo_root.join("target/test-logs/unified-e2e");
@@ -116,13 +119,17 @@ impl TestLogGuard {
             .expect("system clock predates Unix epoch")
             .as_nanos();
         let path = log_dir.join(format!(
-            "spec-writing-from-scratch-{}-{nonce}.log",
+            "spec-writing-from-scratch-{test_name}-{}-{nonce}.log",
             std::process::id()
         ));
         std::fs::File::create(&path).expect("create unified E2E test log");
-        TEST_LOG_PATH
-            .set(path)
-            .expect("the unified E2E test log may only be initialized once");
+        TEST_LOG_PATH.with(|slot| {
+            let previous = slot.replace(Some(path));
+            assert!(
+                previous.is_none(),
+                "a test thread may only own one unified E2E diagnostic log"
+            );
+        });
         append_test_log(format_args!("unified spec-writing E2E started"));
         Self
     }
@@ -136,21 +143,28 @@ impl Drop for TestLogGuard {
                 eprintln!("{}", test_log_hint());
             }
         }
+        TEST_LOG_PATH.with(|slot| {
+            slot.replace(None);
+        });
     }
 }
 
+fn test_log_path() -> PathBuf {
+    TEST_LOG_PATH.with(|slot| slot.borrow().clone().expect("test log initialized before use"))
+}
+
 fn append_test_log(message: std::fmt::Arguments<'_>) {
-    let path = TEST_LOG_PATH.get().expect("test log initialized before use");
+    let path = test_log_path();
     let mut log = OpenOptions::new()
         .append(true)
-        .open(path)
+        .open(&path)
         .expect("open unified E2E test log for append");
     writeln!(log, "{message}").expect("append unified E2E test log");
 }
 
 fn test_log_hint() -> String {
-    let path = TEST_LOG_PATH.get().expect("test log initialized before use");
-    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    let path = test_log_path();
+    let size = std::fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
     format!("full diagnostic log: {} ({size} bytes)", path.display())
 }
 
@@ -218,6 +232,97 @@ fn scenario_template() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/spec-writing-from-scratch.yaml")
 }
 
+/// Claude refuses to replace an existing file with `Write` until the session
+/// has read it. Keep that real-agent contract explicit in every scripted apply
+/// turn; otherwise the provider can return a success sentence after a rejected
+/// tool call while the production checkpoint code correctly sees no diff.
+#[test]
+fn apply_fixture_reads_each_existing_target_before_writing() {
+    let _test_log = TestLogGuard::new("apply-fixture-read-before-write");
+    append_test_log(format_args!(
+        "scenario template: {}",
+        scenario_template().display()
+    ));
+    let source = std::fs::read_to_string(scenario_template()).expect("read scenario template");
+    let scenario: ah_scenario_format::Scenario =
+        serde_yaml::from_str(&source).expect("parse scenario template");
+
+    let mut apply_writes = 0usize;
+    let mut read_call_ids = HashSet::new();
+    for (index, event) in scenario.timeline.iter().enumerate() {
+        if event.role.as_deref() != Some("apply") {
+            continue;
+        }
+        let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = &event.event else {
+            continue;
+        };
+        apply_writes += 1;
+
+        let preceding = index
+            .checked_sub(1)
+            .and_then(|previous| scenario.timeline.get(previous))
+            .expect("every apply write must have a preceding event");
+        assert_eq!(
+            preceding.role.as_deref(),
+            Some("apply"),
+            "the read immediately before an apply write must belong to the apply session"
+        );
+        let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } =
+            &preceding.event
+        else {
+            panic!("every apply write must be immediately preceded by a real agent tool read");
+        };
+        assert_eq!(
+            agent_tool_use.tool_name, "readFile",
+            "every apply write must be immediately preceded by readFile"
+        );
+        assert_eq!(
+            agent_tool_use.status.as_deref(),
+            Some("ok"),
+            "the scripted read must require a successful real tool result"
+        );
+        assert!(
+            agent_tool_use.result.is_some(),
+            "the scripted read must declare its expected successful result"
+        );
+        let call_id = agent_tool_use
+            .tool_call_id
+            .as_deref()
+            .expect("every apply read must have a stable tool call id");
+        assert!(
+            read_call_ids.insert(call_id),
+            "apply read tool call ids must be unique after YAML alias expansion: {call_id}"
+        );
+        let read_path = agent_tool_use
+            .args
+            .get("path")
+            .and_then(serde_yaml::Value::as_str)
+            .expect("apply readFile path");
+
+        let ah_scenario_format::AgentEditsData::Extended(edits) = agent_edits else {
+            panic!("apply writes must use the extended file-edit form");
+        };
+        assert!(
+            !edits.files.is_empty(),
+            "each scripted apply write must edit at least one file"
+        );
+        for edit in &edits.files {
+            assert_eq!(
+                edit.path, read_path,
+                "the apply session must read the same existing file it writes"
+            );
+        }
+    }
+
+    assert!(
+        apply_writes > 0,
+        "the scenario must exercise a real apply write"
+    );
+    append_test_log(format_args!(
+        "verified {apply_writes} unique successful read-before-write apply turns"
+    ));
+}
+
 /// Resolve the template's `__TARGET_DOC__` for one campaign and write the result
 /// beside that campaign's request log.
 ///
@@ -260,7 +365,7 @@ fn nonce() -> u128 {
 /// Where a campaign's mocked provider writes its request log, beside the test's
 /// own diagnostic log so a failure has both halves of the story in one place.
 fn evidence_dir(label: &str) -> PathBuf {
-    let log = TEST_LOG_PATH.get().expect("test log initialized before use");
+    let log = test_log_path();
     let dir = log.with_extension("").join(label);
     std::fs::create_dir_all(&dir).expect("create the campaign's evidence directory");
     dir
@@ -727,18 +832,40 @@ fn assert_ledger_at_gate(ledger: &Path) {
         "the real ledger must mark the subsystem converged at the gate; {}",
         test_log_hint(),
     );
-    // Real per-round git checkpoints exist for the two dirty rounds (the field
-    // is always emitted; a clean re-review records `none`).
-    let checkpoints = body
+    // Real per-round git checkpoints exist for both dirty rounds, while each
+    // clean re-review explicitly records `none`.
+    let checkpoints: Vec<&str> = body
         .lines()
-        .filter(|l| {
-            l.trim()
-                .strip_prefix(":checkpoint_commit:")
-                .is_some_and(|v| !v.trim().is_empty() && v.trim() != "none")
-        })
-        .count();
+        .filter_map(|line| line.trim().strip_prefix(":checkpoint_commit:").map(str::trim))
+        .collect();
+    assert_eq!(
+        checkpoints.len(),
+        signals.len(),
+        "every recorded round must carry exactly one checkpoint field; {}",
+        test_log_hint(),
+    );
+    let mut dirty_checkpoints = 0usize;
+    for (round_index, (signal, checkpoint)) in signals.iter().zip(checkpoints).enumerate() {
+        if signal.0 == 0 {
+            assert_eq!(
+                checkpoint,
+                "none",
+                "clean round {} must not create a checkpoint commit; {}",
+                round_index + 1,
+                test_log_hint(),
+            );
+        } else {
+            assert!(
+                !checkpoint.is_empty() && checkpoint != "none",
+                "dirty round {} must carry a real git checkpoint commit; {}",
+                round_index + 1,
+                test_log_hint(),
+            );
+            dirty_checkpoints += 1;
+        }
+    }
     assert!(
-        checkpoints >= 2,
+        dirty_checkpoints >= 2,
         "the two dirty rounds must each carry a real git checkpoint commit; {}",
         test_log_hint(),
     );
@@ -747,25 +874,20 @@ fn assert_ledger_at_gate(ledger: &Path) {
 /// Run `ah plan` (non-dry-run) against the given input dirs and return
 /// `(stdout, stderr)`.
 ///
-/// `ah plan` is run with NO agent reachable and NO credential in the
-/// environment, so once the gate clears, provider discovery finds no local agent
-/// and stops with a deterministic "No available providers". That makes the
-/// proceed case unambiguous (gate cleared → planning entered → stops for lack of
-/// a provider) rather than depending on whatever agents the host happens to
-/// have. The gate check runs BEFORE provider discovery regardless, so the
-/// refusal cases are unaffected.
+/// `ah plan` is run with no usable credential or provider endpoint. Provider
+/// discovery may still select installed CLIs and let them fail locally, so the
+/// stable proceed boundary is the planner's start line, emitted after the gate
+/// check and before provider execution. Refusal cases never reach that line.
 ///
 /// This is the one place in the suite that must NOT be handed the mocked
 /// provider: pointing `AH_DEFAULT_LLM_PROVIDER_URL` at it is exactly what makes
-/// discovery treat an agent as usable (`AgentAuthPolicy::ProvidedByProxy`), and
-/// the assertion this call carries is that discovery finds nothing. The fence is
-/// therefore built the other way round — by emptying the environment rather than
-/// by pinning it.
+/// discovery treat an agent as usable (`AgentAuthPolicy::ProvidedByProxy`). The
+/// fence is therefore built the other way round — by emptying credentials and
+/// pinning every provider endpoint to a closed loopback port.
 fn run_plan(ah: &Path, features_dir: &Path, spec_dir: &Path) -> (String, String) {
-    // An empty home, so a developer's real `~/.claude` OAuth credentials cannot
-    // make a provider "available" and mask the proceed-case assertion — and a
-    // dead endpoint for every agent, so an agent that somehow WERE available
-    // still could not reach a real provider.
+    // An empty home keeps a developer's real agent credentials out of the run,
+    // and a dead endpoint for every agent ensures an installed CLI selected by
+    // discovery still cannot reach a real provider.
     //
     // The PATH is left alone, deliberately. The previous form replaced it with
     // `/usr/bin:/bin:/usr/local/bin`, which is one meaningless entry on Windows
@@ -778,10 +900,16 @@ fn run_plan(ah: &Path, features_dir: &Path, spec_dir: &Path) -> (String, String)
     /// An endpoint nothing listens on. A connection is refused immediately, so a
     /// launched agent fails fast rather than reaching anything real.
     const DEAD_ENDPOINT: &str = "http://127.0.0.1:1";
+    let repo_root = features_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("features directory must be <repo>/specs/features");
+    let output_path = repo_root.join("task-management-app-from-scratch.milestones.org");
     append_test_log(format_args!(
-        "\n=== ah plan ===\nfeatures: {}\nspec: {}",
+        "\n=== ah plan ===\nfeatures: {}\nspec: {}\noutput: {}",
         features_dir.display(),
-        spec_dir.display()
+        spec_dir.display(),
+        output_path.display()
     ));
     let output = std::process::Command::new(ah)
         .arg("plan")
@@ -789,10 +917,12 @@ fn run_plan(ah: &Path, features_dir: &Path, spec_dir: &Path) -> (String, String)
         .arg(features_dir)
         .arg("--from-spec")
         .arg(spec_dir)
-        // Force local-agent selection so the only non-gate reason to fail is
-        // "no providers" — never a browser-login network path.
+        .arg("--output")
+        .arg(&output_path)
+        // Force local-agent selection, never a browser-login network path.
         .arg("--only-agents")
         .arg("Build a task management app from scratch")
+        .current_dir(repo_root)
         .env("HOME", clean_home.path())
         // `HOME` alone does not move an agent's home on Windows, and this suite
         // now runs there.
@@ -812,16 +942,14 @@ fn run_plan(ah: &Path, features_dir: &Path, spec_dir: &Path) -> (String, String)
         .env_remove("OPENAI_API_KEY")
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
-        // …and no injected provider, because configuring one is precisely what
-        // makes discovery treat an agent as usable without local credentials
-        // (`AgentAuthPolicy::ProvidedByProxy`) — the opposite of what this call
-        // asserts.
+        // …and no injected provider, because configuring one makes discovery
+        // treat an agent as authenticated without local credentials
+        // (`AgentAuthPolicy::ProvidedByProxy`).
         .env_remove("AH_DEFAULT_LLM_PROVIDER_URL")
         .env_remove("AH_DEFAULT_LLM_PROVIDER_MODEL")
-        // Each agent's own base URL points at a closed port. Discovery is
-        // expected to find nothing, so nothing should be launched — this is the
-        // backstop for the case where it finds something anyway, which must fail
-        // rather than reach a real provider.
+        // Each agent's own base URL points at a closed port. Discovery may select
+        // an installed CLI; if it does, execution fails locally rather than
+        // reaching a real provider.
         .env("ANTHROPIC_BASE_URL", DEAD_ENDPOINT)
         .env("OPENAI_BASE_URL", DEAD_ENDPOINT)
         .env("OPENAI_API_BASE", DEAD_ENDPOINT)
@@ -989,8 +1117,8 @@ fn assert_real_binary_drives_loops_to_gate_then_plan_proceeds(ah: &Path) {
     assert_ledger_at_gate(&spec_ledger);
 
     // Both real ledgers now show passed → the REAL `ah plan` gate must PROCEED.
-    // It enters planning and (no real LLM configured) stops at provider
-    // discovery — that "No available providers" outcome proves the gate cleared.
+    // Assert the planner's own post-gate start message and its temp-repo output,
+    // rather than incidental wording from provider discovery or execution.
     let (out, err) = run_plan(ah, &features_dir, &spec_dir);
     let combined = format!("{out}{err}");
     assert!(
@@ -998,10 +1126,12 @@ fn assert_real_binary_drives_loops_to_gate_then_plan_proceeds(ah: &Path) {
         "with BOTH real ledgers passed, ah plan must NOT refuse the gate; {}",
         test_log_hint(),
     );
+    let output_path = repo.join("task-management-app-from-scratch.milestones.org");
+    let planner_start = format!("Planning 5 milestone(s) into {}", output_path.display());
     assert!(
-        combined.contains("No available providers"),
-        "with the gate cleared off the real passed ledgers, ah plan enters planning \
-         and (no LLM configured) stops at provider discovery; {}",
+        out.lines().any(|line| line == planner_start),
+        "with the gate cleared off the real passed ledgers, ah plan must enter planning for the \
+         temp-repo output; {}",
         test_log_hint(),
     );
 }
@@ -1042,7 +1172,7 @@ fn git(cwd: &Path, args: &[&str]) -> bool {
 
 #[tokio::test]
 async fn e2e_from_scratch_chains_discover_refine_new_refine_plan() {
-    let _test_log = TestLogGuard::new();
+    let _test_log = TestLogGuard::new("from-scratch-chain");
     // The `ah` binary, the `llm-api-proxy` that serves the mocked provider, and
     // the real `claude` CLI. Each campaign starts its own provider below.
     let ah = require_host!();
@@ -1134,7 +1264,7 @@ async fn e2e_from_scratch_chains_discover_refine_new_refine_plan() {
 /// and the real durable writer all run.
 #[tokio::test]
 async fn e2e_plan_refine_drives_the_shared_engine_to_its_coherence_gate() {
-    let _test_log = TestLogGuard::new();
+    let _test_log = TestLogGuard::new("plan-refine");
     let ah = require_host!();
 
     let ws = TempDir::new().unwrap();

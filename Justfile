@@ -594,15 +594,16 @@ telegram-bot-stats:
 # that hole.
 
 # `Cargo.lock` must satisfy `--locked` or nothing in the workspace builds
-# `--locked` at all. This has silently broken at HEAD five times, always via a
-# `detours-rs` -> `cc` edge the pinned revision does not declare and that cargo
-# therefore cannot produce — it is carried in by merges and rebases from the one
-# commit that added it by hand. Cargo's own error names neither the package nor
-# the edge, which is why it was misdiagnosed and re-introduced repeatedly; the
-# script re-resolves and prints the exact drift.
+# `--locked` at all. The recurring `detours-rs` -> `cc` edge is absent from the
+# immutable pinned manifest: it began as a hand edit and was propagated through
+# later merges and hand edits, not by target-specific Cargo resolution. Cargo's
+# own error names neither the package nor the edge, which is why the defect was
+# repeatedly misdiagnosed. The script checks the complete graph and then every
+# production target filter, re-resolving and printing exact drift on failure.
 #
-# Reads no network and builds nothing. Runs as a `check` prerequisite and as a
-# prek hook (`cargo-lock-is-locked`), so CI refuses the merge either way.
+# Builds nothing. Runs as a `check` prerequisite and in both the Nix and Windows
+# prek configurations (`cargo-lock-is-locked`), so CI refuses the merge either
+# way.
 
 # Assert every workspace lockfile satisfies `cargo metadata --locked`
 check-cargo-lock:
@@ -3350,6 +3351,22 @@ test-webui-embedded-assets-release: webui-build-csr
 # Validate the explicit, WebUI-only Cloudflare Pages production dispatch.
 test-production-webui-deploy-workflow:
     @"{{root-dir}}/tests/production-webui-deploy-workflow-test"
+
+# Validate least-privilege Attic reads and the two explicit Nix CI publishers.
+test-attic-workflow-contract:
+    @"{{root-dir}}/tests/attic-workflow-contract-test"
+
+# Validate current executable flake outputs and fail-closed installer evaluation.
+test-nix-flake-output-contract:
+    @"{{root-dir}}/tests/nix-flake-output-contract-test"
+
+# Validate the shared crates.io CDN policy without evaluating the private root flake.
+test-cargo-registry-contract:
+    @"{{root-dir}}/tests/cargo-registry-contract-test"
+
+# Validate milestone hooks against relocated and default Cargo target directories.
+test-milestone-hook-target-contract:
+    @"{{root-dir}}/tests/milestone-hook-target-contract-test"
 
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,

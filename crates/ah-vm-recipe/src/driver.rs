@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_vm::{
-    ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
-    VmId, VmImageSize, VmInfo, VmMount, VmMountMode, VmOrchestrator, parse_vm_owned_cleanup_marker,
-    vm_cleanup_watchdog_completion_marker, vm_cleanup_watchdog_retain_marker,
-    vm_owned_cleanup_marker,
+    BootstrapCarrierPolicy, ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE,
+    VmCreateOptions, VmError, VmId, VmImageSize, VmInfo, VmMount, VmMountMode, VmOrchestrator,
+    parse_vm_owned_cleanup_marker, vm_cleanup_watchdog_completion_marker,
+    vm_cleanup_watchdog_retain_marker, vm_owned_cleanup_marker,
 };
 use anyhow::Context as _;
 
@@ -40,6 +40,7 @@ use crate::expr::{Context as ExprContext, Expr};
 use crate::git_seed::{
     Layer3SourcePlan, capture_layer3_source_plan, materialize_layer3_dependency_context_from_plan,
 };
+use crate::host_file::resolve_host_file_source;
 use crate::schema::{BaseFlavor, BaseKind, Layer3Source, Recipe, Stage, StageShare};
 
 const LAYER3_DEPENDENCY_GUEST_CONTEXT: &str = "/tmp/ah-layer3-dependency-context";
@@ -854,7 +855,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         // 5. Clone + boot the build VM.
         let vm_id = self
             .orch
-            .create_vm(&create_opts)
+            .create_vm_with_bootstrap_carrier_policy(
+                &create_opts,
+                recipe.base.bootstrap_carrier_policy,
+            )
             .map_err(|e| anyhow::anyhow!("create_vm: {e}"))?;
         // Arm in-process VM cleanup immediately after creation. In particular,
         // a start failure must not strand either the VM or its mounted host
@@ -989,33 +993,24 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             }
 
             for hf in &stage.host_files {
-                let src = match resolve_stage_host_file_source(&hf.source, &recipe_root) {
-                    Some(p) => p,
-                    None => {
-                        if hf.optional {
-                            // Operator chose not to set up the env var
-                            // that drives this host_file's source path
-                            // (e.g. the Apple codesign .p12 on a
-                            // contributor machine with no Apple Dev
-                            // account). Skip silently so the recipe
-                            // still runs without dropping the blob.
-                            continue;
-                        }
-                        return Err(anyhow::anyhow!(
-                            "stage '{}': host_file source '{}' has unresolved ${{VAR}} substitution",
-                            stage.name,
-                            hf.source
-                        ));
-                    }
-                };
-                if hf.optional && !src.exists() {
-                    // Optional + resolvable but the file doesn't exist —
-                    // same "operator chose not to set this up" path.
+                let Some(src) = resolve_host_file_source(&hf.source, &recipe_root, hf.optional)
+                    .with_context(|| {
+                        format!(
+                            "stage '{}': resolve host_file source '{}'",
+                            stage.name, hf.source
+                        )
+                    })?
+                else {
                     continue;
-                }
-                self.orch
-                    .copy_to_vm(&vm_id, &src, &hf.dest)
-                    .map_err(|e| anyhow::anyhow!("stage '{}': scp host_file: {e}", stage.name))?;
+                };
+                self.orch.copy_to_vm(&vm_id, &src, &hf.dest).map_err(|e| {
+                    anyhow::anyhow!(
+                        "stage '{}': copy host_file '{}' to '{}': {e}",
+                        stage.name,
+                        src.display(),
+                        hf.dest
+                    )
+                })?;
                 let _ = self.orch.exec(
                     &vm_id,
                     &["chmod", hf.mode.as_str(), hf.dest.as_str()],
@@ -2263,15 +2258,6 @@ fn resolve_env_path(src: &str) -> Option<PathBuf> {
     Some(PathBuf::from(out))
 }
 
-fn resolve_stage_host_file_source(src: &str, recipe_root: &Path) -> Option<PathBuf> {
-    let path = resolve_env_path(src)?;
-    if path.is_relative() {
-        Some(recipe_root.join(path))
-    } else {
-        Some(path)
-    }
-}
-
 fn build_cleanup_token() -> anyhow::Result<String> {
     use rand_core::{OsRng, RngCore};
 
@@ -2527,6 +2513,7 @@ pub struct MockOrchestrator {
     stage_exec_timeout_secs: Mutex<Vec<Option<u64>>>,
     image_capture_hygiene_users: Mutex<Vec<String>>,
     materialized_mounts_at_create: Mutex<Vec<(PathBuf, bool, bool, bool)>>,
+    bootstrap_carrier_policies: Mutex<Vec<BootstrapCarrierPolicy>>,
     create_vm_delay: Mutex<Option<Duration>>,
     transient_missing_vms: Mutex<BTreeSet<VmId>>,
     finalize_as_image_available: Mutex<bool>,
@@ -2551,6 +2538,7 @@ impl MockOrchestrator {
             stage_exec_timeout_secs: Mutex::new(Vec::new()),
             image_capture_hygiene_users: Mutex::new(Vec::new()),
             materialized_mounts_at_create: Mutex::new(Vec::new()),
+            bootstrap_carrier_policies: Mutex::new(Vec::new()),
             create_vm_delay: Mutex::new(None),
             transient_missing_vms: Mutex::new(BTreeSet::new()),
             finalize_as_image_available: Mutex::new(true),
@@ -2587,6 +2575,11 @@ impl MockOrchestrator {
         *self.create_vm_delay.lock().unwrap() = Some(delay);
     }
 
+    /// Return bootstrap-carrier policies selected for VM creation.
+    pub fn bootstrap_carrier_policies(&self) -> Vec<BootstrapCarrierPolicy> {
+        self.bootstrap_carrier_policies.lock().unwrap().clone()
+    }
+
     /// Make the next provider lookup for `vm` report `NotFound`, then resume
     /// normal visibility. This exercises reconciliation's final absence probe.
     pub fn report_vm_missing_once(&self, vm: &VmId) {
@@ -2603,6 +2596,23 @@ impl MockOrchestrator {
         let mut out: Vec<String> = self.inner.calls().into_iter().map(|c| c.method).collect();
         out.extend(self.extra_calls.lock().unwrap().iter().cloned());
         out
+    }
+
+    /// Return host and guest paths from all `copy_to_vm` calls.
+    ///
+    /// This is a deterministic test-observation surface for consumers that
+    /// need to verify recipe host-file lowering through the public driver.
+    pub fn copied_host_files(&self) -> Vec<(PathBuf, String)> {
+        self.inner
+            .calls_for("copy_to_vm")
+            .into_iter()
+            .filter_map(|call| {
+                Some((
+                    PathBuf::from(call.args.get(1)?),
+                    call.args.get(2)?.to_string(),
+                ))
+            })
+            .collect()
     }
 
     /// Ordered call sequence in event order across both the inner mock and the
@@ -2653,6 +2663,14 @@ impl VmOrchestrator for MockOrchestrator {
                 )
             }));
         self.inner.create_vm(opts)
+    }
+    fn create_vm_with_bootstrap_carrier_policy(
+        &self,
+        opts: &VmCreateOptions,
+        policy: BootstrapCarrierPolicy,
+    ) -> Result<VmId, VmError> {
+        self.bootstrap_carrier_policies.lock().unwrap().push(policy);
+        self.create_vm(opts)
     }
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
         self.inner.start_vm(vm)
@@ -4250,6 +4268,63 @@ tags = ["latest"]
             "recipe [base].disk_gb must reach VmCreateOptions: {:?}",
             create.args
         );
+    }
+
+    #[test]
+    fn driver_requires_bootstrap_carriers_unless_recipe_explicitly_selects_local_build_mode() {
+        run_logged_driver_test("bootstrap-carrier-policy", |log| {
+            let root = tempfile::tempdir()?;
+            let mock = Arc::new(MockOrchestrator::new());
+
+            for (name, policy_line) in [
+                ("strict", ""),
+                (
+                    "local-build",
+                    "bootstrap_carrier_policy = \"allow-missing-for-local-image-build\"",
+                ),
+            ] {
+                let recipe_toml = format!(
+                    r#"
+[recipe]
+name = "{name}"
+description = "bootstrap policy wiring"
+output_image_pattern = "ah-{{family}}-{{project}}-{{tag}}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+{policy_line}
+
+[output]
+tags = ["{name}"]
+"#
+                );
+                let recipe = Recipe::from_str(&recipe_toml)?;
+                let work_dir = tempfile::tempdir()?;
+                let cache_dir = tempfile::tempdir()?;
+                let driver = RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                    .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf())?);
+                driver.build(
+                    &recipe,
+                    recipe_toml.as_bytes(),
+                    root.path().to_path_buf(),
+                    BuildOptions::default(),
+                    "sha256:test-ah",
+                )?;
+            }
+
+            let observed = mock.bootstrap_carrier_policies();
+            writeln!(log, "observed policies: {observed:?}")?;
+            assert_eq!(
+                observed,
+                vec![
+                    BootstrapCarrierPolicy::Required,
+                    BootstrapCarrierPolicy::AllowMissingForLocalImageBuild,
+                ],
+                "default recipe VM creation must stay production-strict and only an explicit local image-build recipe may tolerate an absent carrier"
+            );
+            Ok(())
+        });
     }
 
     #[test]

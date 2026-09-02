@@ -55,18 +55,30 @@ ah_starting_point_reset_submodules_to_gitlinks() {
   echo ">>> baseline: resetting submodules to superproject gitlinks" >&2
   git submodule init 2>&1 | tail -10 || true
 
-  local entries
-  entries="$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' || true)"
-  if [[ -z "$entries" ]]; then
+  local entries_file status
+  entries_file="$(mktemp "${TMPDIR:-/tmp}/ah-starting-point-submodules.XXXXXX")"
+  if git config -z -f .gitmodules --get-regexp '^submodule\..*\.path$' >"$entries_file"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ "$status" != "0" ]]; then
+    rm -f "$entries_file"
+    if [[ "$status" == "1" ]]; then
+      return 0
+    fi
+    return "$status"
+  fi
+  if [[ ! -s "$entries_file" ]]; then
+    rm -f "$entries_file"
     return 0
   fi
 
   local failed=0
-  local entry key path target
-  while IFS= read -r entry; do
+  local entry path target
+  while IFS= read -r -d '' entry; do
     [[ -n "$entry" ]] || continue
-    key="${entry%%[[:space:]]*}"
-    path="${entry#*[[:space:]]}"
+    path="${entry#*$'\n'}"
     target="$(git rev-parse "HEAD:$path" 2>/dev/null || true)"
     if [[ -z "$target" ]]; then
       echo "WARN: unable to resolve gitlink for submodule '$path'" >&2
@@ -91,7 +103,8 @@ ah_starting_point_reset_submodules_to_gitlinks() {
         failed=1
       fi
     fi
-  done <<<"$entries"
+  done <"$entries_file"
+  rm -f "$entries_file"
 
   return "$failed"
 }
@@ -198,6 +211,88 @@ ah_starting_point_apply_submodule_bundles() {
   done <"$BUNDLE_MANIFEST"
 }
 
+ah_starting_point_force_refresh_tracked_checkouts() {
+  echo ">>> baseline: forcing tracked checkout refresh" >&2
+  git checkout-index --all --force 2>&1 | tail -5
+
+  if [[ -f .gitmodules ]]; then
+    git submodule foreach --quiet --recursive 'git checkout-index --all --force' 2>&1 | tail -10
+  fi
+}
+
+ah_starting_point_require_git_checkout() {
+  if ! command -v git >/dev/null 2>&1; then
+    echo "FAIL: starting-point materialization requires git on PATH" >&2
+    return 1
+  fi
+
+  ah_project_mark_git_source_safe "$PROJECT_ROOT" || return 1
+  if ! git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "FAIL: starting-point materialization requires a usable git checkout at '$PROJECT_ROOT'" >&2
+    return 1
+  fi
+}
+
+ah_starting_point_require_pristine_repo() {
+  local repo="$1"
+  local label="$2"
+  local ignore_submodules_mode="${3:-none}"
+  local status status_code
+
+  ah_project_mark_git_source_safe "$repo" || return $?
+  if status="$(git -C "$repo" status --short --untracked-files=no --ignore-submodules="$ignore_submodules_mode" 2>&1)"; then
+    status_code=0
+  else
+    status_code=$?
+  fi
+  if [[ "$status_code" != "0" ]]; then
+    echo "FAIL: unable to determine tracked-source cleanliness in $label" >&2
+    printf '%s\n' "$status" >&2
+    return "$status_code"
+  fi
+  if [[ -z "$status" ]]; then
+    return 0
+  fi
+
+  echo "FAIL: clean starting-point materialization left tracked source dirty in $label" >&2
+  printf '%s\n' "$status" >&2
+  return 1
+}
+
+ah_starting_point_require_clean_tracked_source() {
+  local submodule_cleanliness_check
+
+  echo ">>> [SC11 starting-point] tracked source cleanliness check" >&2
+  ah_starting_point_require_git_checkout || return 1
+  ah_starting_point_require_pristine_repo "$PROJECT_ROOT" "superproject" "dirty" || return $?
+
+  if [[ ! -f .gitmodules ]]; then
+    return 0
+  fi
+
+  submodule_cleanliness_check="$(
+    cat <<'EOF'
+git config --global --add safe.directory "$(pwd -P)" >/dev/null 2>&1 || true
+if status="$(git status --short --untracked-files=no --ignore-submodules=none 2>&1)"; then
+  status_code=0
+else
+  status_code=$?
+fi
+if [ "$status_code" != "0" ]; then
+  echo "FAIL: unable to determine tracked-source cleanliness in submodule '$displaypath'" >&2
+  printf "%s\n" "$status" >&2
+  exit "$status_code"
+fi
+if [ -n "$status" ]; then
+  echo "FAIL: clean starting-point materialization left tracked source dirty in submodule '$displaypath'" >&2
+  printf "%s\n" "$status" >&2
+  exit 1
+fi
+EOF
+  )"
+  git submodule foreach --quiet --recursive "$submodule_cleanliness_check"
+}
+
 ah_starting_point_materialize_vcs_baseline() {
   if [[ -d .git || -f .git ]]; then
     ah_starting_point_fetch_superproject
@@ -205,8 +300,10 @@ ah_starting_point_materialize_vcs_baseline() {
     ah_starting_point_reset_submodules_to_gitlinks
     git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
     git clean -fdx -e target/ -e node_modules/ -e .direnv/ 2>&1 | tail -3 || true
+    ah_starting_point_force_refresh_tracked_checkouts
   else
-    echo "WARN: no .git at $PROJECT_ROOT; VCS baseline materialization is a no-op" >&2
+    echo "FAIL: starting-point materialization requires a usable git checkout at '$PROJECT_ROOT'" >&2
+    return 1
   fi
 }
 
@@ -229,6 +326,7 @@ if [[ ! -r "$COMMON" ]]; then
 fi
 # shellcheck source=scripts/dev-vm/stages/agent-harbor-project-common.sh
 source "$COMMON"
+ah_starting_point_require_git_checkout
 
 # 1. Update the in-container worktree per the mode.
 case "$MODE" in
@@ -263,7 +361,7 @@ ERR
   fi
   echo ">>> dirty mode: using pre-applied ah-workspace-delta state" >&2
   if [[ -d .git || -f .git ]]; then
-    git status --short >&2 || true
+    git status --short >&2
   fi
   ;;
 *)
@@ -311,6 +409,9 @@ if [[ -f flake.nix ]]; then
   ah_project_install_cached_devshell "$PROJECT_ROOT"
   ah_project_verify_cached_devshell_agent_clis
 fi
+if [[ "$MODE" == "clean" ]]; then
+  ah_starting_point_require_clean_tracked_source
+fi
 
-CURRENT_SHA="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+CURRENT_SHA="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD)"
 echo "==> [SC11 starting-point] ready at $CURRENT_SHA (mode=$MODE)" >&2

@@ -886,6 +886,10 @@ mod tests {
 
         let create_calls = mock.calls_for("create_vm");
         assert_eq!(create_calls.len(), 1, "one VM should be created");
+        assert!(
+            mock.calls_for("create_vm_with_bootstrap_carrier_policy").is_empty(),
+            "production task sessions must use strict create_vm with a supplied carrier, never the local image-build exception"
+        );
         let create_args = &create_calls[0].args;
         assert!(
             create_args.iter().any(|arg| arg == &format!("image={image}")),

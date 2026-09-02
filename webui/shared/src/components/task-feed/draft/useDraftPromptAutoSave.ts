@@ -4,7 +4,7 @@
  */
 
 import type { Accessor } from 'solid-js';
-import { createEffect, createSignal, onCleanup } from 'solid-js';
+import { createEffect, createSignal, onCleanup, untrack } from 'solid-js';
 import { Effect } from 'effect';
 
 import type { Clock, TimeoutHandle } from '../../../services/clock.js';
@@ -92,9 +92,22 @@ export const useDraftPromptAutoSave = (
 
   createEffect(() => {
     const incoming = options.initialPrompt();
-    setPrompt(incoming);
-    setLastSavedPrompt(incoming);
-    setSaveStatus('saved');
+
+    // Server refreshes can replace the backing DraftTask while an edit is still
+    // local. Reconcile only from a clean state so a stale response cannot erase
+    // the dirty value or cancel its pending/in-flight save. `untrack` is
+    // intentional: an ignored publication must not be replayed merely because
+    // the local save later transitions back to `saved`; a subsequent upstream
+    // publication will run this effect again and reconcile normally.
+    untrack(() => {
+      if (saveStatus() !== 'saved') {
+        return;
+      }
+
+      setPrompt(incoming);
+      setLastSavedPrompt(incoming);
+      setSaveStatus('saved');
+    });
   });
 
   onCleanup(() => {

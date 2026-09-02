@@ -21,18 +21,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ah_domain_types::starting_point::{
-    ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifactKind,
+    ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
+    StartingPointArtifactIdentityInput, StartingPointArtifactKind,
     StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
 };
 use ah_local_db::{
-    Database, RecordLayer3ProjectImageArtifactParams,
-    RecordLayer4BranchStartingPointArtifactParams, StartingPointRecord, StartingPointStore,
-    TenantContext,
+    Database, MAX_PERSISTED_RECIPE_TOML_BYTES, PersistedStartingPointBacking,
+    RecordLayer3ProjectImageArtifactParams, RecordLayer4BranchStartingPointArtifactParams,
+    StartingPointRecord, StartingPointStore, TenantContext,
 };
 use ah_vm::{VmError, VmOrchestrator};
 use ah_vm_recipe::{
@@ -58,8 +60,10 @@ const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
 const VM_IMAGE_STORE_RESIDUE_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
-const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
+pub(crate) const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
 const LOCAL_VM_TARGET_SSH_USER_METADATA_KEY: &str = "targetSshUser";
+const RECIPE_TOML_METADATA_KEY: &str = "recipe_toml";
+const MAX_INSPECT_SELECTOR_BYTES: usize = 16 * 1024;
 
 // ---------------------------------------------------------------------------
 // Args
@@ -202,12 +206,12 @@ pub struct VmInspectArgs {
     /// The image to inspect.
     pub image: String,
 
-    /// Print only the recipe TOML embedded in the image.
-    #[arg(long)]
+    /// Print only the recipe TOML from immutable image provenance.
+    #[arg(long, conflicts_with = "cache_key")]
     pub recipe: bool,
 
-    /// Print only the cache key.
-    #[arg(long)]
+    /// Print only the cache key from immutable image provenance.
+    #[arg(long, conflicts_with = "recipe")]
     pub cache_key: bool,
 }
 
@@ -742,8 +746,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
     // outside an `.ah/` directory we fall back to the recipe's
     // immediate parent.
     let recipe_root = recipe_root_for_path(&recipe_path);
-    let recipe_bytes = std::fs::read(&recipe_path)
-        .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+    let recipe_bytes = read_validated_recipe_bytes(&recipe_path)?;
     let recipe =
         Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
@@ -776,6 +779,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
     let build_duration = build_started.elapsed();
     if let Err(error) = record_layer3_project_image_artifact_from_build(
         &recipe,
+        std::str::from_utf8(&recipe_bytes).expect("recipe bytes were validated as UTF-8"),
         &recipe_root,
         &outcome,
         build_duration,
@@ -883,8 +887,49 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+fn validate_recipe_provenance_size(recipe_bytes: &[u8], recipe_path: &Path) -> Result<()> {
+    if recipe_bytes.len() > MAX_PERSISTED_RECIPE_TOML_BYTES {
+        bail!(
+            "recipe {} is {} bytes; immutable recipe provenance is limited to {} bytes",
+            recipe_path.display(),
+            recipe_bytes.len(),
+            MAX_PERSISTED_RECIPE_TOML_BYTES
+        );
+    }
+    Ok(())
+}
+
+fn read_validated_recipe_bytes(recipe_path: &Path) -> Result<Vec<u8>> {
+    let metadata = std::fs::metadata(recipe_path)
+        .with_context(|| format!("stat recipe {}", recipe_path.display()))?;
+    if !metadata.is_file() {
+        bail!("recipe {} is not a regular file", recipe_path.display());
+    }
+    if metadata.len() > MAX_PERSISTED_RECIPE_TOML_BYTES as u64 {
+        bail!(
+            "recipe {} is {} bytes; immutable recipe provenance is limited to {} bytes",
+            recipe_path.display(),
+            metadata.len(),
+            MAX_PERSISTED_RECIPE_TOML_BYTES
+        );
+    }
+
+    // The file can grow between stat and open. Limit the read to one byte past
+    // the accepted size so a racing writer cannot turn validation into an
+    // unbounded allocation.
+    let file = std::fs::File::open(recipe_path)
+        .with_context(|| format!("open recipe {}", recipe_path.display()))?;
+    let mut recipe_bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_PERSISTED_RECIPE_TOML_BYTES as u64 + 1)
+        .read_to_end(&mut recipe_bytes)
+        .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+    validate_recipe_provenance_size(&recipe_bytes, recipe_path)?;
+    Ok(recipe_bytes)
+}
+
 fn record_layer3_project_image_artifact_from_build(
     recipe: &Recipe,
+    recipe_toml: &str,
     recipe_root: &Path,
     outcome: &BuildOutcome,
     build_duration: Duration,
@@ -919,6 +964,7 @@ fn record_layer3_project_image_artifact_from_build(
         source_ref,
         recipe_cache_key: outcome.cache_key.clone(),
         recipe_name: recipe.recipe.name.clone(),
+        recipe_toml: recipe_toml.to_string(),
         parent_base_image: outcome.base_image.clone(),
         parent_base_image_digest: outcome.base_image_digest.clone(),
         artifact_kind,
@@ -961,7 +1007,7 @@ fn layer3_artifact_recording_enabled() -> bool {
     }
 }
 
-async fn open_starting_point_database() -> Result<Database> {
+pub(crate) async fn open_starting_point_database() -> Result<Database> {
     if let Ok(url) = std::env::var(STARTING_POINT_DB_URL_ENV) {
         return Database::open(&url, &Default::default()).await.with_context(|| {
             format!("open starting-point database from {STARTING_POINT_DB_URL_ENV}")
@@ -1033,24 +1079,23 @@ fn artifact_provider_for_recipe(recipe: &Recipe, backend: &str) -> String {
 fn layer4_provider_metadata(
     recipe: &Recipe,
     artifact_kind: StartingPointArtifactKind,
+    recipe_toml: &str,
 ) -> BTreeMap<String, String> {
-    if artifact_kind != StartingPointArtifactKind::LocalVmImage {
-        return BTreeMap::new();
-    }
-
-    recipe
-        .base
-        .ssh_user
-        .as_deref()
-        .map(str::trim)
-        .filter(|user| !user.is_empty())
-        .map(|user| {
-            BTreeMap::from([(
+    let mut metadata = BTreeMap::from([(
+        RECIPE_TOML_METADATA_KEY.to_string(),
+        recipe_toml.to_string(),
+    )]);
+    if artifact_kind == StartingPointArtifactKind::LocalVmImage {
+        if let Some(user) =
+            recipe.base.ssh_user.as_deref().map(str::trim).filter(|user| !user.is_empty())
+        {
+            metadata.insert(
                 LOCAL_VM_TARGET_SSH_USER_METADATA_KEY.to_string(),
                 user.to_string(),
-            )])
-        })
-        .unwrap_or_default()
+            );
+        }
+    }
+    metadata
 }
 
 fn execution_environment_for_recipe(
@@ -2356,24 +2401,742 @@ pub fn run_vm_promote(
     )
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+struct VmInspectLineageEntry {
+    layer: u8,
+    artifact_identity: String,
+    provider: String,
+    reference: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_source_commit: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct VmInspectCatalogMetadata {
+    catalog_record_id: String,
+    layer: u8,
+    artifact: StartingPointArtifact,
+    recipe_name: Option<String>,
+    recipe_toml: Option<String>,
+    base_lineage: Vec<VmInspectLineageEntry>,
+}
+
+fn active_starting_point_records_blocking() -> Result<Vec<StartingPointRecord>> {
+    let handle = std::thread::Builder::new()
+        .name("ah-vm-inspect-catalog".to_string())
+        .spawn(|| -> Result<Vec<StartingPointRecord>> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build VM inspect catalog runtime")?;
+            runtime.block_on(async {
+                let db = open_starting_point_database().await?;
+                let tenant = TenantContext::default();
+                StartingPointStore::new(db.pool(), &tenant)
+                    .list_all()
+                    .await
+                    .context("list active starting-point artifacts for VM inspection")
+            })
+        })
+        .context("spawn VM inspect catalog thread")?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("VM inspect catalog thread panicked"))?
+}
+
+fn record_mentions_image(record: &StartingPointRecord, image: &str) -> bool {
+    let indexed_reference = record
+        .provider_artifact_ref_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<ProviderNativeArtifactRef>(json).ok())
+        .map(|provider_ref| provider_ref.reference);
+    let storage_reference = serde_json::from_str::<serde_json::Value>(&record.storage_json)
+        .ok()
+        .and_then(|storage| {
+            storage
+                .get("reference")
+                .and_then(|reference| reference.as_str())
+                .map(str::to_string)
+        });
+    let artifact_reference = record
+        .artifact_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointArtifact>(json).ok())
+        .map(|artifact| artifact.provider_native_artifact_ref.reference);
+    indexed_reference.as_deref() == Some(image)
+        || storage_reference.as_deref() == Some(image)
+        || artifact_reference.as_deref() == Some(image)
+}
+
+fn record_mentions_artifact_identity(
+    record: &StartingPointRecord,
+    artifact_identity: &str,
+) -> bool {
+    let storage_identity = serde_json::from_str::<serde_json::Value>(&record.storage_json)
+        .ok()
+        .and_then(|storage| {
+            storage
+                .get("artifact_identity")
+                .and_then(|identity| identity.as_str())
+                .map(str::to_string)
+        });
+    let artifact_identity_from_json = record
+        .artifact_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointArtifact>(json).ok())
+        .map(|artifact| artifact.id.as_str().to_string());
+    record.artifact_identity.as_deref() == Some(artifact_identity)
+        || storage_identity.as_deref() == Some(artifact_identity)
+        || artifact_identity_from_json.as_deref() == Some(artifact_identity)
+}
+
+fn provider_matches_orchestrator(provider: &str, orchestrator: &str) -> bool {
+    provider == orchestrator || (provider == "oci" && orchestrator == "docker")
+}
+
+fn validated_image_artifact(record: &StartingPointRecord) -> Result<(u8, StartingPointArtifact)> {
+    let layer = starting_point_record_layer(record).with_context(|| {
+        format!(
+            "starting-point record {} has no valid image layer",
+            record.id
+        )
+    })?;
+    let backing = record
+        .parse_persisted_backing()
+        .with_context(|| format!("validate starting-point record {}", record.id))?;
+    let PersistedStartingPointBacking::ImageArtifact { artifact } = backing else {
+        bail!("starting-point record {} is not image-backed", record.id);
+    };
+    validate_image_artifact_layer(record, layer, &artifact)?;
+    Ok((layer, *artifact))
+}
+
+fn required_unpadded_metadata<'a>(
+    artifact: &'a StartingPointArtifact,
+    key: &str,
+) -> Result<&'a str> {
+    let value = artifact
+        .provider_native_artifact_ref
+        .metadata
+        .get(key)
+        .with_context(|| format!("artifact {} has no {key:?} metadata", artifact.id))?;
+    validate_inspect_selector(artifact, key, value)?;
+    Ok(value)
+}
+
+fn validate_inspect_selector(
+    artifact: &StartingPointArtifact,
+    field: &str,
+    value: &str,
+) -> Result<()> {
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > MAX_INSPECT_SELECTOR_BYTES
+        || value.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        bail!(
+            "artifact {} has invalid {field:?}: values must be non-empty, unpadded, single-line, and at most {} bytes",
+            artifact.id,
+            MAX_INSPECT_SELECTOR_BYTES
+        );
+    }
+    Ok(())
+}
+
+fn validate_image_artifact_layer(
+    record: &StartingPointRecord,
+    layer: u8,
+    artifact: &StartingPointArtifact,
+) -> Result<()> {
+    for (field, value) in [
+        (
+            "provider",
+            artifact.provider_native_artifact_ref.provider.as_str(),
+        ),
+        (
+            "provider reference",
+            artifact.provider_native_artifact_ref.reference.as_str(),
+        ),
+        (
+            "resolved source commit",
+            artifact.resolved_source_commit.as_str(),
+        ),
+        (
+            "execution environment name",
+            artifact.execution_environment.name.as_str(),
+        ),
+        ("architecture OS", artifact.architecture.os.as_str()),
+        ("architecture", artifact.architecture.arch.as_str()),
+    ] {
+        validate_inspect_selector(artifact, field, value)?;
+    }
+    if let Some(source_ref) = artifact.source_ref.as_deref() {
+        validate_inspect_selector(artifact, "source ref", source_ref)?;
+    }
+    if let Some(variant) = artifact.architecture.variant.as_deref() {
+        validate_inspect_selector(artifact, "architecture variant", variant)?;
+    }
+    if let Some(cache_key) = artifact.recipe_cache_key.as_deref() {
+        validate_inspect_selector(artifact, "recipe cache key", cache_key)?;
+    } else {
+        bail!("image artifact {} has no recipe cache key", artifact.id);
+    }
+
+    let declared_layer = required_unpadded_metadata(artifact, "layer")?;
+    if declared_layer != layer.to_string() {
+        bail!(
+            "starting-point record {} stores Layer-{layer} ownership but artifact {} declares layer {declared_layer:?}",
+            record.id,
+            artifact.id
+        );
+    }
+
+    let expected_kind = match artifact.execution_environment.kind {
+        StartingPointExecutionEnvironmentKind::Devcontainer => StartingPointArtifactKind::OciImage,
+        StartingPointExecutionEnvironmentKind::LocalVm => StartingPointArtifactKind::LocalVmImage,
+        StartingPointExecutionEnvironmentKind::CloudVm => StartingPointArtifactKind::CloudVmImage,
+        other => bail!(
+            "image artifact {} uses incompatible execution environment kind {other:?}",
+            artifact.id
+        ),
+    };
+    if artifact.kind != expected_kind {
+        bail!(
+            "image artifact {} kind {:?} conflicts with execution environment kind {:?}",
+            artifact.id,
+            artifact.kind,
+            artifact.execution_environment.kind
+        );
+    }
+    match layer {
+        3 => {
+            let parent_identity = artifact.parent_layer.as_ref().with_context(|| {
+                format!(
+                    "Layer-3 artifact {} has no Layer-2 parent identity",
+                    artifact.id
+                )
+            })?;
+            let parent_reference = required_unpadded_metadata(artifact, "parent_base_image")?;
+            let parent_digest = required_unpadded_metadata(artifact, "parent_base_image_digest")?;
+            let parent_ref = ProviderNativeArtifactRef {
+                provider: artifact.provider_native_artifact_ref.provider.clone(),
+                reference: parent_reference.to_string(),
+                metadata: BTreeMap::from([
+                    ("digest".to_string(), parent_digest.to_string()),
+                    ("layer".to_string(), "2".to_string()),
+                ]),
+            };
+            let expected_parent =
+                StartingPointArtifact::compute_identity(StartingPointArtifactIdentityInput {
+                    kind: artifact.kind,
+                    parent_layer: None,
+                    recipe_cache_key: None,
+                    resolved_source_commit: parent_digest,
+                    source_ref: None,
+                    execution_environment: &artifact.execution_environment,
+                    architecture: &artifact.architecture,
+                    provider_native_artifact_ref: &parent_ref,
+                });
+            if parent_identity != &expected_parent {
+                bail!(
+                    "Layer-3 artifact {} names Layer-2 parent {}, but its base reference and digest derive {}",
+                    artifact.id,
+                    parent_identity,
+                    expected_parent
+                );
+            }
+        }
+        4 => {
+            let parent_identity = artifact.parent_layer.as_ref().with_context(|| {
+                format!("Layer-4 artifact {} has no parent identity", artifact.id)
+            })?;
+            let metadata_parent = required_unpadded_metadata(artifact, "parent_artifact_identity")?;
+            if metadata_parent != parent_identity.as_str() {
+                bail!(
+                    "Layer-4 artifact {} has inconsistent parent metadata {metadata_parent:?}",
+                    artifact.id
+                );
+            }
+            let mode = required_unpadded_metadata(artifact, "mode")?;
+            let expected_record_kind = match mode {
+                "clean" => "clean-build",
+                "dirty" => "dirty",
+                other => bail!(
+                    "Layer-4 artifact {} has invalid mode {other:?}",
+                    artifact.id
+                ),
+            };
+            if record.kind != expected_record_kind {
+                bail!(
+                    "Layer-4 artifact {} mode {mode:?} conflicts with record kind {:?}",
+                    artifact.id,
+                    record.kind
+                );
+            }
+        }
+        other => bail!(
+            "image artifact {} has unsupported layer {other}",
+            artifact.id
+        ),
+    }
+    Ok(())
+}
+
+fn recipe_provenance(artifact: &StartingPointArtifact) -> Result<(Option<String>, Option<String>)> {
+    let metadata = &artifact.provider_native_artifact_ref.metadata;
+    let mut recipe_name = metadata.get("recipe_name").cloned();
+    if let Some(recipe_name) = recipe_name.as_deref() {
+        validate_inspect_selector(artifact, "recipe name", recipe_name)?;
+    }
+    let recipe_toml = metadata.get(RECIPE_TOML_METADATA_KEY).cloned();
+    if let Some(recipe_toml) = recipe_toml.as_deref() {
+        if recipe_toml.len() > MAX_PERSISTED_RECIPE_TOML_BYTES {
+            bail!(
+                "persisted recipe provenance is {} bytes; limit is {} bytes",
+                recipe_toml.len(),
+                MAX_PERSISTED_RECIPE_TOML_BYTES
+            );
+        }
+        let parsed = Recipe::from_str(recipe_toml).context("parse persisted recipe provenance")?;
+        if let Some(recipe_name) = recipe_name.as_deref() {
+            if parsed.recipe.name != recipe_name {
+                bail!(
+                    "persisted recipe provenance names recipe {:?}, but its TOML declares {:?}",
+                    recipe_name,
+                    parsed.recipe.name
+                );
+            }
+        } else {
+            validate_inspect_selector(artifact, "recipe name", &parsed.recipe.name)?;
+            recipe_name = Some(parsed.recipe.name);
+        }
+    }
+    Ok((recipe_name, recipe_toml))
+}
+
+fn validate_and_inherit_recipe_provenance(
+    artifact: &StartingPointArtifact,
+    recipe_name: &mut Option<String>,
+    recipe_toml: &mut Option<String>,
+) -> Result<()> {
+    let (candidate_name, candidate_toml) = recipe_provenance(artifact)?;
+    match (recipe_name.as_deref(), candidate_name.as_deref()) {
+        (Some(current), Some(candidate)) if current != candidate => {
+            bail!(
+                "artifact lineage has conflicting recipe-name provenance at ancestor {}",
+                artifact.id
+            );
+        }
+        (None, Some(_)) => *recipe_name = candidate_name,
+        _ => {}
+    }
+    match (recipe_toml.as_deref(), candidate_toml.as_deref()) {
+        (Some(current), Some(candidate)) if current != candidate => {
+            bail!(
+                "artifact lineage has conflicting recipe-TOML provenance at ancestor {}",
+                artifact.id
+            );
+        }
+        (None, Some(_)) => *recipe_toml = candidate_toml,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_parent_artifact_continuity(
+    child: &StartingPointArtifact,
+    parent_layer: u8,
+    parent: &StartingPointArtifact,
+) -> Result<()> {
+    if !matches!(parent_layer, 3 | 4) {
+        bail!(
+            "Layer-4 artifact {} points to unsupported Layer-{parent_layer} parent {}",
+            child.id,
+            parent.id
+        );
+    }
+    if child.kind != parent.kind {
+        bail!(
+            "artifact lineage changes kind from {:?} to {:?} between {} and {}",
+            child.kind,
+            parent.kind,
+            child.id,
+            parent.id
+        );
+    }
+    if child.execution_environment != parent.execution_environment {
+        bail!(
+            "artifact lineage changes execution environment between {} and {}",
+            child.id,
+            parent.id
+        );
+    }
+    if child.architecture != parent.architecture {
+        bail!(
+            "artifact lineage changes architecture between {} and {}",
+            child.id,
+            parent.id
+        );
+    }
+    if child.provider_native_artifact_ref.provider != parent.provider_native_artifact_ref.provider {
+        bail!(
+            "artifact lineage changes provider from {:?} to {:?} between {} and {}",
+            child.provider_native_artifact_ref.provider,
+            parent.provider_native_artifact_ref.provider,
+            child.id,
+            parent.id
+        );
+    }
+    Ok(())
+}
+
+fn inspect_lineage_entry(layer: u8, artifact: &StartingPointArtifact) -> VmInspectLineageEntry {
+    VmInspectLineageEntry {
+        layer,
+        artifact_identity: artifact.id.as_str().to_string(),
+        provider: artifact.provider_native_artifact_ref.provider.clone(),
+        reference: artifact.provider_native_artifact_ref.reference.clone(),
+        digest: None,
+        cache_key: artifact.recipe_cache_key.clone(),
+        resolved_source_commit: Some(artifact.resolved_source_commit.clone()),
+    }
+}
+
+fn inspect_catalog_metadata(
+    records: &[StartingPointRecord],
+    image: &str,
+    orchestrator: &str,
+) -> Result<Option<VmInspectCatalogMetadata>> {
+    let mut matches = Vec::new();
+    for record in records.iter().filter(|record| record_mentions_image(record, image)) {
+        let (layer, artifact) = validated_image_artifact(record)?;
+        let provider_ref = &artifact.provider_native_artifact_ref;
+        if provider_ref.reference == image
+            && provider_matches_orchestrator(&provider_ref.provider, orchestrator)
+        {
+            matches.push((record, layer, artifact));
+        }
+    }
+
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    if matches.len() != 1 {
+        bail!(
+            "image {image:?} has {} active provenance records for backend {orchestrator:?}; exactly one is required even when records repeat an artifact identity",
+            matches.len()
+        );
+    }
+
+    let (record, mut layer, mut artifact) = matches.remove(0);
+    let catalog_record_id = record.id.clone();
+    let selected_layer = layer;
+    let selected_artifact = artifact.clone();
+    if selected_artifact.execution_environment.name != orchestrator {
+        bail!(
+            "image {image:?} belongs to backend {orchestrator:?}, but catalog artifact {} targets execution environment {:?}",
+            selected_artifact.id,
+            selected_artifact.execution_environment.name
+        );
+    }
+    let (recipe_name, recipe_toml) = recipe_provenance(&artifact)?;
+    // Ancestor provenance is validated and compared for ambiguity, but it is
+    // never substituted for metadata missing from the selected image.
+    let mut lineage_recipe_name = recipe_name.clone();
+    let mut lineage_recipe_toml = recipe_toml.clone();
+    let mut base_lineage = Vec::new();
+    let mut seen = BTreeSet::from([artifact.id.as_str().to_string()]);
+
+    loop {
+        match layer {
+            4 => {
+                let parent_identity = artifact.parent_layer.as_ref().with_context(|| {
+                    format!("Layer-4 artifact {} has no parent identity", artifact.id)
+                })?;
+                if !seen.insert(parent_identity.as_str().to_string()) {
+                    bail!("artifact lineage contains a cycle at {parent_identity}");
+                }
+                let parent_records = records
+                    .iter()
+                    .filter(|candidate| {
+                        record_mentions_artifact_identity(candidate, parent_identity.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                if parent_records.len() != 1 {
+                    bail!(
+                        "artifact {} requires exactly one active parent record {}, found {}",
+                        artifact.id,
+                        parent_identity,
+                        parent_records.len()
+                    );
+                }
+                let (parent_layer, parent_artifact) = validated_image_artifact(parent_records[0])?;
+                if !provider_matches_orchestrator(
+                    &parent_artifact.provider_native_artifact_ref.provider,
+                    orchestrator,
+                ) {
+                    bail!(
+                        "artifact {} crosses from backend {orchestrator:?} into incompatible parent provider {:?}",
+                        artifact.id,
+                        parent_artifact.provider_native_artifact_ref.provider
+                    );
+                }
+                validate_parent_artifact_continuity(&artifact, parent_layer, &parent_artifact)?;
+                validate_and_inherit_recipe_provenance(
+                    &parent_artifact,
+                    &mut lineage_recipe_name,
+                    &mut lineage_recipe_toml,
+                )?;
+                base_lineage.push(inspect_lineage_entry(parent_layer, &parent_artifact));
+                layer = parent_layer;
+                artifact = parent_artifact;
+            }
+            3 => {
+                let parent_identity = artifact.parent_layer.as_ref().with_context(|| {
+                    format!(
+                        "Layer-3 artifact {} has no Layer-2 parent identity",
+                        artifact.id
+                    )
+                })?;
+                let metadata = &artifact.provider_native_artifact_ref.metadata;
+                let reference = metadata.get("parent_base_image").cloned().with_context(|| {
+                    format!("Layer-3 artifact {} has no parent base image", artifact.id)
+                })?;
+                let digest =
+                    metadata.get("parent_base_image_digest").cloned().with_context(|| {
+                        format!("Layer-3 artifact {} has no parent base digest", artifact.id)
+                    })?;
+                base_lineage.push(VmInspectLineageEntry {
+                    layer: 2,
+                    artifact_identity: parent_identity.as_str().to_string(),
+                    provider: artifact.provider_native_artifact_ref.provider.clone(),
+                    reference,
+                    digest: Some(digest),
+                    cache_key: None,
+                    resolved_source_commit: None,
+                });
+                break;
+            }
+            other => bail!(
+                "image artifact {} has unsupported layer {other}",
+                artifact.id
+            ),
+        }
+    }
+
+    Ok(Some(VmInspectCatalogMetadata {
+        catalog_record_id,
+        layer: selected_layer,
+        artifact: selected_artifact,
+        recipe_name,
+        recipe_toml,
+        base_lineage,
+    }))
+}
+
+fn execution_environment_kind_json(kind: StartingPointExecutionEnvironmentKind) -> Result<String> {
+    let value = serde_json::to_value(kind)?;
+    value
+        .as_str()
+        .map(str::to_string)
+        .context("execution environment kind did not serialize as a string")
+}
+
 /// Implementation of `ah vm inspect`.
 pub fn run_vm_inspect(
     orchestrators: &[&dyn VmOrchestrator],
     args: &VmInspectArgs,
+    json: bool,
 ) -> Result<String> {
+    let mut found = None;
     for orch in orchestrators {
-        if let Ok(digest) = orch.image_digest(&args.image) {
-            let mut out = String::new();
-            out.push_str(&format!("image:  {}\n", args.image));
-            out.push_str(&format!("backend: {}\n", orch.id()));
-            out.push_str(&format!("digest: {digest}\n"));
-            return Ok(out);
+        match orch.image_digest(&args.image) {
+            Ok(digest) => {
+                found = Some((*orch, digest));
+                break;
+            }
+            Err(VmError::NotFound(_)) => continue,
+            Err(VmError::NotAvailable(_)) => {
+                let image_exists = orch
+                    .list_images()
+                    .with_context(|| format!("list images through backend {}", orch.id()))?
+                    .iter()
+                    .any(|image| image == &args.image);
+                if image_exists {
+                    bail!(
+                        "backend {} owns image {:?} but cannot provide the integrity digest required by `ah vm inspect`",
+                        orch.id(),
+                        args.image
+                    );
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "inspect image {:?} through backend {}",
+                        args.image,
+                        orch.id()
+                    )
+                });
+            }
         }
     }
-    Ok(format!(
-        "image '{}' not found in any orchestrator's image store\n",
-        args.image
-    ))
+
+    let Some((orchestrator, digest)) = found else {
+        if args.recipe || args.cache_key {
+            bail!(
+                "image {:?} not found in any orchestrator's image store",
+                args.image
+            );
+        }
+        if json {
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "found": false,
+                "image": args.image,
+                "backend": serde_json::Value::Null,
+                "digest": serde_json::Value::Null,
+                "metadata_source": serde_json::Value::Null,
+                "artifact": serde_json::Value::Null,
+                "base_lineage": [],
+            }))? + "\n");
+        }
+        return Ok(format!(
+            "image '{}' not found in any orchestrator's image store\n",
+            args.image
+        ));
+    };
+
+    let records = active_starting_point_records_blocking()?;
+    let metadata = inspect_catalog_metadata(&records, &args.image, orchestrator.id())?;
+
+    if args.recipe {
+        let recipe_toml = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.recipe_toml.as_deref())
+            .with_context(|| {
+                format!(
+                    "image {:?} has no persisted recipe TOML provenance; rebuild or re-import it with a current Agent Harbor release",
+                    args.image
+                )
+            })?;
+        if json {
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "found": true,
+                "image": args.image,
+                "backend": orchestrator.id(),
+                "projection": "recipe",
+                "recipe_toml": recipe_toml,
+            }))? + "\n");
+        }
+        return Ok(recipe_toml.to_string());
+    }
+
+    if args.cache_key {
+        let cache_key = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.artifact.recipe_cache_key.as_deref())
+            .with_context(|| format!("image {:?} has no persisted recipe cache key", args.image))?;
+        if json {
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "found": true,
+                "image": args.image,
+                "backend": orchestrator.id(),
+                "projection": "cache-key",
+                "cache_key": cache_key,
+            }))? + "\n");
+        }
+        return Ok(format!("{cache_key}\n"));
+    }
+
+    if json {
+        let artifact = metadata.as_ref().map(|metadata| {
+            serde_json::json!({
+                "catalog_record_id": &metadata.catalog_record_id,
+                "artifact_identity": metadata.artifact.id.as_str(),
+                "layer": metadata.layer,
+                "kind": metadata.artifact.kind.as_str(),
+                "recipe_name": metadata.recipe_name.as_deref(),
+                "cache_key": metadata.artifact.recipe_cache_key.as_deref(),
+                "resolved_source_commit": &metadata.artifact.resolved_source_commit,
+                "source_ref": metadata.artifact.source_ref.as_deref(),
+                "execution_environment": &metadata.artifact.execution_environment,
+                "architecture": &metadata.artifact.architecture,
+                "provider": &metadata.artifact.provider_native_artifact_ref.provider,
+                "provider_reference": &metadata.artifact.provider_native_artifact_ref.reference,
+            })
+        });
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "found": true,
+            "image": args.image,
+            "backend": orchestrator.id(),
+            "digest": digest,
+            "metadata_source": metadata.as_ref().map(|_| "local-cache-index"),
+            "artifact": artifact,
+            "base_lineage": metadata
+                .as_ref()
+                .map(|metadata| metadata.base_lineage.as_slice())
+                .unwrap_or_default(),
+        }))? + "\n");
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("image:    {}\n", args.image));
+    out.push_str(&format!("backend:  {}\n", orchestrator.id()));
+    out.push_str(&format!("digest:   {digest}\n"));
+    let Some(metadata) = metadata else {
+        out.push_str("metadata: unavailable (image is not in the local starting-point catalog)\n");
+        return Ok(out);
+    };
+    let environment_kind =
+        execution_environment_kind_json(metadata.artifact.execution_environment.kind)?;
+    out.push_str("metadata: local-cache-index\n");
+    out.push_str(&format!("artifact: {}\n", metadata.artifact.id));
+    out.push_str(&format!("layer:    {}\n", metadata.layer));
+    out.push_str(&format!("kind:     {}\n", metadata.artifact.kind.as_str()));
+    if let Some(recipe_name) = metadata.recipe_name.as_deref() {
+        out.push_str(&format!("recipe:   {recipe_name}\n"));
+    }
+    if let Some(cache_key) = metadata.artifact.recipe_cache_key.as_deref() {
+        out.push_str(&format!("cache:    {cache_key}\n"));
+    }
+    out.push_str(&format!(
+        "source:   {}{}\n",
+        metadata.artifact.resolved_source_commit,
+        metadata
+            .artifact
+            .source_ref
+            .as_deref()
+            .map(|source_ref| format!(" ({source_ref})"))
+            .unwrap_or_default()
+    ));
+    out.push_str(&format!(
+        "target:   {environment_kind}/{} {}/{}\n",
+        metadata.artifact.execution_environment.name,
+        metadata.artifact.architecture.os,
+        metadata.artifact.architecture.arch
+    ));
+    out.push_str("base lineage:\n");
+    for entry in &metadata.base_lineage {
+        out.push_str(&format!(
+            "  layer {}: {} ({})\n",
+            entry.layer, entry.reference, entry.artifact_identity
+        ));
+        if let Some(digest) = entry.digest.as_deref() {
+            out.push_str(&format!("    digest: {digest}\n"));
+        }
+        if let Some(cache_key) = entry.cache_key.as_deref() {
+            out.push_str(&format!("    cache:  {cache_key}\n"));
+        }
+    }
+    Ok(out)
 }
 
 /// Implementation of `ah vm shell`.
@@ -2822,8 +3585,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         .and_then(|commit| short_git_commit(&workdir, commit))
         .unwrap_or_else(|| "unknown".to_string());
 
-    let recipe_bytes = std::fs::read(&recipe_path)
-        .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+    let recipe_bytes = read_validated_recipe_bytes(&recipe_path)?;
     let recipe =
         Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
@@ -3391,7 +4153,11 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         } else {
             resolve_git_source_ref(&workdir).or_else(|| Some("HEAD".to_string()))
         };
-        let provider_metadata = layer4_provider_metadata(&recipe, artifact_kind);
+        let provider_metadata = layer4_provider_metadata(
+            &recipe,
+            artifact_kind,
+            std::str::from_utf8(&recipe_bytes).expect("recipe bytes were validated as UTF-8"),
+        );
         let params = RecordLayer4BranchStartingPointArtifactParams {
             repo_url: repo_url.clone(),
             resolved_source_commit: resolved_commit.clone(),
@@ -5337,6 +6103,7 @@ output_image_pattern = "ah-{{family}}-{{project}}-{{tag}}"
 kind = "vm"
 image = "{}"
 family = "linux-nixos-24.11"
+bootstrap_carrier_policy = "allow-missing-for-local-image-build"
 ssh_user = "agent"
 cpus = 2
 memory_mb = 2048
@@ -5375,6 +6142,19 @@ set -eu
 
 source_root="${AH_PROJECT_SOURCE_ROOT:-/mnt/workspaces}"
 build_root="${AH_PROJECT_BUILD_ROOT:-$HOME/m66-live-qemu}"
+policy_dropin=/run/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-image-build.conf
+policy_wrapper=/run/agent-harbor/local-image-build-bootstrap/bootstrap-from-carrier
+
+systemctl is-active --quiet ah-bootstrap-from-carrier.service
+test "$(systemctl show ah-bootstrap-from-carrier.service --property=Result --value)" = success
+test "$(systemctl show ah-bootstrap-from-carrier.service --property=ExecMainStatus --value)" = 0
+test -f "$policy_dropin"
+test -x "$policy_wrapper"
+grep -Fqx 'ExecStart=/run/agent-harbor/local-image-build-bootstrap/bootstrap-from-carrier' "$policy_dropin"
+grep -Fq -- '--allow-missing-carrier' "$policy_wrapper"
+test ! -e /etc/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-image-build.conf
+printf 'bootstrap_service=active result=success status=0 policy_dropin=%s policy_wrapper=%s\n' \
+  "$policy_dropin" "$policy_wrapper"
 
 rm -rf "$build_root"
 mkdir -p "$(dirname "$build_root")"
@@ -5725,6 +6505,12 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
         assert_eq!(
             artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image"],
             expected_recipe.base.image.as_str()
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"][RECIPE_TOML_METADATA_KEY],
+            SIMPLE_RECIPE,
+            "Layer-3 provenance must retain the exact validated recipe bytes; log={}",
+            log_path.display()
         );
     }
 
@@ -7858,6 +8644,12 @@ in
             "QEMU-style recipe must persist the recipe SSH user for live local-VM bootstrap; log={}",
             log_path.display()
         );
+        assert_eq!(
+            provider_ref.metadata.get(RECIPE_TOML_METADATA_KEY).map(String::as_str),
+            Some(LINUX_VM_RECIPE),
+            "QEMU-style Layer-4 provenance must retain the exact validated recipe bytes; log={}",
+            log_path.display()
+        );
     }
 
     #[test]
@@ -8590,6 +9382,7 @@ optional = false
                     source_ref: Some("refs/heads/master".to_string()),
                     recipe_cache_key: layer3_cache_key.clone(),
                     recipe_name: "demo".to_string(),
+                    recipe_toml: "[recipe]\nname = \"demo\"\n".to_string(),
                     parent_base_image: recipe.base.image.clone(),
                     parent_base_image_digest: "sha256:mock-base-image".to_string(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
@@ -8748,6 +9541,7 @@ optional = false
                     source_ref: Some("refs/heads/master".to_string()),
                     recipe_cache_key: layer3_cache_key,
                     recipe_name: "demo".to_string(),
+                    recipe_toml: "[recipe]\nname = \"demo\"\n".to_string(),
                     parent_base_image: recipe.base.image.clone(),
                     parent_base_image_digest: "sha256:mock-base-image".to_string(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
@@ -8915,6 +9709,7 @@ optional = false
                     source_ref: Some("refs/heads/master".to_string()),
                     recipe_cache_key: layer3_cache_key,
                     recipe_name: "demo".to_string(),
+                    recipe_toml: "[recipe]\nname = \"demo\"\n".to_string(),
                     parent_base_image: recipe.base.image.clone(),
                     parent_base_image_digest: "sha256:mock-base-image".to_string(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
@@ -9213,6 +10008,12 @@ optional = false
             provider_ref.metadata.get("layer").map(String::as_str),
             Some("4")
         );
+        assert_eq!(
+            provider_ref.metadata.get(RECIPE_TOML_METADATA_KEY).map(String::as_str),
+            Some(recipe.as_str()),
+            "devcontainer Layer-4 provenance must retain the exact validated recipe bytes; log={}",
+            log_path.display()
+        );
     }
 
     #[tokio::test]
@@ -9296,6 +10097,7 @@ optional = false
                     source_ref: Some("refs/heads/master".to_string()),
                     recipe_cache_key: layer3_cache_key,
                     recipe_name: "demo".to_string(),
+                    recipe_toml: "[recipe]\nname = \"demo\"\n".to_string(),
                     parent_base_image: recipe.base.image.clone(),
                     parent_base_image_digest: "sha256:mock-base-image".to_string(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,

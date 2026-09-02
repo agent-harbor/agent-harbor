@@ -537,7 +537,7 @@ impl VmArgs {
                 print!("{output}");
             }
             VmCommands::Inspect(args) => {
-                let output = recipe::run_vm_inspect(&orch_refs, &args)?;
+                let output = recipe::run_vm_inspect(&orch_refs, &args, self.json)?;
                 print!("{output}");
             }
             VmCommands::StartingPoint(args) => {

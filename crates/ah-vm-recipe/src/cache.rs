@@ -34,6 +34,7 @@ use crate::expr::{Context, Expr};
 use crate::git_seed::{
     Layer3SourcePlan, capture_layer3_source_plan, tracked_dependency_inputs_for_globs,
 };
+use crate::host_file::resolve_host_file_source;
 use crate::schema::{
     BaseFlavor, BaseKind, HostFileCacheKeyMode, Layer3SourceStrategy, Recipe, Stage,
 };
@@ -417,6 +418,7 @@ fn layer3_semantic_prefix(
         image,
         family,
         flavor,
+        bootstrap_carrier_policy,
         ssh_user,
         cpus,
         memory_mb,
@@ -446,6 +448,16 @@ fn layer3_semantic_prefix(
             BaseFlavor::Ubuntu => "ubuntu",
             BaseFlavor::Hybrid => "hybrid",
         }),
+    );
+    hash_semantic_field(
+        &mut hasher,
+        b"bootstrap-carrier-policy",
+        match bootstrap_carrier_policy {
+            crate::schema::BootstrapCarrierPolicy::Required => b"required",
+            crate::schema::BootstrapCarrierPolicy::AllowMissingForLocalImageBuild => {
+                b"allow-missing-for-local-image-build"
+            }
+        },
     );
     hash_optional_semantic_field(&mut hasher, b"base-ssh-user", ssh_user.as_deref());
     hash_optional_u64(&mut hasher, b"base-cpus", cpus.map(u64::from));
@@ -655,19 +667,16 @@ fn hash_layer3_stage(
         hash_semantic_field(hasher, b"host-file-mode", mode.as_bytes());
         hash_semantic_field(hasher, b"host-file-strip", &[*strip as u8]);
         hash_semantic_field(hasher, b"host-file-optional", &[*optional as u8]);
-        match cache_key {
-            HostFileCacheKeyMode::Content => {
-                hash_semantic_field(hasher, b"host-file-cache-mode", b"content");
-                let digest = resolve_host_file_source(source, recipe_root)
-                    .and_then(|path| fs::read(path).ok())
-                    .map(|bytes| sha256_hex(&bytes))
-                    .unwrap_or_else(|| "<unresolved-or-unreadable>".to_string());
-                hash_semantic_field(hasher, b"host-file-content", digest.as_bytes());
-            }
-            HostFileCacheKeyMode::Metadata => {
-                hash_semantic_field(hasher, b"host-file-cache-mode", b"metadata");
-            }
-        }
+        let identity = host_file_cache_identity(source, *cache_key, *optional, recipe_root, name)?;
+        hash_semantic_field(
+            hasher,
+            b"host-file-cache-mode",
+            match cache_key {
+                HostFileCacheKeyMode::Content => b"content",
+                HostFileCacheKeyMode::Metadata => b"metadata",
+            },
+        );
+        hash_semantic_field(hasher, b"host-file-content", identity.as_bytes());
     }
 
     for share in shares {
@@ -900,18 +909,13 @@ fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow:
         // spec, secret VALUES are not hashed; ordinary host-file BLOBS are.
         // Generated carrier files may opt into metadata-only hashing when
         // their semantic identity is already represented elsewhere.
-        let blob = match hf.cache_key {
-            HostFileCacheKeyMode::Content => {
-                match resolve_host_file_source(&hf.source, recipe_root) {
-                    Some(resolved) => match fs::read(&resolved) {
-                        Ok(bytes) => sha256_hex(&bytes),
-                        Err(_) => "<unreadable>".to_string(),
-                    },
-                    None => "<unresolved>".to_string(),
-                }
-            }
-            HostFileCacheKeyMode::Metadata => "<metadata-only>".to_string(),
-        };
+        let blob = host_file_cache_identity(
+            &hf.source,
+            hf.cache_key,
+            hf.optional,
+            recipe_root,
+            &stage.name,
+        )?;
         hasher.update(hf.dest.as_bytes());
         hasher.update(b"|");
         hasher.update(hf.mode.as_bytes());
@@ -934,46 +938,30 @@ fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow:
     Ok(())
 }
 
-/// Expand `${VAR}` and `~` in a host-file source path, resolving
-/// relative paths against the recipe root. This mirrors the build
-/// materialization path so cache keys are stable for logically
-/// identical recipes invoked through relative or absolute recipe paths.
-fn resolve_host_file_source(src: &str, recipe_root: &Path) -> Option<PathBuf> {
-    let mut out = String::with_capacity(src.len());
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            // find closing '}'
-            if let Some(end_rel) = src[i + 2..].find('}') {
-                let var = &src[i + 2..i + 2 + end_rel];
-                if let Ok(val) = std::env::var(var) {
-                    out.push_str(&val);
-                    i = i + 2 + end_rel + 1;
-                    continue;
-                } else {
-                    // Unresolved env var — short-circuit to None.
-                    return None;
-                }
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    if let Some(stripped) = out.strip_prefix('~') {
-        if let Some(home) = std::env::var_os("HOME") {
-            let mut buf = PathBuf::from(home);
-            if let Some(rest) = stripped.strip_prefix('/') {
-                buf.push(rest);
-            }
-            return Some(buf);
-        }
-    }
-    let path = PathBuf::from(out);
-    if path.is_relative() {
-        Some(recipe_root.join(path))
-    } else {
-        Some(path)
+fn host_file_cache_identity(
+    source: &str,
+    cache_key: HostFileCacheKeyMode,
+    optional: bool,
+    recipe_root: &Path,
+    stage_name: &str,
+) -> anyhow::Result<String> {
+    let Some(path) =
+        resolve_host_file_source(source, recipe_root, optional).with_context(|| {
+            format!("stage '{stage_name}': resolve host_file source '{source}' for cache identity")
+        })?
+    else {
+        return Ok("<optional-absent>".to_string());
+    };
+    match cache_key {
+        HostFileCacheKeyMode::Content => fs::read(&path)
+            .with_context(|| {
+                format!(
+                    "stage '{stage_name}': read host_file source '{}' for cache identity",
+                    path.display()
+                )
+            })
+            .map(|bytes| sha256_hex(&bytes)),
+        HostFileCacheKeyMode::Metadata => Ok("<metadata-only-present>".to_string()),
     }
 }
 
@@ -1505,6 +1493,52 @@ tags = ["latest"]
         let k2 = compute_cache_key(&inputs).unwrap();
         assert_eq!(k1, k2, "same inputs must produce same key");
         assert_eq!(k1.len(), 64, "key is a hex sha256");
+    }
+
+    #[test]
+    fn layer3_cache_identity_distinguishes_bootstrap_carrier_policy() {
+        let tmp = tempfile::tempdir().expect("create unique cache-policy test directory");
+        let root = tmp.path();
+        let log_path = root.join("layer3-bootstrap-carrier-policy-cache.log");
+        write_fixture(root);
+
+        let strict_recipe = Recipe::from_str(RECIPE_TOML).expect("parse strict recipe");
+        let permissive_toml = RECIPE_TOML.replace(
+            "family = \"macos-tahoe\"",
+            "family = \"macos-tahoe\"\nbootstrap_carrier_policy = \"allow-missing-for-local-image-build\"",
+        );
+        let permissive_recipe =
+            Recipe::from_str(&permissive_toml).expect("parse local image-build recipe");
+        let context = ctx();
+        let inputs = |recipe| CacheInputs {
+            recipe,
+            // Keep these bytes identical to prove the parsed semantic field,
+            // rather than the verbatim TOML input, separates Layer 3.
+            recipe_toml_bytes: RECIPE_TOML.as_bytes(),
+            base_image_digest: "sha256:base-aaaa",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah-binary-bbbb",
+            arch: "aarch64",
+            backend: "tart",
+            expr_context: &context,
+        };
+        let strict_key =
+            compute_cache_key_for_scope(&inputs(&strict_recipe), CacheStageScope::Layer3)
+                .expect("strict Layer-3 key");
+        let permissive_key =
+            compute_cache_key_for_scope(&inputs(&permissive_recipe), CacheStageScope::Layer3)
+                .expect("local image-build Layer-3 key");
+        write(
+            &log_path,
+            &format!("strict={strict_key}\nlocal-image-build={permissive_key}\n"),
+        );
+
+        assert_ne!(
+            strict_key,
+            permissive_key,
+            "strict and carrierless local image builds must never alias one Layer-3 artifact; log={}",
+            log_path.display()
+        );
     }
 
     #[test]

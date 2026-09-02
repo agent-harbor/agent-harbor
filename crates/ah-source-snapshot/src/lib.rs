@@ -39,7 +39,7 @@ use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
@@ -149,6 +149,22 @@ struct IndexEntry {
     mode: String,
     oid: String,
     path: PathBuf,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct ObjectTypeRequest {
+    oid: String,
+    expected_type: &'static str,
+    description: String,
+}
+
+#[cfg(unix)]
+const BATCH_CHECK_STDERR_LIMIT: usize = 64 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static BATCH_CHECK_PROCESS_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl IndexEntry {
@@ -574,18 +590,23 @@ fn initialize_generated_repository(
 #[cfg(unix)]
 fn collect_snapshot_object_ids(source: &RepositorySource) -> Result<BTreeSet<String>> {
     let mut object_ids = BTreeSet::new();
+    let mut type_requests = Vec::new();
     for commit_oid in &source.boundary_commits {
         validate_oid(commit_oid, &source.object_format)?;
-        let object_type = git_stdout_text(&source.host_path, &["cat-file", "-t", commit_oid])?;
-        ensure!(
-            object_type == "commit",
-            "required shallow boundary {commit_oid} in {} is {object_type}, not a commit",
-            source.host_path.display()
-        );
+        type_requests.push(ObjectTypeRequest {
+            oid: commit_oid.clone(),
+            expected_type: "commit",
+            description: format!("required shallow boundary {commit_oid}"),
+        });
         object_ids.insert(commit_oid.clone());
         let tree_expr = format!("{commit_oid}^{{tree}}");
         let root_tree = git_stdout_text(&source.host_path, &["rev-parse", "--verify", &tree_expr])?;
         validate_oid(&root_tree, &source.object_format)?;
+        type_requests.push(ObjectTypeRequest {
+            oid: root_tree.clone(),
+            expected_type: "tree",
+            description: format!("root tree for shallow boundary {commit_oid}"),
+        });
         object_ids.insert(root_tree);
 
         let tree_output = git_output_os(
@@ -604,6 +625,16 @@ fn collect_snapshot_object_ids(source: &RepositorySource) -> Result<BTreeSet<Str
             let entry = parse_tree_entry(record, &source.object_format)?;
             validate_repo_relative_path(&entry.path)?;
             if entry.mode != "160000" {
+                let expected_type = object_type_for_mode(&entry.mode)?;
+                type_requests.push(ObjectTypeRequest {
+                    oid: entry.oid.clone(),
+                    expected_type,
+                    description: format!(
+                        "tree object {} for {} at shallow boundary {commit_oid}",
+                        entry.oid,
+                        entry.path.display()
+                    ),
+                });
                 object_ids.insert(entry.oid);
             }
         }
@@ -613,17 +644,250 @@ fn collect_snapshot_object_ids(source: &RepositorySource) -> Result<BTreeSet<Str
         if entry.is_gitlink() {
             continue;
         }
-        let object_type = git_stdout_text(&source.host_path, &["cat-file", "-t", &entry.oid])?;
-        ensure!(
-            object_type == "blob",
-            "index object {} for {} is {object_type}, not a blob",
-            entry.oid,
-            entry.path.display()
-        );
+        type_requests.push(ObjectTypeRequest {
+            oid: entry.oid.clone(),
+            expected_type: "blob",
+            description: format!("index object {} for {}", entry.oid, entry.path.display()),
+        });
         object_ids.insert(entry.oid.clone());
     }
 
+    validate_object_types_batch(&source.host_path, &source.object_format, &type_requests)?;
+
     Ok(object_ids)
+}
+
+#[cfg(unix)]
+fn validate_object_types_batch(
+    host_repo: &Path,
+    object_format: &str,
+    requests: &[ObjectTypeRequest],
+) -> Result<()> {
+    ensure!(
+        !requests.is_empty(),
+        "refusing to validate an empty source-object batch"
+    );
+
+    for request in requests {
+        validate_oid(&request.oid, object_format).with_context(|| {
+            format!(
+                "validating object ID for {} in {}",
+                request.description,
+                host_repo.display()
+            )
+        })?;
+    }
+    let stdout_limit = batch_check_stdout_limit(requests)?;
+
+    let mut command = git_command(host_repo);
+    // Git documents that batch output preserves input order and uses
+    // `<input> missing` for an unresolved object. Full OIDs make the line
+    // protocol unambiguous without invoking a shell or revision parser.
+    // https://git-scm.com/docs/git-cat-file#_batch_output
+    command
+        .arg("cat-file")
+        .arg("--batch-check=%(objectname) %(objecttype)")
+        .arg("--buffer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let command_description = format!("{command:?}");
+
+    #[cfg(test)]
+    BATCH_CHECK_PROCESS_COUNT.with(|count| count.set(count.get() + 1));
+
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("starting source-object batch check {command_description}"))?;
+    let Some(mut stdin) = child.stdin.take() else {
+        terminate_child(&mut child);
+        bail!("opening source-object batch-check stdin");
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        terminate_child(&mut child);
+        bail!("opening source-object batch-check stdout");
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        terminate_child(&mut child);
+        bail!("opening source-object batch-check stderr");
+    };
+
+    let (status, stdin_result, stdout_result, stderr_result) = std::thread::scope(|scope| {
+        let stdin_thread = scope.spawn(move || -> io::Result<()> {
+            for request in requests {
+                stdin.write_all(request.oid.as_bytes())?;
+                stdin.write_all(b"\n")?;
+            }
+            stdin.flush()
+        });
+        let stdout_thread =
+            scope.spawn(move || read_to_end_bounded(&mut stdout, stdout_limit, "stdout"));
+        let stderr_thread = scope
+            .spawn(move || read_to_end_bounded(&mut stderr, BATCH_CHECK_STDERR_LIMIT, "stderr"));
+
+        let status = child.wait();
+        if status.is_err() {
+            terminate_child(&mut child);
+        }
+        (
+            status,
+            stdin_thread.join(),
+            stdout_thread.join(),
+            stderr_thread.join(),
+        )
+    });
+
+    let stdout = joined_pipe_result(stdout_result, "reading source-object batch-check stdout")?;
+    let stderr = joined_pipe_result(stderr_result, "reading source-object batch-check stderr")?;
+    let status = status
+        .with_context(|| format!("waiting for source-object batch check {command_description}"))?;
+    ensure!(
+        status.success(),
+        "source-object batch check failed ({command_description}): {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    joined_pipe_result(stdin_result, "writing source-object batch-check stdin")?;
+    ensure!(
+        stderr.is_empty(),
+        "source-object batch check wrote unexpected stderr ({command_description}): {}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    validate_batch_check_output(host_repo, requests, &stdout)
+}
+
+#[cfg(unix)]
+fn batch_check_stdout_limit(requests: &[ObjectTypeRequest]) -> Result<usize> {
+    // The longest valid record is `<full oid> missing\n`. Git ignores the
+    // custom format for missing objects, and every successful object type is
+    // shorter than `missing`.
+    requests.iter().try_fold(0usize, |total, request| {
+        total
+            .checked_add(request.oid.len() + b" missing\n".len())
+            .context("source-object batch-check output bound overflow")
+    })
+}
+
+#[cfg(unix)]
+fn read_to_end_bounded(
+    reader: &mut impl Read,
+    limit: usize,
+    stream_name: &str,
+) -> io::Result<Vec<u8>> {
+    let mut retained = Vec::with_capacity(limit.min(8 * 1024));
+    let mut total = 0usize;
+    let mut buffer = [0u8; 8 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total.checked_add(read).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source-object batch-check {stream_name} byte count overflow"),
+            )
+        })?;
+        if retained.len() < limit {
+            let retained_now = read.min(limit - retained.len());
+            retained.extend_from_slice(&buffer[..retained_now]);
+        }
+    }
+    if total > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "source-object batch-check {stream_name} exceeded {limit} bytes ({total} bytes read)"
+            ),
+        ));
+    }
+    Ok(retained)
+}
+
+#[cfg(unix)]
+fn joined_pipe_result<T>(result: std::thread::Result<io::Result<T>>, operation: &str) -> Result<T> {
+    let result = result.map_err(|_| anyhow::anyhow!("{operation} worker panicked"))?;
+    result.with_context(|| operation.to_string())
+}
+
+#[cfg(unix)]
+fn terminate_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn validate_batch_check_output(
+    host_repo: &Path,
+    requests: &[ObjectTypeRequest],
+    stdout: &[u8],
+) -> Result<()> {
+    let stdout = stdout
+        .strip_suffix(b"\n")
+        .context("source-object batch-check output is not newline terminated")?;
+    let record_count = stdout.iter().filter(|byte| **byte == b'\n').count() + 1;
+    ensure!(
+        record_count == requests.len(),
+        "source-object batch check for {} returned {} records for {} requests",
+        host_repo.display(),
+        record_count,
+        requests.len()
+    );
+
+    for (position, (request, record)) in
+        requests.iter().zip(stdout.split(|byte| *byte == b'\n')).enumerate()
+    {
+        let record = std::str::from_utf8(record).with_context(|| {
+            format!(
+                "source-object batch-check record {} for {} is not UTF-8",
+                position + 1,
+                request.description
+            )
+        })?;
+        let Some((returned_oid, returned_type)) = record.split_once(' ') else {
+            bail!(
+                "malformed source-object batch-check record {} for {}: {record:?}",
+                position + 1,
+                request.description
+            );
+        };
+        ensure!(
+            !returned_oid.is_empty() && !returned_type.is_empty() && !returned_type.contains(' '),
+            "malformed source-object batch-check record {} for {}: {record:?}",
+            position + 1,
+            request.description
+        );
+        ensure!(
+            returned_oid == request.oid,
+            "source-object batch-check record {} for {} returned object ID {:?}, expected {}",
+            position + 1,
+            request.description,
+            returned_oid,
+            request.oid
+        );
+        ensure!(
+            returned_type != "missing",
+            "{} is missing from {}",
+            request.description,
+            host_repo.display()
+        );
+        ensure!(
+            matches!(returned_type, "blob" | "tree" | "commit" | "tag"),
+            "{} in {} has unexpected object type {:?}",
+            request.description,
+            host_repo.display(),
+            returned_type
+        );
+        ensure!(
+            returned_type == request.expected_type,
+            "{} in {} is {}, not a {}",
+            request.description,
+            host_repo.display(),
+            returned_type,
+            request.expected_type
+        );
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1480,11 +1744,7 @@ fn parse_tree_entry(record: &[u8], object_format: &str) -> Result<IndexEntry> {
         "unsupported tree mode {:?}",
         fields[0]
     );
-    let expected_type = match fields[0] {
-        "040000" => "tree",
-        "160000" => "commit",
-        _ => "blob",
-    };
+    let expected_type = object_type_for_mode(fields[0])?;
     ensure!(
         fields[1] == expected_type,
         "tree mode {} has object type {:?}, expected {expected_type:?}",
@@ -1497,6 +1757,15 @@ fn parse_tree_entry(record: &[u8], object_format: &str) -> Result<IndexEntry> {
         oid: fields[2].to_string(),
         path: bytes_to_path(&record[tab + 1..])?,
     })
+}
+
+fn object_type_for_mode(mode: &str) -> Result<&'static str> {
+    match mode {
+        "040000" => Ok("tree"),
+        "100644" | "100755" | "120000" => Ok("blob"),
+        "160000" => Ok("commit"),
+        other => bail!("unsupported Git object mode {other:?}"),
+    }
 }
 
 fn validate_oid(oid: &str, object_format: &str) -> Result<()> {
@@ -1915,6 +2184,35 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn inspect_test_repository(log: &mut TestLog, repo: &Path) -> (TempDir, RepositorySource) {
+        let support = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-inspection-")
+            .tempdir()
+            .expect("create source inspection support directory");
+        let safe_fsmonitor_hook = support.path().join("fsmonitor-hook");
+        create_safe_fsmonitor_hook(&safe_fsmonitor_hook).expect("create safe fsmonitor hook");
+        let mut required_commits = BTreeSet::new();
+        let source = inspect_repository(
+            repo,
+            Path::new(""),
+            &mut required_commits,
+            &safe_fsmonitor_hook,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "inspect test repository: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        (support, source)
+    }
+
+    #[cfg(unix)]
+    fn batch_check_process_count() -> usize {
+        BATCH_CHECK_PROCESS_COUNT.with(std::cell::Cell::get)
+    }
+
+    #[cfg(unix)]
     fn recursive_file_inventory(root: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
         let mut inventory = Vec::new();
         let mut pending = vec![root.to_path_buf()];
@@ -1953,6 +2251,258 @@ mod tests {
         }
         inventory.sort_by(|left, right| left.0.cmp(&right.0));
         inventory
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_object_validation_checks_every_request_in_one_process() {
+        let mut log = TestLog::create("batch-object-validation");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-batch-objects-")
+            .tempdir()
+            .expect("create batch object fixture");
+
+        for object_format in ["sha1", "sha256"] {
+            let workspace = fixture.path().join(object_format);
+            init_test_repository(&mut log, &workspace, object_format);
+            for index in 0..2048 {
+                fs::write(
+                    workspace.join(format!("tracked-{index:03}.txt")),
+                    format!("unique tracked payload {object_format} {index}\n"),
+                )
+                .expect("write unique tracked fixture");
+            }
+            fs::write(workspace.join("duplicate-a.txt"), b"duplicate payload\n")
+                .expect("write first duplicate fixture");
+            fs::write(workspace.join("duplicate-b.txt"), b"duplicate payload\n")
+                .expect("write second duplicate fixture");
+            commit_all(&mut log, &workspace, "batch validation fixture");
+
+            let (_support, mut source) = inspect_test_repository(&mut log, &workspace);
+            assert!(
+                source.entries.len() > 2048,
+                "fixture must exceed normal pipe capacity and distinguish a bounded batch from \
+                 process-per-object validation; full log: {}",
+                log.path().display()
+            );
+            let duplicate_oid = source
+                .entries
+                .iter()
+                .find(|entry| entry.path == Path::new("duplicate-a.txt"))
+                .expect("first duplicate index entry")
+                .oid
+                .clone();
+            assert_eq!(
+                source.entries.iter().filter(|entry| entry.oid == duplicate_oid).count(),
+                2,
+                "fixture must submit duplicate OIDs positionally; full log: {}",
+                log.path().display()
+            );
+
+            let before = batch_check_process_count();
+            let object_ids = collect_snapshot_object_ids(&source).unwrap_or_else(|error| {
+                panic!(
+                    "validate {object_format} snapshot objects: {error:#}; full log: {}",
+                    log.path().display()
+                )
+            });
+            assert_eq!(
+                batch_check_process_count() - before,
+                1,
+                "one repository collection must spawn exactly one cat-file batch process; \
+                 full log: {}",
+                log.path().display()
+            );
+            for entry in &source.entries {
+                assert!(
+                    entry.is_gitlink() || object_ids.contains(&entry.oid),
+                    "tracked entry {} was omitted from the validated object set; full log: {}",
+                    entry.path.display(),
+                    log.path().display()
+                );
+            }
+            for boundary in &source.boundary_commits {
+                assert!(
+                    object_ids.contains(boundary),
+                    "boundary commit was omitted from the validated object set; full log: {}",
+                    log.path().display()
+                );
+            }
+
+            let final_index = source.entries.len() - 1;
+            let original_oid = source.entries[final_index].oid.clone();
+            source.entries[final_index].oid = source.head_oid.clone();
+            let before = batch_check_process_count();
+            let wrong_type = collect_snapshot_object_ids(&source)
+                .expect_err("a commit substituted for the final index blob must fail closed");
+            assert_eq!(batch_check_process_count() - before, 1);
+            log.record(format!(
+                "{object_format} wrong-type rejection: {wrong_type:#}"
+            ));
+            assert!(
+                format!("{wrong_type:#}").contains("is commit, not a blob"),
+                "unexpected wrong-type error: {wrong_type:#}; full log: {}",
+                log.path().display()
+            );
+
+            let missing_payload = fixture.path().join(format!("missing-{object_format}.txt"));
+            fs::write(
+                &missing_payload,
+                format!(
+                    "unstored object payload for {object_format} {}\n",
+                    source.head_oid
+                ),
+            )
+            .expect("write missing-object payload");
+            let missing_oid = git_text(
+                &mut log,
+                &workspace,
+                &[
+                    "hash-object",
+                    missing_payload.to_str().expect("UTF-8 missing payload path"),
+                ],
+            );
+            run_git_expect_failure(&mut log, &workspace, &["cat-file", "-e", &missing_oid]);
+            source.entries[final_index].oid = missing_oid.clone();
+            let before = batch_check_process_count();
+            let missing = collect_snapshot_object_ids(&source)
+                .expect_err("a missing final index blob must fail closed");
+            assert_eq!(batch_check_process_count() - before, 1);
+            log.record(format!(
+                "{object_format} missing-object rejection: {missing:#}"
+            ));
+            assert!(
+                format!("{missing:#}").contains("is missing from"),
+                "unexpected missing-object error: {missing:#}; full log: {}",
+                log.path().display()
+            );
+            source.entries[final_index].oid = original_oid;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_check_parser_rejects_truncated_reordered_and_malformed_output() {
+        let mut log = TestLog::create("batch-check-parser");
+        let oid_a = "0123456789012345678901234567890123456789";
+        let oid_b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let requests = vec![
+            ObjectTypeRequest {
+                oid: oid_a.to_string(),
+                expected_type: "blob",
+                description: "first duplicate-aware request".to_string(),
+            },
+            ObjectTypeRequest {
+                oid: oid_b.to_string(),
+                expected_type: "tree",
+                description: "final request".to_string(),
+            },
+        ];
+        let cases = [
+            (format!("{oid_a} blob\n").into_bytes(), "returned 1 records"),
+            (
+                format!("{oid_b} tree\n{oid_a} blob\n").into_bytes(),
+                "returned object ID",
+            ),
+            (
+                format!("{oid_a} blob\n{oid_b} missing\n").into_bytes(),
+                "is missing from",
+            ),
+            (
+                format!("{oid_a} blob\n{oid_b} delta\n").into_bytes(),
+                "unexpected object type",
+            ),
+            (
+                format!("{oid_a} blob extra\n{oid_b} tree\n").into_bytes(),
+                "malformed",
+            ),
+            (
+                format!("{oid_a} blob\n{oid_b} tree\n{oid_a} blob\n").into_bytes(),
+                "returned 3 records",
+            ),
+            (
+                format!("{oid_a} \n{oid_b} tree\n").into_bytes(),
+                "malformed",
+            ),
+            (
+                {
+                    let mut output = format!("{oid_a} blob\n{oid_b} tree\n").into_bytes();
+                    output[0] = 0xff;
+                    output
+                },
+                "not UTF-8",
+            ),
+            (
+                format!("{oid_a} blob\n{oid_b} tree").into_bytes(),
+                "not newline terminated",
+            ),
+        ];
+        for (output, expected_error) in cases {
+            let error = validate_batch_check_output(Path::new("fixture"), &requests, &output)
+                .expect_err("malformed batch-check output must fail closed");
+            log.record(format!("rejected output as {error:#}"));
+            assert!(
+                format!("{error:#}").contains(expected_error),
+                "unexpected parser error: {error:#}; full log: {}",
+                log.path().display()
+            );
+        }
+
+        let duplicate_requests = vec![requests[0].clone(), requests[0].clone()];
+        let duplicate_output = format!("{oid_a} blob\n{oid_a} blob\n");
+        validate_batch_check_output(
+            Path::new("fixture"),
+            &duplicate_requests,
+            duplicate_output.as_bytes(),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "positionally repeated OIDs must remain valid: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        let truncated_duplicate = format!("{oid_a} blob\n");
+        let error = validate_batch_check_output(
+            Path::new("fixture"),
+            &duplicate_requests,
+            truncated_duplicate.as_bytes(),
+        )
+        .expect_err("collapsing duplicate OID responses must fail closed");
+        assert!(format!("{error:#}").contains("returned 1 records"));
+        log.record(format!(
+            "rejected collapsed duplicate response as {error:#}"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_check_output_reader_drains_and_rejects_oversized_streams() {
+        let mut log = TestLog::create("batch-check-bounded-output");
+        let payload = vec![b'x'; 8 * 1024 + 17];
+        let mut oversized = io::Cursor::new(payload.clone());
+        let error = read_to_end_bounded(&mut oversized, 31, "test stdout")
+            .expect_err("oversized child output must fail closed");
+        assert_eq!(
+            oversized.position(),
+            payload.len() as u64,
+            "the reader must drain excess output so the child cannot block; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            format!("{error:#}").contains("exceeded 31 bytes"),
+            "unexpected oversized-output error: {error:#}; full log: {}",
+            log.path().display()
+        );
+        log.record(format!(
+            "drained oversized output and rejected it: {error:#}"
+        ));
+
+        let mut exact = io::Cursor::new(b"exactly bounded".to_vec());
+        let exact_limit = exact.get_ref().len();
+        let retained = read_to_end_bounded(&mut exact, exact_limit, "test stderr")
+            .expect("output at the exact limit must be retained");
+        assert_eq!(retained, b"exactly bounded");
+        assert_eq!(exact.position(), exact_limit as u64);
     }
 
     #[test]

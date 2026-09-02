@@ -77,6 +77,25 @@
         "sqlx-core-0.8.0" = "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM=";
       };
 
+      # Keep all workspace Rust packages on the same registry and git-source
+      # policy. In particular, crates.io archives come from its static CDN
+      # instead of the rate-limited API endpoint.
+      workspaceCargoLock = import ./workspace-cargo-lock.nix {
+        lockFile = ../Cargo.lock;
+        outputHashes = gitDepHashes;
+      };
+
+      workspaceRustPlatform = import ./workspace-rust-platform.nix {
+        inherit lib;
+        inherit (pkgs) rustPlatform fetchurl;
+      };
+
+      workspaceStaticRustPlatform = import ./workspace-rust-platform.nix {
+        inherit lib;
+        inherit (pkgs.pkgsStatic) rustPlatform;
+        inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
+      };
+
       # nixpkgs renamed this package from `claude-code-acp` to
       # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
       # revisions remain evaluable while newer revisions pick up the renamed
@@ -112,6 +131,7 @@
         # ../rust-toolchain.toml
         ../clippy.toml
         ../rustfmt.toml
+        ../nix/sway-headless.conf
         ../src
         ../assets
         ../resources
@@ -417,14 +437,11 @@
       # Build the ah binary from the workspace (unwrapped version for portable builds)
       # This version does not include the wrapper script, making it suitable for
       # portable distributions where the sandbox-tools path is not known at build time.
-      ah-binary-unwrapped = pkgs.rustPlatform.buildRustPackage rec {
+      ah-binary-unwrapped = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # rookie 0.5.6 runs `git rev-parse --short HEAD` in build.rs. The
           # Nix source has no .git directory, but providing git lets the build
@@ -460,14 +477,11 @@
       # Build the ah binary from the workspace (wrapped with sandbox-tools path)
       # This version includes a wrapper script that sets AH_SANDBOX_TOOLS_DIR
       # for the default Nix-based installation.
-      ah-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # rookie 0.5.6 runs `git rev-parse --short HEAD` in build.rs. The
           # Nix source has no .git directory, but providing git lets the build
@@ -531,14 +545,11 @@
       };
 
       # Build the ah-fs-snapshot-daemon binary from the workspace
-      ah-fs-snapshot-daemon-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-fs-snapshot-daemon-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-daemon";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -564,14 +575,11 @@
       # in-VM agent process can be launched under an AgentFS branch with
       # copy-on-write isolation + snapshot triggering driven by the
       # SC17 command-trace shim.
-      agentfs-daemon-binary = pkgs.rustPlatform.buildRustPackage rec {
+      agentfs-daemon-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "agentfs-daemon";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -596,14 +604,11 @@
       # shared library. VM/devcontainer images install it at
       # /usr/local/lib/libagentfs_interpose_shim.so; Nix packages expose the
       # same file under $out/lib for the CLI's package-relative lookup.
-      agentfs-interpose-shim-binary = pkgs.rustPlatform.buildRustPackage rec {
+      agentfs-interpose-shim-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "agentfs-interpose-shim";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -674,14 +679,11 @@
 
       # Build the agentfs-fuse binary from the workspace (Linux-only)
       # This is the standalone FUSE filesystem host for mounting agent workspaces.
-      agentfs-fuse-binary = pkgs.rustPlatform.buildRustPackage rec {
+      agentfs-fuse-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "agentfs-fuse";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -964,14 +966,11 @@
       # This is the follower daemon for multi-OS fleet testing
       # We wrap it with patchelf to make it use the system dynamic linker
       # so it can run in Ubuntu VMs without Nix store dependencies
-      ah-followerd-binary-unwrapped = pkgs.rustPlatform.buildRustPackage rec {
+      ah-followerd-binary-unwrapped = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-followerd";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1282,14 +1281,11 @@
           # pkgsStatic provides static musl libraries
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
+        workspaceStaticRustPlatform.buildRustPackage rec {
           pname = "agentfs-fuse-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "agentfs-fuse"
@@ -1326,14 +1322,11 @@
           # pkgsStatic provides fully static linking with musl
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
+        workspaceStaticRustPlatform.buildRustPackage rec {
           pname = "ah-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "ah-cli"
@@ -1390,14 +1383,11 @@
 
       # Build ah-rest-server binary from the workspace
       # This is the REST API server for agent-harbor with multi-tenant support
-      ah-rest-server-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-rest-server-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-rest-server";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1430,14 +1420,11 @@
       # Dedicated one-shot hosted migrator and credential-file preflight. This
       # package is separate from the serving binary so a systemd unit can receive
       # the owner credential without adding it to the serving process boundary.
-      ah-migrate-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-migrate-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-migrate";
         version = "0.1.0";
         src = ahMigrateWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1469,14 +1456,11 @@
       # overlaid into the generated product workspace at
       # platform/crates/ah-platform-access-point. This is the production hosted
       # plane entry point; ah-rest-server remains the OSS/readiness harness.
-      ah-platform-access-point-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-platform-access-point-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-platform-access-point";
         version = "0.0.1";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1505,14 +1489,11 @@
       # This is the Admin Dashboard Backend API for managing tenants, quotas,
       # API keys, usage statistics, and audit logs in multi-tenant deployments.
       # ==========================================================================
-      ah-admin-api-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-admin-api-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-admin-api";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1542,14 +1523,11 @@
       # 4100), BILLING_DATABASE_URL, STRIPE_SECRET_KEY, STRIPE_API_URL, and
       # STRIPE_WEBHOOK_SECRET from the environment.
       # ==========================================================================
-      ah-billing-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-billing-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-billing";
         version = "0.0.1";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1575,14 +1553,11 @@
       # real M5 stores against a shared Postgres so the
       # `nixos_test_sharded_two_replicas_failover` VM test can assert two
       # replicas + shared Postgres behind a balancer with owner-kill failover.
-      ah-m5-failover-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-m5-failover-check-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-m5-failover-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1608,14 +1583,11 @@
       # deterministic faults (kill -9, nftables partition, DB failover/PITR,
       # clock-step, connection-budget saturation, rolling mixed-schema upgrade)
       # and assert each M8 gate's real property end to end.
-      ah-m8-faults-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-m8-faults-check-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-m8-faults-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         # The harness depends on the full `ah-cli` (real operations worker +
         # reconciler), which transitively pulls onnxruntime + alsa — so mirror
@@ -1654,14 +1626,11 @@
       # It depends on the full `ah-cli` (real command-dispatch worker) and on
       # `ah-platform-api` (the hosted-cell boot path), so it mirrors the M8
       # harness's system deps (onnxruntime + alsa via ah-cli).
-      ah-m0-hosted-cell-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-m0-hosted-cell-check-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-m0-hosted-cell-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # ah-cli pulls in rookie, whose build.rs shells out to git.
           pkgs.gitMinimal
@@ -1704,14 +1673,11 @@
       # hosted-cell boot path + admin plane) + `ah-billing` (the projection /
       # entitlement guards), so it mirrors the M0/M8 harness system deps
       # (onnxruntime + alsa via ah-cli).
-      ah-m16-redteam-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-m16-redteam-check-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-m16-redteam-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # ah-cli pulls in rookie, whose build.rs shells out to git.
           pkgs.gitMinimal
@@ -1749,14 +1715,11 @@
         let
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
+        workspaceStaticRustPlatform.buildRustPackage rec {
           pname = "ah-fs-snapshots-daemon-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "ah-fs-snapshots-daemon"
@@ -1795,14 +1758,11 @@
         let
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
+        workspaceStaticRustPlatform.buildRustPackage rec {
           pname = "ah-remote-session-daemon-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "ah-remote-session-daemon"
@@ -1838,14 +1798,11 @@
         let
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
+        workspaceStaticRustPlatform.buildRustPackage rec {
           pname = "llm-api-proxy-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "llm-api-proxy"

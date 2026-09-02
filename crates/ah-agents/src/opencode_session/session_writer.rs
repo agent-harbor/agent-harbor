@@ -1327,10 +1327,11 @@ mod tests {
     }
 
     /// Write -> read via the production OpenCode read watcher (SQLite path)
-    /// yields the observed events. opencode records a completed tool part as a
-    /// single `ToolResult` (the watcher folds call+result into one event), so a
-    /// user turn + an assistant turn of text/tool/tool/text replays as
-    /// UserMessage, AgentMessage, ToolResult, ToolResult, AgentMessage.
+    /// yields the observed events. A completed OpenCode tool row retains both
+    /// its call input and result, so the watcher recovers `ToolUse` followed by
+    /// `ToolResult`. A user turn + an assistant turn of text/tool/tool/text
+    /// therefore replays as UserMessage, AgentMessage, two use/result pairs,
+    /// and AgentMessage.
     #[tokio::test]
     async fn test_write_read_round_trip_via_watcher() {
         use crate::session_watchers::{
@@ -1352,7 +1353,7 @@ mod tests {
         let mut rx = watcher.start(false).await.expect("start watcher");
 
         let mut entries = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..7 {
             match timeout(Duration::from_secs(5), rx.recv()).await {
                 Ok(Some(ev)) => entries.push(ev.entry_type),
                 Ok(None) => break,
@@ -1361,20 +1362,62 @@ mod tests {
         }
         watcher.stop().await.expect("stop watcher");
 
-        assert_eq!(entries.len(), 5, "entries: {entries:#?}");
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/opencode-session-writer");
+        std::fs::create_dir_all(&log_dir).expect("create round-trip test log dir");
+        let log_path = log_dir.join(format!("write-read-round-trip-{}.log", Uuid::new_v4()));
+        std::fs::write(
+            &log_path,
+            format!("db_path={db_path:?}\nentries={entries:#?}\n"),
+        )
+        .expect("write round-trip test log");
+        let failure_hint = format!("full log: {}", log_path.display());
+
+        assert_eq!(entries.len(), 7, "{failure_hint}");
         assert!(
-            matches!(&entries[0], SessionEntryType::UserMessage { content } if content == "List files and read main")
+            matches!(&entries[0], SessionEntryType::UserMessage { content } if content == "List files and read main"),
+            "{failure_hint}"
         );
-        assert!(matches!(&entries[1], SessionEntryType::AgentMessage { .. }));
-        assert!(matches!(
-            &entries[2],
-            SessionEntryType::ToolResult { tool_id, is_error, .. } if tool_id.starts_with("bash:") && !*is_error
-        ));
-        assert!(matches!(
-            &entries[3],
-            SessionEntryType::ToolResult { tool_id, .. } if tool_id.starts_with("read:")
-        ));
-        assert!(matches!(&entries[4], SessionEntryType::AgentMessage { .. }));
+        assert!(
+            matches!(&entries[1], SessionEntryType::AgentMessage { .. }),
+            "{failure_hint}"
+        );
+        let bash_call_id = match &entries[2] {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id: Some(tool_id),
+                ..
+            } if tool_name == "bash" => tool_id,
+            other => panic!("expected bash ToolUse, got {other:?}; {failure_hint}"),
+        };
+        assert!(
+            matches!(
+                &entries[3],
+                SessionEntryType::ToolResult { tool_id, is_error, .. }
+                    if tool_id.strip_prefix("bash:") == Some(bash_call_id.as_str()) && !*is_error
+            ),
+            "{failure_hint}"
+        );
+        let read_call_id = match &entries[4] {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id: Some(tool_id),
+                ..
+            } if tool_name == "read" => tool_id,
+            other => panic!("expected read ToolUse, got {other:?}; {failure_hint}"),
+        };
+        assert!(
+            matches!(
+                &entries[5],
+                SessionEntryType::ToolResult { tool_id, .. }
+                    if tool_id.strip_prefix("read:") == Some(read_call_id.as_str())
+            ),
+            "{failure_hint}"
+        );
+        assert!(
+            matches!(&entries[6], SessionEntryType::AgentMessage { .. }),
+            "{failure_hint}"
+        );
     }
 
     #[test]

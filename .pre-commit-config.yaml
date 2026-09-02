@@ -104,22 +104,21 @@ repos:
         pass_filenames: false
 
       - id: cargo-lock-is-locked
-        name: cargo metadata --locked
-        # Refuses a Cargo.lock that does not satisfy `--locked`. This lock has
-        # been broken at HEAD five times in recent history by a spurious
-        # detours-rs -> cc edge; each time, nothing failed until a human
-        # happened to run a --locked build. Cargo's own error names neither the
-        # package nor the edge, so the hook re-resolves and prints the diff.
+        name: cargo metadata --locked (all supported targets)
+        # Refuses a Cargo.lock that does not satisfy the complete dependency
+        # graph or any supported OS target graph. The recurring detours-rs ->
+        # cc edge is not in the pinned manifest; Cargo's generic diagnostic did
+        # not identify that edge, so the hook also prints the exact drift.
         entry: python3 scripts/hooks/check-cargo-lock.py
         language: system
         files: ^(?:.*/)?Cargo\.(?:lock|toml)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard
-        name: verify the Cargo.lock guard
+        name: verify the cross-platform Cargo.lock guard
         entry: python3 -m unittest scripts.test_check_cargo_lock
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/check-cargo-lock|test_check_cargo_lock)\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
         pass_filenames: false
 
       - id: verify-rust-gates-locked
@@ -414,11 +413,9 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
-          if [ -x target/debug/ah ]; then
-            AH_BIN=target/debug/ah
-          else
+          AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
+          if [ ! -x "$AH_BIN" ]; then
             cargo build -p ah-cli --bin ah >/dev/null
-            AH_BIN=target/debug/ah
           fi
           exec "$AH_BIN" lint "$@"
           ' --
@@ -446,11 +443,9 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
-          if [ -x target/debug/ah ]; then
-            AH_BIN=target/debug/ah
-          else
+          AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
+          if [ ! -x "$AH_BIN" ]; then
             cargo build -p ah-cli --bin ah >/dev/null
-            AH_BIN=target/debug/ah
           fi
           exec "$AH_BIN" lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
           ' --

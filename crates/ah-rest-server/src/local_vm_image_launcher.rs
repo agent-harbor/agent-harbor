@@ -1075,6 +1075,11 @@ mod tests {
         let create_calls = orchestrator.calls_for("create_vm");
         assert_eq!(create_calls.len(), 1, "{}", log.context());
         assert!(
+            orchestrator.calls_for("create_vm_with_bootstrap_carrier_policy").is_empty(),
+            "production local task launch must use ordinary strict create_vm and cannot select the recipe-builder exception. {}",
+            log.context()
+        );
+        assert!(
             create_calls[0].args.contains(&"image=layer4.qcow2".to_string()),
             "{}",
             log.context()

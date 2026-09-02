@@ -119,25 +119,28 @@
     - [X] Add a `just` target that validates the Linux prerequisite substrate.
 
 *** Verification
-    - test_name: e2e_linux_zero_touch_session_bootstrap
-      description: Integration test. Start a nested sway compositor, a private AT-SPI bus, and a RustDesk host process, then launch the GTK fixture into the session and assert it is reachable through Appium and that the RustDesk viewer can attach — all without any prior manual step or second OS login. Construct by running the full bootstrap sequence from a clean state and validating reachability through the public desktop API and the remote-view connection.
-      status: implemented
-
-    - test_name: e2e_linux_doctor_reports_capabilities
-      description: Integration test. Run `ah desktop doctor --json` on the Linux substrate and assert the output validates against the provisional capability schema with the correct feature states for tree.read, tree.write, screenshot, recording, ocr, screen_reader, and remote_view.
-      status: implemented
+    - test_name: just computer-use-linux-substrate
+      description: Integration target. Run =ah desktop doctor --json= and validate its provisional Linux capability schema, then drive the production =ah desktop session new=, =session info=, =session show=, =launch=, =tree=, and =session kill= CLI surfaces from a clean Linux environment. Assert that the managed session creates an owner-only private runtime, applies the bundled 1920x1080@60 sway configuration, publishes live Wayland, sway IPC, private D-Bus, and AT-SPI WebDriver endpoints, exposes the deterministic GTK fixture through the public accessibility tree, and removes the lifecycle process group, launched fixture PID, metadata, sockets, and runtime during teardown.
+      status: passing
 
 *** Implementation Details
     The `ah desktop doctor` command probes for the availability of each
     dependency (sway, AT-SPI, Appium, FFmpeg, Tesseract, RustDesk) and maps
     them to capability entries.  The Linux substrate module
     (`linux_substrate.rs`) bootstraps a headless sway compositor and a private
-    D-Bus session bus on demand.
+    D-Bus session bus on demand.  The headless sway configuration shared by the
+    desktop and browser/login session paths is compiled into the =ah= binary and
+    materialized with owner-only permissions in each runtime, so installed
+    binaries and builds using an external Cargo target directory do not depend
+    on the repository checkout at runtime.  The zero-touch test exercises this
+    production lifecycle instead of maintaining a second shell implementation
+    of socket discovery and process ownership.
 
 *** Key Source Files
     - =crates/ah-cli/src/use_cmd/mod.rs= — `ah use` subcommand entry point
     - =crates/ah-cli/src/use_cmd/desktop/mod.rs= — `ah desktop` subcommand
     - =crates/ah-cli/src/use_cmd/desktop/doctor.rs= — capability probing and report
+    - =crates/ah-cli/src/headless_sway.rs= — bundled headless compositor configuration lifecycle
     - =crates/ah-cli/src/use_cmd/desktop/linux_substrate.rs= — Linux session substrate
     - =tests/computer-use/e2e_linux_doctor_reports_capabilities.sh= — doctor schema validation test
     - =tests/computer-use/e2e_linux_zero_touch_session_bootstrap.sh= — session bootstrap test

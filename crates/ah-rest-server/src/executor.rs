@@ -6391,13 +6391,17 @@ fn apply_agent_env_overrides(
 
 const ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV: &str = "AH_ANTIGRAVITY_WORKSPACE_CACHE_HOME";
 
-/// Resolve a persistent workspace cache whose lexical path AntiGravity accepts.
+/// Resolve a persistent workspace cache whose application-owned path
+/// AntiGravity accepts.
 ///
 /// AntiGravity rejects project resources with any dot-prefixed path component.
 /// Linux's normal `~/.cache/ah/git-worktrees` location therefore produces a
 /// project with no active workspace, and a headless command tool waits forever.
 /// Keep provider semantics unchanged by overriding `AH_CACHE_HOME` only for the
-/// provisioning and cleanup subprocesses that belong to this agent.
+/// provisioning and cleanup subprocesses that belong to this agent. The
+/// resolved home is an isolation boundary supplied by Agent Harbor, so only the
+/// cache suffix below it is application-owned and subject to this validation.
+/// An explicit override is user-selected and is therefore validated in full.
 fn antigravity_workspace_cache_home(
     software: &AgentSoftware,
     agent_env_overrides: &[(String, String)],
@@ -6415,11 +6419,11 @@ fn antigravity_workspace_cache_home(
         .find(|(name, _)| name == ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV)
         .map(|(_, value)| value.clone())
         .or_else(|| std::env::var(ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV).ok());
-    let cache_home = match configured {
+    let (cache_home, trusted_home) = match configured {
         Some(value) if value.trim().is_empty() => {
             anyhow::bail!("{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must not be empty")
         }
-        Some(value) => PathBuf::from(value),
+        Some(value) => (PathBuf::from(value), None),
         // The redirectable home: this directory is created and written by Agent
         // Harbor (it holds materialized workspaces for AntiGravity sessions), so
         // an isolated caller must be able to move it — which is also why the
@@ -6427,22 +6431,51 @@ fn antigravity_workspace_cache_home(
         // Windows (`SHGetKnownFolderPath(FOLDERID_Profile)` ignores
         // `HOME`/`USERPROFILE`), and AntiGravity is a Windows-supported agent, so
         // this was a live path to the developer's real profile.
-        None => ah_core::resolve_effective_user_home()
-            .context("resolve home directory for AntiGravity's visible workspace cache")?
-            .join("AgentHarborWorkspaces"),
+        None => {
+            let home = ah_core::resolve_effective_user_home()
+                .context("resolve home directory for AntiGravity's visible workspace cache")?;
+            (home.join("AgentHarborWorkspaces"), Some(home))
+        }
     };
 
+    validate_antigravity_workspace_cache_home(&cache_home, trusted_home.as_deref())?;
+
+    Ok(Some(cache_home))
+}
+
+/// Validate the path components owned by the AntiGravity workspace cache.
+///
+/// `trusted_home` is the AH-selected isolation root for the default cache. Its
+/// ancestors are outside this function's control and may legitimately be
+/// hidden (for example, a test harness rooted below `.aht-*`). Explicit
+/// overrides have no trusted prefix and must therefore be visible end to end.
+fn validate_antigravity_workspace_cache_home(
+    cache_home: &Path,
+    trusted_home: Option<&Path>,
+) -> Result<()> {
     if !cache_home.is_absolute() {
         anyhow::bail!(
             "{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must be an absolute path, got {}",
             cache_home.display()
         );
     }
-    if cache_home.components().any(|component| {
-        let std::path::Component::Normal(name) = component else {
-            return false;
-        };
-        name.to_string_lossy().starts_with('.')
+    let application_owned_path = match trusted_home {
+        Some(home) => cache_home.strip_prefix(home).with_context(|| {
+            format!(
+                "AntiGravity's managed workspace cache {} must remain inside the isolated home {}",
+                cache_home.display(),
+                home.display()
+            )
+        })?,
+        None => cache_home,
+    };
+    if application_owned_path.components().any(|component| match component {
+        std::path::Component::Normal(name) => name.to_string_lossy().starts_with('.'),
+        // `strip_prefix` is lexical: `trusted/../escape` retains its prefix but
+        // resolves outside it. Treat parent traversal as a dot-prefixed
+        // component both here and for explicit overrides.
+        std::path::Component::ParentDir => true,
+        _ => false,
     }) {
         anyhow::bail!(
             "{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must not contain dot-prefixed path components; \
@@ -6451,7 +6484,7 @@ fn antigravity_workspace_cache_home(
         );
     }
 
-    Ok(Some(cache_home))
+    Ok(())
 }
 
 /// Convert an ah_core::task_manager::SessionEvent to an ah_rest_api_contract::SessionEvent.
@@ -7469,6 +7502,35 @@ mod tests {
     use tempfile;
     use tokio::io::AsyncWriteExt;
 
+    /// Restore process-global environment state even when a test panics.
+    struct EnvVarGuard {
+        name: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let original = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, original }
+        }
+
+        fn remove(name: &'static str) -> Self {
+            let original = std::env::var_os(name);
+            std::env::remove_var(name);
+            Self { name, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
     /// Regression: AntiGravity's visible workspace cache must stay inside the
     /// home this process was told to use.
     ///
@@ -7485,46 +7547,51 @@ mod tests {
     /// the old resolver could return only the decoy (unix) or the real profile
     /// (Windows).
     #[test]
-    fn antigravity_workspace_cache_home_stays_inside_an_isolated_home() {
-        // `tempfile::TempDir::new()` names its directory `.tmpXXXXXX`, and this
-        // function deliberately REJECTS any dot-prefixed component because
-        // AntiGravity refuses hidden workspace roots. Use an explicit visible
-        // prefix so the fixture exercises the home resolution rather than
-        // tripping that (correct) guard.
-        let isolated = tempfile::Builder::new()
-            .prefix("ah-isolated-home")
-            .tempdir()
-            .expect("create isolated home");
+    #[serial_test::serial(env)]
+    fn antigravity_workspace_cache_home_stays_inside_an_isolated_home() -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("antigravity_workspace_cache_home_stays_inside_an_isolated_home")?;
+        let harness = tempfile::tempdir().expect("create harness ancestor");
+        let isolated = harness.path().join(".hidden-harness").join("run").join("ah-isolated-home");
+        std::fs::create_dir_all(&isolated).expect("create isolated home");
         let decoy = tempfile::Builder::new()
             .prefix("ah-decoy-home")
             .tempdir()
             .expect("create decoy home");
 
-        std::env::remove_var(ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV);
-        std::env::set_var("HOME", decoy.path());
-        std::env::set_var("USERPROFILE", decoy.path());
-        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+        let _cache_override = EnvVarGuard::remove(ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV);
+        let _home = EnvVarGuard::set("HOME", decoy.path());
+        let _userprofile = EnvVarGuard::set("USERPROFILE", decoy.path());
+        let _test_home = EnvVarGuard::set(ah_core::AH_TEST_HOME_ENV, &isolated);
 
         let unredirected = dirs::home_dir();
         assert_ne!(
             unredirected.as_deref(),
-            Some(isolated.path()),
+            Some(isolated.as_path()),
             "fixture is meaningless: dirs::home_dir() already returns the              isolated home ({unredirected:?}), so this would pass on the old code"
         );
 
         let resolved = antigravity_workspace_cache_home(&AgentSoftware::AntiGravity, &[])
             .expect("resolving the cache home must succeed")
             .expect("AntiGravity must get a cache home");
+        let expected = isolated.join("AgentHarborWorkspaces");
+        std::fs::write(
+            &log_path,
+            format!(
+                "isolated_home={}\nexpected={}\nresolved={}\n",
+                isolated.display(),
+                expected.display(),
+                resolved.display()
+            ),
+        )?;
 
-        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
-
-        assert!(
-            resolved.starts_with(isolated.path()),
-            "the AntiGravity workspace cache resolved to {} — outside the              isolated home {}",
-            resolved.display(),
-            isolated.path().display()
+        assert_eq!(
+            resolved,
+            expected,
+            "the default AntiGravity cache must be the direct application-owned suffix; log: {}",
+            log_path.display()
         );
-        assert!(resolved.ends_with("AgentHarborWorkspaces"));
+        Ok(())
     }
     use tokio::sync::{Notify, oneshot};
     use tokio::time::{sleep, timeout};
@@ -8008,6 +8075,47 @@ mod tests {
         assert!(
             error.to_string().contains("dot-prefixed path components"),
             "the validation error must explain AntiGravity's restriction; log: {}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_workspace_cache_rejects_hidden_managed_suffix() -> anyhow::Result<()> {
+        let log_path = m64_log_path("antigravity_workspace_cache_rejects_hidden_managed_suffix")?;
+        #[cfg(windows)]
+        let isolated_home = PathBuf::from(r"C:\.aht-runner\run\isolated-home");
+        #[cfg(not(windows))]
+        let isolated_home = PathBuf::from("/tmp/.aht-runner/run/isolated-home");
+        let hidden_cache = isolated_home.join(".private").join("AgentHarborWorkspaces");
+        let escaped_cache = isolated_home.join("..").join("outside").join("AgentHarborWorkspaces");
+
+        let error =
+            validate_antigravity_workspace_cache_home(&hidden_cache, Some(isolated_home.as_path()))
+                .expect_err("a hidden component in the AH-owned cache suffix must fail");
+        let escape_error = validate_antigravity_workspace_cache_home(
+            &escaped_cache,
+            Some(isolated_home.as_path()),
+        )
+        .expect_err("parent traversal in the AH-owned suffix must fail closed");
+        std::fs::write(
+            &log_path,
+            format!(
+                "isolated_home={}\nhidden_cache={}\nhidden_error={error:#}\nescaped_cache={}\nescape_error={escape_error:#}\n",
+                isolated_home.display(),
+                hidden_cache.display(),
+                escaped_cache.display()
+            ),
+        )?;
+
+        assert!(
+            error.to_string().contains("dot-prefixed path components"),
+            "the validation error must reject hidden AH-owned components; log: {}",
+            log_path.display()
+        );
+        assert!(
+            escape_error.to_string().contains("dot-prefixed path components"),
+            "the validation error must reject lexical escapes; log: {}",
             log_path.display()
         );
         Ok(())
