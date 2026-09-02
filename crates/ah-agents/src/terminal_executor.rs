@@ -330,7 +330,12 @@ impl TerminalHandle {
         }
     }
 
-    #[cfg(test)]
+    // `#[cfg(test)]` alone is not enough: the single caller,
+    // `terminal_kill_confirms_completion_and_keeps_terminal_state`, is itself
+    // `#[cfg(unix)]`, so on a Windows test build this compiles with no callers
+    // and trips the `-D warnings` clippy gate with `method is never used`.
+    // Gate it exactly as its caller is gated.
+    #[cfg(all(test, unix))]
     async fn wait_for_completion(&self) -> Result<ExitStatus> {
         let mut lifecycle = self.lifecycle.clone();
         loop {
