@@ -351,8 +351,29 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
     #[cfg(windows)]
     {
         // Windows: use named pipes instead of Unix sockets.
-        let endpoint = std::env::var("AH_TASK_MANAGER_PIPE")
-            .unwrap_or_else(|_| r"\\.\pipe\agent-harbor-task-manager".into());
+        //
+        // The default name carries the dev-mode worktree suffix, for the same
+        // reason `socket_dir()` below routes through a per-worktree base: a
+        // named pipe lives in a MACHINE-GLOBAL namespace, and Windows rejects a
+        // second first-instance bind of a name a live process already owns. So
+        // two worktrees running tests at once had the second daemon die with
+        //
+        //   named pipe \\.\pipe\agent-harbor-task-manager is already owned by a
+        //   live process ... Access is denied. (os error 5)
+        //
+        // surfacing as "daemon exited during initialisation before signalling
+        // readiness" — the Windows analogue of the shared-tmux-socket
+        // cross-fire that `scripts/run-test-suite.sh` exists to prevent, and
+        // indistinguishable from a product bug at the call site.
+        //
+        // `get_worktree_suffix()` returns `None` outside dev mode, so a
+        // production daemon keeps the well-known name that clients discover.
+        let endpoint = std::env::var("AH_TASK_MANAGER_PIPE").unwrap_or_else(|_| {
+            match ah_domain_types::workspace::get_worktree_suffix() {
+                Some(suffix) => format!(r"\\.\pipe\agent-harbor-task-manager-{suffix}"),
+                None => r"\\.\pipe\agent-harbor-task-manager".to_string(),
+            }
+        });
         std::path::PathBuf::from(endpoint)
     }
     #[cfg(not(windows))]
@@ -607,16 +628,61 @@ mod tests {
         );
     }
 
+    /// Production keeps the well-known pipe name, because that is the name
+    /// clients discover. Only dev mode adds the worktree suffix.
     #[cfg(windows)]
     #[test]
     fn task_manager_socket_path_uses_windows_default_pipe() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         std::env::remove_var("AH_TASK_MANAGER_PIPE");
+        std::env::remove_var("AH_DEV_MODE");
         let path = task_manager_socket_path();
         assert_eq!(
             path.to_string_lossy(),
             r"\\.\pipe\agent-harbor-task-manager"
         );
+    }
+
+    /// Regression: a named pipe lives in a MACHINE-GLOBAL namespace, so two
+    /// worktrees running tests concurrently fought over one name and the second
+    /// daemon died with `already owned by a live process ... Access is denied`,
+    /// surfacing as "daemon exited during initialisation before signalling
+    /// readiness". In dev mode the name must therefore carry the worktree
+    /// suffix, exactly as `socket_dir()` isolates the unix socket directory.
+    ///
+    /// Meaningful on unix too: the assertion is that the dev-mode path differs
+    /// from the production one and is worktree-derived, which the old
+    /// unconditional constant fails on any platform.
+    #[cfg(windows)]
+    #[test]
+    fn task_manager_pipe_is_worktree_isolated_in_dev_mode() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var("AH_TASK_MANAGER_PIPE");
+        std::env::set_var("AH_DEV_MODE", "1");
+
+        let path = task_manager_socket_path();
+        let rendered = path.to_string_lossy().into_owned();
+        // Read the suffix while AH_DEV_MODE is still set — `get_worktree_suffix`
+        // returns `None` without it, which would make the check below vacuous.
+        let suffix = ah_domain_types::workspace::get_worktree_suffix();
+
+        std::env::remove_var("AH_DEV_MODE");
+
+        // Only assert isolation when this checkout actually resolves a worktree
+        // identifier; otherwise `get_worktree_suffix()` legitimately returns
+        // `None` and the production name is correct.
+        if let Some(suffix) = suffix {
+            assert_eq!(
+                rendered,
+                format!(r"\\.\pipe\agent-harbor-task-manager-{suffix}"),
+                "dev-mode pipe must be worktree-scoped so two checkouts cannot \
+                 collide in the global pipe namespace"
+            );
+            assert_ne!(
+                rendered, r"\\.\pipe\agent-harbor-task-manager",
+                "dev-mode pipe must not reuse the production name"
+            );
+        }
     }
 
     #[cfg(windows)]
