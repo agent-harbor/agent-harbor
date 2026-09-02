@@ -909,6 +909,22 @@ mod tests {
         loop {
             match listener.accept() {
                 Ok((mut stream, _addr)) => {
+                    // The listener is non-blocking so this loop can poll for a
+                    // deadline. On Windows the ACCEPTED socket inherits that
+                    // mode, which makes `read_http_request`'s `set_read_timeout`
+                    // a no-op: its first `read` returns `WouldBlock` the instant
+                    // the client has not yet written, and that maps to a hard
+                    // `read request:` error. The client then sees the socket
+                    // die mid-request and reports `ECONNRESET`.
+                    //
+                    // That is the whole flake: whether the request bytes had
+                    // already arrived by the time we called `read` depended on
+                    // scheduling, so it passed on an idle machine and failed on
+                    // a busy one. Put the accepted socket back into blocking
+                    // mode, which is what the read timeout below assumes.
+                    stream
+                        .set_nonblocking(false)
+                        .map_err(|err| format!("set accepted socket blocking: {err}"))?;
                     let request = read_http_request(&mut stream)?;
                     return Ok((stream, request));
                 }
