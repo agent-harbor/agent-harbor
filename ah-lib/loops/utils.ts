@@ -27,7 +27,14 @@ export { flagBool, flagList, flagNumber, flagOptional, flagString };
 
 /** Terminal session statuses reported over the event stream. */
 const COMPLETED_STATUSES = new Set(['completed', 'succeeded', 'done']);
-const FAILED_STATUSES = new Set(['failed', 'error', 'cancelled', 'canceled', 'timed_out']);
+const FAILED_STATUSES = new Set([
+  'failed',
+  'error',
+  'cancelled',
+  'canceled',
+  'stopped',
+  'timed_out',
+]);
 
 export class SessionFailedError extends Error {
   constructor(
@@ -42,25 +49,29 @@ export class SessionFailedError extends Error {
 /**
  * Wait for a spawned session to finish by consuming its SSE stream.
  *
- * Completion is signalled either by the final turn (`turn_complete` with
- * `final`, the shape `Task-Orchestration-SDK.md` uses in its worked example) or
- * by a terminal status event. A stream that ends without either is an error,
- * not a success — silently treating a dropped connection as "done" is how a
- * loop marches on top of work that never happened.
+ * A final turn (`turn_complete` with `final`) is only a candidate completion;
+ * the durable session resource must confirm it. Terminal status events remain
+ * authoritative when they arrive on the stream. A stream that ends without a
+ * terminal status is reconciled against that resource rather than treated as
+ * success merely because the child emitted output.
  */
 export async function waitForSession(sessionId: string): Promise<void> {
-  let sawTerminal = false;
+  let sawTurnComplete = false;
 
   for await (const event of sdk.subscribeEvents(sessionId)) {
     const e = event as { type?: string; final?: boolean; status?: string; error?: string };
 
     if (e.type === 'turn_complete' && e.final) {
-      sawTerminal = true;
-      break;
+      // A final turn is not the durable session boundary. In particular, an
+      // agent can emit it before its recorder flushes tool-driven workspace
+      // edits and before REST stores the terminal session status.
+      sawTurnComplete = true;
+      continue;
     }
     if (e.type === 'session_completed') {
-      sawTerminal = true;
-      break;
+      // Older/mock servers may expose this notification, but the durable
+      // session status is the completion boundary used by the loop.
+      continue;
     }
     if (e.type === 'session_error') {
       throw new SessionFailedError(sessionId, e.error ?? 'session_error');
@@ -71,14 +82,28 @@ export async function waitForSession(sessionId: string): Promise<void> {
       throw new SessionFailedError(sessionId, status);
     }
     if (status && COMPLETED_STATUSES.has(status)) {
-      sawTerminal = true;
-      break;
+      // DatabaseSessionStore persists a status event before broadcasting it,
+      // so a terminal status frame is already the durable lifecycle boundary.
+      return;
     }
   }
 
-  if (!sawTerminal) {
-    throw new SessionFailedError(sessionId, 'event stream ended before the session completed');
+  // SSE is a live notification channel, while the session resource is the
+  // durable lifecycle record. A stream may close after the process completed
+  // but before its final status frame reaches this subscriber; consult the
+  // record so concurrent loop phases do not race the workspace flush.
+  const session = await sdk.readSession(sessionId);
+  const status = session.status?.toLowerCase();
+  if (status && COMPLETED_STATUSES.has(status)) return;
+  if (status && FAILED_STATUSES.has(status)) {
+    throw new SessionFailedError(sessionId, status);
   }
+  throw new SessionFailedError(
+    sessionId,
+    sawTurnComplete
+      ? `session status is ${session.status ?? 'unknown'} after its final turn`
+      : 'event stream ended before the session completed',
+  );
 }
 
 /** Spawn a session, log its id, and wait for it to finish. */

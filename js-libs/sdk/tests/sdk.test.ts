@@ -67,6 +67,26 @@ describe('TaskOrchestrationSDK', () => {
     );
   });
 
+  it('reads a task-scoped session resource with an encoded id', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.method).toBeUndefined();
+      expect(new Headers(init?.headers).get('Authorization')).toBe('AhSdkToken token-1');
+      expect(String(input)).toBe('http://localhost:3001/api/v1/sessions/session%2F1');
+      return json({ id: 'session/1', status: 'completed' });
+    });
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    await expect(sdk.readSession('session/1')).resolves.toMatchObject({
+      id: 'session/1',
+      status: 'completed',
+    });
+  });
+
   it('closes the event stream when the consumer stops reading', async () => {
     // A consumer breaks out of `subscribeEvents` as soon as its session reports
     // a terminal event. If the body is not cancelled the socket stays open, and

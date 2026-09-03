@@ -55,6 +55,7 @@ const SDK_CAPABILITIES: &[&str] = &[
     "cancelSession",
     "branchSession",
     "subscribeEvents",
+    "readSession",
     "readTask",
     "readTaskSessions",
     "readMilestones",

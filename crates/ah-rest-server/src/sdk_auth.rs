@@ -450,6 +450,9 @@ fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerErro
 
 fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
     match tail {
+        // `readSession` is the durable counterpart to `subscribeEvents`.
+        // Keep it task-scoped through `session_belongs_to_task` above.
+        "" => allow_method(method, &[Method::GET, Method::DELETE]),
         "/events" => allow_method(method, &[Method::GET]),
         // `submitResult` is NOT role-gated: it writes only the calling session's
         // own record. What bounds it is the check above — the session must
@@ -458,7 +461,6 @@ fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerE
         "/result" => allow_method(method, &[Method::POST]),
         "/pause" | "/resume" | "/stop" => allow_method(method, &[Method::POST]),
         "/branch" => allow_method(method, &[Method::POST]),
-        "" => allow_method(method, &[Method::DELETE]),
         _ => Err(sdk_forbidden()),
     }
 }
@@ -558,6 +560,18 @@ mod tests {
         );
         assert_eq!(parse_session_path("/sessions/s-1"), Some(("s-1", "")));
         assert_eq!(parse_session_path("/tasks/t-1"), None);
+    }
+
+    #[test]
+    fn session_resource_read_is_allowed_without_widening_session_mutations() {
+        assert!(authorize_session_sdk_tail(&Method::GET, "").is_ok());
+        assert!(authorize_session_sdk_tail(&Method::DELETE, "").is_ok());
+        for method in [Method::POST, Method::PUT, Method::PATCH] {
+            assert!(
+                authorize_session_sdk_tail(&method, "").is_err(),
+                "unexpected mutation method allowed for session resource: {method}"
+            );
+        }
     }
 
     // `/ask` is the third unscoped SDK route. It must be reachable with POST

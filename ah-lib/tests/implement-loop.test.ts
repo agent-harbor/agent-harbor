@@ -70,10 +70,10 @@ vi.mock('@agent-harbor/sdk', () => ({
       onSession(request.role, request.prompt);
       return { id: `session-${sessions.length}` };
     },
-    // The loop waits on the event stream; a single terminal event is what a
-    // completed session looks like from here.
+    // The loop waits on the event stream; this terminal status is the
+    // durable lifecycle event, rather than a final-turn notification.
     subscribeEvents: async function* () {
-      yield { type: 'turn_complete', final: true };
+      yield { type: 'status', status: 'completed' };
     },
   },
 }));
