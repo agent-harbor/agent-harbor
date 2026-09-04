@@ -117,6 +117,16 @@ CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
 # package here makes `build-rust-test-binaries` sufficient on its own, so a
 # narrowed run does not have to rediscover them.
 CARGO_BUILD_AH_COMMAND_TRACE_E2E := "-p ah-command-trace-e2e-tests"
+# The CLI parity tests (`*_parity_test.rs`) exec these standalone daemons and
+# CLIs from `target/debug` to diff their `--help` against `ah`'s subcommands.
+# Nothing else in the test build depends on their BINARIES — `ah-cli` depends on
+# the crates as libraries, which does not produce `target/debug/<name>.exe` — so
+# after a `cargo clean` the parity tests failed with
+# `failed to execute ah-followerd --help: NotFound`. That reads as a product
+# regression rather than a missing artifact. Naming them here makes
+# `build-rust-test-binaries` sufficient on its own, same rationale as the
+# command-trace helpers above.
+CARGO_BUILD_PARITY_BINARIES := "-p ah-followerd -p ah-fleetctl -p ah-access-pointd"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
 CARGO_BUILD_MOCK_TUI_DASHBOARD := "-p mock-tui-dashboard"
@@ -178,6 +188,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
   CARGO_BUILD_LLM_API_PROXY + " " + \
+  CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
 
 # Windows builds the AgentFS test surface that applies there: the WinFSP
@@ -201,6 +212,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_AH_CLI + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
+  CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_LLM_API_PROXY
 
 # Windows test exclusions:
