@@ -8562,7 +8562,8 @@ pub struct CreateStartingPointArtifactParams {
 pub struct RecordLayer3ProjectImageArtifactParams {
     /// Repository URL or local repository identifier.
     pub repo_url: String,
-    /// Resolved source commit used to build the project image.
+    /// Resolved Git commit materialized in the project image, or the commit
+    /// from which declared inputs were captured for dependency-only Layer 3.
     pub resolved_source_commit: String,
     /// Source ref requested before resolution, when known.
     pub source_ref: Option<String>,
@@ -8576,6 +8577,8 @@ pub struct RecordLayer3ProjectImageArtifactParams {
     /// the build are never added to these bytes. Other user-authored literals
     /// are retained verbatim and therefore must not contain secrets.
     pub recipe_toml: String,
+    /// Source boundary represented by the Layer-3 image.
+    pub source_materialization: ah_domain_types::starting_point::StartingPointSourceMaterialization,
     /// Parent Layer-2/base image reference.
     pub parent_base_image: String,
     /// Parent Layer-2/base digest or alias fallback used in the cache key.
@@ -8998,9 +9001,34 @@ impl StartingPointStore {
         use ah_domain_types::starting_point::{
             ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactIdentityInput,
             StartingPointArtifactInit, StartingPointRetentionClass,
+            StartingPointSourceMaterialization,
         };
 
         validate_persisted_recipe_toml_size(&params.recipe_toml)?;
+        if params.source_materialization == StartingPointSourceMaterialization::DependencyInputsOnly
+        {
+            let valid_cache_key = params.recipe_cache_key.len() == 64
+                && params.recipe_cache_key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && params.recipe_cache_key.bytes().all(|byte| !byte.is_ascii_uppercase());
+            let valid_commit = matches!(params.resolved_source_commit.len(), 40 | 64)
+                && params
+                    .resolved_source_commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+            if !valid_cache_key || !valid_commit {
+                return Err(crate::Error::generic(
+                    "dependency-only Layer-3 artifacts require a lowercase SHA-256 cache key and a resolved SHA-1 or SHA-256 Git OID",
+                ));
+            }
+            if !params
+                .provider_reference
+                .ends_with(&format!("layer3-{}", params.recipe_cache_key))
+            {
+                return Err(crate::Error::generic(
+                    "dependency-only Layer-3 provider reference is not content-addressed by the complete cache key",
+                ));
+            }
+        }
 
         let mut parent_metadata = BTreeMap::new();
         parent_metadata.insert(
@@ -9018,6 +9046,7 @@ impl StartingPointStore {
                 kind: params.artifact_kind,
                 parent_layer: None,
                 recipe_cache_key: None,
+                source_materialization: StartingPointSourceMaterialization::FullCheckout,
                 resolved_source_commit: &params.parent_base_image_digest,
                 source_ref: None,
                 execution_environment: &params.execution_environment,
@@ -9037,6 +9066,21 @@ impl StartingPointStore {
             "parent_base_image_digest".to_string(),
             params.parent_base_image_digest.clone(),
         );
+        if params.source_materialization == StartingPointSourceMaterialization::DependencyInputsOnly
+        {
+            provider_metadata.insert(
+                "source_materialization".to_string(),
+                "dependency-inputs-only".to_string(),
+            );
+            provider_metadata.insert(
+                "dependency_cache_key".to_string(),
+                params.recipe_cache_key.clone(),
+            );
+            provider_metadata.insert(
+                "immutable_reference".to_string(),
+                "content-addressed-v1".to_string(),
+            );
+        }
         let provider_native_artifact_ref = ProviderNativeArtifactRef {
             provider: params.provider.clone(),
             reference: params.provider_reference.clone(),
@@ -9046,6 +9090,7 @@ impl StartingPointStore {
             kind: params.artifact_kind,
             parent_layer: Some(parent_layer),
             recipe_cache_key: Some(params.recipe_cache_key.clone()),
+            source_materialization: params.source_materialization,
             resolved_source_commit: params.resolved_source_commit.clone(),
             source_ref: params.source_ref.clone(),
             execution_environment: params.execution_environment.clone(),
@@ -9156,6 +9201,8 @@ impl StartingPointStore {
             kind: params.artifact_kind,
             parent_layer: Some(parent_layer),
             recipe_cache_key: Some(params.recipe_cache_key.clone()),
+            source_materialization:
+                ah_domain_types::starting_point::StartingPointSourceMaterialization::FullCheckout,
             resolved_source_commit: params.resolved_source_commit.clone(),
             source_ref: params.source_ref.clone(),
             execution_environment: params.execution_environment.clone(),
@@ -10148,6 +10195,52 @@ impl StartingPointStore {
         let rows = query.fetch_all(tx.as_mut()).await?;
 
         let mut result = Vec::new();
+        for row in rows {
+            result.push(Self::map_row(&row)?);
+        }
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Find a bounded set of active artifacts by repository and recipe key.
+    ///
+    /// Dependency-only Layer-3 selection uses this indexed lookup instead of
+    /// scanning every historical starting point for a repository.
+    pub async fn find_by_recipe_cache_key(
+        &self,
+        repo_url: &str,
+        recipe_cache_key: &str,
+        limit: u32,
+    ) -> crate::Result<Vec<StartingPointRecord>> {
+        if !(1..=100).contains(&limit) {
+            return Err(crate::Error::generic(
+                "Layer-3 recipe-cache lookup limit must be between 1 and 100",
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let template = format!(
+            "SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json, \
+                    created_at, disk_usage_bytes, creation_duration_ms, \
+                    status, tombstoned_at, updated_at, last_used_at, use_count, \
+                    artifact_json, artifact_kind, artifact_identity, \
+                    parent_artifact_identity, recipe_cache_key, resolved_source_commit, \
+                    source_ref, execution_environment_json, architecture_json, \
+                    provider_artifact_ref_json, artifact_size_bytes, \
+                    artifact_build_duration_ms, artifact_created_at, \
+                    artifact_last_used_at, artifact_use_count, retention_class \
+             FROM starting_points \
+             WHERE CAST(org_id AS TEXT) = ? AND repo_url = ? \
+               AND recipe_cache_key = ? AND status = 'active' \
+             ORDER BY created_at DESC LIMIT {limit}",
+        );
+        let sql = portable_conn(tx.as_mut(), &template);
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(repo_url)
+            .bind(recipe_cache_key)
+            .fetch_all(tx.as_mut())
+            .await?;
+        let mut result = Vec::with_capacity(rows.len());
         for row in rows {
             result.push(Self::map_row(&row)?);
         }

@@ -398,8 +398,8 @@ fn capture_layer3_source_plan_with_hook(
     let frozen_checkout = checkout_seed.snapshot.workspace_path();
     let dependency_inputs = tracked_layer3_dependency_inputs(recipe, frozen_checkout)?;
     let stage_dependency_inputs = recipe
-        .layer3_stages()
-        .iter()
+        .execution_stages()
+        .into_iter()
         .map(|stage| {
             tracked_dependency_inputs_for_globs(&stage.cache_key_inputs, frozen_checkout)
                 .map(|inputs| (stage.name.clone(), inputs))

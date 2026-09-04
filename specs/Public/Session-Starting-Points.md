@@ -302,7 +302,7 @@ The image-backed model has three reusable layers above the upstream OS image:
 | Layer                                | Cadence                               | Contents                                                                                                                         | Examples                                                                     |
 | ------------------------------------ | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | Layer 2: AH base image               | AH release                            | `ah` binary, agent user, enrollment stack, agent CLIs, snapshot tooling, sudo policy needed by AH services                       | OCI base image, QCOW2 base image, cloud AMI/GCE image/ACG image              |
-| Layer 3: project dependency image    | Project recipe or dependency change   | Project checkout seed, Nix/devshell or language dependencies, package caches, toolchain caches, optional test harness setup      | `ah vm build` project image, devcontainer project image                      |
+| Layer 3: project dependency image    | Project recipe or dependency change   | Declared dependency inputs, Nix/devshell or language dependencies, package caches, toolchain caches, optional test harness setup | `ah vm build` project image, devcontainer project image                      |
 | Layer 4: branch starting-point image | Tracked branch tip or explicit commit | Latest selected commit/ref materialized on top of Layer 3, configured build command already run, incremental build caches warmed | `ah vm starting-point`, OCI `startingpoint-*` tag, cloud reusable task image |
 
 Layer 4 is the artifact that per-task agents should normally start from when
@@ -333,12 +333,17 @@ Each artifact stores:
 - size, build duration, created timestamp, last-used timestamp, use count, and
   retention class
 
-Artifact identity is deterministic over the immutable selector fields: artifact
-kind, parent layer, recipe cache key, resolved source commit, source ref,
-execution environment, architecture, and provider-native artifact reference.
-Changing any of those fields produces a different artifact identity. Mutable
-lifecycle fields (`size_bytes`, `build_duration`, `created_at`, `last_used_at`,
-`use_count`, and `retention_class`) are excluded from identity so usage tracking,
+Artifact identity is deterministic over the immutable selector fields. Legacy
+full-checkout artifacts use the v1 identity over artifact kind, parent layer,
+recipe cache key, resolved source commit, source ref, execution environment,
+architecture, and provider-native artifact reference. Dependency-only Layer-3
+artifacts use the v2 identity over artifact kind, parent layer, recipe cache
+key, source-materialization kind, execution environment, architecture,
+provider, and content-addressed provider reference. Their source commit and ref
+remain provenance but are excluded from identity so an unchanged dependency
+artifact is reused across ordinary source changes. Mutable lifecycle fields
+(`size_bytes`, `build_duration`, `created_at`, `last_used_at`, `use_count`, and
+`retention_class`) are excluded from both identity versions so usage tracking,
 size reconciliation, and retention policy changes do not rewrite artifact
 identity.
 
@@ -431,9 +436,13 @@ implementation convenience. The dependency-warmup intermediate identity is the
 base identity plus recipe and bounded dependency-input identity. The finalized
 project/starting-point artifact additionally includes the frozen superproject
 commit, direct-submodule manifest, tracked dirty patch identity when applicable,
-final-stage scripts, and post-warmup carriers. Current production recipes still
-express both warmup and final bootstrap as legacy Layer-3 stages; making that
-artifact split a first-class Layer-3/Layer-4 recipe boundary is outstanding.
+final-stage scripts, and post-warmup carriers. Production Linux VM and
+devcontainer recipes express the warmup as an explicit dependency-only Layer 3
+and checkout/bootstrap/build/verification as Layer 4. A Layer-3 build publishes
+a content-addressed provider reference and immutable artifact record that are
+independent of ordinary tracked-source commits; Layer 4 records the frozen
+source identity and its Layer-3 parent. Legacy recipes may retain an in-Layer-3
+checkout boundary by declaring post-warmup Layer-3 stages.
 Conditional dependency-warmup stages MUST fail closed unless every enabled
 provider evaluates the condition with identical inputs and places the source
 boundary at the same point; the current dependency-first lowering therefore
@@ -1141,10 +1150,10 @@ Current implementation notes:
   for the supported cloud orchestrator ids, but implementation still needs to
   bridge concrete cloud VM adapters' native image launch operations with
   provider-native task handoff, size/cost reporting, and crash-safe cleanup.
-- The recipe driver already supports local VM and devcontainer project images,
-  but the shared idempotent recipe IR described above has not yet been fully
-  lowered across Dockerfile/BuildKit, local VM builders, and cloud image
-  builders.
+- The shared idempotent recipe action contract is lowered by the current
+  Dockerfile/BuildKit and local VM recipe builders. Cloud build planning retains
+  the same action contract, but no in-repository production consumer currently
+  executes that plan and no concrete live cloud adapter proof is claimed.
 - `ah ssh` / `ah task --remote` project-bound remote development sessions exist
   in the current codebase. Their default in-place mode uses the remote real
   filesystem directly and does not restore managed starting points.

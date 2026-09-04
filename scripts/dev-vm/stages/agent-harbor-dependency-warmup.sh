@@ -682,4 +682,12 @@ PY
 fi
 
 printf 'ah-layer3-dependencies/v1\n' >"$PROJECT_ROOT/.ah-layer3-dependencies-primed"
+case "$0" in
+*/*) stage_action_dir=${0%/*} ;;
+*) stage_action_dir=. ;;
+esac
+STAGE_STATE="$stage_action_dir/check.sh"
+if [[ -x "$STAGE_STATE" ]]; then
+  "$STAGE_STATE" record "$0"
+fi
 echo "==> Agent Harbor dependency warmup complete" >&2

@@ -33,15 +33,19 @@ use crate::cache::{
     compute_per_stage_cache_keys_for_scope_with_source_plan,
 };
 use crate::docker::{
-    AGENT_HARBOR_CACHE_KEY_LABEL, DockerBuildOptions, build_devcontainer_image_with_source_plan,
-    find_devcontainer_image_by_cache_key, materialize_stage_share_context,
+    AGENT_HARBOR_CACHE_KEY_LABEL, DockerBuildOptions, DockerBuildScope,
+    build_devcontainer_image_with_source_plan, find_devcontainer_image_by_cache_key,
+    materialize_stage_share_context,
 };
 use crate::expr::{Context as ExprContext, Expr};
 use crate::git_seed::{
     Layer3SourcePlan, capture_layer3_source_plan, materialize_layer3_dependency_context_from_plan,
 };
 use crate::host_file::resolve_host_file_source;
-use crate::schema::{BaseFlavor, BaseKind, Layer3Source, Recipe, Stage, StageShare};
+use crate::schema::{
+    BaseFlavor, BaseKind, Layer3Source, Recipe, STAGE_DEFINITION_IDENTITY_ENV, Stage, StageShare,
+    stage_definition_identity,
+};
 
 const LAYER3_DEPENDENCY_GUEST_CONTEXT: &str = "/tmp/ah-layer3-dependency-context";
 const LAYER3_CHECKOUT_GUEST_CARRIER: &str = "/tmp/ah-layer3-checkout-carrier";
@@ -635,7 +639,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             source_plan.as_ref(),
         )?;
 
-        let cache_key_lock = if !opts.no_cache && opts.from_stage.is_none() {
+        let immutable_layer3 = immutable_layer3_reference(recipe, opts.target);
+        let allow_top_level_cache =
+            immutable_layer3 || (!opts.no_cache && opts.from_stage.is_none());
+        let cache_key_lock = if allow_top_level_cache {
             self.cache.as_ref().map(|cache| cache.lock_key(&cache_key)).transpose()?
         } else {
             None
@@ -643,47 +650,71 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
 
         // 3. Cache lookup.
         //
-        // SC22 C1e: `--from-stage X` and `--no-cache` BOTH skip the
-        // top-level image cache check — `--from-stage` because the
-        // operator wants stages X..N re-run even if the final image
-        // hashes the same (e.g. when probing an environment-sensitive
-        // stage), and `--no-cache` because the operator wants every
-        // stage re-run unconditionally.
-        if !opts.no_cache && opts.from_stage.is_none() {
+        // SC22 C1e: `--from-stage X` and `--no-cache` normally skip the
+        // top-level image cache check. Dependency-only Layer-3 references are
+        // the exception: their full cache key is the immutable provider name,
+        // so reusing an existing record is mandatory to avoid overwriting it.
+        if allow_top_level_cache {
             if let Some(cache) = &self.cache {
                 if let Some(image_name) = cache.get(&cache_key)? {
-                    let image_size = self.image_size_for(&image_name);
-                    self.write_cache_hit_report(
-                        &cache_key,
-                        &BuildReport {
-                            schema_version: 1,
-                            outcome: "cache-hit".to_string(),
-                            image_name: image_name.clone(),
-                            cache_key: cache_key.clone(),
-                            cache_hit: true,
+                    let provider_artifact_exists = if immutable_layer3 {
+                        match self.orch.image_exists(&image_name) {
+                            Ok(true) => true,
+                            Ok(false) => {
+                                tracing::warn!(
+                                    cache_key = %cache_key,
+                                    image = %image_name,
+                                    "ignoring stale dependency-only Layer-3 cache record because the provider artifact is absent"
+                                );
+                                // The key lock remains held while the canonical
+                                // reference is rebuilt and the index is repaired.
+                                false
+                            }
+                            Err(error) => {
+                                return Err(anyhow::anyhow!(
+                                    "probe cached immutable dependency-only Layer-3 provider reference '{}': {error}",
+                                    image_name
+                                ));
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if provider_artifact_exists {
+                        let image_size = self.image_size_for(&image_name);
+                        self.write_cache_hit_report(
+                            &cache_key,
+                            &BuildReport {
+                                schema_version: 1,
+                                outcome: "cache-hit".to_string(),
+                                image_name: image_name.clone(),
+                                cache_key: cache_key.clone(),
+                                cache_hit: true,
+                                backend: self.backend_id.clone(),
+                                arch: self.arch.clone(),
+                                base_image: recipe.base.image.clone(),
+                                base_image_digest: base_digest.clone(),
+                                image_actual_size_bytes: image_size
+                                    .and_then(|size| size.actual_bytes),
+                                image_logical_size_bytes: image_size
+                                    .and_then(|size| size.logical_bytes),
+                                failure: None,
+                                stages: Vec::new(),
+                            },
+                        );
+                        return Ok(BuildOutcome {
+                            image_name,
+                            cache_key,
                             backend: self.backend_id.clone(),
                             arch: self.arch.clone(),
                             base_image: recipe.base.image.clone(),
-                            base_image_digest: base_digest.clone(),
-                            image_actual_size_bytes: image_size.and_then(|size| size.actual_bytes),
-                            image_logical_size_bytes: image_size
-                                .and_then(|size| size.logical_bytes),
-                            failure: None,
+                            base_image_digest: base_digest,
+                            image_size,
+                            cache_hit: true,
                             stages: Vec::new(),
-                        },
-                    );
-                    return Ok(BuildOutcome {
-                        image_name,
-                        cache_key,
-                        backend: self.backend_id.clone(),
-                        arch: self.arch.clone(),
-                        base_image: recipe.base.image.clone(),
-                        base_image_digest: base_digest,
-                        image_size,
-                        cache_hit: true,
-                        stages: Vec::new(),
-                        stage_cache_keys,
-                    });
+                            stage_cache_keys,
+                        });
+                    }
                 }
             }
         }
@@ -708,12 +739,13 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         }
 
         // 4. Resolve image_pattern → working VM name.
-        let tag = opts
+        let requested_tag = opts
             .tag_override
             .clone()
             .or_else(|| recipe.output.tags.first().cloned())
             .unwrap_or_else(|| "latest".to_string());
-        let final_image_name = render_output_pattern(
+        let tag = immutable_output_tag(recipe, opts.target, &requested_tag, &cache_key);
+        let mut final_image_name = render_output_pattern(
             &recipe.recipe.output_image_pattern,
             &recipe.recipe.name,
             &recipe.base.family,
@@ -721,6 +753,14 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             &self.arch,
             recipe.base.flavor,
         );
+        if opts.target == BuildTarget::Layer3ProjectImage
+            && recipe.has_explicit_stage_groups()
+            && !recipe.recipe.output_image_pattern.contains("{tag}")
+        {
+            final_image_name.push('-');
+            final_image_name.push_str(&tag);
+        }
+        self.ensure_immutable_layer3_reference_available(recipe, opts.target, &final_image_name)?;
         let timestamp = chrono_like_timestamp();
         let working_vm_name = if recipe.recipe.output_image_pattern.contains("{tag}") {
             format!("{final_image_name}-build-{timestamp}")
@@ -808,7 +848,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         // source mutation cannot race a long dependency warmup. The carrier
         // lives beside, not inside, the mounted dependency context and is
         // transferred to the guest only after the declared boundary.
-        let checkout_seed_host = if recipe.layer3_source.is_some() {
+        let checkout_seed_host = if build_materializes_checkout(recipe, opts.target) {
             let dependency_context_host = dependency_context_host.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "validated dependency-first recipe did not materialize its source share"
@@ -1023,6 +1063,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             for (k, v) in &stage.env.0 {
                 env.insert(k.as_str(), v.clone());
             }
+            env.insert(
+                STAGE_DEFINITION_IDENTITY_ENV,
+                stage_definition_identity(stage),
+            );
             for secret in &stage.secrets {
                 let value = match (&secret.host_env, &secret.host_file) {
                     (Some(name), None) => match std::env::var(name) {
@@ -1200,21 +1244,19 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     .is_some_and(|source| source.warmup_through == stage.name)
             {
                 let source = recipe.layer3_source.as_ref().expect("source boundary checked above");
-                let carrier = checkout_seed_host.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "dependency-first VM build reached '{}' without a checkout carrier",
-                        stage.name
-                    )
-                })?;
-                let source_user =
-                    stage.user.as_deref().unwrap_or_else(|| platform_default_user(&self.platform));
-                provision_vm_checkout_seed(
-                    self.orch.as_ref(),
-                    &vm_id,
-                    carrier,
-                    source,
-                    source_user,
-                )?;
+                if let Some(carrier) = checkout_seed_host.as_ref() {
+                    let source_user = stage
+                        .user
+                        .as_deref()
+                        .unwrap_or_else(|| platform_default_user(&self.platform));
+                    provision_vm_checkout_seed(
+                        self.orch.as_ref(),
+                        &vm_id,
+                        carrier,
+                        source,
+                        source_user,
+                    )?;
+                }
             }
 
             if outcome.exit_code != 0 {
@@ -1565,11 +1607,12 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             base_image_digest,
             source_plan,
         } = request;
-        let tag = opts
+        let requested_tag = opts
             .tag_override
             .clone()
             .or_else(|| recipe.output.tags.first().cloned())
             .unwrap_or_else(|| "latest".to_string());
+        let tag = immutable_output_tag(recipe, opts.target, &requested_tag, &cache_key);
         let image_name_base = render_output_pattern(
             &recipe.recipe.output_image_pattern,
             &recipe.recipe.name,
@@ -1600,6 +1643,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             return Ok(outcome);
         }
 
+        self.ensure_immutable_layer3_reference_available(recipe, opts.target, &full_tag)?;
+
         let dc_opts = DockerBuildOptions {
             build_context_dir: Some(self.work_dir.join(format!("{}-ctx", recipe.recipe.name))),
             runtime_bin: Some(runtime_bin.clone()),
@@ -1613,14 +1658,18 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             build_log_path: None,
         };
 
-        let scoped_recipe = recipe_for_build_target(recipe, opts.target);
+        let scope = match opts.target {
+            BuildTarget::Layer3ProjectImage => DockerBuildScope::Layer3,
+            BuildTarget::FullGraph => DockerBuildScope::FullGraph,
+        };
         let started = Instant::now();
         let outcome = build_devcontainer_image_with_source_plan(
-            &scoped_recipe,
+            recipe,
             &recipe_root,
             &full_tag,
             &dc_opts,
             source_plan,
+            scope,
         )
         .map_err(|e| anyhow::anyhow!("devcontainer build: {e}"))?;
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -1702,10 +1751,23 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         F: FnOnce(&str, Option<&str>) -> Option<String>,
         G: FnOnce(&str) -> Option<VmImageSize>,
     {
-        if context.opts.no_cache || context.opts.from_stage.is_some() {
+        if (context.opts.no_cache || context.opts.from_stage.is_some())
+            && !immutable_layer3_reference(context.recipe, context.opts.target)
+        {
             return None;
         }
         let image_name = lookup(context.cache_key, Some(context.full_tag))?;
+        if immutable_layer3_reference(context.recipe, context.opts.target)
+            && image_name != context.full_tag
+        {
+            tracing::warn!(
+                cache_key = %context.cache_key,
+                expected_image = %context.full_tag,
+                observed_image = %image_name,
+                "ignoring non-canonical dependency-only Layer-3 image with a matching cache label"
+            );
+            return None;
+        }
         if let Some(cache) = &self.cache {
             if let Err(error) = cache.put(context.cache_key, &image_name) {
                 tracing::warn!(
@@ -1748,6 +1810,28 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             stage_cache_keys: context.stage_cache_keys,
         })
     }
+
+    fn ensure_immutable_layer3_reference_available(
+        &self,
+        recipe: &Recipe,
+        target: BuildTarget,
+        image_name: &str,
+    ) -> anyhow::Result<()> {
+        if !immutable_layer3_reference(recipe, target) {
+            return Ok(());
+        }
+        match self.orch.image_exists(image_name) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(anyhow::anyhow!(
+                "immutable dependency-only Layer-3 provider reference '{}' already exists without a matching cache record; refusing to overwrite it",
+                image_name
+            )),
+            Err(error) => Err(anyhow::anyhow!(
+                "probe immutable dependency-only Layer-3 provider reference '{}': {error}",
+                image_name
+            )),
+        }
+    }
 }
 
 fn cache_scope_for_build_target(target: BuildTarget) -> CacheStageScope {
@@ -1757,22 +1841,32 @@ fn cache_scope_for_build_target(target: BuildTarget) -> CacheStageScope {
     }
 }
 
+fn build_materializes_checkout(recipe: &Recipe, target: BuildTarget) -> bool {
+    recipe.layer3_source.is_some()
+        && (target == BuildTarget::FullGraph || !recipe.has_dependency_only_layer3())
+}
+
+fn immutable_layer3_reference(recipe: &Recipe, target: BuildTarget) -> bool {
+    target == BuildTarget::Layer3ProjectImage && recipe.has_dependency_only_layer3()
+}
+
+fn immutable_output_tag(
+    recipe: &Recipe,
+    target: BuildTarget,
+    requested_tag: &str,
+    cache_key: &str,
+) -> String {
+    if !immutable_layer3_reference(recipe, target) {
+        return requested_tag.to_string();
+    }
+
+    format!("layer3-{cache_key}")
+}
+
 fn selected_stages_for_build_target(recipe: &Recipe, target: BuildTarget) -> Vec<&Stage> {
     match target {
         BuildTarget::Layer3ProjectImage => recipe.layer3_stages().iter().collect(),
         BuildTarget::FullGraph => recipe.execution_stages(),
-    }
-}
-
-fn recipe_for_build_target(recipe: &Recipe, target: BuildTarget) -> Recipe {
-    match target {
-        BuildTarget::FullGraph => recipe.clone(),
-        BuildTarget::Layer3ProjectImage if !recipe.has_explicit_stage_groups() => recipe.clone(),
-        BuildTarget::Layer3ProjectImage => {
-            let mut scoped = recipe.clone();
-            scoped.layer4 = Default::default();
-            scoped
-        }
     }
 }
 
@@ -2508,6 +2602,7 @@ pub struct MockOrchestrator {
     extra_calls: Mutex<Vec<String>>,
     next_image_digest: Mutex<Option<String>>,
     missing_images: Mutex<BTreeSet<String>>,
+    published_images: Mutex<BTreeSet<String>>,
     graceful_stop_timeouts_remaining: Mutex<usize>,
     graceful_stop_timeout_secs: Mutex<Vec<Option<u64>>>,
     stage_exec_timeout_secs: Mutex<Vec<Option<u64>>>,
@@ -2533,6 +2628,7 @@ impl MockOrchestrator {
             extra_calls: Mutex::new(Vec::new()),
             next_image_digest: Mutex::new(Some("sha256:mock-base-image".to_string())),
             missing_images: Mutex::new(BTreeSet::new()),
+            published_images: Mutex::new(BTreeSet::new()),
             graceful_stop_timeouts_remaining: Mutex::new(0),
             graceful_stop_timeout_secs: Mutex::new(Vec::new()),
             stage_exec_timeout_secs: Mutex::new(Vec::new()),
@@ -2545,6 +2641,15 @@ impl MockOrchestrator {
         }
     }
 
+    fn is_dependency_addressed_layer3_reference(image: &str) -> bool {
+        image.rsplit_once("layer3-").is_some_and(|(_, cache_key)| {
+            cache_key.len() == 64
+                && cache_key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        })
+    }
+
     /// Set the digest returned by `image_digest`.
     pub fn set_image_digest(&self, digest: &str) {
         *self.next_image_digest.lock().unwrap() = Some(digest.to_string());
@@ -2553,6 +2658,12 @@ impl MockOrchestrator {
     /// Make `image_digest` report a missing provider image for `image`.
     pub fn mark_image_missing(&self, image: &str) {
         self.missing_images.lock().unwrap().insert(image.to_string());
+    }
+
+    /// Make an immutable provider image visible to `image_exists`.
+    pub fn mark_image_available(&self, image: &str) {
+        self.missing_images.lock().unwrap().remove(image);
+        self.published_images.lock().unwrap().insert(image.to_string());
     }
 
     /// Make the next N graceful stop calls return [`VmError::Timeout`].
@@ -2770,6 +2881,7 @@ impl VmOrchestrator for MockOrchestrator {
         if !*self.finalize_as_image_available.lock().unwrap() {
             return Err(VmError::NotAvailable("mock image finalization"));
         }
+        self.published_images.lock().unwrap().insert(image_name.to_string());
         Ok(image_name.to_string())
     }
     fn suspend_to_image(&self, base_image: &str, suspended_image: &str) -> Result<String, VmError> {
@@ -2790,6 +2902,19 @@ impl VmOrchestrator for MockOrchestrator {
             .unwrap()
             .clone()
             .unwrap_or_else(|| "sha256:mock-image".to_string()))
+    }
+    fn image_exists(&self, image: &str) -> Result<bool, VmError> {
+        self.extra_calls.lock().unwrap().push(format!("image_exists:{image}"));
+        if Self::is_dependency_addressed_layer3_reference(image) {
+            return Ok(!self.missing_images.lock().unwrap().contains(image)
+                && self.published_images.lock().unwrap().contains(image));
+        }
+
+        match self.image_digest(image) {
+            Ok(_) => Ok(true),
+            Err(VmError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
     fn tag_image(&self, image: &str, tag: &str) -> Result<(), VmError> {
         self.extra_calls.lock().unwrap().push(format!("tag_image:{image}:{tag}"));
@@ -3121,6 +3246,172 @@ tags = ["latest"]
             anyhow::ensure!(
                 remaining == 0,
                 "successful build left share contexts behind: {remaining}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn dependency_only_layer3_vm_build_excludes_checkout_and_layer4() {
+        run_logged_driver_test("dependency-only-layer3-vm-boundary", |log| {
+            let source = tempfile::tempdir()?;
+            let root = source.path();
+            let mut recipe = init_dependency_first_fixture(log, root)?;
+            let mut stages = std::mem::take(&mut recipe.stages);
+            anyhow::ensure!(stages.len() == 2, "fixture stage count changed");
+            for stage in &mut stages {
+                let script = stage.script.clone();
+                let action = || crate::schema::StageAction {
+                    script: script.clone(),
+                };
+                stage.idempotence = crate::schema::StageIdempotence {
+                    check: Some(action()),
+                    repair: Some(action()),
+                    verify: Some(action()),
+                };
+            }
+            recipe.layer3.stages.push(stages.remove(0));
+            recipe.layer4.stages = stages;
+            recipe.validate().map_err(|error| anyhow::anyhow!(error))?;
+
+            let mock = Arc::new(MockOrchestrator::new());
+            let work_dir = tempfile::tempdir()?;
+            let cache_dir = tempfile::tempdir()?;
+            let driver: RecipeDriver<MockOrchestrator> =
+                RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                    .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf())?);
+            let outcome = driver.build(
+                &recipe,
+                b"explicit dependency-only driver fixture",
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )?;
+
+            let calls = mock.inner.calls();
+            writeln!(log, "outcome={outcome:#?}\ncalls={calls:#?}")?;
+            anyhow::ensure!(
+                outcome.image_name.contains(&format!("layer3-{}", outcome.cache_key)),
+                "Layer-3 image name was not content-addressed: {}",
+                outcome.image_name
+            );
+            anyhow::ensure!(
+                !calls.iter().any(|call| {
+                    call.method == "copy_to_vm"
+                        && call.args.get(2).is_some_and(|path| {
+                            path == LAYER3_CHECKOUT_GUEST_CARRIER
+                                || path == "/tmp/ah-vm-build/host-ah"
+                        })
+                }),
+                "dependency-only Layer-3 build transferred checkout or Layer-4 host carrier"
+            );
+            anyhow::ensure!(
+                !calls.iter().any(|call| {
+                    call.method == "exec"
+                        && call.args.iter().any(|arg| arg.contains("checkout-finalize"))
+                }),
+                "dependency-only Layer-3 build executed a Layer-4 stage"
+            );
+
+            std::fs::write(root.join("source.txt"), b"ordinary-source-v2\n")?;
+            let source_only = driver.build(
+                &recipe,
+                b"explicit dependency-only driver fixture",
+                root.to_path_buf(),
+                BuildOptions {
+                    no_cache: true,
+                    ..BuildOptions::default()
+                },
+                "sha256:test-ah",
+            )?;
+            let calls_after_source_only = mock.inner.calls();
+            let provider_calls_after_source_only = mock.calls();
+            writeln!(
+                log,
+                "source_only={source_only:#?}\ncalls_after_source_only={calls_after_source_only:#?}\nprovider_calls_after_source_only={provider_calls_after_source_only:#?}"
+            )?;
+            anyhow::ensure!(
+                source_only.cache_hit
+                    && source_only.cache_key == outcome.cache_key
+                    && source_only.image_name == outcome.image_name,
+                "source-only rebuild did not reuse the immutable dependency artifact"
+            );
+            anyhow::ensure!(
+                provider_calls_after_source_only
+                    .iter()
+                    .filter(|call| call.as_str() == "create_vm")
+                    .count()
+                    == 1
+                    && provider_calls_after_source_only
+                        .iter()
+                        .filter(|call| call.starts_with("finalize_as_image:"))
+                        .count()
+                        == 1,
+                "source-only rebuild attempted to overwrite the immutable provider reference"
+            );
+
+            mock.mark_image_missing(&outcome.image_name);
+            let rebuilt = driver.build(
+                &recipe,
+                b"explicit dependency-only driver fixture",
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )?;
+            let provider_calls_after_stale_cache = mock.calls();
+            writeln!(
+                log,
+                "rebuilt={rebuilt:#?}\nprovider_calls_after_stale_cache={provider_calls_after_stale_cache:#?}"
+            )?;
+            anyhow::ensure!(
+                !rebuilt.cache_hit
+                    && rebuilt.cache_key == outcome.cache_key
+                    && rebuilt.image_name == outcome.image_name,
+                "a stale immutable cache record was not rebuilt at its canonical reference"
+            );
+            anyhow::ensure!(
+                provider_calls_after_stale_cache
+                    .iter()
+                    .filter(|call| call.as_str() == "create_vm")
+                    .count()
+                    == 2
+                    && provider_calls_after_stale_cache
+                        .iter()
+                        .filter(|call| call.starts_with("finalize_as_image:"))
+                        .count()
+                        == 2,
+                "missing immutable provider artifact did not trigger exactly one rebuild"
+            );
+
+            mock.mark_image_available(&outcome.image_name);
+            std::fs::remove_file(cache_dir.path().join("index.json"))?;
+            let unindexed = driver
+                .build(
+                    &recipe,
+                    b"explicit dependency-only driver fixture",
+                    root.to_path_buf(),
+                    BuildOptions::default(),
+                    "sha256:test-ah",
+                )
+                .expect_err("an unindexed immutable provider reference must fail closed");
+            writeln!(log, "unindexed_error={unindexed:#}")?;
+            anyhow::ensure!(
+                unindexed.to_string().contains("already exists without a matching cache record"),
+                "cache-loss error did not identify the immutable provider conflict: {unindexed:#}"
+            );
+            let provider_calls_after_cache_loss = mock.calls();
+            anyhow::ensure!(
+                provider_calls_after_cache_loss
+                    .iter()
+                    .filter(|call| call.as_str() == "create_vm")
+                    .count()
+                    == 2
+                    && provider_calls_after_cache_loss
+                        .iter()
+                        .filter(|call| call.starts_with("finalize_as_image:"))
+                        .count()
+                        == 2,
+                "cache loss attempted to overwrite the immutable provider reference"
             );
             Ok(())
         });
@@ -5032,6 +5323,102 @@ tags = ["latest"]
             "recovery must not allocate a build VM/container; diagnostic log: {}",
             log_path.display()
         );
+    }
+
+    #[test]
+    fn dependency_only_devcontainer_requires_canonical_unoccupied_reference() {
+        run_logged_driver_test("dependency-only-devcontainer-immutable-reference", |log| {
+            let source = tempfile::tempdir()?;
+            let mut recipe = init_dependency_first_fixture(log, source.path())?;
+            let mut stages = std::mem::take(&mut recipe.stages);
+            anyhow::ensure!(stages.len() == 2, "fixture stage count changed");
+            for stage in &mut stages {
+                let script = stage.script.clone();
+                let action = || crate::schema::StageAction {
+                    script: script.clone(),
+                };
+                stage.idempotence = crate::schema::StageIdempotence {
+                    check: Some(action()),
+                    repair: Some(action()),
+                    verify: Some(action()),
+                };
+            }
+            recipe.layer3.stages.push(stages.remove(0));
+            recipe.layer4.stages = stages;
+            recipe.base.kind = BaseKind::Devcontainer;
+            recipe.validate().map_err(|error| anyhow::anyhow!(error))?;
+
+            let cache_dir = tempfile::tempdir()?;
+            let work_dir = tempfile::tempdir()?;
+            let mock = Arc::new(MockOrchestrator::new());
+            let driver: RecipeDriver<MockOrchestrator> =
+                RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                    .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf())?);
+            let cache_key =
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+            let canonical = format!("demo:layer3-{cache_key}");
+            let noncanonical = format!("demo:old-layer3-{cache_key}");
+            let opts = BuildOptions {
+                target: BuildTarget::Layer3ProjectImage,
+                ..BuildOptions::default()
+            };
+
+            let recovered = driver.recover_devcontainer_cache_hit_from_image_label(
+                DevcontainerCacheRecovery {
+                    recipe: &recipe,
+                    opts: &opts,
+                    cache_key: &cache_key,
+                    stage_cache_keys: Vec::new(),
+                    base_image_digest: "sha256:test-base",
+                    full_tag: &canonical,
+                },
+                |observed_key, preferred_tag| {
+                    assert_eq!(
+                        observed_key,
+                        cache_key.as_str(),
+                        "unexpected cache-key lookup"
+                    );
+                    assert_eq!(
+                        preferred_tag,
+                        Some(canonical.as_str()),
+                        "canonical tag was not preferred"
+                    );
+                    Some(noncanonical.clone())
+                },
+                |_| None,
+            );
+            anyhow::ensure!(
+                recovered.is_none(),
+                "a non-canonical image with the same label was accepted"
+            );
+            anyhow::ensure!(
+                ImageCache::open_at(cache_dir.path().to_path_buf())?.get(&cache_key)?.is_none(),
+                "rejected non-canonical image polluted the cache index"
+            );
+
+            driver.ensure_immutable_layer3_reference_available(
+                &recipe,
+                BuildTarget::Layer3ProjectImage,
+                &canonical,
+            )?;
+            mock.mark_image_available(&canonical);
+            let collision = driver
+                .ensure_immutable_layer3_reference_available(
+                    &recipe,
+                    BuildTarget::Layer3ProjectImage,
+                    &canonical,
+                )
+                .expect_err("occupied immutable tag must fail closed");
+            writeln!(
+                log,
+                "canonical={canonical}\nnoncanonical={noncanonical}\ncollision={collision:#}"
+            )?;
+            anyhow::ensure!(
+                collision.to_string().contains("already exists without a matching cache record"),
+                "collision diagnostic does not identify the immutable-reference conflict"
+            );
+            Ok(())
+        });
     }
 
     #[test]

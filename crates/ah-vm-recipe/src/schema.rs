@@ -14,8 +14,19 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub use ah_vm::BootstrapCarrierPolicy;
+
+pub(crate) const STAGE_DEFINITION_IDENTITY_ENV: &str = "AH_RECIPE_STAGE_DEFINITION_SHA256";
+
+pub(crate) fn stage_definition_identity(stage: &Stage) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ah-recipe-stage-definition/v1\0");
+    hasher
+        .update(toml::to_string(stage).expect("validated recipe stages are serializable as TOML"));
+    format!("{digest:x}", digest = hasher.finalize())
+}
 
 /// Errors returned by the recipe parser.
 #[derive(Debug)]
@@ -159,7 +170,8 @@ pub struct Layer3Source {
     pub destination: String,
 
     /// Name of the last stage that belongs to the dependency-only warmup.
-    /// The bounded tracked checkout seed is provisioned immediately after it.
+    /// The bounded tracked checkout seed is provisioned immediately after it
+    /// for legacy recipes, or between the explicit Layer-3 and Layer-4 groups.
     pub warmup_through: String,
 }
 
@@ -778,6 +790,17 @@ impl Recipe {
             .position(|stage| stage.name == source.warmup_through)
     }
 
+    /// True when Layer 3 ends at the dependency warmup boundary.
+    ///
+    /// Such a recipe publishes a dependency-addressed artifact before the
+    /// bounded checkout and Layer-4 finalization are materialized.
+    pub fn has_dependency_only_layer3(&self) -> bool {
+        self.has_explicit_stage_groups()
+            && self
+                .layer3_source_warmup_index()
+                .is_some_and(|index| index + 1 == self.layer3_stages().len())
+    }
+
     /// Provider-neutral stage graph in execution order: Layer 3, then Layer 4.
     pub fn execution_stages(&self) -> Vec<&Stage> {
         self.layer3_stages().iter().chain(self.layer4_stages()).collect()
@@ -1135,9 +1158,20 @@ fn validate_layer3_source(recipe: &Recipe) -> Result<(), RecipeError> {
             source.warmup_through
         )));
     }
-    if warmup_index + 1 >= stages.len() {
+    if recipe.has_explicit_stage_groups() {
+        // Explicit recipes may retain the original in-Layer-3 checkout
+        // boundary by declaring post-warmup Layer-3 stages. A warmup that ends
+        // Layer 3 opts into the separately published dependency artifact and
+        // therefore requires a Layer-4 consumer.
+        if warmup_index + 1 == stages.len() && recipe.layer4_stages().is_empty() {
+            return Err(RecipeError::Validation(
+                "dependency-only explicit Layer 3 requires at least one Layer-4 stage after the checkout boundary"
+                    .to_string(),
+            ));
+        }
+    } else if warmup_index + 1 >= stages.len() {
         return Err(RecipeError::Validation(format!(
-            "[layer3_source].warmup_through '{}' must be followed by at least one Layer-3 stage that verifies or finalizes the materialized checkout",
+            "[layer3_source].warmup_through '{}' must be followed by at least one legacy Layer-3 stage that verifies or finalizes the materialized checkout",
             source.warmup_through
         )));
     }
@@ -3184,7 +3218,7 @@ tags = ["latest"]
                         "warmup_through = \"warmup\"",
                         "warmup_through = \"finalize\"",
                     ),
-                    "must be followed by at least one Layer-3 stage",
+                    "must be followed by at least one legacy Layer-3 stage",
                 ),
                 (
                     "pre-warmup host file",
