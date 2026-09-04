@@ -2487,7 +2487,59 @@ fn terminate_review_recording_daemon_process(pid: u32) -> anyhow::Result<()> {
             Err(std::io::Error::last_os_error()).context("kill(SIGTERM) failed")
         }
     }
-    #[cfg(not(unix))]
+    // Windows has no SIGTERM, but leaving this unimplemented is not a neutral
+    // choice: the review recording daemon is spawned detached, so a `bail!`
+    // here means EVERY review run leaks its daemon permanently. Those daemons
+    // hold `\\.\pipe\agent-harbor-task-manager`, and Windows rejects a second
+    // first-instance bind of a live name — so the next run's daemon dies with
+    // `Access is denied` and the test reports "daemon exited during
+    // initialisation before signalling readiness". This host had accumulated
+    // three such daemons over nine days, one from a different worktree.
+    //
+    // `TerminateProcess` is the documented equivalent for a bare pid. It is
+    // abrupt (no unwinding), which is correct here: the caller is discarding an
+    // *incompatible* daemon, and the recording it owns is already unusable.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+
+        // SAFETY: `OpenProcess` takes no pointers; a failed open returns null,
+        // which is checked before use.
+        #[allow(unsafe_code)]
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            // The daemon is already gone. That is the desired end state, so
+            // report success rather than failing a teardown that has nothing
+            // left to do — `ERROR_INVALID_PARAMETER` here means "no such pid".
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(87) {
+                return Ok(());
+            }
+            return Err(error)
+                .with_context(|| format!("OpenProcess(PROCESS_TERMINATE) for pid {pid}"));
+        }
+
+        // SAFETY: `handle` is a live handle opened with PROCESS_TERMINATE
+        // immediately above, and is closed on both paths below.
+        #[allow(unsafe_code)]
+        let terminated = unsafe { TerminateProcess(handle, 1) };
+        let result = if terminated == 0 {
+            Err(std::io::Error::last_os_error())
+                .with_context(|| format!("TerminateProcess for pid {pid}"))
+        } else {
+            Ok(())
+        };
+        // SAFETY: `handle` is live and not used after this point.
+        #[allow(unsafe_code)]
+        unsafe {
+            CloseHandle(handle);
+        }
+        result
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         anyhow::bail!(
