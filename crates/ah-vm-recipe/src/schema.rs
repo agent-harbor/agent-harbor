@@ -1179,20 +1179,27 @@ fn validate_layer3_source(recipe: &Recipe) -> Result<(), RecipeError> {
     Ok(())
 }
 
+/// `destination` names a path *inside the guest* (a Linux container or VM), so it
+/// must be judged by POSIX rules on every host. `std::path` is host-flavored:
+/// on Windows `Path::new("/workspaces/foo").is_absolute()` is `false`, because
+/// Windows demands a prefix (`C:`) in addition to a root, and `Component::Prefix`
+/// never appears in a `/`-rooted string there either. Validating with `Path` thus
+/// rejected every legitimate guest destination on a Windows host.
+///
+/// The rules below are the same contract expressed on the string directly, which
+/// is also strictly host-independent: a leading `/`, no backslash, no empty or
+/// `.`/`..` component, no trailing slash, no control characters. A Windows-style
+/// `C:/x` fails the leading-`/` rule, as it did before via `!is_absolute()`.
 fn validate_layer3_checkout_destination(destination: &str) -> Result<(), RecipeError> {
-    let path = Path::new(destination);
-    if !path.is_absolute()
-        || destination.contains('\\')
-        || destination.contains("//")
-        || destination.ends_with('/')
-        || destination.chars().any(char::is_control)
-        || path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::CurDir | Component::Prefix(_)
-            )
-        })
-    {
+    let is_normalized_absolute_posix = destination.starts_with('/')
+        && !destination.contains('\\')
+        && !destination.contains("//")
+        && !destination.ends_with('/')
+        && !destination.chars().any(char::is_control)
+        && !destination
+            .split('/')
+            .any(|component| matches!(component, "." | ".."));
+    if !is_normalized_absolute_posix {
         return Err(RecipeError::Validation(format!(
             "[layer3_source].destination = '{destination}' must be a normalized absolute POSIX path"
         )));
