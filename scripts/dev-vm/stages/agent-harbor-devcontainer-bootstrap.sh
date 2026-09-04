@@ -238,4 +238,12 @@ if [[ -f package.json && -f yarn.lock ]]; then
   echo "    node_modules: populated" >&2
 fi
 
+case "$0" in
+*/*) stage_action_dir=${0%/*} ;;
+*) stage_action_dir=. ;;
+esac
+STAGE_STATE="$stage_action_dir/check.sh"
+if [[ -x "$STAGE_STATE" ]]; then
+  "$STAGE_STATE" record "$0"
+fi
 echo "==> [SC28 bootstrap] done." >&2

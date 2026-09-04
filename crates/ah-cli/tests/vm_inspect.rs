@@ -22,6 +22,7 @@ use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
     StartingPointArtifactId, StartingPointArtifactIdentityInput, StartingPointArtifactKind,
     StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+    StartingPointSourceMaterialization,
 };
 use ah_local_db::{
     CreateStartingPointArtifactParams, CreateStartingPointParams, Database,
@@ -198,6 +199,7 @@ async fn seed_catalog(home: &Path) -> PathBuf {
             resolved_source_commit: "1111111111111111111111111111111111111111".to_string(),
             source_ref: Some("refs/heads/dev".to_string()),
             recipe_cache_key: LAYER3_CACHE_KEY.to_string(),
+            source_materialization: StartingPointSourceMaterialization::FullCheckout,
             recipe_name: "inspect-regression".to_string(),
             recipe_toml: RECIPE_TOML.to_string(),
             parent_base_image: "agent-harbor-agents-base:fixture".to_string(),
@@ -1293,6 +1295,8 @@ async fn vm_inspect_cli_rejects_ambiguous_and_semantically_invalid_catalog_linea
                     kind: artifact.kind,
                     parent_layer: None,
                     recipe_cache_key: None,
+                    source_materialization:
+                        ah_domain_types::starting_point::StartingPointSourceMaterialization::FullCheckout,
                     resolved_source_commit: &base_digest,
                     source_ref: None,
                     execution_environment: &artifact.execution_environment,

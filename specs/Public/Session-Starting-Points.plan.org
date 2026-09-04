@@ -5962,7 +5962,7 @@
     - [X] Document the dependency-first boundary, frozen carrier, provider-neutral phases, cache identity, and direct-submodule limitation
     - [ ] Exercise the phase contract through an in-repository production consumer of `plan_cloud_vm_build`
     - [ ] Prove a live cloud recipe build and cleanup through a concrete cloud adapter
-    - [ ] Publish a separately addressable dependency-only Layer-3 artifact whose identity and cadence exclude source, then represent final bootstrap as explicit Layer-4 recipe/artifact semantics. The current legacy Layer-3 stages provide a reusable provider/build cache boundary only.
+    - [X] Publish a separately addressable dependency-only Layer-3 artifact whose identity and cadence exclude ordinary source, then represent bounded checkout, final bootstrap, build, and verification as explicit Layer-4 recipe/artifact semantics
 
 *** Implementation Notes
     - `crates/ah-vm-recipe/src/git_seed.rs` creates the bounded dependency
@@ -5991,9 +5991,17 @@
       capacity. Retained output is bounded by the maximum documented response
       size while excess bytes are still drained before rejection. One child is
       created per repository collection rather than one child per tracked blob.
-    - Production recipe warmups use the shared
-      `scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh`; final bootstrap
-      scripts receive the checkout after warmup and validate the producer marker.
+    - Production Linux VM and devcontainer recipes use explicit Layer-3 and
+      Layer-4 groups. Layer 3 contains only the shared dependency warmup and is
+      tagged with its cache-key prefix; Layer 4 materializes the frozen bounded
+      checkout before final bootstrap/build/verification and records immutable
+      parent lineage. Artifact selection uses the dependency cache identity
+      across source commits instead of binding Layer 3 to `HEAD`.
+    - Clean checkout materialization selectively reapplies checkout attributes
+      in the superproject and recursive submodules. It uses NUL-delimited Git
+      plumbing and rewrites only files whose declared EOL attribute disagrees
+      with the worktree, preserving ordinary unchanged source mtimes needed for
+      incremental compilation.
     - `plan_cloud_vm_build` has adapter phase-contract implementation, but no
       in-repository production caller currently consumes it. This is an
       implementation and live-proof gap, not completed cloud execution.
@@ -6006,7 +6014,37 @@
       test_type: integration
       mocks: none
       status: passed
-      evidence: `just test-rust-package-focused ah-vm-recipe dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs` passed 1 test, 0 ignored.
+      evidence: `just test-rust-single dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs` passed 1 test, 0 failed, 0 ignored on 2026-09-01. The regression additionally requires one dependency-only Layer-3 stage, a checkout-first Layer 4, and Layer-4-only host binary carriers in all three production recipes.
+
+    - test_name: dependency_only_layer3_identity_excludes_ordinary_source
+      description: Mutates ordinary tracked source and a declared dependency in
+      a real Git fixture, proving only the dependency change invalidates the
+      explicit dependency-only Layer-3 identity.
+      test_type: unit regression
+      file: crates/ah-vm-recipe/src/cache.rs
+      mocks: none
+      status: passed
+      evidence: The fresh follow-up verifier's final focused M68 run on 2026-09-02 passed this regression as part of 24/24 selected tests with 0 failed and 0 ignored. The final `just test-rust-package ah-vm-recipe` run also passed all 224 tests with 0 skipped.
+
+    - test_name: dependency_only_layer3_vm_build_excludes_checkout_and_layer4
+      description: Drives the public VM recipe driver with a mock orchestrator
+      and proves the content-addressed Layer-3 build transfers no checkout or
+      Layer-4 host carrier and executes no Layer-4 stage.
+      test_type: integration
+      file: crates/ah-vm-recipe/src/driver.rs
+      mocks: VM provider only; Git capture and filesystem lowering are real
+      status: passed
+      evidence: The fresh follow-up verifier's final focused M68 run on 2026-09-02 passed this regression as part of 24/24 selected tests with 0 failed and 0 ignored. The regression exercises the public driver and proves the dependency-only artifact is named by the complete lowercase SHA-256 cache key while checkout and Layer-4 actions remain absent.
+
+    - test_name: agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes
+      description: Executes the production checkout refresh helper against a
+      real superproject and recursively nested submodules, restores CRLF bytes
+      required by attributes, and proves ordinary source mtimes are unchanged.
+      test_type: integration
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      mocks: none
+      status: passed
+      evidence: The fresh follow-up verifier's final focused M68 run on 2026-09-02 passed this regression as part of 24/24 selected tests with 0 failed and 0 ignored. The real-Git fixture recursively covered submodules, retained CRLF bytes, and used content checks in addition to timestamps so coarse filesystem timestamp resolution cannot hide an ordinary-file rewrite.
 
     - test_name: production_dependency_context_evaluates_ci_devshell
       description: Materializes the actual production compact dependency context
@@ -6147,22 +6185,101 @@
       upstream and the M68 candidate (1 passed, 0 ignored in each run), showing
       broad-suite order sensitivity outside M68. No focused, live, lint, hook,
       or broad-suite evidence identifies an M68-caused regression.
+    - The fresh follow-up verifier corrected the final dependency/source-layer
+      acceptance defects: Docker idempotence actions are copied once into one
+      stage-owned directory and execute check -> repair -> verify; the shared
+      marker validates trusted ownership, permissions, symlinks, stage/action
+      definitions, and declared inputs; dependency-only provider references use
+      the complete cache key and cannot overwrite a published immutable image;
+      bounded recipe-key selection rejects ambiguous or historical mutable
+      dependency records while retaining ordered legacy full-checkout behavior;
+      and the production layer budget charges only the dependency stage to
+      Layer 3 while rendering the complete Layer-4 graph.
+    - On the final working tree, the four previously corrected tests each passed
+      1/1 with 0 failed and 0 ignored. The complete focused M68 selection passed
+      24/24 with 0 failed and 0 ignored. `just test-rust-package ah-vm-recipe`
+      passed 224/224 with 0 skipped, including the 470.752-second OCI archive
+      test in the later broad run. Affected package gates passed 185/185
+      `ah-domain-types`, 360/360 `ah-local-db`, and 3145/3145 `ah-cli`; the CLI
+      profile retained 16 repository-configured exclusions.
+    - The follow-up `just test-rust` gate is not represented as passing. Its root
+      leg ran 22,713 tests in 7283.226 seconds: 22,672 passed, 41 failed, and 93
+      were excluded by nextest configuration; the skip collector recorded 219
+      conditional skips. Failures were outside M68 and included binaries with a
+      stale embedded `/home/zahary/ah/security/agent-harbor-b66-verifier` root,
+      unchanged launcher/loop-mode timeouts and assertions, one REST routing
+      assertion, and an unchanged repo-init timeout. The platform leg passed all
+      505 tests with 0 skipped in 58.267 seconds. `just lint-rust`,
+      `just fmt-rust-check`, changed-script `bash -n`, and focused Taplo lint of
+      the three changed recipes passed. The repository-wide Taplo target failed
+      only after scanning generated `.direnv/flake-inputs` fixtures containing
+      intentional invalid TOML and foreign schemas.
+    - A fresh independent review on 2026-09-03 corrected four remaining
+      acceptance boundaries. Explicit Layer-4 derivation now configures the
+      recipe's first declared Layer-4 stage instead of searching for an Agent
+      Harbor-specific name; the three project recipes add their project helper
+      explicitly. Materialization identities cover every explicit Layer-4
+      stage, host-file carrier, and check/repair/verify action. Dependency-only
+      cache hits revalidate provider existence, devcontainer recovery accepts
+      only the exact canonical content-addressed tag, and both VM and container
+      publication fail closed if that immutable reference already exists.
+      Layer-4 ancestry also rejects historical mutable Layer-3 records. Added
+      regressions cover the generic stage contract, identity invalidation,
+      stale-index rebuild, canonical-tag collision/recovery, and immutable
+      ancestry. The specification's implementation-status text was corrected
+      without claiming a production cloud consumer or live provider proof.
+    - The fresh verifier's focused M68 selection passed 24/24 tests with 0
+      failed and 0 ignored. Final package gates passed 225/225
+      `ah-vm-recipe`, 185/185 `ah-domain-types`, 360/360 `ah-local-db`, and
+      3146/3146 `ah-cli`; the CLI profile retained 16 repository-configured
+      exclusions. An initial `ah-vm-recipe` assertion exposed and corrected the
+      exact production host-carrier list. A later cold OCI archive test exceeded
+      its 1800-second package timeout, passed an exact rerun in 474.29 seconds,
+      and passed the final full package run in 489.21 seconds; the final package
+      run completed in 663.037 seconds with 0 skipped.
+    - The fresh verifier's unqualified `just test-rust` root leg ran 22,721
+      tests in 6740.120 seconds: 22,715 passed, 5 failed, 1 timed out, and 93
+      were excluded by nextest configuration; the runtime skip collector
+      recorded 216 conditional skips. The platform leg passed 505/505 with 0
+      skipped in 63.094 seconds. JUnit inspection identified the six root
+      outcomes as the dependency-warmup recipe timeout, one repo-init
+      background-agent timeout, one loop-mode mock-sequence assertion, and
+      three launcher timeouts. Exact isolated reruns passed all six: dependency
+      warmup in 63.69 seconds, repo init in 30.05 seconds, loop mode in 49.89
+      seconds, and the Agy, Grok, and Codex launchers in 5.83, 10.83, and 11.78
+      seconds respectively, each with 0 ignored and no runtime skips. No
+      M68-caused or other confirmed regression remains.
+    - Fresh static gates passed `just fmt-rust-check`, `just lint-rust`, changed
+      script `bash -n`, focused Taplo lint and format checks for all three
+      recipes, `git diff --check`, and complete applicable `prek` hooks for the
+      exact 22-path candidate without bypass. M68 remains partially completed:
+      a production `plan_cloud_vm_build` consumer, concrete live cloud adapter
+      proof, and post-change VM/devcontainer timing and size evidence are still
+      outstanding.
 
 *** Key Source Files
     - .ah/devcontainer-recipe.toml
     - .ah/devcontainer-recipe-ubuntu.toml
     - .ah/vm-recipe-linux.toml
+    - crates/ah-domain-types/src/starting_point.rs
+    - crates/ah-local-db/src/lib.rs
+    - crates/ah-local-db/src/models.rs
+    - crates/ah-cli/src/vm/recipe.rs
     - crates/ah-vm-recipe/src/git_seed.rs
     - crates/ah-source-snapshot/src/lib.rs
     - crates/ah-vm-recipe/src/host_file.rs
+    - crates/ah-vm-recipe/src/cache.rs
     - crates/ah-vm-recipe/src/docker.rs
     - crates/ah-vm-recipe/src/driver.rs
+    - crates/ah-vm-recipe/src/schema.rs
     - crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
     - crates/ah-vm-recipe/tests/dependency_context_nix_live.rs
     - crates/ah-vm-recipe/tests/dependency_first_docker_live.rs
     - scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh
     - scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh
     - scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh
+    - scripts/dev-vm/stages/agent-harbor-stage-state.sh
+    - scripts/dev-vm/stages/agent-harbor-starting-point.sh
     - Justfile
     - specs/Public/Session-Starting-Points.md
 
@@ -6171,9 +6288,10 @@
       prove adapter consumption with integration coverage.
     - Run live cloud-provider or provider-emulator recipe execution, including
       image/context cleanup and phase-boundary cache proof.
-    - Publish a dependency-only Layer-3 artifact and promote the current
-      dependency-warmup/final-bootstrap cache boundary to explicit
-      Layer-3/Layer-4 recipe semantics and artifact records.
+    - Run a post-change production Linux VM and devcontainer materialization to
+      collect live timing/size evidence for dependency-only Layer-3 reuse across
+      source-only changes and incremental Layer-4 compilation. No such live
+      proof is claimed here.
 
 ** M69: Fail-Closed VM Image Inspection
    :PROPERTIES:

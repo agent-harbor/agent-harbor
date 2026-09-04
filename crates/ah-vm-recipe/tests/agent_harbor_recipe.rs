@@ -884,16 +884,37 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
 
     assert_eq!(
         recipe.stages.len(),
-        2,
-        "Linux VM recipe must split dependency warmup from source finalization"
+        0,
+        "Linux VM recipe must not retain legacy Layer-3 stages"
     );
-    let warmup = &recipe.stages[0];
-    let stage = &recipe.stages[1];
+    assert_eq!(recipe.layer3_stages().len(), 1);
+    assert_eq!(recipe.layer4_stages().len(), 2);
+    let warmup = &recipe.layer3_stages()[0];
+    let starting_point = &recipe.layer4_stages()[0];
+    let stage = &recipe.layer4_stages()[1];
     assert_eq!(warmup.name, "agent-harbor-dependency-warmup");
     assert_eq!(
         warmup.script,
         "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
     );
+    assert_eq!(starting_point.name, "agent-harbor-starting-point");
+    assert_eq!(
+        starting_point.script,
+        "scripts/dev-vm/stages/agent-harbor-starting-point.sh"
+    );
+    let project_common = starting_point
+        .host_files
+        .iter()
+        .find(|host_file| {
+            host_file.source == "scripts/dev-vm/stages/agent-harbor-project-common.sh"
+        })
+        .expect("Agent Harbor Layer 4 must carry its project-specific helper explicitly");
+    assert_eq!(
+        project_common.dest,
+        "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh"
+    );
+    assert_eq!(project_common.mode, "0755");
+    assert!(!project_common.optional);
     assert_eq!(stage.name, "agent-harbor-linux-vm-bootstrap");
     assert_eq!(
         stage.script,
@@ -984,7 +1005,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         Some("0"),
         "Linux VM recipe must disable dev debuginfo for starting-point warmups to reduce guest I/O and memory pressure"
     );
-    let build_command = stage
+    let build_command = starting_point
         .env
         .0
         .get("AH_STARTING_POINT_BUILD_COMMAND")
@@ -1019,7 +1040,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         !build_command.contains("--workspace"),
         "Linux VM recipe must not warm the full workspace in starting points; got {build_command}"
     );
-    let verify_command = stage
+    let verify_command = starting_point
         .env
         .0
         .get("AH_STARTING_POINT_VERIFY_COMMAND")
@@ -1214,6 +1235,10 @@ fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Res
         (
             ".ah/vm-recipe-linux.toml",
             vec![
+                (
+                    "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                    "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                ),
                 (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
                 (
                     "${CARGO_TARGET_DIR:-target}/debug/agentfs-daemon",
@@ -1223,11 +1248,23 @@ fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Res
         ),
         (
             ".ah/devcontainer-recipe.toml",
-            vec![(HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah")],
+            vec![
+                (
+                    "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                    "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                ),
+                (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
+            ],
         ),
         (
             ".ah/devcontainer-recipe-ubuntu.toml",
-            vec![(HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah")],
+            vec![
+                (
+                    "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                    "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                ),
+                (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
+            ],
         ),
     ] {
         let text = fs::read_to_string(repo.join(relative))?;
@@ -1241,7 +1278,7 @@ fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Res
         writeln!(log, "recipe={relative} host_files={actual:?}")?;
         anyhow::ensure!(
             actual == expected,
-            "{relative} must use the target-dir fallback contract for every host carrier"
+            "{relative} host carriers must exactly match the project helper and target-dir fallback contract"
         );
     }
     Ok(())
@@ -1580,7 +1617,7 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
             let recipe_text = fs::read_to_string(&path)?;
             let recipe = Recipe::from_str(&recipe_text)?;
             let warmup = recipe
-                .stages
+                .layer3_stages()
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("{relative} has no dependency warmup stage"))?;
             anyhow::ensure!(
@@ -1592,7 +1629,18 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
                 "{relative} must keep host-file carriers out of the warmup boundary"
             );
             anyhow::ensure!(
-                recipe.stages[1..].iter().any(|stage| {
+                recipe.layer3_stages().len() == 1,
+                "{relative} must publish a dependency-only Layer-3 artifact"
+            );
+            anyhow::ensure!(
+                recipe
+                    .layer4_stages()
+                    .first()
+                    .is_some_and(|stage| { stage.name == "agent-harbor-starting-point" }),
+                "{relative} must materialize the bounded checkout first in Layer 4"
+            );
+            anyhow::ensure!(
+                recipe.layer4_stages().iter().any(|stage| {
                     stage
                         .host_files
                         .iter()
@@ -1608,10 +1656,10 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
             recipes.push((relative, recipe));
         }
 
-        let reference_inputs = &recipes[0].1.stages[0].cache_key_inputs;
+        let reference_inputs = &recipes[0].1.layer3_stages()[0].cache_key_inputs;
         for (relative, recipe) in &recipes[1..] {
             anyhow::ensure!(
-                &recipe.stages[0].cache_key_inputs == reference_inputs,
+                &recipe.layer3_stages()[0].cache_key_inputs == reference_inputs,
                 "{relative} must declare the same dependency realization surface as {}",
                 recipes[0].0
             );
@@ -1912,11 +1960,14 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         );
         assert_eq!(
             recipe.stages.len(),
-            2,
-            "{recipe_name} must separate dependency warmup from checkout finalization"
+            0,
+            "{recipe_name} must not retain legacy Layer-3 stages"
         );
-        let warmup = &recipe.stages[0];
-        let stage = &recipe.stages[1];
+        assert_eq!(recipe.layer3_stages().len(), 1);
+        assert_eq!(recipe.layer4_stages().len(), 2);
+        let warmup = &recipe.layer3_stages()[0];
+        let starting_point = &recipe.layer4_stages()[0];
+        let stage = &recipe.layer4_stages()[1];
         assert_eq!(
             warmup.script,
             "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
@@ -1925,6 +1976,26 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             stage.script,
             "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
         );
+        assert_eq!(starting_point.name, "agent-harbor-starting-point");
+        assert_eq!(
+            starting_point.script,
+            "scripts/dev-vm/stages/agent-harbor-starting-point.sh"
+        );
+        let project_common = starting_point
+            .host_files
+            .iter()
+            .find(|host_file| {
+                host_file.source == "scripts/dev-vm/stages/agent-harbor-project-common.sh"
+            })
+            .unwrap_or_else(|| {
+                panic!("{recipe_name} Layer 4 must carry its project-specific helper explicitly")
+            });
+        assert_eq!(
+            project_common.dest,
+            "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh"
+        );
+        assert_eq!(project_common.mode, "0755");
+        assert!(!project_common.optional);
         assert_eq!(
             warmup.timeout_secs, 0,
             "{recipe_name} bootstrap warms project dependencies and must opt out of the static stage execution timeout"
@@ -1968,11 +2039,11 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
                 panic!("{recipe_name} must declare AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT")
             });
         let build_command =
-            stage.env.0.get("AH_STARTING_POINT_BUILD_COMMAND").unwrap_or_else(|| {
+            starting_point.env.0.get("AH_STARTING_POINT_BUILD_COMMAND").unwrap_or_else(|| {
                 panic!("{recipe_name} must declare AH_STARTING_POINT_BUILD_COMMAND")
             });
         let verify_command =
-            stage.env.0.get("AH_STARTING_POINT_VERIFY_COMMAND").unwrap_or_else(|| {
+            starting_point.env.0.get("AH_STARTING_POINT_VERIFY_COMMAND").unwrap_or_else(|| {
                 panic!("{recipe_name} must declare AH_STARTING_POINT_VERIFY_COMMAND")
             });
         let cargo_build_jobs = stage
@@ -1985,13 +2056,13 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             .0
             .get("CARGO_PROFILE_DEV_DEBUG")
             .unwrap_or_else(|| panic!("{recipe_name} must declare CARGO_PROFILE_DEV_DEBUG"));
-        assert_ne!(
+        assert_eq!(
             source_root, build_root,
-            "{recipe_name} must not build in the mounted source checkout"
+            "{recipe_name} bootstrap must consume the Layer-4 guest-local checkout"
         );
-        assert!(
-            build_root.starts_with("/home/agent/"),
-            "{recipe_name} must use an agent-owned guest-local build root, got {build_root}"
+        assert_eq!(
+            build_root, &source.destination,
+            "{recipe_name} must build only in the bounded guest-local checkout"
         );
         assert_eq!(
             embedded_context, "1",
@@ -2003,8 +2074,8 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             "{recipe_name} finalizer must verify rather than repeat dependency realization"
         );
         assert!(
-            stage.shares.iter().any(|share| share.tag == "workspaces" && share.mode == "ro"),
-            "{recipe_name} must mount the host checkout read-only"
+            recipe.layer4_stages().iter().all(|layer4_stage| layer4_stage.shares.is_empty()),
+            "{recipe_name} Layer 4 must consume the bounded checkout carrier without a host share"
         );
         assert!(
             warmup.host_files.is_empty(),
@@ -2178,7 +2249,8 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
             && stage.contains("AH_WORKSPACE_DELTA_AH")
             && stage.contains("ah_starting_point_materialize_vcs_baseline")
             && stage.contains("ah_starting_point_force_refresh_tracked_checkouts")
-            && stage.contains("checkout-index --all --force")
+            && stage.contains("checkout-index --force -z --stdin")
+            && !stage.contains("checkout-index --all --force")
             && stage.contains("ah_starting_point_require_clean_tracked_source")
             && stage.contains("workspace delta apply --help")
             && stage.contains("\"$AH_DELTA_BIN\" workspace delta apply"),
@@ -2426,8 +2498,8 @@ fn agent_harbor_starting_point_clean_mode_requires_usable_git_checkout() {
         "clean starting-point stage must reject a non-git build root; stderr={stderr}"
     );
     assert!(
-        stderr.contains("requires a usable git checkout"),
-        "clean starting-point stage must fail closed when the guest checkout is unusable; stderr={stderr}"
+        stderr.contains("has no checkout and no bounded superproject bundle was provided"),
+        "clean starting-point stage must fail closed when neither Layer-3 checkout nor bounded Layer-4 carrier is available; stderr={stderr}"
     );
 }
 
@@ -2753,7 +2825,21 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
 }
 
 #[test]
-fn agent_harbor_starting_point_force_refresh_rewrites_eol_crlf_cmd_files() {
+fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes() {
+    run_logged_dependency_recipe_test(
+        "agent-harbor-starting-point-selective-checkout-refresh",
+        |log| {
+            writeln!(
+                log,
+                "executing real Git attribute and recursive-submodule fixture"
+            )?;
+            agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes_impl();
+            Ok(())
+        },
+    );
+}
+
+fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes_impl() {
     let repo = repo_root();
     let stage_script = repo
         .join("scripts")
@@ -2762,45 +2848,101 @@ fn agent_harbor_starting_point_force_refresh_rewrites_eol_crlf_cmd_files() {
         .join("agent-harbor-starting-point.sh");
     let temp = tempfile::tempdir().expect("create temp dir");
     let guest = temp.path().join("guest-agent-harbor");
+    let direct_source = temp.path().join("direct-source");
+    let nested_source = temp.path().join("nested-source");
 
-    fs::create_dir_all(&guest).expect("create guest fixture");
+    let seed = |path: &Path, label: &str| {
+        fs::create_dir_all(path).expect("create checkout fixture");
+        run_command_for_test(
+            &format!("git init {label}"),
+            Command::new("git").arg("-C").arg(path).arg("init"),
+        );
+        fs::write(
+            path.join(".gitattributes"),
+            "* text=auto eol=lf\n*.cmd text eol=crlf\n",
+        )
+        .expect("write gitattributes");
+        fs::write(path.join("wrapper.cmd"), b"@echo off\r\nexit /b 0\r\n")
+            .expect("write CRLF wrapper");
+        fs::write(path.join("ordinary.rs"), b"pub fn unchanged() {}\n")
+            .expect("write ordinary source");
+        run_command_for_test(
+            &format!("git add {label}"),
+            Command::new("git").arg("-C").arg(path).args(["add", "-A"]),
+        );
+        git_commit_all_for_test(path, &format!("seed {label}"));
+    };
+
+    seed(&nested_source, "nested attribute fixture");
+    seed(&direct_source, "direct attribute fixture");
     run_command_for_test(
-        "git init crlf refresh fixture",
-        Command::new("git").arg("-C").arg(&guest).arg("init"),
+        "add nested attribute submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(&direct_source)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+            .arg(&nested_source)
+            .arg("nested"),
     );
-    fs::write(
-        guest.join(".gitattributes"),
-        "* text=auto eol=lf\n*.cmd text eol=crlf\n",
-    )
-    .expect("write gitattributes");
-    fs::write(guest.join("wrapper.cmd"), b"@echo off\r\nexit /b 0\r\n")
-        .expect("write CRLF wrapper");
+    git_commit_all_for_test(&direct_source, "add nested submodule");
+
+    seed(&guest, "superproject attribute fixture");
     run_command_for_test(
-        "git add crlf fixture",
+        "add direct attribute submodule",
         Command::new("git")
             .arg("-C")
             .arg(&guest)
-            .args(["add", ".gitattributes", "wrapper.cmd"]),
+            .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+            .arg(&direct_source)
+            .arg("direct"),
     );
-    git_commit_all_for_test(&guest, "seed CRLF wrapper");
+    git_commit_all_for_test(&guest, "add direct submodule");
+    run_command_for_test(
+        "initialize recursive attribute submodules",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ]),
+    );
 
-    fs::write(guest.join("wrapper.cmd"), b"@echo off\nexit /b 0\n").expect("write LF wrapper");
-    let normalized_diff = Command::new("git")
-        .arg("-C")
-        .arg(&guest)
-        .args(["diff", "--quiet", "--", "wrapper.cmd"])
-        .output()
-        .expect("run git diff --quiet for LF wrapper");
-    if !normalized_diff.status.success() {
-        let log = write_test_log(
-            "agent_harbor_starting_point_force_refresh_rewrites_eol_crlf_cmd_files_precheck",
-            &normalized_diff,
-        );
-        panic!(
-            "CRLF fixture precheck failed; full output written to {}",
-            log.display()
+    let checkouts = [
+        guest.clone(),
+        guest.join("direct"),
+        guest.join("direct/nested"),
+    ];
+    for checkout in &checkouts {
+        fs::write(checkout.join("wrapper.cmd"), b"@echo off\nexit /b 0\n")
+            .expect("write normalized-but-attribute-mismatched wrapper");
+        let normalized_diff = Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args(["diff", "--quiet", "--", "wrapper.cmd"])
+            .output()
+            .expect("run git diff --quiet for LF wrapper");
+        assert!(
+            normalized_diff.status.success(),
+            "fixture must be Git-clean despite the wrong checkout EOL at {}",
+            checkout.display()
         );
     }
+    let source_mtimes = checkouts
+        .iter()
+        .map(|checkout| {
+            let source_path = checkout.join("ordinary.rs");
+            let historical_mtime =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            fs::File::open(&source_path)
+                .and_then(|file| file.set_modified(historical_mtime))
+                .expect("set deterministic historical ordinary source mtime");
+            fs::metadata(checkout.join("ordinary.rs"))
+                .and_then(|metadata| metadata.modified())
+                .expect("read ordinary source mtime")
+        })
+        .collect::<Vec<_>>();
 
     let output = Command::new("bash")
         .arg("-c")
@@ -2819,7 +2961,7 @@ ah_starting_point_force_refresh_tracked_checkouts
         .expect("run tracked checkout refresh helper");
     if !output.status.success() {
         let log = write_test_log(
-            "agent_harbor_starting_point_force_refresh_rewrites_eol_crlf_cmd_files",
+            "agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes",
             &output,
         );
         panic!(
@@ -2830,14 +2972,25 @@ ah_starting_point_force_refresh_tracked_checkouts
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("forcing tracked checkout refresh"),
-        "refresh helper should log the forced checkout refresh; stderr={stderr}"
+        stderr.contains("refreshing mismatched attribute-dependent checkout files"),
+        "refresh helper should log the selective checkout refresh; stderr={stderr}"
     );
-    assert_eq!(
-        fs::read(guest.join("wrapper.cmd")).expect("read refreshed wrapper"),
-        b"@echo off\r\nexit /b 0\r\n",
-        "forced tracked checkout refresh must rewrite eol=crlf .cmd files with CRLF bytes"
-    );
+    for (checkout, original_mtime) in checkouts.iter().zip(source_mtimes) {
+        assert_eq!(
+            fs::read(checkout.join("wrapper.cmd")).expect("read refreshed wrapper"),
+            b"@echo off\r\nexit /b 0\r\n",
+            "selective refresh must restore eol=crlf bytes in {}",
+            checkout.display()
+        );
+        assert_eq!(
+            fs::metadata(checkout.join("ordinary.rs"))
+                .and_then(|metadata| metadata.modified())
+                .expect("read ordinary source mtime after refresh"),
+            original_mtime,
+            "unchanged ordinary tracked source mtime was rewritten in {}",
+            checkout.display()
+        );
+    }
 }
 
 #[test]

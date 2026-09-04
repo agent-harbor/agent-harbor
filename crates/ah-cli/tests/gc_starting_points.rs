@@ -126,6 +126,8 @@ fn image_fixture_params(params: ImageFixtureParams<'_>) -> CreateStartingPointPa
         kind: params.kind,
         parent_layer: None,
         recipe_cache_key: Some(format!("recipe-{}", params.id)),
+        source_materialization:
+            ah_domain_types::starting_point::StartingPointSourceMaterialization::FullCheckout,
         resolved_source_commit: params.commit.to_string(),
         source_ref: Some("refs/heads/main".to_string()),
         execution_environment: StartingPointExecutionEnvironment {

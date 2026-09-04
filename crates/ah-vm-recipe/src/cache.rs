@@ -2616,6 +2616,64 @@ finalize_user = "root"
     }
 
     #[test]
+    fn dependency_only_layer3_identity_excludes_ordinary_source() {
+        run_m68_logged_test(
+            "dependency-only-layer3-source-independence",
+            |log| -> anyhow::Result<()> {
+                let temp = m68_cache_fixture(log)?;
+                let root = temp.path();
+                let context = m68_context();
+                let mut recipe = Recipe::from_str(M68_RECIPE_TOML)?;
+                let finalization = recipe.layer3.stages.split_off(1);
+                recipe.layer4.stages.splice(0..0, finalization);
+                recipe.validate().map_err(|error| anyhow::anyhow!(error))?;
+                anyhow::ensure!(
+                    recipe.has_dependency_only_layer3(),
+                    "fixture did not declare a dependency-only Layer 3"
+                );
+
+                let baseline = m68_layer3_key(
+                    &recipe,
+                    M68_RECIPE_TOML.as_bytes(),
+                    root,
+                    &context,
+                    m68_default_cache_identity(),
+                )?;
+                write(&root.join("source.txt"), "source-only-change\n");
+                let source_changed = m68_layer3_key(
+                    &recipe,
+                    M68_RECIPE_TOML.as_bytes(),
+                    root,
+                    &context,
+                    m68_default_cache_identity(),
+                )?;
+                anyhow::ensure!(
+                    source_changed == baseline,
+                    "ordinary source edit invalidated dependency-only Layer 3"
+                );
+
+                write(&root.join("deps.lock"), "dependency-v2\n");
+                let dependency_changed = m68_layer3_key(
+                    &recipe,
+                    M68_RECIPE_TOML.as_bytes(),
+                    root,
+                    &context,
+                    m68_default_cache_identity(),
+                )?;
+                writeln!(
+                    log,
+                    "baseline={baseline}\nsource_changed={source_changed}\ndependency_changed={dependency_changed}"
+                )?;
+                anyhow::ensure!(
+                    dependency_changed != baseline,
+                    "declared dependency edit did not invalidate dependency-only Layer 3"
+                );
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
     fn frozen_source_plan_cache_key_ignores_live_mutation_and_fails_closed() {
         run_m68_logged_test(
             "frozen-source-plan-cache-key",

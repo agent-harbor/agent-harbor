@@ -212,11 +212,64 @@ ah_starting_point_apply_submodule_bundles() {
 }
 
 ah_starting_point_force_refresh_tracked_checkouts() {
-  echo ">>> baseline: forcing tracked checkout refresh" >&2
-  git checkout-index --all --force 2>&1 | tail -5
+  echo ">>> baseline: refreshing mismatched attribute-dependent checkout files" >&2
+  local refresh_script
+  refresh_script="$(
+    cat <<'EOF'
+set -euo pipefail
+repo="$1"
+entries="$(mktemp "${TMPDIR:-/tmp}/ah-checkout-eol.XXXXXX")"
+paths="$(mktemp "${TMPDIR:-/tmp}/ah-checkout-refresh.XXXXXX")"
+trap 'rm -f "$entries" "$paths"' EXIT
+git -C "$repo" ls-files --eol -z >"$entries"
+while IFS= read -r -d '' entry; do
+  if [[ "$entry" != *$'\t'* ]]; then
+    echo "FAIL: malformed git ls-files --eol record in '$repo'" >&2
+    exit 2
+  fi
+  metadata="${entry%%$'\t'*}"
+  path="${entry#*$'\t'}"
+  IFS=' ' read -r index_state worktree_state attributes <<<"$metadata"
+  if [[ -z "${index_state:-}" || -z "${worktree_state:-}" || -z "${attributes:-}" ]]; then
+    echo "FAIL: malformed git ls-files --eol metadata for '$path' in '$repo': $metadata" >&2
+    exit 2
+  fi
+  expected=""
+  case " $attributes " in
+  *" eol=crlf "*) expected="w/crlf" ;;
+  *" eol=lf "*) expected="w/lf" ;;
+  esac
+  if [[ -n "$expected" && "$worktree_state" != "$expected" ]]; then
+    if [[ "$index_state" != "i/lf" && "$index_state" != "i/crlf" ]]; then
+      stage_record="$(git -C "$repo" ls-files --stage -- "$path")"
+      index_mode="${stage_record%% *}"
+      if [[ "$index_mode" == "160000" ]]; then
+        continue
+      fi
+      echo "FAIL: cannot reapply EOL attributes to non-text index entry '$path' in '$repo' ($metadata)" >&2
+      exit 2
+    fi
+    printf '    refreshing EOL attributes: %s\n' "$path" >&2
+    printf '%s\0' "$path" >>"$paths"
+  fi
+done <"$entries"
+if [[ -s "$paths" ]]; then
+  git -C "$repo" checkout-index --force -z --stdin <"$paths"
+fi
+EOF
+  )"
 
+  bash -c "$refresh_script" -- "$PWD"
   if [[ -f .gitmodules ]]; then
-    git submodule foreach --quiet --recursive 'git checkout-index --all --force' 2>&1 | tail -10
+    local submodule_roots
+    submodule_roots="$(mktemp "${TMPDIR:-/tmp}/ah-checkout-submodules.XXXXXX")"
+    trap 'rm -f "$submodule_roots"' RETURN
+    git submodule foreach --quiet --recursive 'printf "%s\0" "$(pwd -P)"' >"$submodule_roots"
+    while IFS= read -r -d '' submodule_root; do
+      bash -c "$refresh_script" -- "$submodule_root"
+    done <"$submodule_roots"
+    rm -f "$submodule_roots"
+    trap - RETURN
   fi
 }
 
@@ -294,17 +347,19 @@ EOF
 }
 
 ah_starting_point_materialize_vcs_baseline() {
-  if [[ -d .git || -f .git ]]; then
-    ah_starting_point_fetch_superproject
-    ah_starting_point_apply_submodule_bundles
-    ah_starting_point_reset_submodules_to_gitlinks
-    git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
-    git clean -fdx -e target/ -e node_modules/ -e .direnv/ 2>&1 | tail -3 || true
-    ah_starting_point_force_refresh_tracked_checkouts
-  else
-    echo "FAIL: starting-point materialization requires a usable git checkout at '$PROJECT_ROOT'" >&2
-    return 1
+  if [[ ! -d .git && ! -f .git ]]; then
+    if [[ ! -r "$SUPERPROJECT_BUNDLE" ]]; then
+      echo "FAIL: dependency-only Layer-3 image has no checkout and no bounded superproject bundle was provided" >&2
+      return 1
+    fi
+    git init . 2>&1 | tail -3
   fi
+  ah_starting_point_fetch_superproject
+  ah_starting_point_apply_submodule_bundles
+  ah_starting_point_reset_submodules_to_gitlinks
+  git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
+  git clean -fdx -e target/ -e node_modules/ -e .direnv/ -e .ah-layer3-dependencies-primed 2>&1 | tail -3 || true
+  ah_starting_point_force_refresh_tracked_checkouts
 }
 
 echo "==> [SC11 starting-point] mode=$MODE ref=$TARGET_REF" >&2
@@ -326,7 +381,6 @@ if [[ ! -r "$COMMON" ]]; then
 fi
 # shellcheck source=scripts/dev-vm/stages/agent-harbor-project-common.sh
 source "$COMMON"
-ah_starting_point_require_git_checkout
 
 # 1. Update the in-container worktree per the mode.
 case "$MODE" in
@@ -369,6 +423,7 @@ ERR
   exit 3
   ;;
 esac
+ah_starting_point_require_git_checkout
 
 # 2. Source whichever Nix profile exists in this VM/container.
 for nix_profile in \
@@ -413,5 +468,13 @@ if [[ "$MODE" == "clean" ]]; then
   ah_starting_point_require_clean_tracked_source
 fi
 
+case "$0" in
+*/*) stage_action_dir=${0%/*} ;;
+*) stage_action_dir=. ;;
+esac
+STAGE_STATE="$stage_action_dir/check.sh"
+if [[ -x "$STAGE_STATE" ]]; then
+  "$STAGE_STATE" record "$0"
+fi
 CURRENT_SHA="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD)"
 echo "==> [SC11 starting-point] ready at $CURRENT_SHA (mode=$MODE)" >&2
