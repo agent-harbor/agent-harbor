@@ -337,6 +337,20 @@ to drive iteration. Same endpoint as the full API
 (`GET /api/v1/sessions/{id}/events`); the SDK provides an iterator
 abstraction in the language wrappers.
 
+#### `readSession`
+
+Reads the durable session resource after an event stream closes. A final
+turn notification is not sufficient evidence that the session's recorder and
+lifecycle status have been persisted; this call returns the authoritative
+`status` from `GET /api/v1/sessions/{id}`. The session must belong to the task
+scoped by the SDK token. The task binding is established before a spawned
+sub-session becomes executable and is immutable through ordinary lifecycle
+updates; status, recorder, or executor updates must not detach the session from
+that task. The server may use its own pre-persistence admission record to
+preserve the binding during cache-before-database creation, but client-provided
+lineage is never authorization evidence. A token for another task remains
+forbidden even when sessions share a workspace or parent relationship.
+
 ### Task state
 
 #### `readTask` / `readTaskSessions` / `readMilestones`
@@ -1347,6 +1361,7 @@ debugging any REST client.
 | `pauseSession` etc.                | `POST /api/v1/sessions/{id}/{pause,resume,stop}`             | —                                                                                                           |
 | `branchSession`                    | `POST /api/v1/sessions/{id}/branch`                          | inherits source session's infrastructure config                                                             |
 | `subscribeEvents`                  | `GET  /api/v1/sessions/{id}/events`                          | —                                                                                                           |
+| `readSession`                      | `GET  /api/v1/sessions/{id}`                                 | —                                                                                                           |
 | `readTask`                         | `GET  /api/v1/tasks/{tid}`                                   | —                                                                                                           |
 | `readTaskSessions`                 | `GET  /api/v1/tasks/{tid}/sessions`                          | —                                                                                                           |
 | `readMilestones`                   | `GET  /api/v1/tasks/{tid}/milestones`                        | —                                                                                                           |

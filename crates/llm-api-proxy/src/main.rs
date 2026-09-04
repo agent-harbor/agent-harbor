@@ -3279,6 +3279,16 @@ fn build_amp_scenario_roles(
                     ));
                 }
                 TimelineEvent::LlmResponse { llm_response, .. } => {
+                    // Empty responses are tool-round separators for the
+                    // dialect-driven scenarios (for example, a read result
+                    // followed by a write). AMP receives one complete native
+                    // turn per connection, so ending the turn here would
+                    // finalize the session before the queued write is served.
+                    // Keep the pending tools together until the next visible
+                    // response instead.
+                    if llm_response.is_empty() {
+                        continue;
+                    }
                     let mut text = String::new();
                     for element in llm_response {
                         match element {
@@ -7557,6 +7567,97 @@ mod tests {
         let path = dir.join(format!("{name}-{}-{nonce}.log", std::process::id()));
         std::fs::write(&path, contents).expect("write unit-test log");
         path
+    }
+
+    /// Empty `llmResponse` entries separate dialect-native rounds, but are not
+    /// turns in AMP's one-request-per-turn protocol. Keep this direct test
+    /// beside the converter so the grouping invariant cannot be covered only
+    /// indirectly by a long loop-mode run.
+    #[test]
+    fn amp_scenario_groups_tools_across_empty_llm_response() {
+        use std::io::Write as _;
+
+        struct FailureLog(PathBuf);
+
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size = std::fs::metadata(&self.0).map(|entry| entry.len()).unwrap_or(0);
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(stderr, "test log: {} ({} bytes)", self.0.display(), size);
+                }
+            }
+        }
+
+        let log = write_unit_test_log("amp-empty-response-grouping", "starting\n");
+        let _failure_log = FailureLog(log.clone());
+        let temp_dir = tempfile::tempdir().expect("temporary scenario directory");
+        let scenario_path = temp_dir.path().join("amp-empty-response.yaml");
+        std::fs::write(
+            &scenario_path,
+            r#"
+name: amp-empty-response-grouping
+server:
+  mode: mock
+  roles:
+    apply:
+      promptContains: apply
+timeline:
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-1
+      args:
+        file_path: input.txt
+      status: ok
+  - role: apply
+    llmResponse: []
+  - role: apply
+    agentEdits:
+      files:
+        - path: output.txt
+          content: "updated"
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: apply
+    llmResponse:
+      - assistant:
+          - relativeTime: 1
+            content: complete
+"#,
+        )
+        .expect("write AMP grouping scenario");
+
+        let roles = build_amp_scenario_roles(&scenario_path, &[]);
+        let role = roles
+            .iter()
+            .find(|role| role.name == "apply")
+            .expect("apply role should be built");
+        let summary = format!(
+            "roles={} turns={} tools={} text={:?}\n",
+            roles.len(),
+            role.turns.len(),
+            role.turns.first().map_or(0, |turn| turn.tools.len()),
+            role.turns.first().map(|turn| turn.text.as_str()),
+        );
+        std::fs::write(&log, summary).expect("write AMP grouping test log");
+
+        assert_eq!(
+            role.turns.len(),
+            1,
+            "empty response must not close a turn; log={log:?}"
+        );
+        assert_eq!(
+            role.turns[0].tools.len(),
+            2,
+            "both tools must share one turn; log={log:?}"
+        );
+        assert_eq!(
+            role.turns[0].text, "complete",
+            "final response must close the group; log={log:?}"
+        );
     }
 
     #[test]

@@ -580,6 +580,11 @@ export class TaskOrchestrationSDK {
     );
   }
 
+  /** Read the durable lifecycle state for a spawned session. */
+  async readSession(sessionId: string): Promise<TaskSessionInfo> {
+    return this.request<TaskSessionInfo>(`/sessions/${encodeURIComponent(sessionId)}`);
+  }
+
   /**
    * Declare what this session produced.
    *
@@ -936,7 +941,7 @@ export class TaskOrchestrationSDK {
       // CANCEL, not merely release the lock.
       //
       // A consumer stops reading this stream the moment its session reports a
-      // terminal event — `waitForSession` breaks out of the `for await` — which
+      // terminal status event — `waitForSession` breaks out of the `for await` — which
       // runs this `finally`. Releasing the lock detaches the reader but leaves
       // the response body, and therefore the HTTP connection, open. Node keeps
       // an open socket as a live handle, so a loop that spawned six sessions

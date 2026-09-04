@@ -133,7 +133,7 @@ vi.mock('@agent-harbor/sdk', () => ({
     // The consolidation pass the cadence fires on a clean round runs as a
     // session; it edits nothing here, so the stream reports one clean turn.
     subscribeEvents: async function* () {
-      yield { type: 'turn_complete', final: true };
+      yield { type: 'status', status: 'completed' };
     },
   },
 }));

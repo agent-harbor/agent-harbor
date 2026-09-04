@@ -342,7 +342,7 @@ vi.mock('@agent-harbor/sdk', () => ({
       if (record?.role === 'reviewer') activeReviewers -= 1;
       const failure = failures.get(sessionId);
       if (failure) throw failure;
-      yield { type: 'turn_complete', final: true };
+      yield { type: 'status', status: 'completed' };
     },
   },
 }));
