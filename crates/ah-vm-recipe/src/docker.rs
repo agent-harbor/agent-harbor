@@ -5104,6 +5104,11 @@ env = { M68_RETAINED = "yes" }
         });
     }
 
+    // POSIX-only, same as its siblings above: the assertions are about `/bin/sh`
+    // action scripts, their mode bits, and a symlinked restricted `PATH` — none of
+    // which exist on Windows, where the crate previously failed to even compile its
+    // test target. The behavior under test runs inside the Linux build container.
+    #[cfg(unix)]
     #[test]
     fn production_style_stage_state_executes_check_repair_verify_paths() {
         run_logged_docker_test("production-stage-state-actions", |log| {

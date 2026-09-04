@@ -119,6 +119,42 @@ fn test_repository_detection() {
     assert_eq!(vcs_repo.vcs_type(), VcsType::Git);
 }
 
+/// The repo root is the repository IDENTITY: ~107 call sites key starting-point
+/// records, repository catalogs and session paths on `root().display()`. It must
+/// therefore be spelled the way every other producer of a repo path spells it.
+///
+/// Regression: `find_repo_root` used `Path::canonicalize`, which on Windows
+/// returns the `\\?\C:\...` verbatim form. Nothing else in the tree emits that,
+/// so a record written from a plain `repo_dir.display()` could never be found by
+/// a lookup that went through `VcsRepo` — the failure mode behind
+/// `remote_review_projects_only_selected_provenance_into_private_child_store`.
+///
+/// Note the sibling `test_find_repo_root_*` cases canonicalize BOTH sides of
+/// their comparison, so they pass under either spelling and cannot catch this.
+/// This one compares against the un-canonicalized path deliberately.
+#[test]
+fn repo_root_matches_the_plain_path_spelling_callers_key_on() {
+    if !check_git_available() {
+        tracing::warn!("git not available - skipping test");
+        return;
+    }
+
+    let (_temp_home, repo) = setup_git_repo().unwrap();
+    let vcs_repo = VcsRepo::new(repo.path()).unwrap();
+    let root = vcs_repo.root().display().to_string();
+
+    assert!(
+        !root.starts_with(r"\\?\") && !root.starts_with("//?/"),
+        "repo root must not carry the Windows verbatim prefix that only \
+         `std::fs::canonicalize` emits; got {root}"
+    );
+    assert_eq!(
+        vcs_repo.root(),
+        dunce::canonicalize(repo.path()).unwrap(),
+        "repo root must equal the ordinary canonical spelling other producers use"
+    );
+}
+
 /// Verifies that current_branch returns the active branch name.
 #[test]
 fn test_current_branch() {
