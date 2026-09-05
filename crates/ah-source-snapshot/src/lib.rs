@@ -264,6 +264,7 @@ enum SymlinkRepresentation {
     /// link requires `SeCreateSymbolicLinkPrivilege` (Developer Mode). Git
     /// reads the same bytes back as the `120000` blob, so the representation
     /// round-trips through the generated repository unchanged.
+    #[cfg(windows)]
     PlainFile,
 }
 
@@ -2521,6 +2522,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Keep Windows' plain-file symlink representation out of Unix builds.
+    ///
+    /// This deliberately uses an irrefutable pattern: compiling the test fails
+    /// if another representation is made available on Unix without updating
+    /// the Unix materialization and verification paths.
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlink_representation_is_native_only() {
+        let mut log = TestLog::create("unix-symlink-representation-native-only");
+        let SymlinkRepresentation::Native { directory } =
+            SymlinkRepresentation::Native { directory: false };
+
+        assert!(!directory, "fixture preserves its native file-link kind");
+        log.record("Unix compilation exposes only the native symlink representation");
     }
 
     fn run_logged_command(log: &mut TestLog, mut command: Command, operation: &str) -> Output {
