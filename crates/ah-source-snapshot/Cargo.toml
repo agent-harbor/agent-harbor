@@ -13,5 +13,27 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-libc.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Descriptor-relative traversal: `openat` / `fstatat` / `readlinkat` with
+# `O_NOFOLLOW`, none of which `std` exposes. See `open_tracked_path` in
+# `src/lib.rs`.
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The Windows counterpart of the same traversal. `OBJECT_ATTRIBUTES`
+# + `NtOpenFile` is the only handle-relative open Windows offers, and
+# `FILE_STAT_INFORMATION` is the only single query that returns the reparse
+# tag, hard-link count, identity and change time together. See `src/winat.rs`
+# for why `CreateFileW` cannot reproduce the guarantee.
+windows-sys = { version = "0.61", features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
+  "Win32_System_SystemServices",
+] }
