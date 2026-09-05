@@ -7,16 +7,23 @@
 #
 # Why this exists
 # ---------------
-# `Cargo.lock` has repeatedly acquired a `detours-rs -> cc` edge even though
-# the immutable manifest at the pinned d2551ceb revision declares only
-# `windows 0.48`. The first edge was hand-written and later copies arrived via
-# merges or another hand edit. It is not a Windows dependency: both the Windows
-# Cargo pin and the Nix Cargo pin reject it, including when metadata is filtered
-# for a Windows target. While it is present, `cargo metadata --locked` exits 101
-# and NOTHING in the workspace builds `--locked`.
+# `Cargo.lock` repeatedly flip-flopped on the `detours-rs -> cc` edge, and this
+# gate was originally written on the belief that the edge was spurious -- that
+# the pinned d2551ceb manifest declared only `windows 0.48`. That belief was
+# wrong, and it is why the entry oscillated instead of settling:
 #
-# Historically nothing caught it because the relevant hosts did not run the
-# same check. This gate makes the contract identical everywhere.
+#   * the pinned manifest DOES declare `cc = "1"` under `[build-dependencies]`,
+#     and its `build.rs` calls `cc::Build::new()`;
+#   * Cargo.lock flattens build-dependencies into the same `dependencies` array
+#     as normal ones, so the edge is REQUIRED for the lock to match the manifest;
+#   * `cargo metadata --locked` accepts the lock WITH the edge, on every target
+#     checked below -- including the Windows ones.
+#
+# So each time the edge was hand-removed to satisfy the old expectation, the lock
+# no longer matched the manifest and the next cargo invocation wrote it straight
+# back. Do not delete it again. This gate makes the contract identical
+# everywhere; the companion assertion lives in
+# `crates/cargo-test-catalog/tests/cargo_lock_contract.rs`.
 #
 # Cargo's own diagnostic is:
 #

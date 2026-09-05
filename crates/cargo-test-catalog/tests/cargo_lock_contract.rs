@@ -35,7 +35,10 @@ fn cargo_lock_matches_windows_dependency_resolution() {
                         x86_64-pc-windows-msvc --format-version 1";
     fs::write(
         &log,
-        format!("contract: detours-rs must not directly depend on cc\ncommand: {command_line}\nstatus: not started\n"),
+        format!(
+            "contract: detours-rs resolves once and keeps its cc build-dependency edge\n\
+             command: {command_line}\nstatus: not started\n"
+        ),
     )
     .expect("initialize Cargo lock contract log");
 
@@ -72,17 +75,31 @@ fn cargo_lock_matches_windows_dependency_resolution() {
         .first()
         .and_then(|package| package.get("dependencies"))
         .and_then(toml::Value::as_array);
+    // The pinned `detours-rs` really does build with `cc`: its `build.rs` calls
+    // `cc::Build::new()` and its manifest declares `cc = "1"` under
+    // `[build-dependencies]`. Cargo.lock flattens build-dependencies into the same
+    // `dependencies` array as normal ones, so this edge is REQUIRED for the lock to
+    // agree with the manifest.
+    //
+    // This assertion used to demand the opposite -- that the edge be absent, on the
+    // belief that it was a "stale build-only edge". That is unsatisfiable: deleting
+    // it leaves Cargo.lock inconsistent, and the next cargo invocation writes it
+    // straight back. The result was a lock entry that oscillated for months, with
+    // this test red on whichever side of the flip it was caught. Asserting the edge
+    // is PRESENT pins the true graph and still fails loudly if anyone hand-edits it
+    // out again -- which is the failure this test was reaching for all along.
     let direct_cc_edges: Vec<_> = detours_dependencies
         .into_iter()
         .flatten()
         .filter_map(toml::Value::as_str)
         .filter(|dependency| *dependency == "cc" || dependency.starts_with("cc "))
         .collect();
-    if detours_packages.len() != 1 || !direct_cc_edges.is_empty() {
+    if detours_packages.len() != 1 || direct_cc_edges.is_empty() {
         fs::write(
             &log,
             format!(
-                "detours-rs package count: {}\ndirect cc edges: {direct_cc_edges:?}\n",
+                "detours-rs package count: {} (want exactly 1)\n\
+                 direct cc edges: {direct_cc_edges:?} (want exactly the build-dependency edge)\n",
                 detours_packages.len()
             ),
         )

@@ -219,6 +219,7 @@ fn malformed(source: &str, offset: usize, reason: &str) -> HostFileSourceError {
 mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
+    use std::path::PathBuf;
 
     use super::{HostFileSourceError, expand_path};
 
@@ -310,9 +311,13 @@ mod tests {
 
         let home = [("HOME", OsString::from("/home/tester"))];
         assert_eq!(expand("~", &home).unwrap(), OsString::from("/home/tester"));
+        // `expand_path` resolves a HOST path, so it joins with the host separator
+        // and the result is `\`-joined on Windows. Pin the semantics -- HOME joined
+        // with the remainder after `~` -- rather than one platform's spelling, which
+        // is what the previous hard-coded `/home/tester/carrier` literal asserted.
         assert_eq!(
             expand("~/carrier", &home).unwrap(),
-            OsString::from("/home/tester/carrier")
+            PathBuf::from("/home/tester").join("carrier").into_os_string()
         );
         assert!(matches!(
             expand("~another-user/carrier", &home),
