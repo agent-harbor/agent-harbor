@@ -1196,9 +1196,7 @@ fn validate_layer3_checkout_destination(destination: &str) -> Result<(), RecipeE
         && !destination.contains("//")
         && !destination.ends_with('/')
         && !destination.chars().any(char::is_control)
-        && !destination
-            .split('/')
-            .any(|component| matches!(component, "." | ".."));
+        && !destination.split('/').any(|component| matches!(component, "." | ".."));
     if !is_normalized_absolute_posix {
         return Err(RecipeError::Validation(format!(
             "[layer3_source].destination = '{destination}' must be a normalized absolute POSIX path"
