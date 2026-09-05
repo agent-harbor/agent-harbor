@@ -106,10 +106,9 @@ repos:
       - id: cargo-lock-is-locked
         name: cargo metadata --locked (all supported targets)
         # Refuses a Cargo.lock that does not satisfy the complete dependency
-        # graph or any supported OS target graph. Cargo's generic diagnostic
-        # names neither the package nor the edge, so the hook also prints the
-        # exact drift. Note the detours-rs -> cc edge IS in the pinned manifest
-        # (a build-dependency); see the header of check-cargo-lock.py.
+        # graph or any supported OS target graph. The recurring detours-rs ->
+        # cc edge is not in the pinned manifest; Cargo's generic diagnostic did
+        # not identify that edge, so the hook also prints the exact drift.
         entry: python3 scripts/hooks/check-cargo-lock.py
         language: system
         files: ^(?:.*/)?Cargo\.(?:lock|toml)$

@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import re
 import shutil
@@ -46,6 +47,9 @@ if CARGO is None:
 DETOURS_REV = "d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
 DETOURS_GIT = "https://github.com/blocksense-network/detours-rs.git"
 DETOURS_LOCK_SOURCE = f"git+{DETOURS_GIT}?rev={DETOURS_REV}#{DETOURS_REV}"
+DETOURS_VERSION = "0.2.0"
+WINDOWS_REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+WINDOWS_VERSION = "0.48.0"
 EXPECTED_PORTABILITY_TARGETS = (
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -554,17 +558,120 @@ class ThisRepositoryTests(LoggedCargoTestCase):
             self.detail("detours-rs revision changed"),
         )
 
+        metadata_result = check_cargo_lock.check_locked(
+            ROOT / "Cargo.toml",
+            cargo=CARGO,
+            filter_platform="x86_64-pc-windows-msvc",
+        )
+        self.record("pinned detours Windows metadata", metadata_result)
+        self.assertEqual(
+            metadata_result.returncode,
+            0,
+            self.detail("Cargo rejected the lock before its graph could be verified"),
+        )
+        metadata = json.loads(metadata_result.stdout)
+        metadata_packages = [
+            package
+            for package in metadata["packages"]
+            if package["name"] == "detours-rs"
+            and package["version"] == DETOURS_VERSION
+            and package["source"] == DETOURS_LOCK_SOURCE
+        ]
+        self.assertEqual(
+            len(metadata_packages),
+            1,
+            self.detail("Windows metadata did not contain the exact pinned detours-rs"),
+        )
+        metadata_package = metadata_packages[0]
+        declared_dependencies = [
+            (
+                dependency["name"],
+                dependency["source"],
+                dependency["req"],
+                dependency["kind"],
+                dependency["target"],
+                dependency["rename"],
+                dependency["optional"],
+                dependency["uses_default_features"],
+                frozenset(dependency["features"]),
+            )
+            for dependency in metadata_package["dependencies"]
+        ]
+        self.assertEqual(
+            declared_dependencies,
+            [
+                (
+                    "windows",
+                    WINDOWS_REGISTRY_SOURCE,
+                    "^0.48",
+                    None,
+                    None,
+                    None,
+                    False,
+                    True,
+                    frozenset(
+                        {
+                            "Data_Xml_Dom",
+                            "Win32_Foundation",
+                            "Win32_Security",
+                            "Win32_System_Threading",
+                            "Win32_UI_WindowsAndMessaging",
+                        }
+                    ),
+                )
+            ],
+            self.detail("the pinned manifest dependency metadata changed"),
+        )
+
+        resolved_nodes = [
+            node
+            for node in metadata["resolve"]["nodes"]
+            if node["id"] == metadata_package["id"]
+        ]
+        self.assertEqual(
+            len(resolved_nodes),
+            1,
+            self.detail("the pinned detours-rs did not resolve exactly once"),
+        )
+        packages_by_id = {package["id"]: package for package in metadata["packages"]}
+        resolved_dependencies = [
+            (
+                dependency["name"],
+                packages_by_id[dependency["pkg"]]["name"],
+                packages_by_id[dependency["pkg"]]["version"],
+                packages_by_id[dependency["pkg"]]["source"],
+                [
+                    (kind["kind"], kind["target"])
+                    for kind in dependency["dep_kinds"]
+                ],
+            )
+            for dependency in resolved_nodes[0]["deps"]
+        ]
+        self.assertEqual(
+            resolved_dependencies,
+            [
+                (
+                    "windows",
+                    "windows",
+                    WINDOWS_VERSION,
+                    WINDOWS_REGISTRY_SOURCE,
+                    [(None, None)],
+                )
+            ],
+            self.detail("Cargo resolved an unexpected direct detours-rs dependency"),
+        )
+
         detours = _locked_package(ROOT / "Cargo.lock", "detours-rs")
         self.note("detours lock package", detours)
+        self.assertEqual(
+            detours.get("version"),
+            DETOURS_VERSION,
+            self.detail("detours-rs lock version changed"),
+        )
         self.assertEqual(
             detours.get("source"),
             DETOURS_LOCK_SOURCE,
             self.detail("detours-rs lock source changed"),
-        )
-        self.assertEqual(
-            detours.get("dependencies"),
-            ["windows 0.48.0"],
-            self.detail("the immutable d2551ceb manifest declares only windows 0.48"),
         )
 
     def test_portability_matrix_covers_every_production_target(self) -> None:
