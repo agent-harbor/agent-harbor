@@ -36,6 +36,7 @@ use std::{
 use ah_vm_recipe::{
     BaseKind, BootstrapCarrierPolicy, BuildOptions, CacheInputs, DockerBuildOptions, ExprContext,
     MockOrchestrator, Recipe, RecipeDriver, build_devcontainer_image, compute_cache_key,
+    compute_layer3_project_input_key, materialize_layer3_dependency_context,
 };
 use flate2::read::MultiGzDecoder;
 use tar::Archive;
@@ -1665,10 +1666,13 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
             );
         }
 
-        // Use the exact traversal used by production materialization. Pattern
-        // matching against an already enumerated path set differs for `**`
-        // and separators and can produce a false-positive declaration test.
-        let expanded_inputs = expand_dependency_input_globs(&repo, reference_inputs, log)?;
+        // Limit completeness checks to version-controlled inputs. Production
+        // materialization applies the same glob semantics to the checkout;
+        // the dedicated regression below exercises that implementation.
+        // Rewalking untracked build trees here makes this index-level check
+        // depend on local target/cache sizes and exceed the suite timeout.
+        let tracked = tracked_paths(&repo, "", log)?;
+        let expanded_inputs = expand_dependency_input_globs(reference_inputs, &tracked, log)?;
         let is_covered = |path: &Path| expanded_inputs.contains(path);
 
         for path in [
@@ -1693,9 +1697,12 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
         // nix/**/* owns in-tree Nix modules. Anything that a tracked Nix
         // expression reaches outside nix/ must have a separately declared
         // input, otherwise the compact context cannot evaluate the CI shell.
-        for nix_file in tracked_files_with_extension(&repo, "nix", "nix", log)? {
-            let text = fs::read_to_string(repo.join(&nix_file))?;
-            for external in nix_external_nix_paths(&repo, &nix_file, &text) {
+        for nix_file in tracked.iter().filter(|path| {
+            path.starts_with("nix")
+                && path.extension().and_then(|value| value.to_str()) == Some("nix")
+        }) {
+            let text = fs::read_to_string(repo.join(nix_file))?;
+            for external in nix_external_nix_paths(&repo, nix_file, &text) {
                 writeln!(
                     log,
                     "nix_external={} referenced_by={}",
@@ -1711,9 +1718,12 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
             }
         }
 
-        for manifest in tracked_files(&repo, "", "Cargo.toml", log)? {
+        for manifest in tracked
+            .iter()
+            .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("Cargo.toml"))
+        {
             anyhow::ensure!(
-                is_covered(&manifest),
+                is_covered(manifest),
                 "Cargo dependency fetch requires tracked manifest {} in the bounded context",
                 manifest.display()
             );
@@ -1741,6 +1751,266 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
         }
         Ok(())
     });
+}
+
+#[test]
+fn dependency_warmup_recipes_materialize_executable_workspace_compiler_wrapper() {
+    run_logged_dependency_recipe_test(
+        "dependency-warmup-executable-workspace-compiler-wrapper",
+        |log| {
+            let repo = repo_root();
+            let warmup_script = "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh";
+            let wrapper_relative = Path::new("scripts/rustc-workspace-wrapper.sh");
+            let wrapper_source = repo.join(wrapper_relative);
+            let expected_contents = fs::read(&wrapper_source)?;
+            let source_metadata = fs::symlink_metadata(&wrapper_source)?;
+            anyhow::ensure!(
+                source_metadata.file_type().is_file()
+                    && source_metadata.permissions().mode() & 0o111 != 0,
+                "tracked workspace compiler wrapper must be a regular executable"
+            );
+
+            let expected_recipes = BTreeSet::from([
+                PathBuf::from(".ah/devcontainer-recipe.toml"),
+                PathBuf::from(".ah/devcontainer-recipe-ubuntu.toml"),
+                PathBuf::from(".ah/vm-recipe-linux.toml"),
+            ]);
+            let mut affected_recipes = BTreeSet::new();
+            let mut recipes = Vec::new();
+            let contexts = tempfile::tempdir()?;
+
+            let mut recipe_paths = fs::read_dir(repo.join(".ah"))?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()?;
+            recipe_paths.sort();
+            for recipe_path in recipe_paths {
+                if recipe_path.extension().and_then(|extension| extension.to_str()) != Some("toml")
+                {
+                    continue;
+                }
+                let recipe_text = fs::read_to_string(&recipe_path)?;
+                let recipe = Recipe::from_str(&recipe_text)?;
+                if !recipe.layer3_stages().iter().any(|stage| stage.script == warmup_script) {
+                    continue;
+                }
+
+                let relative_recipe = recipe_path.strip_prefix(&repo)?.to_path_buf();
+                affected_recipes.insert(relative_recipe.clone());
+                recipes.push((relative_recipe, recipe_text, recipe));
+            }
+
+            anyhow::ensure!(
+                affected_recipes == expected_recipes,
+                "Agent Harbor dependency-warmup recipe set changed: expected {expected_recipes:?}, found {affected_recipes:?}"
+            );
+
+            // The live Nix test below materializes the complete production
+            // workspace and evaluates the CI shell. This regression instead
+            // feeds every production recipe through the same Git capture and
+            // materialization implementation using a bounded repository with
+            // one tracked match for each declared input. That preserves the
+            // production contract while avoiding three redundant captures of
+            // the multi-gigabyte checkout in the default workspace suite.
+            let fixture = tempfile::tempdir()?;
+            materialization_fixture_from_recipes(
+                fixture.path(),
+                &recipes,
+                wrapper_relative,
+                &expected_contents,
+                log,
+            )?;
+
+            for (relative_recipe, recipe_text, recipe) in recipes {
+                let context_name = relative_recipe
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| anyhow::anyhow!("recipe path has no UTF-8 stem"))?;
+                let context = contexts.path().join(context_name);
+                materialize_layer3_dependency_context(&recipe, fixture.path(), &context)?;
+
+                let materialized_wrapper = context.join(wrapper_relative);
+                let materialized_metadata = fs::symlink_metadata(&materialized_wrapper)?;
+                anyhow::ensure!(
+                    materialized_metadata.file_type().is_file(),
+                    "{} materialized the workspace compiler wrapper as a non-file",
+                    relative_recipe.display()
+                );
+                anyhow::ensure!(
+                    materialized_metadata.permissions().mode() & 0o111 != 0,
+                    "{} omitted executable mode from the materialized workspace compiler wrapper",
+                    relative_recipe.display()
+                );
+                anyhow::ensure!(
+                    fs::read(&materialized_wrapper)? == expected_contents,
+                    "{} did not materialize the tracked workspace compiler wrapper contents",
+                    relative_recipe.display()
+                );
+
+                let manifest: serde_json::Value = serde_json::from_slice(&fs::read(
+                    context.join(".ah-layer3-dependency-context.json"),
+                )?)?;
+                let wrapper_entry = manifest["entries"]
+                    .as_array()
+                    .and_then(|entries| {
+                        entries.iter().find(|entry| {
+                            entry["path"].as_str() == Some("scripts/rustc-workspace-wrapper.sh")
+                        })
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{} dependency manifest omitted the workspace compiler wrapper",
+                            relative_recipe.display()
+                        )
+                    })?;
+                anyhow::ensure!(
+                    wrapper_entry["kind"].as_str() == Some("file")
+                        && wrapper_entry["git_mode"].as_str() == Some("100755"),
+                    "{} dependency manifest did not preserve the wrapper's executable file contract: {wrapper_entry}",
+                    relative_recipe.display()
+                );
+
+                let backend = match recipe.base.kind {
+                    BaseKind::Devcontainer => "docker",
+                    BaseKind::Vm => "qemu",
+                };
+                let expr_context = ExprContext {
+                    platform: "linux".to_string(),
+                    family: recipe.base.family.clone(),
+                    arch: "x86_64".to_string(),
+                    backend: backend.to_string(),
+                };
+                let cache_inputs = CacheInputs {
+                    recipe: &recipe,
+                    recipe_toml_bytes: recipe_text.as_bytes(),
+                    base_image_digest: "sha256:test-base",
+                    recipe_root: &context,
+                    ah_self_digest: "sha256:test-ah",
+                    arch: "x86_64",
+                    backend,
+                    expr_context: &expr_context,
+                };
+                let original_project_key = compute_layer3_project_input_key(&cache_inputs)?;
+                let mut changed_contents = expected_contents.clone();
+                changed_contents.extend_from_slice(b"\n# cache-key-regression-probe\n");
+                fs::write(&materialized_wrapper, changed_contents)?;
+                let changed_project_key = compute_layer3_project_input_key(&cache_inputs)?;
+                anyhow::ensure!(
+                    changed_project_key != original_project_key,
+                    "{} Layer-3 project key ignored workspace compiler wrapper contents",
+                    relative_recipe.display()
+                );
+                writeln!(
+                    log,
+                    "recipe={} wrapper_bytes={} wrapper_mode={:o} original_key={} changed_key={}",
+                    relative_recipe.display(),
+                    expected_contents.len(),
+                    materialized_metadata.permissions().mode() & 0o777,
+                    original_project_key,
+                    changed_project_key
+                )?;
+            }
+
+            Ok(())
+        },
+    );
+}
+
+fn materialization_fixture_from_recipes(
+    root: &Path,
+    recipes: &[(PathBuf, String, Recipe)],
+    wrapper_relative: &Path,
+    wrapper_contents: &[u8],
+    log: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let mut files = BTreeMap::<PathBuf, Vec<u8>>::new();
+    let mut executables = BTreeSet::new();
+    for (_, _, recipe) in recipes {
+        for stage in recipe.execution_stages() {
+            for pattern in &stage.cache_key_inputs {
+                let path = dependency_fixture_path(pattern)?;
+                files.entry(path).or_insert_with(|| b"fixture\n".to_vec());
+            }
+            for script in [
+                Some(stage.script.as_str()),
+                stage.idempotence.check.as_ref().map(|action| action.script.as_str()),
+                stage.idempotence.repair.as_ref().map(|action| action.script.as_str()),
+                stage.idempotence.verify.as_ref().map(|action| action.script.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let path = PathBuf::from(script);
+                files.entry(path.clone()).or_insert_with(|| b"#!/bin/sh\nexit 0\n".to_vec());
+                executables.insert(path);
+            }
+        }
+    }
+    files.insert(wrapper_relative.to_path_buf(), wrapper_contents.to_vec());
+    executables.insert(wrapper_relative.to_path_buf());
+
+    for (relative, contents) in &files {
+        let path = root.join(relative);
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("dependency fixture file has no parent"))?;
+        fs::create_dir_all(parent)?;
+        fs::write(&path, contents)?;
+        if executables.contains(relative) {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    run_dependency_fixture_git(root, &["init"], log)?;
+    run_dependency_fixture_git(root, &["add", "--all"], log)?;
+    run_dependency_fixture_git(
+        root,
+        &[
+            "-c",
+            "user.name=Agent Harbor Tests",
+            "-c",
+            "user.email=tests@agent-harbor.local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "dependency materialization fixture",
+        ],
+        log,
+    )?;
+    writeln!(log, "fixture_tracked_files={}", files.len())?;
+    Ok(())
+}
+
+fn dependency_fixture_path(pattern: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        !pattern.contains(['?', '[', ']']),
+        "dependency fixture does not support pattern {pattern:?}"
+    );
+    let path = PathBuf::from(pattern.replace("**", "fixture").replace('*', "fixture"));
+    let glob = glob::Pattern::new(pattern)?;
+    anyhow::ensure!(
+        glob.matches_path(&path),
+        "generated dependency fixture path {} does not match {pattern:?}",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn run_dependency_fixture_git(
+    root: &Path,
+    arguments: &[&str],
+    log: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let output = Command::new("git").arg("-C").arg(root).args(arguments).output()?;
+    writeln!(
+        log,
+        "git {:?} status={} stdout={} stderr={}",
+        arguments,
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )?;
+    anyhow::ensure!(output.status.success(), "git {arguments:?} failed");
+    Ok(())
 }
 
 #[test]
@@ -1818,23 +2088,22 @@ ah_project_install_agentfs_interpose_shim() { :; }
 }
 
 fn expand_dependency_input_globs(
-    repo: &Path,
     patterns: &[String],
+    tracked: &[PathBuf],
     log: &mut Vec<u8>,
 ) -> anyhow::Result<BTreeSet<PathBuf>> {
     let mut paths = BTreeSet::new();
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
     for pattern in patterns {
-        let full_pattern = repo.join(pattern).to_string_lossy().to_string();
+        let glob = glob::Pattern::new(pattern)?;
         let mut matched = false;
-        for entry in glob::glob(&full_pattern)? {
-            let path = entry?;
-            let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
-                continue;
-            }
-            let relative = path.strip_prefix(repo)?.to_path_buf();
-            writeln!(log, "glob={pattern:?} matched={}", relative.display())?;
-            paths.insert(relative);
+        for path in tracked.iter().filter(|path| glob.matches_path_with(path, options)) {
+            writeln!(log, "glob={pattern:?} matched={}", path.display())?;
+            paths.insert(path.clone());
             matched = true;
         }
         anyhow::ensure!(
@@ -1843,30 +2112,6 @@ fn expand_dependency_input_globs(
         );
     }
     Ok(paths)
-}
-
-fn tracked_files(
-    repo: &Path,
-    directory: &str,
-    file_name: &str,
-    log: &mut Vec<u8>,
-) -> anyhow::Result<Vec<PathBuf>> {
-    Ok(tracked_paths(repo, directory, log)?
-        .into_iter()
-        .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some(file_name))
-        .collect())
-}
-
-fn tracked_files_with_extension(
-    repo: &Path,
-    directory: &str,
-    extension: &str,
-    log: &mut Vec<u8>,
-) -> anyhow::Result<Vec<PathBuf>> {
-    Ok(tracked_paths(repo, directory, log)?
-        .into_iter()
-        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some(extension))
-        .collect())
 }
 
 fn tracked_paths(repo: &Path, directory: &str, log: &mut Vec<u8>) -> anyhow::Result<Vec<PathBuf>> {

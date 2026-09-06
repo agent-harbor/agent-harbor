@@ -92,6 +92,7 @@ cache_key_inputs = [
   "webui/mock-server/package.json",
   "webui/shared/package.json",
   "scripts/webui-build-lock.sh",
+  "scripts/rustc-workspace-wrapper.sh",
   "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh",
   "scripts/dev-vm/stages/agent-harbor-project-common.sh",
   "scripts/dev-vm/stages/agent-harbor-stage-state.sh",
