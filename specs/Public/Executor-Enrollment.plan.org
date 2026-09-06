@@ -2363,6 +2363,19 @@ References (specs + key source files):
       endpoints listed in §M15 Deliverables follow the same
       pattern and land alongside the persistent
       `sessions.executor_id` column refactor.
+    - [X] Terminal VM/devcontainer inspection capture: before managed
+      executor teardown, the server validates and durably stores the final
+      session diff, changed-file metadata and bodies, and per-file diffs under
+      tenant + canonical-child/parent-alias keys. The standard session REST
+      handlers and production =ah session diff/files/file= clients read this
+      state after route removal and server restart. Executor RPCs are bounded
+      and malformed data cannot publish a partially validated bundle; teardown
+      still runs after malformed, unavailable, or timed-out executor responses,
+      and only exact owned child/parent bindings are removed.
+      The shared stop/delete teardown path captures through the same boundary;
+      superseded aliases are invalidated, storage and durable response work run
+      on the blocking pool, symlinked store paths fail closed, and the next
+      mutation reconciles crash-left temporary/unreferenced files.
     - [X] =503 + executor_unreachable= error body, complete with
       =executor= and =presence= fields, surfaced when the
       [`ExecutorPresenceRegistry`] reports =Lost= / =Reaped=. The
@@ -2417,6 +2430,83 @@ References (specs + key source files):
         Asserts =503= and body
         ={"code":"executor_unreachable","executor":"exec-lost","presence":"lost"}=,
         and that NO pull-RPCs were issued for the Lost path.
+      status: passing
+
+    - test_name: terminal_executor_inspection_survives_teardown_restart_and_cli_access
+      file: crates/ah-cli/tests/durable_session_inspection.rs (NEW)
+      description: |
+        PRODUCTION-PATH INTEGRATION TEST. Boots the real REST server with a
+        mock terminal provider and a framed loopback-QUIC mock executor retained
+        in the real presence registry. Production dispatch therefore registers
+        child/parent routes and durable reservations before ExecuteAgent can
+        return. The test captures one child session plus its parent recording
+        alias, tears down the runtime and routes, and checks exact diff/list/
+        metadata/per-file diff/file bytes, content headers, and byte ranges.
+        It reopens the server on the same SQLite database and recordings root,
+        repeats REST inspection, invokes the real =ah session diff/files/file=
+        CLI, and proves a privilege-equivalent second tenant receives only 404
+        responses. An explicit mismatched snapshot also fails closed instead of
+        reaching host-local inspection. This is not a real guest E2E.
+      status: passing
+      evidence: Focused exact-name run passed 1/1 with no ignored or runtime-skipped test; the grouped required selector passed 35/35, the final-code =ah-rest-server= and =ah-cli= package runs passed 1,867/1,867 and 3,148/3,148 selected tests, and the CLI JUnit records both durable-session integration tests as passed. The no-argument workspace run completed both legs: root reported 22,744 passed, five failed, one timed out, and 93 static skips; platform passed 505/505. All six root failures passed exact serial reruns: the dependency-warmup, repository-init, AGY, Grok, and Codex cases passed without contention, and the shipped NixOS Layer-2 OCI archive case passed after the two intended new Rust sources were indexed because Git flakes omit untracked files. Final =fmt-rust-check= and =lint-rust= passed. =check-cargo-lock= passed all 18 root/platform and supported-target metadata checks with Cargo's resolved lock; the pinned =detours-rs= manifest declares only =windows 0.48=, so the stale =detours-rs -> cc= edge is correctly absent. The final bounded commit-verifier pass on =79bab9ceb1= reran the durable, binding, teardown, SingleUser, and production REST/CLI groups at 21/21, 17/17, 11/11, 1/1, and 2/2; =ah-rest-server= passed 1,867/1,867. The =ah-cli= package invocation passed 3,147/3,148 and hit one unrelated SSH ControlMaster startup timeout; that exact test passed 1/1 in 4.36 seconds on an immediate serial rerun. Locked workspace check, all 18 lock checks, formatting, lint, diff check, and the exact 12-path =prek= gate passed. Per the bounded-delta policy, this pass relies on the prior full root/platform baseline above because all intervening changes were independently audited and orthogonal except the Cargo-resolved dependency-list additions.
+
+    - test_name: malformed_terminal_capture_fails_atomically_but_still_tears_down
+      file: crates/ah-cli/tests/durable_session_inspection.rs (NEW)
+      description: |
+        PRODUCTION-PATH INTEGRATION TEST. The framed loopback-QUIC mock executor
+        blocks ExecuteAgent while the test proves production dispatch has
+        registered exact child/parent routes and unreadable durable reservations.
+        It then returns a terminal result and malformed capture base64, proving
+        no readable canonical or parent snapshot is published while exact route
+        removal and mock-provider teardown still complete. A previously
+        published parent alias bound to a different canonical child is tested
+        separately and remains readable. This is not a real guest E2E.
+      status: passing
+      evidence: Focused exact-name run passed 1/1 with no ignored or runtime-skipped test; the final-code =ah-cli= package run passed 3,148/3,148 selected tests.
+
+    - test_name: teardown_active_vm_session_launch_captures_before_stop_or_delete_cleanup
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+      description: |
+        LOW-LAYER LIFECYCLE TEST. Exercises the teardown helper shared by stop
+        and delete, proving exact child/parent capture precedes route and
+        provider cleanup and remains readable afterward.
+      status: passing
+
+    - test_name: single_user_stop_capture_uses_default_tenant_storage_scope
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+      description: |
+        LOW-LAYER TENANT-SCOPE REGRESSION. Exercises the real stop teardown in
+        single-user mode with legacy organization metadata and proves both the
+        canonical child and parent alias are persisted under the middleware's
+        default tenant, never under the stale metadata tenant. Provider cleanup
+        runs once and both exact routes are removed after capture.
+      status: passing
+      evidence: Focused exact-name run passed 1/1 with no ignored or runtime-skipped test; the final-code =ah-rest-server= package run passed 1,867/1,867 selected tests.
+
+    - test_name: durable_inspection_async_load_does_not_block_runtime_worker
+      file: crates/ah-rest-server/src/durable_session_inspection.rs
+      description: |
+        LOW-LAYER CONCURRENCY TEST. Holds the store lock from another thread
+        and proves an async durable load leaves a single-thread Tokio runtime
+        responsive while lock, filesystem, digest, and JSON work execute on
+        the blocking pool.
+      status: passing
+
+    - test_name: durable_inspection_sweeps_crash_orphans_before_next_capture
+      file: crates/ah-rest-server/src/durable_session_inspection.rs
+      description: |
+        LOW-LAYER RETENTION TEST. Models a crash-left bundle and temporary
+        file, then proves the next capture reclaims both before publishing its
+        bounded replacement.
+      status: passing
+
+    - test_name: timed_out_terminal_inspection_still_tears_down_runtime
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+      description: |
+        LOW-LAYER FAILURE TEST. A pull client that never answers reaches the
+        bounded terminal-capture deadline, leaves fail-closed child/parent
+        reservations, and still proceeds through exact route and provider
+        teardown.
       status: passing
 
     - test_name: branch_file_read_write_routes_to_executor

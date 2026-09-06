@@ -5128,10 +5128,10 @@
          ah-vm-recipe= passed all 171 tests with 0 skipped; Rust formatting and
          targeted Clippy passed; and Bash syntax, shfmt, and shellcheck passed.
          Shellcheck retained three pre-existing informational findings outside
-         the changed blocks. Linux Cargo commands still normalize away the
-         unrelated checked-in =detours-rs= dependency on =cc=; the cross-platform
-         lock entry is restored after verification and remains outside this
-         change.
+         the changed blocks. Later Cargo resolution against the pinned
+         =detours-rs= manifest confirmed that it declares only =windows 0.48=
+         and no =cc= dependency; the generated lock therefore correctly omits
+         the stale =detours-rs -> cc= edge.
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache
@@ -5327,6 +5327,26 @@
          validates the monitoring/API/CLI surfaces without real `ah review`
          credentials or external agent cost. Full live `ah review` and TUI
          inspection remain outstanding.
+       - Completed durable terminal executor inspection slice: managed
+         VM/devcontainer launch teardown now captures a bounded, tenant-scoped
+         final diff/file bundle before removing the executor routes and
+         runtime. Canonical remote child and still-owned parent recording
+         aliases remain inspectable through exact REST diff/files/metadata/
+         content/range/per-file-diff surfaces and production =ah session=
+         commands after server restart. Malformed data cannot publish a partial
+         snapshot and cannot prevent teardown after the bounded RPC attempt;
+         stop/delete uses the same capture boundary;
+         cross-tenant, stale snapshot, and rebound parent lookups fail closed.
+         Store I/O and decoding do not block async request workers, symlinked
+         store paths are rejected, and crash-left unreferenced files are swept
+         before the next mutation. Publication is per alias rather than one
+         multi-alias transaction; fresh failed-capture markers have no TTL, and
+         orphan sweeping does not run at startup or in the background. This
+         deterministic production-path coverage uses the real REST server,
+         dispatch/router, SQLite persistence, REST clients, and CLI with a mock
+         terminal provider and framed loopback-QUIC mock executor. It does not
+         boot a real guest; live Docker/QEMU provider validation remains part of
+         the outstanding matrix.
 
 *** Verification
      - test_name: e2e_image_backed_starting_points_devcontainer
@@ -5643,6 +5663,30 @@
        mocks: deterministic ACP mock-agent scenario only; real REST server, SQLite session store, task/session executor, AHR recording, git worktree diff fallback, and `ah` CLI binary
        command: timeout 900s just test-rust-package acp-client-runs-scenario m66_live_session_monitoring_surfaces_rest_and_cli
        status: passed
+
+     - test_name: terminal_executor_inspection_survives_teardown_restart_and_cli_access
+       description: Real REST lifecycle and production dispatch/router registration use a retained framed loopback-QUIC mock executor to capture terminal session files/diffs before teardown, remove routes/runtime, survive server restart, preserve exact REST content/range headers and parent/canonical aliases, reject cross-tenant and mismatched-snapshot reads, and remain available through production =ah session diff/files/file= commands; no real guest is booted
+       test_type: package-scoped production-path REST/CLI integration
+       mocks: terminal provider lifecycle and executor RPC responses only; real loopback QUIC transport, presence registry, dispatch/router registration, server, SQLite, filesystem durability, auth middleware, REST handlers/client, and =ah= binary
+       command: just test-rust-package ah-cli terminal_executor_inspection_survives_teardown_restart_and_cli_access
+       status: passed
+       evidence: The exact focused test passed 1/1 with no ignored or runtime-skipped test; the grouped required selector passed 35/35, and the final-code =ah-rest-server= and =ah-cli= package runs passed 1,867/1,867 and 3,148/3,148 selected tests. The no-argument workspace run completed both legs: root reported 22,744 passed, five failed, one timed out, and 93 static skips; platform passed 505/505. All six root failures passed exact serial reruns: the dependency-warmup, repository-init, AGY, Grok, and Codex cases passed without contention, and the shipped NixOS Layer-2 OCI archive case passed after the two intended new Rust sources were indexed because Git flakes omit untracked files. Final formatting and lint gates passed; the CLI JUnit records both durable-session cases as passed. =check-cargo-lock= passed all 18 root/platform and supported-target metadata checks with Cargo's resolved lock; the pinned =detours-rs= manifest declares only =windows 0.48=, so the stale =detours-rs -> cc= edge is correctly absent. The final bounded commit-verifier pass on =79bab9ceb1= reran the durable, binding, teardown, SingleUser, and production REST/CLI groups at 21/21, 17/17, 11/11, 1/1, and 2/2; =ah-rest-server= passed 1,867/1,867. The =ah-cli= package invocation passed 3,147/3,148 and hit one unrelated SSH ControlMaster startup timeout; that exact test passed 1/1 in 4.36 seconds on an immediate serial rerun. Locked workspace check, all 18 lock checks, formatting, lint, diff check, and the exact 12-path =prek= gate passed. Per the bounded-delta policy, this pass relies on the prior full root/platform baseline above because all intervening changes were independently audited and orthogonal except the Cargo-resolved dependency-list additions.
+
+     - test_name: malformed_terminal_capture_fails_atomically_but_still_tears_down
+       description: While the loopback-QUIC executor holds ExecuteAgent open, the test observes production-registered child/parent routes and pending durable aliases; malformed remote base64 then publishes no readable complete child or parent snapshot and still completes exact route removal and provider teardown, while a separately tested parent alias bound to another canonical child remains intact
+       test_type: package-scoped production-path lifecycle integration
+       mocks: malformed executor RPC responses and terminal provider lifecycle; production loopback QUIC, presence, dispatch/router, durable store, and teardown code
+       command: just test-rust-package ah-cli malformed_terminal_capture_fails_atomically_but_still_tears_down
+       status: passed
+       evidence: The exact focused test passed 1/1 with no ignored or runtime-skipped test, and the final-code =ah-cli= package run passed all 3,148 selected tests.
+
+     - test_name: single_user_stop_capture_uses_default_tenant_storage_scope
+       description: The production stop teardown in single-user mode persists canonical child and parent-alias captures under the middleware's default tenant rather than stale legacy organization metadata, removes both exact routes, and invokes provider cleanup exactly once
+       test_type: low-layer production lifecycle and tenant-scope regression
+       mocks: recording terminal provider and deterministic pull client; real route registry, stop teardown, durable store, and alias lookup
+       command: just test-rust-single single_user_stop_capture_uses_default_tenant_storage_scope
+       status: passed
+       evidence: The exact focused test passed 1/1 with no ignored or runtime-skipped test, and the final-code =ah-rest-server= package run passed all 1,867 selected tests.
 
      - test_name: rustfmt_acp_client_runs_scenario
        description: Package-scoped rustfmt check for the ACP scenario E2E test target changed in this slice

@@ -470,6 +470,9 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client"] }
+jsonwebtoken = { version = "10.0", default-features = false, features = [
+  "rust_crypto",
+] }
 # M13 access-point handshake test parses the SVID PEMs returned by
 # the rest-server's `/enroll` endpoint.
 pem = "3"
