@@ -968,8 +968,8 @@ pub struct AgenticSupervisorLaunch<'a> {
 /// - writes the driver prompt to a process-scoped file under `.ah/`,
 /// - exports the shared campaign REST server (`AH_REMOTE_SERVER` /
 ///   `AH_REST_BASE_URL`) plus the campaign agent (`AH_AGENT` / `AH_FORCE_AGENT`),
-/// - prepends the current executable's directory to `PATH` so inner bare `ah`
-///   commands resolve to THIS binary, and
+/// - pins `AH_BIN` to the current executable for AH-owned recursion and prepends
+///   its directory to `PATH` for bare `ah` commands authored by the agent, and
 /// - if `max_relaunches > 0`, relaunches the supervisor after an unclean exit
 ///   until either the external `is_campaign_complete` probe reports done or the
 ///   relaunch budget is exhausted. Because each round checkpoints to the durable
@@ -1018,7 +1018,7 @@ pub fn launch_agentic_supervisor(cfg: &AgenticSupervisorLaunch<'_>) -> anyhow::R
 
     let mut attempt: u32 = 0;
     loop {
-        let mut cmd = std::process::Command::new(&ah_bin);
+        let mut cmd = crate::agent_launchers::owned_ah_command(&ah_bin);
         cmd.args(&launch_args);
         cmd.current_dir(cfg.workspace);
         cmd.env(CAMPAIGN_SERVER_ENV, cfg.campaign_api_url);
