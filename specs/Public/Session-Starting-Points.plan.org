@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation; complete M7 non-GC backing verification/self-healing and persist durable AgentFS presence control identity for M48; finish M69 provider-native embedded image metadata inspection
-  :last_updated: 2026-08-31
+  :last_updated: 2026-09-07
   :current_milestone: M64
   :milestone_count: 69
   :END:
@@ -6141,7 +6141,52 @@
       status: passed
       evidence: The focused verifier run passed 1/1 with 0 ignored tests and the final 10/10 package gate included the same regression with 0 skipped.
 
+    - test_name: test_qemu_build_args_place_root_disk_on_dedicated_iothread
+      description: Pins the explicit root-disk drive/device sequence and its
+      unique IOThread assignment while proving the independent cloud-init
+      virtio attachment remains present.
+      test_type: unit regression
+      file: crates/ah-vm/src/backends/qemu_kvm.rs
+      mocks: none; QEMU argument construction uses an isolated temporary VM directory
+      status: passed
+      evidence: The fresh independent correction pass on 2026-09-07 strengthened the regression to reject any additional IOThread object, root-drive ID occurrence, root-drive consumer, or dedicated-IOThread assignment. The exact `just test-rust-single test_qemu_build_args_place_root_disk_on_dedicated_iothread` gate executed the named test once and passed with 0 failed and 0 ignored; the harness reported no skipped-tests directory. `just test-rust-package ah-vm` passed all 215 selected tests with nextest reporting 0 skipped. The unique-log helper creates a new retained file atomically for each invocation and every behavior assertion reports that path on failure. The flake dev shell's QEMU 10.2.2 exposed the `iothread` property on `virtio-blk-pci` for both x86_64 and aarch64, and accepted the exact object/drive/device form through QMP startup on the x86 `pc` and Arm `virt` machines. The retained production proof below independently covers QEMU 9.2.4. `just fmt-rust-check` and `just lint-rust` passed on the corrected source.
+
 *** Independent Review Evidence
+    - With the checkout based at upstream
+      `c34bf60b8766f30d505ce6488893b478be9a2c24` plus the uncommitted IOThread
+      candidate, controlled foreground production-QEMU proof9 used an isolated
+      copy of the existing 6.18.26 base image (SHA-256
+      `f7c1a06f44a63f2a833882453d4ebb7fe4495c376045f4e4730f8fb668441940`)
+      under isolated `HOME`, `AH_HOME`, XDG roots, and catalog state. Retained
+      `/proc` evidence identifies the nested production `ah vm starting-point`
+      process, records the isolated roots, and reports zero forbidden
+      recorder/trace environment variables; the exact outer launch command was
+      not retained and is not claimed as proof.
+      The dependency-only Layer-3 warmup completed, finalized, and shut down
+      cleanly after 31 successful SSH probes out of 33 attempts. Twenty
+      successful probes were later than 358 guest seconds, the maximum guest
+      uptime was 929.44 seconds, and every successful probe reported kernel
+      6.18.26. Both retained production QEMU argument snapshots contain the
+      dedicated `ah-root-disk-iothread` object and explicit root-disk device.
+      A retained HMP `info iothreads` response reported
+      `ah-root-disk-iothread` with `thread_id=2561007`, directly establishing
+      that QEMU accepted and created the configured IOThread. Generic `/proc`
+      `comm` snapshots exposed only truncated `.qemu-system-x8` names and did
+      not identify that thread. Complete serial output was retained with no
+      RCU-stall, hung-task, panic, or OOM marker. Production image/catalog
+      hashes were unchanged and no QEMU process or cleanup watchdog remained.
+      The retained summary records `proof_exit=7`, zero matches from its generic
+      `/proc` thread-name heuristic, and `run_exit=1`. HMP provides the positive
+      IOThread proof that the name heuristic missed. After Layer 3, the existing
+      checkout refresh rejected a non-text index entry during Layer 4. The run
+      establishes availability with the candidate
+      configuration through and beyond the old failure interval, plus an
+      actually accepted IOThread; it does not establish that the IOThread
+      caused that availability because a prior baseline also completed a long
+      run. It does not claim successful Layer 4 or complete starting-point
+      materialization. All evidence is retained under
+      `target/test-logs/qemu-starting-point-availability-20260907-C2lQ3I/`
+      with the `iothread-proof9-` prefix.
     - A production QEMU materialization from `0213b3163c` completed successfully
       before the source-object batching fix. Layer 3 ran the dependency warmup
       for 935577ms and final bootstrap for 1257ms; Layer 4 ran the
@@ -6316,6 +6361,7 @@
     - crates/ah-vm-recipe/src/docker.rs
     - crates/ah-vm-recipe/src/driver.rs
     - crates/ah-vm-recipe/src/schema.rs
+    - crates/ah-vm/src/backends/qemu_kvm.rs
     - crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
     - crates/ah-vm-recipe/tests/dependency_context_nix_live.rs
     - crates/ah-vm-recipe/tests/dependency_first_docker_live.rs
@@ -6332,10 +6378,16 @@
       prove adapter consumption with integration coverage.
     - Run live cloud-provider or provider-emulator recipe execution, including
       image/context cleanup and phase-boundary cache proof.
-    - Run a post-change production Linux VM and devcontainer materialization to
-      collect live timing/size evidence for dependency-only Layer-3 reuse across
-      source-only changes and incremental Layer-4 compilation. No such live
-      proof is claimed here.
+    - Complete post-change production Linux VM Layer-4 and devcontainer
+      materializations to collect timing/size evidence for dependency-only
+      Layer-3 reuse across source-only changes and incremental Layer-4
+      compilation. The controlled 2026-09-07 QEMU run establishes availability
+      with the candidate configuration through and beyond the prior 358-second
+      failure interval and confirms that QEMU created the configured IOThread;
+      it does not isolate the IOThread as the cause because a prior baseline
+      also completed a long run. Layer 4 stopped at the existing
+      checkout-attribute rejection, and no Layer-4 success or post-change
+      devcontainer timing is claimed.
 
 ** M69: Fail-Closed VM Image Inspection
    :PROPERTIES:

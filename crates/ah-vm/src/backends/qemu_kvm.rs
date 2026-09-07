@@ -934,9 +934,23 @@ impl QemuKvmOrchestrator {
             // Memory size.
             "-m".to_owned(),
             format!("{}M", config.memory_mb),
-            // Root disk (virtio for best performance).
+            // Keep root-disk block work off QEMU's main event loop, which also
+            // services the user-mode network backend used for SSH. Explicit
+            // drive and device objects are required to assign a virtio-blk
+            // device to an IOThread; `if=virtio` creates the device implicitly
+            // and cannot express that assignment.
+            //
+            // QEMU invocation and IOThread syntax:
+            // https://www.qemu.org/docs/master/system/invocation.html
+            "-object".to_owned(),
+            "iothread,id=ah-root-disk-iothread".to_owned(),
             "-drive".to_owned(),
-            format!("file={},format=qcow2,if=virtio", disk_path.display()),
+            format!(
+                "file={},format=qcow2,if=none,id=ah-root-disk",
+                disk_path.display()
+            ),
+            "-device".to_owned(),
+            "virtio-blk-pci,drive=ah-root-disk,iothread=ah-root-disk-iothread".to_owned(),
             // User-mode networking with loopback-only SSH port forwarding.
             // Maps host 127.0.0.1:`ssh_port` to guest port 22.
             "-netdev".to_owned(),
@@ -5826,6 +5840,175 @@ esac
         assert!(
             virtfs.contains("readonly=on"),
             "read-only recipe shares must be enforced by QEMU: {virtfs}"
+        );
+    }
+
+    #[test]
+    fn test_qemu_build_args_place_root_disk_on_dedicated_iothread() {
+        let log_path = qemu_test_log_path("qemu-root-disk-dedicated-iothread");
+        let temp = tempfile::tempdir().expect("temp qemu base");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().to_path_buf(),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let config = QemuVmConfig {
+            id: "vm-root-disk-iothread".to_owned(),
+            name: "vm-root-disk-iothread".to_owned(),
+            base_image: "/images/base.qcow2".to_owned(),
+            cpus: 2,
+            memory_mb: 2048,
+            disk_gb: 20,
+            ssh_port: Some(2222),
+            ssh_user: "ah".to_owned(),
+            has_cloud_init: true,
+            arch: "x86_64".to_owned(),
+            mounts: Vec::new(),
+            owned_cleanup_paths: Vec::new(),
+        };
+        let cloud_init_iso = orch.cloud_init_iso_path(&config.id);
+        fs::create_dir_all(orch.vm_dir(&config.id)).expect("create VM directory");
+        fs::write(&cloud_init_iso, b"cloud-init").expect("create cloud-init ISO placeholder");
+
+        let args = orch.build_qemu_args(&config, 2222);
+        let root_disk_path = orch.disk_path(&config.id);
+        let root_disk_drive = format!(
+            "file={},format=qcow2,if=none,id=ah-root-disk",
+            root_disk_path.display()
+        );
+        let cloud_init_drive = format!(
+            "file={},format=raw,if=virtio,media=cdrom,readonly=on",
+            cloud_init_iso.display()
+        );
+        let iothread_object_count = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-object" && pair[1].split(',').next() == Some("iothread"))
+            .count();
+        let expected_iothread_object_count = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-object" && pair[1] == "iothread,id=ah-root-disk-iothread")
+            .count();
+        let root_disk_drive_count = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-drive" && pair[1] == root_disk_drive)
+            .count();
+        let root_disk_id_count = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-drive")
+            .flat_map(|pair| pair[1].split(','))
+            .filter(|property| *property == "id=ah-root-disk")
+            .count();
+        let root_disk_device_count = args
+            .windows(2)
+            .filter(|pair| {
+                pair[0] == "-device"
+                    && pair[1] == "virtio-blk-pci,drive=ah-root-disk,iothread=ah-root-disk-iothread"
+            })
+            .count();
+        let root_disk_device_assignment_count = args
+            .windows(2)
+            .filter(|pair| {
+                pair[0] == "-device"
+                    && pair[1].split(',').any(|property| property == "drive=ah-root-disk")
+            })
+            .count();
+        let iothread_device_count = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-device")
+            .flat_map(|pair| pair[1].split(','))
+            .filter(|property| *property == "iothread=ah-root-disk-iothread")
+            .count();
+        let cloud_init_drive_count = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-drive" && pair[1] == cloud_init_drive)
+            .count();
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "args={args:#?}\n\
+                 iothread_object_count={iothread_object_count}\n\
+                 expected_iothread_object_count={expected_iothread_object_count}\n\
+                 root_disk_drive_count={root_disk_drive_count}\n\
+                 root_disk_id_count={root_disk_id_count}\n\
+                 root_disk_device_count={root_disk_device_count}\n\
+                 root_disk_device_assignment_count={root_disk_device_assignment_count}\n\
+                 iothread_device_count={iothread_device_count}\n\
+                 cloud_init_drive_count={cloud_init_drive_count}"
+            ),
+        );
+        let expected = [
+            "-object".to_owned(),
+            "iothread,id=ah-root-disk-iothread".to_owned(),
+            "-drive".to_owned(),
+            root_disk_drive,
+            "-device".to_owned(),
+            "virtio-blk-pci,drive=ah-root-disk,iothread=ah-root-disk-iothread".to_owned(),
+        ];
+
+        assert!(
+            args.windows(expected.len()).any(|window| window == expected),
+            "QEMU must create the root disk explicitly on its dedicated IOThread; \
+             full arguments written to {}",
+            log_path.display()
+        );
+        assert_eq!(
+            iothread_object_count,
+            1,
+            "exactly one IOThread object may be declared; full arguments written to {}",
+            log_path.display()
+        );
+        assert_eq!(
+            expected_iothread_object_count,
+            1,
+            "the sole IOThread object must use the root-disk ID; full arguments written to {}",
+            log_path.display()
+        );
+        assert_eq!(
+            root_disk_drive_count,
+            1,
+            "the expected root-disk backend must be declared exactly once; full arguments written to {}",
+            log_path.display()
+        );
+        assert_eq!(
+            root_disk_id_count,
+            1,
+            "the root-disk backend ID must occur exactly once across all drives; full arguments written to {}",
+            log_path.display()
+        );
+        assert_eq!(
+            root_disk_device_count,
+            1,
+            "the expected root-disk device must be declared exactly once; full arguments written to {}",
+            log_path.display()
+        );
+        assert_eq!(
+            root_disk_device_assignment_count,
+            1,
+            "exactly one device may consume the root-disk backend; full arguments written to {}",
+            log_path.display()
+        );
+        assert_eq!(
+            iothread_device_count,
+            1,
+            "the dedicated IOThread must be assigned only to the root-disk device; \
+             full arguments written to {}",
+            log_path.display()
+        );
+        assert!(
+            !args.iter().any(|arg| {
+                arg.starts_with(&format!("file={},", root_disk_path.display()))
+                    && arg.contains("if=virtio")
+            }),
+            "the implicit virtio drive form cannot carry the IOThread assignment; \
+             full arguments written to {}",
+            log_path.display()
+        );
+        assert_eq!(
+            cloud_init_drive_count,
+            1,
+            "cloud-init media must retain its independent virtio attachment; \
+             full arguments written to {}",
+            log_path.display()
         );
     }
 
