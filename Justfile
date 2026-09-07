@@ -6649,6 +6649,11 @@ computer-use-fixtures-smoke:
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh
     tests/computer-use/e2e_linux_zero_touch_session_bootstrap.sh
+    tests/computer-use/e2e_linux_click_scroll_drag_roundtrip.sh
+
+# Exercise real pointer and semantic input in an AH-managed headless Sway session
+computer-use-linux-pointer:
+    tests/computer-use/e2e_linux_click_scroll_drag_roundtrip.sh
 
 # Run the unified E2E test
 test-unified-e2e *args:

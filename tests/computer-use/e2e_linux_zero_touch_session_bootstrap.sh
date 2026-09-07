@@ -21,7 +21,14 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 0
 fi
 
-LOG_ROOT="$REPO_ROOT/target/test-logs/computer-use-zero-touch"
+POINTER_ROUNDTRIP=${AH_COMPUTER_USE_POINTER_ROUNDTRIP:-0}
+if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
+  LOG_ROOT="$REPO_ROOT/target/test-logs/computer-use-pointer-roundtrip"
+  SUCCESS_MESSAGE="Managed Sway pointer and semantic input roundtrip succeeded"
+else
+  LOG_ROOT="$REPO_ROOT/target/test-logs/computer-use-zero-touch"
+  SUCCESS_MESSAGE="Zero-touch production desktop session bootstrap and cleanup succeeded"
+fi
 mkdir -p "$LOG_ROOT"
 RUN_DIR=$(mktemp -d "$LOG_ROOT/run-XXXXXXXXXX")
 RUN_ID=${RUN_DIR##*/}
@@ -58,6 +65,22 @@ fail() {
 
 need() {
   command -v "$1" >/dev/null 2>&1 || fail "missing required Nix-managed command: $1"
+}
+
+wait_for_tree_match() {
+  local output=$1
+  local filter=$2
+
+  for _ in $(seq 1 40); do
+    "$AH" desktop tree --json --session "$SESSION_ID" >"$output" || return 1
+    if jq -e "$filter" "$output" >/dev/null; then
+      cat "$output"
+      return 0
+    fi
+    sleep 0.05
+  done
+  cat "$output"
+  return 1
 }
 
 process_group_members() {
@@ -245,7 +268,7 @@ cleanup() {
   local log_size
   log_size=$(wc -c <"$LOG_FILE" | tr -d ' ')
   if ((original_status == 0)); then
-    printf 'PASS: Zero-touch production desktop session bootstrap and cleanup succeeded\n' >&3
+    printf 'PASS: %s\n' "$SUCCESS_MESSAGE" >&3
     printf 'log: %s (%s bytes)\n' "$LOG_FILE" "$log_size" >&3
   else
     printf 'e2e_linux_zero_touch_session_bootstrap failed\n' >&4
@@ -272,6 +295,9 @@ printf 'tmpdir=%s\n' "$TEST_TMPDIR"
 for command in awk cargo cmp curl find jq ps python3 realpath rg selenium-webdriver-at-spi-run stat sway swaymsg; do
   need "$command"
 done
+if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
+  need wlrctl
+fi
 
 printf '\n==> Building the production ah CLI\n'
 cargo build -p ah-cli --quiet || fail "failed to build ah-cli"
@@ -314,6 +340,16 @@ STATUS_JSON="$RUN_DIR/webdriver-status.json"
 DOCTOR_JSON="$RUN_DIR/doctor-managed-session.json"
 LAUNCH_JSON="$RUN_DIR/launch.json"
 TREE_JSON="$RUN_DIR/tree.json"
+SCREENSHOT_JSON="$RUN_DIR/screenshot-before-input.json"
+SCREENSHOT_PNG="$RUN_DIR/screenshot-before-input.png"
+CLICK_JSON="$RUN_DIR/click.json"
+TREE_AFTER_CLICK_JSON="$RUN_DIR/tree-after-click.json"
+SCROLL_JSON="$RUN_DIR/scroll.json"
+TREE_AFTER_SCROLL_JSON="$RUN_DIR/tree-after-scroll.json"
+DRAG_JSON="$RUN_DIR/drag.json"
+TREE_AFTER_DRAG_JSON="$RUN_DIR/tree-after-drag.json"
+ACTION_JSON="$RUN_DIR/action-click.json"
+TREE_AFTER_ACTION_JSON="$RUN_DIR/tree-after-action.json"
 PROCESS_GROUP_BEFORE="$RUN_DIR/process-group-before-cleanup.txt"
 
 printf '\n==> Creating a production managed desktop session\n'
@@ -445,13 +481,22 @@ jq -e '
   fail "desktop lifecycle host is not the leader of its owned process group"
 
 printf '\n==> Launching the GTK fixture through the public desktop CLI\n'
-if ! "$AH" desktop launch --json --session "$SESSION_ID" --timeout 30 \
-  python3 "$REPO_ROOT/fixtures/computer-use/gtk/fixture.py" >"$LAUNCH_JSON"; then
+FIXTURE_COMMAND=(python3 "$REPO_ROOT/fixtures/computer-use/gtk/fixture.py")
+if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
+  FIXTURE_COMMAND=(
+    python3 -c
+    'import os, runpy, sys; os.environ["AH_COMPUTER_USE_FIXTURE_TIMER_MS"] = "0"; runpy.run_path(sys.argv[1], run_name="__main__")'
+    "$REPO_ROOT/fixtures/computer-use/gtk/fixture.py"
+  )
+fi
+if ! "$AH" desktop launch --json --session "$SESSION_ID" --timeout 30 -- \
+  "${FIXTURE_COMMAND[@]}" >"$LAUNCH_JSON"; then
   fail "ah desktop launch could not expose the GTK fixture"
 fi
 cat "$LAUNCH_JSON"
 jq -e --arg id "$SESSION_ID" \
-  '.sessionId == $id and .success == true and .data.launch_method == "swaymsg"' \
+  '.sessionId == $id and .success == true and .data.launch_method == "swaymsg" and
+   .data.app_name == "python3" and (.data | has("warning") | not)' \
   "$LAUNCH_JSON" >/dev/null || fail "desktop launch did not use the managed sway session"
 FIXTURE_PID=$(jq -er '.data.pid | select(type == "number")' "$LAUNCH_JSON") ||
   fail "desktop launch did not return the fixture pid"
@@ -473,6 +518,74 @@ jq -e '
   any(.. | objects; .name? == "Login") and
   any(.. | objects; .name? == "Status: Ready")
 ' "$TREE_JSON" >/dev/null || fail "public tree did not contain the deterministic GTK fixture contract"
+
+if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
+  printf '\n==> Delivering pointer input through the managed Wayland protocol\n'
+  if ! "$AH" desktop screenshot --json --session "$SESSION_ID" \
+    --output "$SCREENSHOT_PNG" >"$SCREENSHOT_JSON"; then
+    fail "managed screenshot before pointer input failed"
+  fi
+  cat "$SCREENSHOT_JSON"
+  [[ -s "$SCREENSHOT_PNG" ]] || fail "managed screenshot did not create a PNG"
+  jq -e 'all(.. | objects; .name? != "Status: Logged in 1")' "$TREE_JSON" >/dev/null ||
+    fail "coordinate-click postcondition was already present before input"
+  if ! "$AH" desktop click --json --session "$SESSION_ID" 71 219 >"$CLICK_JSON"; then
+    fail "managed coordinate click failed"
+  fi
+  cat "$CLICK_JSON"
+  jq -e '.success == true and .data.provider == "wlrctl"' "$CLICK_JSON" >/dev/null ||
+    fail "managed coordinate click did not report the protocol provider"
+  wait_for_tree_match "$TREE_AFTER_CLICK_JSON" \
+    'any(.. | objects; .name? == "Status: Logged in 1")' ||
+    fail "coordinate click reported success without activating Login"
+
+  jq -e 'all(.. | objects; ((.name? // "") | startswith("Status: Scrolled ")) | not)' \
+    "$TREE_AFTER_CLICK_JSON" >/dev/null ||
+    fail "scroll postcondition was already present before scrolling"
+  if ! "$AH" desktop scroll --json --session "$SESSION_ID" \
+    --x 960 --y 350 --direction down --amount 120 >"$SCROLL_JSON"; then
+    fail "managed pointer scroll failed"
+  fi
+  cat "$SCROLL_JSON"
+  jq -e '.success == true and .data.provider == "wlrctl"' "$SCROLL_JSON" >/dev/null ||
+    fail "managed scroll did not report the protocol provider"
+  wait_for_tree_match "$TREE_AFTER_SCROLL_JSON" \
+    'any(.. | objects; (.name? // "") | startswith("Status: Scrolled "))' ||
+    fail "scroll reported success without changing the list adjustment"
+
+  jq -e 'all(.. | objects; ((.name? // "") | startswith("Status: Slider ")) | not)' \
+    "$TREE_AFTER_SCROLL_JSON" >/dev/null ||
+    fail "drag postcondition was already present before dragging"
+  if ! "$AH" desktop drag --json --session "$SESSION_ID" \
+    --from 960,472 --to 1400,472 >"$DRAG_JSON"; then
+    fail "managed pointer drag failed"
+  fi
+  cat "$DRAG_JSON"
+  jq -e '.success == true and .data.provider == "wlrctl"' "$DRAG_JSON" >/dev/null ||
+    fail "managed drag did not report the protocol provider"
+  wait_for_tree_match "$TREE_AFTER_DRAG_JSON" \
+    'any(.. | objects; ((.name? // "") | startswith("Status: Slider ")) and .name? != "Status: Slider 50")' ||
+    fail "drag reported success without changing the slider value"
+
+  LOGIN_PATH=$(jq -er \
+    'first(.. | objects | select(.role? == "button" and .name? == "Login") | .path)' \
+    "$TREE_AFTER_DRAG_JSON") || fail "Login button path was absent after pointer operations"
+  jq -e 'all(.. | objects; .name? != "Status: Logged in 2")' \
+    "$TREE_AFTER_DRAG_JSON" >/dev/null ||
+    fail "semantic-click postcondition was already present before the action"
+  if ! "$AH" desktop action --json --session "$SESSION_ID" \
+    "$LOGIN_PATH" click >"$ACTION_JSON"; then
+    fail "managed semantic element click failed"
+  fi
+  cat "$ACTION_JSON"
+  jq -e '.success == true and .data.provider == "wlrctl" and
+    (.data.injectionPoint.x | type) == "number" and
+    (.data.injectionPoint.y | type) == "number"' "$ACTION_JSON" >/dev/null ||
+    fail "managed semantic element click did not report protocol geometry"
+  wait_for_tree_match "$TREE_AFTER_ACTION_JSON" \
+    'any(.. | objects; .name? == "Status: Logged in 2")' ||
+    fail "semantic click reported success without a second Login activation"
+fi
 
 process_group_members "$SESSION_HOST_PID" >"$PROCESS_GROUP_BEFORE"
 ps -o pid=,ppid=,pgid=,sid=,stat=,comm=,args= -p "$FIXTURE_PID" >>"$PROCESS_GROUP_BEFORE"

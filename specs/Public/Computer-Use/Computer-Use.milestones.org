@@ -532,8 +532,8 @@
 
 *** Verification
     - test_name: e2e_linux_click_scroll_drag_roundtrip
-      description: Integration test. In the GTK fixture, click a canvas element by coordinate, scroll a list widget, and drag a slider, asserting each action's effect through a follow-up accessibility or visual state read.
-      status: pending
+      description: Hard-failing integration test. Create a production managed Sway session, launch the GTK fixture with modal timing disabled, click Login by coordinate, scroll the list, drag the slider, and click Login through its semantic path. After every operation, assert the resulting application state through a fresh accessibility read, then prove the session resources are cleaned up.
+      status: done
 
 *** Implementation Details
     Three new CLI subcommands under =ah desktop=:
@@ -541,11 +541,22 @@
     - =scroll [--x X --y Y] --direction up|down|left|right --amount N=
     - =drag --from X1,Y1 --to X2,Y2=
 
-    All use the W3C WebDriver Actions API via =AppiumClient::perform_actions=.
-    Modifier-held clicks synchronize keyboard and pointer input sources tick-by-tick.
+    Non-managed Linux sessions use the W3C WebDriver Actions API via
+    =AppiumClient::perform_actions=. Agent Harbor managed Sway sessions use
+    the Nix-pinned =wlrctl= virtual-pointer adapter directly because the
+    AT-SPI driver can return success without delivering pointer input. The
+    adapter binds to the managed output and synchronizes pointer creation,
+    positioning, button delivery, scrolling, and dragging with the compositor.
+    Semantic element clicks obtain window-relative rectangles and process/window
+    identity through WebDriver, resolve the top-level content origin through
+    Sway IPC, and send the validated output-local center through the same
+    pointer path. The E2E requires two distinct Login activations, preventing a
+    stale result from satisfying the semantic-click assertion.
 
 *** Key Source Files
     - =crates/ah-cli/src/use_cmd/desktop/pointer.rs=
+    - =crates/ah-cli/src/use_cmd/desktop/linux_pointer.rs=
+    - =nix/patches/wlrctl-ah-managed-pointer.patch=
 
 ** M2.c: Linux script runner
    :PROPERTIES:

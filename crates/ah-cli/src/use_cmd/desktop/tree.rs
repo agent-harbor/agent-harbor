@@ -146,6 +146,56 @@ pub(crate) mod appium_client {
         pub app_name: Option<String>,
     }
 
+    #[derive(Debug, Clone)]
+    pub(crate) struct ElementRect {
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+        pub managed_window_x: Option<f64>,
+        pub managed_window_y: Option<f64>,
+        pub managed_process_id: Option<u32>,
+        pub managed_window_name: Option<String>,
+    }
+
+    impl ElementRect {
+        pub(crate) fn center(&self) -> Result<(f64, f64)> {
+            self.center_from(self.x, self.y, "screen")
+        }
+
+        pub(crate) fn managed_output_center(
+            &self,
+            window_origin: (f64, f64),
+        ) -> Result<(f64, f64)> {
+            let x = self.managed_window_x.ok_or_else(|| {
+                anyhow::anyhow!("WebDriver did not return AH managed-window element geometry")
+            })?;
+            let y = self.managed_window_y.ok_or_else(|| {
+                anyhow::anyhow!("WebDriver did not return AH managed-window element geometry")
+            })?;
+            let (x, y) = self.center_from(x, y, "managed-window")?;
+            if !window_origin.0.is_finite() || !window_origin.1.is_finite() {
+                anyhow::bail!("managed compositor returned an invalid window origin");
+            }
+            Ok((x + window_origin.0, y + window_origin.1))
+        }
+
+        fn center_from(&self, x: f64, y: f64, coordinate_space: &str) -> Result<(f64, f64)> {
+            if !x.is_finite()
+                || !y.is_finite()
+                || !self.width.is_finite()
+                || !self.height.is_finite()
+                || self.width <= 0.0
+                || self.height <= 0.0
+            {
+                anyhow::bail!(
+                    "WebDriver returned an invalid {coordinate_space} element rectangle: {self:?}"
+                );
+            }
+            Ok((x + self.width / 2.0, y + self.height / 2.0))
+        }
+    }
+
     impl AppiumClient {
         pub fn new(base_url: &str) -> Self {
             Self {
@@ -305,6 +355,45 @@ pub(crate) mod appium_client {
             }
 
             Ok(())
+        }
+
+        /// GET /session/{id}/element/{elementId}/rect — retrieve screen bounds.
+        pub async fn get_element_rect(
+            &self,
+            session_id: &str,
+            element_id: &str,
+        ) -> Result<ElementRect> {
+            let url = format!(
+                "{}/session/{}/element/{}/rect",
+                self.base_url, session_id, element_id
+            );
+            let resp = self.http.get(&url).send().await.context("getting element rectangle")?;
+            let status = resp.status();
+            let body: serde_json::Value =
+                resp.json().await.context("parsing element-rectangle response")?;
+            if !status.is_success() {
+                let message =
+                    body["value"]["message"].as_str().unwrap_or("element rectangle unavailable");
+                anyhow::bail!("Get element rect failed (HTTP {status}): {message}");
+            }
+            let value = &body["value"];
+            let number = |name: &str| {
+                value[name].as_f64().ok_or_else(|| {
+                    anyhow::anyhow!("No numeric {name} in element-rectangle response: {body}")
+                })
+            };
+            Ok(ElementRect {
+                x: number("x")?,
+                y: number("y")?,
+                width: number("width")?,
+                height: number("height")?,
+                managed_window_x: value["ah:windowX"].as_f64(),
+                managed_window_y: value["ah:windowY"].as_f64(),
+                managed_process_id: value["ah:processId"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok()),
+                managed_window_name: value["ah:windowName"].as_str().map(str::to_string),
+            })
         }
 
         /// POST /session/{id}/element/{elementId}/value — send keys to an element.

@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL -->
+<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL wlrctl -->
 
 ## Computer Use Automation
 
@@ -19,7 +19,7 @@ Agent Harbor already automates cloud AI services through browser automation (see
 
 - **Accessibility-first interaction**: Prefer structured text (accessibility tree) over visual methods (screenshots + OCR). The agent should experience applications the way a screen reader user would — through roles, names, states, and actions — falling back to visual methods only when accessibility data is insufficient.
 - **Cross-platform**: Support Linux, macOS, and Windows through platform-specific accessibility backends behind a unified API.
-- **Appium as the automation engine**: Use [Appium](https://github.com/appium/appium) for all platform abstraction. Extend Appium where it falls short rather than building an alternative.
+- **Appium as the accessibility engine**: Use [Appium](https://github.com/appium/appium) for cross-platform accessibility discovery and semantic geometry. Managed Linux Wayland sessions use narrowly scoped compositor-protocol input adapters where the AT-SPI driver cannot prove that input was delivered.
 - **Dual interface**: Expose the same capabilities through both an MCP server (for agent-driven use) and a CLI (for scripting and CI).
 - **Script-based execution**: Both the MCP server and CLI accept JavaScript/TypeScript scripts that produce one or more outputs. This mirrors how Playwright scripts drive browser automation.
 - **Electron Node.js reuse**: Run Appium and automation scripts using the Node.js runtime bundled with Agent Harbor's Electron app, following the same pattern used for browser automation (see [Using-Electron-As-NodeJS](../../Research/Electron-Packaging/Using-Electron-As-NodeJS.md)).
@@ -57,15 +57,15 @@ This reduces round-trips and gives the agent more control over execution flow. S
 
 #### Appium as the Automation Engine
 
-[Appium](https://github.com/appium/appium) is the most mature cross-platform desktop automation framework using accessibility APIs. Agent Harbor uses **Appium 3** as the pinned server version, with a thin internal driver-adapter layer that normalizes platform quirks while still speaking Appium/WebDriver everywhere. This is not an alternate automation engine; it is a compatibility layer around Appium sessions.
+[Appium](https://github.com/appium/appium) is the most mature cross-platform desktop automation framework using accessibility APIs. Agent Harbor uses **Appium 3** as the pinned server version, with a thin internal driver-adapter layer that normalizes platform quirks. On managed Linux Sway sessions, accessibility lookup and element rectangles still come from WebDriver, while pointer delivery uses the compositor's virtual-pointer protocol and keyboard delivery uses the virtual-keyboard protocol.
 
 Driver selection per platform:
 
-- **Linux**: Vendored and flake-pinned KDE `selenium-webdriver-at-spi` runtime, exposed through the Appium-facing Linux backend contract.
+- **Linux**: Vendored and flake-pinned KDE `selenium-webdriver-at-spi` runtime for accessibility, plus Nix-pinned `wlrctl`/`wtype` protocol adapters for input in managed Sway sessions.
 - **macOS**: Appium Mac2 driver.
 - **Windows**: NovaWindows Appium driver by default; Appium Windows Driver compatibility remains optional for environments that already depend on it.
 
-Appium is the sole automation engine for this system. Where Appium's drivers fall short (e.g., missing accessibility features, incomplete Wayland support), the approach is to **extend Appium** — contribute to existing drivers or develop new ones — rather than building a parallel implementation.
+Appium remains the source of accessibility identity and geometry. A platform input adapter is permitted only when an Appium driver cannot provide a reliable delivery acknowledgement. Such an adapter must be restricted to a known compositor/session type, must propagate protocol and subprocess failures, and must have an end-to-end state-change test; a successful subprocess exit alone is not evidence that input arrived.
 
 ```
 ┌─────────────────────────────────────┐
@@ -274,7 +274,7 @@ The MCP server exposes tools organized in three tiers, reflecting the accessibil
 
 Backend-specific limitations:
 
-- **Linux AT-SPI**: AT-SPI's text-injection paths do not always honor per-keystroke timing; the driver falls back to compositor-level key-event injection (libei on Wayland, xdotool on X11) when fine-grained timing is requested, at a small reliability cost. The script can opt out via `cadence: { backend: "best_effort" }`.
+- **Linux AT-SPI**: Managed Sway sessions use the bundled `wtype` virtual keyboard and the output-bound `wlrctl` virtual pointer. Pointer positioning, button delivery, scroll, and drag are submitted atomically with compositor synchronization. Unmanaged Appium sessions retain WebDriver Actions behavior.
 - **macOS CGEvent / Windows SendInput**: Honor sub-millisecond timing precisely; presets work as-specified.
 
 The [idle pacing helper](../Browser-Automation/README.md#human-like-interaction-primitives) (`ah.pacing.wait_for_natural_send_window`) is available from desktop automation scripts as `ah.desktop.pacing.wait_for_natural_send_window` with identical semantics; it is implemented by the same `ah-automation-pacing` crate.
@@ -557,6 +557,8 @@ On Linux, each agent session runs in its own nested Wayland compositor (sway wit
 - AT-SPI2 accessibility works in nested sessions — each compositor can have its own accessibility bus instance via a separate `at-spi-bus-launcher`.
 - Applications running in the nested compositor are invisible to the user and cannot interfere with the user's session.
 - The same approach works identically whether the user has a display or not (headless servers, CI).
+- The managed compositor exposes wlroots virtual pointer and virtual keyboard protocols. Agent Harbor binds pointer devices to the session's single active output, waits for compositor initialization and position updates, and rejects ambiguous multi-output sessions instead of reporting unverified success.
+- For semantic pointer actions, AT-SPI supplies element geometry relative to its top-level window. Agent Harbor correlates that window to the managed Sway tree by process ID and title, adds Sway's content origin, and converts the result to output-local coordinates before validating the bounds.
 
 ```bash
 # Launch a nested agent session
@@ -844,6 +846,7 @@ These components are npm packages managed as part of Agent Harbor's Electron app
 | [NovaWindows Appium driver](https://github.com/nicedash/nova-windows-driver)  | Apache-2.0   | Windows desktop automation (default) |
 | [Appium windows driver](https://github.com/appium/appium-windows-driver)      | Apache-2.0   | Windows desktop automation (compat)  |
 | [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi) | BSD-3-Clause | Linux desktop automation via AT-SPI  |
+| [wlrctl](https://git.sr.ht/~brocellous/wlrctl)                                | MIT          | Managed Sway virtual-pointer input   |
 | Node.js runtime                                                               | MIT          | Bundled via Electron                 |
 
 All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restrictions on commercial redistribution. Appium and its drivers run via Electron's bundled Node.js (`ELECTRON_RUN_AS_NODE=1`), so no separate Node.js installation is needed.
@@ -854,17 +857,17 @@ These npm packages are **pre-bundled at build time** into the Electron app's `no
 
 Dependencies are feature-specific, not command-global. Base accessibility read/write automation requires only the bundled Appium + platform driver.
 
-| Capability        | Required Dependencies                                                        |
-| ----------------- | ---------------------------------------------------------------------------- |
-| `tree.read/write` | Bundled Appium + platform driver only                                        |
-| `script`          | Bundled Appium + Electron Node.js runtime                                    |
-| Linux isolated    | sway/wlroots substrate                                                       |
-| `screenshot`      | FFmpeg + platform capture backend (`wf-recorder` on Linux)                   |
-| `recording`       | FFmpeg + platform capture backend (`wf-recorder` on Linux)                   |
-| `ocr`             | Tesseract `eng`                                                              |
-| `screen_reader`   | Orca + speech-dispatcher (Linux), VoiceOver (macOS), NVDA ≥ 2025.3 (Windows) |
-| `remote_view`     | Bundled RustDesk                                                             |
-| VNC diagnostic    | wayvnc (Linux only, optional)                                                |
+| Capability        | Required Dependencies                                                            |
+| ----------------- | -------------------------------------------------------------------------------- |
+| `tree.read/write` | Bundled Appium + platform driver; managed Linux input also uses `wtype`/`wlrctl` |
+| `script`          | Bundled Appium + Electron Node.js runtime                                        |
+| Linux isolated    | sway/wlroots substrate + bundled `wtype` and patched `wlrctl`                    |
+| `screenshot`      | FFmpeg + platform capture backend (`wf-recorder` on Linux)                       |
+| `recording`       | FFmpeg + platform capture backend (`wf-recorder` on Linux)                       |
+| `ocr`             | Tesseract `eng`                                                                  |
+| `screen_reader`   | Orca + speech-dispatcher (Linux), VoiceOver (macOS), NVDA ≥ 2025.3 (Windows)     |
+| `remote_view`     | Bundled RustDesk                                                                 |
+| VNC diagnostic    | wayvnc (Linux only, optional)                                                    |
 
 #### System Dependencies
 
@@ -873,7 +876,8 @@ System dependencies are detected at runtime and reported by `doctor --json`. The
 | Component         | Platform | Pre-installed?                      | Install command                                                                     | Required for capability           |
 | ----------------- | -------- | ----------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------- |
 | sway              | Linux    | Rarely                              | `apt install sway` / `pacman -S sway` / `dnf install sway`                          | Linux isolated sessions           |
-| wtype             | Linux    | Rarely                              | `apt install wtype` / `pacman -S wtype` / `dnf install wtype`                       | Wayland keyboard input            |
+| wtype             | Linux    | **Bundled**                         | Shipped with Agent Harbor                                                           | Wayland keyboard input            |
+| patched wlrctl    | Linux    | **Bundled**                         | Shipped with Agent Harbor                                                           | Managed Sway pointer input        |
 | FFmpeg            | All      | Often on Linux, no on macOS/Windows | `apt install ffmpeg` / `brew install ffmpeg` / `winget install ffmpeg`              | `screenshot`, `recording`         |
 | wf-recorder       | Linux    | No                                  | `apt install wf-recorder` / `pacman -S wf-recorder`                                 | `screenshot`, `recording` (Linux) |
 | Tesseract         | All      | No                                  | `apt install tesseract-ocr` / `brew install tesseract` / `winget install tesseract` | `ocr`                             |
@@ -972,7 +976,7 @@ Managed executor images and fixture apps are part of the test substrate and must
 The following questions from earlier drafts have been resolved:
 
 - **Appium version and driver policy**: Appium 3 pinned, with a thin driver-adapter layer. See [Appium as the Automation Engine](#appium-as-the-automation-engine).
-- **Wayland input simulation**: Scoped to Agent Harbor managed sway sessions only. GNOME/KWin host-session automation deferred.
+- **Wayland input simulation**: Scoped to Agent Harbor managed Sway sessions. Keyboard input uses `wtype`; output-bound pointer input uses a Nix-pinned `wlrctl` patch with atomic, synchronized click, scroll, and drag commands. GNOME/KWin host-session automation remains deferred.
 - **macOS background sessions**: Resolved with a tiered approach. The private `SLSCreateLoginSession` API (SkyLight.framework) is the first experimental candidate for zero-touch local session creation. Apple Remote Management virtual-display login is the public-API candidate. Manual Fast User Switching is the last-resort fallback. M0 feasibility probes evaluate each approach. See [macOS: Managed Executor Sessions](#macos-managed-executor-sessions).
 - **Windows Home limitations**: Windows Home is out of scope for isolated executor sessions in version 1. See [Windows: Managed Executor Sessions](#windows-managed-executor-sessions).
 - **RustDesk fork scope**: No fork required for version 1. Upstream RustDesk is the baseline. See [RustDesk Baseline Policy](#rustdesk-baseline-policy).

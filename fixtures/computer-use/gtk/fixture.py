@@ -14,6 +14,8 @@
 #   - Status label that changes on form submission
 #   - Accessibility labels on all widgets
 
+import os
+
 import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, GLib  # noqa: E402
@@ -77,6 +79,7 @@ class FixtureWindow(Gtk.ApplicationWindow):
         btn_box.append(disabled_btn)
 
         # -- Status label --
+        self.login_count = 0
         self.status_label = Gtk.Label(label="Status: Ready")
         self.status_label.set_halign(Gtk.Align.START)
         vbox.append(self.status_label)
@@ -95,6 +98,7 @@ class FixtureWindow(Gtk.ApplicationWindow):
             row = Gtk.ListBoxRow()
             row.set_child(Gtk.Label(label=f"Item {i}"))
             listbox.append(row)
+        sw.get_vadjustment().connect("value-changed", self._on_list_scrolled)
 
         # -- Slider --
         slider_label = Gtk.Label(label="Drag Slider")
@@ -105,6 +109,7 @@ class FixtureWindow(Gtk.ApplicationWindow):
             Gtk.Orientation.HORIZONTAL, 0, 100, 1
         )
         self.slider.set_value(50)
+        self.slider.connect("value-changed", self._on_slider_changed)
         vbox.append(self.slider)
 
         # -- Canvas (DrawingArea) --
@@ -118,11 +123,20 @@ class FixtureWindow(Gtk.ApplicationWindow):
         self.canvas.set_draw_func(self._draw_canvas)
         vbox.append(self.canvas)
 
-        # -- Timer-driven dialog (1 second) --
-        GLib.timeout_add(1000, self._show_timer_dialog)
+        # Pointer tests disable the dialog so it cannot intercept coordinates.
+        timer_ms = int(os.environ.get("AH_COMPUTER_USE_FIXTURE_TIMER_MS", "1000"))
+        if timer_ms > 0:
+            GLib.timeout_add(timer_ms, self._show_timer_dialog)
 
     def _on_login_clicked(self, _btn):
-        self.status_label.set_text("Status: Logged in")
+        self.login_count += 1
+        self.status_label.set_text(f"Status: Logged in {self.login_count}")
+
+    def _on_list_scrolled(self, adjustment):
+        self.status_label.set_text(f"Status: Scrolled {adjustment.get_value():.0f}")
+
+    def _on_slider_changed(self, slider):
+        self.status_label.set_text(f"Status: Slider {slider.get_value():.0f}")
 
     def _draw_canvas(self, area, cr, width, height):
         cr.set_source_rgb(0.29, 0.56, 0.85)

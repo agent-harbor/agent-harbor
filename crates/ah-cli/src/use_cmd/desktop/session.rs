@@ -1060,17 +1060,17 @@ pub(crate) fn mock_tree(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn ensure_managed_sway_accepts_input(entity: &Entity) -> Result<()> {
+pub(crate) fn ensure_managed_sway_keyboard_accepts_input(entity: &Entity) -> Result<()> {
     let Some(socket) = sway_ipc_socket_for_entity(entity) else {
         return Ok(());
     };
 
-    let output = Command::new("swaymsg")
-        .arg("-s")
-        .arg(&socket)
-        .args(["-t", "get_seats"])
-        .output()
-        .with_context(|| format!("query sway seats through {}", socket.display()))?;
+    let mut command = Command::new("swaymsg");
+    command.arg("-s").arg(&socket).args(["-t", "get_seats"]);
+    let output = super::linux_pointer::command_output_with_timeout(
+        command,
+        &format!("query sway seats through {}", socket.display()),
+    )?;
     if !output.status.success() {
         anyhow::bail!(
             "sway seat inspection exited with {}: {}{}",
@@ -1091,8 +1091,8 @@ pub(crate) fn ensure_managed_sway_accepts_input(entity: &Entity) -> Result<()> {
         anyhow::bail!("sway seat inspection did not return an array");
     };
     // Headless Sway sessions intentionally have no physical input devices, so
-    // their seat reports zero capabilities even though swaymsg and wtype can
-    // inject virtual input. The managed pointer path targets seat0 explicitly;
+    // their seat reports zero capabilities even though wtype can inject a
+    // virtual keyboard. The managed keyboard path targets seat0 explicitly;
     // its presence is the useful preflight invariant.
     let has_managed_seat = seats
         .iter()
@@ -1102,9 +1102,18 @@ pub(crate) fn ensure_managed_sway_accepts_input(entity: &Entity) -> Result<()> {
     }
 
     anyhow::bail!(
-        "managed sway session {} has no seat0; pointer and keyboard injection are unavailable",
+        "managed sway session {} has no seat0; keyboard injection is unavailable",
         entity.id
     )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_managed_sway_accepts_input(entity: &Entity) -> Result<()> {
+    ensure_managed_sway_keyboard_accepts_input(entity)?;
+    let Some(target) = super::linux_pointer::ManagedPointerTarget::discover(entity)? else {
+        return Ok(());
+    };
+    target.probe()
 }
 
 fn resolve_target_session(registry: &Registry, explicit: Option<&str>) -> Result<Option<Entity>> {
