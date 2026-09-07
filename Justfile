@@ -4984,6 +4984,13 @@ test-ahpr-m01-bridge-phase-pg:
         {{CARGO_DEBUG_ENV}} \
         cargo nextest run -p ah-migrate --profile single
 
+# Rebuild the exact Linux migrator derivation with Nix's independent
+# --rebuild comparison and require stable path/NAR metadata. The script keeps
+# complete output in a unique log while the console remains context-efficient.
+test-ah-migrate-reproducibility:
+    bash "{{root-dir}}/tests/ah-migrate-reproducibility-contract-test"
+    bash "{{root-dir}}/scripts/test-ah-migrate-reproducibility.sh"
+
 # Pure module-evaluation guard for the hosted request/worker/maintenance
 # credential split. No credential contents or cloud access are required.
 test-hosted-credential-split-nix:

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/test-logs/ah-migrate-reproducibility}"
+mkdir -p "$log_dir"
+log_path="$(mktemp "${log_dir}/contract.XXXXXX.log")"
+
+set +e
+python3 "${root}/tests/ah_migrate_reproducibility_contract.py" >"$log_path" 2>&1
+status=$?
+set -e
+
+log_size="$(wc -c <"$log_path")"
+if ((status != 0)); then
+  printf 'FAIL: ah-migrate reproducibility contract (log: %s, %s bytes)\n' \
+    "$log_path" "$log_size" >&2
+  exit "$status"
+fi
+
+printf 'PASS: ah-migrate reproducibility contract (log: %s, %s bytes)\n' \
+  "$log_path" "$log_size"
