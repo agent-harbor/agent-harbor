@@ -35,6 +35,15 @@ const FAILED_STATUSES = new Set([
   'stopped',
   'timed_out',
 ]);
+const ACTIVE_STATUSES = new Set([
+  'queued',
+  'provisioning',
+  'running',
+  'pausing',
+  'paused',
+  'resuming',
+  'stopping',
+]);
 
 export class SessionFailedError extends Error {
   constructor(
@@ -43,6 +52,17 @@ export class SessionFailedError extends Error {
   ) {
     super(`Session ${sessionId} failed: ${reason}`);
     this.name = 'SessionFailedError';
+  }
+}
+
+/** Failure raised when an explicit operator session deadline expires. */
+export class SessionTimeoutError extends Error {
+  constructor(
+    readonly sessionId: string,
+    readonly timeoutMs: number,
+  ) {
+    super(`Session ${sessionId} timed out after ${timeoutMs}ms`);
+    this.name = 'SessionTimeoutError';
   }
 }
 
@@ -55,66 +75,148 @@ export class SessionFailedError extends Error {
  * terminal status is reconciled against that resource rather than treated as
  * success merely because the child emitted output.
  */
-export async function waitForSession(sessionId: string): Promise<void> {
+export async function waitForSession(sessionId: string, timeoutMs?: number): Promise<void> {
+  if (
+    timeoutMs !== undefined &&
+    (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647)
+  ) {
+    throw new RangeError('timeoutMs must be a positive safe integer no greater than 2147483647');
+  }
+
   let sawTurnComplete = false;
+  const abort = new AbortController();
+  const timeoutError =
+    timeoutMs === undefined ? undefined : new SessionTimeoutError(sessionId, timeoutMs);
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
 
-  for await (const event of sdk.subscribeEvents(sessionId)) {
-    const e = event as { type?: string; final?: boolean; status?: string; error?: string };
+  // The default path deliberately schedules nothing. Session completion,
+  // cancellation, stream failure, and durable-status reconciliation remain
+  // the lifecycle boundaries for long-running work.
+  if (timeoutMs !== undefined) {
+    timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      abort.abort(timeoutError);
+    }, timeoutMs);
+  }
 
-    if (e.type === 'turn_complete' && e.final) {
-      // A final turn is not the durable session boundary. In particular, an
-      // agent can emit it before its recorder flushes tool-driven workspace
-      // edits and before REST stores the terminal session status.
-      sawTurnComplete = true;
-      continue;
-    }
-    if (e.type === 'session_completed') {
-      // Older/mock servers may expose this notification, but the durable
-      // session status is the completion boundary used by the loop.
-      continue;
-    }
-    if (e.type === 'session_error') {
-      throw new SessionFailedError(sessionId, e.error ?? 'session_error');
+  const cancelAfterTimeout = async (): Promise<never> => {
+    await sdk.cancelSession(sessionId).catch(() => {});
+    throw timeoutError!;
+  };
+
+  const reconcileCollectionFailure = async (collectionError: unknown): Promise<void> => {
+    let session: TaskSessionInfo;
+    try {
+      // Do not reuse the deadline-aborted signal here. The durable resource is
+      // the authority for the completion-vs-timeout race, so it must get one
+      // final read before an active session is cancelled.
+      session = await sdk.readSession(sessionId);
+    } catch {
+      // Neither a REST failure nor a cancellation failure may replace the event
+      // transport error or the operator's typed deadline.
+      if (timedOut && timeoutError !== undefined) throw timeoutError;
+      throw collectionError;
     }
 
-    const status = e.status?.toLowerCase();
+    const status = session.status?.toLowerCase();
+    if (status && COMPLETED_STATUSES.has(status)) return;
     if (status && FAILED_STATUSES.has(status)) {
       throw new SessionFailedError(sessionId, status);
     }
-    if (status && COMPLETED_STATUSES.has(status)) {
-      // DatabaseSessionStore persists a status event before broadcasting it,
-      // so a terminal status frame is already the durable lifecycle boundary.
+    if (
+      timedOut &&
+      timeoutError !== undefined &&
+      status !== undefined &&
+      ACTIVE_STATUSES.has(status)
+    ) {
+      return cancelAfterTimeout();
+    }
+    if (timedOut && timeoutError !== undefined) throw timeoutError;
+    throw collectionError;
+  };
+
+  try {
+    try {
+      for await (const event of sdk.subscribeEvents(sessionId, abort.signal)) {
+        const e = event as { type?: string; final?: boolean; status?: string; error?: string };
+
+        if (e.type === 'turn_complete' && e.final) {
+          // A final turn is not the durable session boundary. In particular, an
+          // agent can emit it before its recorder flushes tool-driven workspace
+          // edits and before REST stores the terminal session status.
+          sawTurnComplete = true;
+          continue;
+        }
+        if (e.type === 'session_completed') {
+          // Older/mock servers may expose this notification, but the durable
+          // session status is the completion boundary used by the loop.
+          continue;
+        }
+        if (e.type === 'session_error') {
+          throw new SessionFailedError(sessionId, e.error ?? 'session_error');
+        }
+
+        const status = e.status?.toLowerCase();
+        if (status && FAILED_STATUSES.has(status)) {
+          throw new SessionFailedError(sessionId, status);
+        }
+        if (status && COMPLETED_STATUSES.has(status)) {
+          // DatabaseSessionStore persists a status event before broadcasting it,
+          // so a terminal status frame is already the durable lifecycle boundary.
+          return;
+        }
+      }
+    } catch (error) {
+      // A terminal status frame is itself emitted after persistence. Everything
+      // else (deadline abort, closed socket, fetch/iterator error) is a live
+      // channel failure and must be reconciled with the durable resource.
+      if (error instanceof SessionFailedError) throw error;
+      await reconcileCollectionFailure(error);
       return;
     }
-  }
 
-  // SSE is a live notification channel, while the session resource is the
-  // durable lifecycle record. A stream may close after the process completed
-  // but before its final status frame reaches this subscriber; consult the
-  // record so concurrent loop phases do not race the workspace flush.
-  const session = await sdk.readSession(sessionId);
-  const status = session.status?.toLowerCase();
-  if (status && COMPLETED_STATUSES.has(status)) return;
-  if (status && FAILED_STATUSES.has(status)) {
-    throw new SessionFailedError(sessionId, status);
+    // SSE is a live notification channel, while the session resource is the
+    // durable lifecycle record. A stream may close after the process completed
+    // but before its final status frame reaches this subscriber; consult the
+    // record so concurrent loop phases do not race the workspace flush. The
+    // same signal keeps an explicit deadline effective during reconciliation.
+    let session: TaskSessionInfo;
+    try {
+      session = await sdk.readSession(sessionId, abort.signal);
+    } catch (error) {
+      if (timedOut && timeoutError !== undefined) {
+        await reconcileCollectionFailure(timeoutError);
+        return;
+      }
+      throw error;
+    }
+    const status = session.status?.toLowerCase();
+    if (status && COMPLETED_STATUSES.has(status)) return;
+    if (status && FAILED_STATUSES.has(status)) {
+      throw new SessionFailedError(sessionId, status);
+    }
+    throw new SessionFailedError(
+      sessionId,
+      sawTurnComplete
+        ? `session status is ${session.status ?? 'unknown'} after its final turn`
+        : 'event stream ended before the session completed',
+    );
+  } finally {
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
   }
-  throw new SessionFailedError(
-    sessionId,
-    sawTurnComplete
-      ? `session status is ${session.status ?? 'unknown'} after its final turn`
-      : 'event stream ended before the session completed',
-  );
 }
 
 /** Spawn a session, log its id, and wait for it to finish. */
 export async function runSession(
   label: string,
   request: SpawnSessionRequest,
+  timeoutMs?: number,
 ): Promise<TaskSessionInfo> {
   console.log(`  -> ${label}`);
   const session = await sdk.spawnSession(request);
   console.log(`     session ${session.id}`);
-  await waitForSession(session.id);
+  await waitForSession(session.id, timeoutMs);
   return session;
 }
 
@@ -137,12 +239,13 @@ export async function runSession(
 export async function runSessionsConcurrently(
   requests: Array<{ label: string; request: SpawnSessionRequest }>,
   limit = Number.POSITIVE_INFINITY,
+  timeoutMs?: number,
 ): Promise<TaskSessionInfo[]> {
   if (!(limit >= 1)) {
     throw new Error(`session concurrency must be at least 1, got ${limit}`);
   }
   if (limit >= requests.length) {
-    return Promise.all(requests.map(({ label, request }) => runSession(label, request)));
+    return Promise.all(requests.map(({ label, request }) => runSession(label, request, timeoutMs)));
   }
 
   const results: TaskSessionInfo[] = new Array(requests.length);
@@ -152,7 +255,7 @@ export async function runSessionsConcurrently(
       const index = next++;
       if (index >= requests.length) return;
       const { label, request } = requests[index];
-      results[index] = await runSession(label, request);
+      results[index] = await runSession(label, request, timeoutMs);
     }
   };
   // A rejected worker must not leave its siblings running unobserved, so every

@@ -56,7 +56,7 @@ program
   .option('--agent <type>', 'Agent type to use', 'opencode')
   .option('--model <model>', 'Model to use')
   .option('--max-iterations <n>', 'Maximum iterations', '10')
-  .option('--timeout <ms>', 'Session timeout in milliseconds', '600000')
+  .option('--timeout <ms>', 'Optional per-session deadline in milliseconds (default: no deadline)')
   .option(
     '--working-copy-mode <mode>',
     'Working copy mode (in_place, git_worktree, overlay, snapshot)',
@@ -246,7 +246,7 @@ interface RunOptions {
   agent: string;
   model: string;
   maxIterations: string;
-  timeout: string;
+  timeout?: string;
   workingCopyMode: string;
   /**
    * Set to `false` by `--no-sandbox`. Commander stores `--no-<name>` flags
@@ -389,7 +389,7 @@ async function runCommand(options: RunOptions): Promise<void> {
     agentType: options.agent,
     model: options.model,
     maxIterations: parseInt(options.maxIterations, 10),
-    sessionTimeoutMs: parseInt(options.timeout, 10),
+    ...(options.timeout !== undefined ? { sessionTimeoutMs: Number(options.timeout) } : {}),
     workingCopyMode: options.workingCopyMode as LoopConfig['workingCopyMode'],
     // `--no-sandbox` sets options.sandbox to false (default true). Record the
     // operator's explicit choice so it is threaded through to task creation.

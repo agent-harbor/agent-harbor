@@ -123,6 +123,86 @@ describe('TaskOrchestrationSDK', () => {
     }
 
     expect(cancelled).toBe(true);
+    expect(body.locked).toBe(false);
+  });
+
+  it('rejects a pre-aborted event subscription before starting fetch', async () => {
+    const cancellation = new Error('operator cancelled before subscription');
+    const abort = new AbortController();
+    abort.abort(cancellation);
+    const fetchMock = vi.fn();
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const iterator = sdk.subscribeEvents('session-1', abort.signal);
+    await expect(iterator.next()).rejects.toBe(cancellation);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('aborts an active event iterator and releases its response body', async () => {
+    let cancelCount = 0;
+    let receivedSignal: AbortSignal | null | undefined;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelCount++;
+      },
+    });
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      receivedSignal = init?.signal;
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    });
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+    const abort = new AbortController();
+    const cancellation = new Error('operator cancelled active stream');
+    const iterator = sdk.subscribeEvents('session-1', abort.signal);
+    const next = iterator.next();
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    abort.abort(cancellation);
+
+    await expect(next).rejects.toBe(cancellation);
+    expect(receivedSignal).toBe(abort.signal);
+    expect(cancelCount).toBe(1);
+    expect(body.locked).toBe(false);
+  });
+
+  it('releases the reader after an event stream completes normally', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode('data: {"type":"status","status":"completed"}\n\n'),
+        );
+        controller.close();
+      },
+    });
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: (async () =>
+        new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })) as unknown as typeof fetch,
+    });
+
+    const events: unknown[] = [];
+    for await (const event of sdk.subscribeEvents('session-1')) events.push(event);
+
+    expect(events).toEqual([{ type: 'status', status: 'completed' }]);
+    expect(body.locked).toBe(false);
   });
 
   it('carries a declared output shape and its repair budget to the server', async () => {

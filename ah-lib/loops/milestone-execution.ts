@@ -155,6 +155,8 @@ export interface ImplementContext {
   reviewerCount: number;
   /** Where per-iteration review and decision artifacts are written. */
   workDir: string;
+  /** Explicit per-session deadline; absent means no wall-clock deadline. */
+  sessionTimeoutMs?: number;
   /** Axis A, for the banner and the Manager's context. */
   loopMode: string;
   /** Axis B, as the CLI resolved it. */
@@ -183,6 +185,16 @@ export interface ImplementContext {
   /** The working copy the campaign runs in; reviewer workspaces branch from it. */
   workspace: string;
   noSandbox: boolean;
+}
+
+/** Refuse a deadline that the process-supervised agentic loop cannot honor. */
+export function rejectAgenticSessionTimeout(args: ParsedArgs): void {
+  if (flagOptional(args, 'timeout') === undefined) return;
+  throw new Error(
+    '`--timeout` applies to session-based implement loops and is not supported by ' +
+      '`--loop agentic`, whose supervisor is governed by process liveness and the ' +
+      'relaunch watchdog',
+  );
 }
 
 /** A Shared Review Harness report, as a reviewer wrote it. */
@@ -270,6 +282,18 @@ export async function implementContextFromArgs(args: ParsedArgs): Promise<Implem
   const selected = selectMilestones(plan.milestones, flagOptional(args, 'milestones'));
 
   const model = flagOptional(args, 'model');
+  const rawTimeout = flagOptional(args, 'timeout');
+  const sessionTimeoutMs = rawTimeout === undefined ? undefined : Number(rawTimeout);
+  if (
+    sessionTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(sessionTimeoutMs) ||
+      sessionTimeoutMs <= 0 ||
+      sessionTimeoutMs > 2_147_483_647)
+  ) {
+    throw new Error(
+      `--timeout expects a positive integer no greater than 2147483647, got '${rawTimeout}'`,
+    );
+  }
   return {
     file,
     selected,
@@ -280,6 +304,7 @@ export async function implementContextFromArgs(args: ParsedArgs): Promise<Implem
     maxIterations: flagNumber(args, 'max-retries', DEFAULT_MAX_ITERATIONS),
     reviewerCount: Math.max(1, flagNumber(args, 'reviewers', DEFAULT_REVIEWERS)),
     workDir: path.resolve(flagString(args, 'work-dir', path.join('.ah', 'implement'))),
+    ...(sessionTimeoutMs !== undefined ? { sessionTimeoutMs } : {}),
     loopMode: flagString(args, 'loop', 'rigid'),
     milestoneStrategy: flagString(args, 'milestone-strategy', 'single'),
     // NAMED, never defaulted: see `requireNamedAgent`. Every phase of the
@@ -567,7 +592,7 @@ async function runReviewRound(
         `  -> review ${milestone.id} (${workspace.reviewer}) session ${workspace.sessionId}`,
       );
     }
-    await awaitBranchedReviewers(prepared);
+    await awaitBranchedReviewers(prepared, ctx.sessionTimeoutMs);
   } else {
     await runSessionsConcurrently(
       renderPrompts(false).map((prompt, i) => ({
@@ -587,6 +612,7 @@ async function runReviewRound(
         },
       })),
       concurrency,
+      ctx.sessionTimeoutMs,
     );
   }
 
@@ -643,27 +669,35 @@ export async function runMilestone(
     const iterationDir = path.join(milestoneDir, `iteration-${iteration}`);
     const posixIterationDir = iterationDir.split(path.sep).join('/');
 
-    await runSession(`implement ${milestone.id} (iteration ${iteration})`, {
-      role: 'implementation',
-      agent: ctx.agent,
-      prompt: renderWorkflowTemplate('milestone-execution/implementation.md', {
-        MILESTONE_ID: String(milestone.id),
-        MILESTONE_NAME: milestone.name ?? '',
-        MILESTONE_FILE: ctx.file,
-        GUIDANCE: guidanceSection(ctx.guidance),
-      }),
-      metadata: { milestoneId: milestone.id, phase: 'implementation', iteration },
-    });
+    await runSession(
+      `implement ${milestone.id} (iteration ${iteration})`,
+      {
+        role: 'implementation',
+        agent: ctx.agent,
+        prompt: renderWorkflowTemplate('milestone-execution/implementation.md', {
+          MILESTONE_ID: String(milestone.id),
+          MILESTONE_NAME: milestone.name ?? '',
+          MILESTONE_FILE: ctx.file,
+          GUIDANCE: guidanceSection(ctx.guidance),
+        }),
+        metadata: { milestoneId: milestone.id, phase: 'implementation', iteration },
+      },
+      ctx.sessionTimeoutMs,
+    );
 
-    await runSession(`coordinate ${milestone.id}`, {
-      role: 'coordinator',
-      agent: ctx.agent,
-      prompt: renderWorkflowTemplate('milestone-execution/coordination.md', {
-        MILESTONE_ID: String(milestone.id),
-        MILESTONE_FILE: ctx.file,
-      }),
-      metadata: { milestoneId: milestone.id, phase: 'coordination', iteration },
-    });
+    await runSession(
+      `coordinate ${milestone.id}`,
+      {
+        role: 'coordinator',
+        agent: ctx.agent,
+        prompt: renderWorkflowTemplate('milestone-execution/coordination.md', {
+          MILESTONE_ID: String(milestone.id),
+          MILESTONE_FILE: ctx.file,
+        }),
+        metadata: { milestoneId: milestone.id, phase: 'coordination', iteration },
+      },
+      ctx.sessionTimeoutMs,
+    );
 
     let action: SupervisorAction = 'NEW_REVIEW_ROUND';
     let decision: SupervisorDecision = { action };
@@ -689,17 +723,21 @@ export async function runMilestone(
       });
 
       const decisionPath = path.posix.join(posixIterationDir, 'supervisor.json');
-      await runSession(`supervise ${milestone.id}`, {
-        role: 'supervisor',
-        agent: ctx.agent,
-        prompt: renderWorkflowTemplate('milestone-execution/supervision.md', {
-          MILESTONE_ID: String(milestone.id),
-          REVIEW_PATHS: reviewPaths.map(p => `- \`${p}\``).join('\n'),
-          MERGE_REPORT: mergeReport,
-          OUTPUT_PATH: decisionPath,
-        }),
-        metadata: { milestoneId: milestone.id, phase: 'supervision', iteration },
-      });
+      await runSession(
+        `supervise ${milestone.id}`,
+        {
+          role: 'supervisor',
+          agent: ctx.agent,
+          prompt: renderWorkflowTemplate('milestone-execution/supervision.md', {
+            MILESTONE_ID: String(milestone.id),
+            REVIEW_PATHS: reviewPaths.map(p => `- \`${p}\``).join('\n'),
+            MERGE_REPORT: mergeReport,
+            OUTPUT_PATH: decisionPath,
+          }),
+          metadata: { milestoneId: milestone.id, phase: 'supervision', iteration },
+        },
+        ctx.sessionTimeoutMs,
+      );
 
       decision = readDecision(path.join(iterationDir, 'supervisor.json'));
       console.log(

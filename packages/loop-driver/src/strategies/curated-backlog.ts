@@ -34,7 +34,6 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { collectSessionEvents } from '@agent-harbor/sse-client';
 import type { ContextFile } from '@agent-harbor/rest-client';
 import { parseStatusFileFromPath } from '@agent-harbor/milestones-file';
 import type {
@@ -52,18 +51,15 @@ import {
   LEARNED_CONTEXT_DEFAULT_MAX_TOKENS,
 } from '../learned-context.js';
 import { renderSynthesizerPrompt } from '../prompts/synthesizer-prompt.js';
+import {
+  classifyDirectChildExit,
+  collectSessionEventsWithStatusFallback,
+  createDirectChildSupervision,
+} from '../session-events.js';
+
+export { collectSessionEventsWithStatusFallback } from '../session-events.js';
 
 const execFileAsync = promisify(execFile);
-const TERMINAL_SESSION_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
-const ACTIVE_SESSION_STATUSES = new Set([
-  'queued',
-  'provisioning',
-  'running',
-  'pausing',
-  'paused',
-  'resuming',
-  'stopping',
-]);
 
 // =============================================================================
 // Backlog File Schema
@@ -741,10 +737,10 @@ Leverage: high (unblocks the rest of the campaign).
    * events to stdout; the meta-review metrics extractor is tolerant of
    * the schema and matches by substring on `type` / `name` fields.
    *
-   * Lifecycle mirrors `runDirectClaude`: emits session_start/end,
-   * captures events into the recorder, applies the timeout, and treats
-   * OUR-timeout SIGTERM as cap-reached so the outer-restart wrapper
-   * chains correctly.
+   * Lifecycle mirrors `runDirectClaude`: emits session_start/end and captures
+   * events into the recorder. When the operator supplied a timeout, its
+   * SIGTERM is treated as cap-reached so the outer-restart wrapper chains.
+   * With no timeout, no kill timer is scheduled.
    */
   private async runDirectCodex(
     context: StrategyExecutionContext,
@@ -798,7 +794,6 @@ Leverage: high (unblocks the rest of the campaign).
     log(`[direct-codex] spawning ${config.codexBinary} (cwd=${config.workspace})`);
 
     const events: unknown[] = [];
-    let finalStatus = 'unknown';
     let stderrBuf = '';
 
     return new Promise(resolve => {
@@ -841,72 +836,90 @@ Leverage: high (unblocks the rest of the campaign).
         stderrBuf += chunk.toString('utf8');
       });
 
-      let timedOutByUs = false;
-      const timer = setTimeout(() => {
-        timedOutByUs = true;
-        log(`[direct-codex] timeout — killing codex after ${config.sessionTimeoutMs}ms`);
-        child.kill('SIGTERM');
-      }, config.sessionTimeoutMs);
+      const supervision = createDirectChildSupervision({
+        timeoutMs: config.sessionTimeoutMs,
+        signal: context.abortSignal,
+        terminate: () => {
+          child.kill('SIGTERM');
+        },
+        onTimeout: () => {
+          log(`[direct-codex] timeout — killing codex after ${config.sessionTimeoutMs}ms`);
+        },
+      });
 
-      child.on('close', async (code: number | null) => {
-        clearTimeout(timer);
-        const wasOurTimeout = timedOutByUs && (code === 143 || code === null);
-        finalStatus =
-          code === 0
-            ? 'completed'
-            : wasOurTimeout
-              ? 'timeout (cap reached, work-in-progress preserved)'
-              : `failed (exit ${code})`;
+      let settled = false;
+      const finish = (
+        result: {
+          success: boolean;
+          sessionId: string;
+          error?: string;
+          events: unknown[];
+          finalStatus: string;
+        },
+        recordError?: string,
+      ) => {
+        if (settled) return;
+        settled = true;
+        supervision.cleanup();
+        child.removeAllListeners('close');
+        child.removeAllListeners('error');
+        child.stdout.removeAllListeners('data');
+        child.stderr.removeAllListeners('data');
+
+        void (async () => {
+          try {
+            await context.setActiveSessionId(null);
+            emit({
+              type: 'session_end',
+              loopId: context.state.loopId,
+              sessionId,
+              role: 'implementation',
+              status: result.finalStatus,
+              timestamp: new Date(),
+            });
+
+            if (recorder && sessionDir) {
+              await recorder.endSession(sessionDir, {
+                sessionId,
+                role: 'implementation',
+                iteration: context.state.iteration,
+                status: result.finalStatus,
+                startedAt: new Date().toISOString(),
+                endedAt: new Date().toISOString(),
+                ...(recordError ? { error: recordError.slice(0, 4000) } : {}),
+              });
+            }
+          } catch (error) {
+            // Recorder/state cleanup cannot leave the strategy waiting forever
+            // after the child has already reached a terminal process state.
+            log(`[direct-codex] terminal bookkeeping failed: ${String(error)}`);
+          } finally {
+            resolve(result);
+          }
+        })();
+      };
+
+      child.once('close', (code: number | null) => {
+        const outcome = classifyDirectChildExit({
+          code,
+          timedOut: supervision.timedOut,
+          aborted: supervision.aborted,
+          stderr: stderrBuf,
+        });
         if (stderrBuf) {
           log(`[direct-codex] stderr: ${stderrBuf.slice(0, 500)}`);
         }
-
-        await context.setActiveSessionId(null);
-        emit({
-          type: 'session_end',
-          loopId: context.state.loopId,
-          sessionId,
-          role: 'implementation',
-          status: finalStatus,
-          timestamp: new Date(),
-        });
-
-        if (recorder && sessionDir) {
-          await recorder.endSession(sessionDir, {
-            sessionId,
-            role: 'implementation',
-            iteration: context.state.iteration,
-            status: finalStatus,
-            startedAt: new Date().toISOString(),
-            endedAt: new Date().toISOString(),
-            ...(stderrBuf ? { error: stderrBuf.slice(0, 4000) } : {}),
-          });
-        }
-
-        if (code === 0 || wasOurTimeout) {
-          resolve({ success: true, sessionId, events, finalStatus });
-        } else {
-          resolve({
-            success: false,
-            sessionId,
-            error: stderrBuf || finalStatus,
-            events,
-            finalStatus,
-          });
-        }
+        finish({ ...outcome, sessionId, events }, stderrBuf);
       });
 
-      child.on('error', (err: Error) => {
-        clearTimeout(timer);
+      child.once('error', (err: Error) => {
         log(`[direct-codex] spawn error: ${err.message}`);
-        resolve({
-          success: false,
-          sessionId,
-          error: err.message,
-          events,
-          finalStatus: 'spawn_error',
-        });
+        finish(
+          { success: false, sessionId, error: err.message, events, finalStatus: 'spawn_error' },
+          err.message,
+        );
       });
+      supervision.start();
     });
   }
 
@@ -973,7 +986,6 @@ Leverage: high (unblocks the rest of the campaign).
     log(`[direct] spawning ${config.claudeBinary} (cwd=${config.workspace})`);
 
     const events: unknown[] = [];
-    let finalStatus = 'unknown';
     let stderrBuf = '';
 
     return new Promise(resolve => {
@@ -1017,84 +1029,95 @@ Leverage: high (unblocks the rest of the campaign).
         stderrBuf += chunk.toString('utf8');
       });
 
-      // Track whether WE killed the child (timeout) vs. it crashed on its
-      // own. If our timer fired, treat the session as cap-reached: the
+      // Track whether WE killed the child (an explicitly requested timeout)
+      // vs. it crashed on its own. If our timer fired, treat the session as cap-reached: the
       // agent did real work up to that point and the iteration loop
       // should chain into the next outer-restart so iteration 2 picks up
       // from the modified backlog. Treating SIGTERM as failure was the
       // single biggest reason a long unattended run never produced a
       // second iteration.
-      let timedOutByUs = false;
-      const timer = setTimeout(() => {
-        timedOutByUs = true;
-        log(`[direct] timeout — killing claude after ${config.sessionTimeoutMs}ms`);
-        child.kill('SIGTERM');
-      }, config.sessionTimeoutMs);
+      const supervision = createDirectChildSupervision({
+        timeoutMs: config.sessionTimeoutMs,
+        signal: context.abortSignal,
+        terminate: () => {
+          child.kill('SIGTERM');
+        },
+        onTimeout: () => {
+          log(`[direct] timeout — killing claude after ${config.sessionTimeoutMs}ms`);
+        },
+      });
 
-      child.on('close', async (code: number | null) => {
-        clearTimeout(timer);
-        // exit 143 = 128 + SIGTERM, which is also what we send.
-        const wasOurTimeout = timedOutByUs && (code === 143 || code === null);
-        finalStatus =
-          code === 0
-            ? 'completed'
-            : wasOurTimeout
-              ? 'timeout (cap reached, work-in-progress preserved)'
-              : `failed (exit ${code})`;
+      let settled = false;
+      const finish = (
+        result: {
+          success: boolean;
+          sessionId: string;
+          error?: string;
+          events: unknown[];
+          finalStatus: string;
+        },
+        recordError?: string,
+      ) => {
+        if (settled) return;
+        settled = true;
+        supervision.cleanup();
+        child.removeAllListeners('close');
+        child.removeAllListeners('error');
+        child.stdout.removeAllListeners('data');
+        child.stderr.removeAllListeners('data');
+
+        void (async () => {
+          try {
+            await context.setActiveSessionId(null);
+            emit({
+              type: 'session_end',
+              loopId: context.state.loopId,
+              sessionId,
+              role: 'implementation',
+              status: result.finalStatus,
+              timestamp: new Date(),
+            });
+
+            if (recorder && sessionDir) {
+              await recorder.endSession(sessionDir, {
+                sessionId,
+                role: 'implementation',
+                iteration: context.state.iteration,
+                status: result.finalStatus,
+                startedAt: new Date().toISOString(),
+                endedAt: new Date().toISOString(),
+                ...(recordError ? { error: recordError.slice(0, 4000) } : {}),
+              });
+            }
+          } catch (error) {
+            log(`[direct] terminal bookkeeping failed: ${String(error)}`);
+          } finally {
+            resolve(result);
+          }
+        })();
+      };
+
+      child.once('close', (code: number | null) => {
+        const outcome = classifyDirectChildExit({
+          code,
+          timedOut: supervision.timedOut,
+          aborted: supervision.aborted,
+          stderr: stderrBuf,
+        });
         if (stderrBuf) {
           log(`[direct] stderr: ${stderrBuf.slice(0, 500)}`);
         }
-
-        await context.setActiveSessionId(null);
-        emit({
-          type: 'session_end',
-          loopId: context.state.loopId,
-          sessionId,
-          role: 'implementation',
-          status: finalStatus,
-          timestamp: new Date(),
-        });
-
-        if (recorder && sessionDir) {
-          await recorder.endSession(sessionDir, {
-            sessionId,
-            role: 'implementation',
-            iteration: context.state.iteration,
-            status: finalStatus,
-            startedAt: new Date().toISOString(),
-            endedAt: new Date().toISOString(),
-            ...(stderrBuf ? { error: stderrBuf.slice(0, 4000) } : {}),
-          });
-        }
-
-        // Treat OUR timeout as a soft cap-reached: any commits / backlog
-        // edits the agent landed before SIGTERM are durable, and the
-        // iteration loop chains into the outer-restart against the
-        // post-iteration state of the backlog.
-        if (code === 0 || wasOurTimeout) {
-          resolve({ success: true, sessionId, events, finalStatus });
-        } else {
-          resolve({
-            success: false,
-            sessionId,
-            error: stderrBuf || finalStatus,
-            events,
-            finalStatus,
-          });
-        }
+        finish({ ...outcome, sessionId, events }, stderrBuf);
       });
 
-      child.on('error', (err: Error) => {
-        clearTimeout(timer);
+      child.once('error', (err: Error) => {
         log(`[direct] spawn error: ${err.message}`);
-        resolve({
-          success: false,
-          sessionId,
-          error: err.message,
-          events,
-          finalStatus: 'spawn_error',
-        });
+        finish(
+          { success: false, sessionId, error: err.message, events, finalStatus: 'spawn_error' },
+          err.message,
+        );
       });
+      supervision.start();
     });
   }
 
@@ -1238,7 +1261,9 @@ Leverage: high (unblocks the rest of the campaign).
       eventsUrl,
       sessionId,
       timeoutMs: config.sessionTimeoutMs,
-      getSession: apiClient.getSession,
+      signal: context.abortSignal,
+      getSession: id => apiClient.getSession(id),
+      cancelSession: id => apiClient.cancelSession(id),
       log: message => context.log(`[curated-backlog] ${message}`),
     });
 
@@ -1414,9 +1439,15 @@ Leverage: high (unblocks the rest of the campaign).
       }
 
       const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-      const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-      const statusEvents = events.filter(e => e.type === 'status');
-      const finalStatus = statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
+      const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+        eventsUrl,
+        sessionId,
+        timeoutMs: config.sessionTimeoutMs,
+        signal: context.abortSignal,
+        getSession: id => apiClient.getSession(id),
+        cancelSession: id => apiClient.cancelSession(id),
+        log,
+      });
 
       await context.setActiveSessionId(null);
       emit({
@@ -1722,69 +1753,6 @@ Leverage: high (unblocks the rest of the campaign).
     }
     return existing;
   }
-}
-
-export async function collectSessionEventsWithStatusFallback(args: {
-  eventsUrl: string;
-  sessionId: string;
-  timeoutMs: number;
-  getSession: (id: string) => Promise<{ status: string }>;
-  collectEvents?: (eventsUrl: string, timeoutMs?: number) => Promise<unknown[]>;
-  log?: (message: string) => void;
-}): Promise<{ events: unknown[]; finalStatus: string }> {
-  const collectEvents = args.collectEvents ?? collectSessionEvents;
-
-  for (;;) {
-    try {
-      const events = await collectEvents(args.eventsUrl, args.timeoutMs);
-      return {
-        events,
-        finalStatus: finalStatusFromEvents(events),
-      };
-    } catch (error) {
-      if (!isEventCollectionTimeout(error)) {
-        throw error;
-      }
-
-      const session = await args.getSession(args.sessionId);
-      const status = session.status;
-      if (TERMINAL_SESSION_STATUSES.has(status)) {
-        args.log?.(
-          `event stream timed out after ${args.timeoutMs}ms but REST reports session ` +
-            `${args.sessionId} is ${status}; using REST terminal status`,
-        );
-        return { events: [], finalStatus: status };
-      }
-
-      if (ACTIVE_SESSION_STATUSES.has(status)) {
-        args.log?.(
-          `event stream timed out after ${args.timeoutMs}ms while session ` +
-            `${args.sessionId} is ${status}; continuing to wait`,
-        );
-        continue;
-      }
-
-      args.log?.(
-        `event stream timed out after ${args.timeoutMs}ms and REST reports session ` +
-          `${args.sessionId} status ${status}; treating status as final`,
-      );
-      return { events: [], finalStatus: status || 'unknown' };
-    }
-  }
-}
-
-function finalStatusFromEvents(events: unknown[]): string {
-  const statusEvents = events.filter(
-    (event): event is { type: string; status?: string } =>
-      typeof event === 'object' &&
-      event !== null &&
-      (event as { type?: unknown }).type === 'status',
-  );
-  return statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
-}
-
-function isEventCollectionTimeout(error: unknown): boolean {
-  return error instanceof Error && error.message.includes('Event collection timed out');
 }
 
 export function createCuratedBacklogStrategy(): CuratedBacklogStrategy {

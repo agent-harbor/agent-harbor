@@ -3758,11 +3758,21 @@ OPTIONS
                         `auto|cow-overlay|worktree|in-place` (the legacy alias
                         `isolated` decodes to `auto`). Mapped to the loop driver's
                         `--working-copy-mode`. (default: in-place)
-  --timeout <MS>        Per-session timeout in milliseconds, threaded to the loop
-                        driver's `--timeout`. The driver's own default is 10
-                        minutes, which is far too short for real milestone work, so
-                        `ah implement` defaults this to 2 hours.
-                        (default: 7200000)
+  --timeout <MS>        Optional per-session wall-clock deadline in milliseconds
+                        (integer 1..2147483647).
+                        Omit it for the default unbounded behavior: implementation,
+                        coordination, reviewer, supervisor, heartbeat, and
+                        program-authoring sessions wait for terminal lifecycle
+                        state, cancellation, or process/transport failure, with no
+                        deadline timer. An explicit deadline cancels a session that
+                        is still active when it expires. Session-based rigid, smart,
+                        and program loops support this option; agentic mode rejects
+                        it because its live supervisor is governed by process
+                        liveness and the relaunch watchdog instead. The retained
+                        native loop-driver path also honors an explicit value. In
+                        curated-backlog direct-agent mode, expiry terminates the
+                        child as an iteration cap so the outer restart can resume
+                        from the work already produced.
   --max-retries <N>     Max implement->review iterations per milestone before the
                         loop gives up on it. Threaded to the loop driver's
                         `--max-iterations`. NO CLI DEFAULT: when omitted, the loop

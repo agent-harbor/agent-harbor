@@ -26,7 +26,6 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { collectSessionEvents } from '@agent-harbor/sse-client';
 import {
   parseStatusFileFromPath,
   getCurrentMilestone,
@@ -40,6 +39,7 @@ import {
   type StatusFile,
   type Milestone,
 } from '@agent-harbor/milestones-file';
+import { collectSessionEventsWithStatusFallback } from '../session-events.js';
 import { buildPlanningPrompt } from '../prompts/planning-prompt.js';
 import { renderSynthesizerPrompt } from '../prompts/synthesizer-prompt.js';
 import {
@@ -440,11 +440,15 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     // Wait for completion
     const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-
-    const statusEvents = events.filter(e => e.type === 'status');
-    const lastStatusEvent = statusEvents[statusEvents.length - 1];
-    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+    const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+      eventsUrl,
+      sessionId,
+      timeoutMs: config.sessionTimeoutMs,
+      signal: context.abortSignal,
+      getSession: id => apiClient.getSession(id),
+      cancelSession: id => apiClient.cancelSession(id),
+      log: context.log,
+    });
 
     await context.setActiveSessionId(null);
 
@@ -1076,11 +1080,15 @@ export class PlanningStrategy implements ExecutionStrategy {
     }
 
     const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-
-    const statusEvents = events.filter(e => e.type === 'status');
-    const lastStatusEvent = statusEvents[statusEvents.length - 1];
-    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+    const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+      eventsUrl,
+      sessionId,
+      timeoutMs: config.sessionTimeoutMs,
+      signal: context.abortSignal,
+      getSession: id => apiClient.getSession(id),
+      cancelSession: id => apiClient.cancelSession(id),
+      log: context.log,
+    });
 
     await context.setActiveSessionId(null);
 
@@ -1164,11 +1172,15 @@ export class PlanningStrategy implements ExecutionStrategy {
     }
 
     const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-
-    const statusEvents = events.filter(e => e.type === 'status');
-    const lastStatusEvent = statusEvents[statusEvents.length - 1];
-    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+    const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+      eventsUrl,
+      sessionId,
+      timeoutMs: config.sessionTimeoutMs,
+      signal: context.abortSignal,
+      getSession: id => apiClient.getSession(id),
+      cancelSession: id => apiClient.cancelSession(id),
+      log: context.log,
+    });
 
     await context.setActiveSessionId(null);
 
@@ -1284,11 +1296,15 @@ export class PlanningStrategy implements ExecutionStrategy {
     }
 
     const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-
-    const statusEvents = events.filter(e => e.type === 'status');
-    const lastStatusEvent = statusEvents[statusEvents.length - 1];
-    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+    const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+      eventsUrl,
+      sessionId,
+      timeoutMs: config.sessionTimeoutMs,
+      signal: context.abortSignal,
+      getSession: id => apiClient.getSession(id),
+      cancelSession: id => apiClient.cancelSession(id),
+      log,
+    });
 
     await context.setActiveSessionId(null);
 
@@ -1388,11 +1404,15 @@ export class PlanningStrategy implements ExecutionStrategy {
     }
 
     const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-
-    const statusEvents = events.filter(e => e.type === 'status');
-    const lastStatusEvent = statusEvents[statusEvents.length - 1];
-    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+    const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+      eventsUrl,
+      sessionId,
+      timeoutMs: config.sessionTimeoutMs,
+      signal: context.abortSignal,
+      getSession: id => apiClient.getSession(id),
+      cancelSession: id => apiClient.cancelSession(id),
+      log: context.log,
+    });
 
     await context.setActiveSessionId(null);
 
@@ -1679,9 +1699,15 @@ export class PlanningStrategy implements ExecutionStrategy {
     }
 
     const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-    const statusEvents = events.filter(e => e.type === 'status');
-    const finalStatus = statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
+    const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+      eventsUrl,
+      sessionId,
+      timeoutMs: config.sessionTimeoutMs,
+      signal: context.abortSignal,
+      getSession: id => apiClient.getSession(id),
+      cancelSession: id => apiClient.cancelSession(id),
+      log,
+    });
 
     await context.setActiveSessionId(null);
     emit({

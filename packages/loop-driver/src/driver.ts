@@ -154,6 +154,7 @@ export class LoopDriver {
   private driverStatus: DriverStatus = 'idle';
   private isCancelled = false;
   private isPaused = false;
+  private cancellationController = new AbortController();
   private pauseResolve: (() => void) | null = null;
   private shutdownPromise: Promise<void> | null = null;
   private lastDecision: SupervisorDecision | null = null;
@@ -197,6 +198,7 @@ export class LoopDriver {
     this.driverStatus = 'running';
     this.isCancelled = false;
     this.isPaused = false;
+    this.cancellationController = new AbortController();
 
     // Create shutdown promise for stop() to wait on
     this.shutdownPromise = (async () => {
@@ -230,6 +232,7 @@ export class LoopDriver {
    */
   async cancel(): Promise<void> {
     this.isCancelled = true;
+    this.cancellationController.abort(new Error('Loop cancelled'));
 
     // Stop active session if any
     if (this.state.activeSessionId) {
@@ -713,6 +716,11 @@ export class LoopDriver {
       this.state.error = message;
       this.log(`Strategy execution error: ${message}`);
       await this.transitionTo('failed', `Strategy error: ${message}`);
+    } finally {
+      // Strategy implementations set this as soon as a child exists so cancel
+      // can find it. No strategy result or thrown path may leave that transient
+      // pointer looking live after execution has ended.
+      await context.setActiveSessionId(null);
     }
   }
 
@@ -834,10 +842,15 @@ export class LoopDriver {
       },
 
       setActiveSessionId: async (sessionId: string | null) => {
+        // Phase transitions replace `this.state` with a fresh persisted-state
+        // snapshot, so this context's captured object may be older. Update the
+        // captured strategy view, the driver's live cancellation view, and the
+        // state machine together.
+        state.activeSessionId = sessionId;
+        this.state.activeSessionId = sessionId;
         if (stateMachine) {
           await stateMachine.setActiveSessionId(sessionId);
-        } else {
-          state.activeSessionId = sessionId;
+          this.state = stateMachine.getState();
         }
         // Also update feedback manager
         if (feedbackManager) {
@@ -860,6 +873,8 @@ export class LoopDriver {
       },
 
       isCancelled: boundIsCancelled,
+
+      abortSignal: this.cancellationController.signal,
 
       // Pause checkpoint for cooperative pausing
       pauseCheckpoint: boundPauseCheckpoint,

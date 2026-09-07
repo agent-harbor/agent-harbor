@@ -108,7 +108,6 @@ function makeMockContext(): StrategyExecutionContext {
     model: 'opencode/grok-code',
     workingCopyMode: 'in_place',
     maxIterations: 10,
-    sessionTimeoutMs: 600000,
     parallelReviews: false,
     learnedContext: true,
     learnedContextMaxTokens: 10000,

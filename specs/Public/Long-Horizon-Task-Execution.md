@@ -2629,6 +2629,13 @@ performance_review = "haiku"
 idiom_review = "haiku"
 
 [loop_driver]
+# Agent sessions have no fixed wall-clock deadline by default. Implementation,
+# coordination, review, supervision, and synthesis wait for terminal lifecycle
+# state, explicit cancellation, or process/transport failure. The loop-driver
+# CLI and session-based `ah implement` modes accept an explicit positive
+# `--timeout <milliseconds>` operator deadline up to 2147483647; the unbounded case is represented
+# by the option being absent and schedules no timer.
+
 # Carry conventions, worked-example commits, and pitfalls forward across milestones via .ah/learned-context.md
 learned_context = true
 

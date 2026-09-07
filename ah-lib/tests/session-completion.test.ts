@@ -12,28 +12,58 @@ const trace: string[] = [];
 let durableStatus = 'completed';
 let streamEvents: Array<Record<string, unknown>> = [{ type: 'turn_complete', final: true }];
 let readCount = 0;
+let cancelCount = 0;
+let holdStreamOpen = false;
+let holdStatusReadOpen = false;
+let releaseHeldStream: (() => void) | undefined;
+let streamFailure: Error | undefined;
+let statusReadFailure: Error | undefined;
+let cancelFailure: Error | undefined;
 let activeLog: string | undefined;
 
 vi.mock('@agent-harbor/sdk', () => ({
   sdk: {
-    subscribeEvents: async function* () {
+    subscribeEvents: async function* (_sessionId: string, signal?: AbortSignal) {
       for (const event of streamEvents) {
         trace.push(`sse ${JSON.stringify(event)}`);
         if (activeLog) fs.appendFileSync(activeLog, `sse ${JSON.stringify(event)}\n`);
         yield event;
       }
+      if (streamFailure) throw streamFailure;
+      if (holdStreamOpen) {
+        await new Promise<void>((resolve, reject) => {
+          releaseHeldStream = resolve;
+          const rejectForAbort = () => reject(signal?.reason ?? new Error('aborted'));
+          if (signal?.aborted) rejectForAbort();
+          else signal?.addEventListener('abort', rejectForAbort, { once: true });
+        });
+      }
     },
-    readSession: async (sessionId: string) => {
+    readSession: async (sessionId: string, signal?: AbortSignal) => {
       readCount += 1;
       trace.push(`rest session=${sessionId} status=${durableStatus}`);
       if (activeLog)
         fs.appendFileSync(activeLog, `rest session=${sessionId} status=${durableStatus}\n`);
+      if (statusReadFailure) throw statusReadFailure;
+      if (holdStatusReadOpen && signal !== undefined) {
+        await new Promise<void>((_resolve, reject) => {
+          const rejectForAbort = () => reject(signal?.reason ?? new Error('aborted'));
+          if (signal?.aborted) rejectForAbort();
+          else signal?.addEventListener('abort', rejectForAbort, { once: true });
+        });
+      }
       return { status: durableStatus };
+    },
+    cancelSession: async () => {
+      cancelCount += 1;
+      if (cancelFailure) throw cancelFailure;
     },
   },
 }));
 
-const { SessionFailedError, waitForSession } = await import('../loops/utils.js');
+const { SessionFailedError, SessionTimeoutError, waitForSession } = await import(
+  '../loops/utils.js'
+);
 
 function uniqueLog(testName: string): string {
   const directory = path.resolve(process.cwd(), 'target/test-logs/ah-lib/session-completion');
@@ -70,7 +100,16 @@ afterEach(() => {
   durableStatus = 'completed';
   streamEvents = [{ type: 'turn_complete', final: true }];
   readCount = 0;
+  cancelCount = 0;
+  holdStreamOpen = false;
+  holdStatusReadOpen = false;
+  releaseHeldStream = undefined;
+  streamFailure = undefined;
+  statusReadFailure = undefined;
+  cancelFailure = undefined;
   activeLog = undefined;
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe('spawned-session completion', () => {
@@ -110,6 +149,173 @@ describe('spawned-session completion', () => {
       streamEvents = [{ type: 'status', status: 'stopped' }];
       await expect(waitForSession('session-4')).rejects.toMatchObject({ sessionId: 'session-4' });
       expect(readCount).toBe(0);
+    });
+  });
+
+  it('lets a quiet unbounded session cross the former deadline without a timer', async () => {
+    await withRetainedLog('unbounded-session-crosses-former-deadline', async () => {
+      vi.useFakeTimers();
+      streamEvents = [];
+      holdStreamOpen = true;
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+      const waiting = waitForSession('session-unbounded');
+
+      await vi.advanceTimersByTimeAsync(600_001);
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+      expect(cancelCount).toBe(0);
+
+      releaseHeldStream?.();
+      await waiting;
+      expect(readCount).toBe(1);
+    });
+  });
+
+  it('aborts the stream and cancels the session at an explicit deadline', async () => {
+    await withRetainedLog('explicit-session-timeout', async () => {
+      vi.useFakeTimers();
+      durableStatus = 'running';
+      streamEvents = [];
+      holdStreamOpen = true;
+      const waiting = waitForSession('session-timeout', 600_000);
+      const rejection = expect(waiting).rejects.toBeInstanceOf(SessionTimeoutError);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      await rejection;
+      expect(cancelCount).toBe(1);
+      expect(readCount).toBe(1);
+    });
+  });
+
+  it('lets durable completion win a race with an explicit deadline', async () => {
+    await withRetainedLog('durable-completion-wins-timeout-race', async () => {
+      vi.useFakeTimers();
+      streamEvents = [];
+      holdStreamOpen = true;
+      const waiting = waitForSession('session-timeout-race', 600_000);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+
+      await expect(waiting).resolves.toBeUndefined();
+      expect(readCount).toBe(1);
+      expect(cancelCount).toBe(0);
+    });
+  });
+
+  it('lets durable failure win a race with an explicit deadline', async () => {
+    await withRetainedLog('durable-failure-wins-timeout-race', async () => {
+      vi.useFakeTimers();
+      durableStatus = 'failed';
+      streamEvents = [];
+      holdStreamOpen = true;
+      const waiting = waitForSession('session-timeout-failure-race', 600_000);
+      const rejection = expect(waiting).rejects.toBeInstanceOf(SessionFailedError);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+
+      await rejection;
+      expect(readCount).toBe(1);
+      expect(cancelCount).toBe(0);
+    });
+  });
+
+  it('keeps an explicit deadline active during durable status reconciliation', async () => {
+    await withRetainedLog('explicit-timeout-during-status-reconciliation', async () => {
+      vi.useFakeTimers();
+      durableStatus = 'running';
+      streamEvents = [];
+      holdStatusReadOpen = true;
+      const waiting = waitForSession('session-status-timeout', 600_000);
+      const rejection = expect(waiting).rejects.toBeInstanceOf(SessionTimeoutError);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      await rejection;
+      expect(readCount).toBe(2);
+      expect(cancelCount).toBe(1);
+    });
+  });
+
+  it('reconciles transport failure against durable terminal status', async () => {
+    await withRetainedLog('transport-failure-terminal-race', async () => {
+      streamEvents = [];
+      streamFailure = new Error('SSE transport failed');
+
+      await expect(waitForSession('session-transport-race')).resolves.toBeUndefined();
+      expect(readCount).toBe(1);
+      expect(cancelCount).toBe(0);
+    });
+  });
+
+  it('preserves transport failure when durable status remains active', async () => {
+    await withRetainedLog('transport-failure-active-session', async () => {
+      durableStatus = 'running';
+      streamEvents = [];
+      streamFailure = new Error('SSE transport failed');
+
+      await expect(waitForSession('session-transport-active')).rejects.toBe(streamFailure);
+      expect(readCount).toBe(1);
+      expect(cancelCount).toBe(0);
+    });
+  });
+
+  it('does not let cancellation failure mask an explicit timeout', async () => {
+    await withRetainedLog('timeout-preserved-across-cancellation-failure', async () => {
+      vi.useFakeTimers();
+      durableStatus = 'running';
+      streamEvents = [];
+      holdStreamOpen = true;
+      cancelFailure = new Error('cancellation unavailable');
+      const waiting = waitForSession('session-timeout-cancellation-failure', 600_000);
+      const rejection = expect(waiting).rejects.toBeInstanceOf(SessionTimeoutError);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+
+      await rejection;
+      expect(readCount).toBe(1);
+      expect(cancelCount).toBe(1);
+    });
+  });
+
+  it('does not let REST failure mask an explicit timeout or trigger blind cancellation', async () => {
+    await withRetainedLog('timeout-preserved-across-rest-failure', async () => {
+      vi.useFakeTimers();
+      streamEvents = [];
+      holdStreamOpen = true;
+      statusReadFailure = new Error('REST unavailable');
+      const waiting = waitForSession('session-timeout-rest-failure', 600_000);
+      const rejection = expect(waiting).rejects.toBeInstanceOf(SessionTimeoutError);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+
+      await rejection;
+      expect(readCount).toBe(1);
+      expect(cancelCount).toBe(0);
+    });
+  });
+
+  it('does not let REST failure mask an event transport failure', async () => {
+    await withRetainedLog('transport-preserved-across-rest-failure', async () => {
+      streamEvents = [];
+      streamFailure = new Error('SSE transport failed');
+      statusReadFailure = new Error('REST unavailable');
+
+      await expect(waitForSession('session-transport-rest-failure')).rejects.toBe(streamFailure);
+      expect(readCount).toBe(1);
+      expect(cancelCount).toBe(0);
+    });
+  });
+
+  it('clears an explicit deadline when terminal completion wins the race', async () => {
+    await withRetainedLog('completion-clears-session-timeout', async () => {
+      vi.useFakeTimers();
+      streamEvents = [{ type: 'status', status: 'completed' }];
+      const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+
+      await waitForSession('session-completed-before-timeout', 600_000);
+
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+      expect(cancelCount).toBe(0);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(cancelCount).toBe(0);
     });
   });
 });

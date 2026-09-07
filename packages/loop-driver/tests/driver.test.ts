@@ -91,4 +91,35 @@ describe('LoopDriver dump persistence', () => {
     expect(state.activeSessionId).toBe('session-live');
     expect(state.sessionIds).toEqual(['session-live']);
   });
+
+  it('clears active session bookkeeping after a strategy throws', async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), 'loop-driver-workspace-'));
+    const dumpRoot = await mkdtemp(path.join(os.tmpdir(), 'loop-driver-dump-'));
+    tempRoots.push(workspace, dumpRoot);
+
+    const driver = new LoopDriver({
+      apiBaseUrl: 'http://127.0.0.1:9/api/v1',
+      workspace,
+      prompt: 'Run a planning campaign',
+      dumpDir: dumpRoot,
+      statusFilePath: path.join(workspace, 'missing.milestones.org'),
+      forceStrategy: 'PLANNING',
+      maxIterations: 1,
+    });
+    const internals = driver as unknown as {
+      init(): Promise<void>;
+      executeStrategy(decision: unknown): Promise<void>;
+      createStrategyContext(decision: unknown): {
+        setActiveSessionId(sessionId: string | null): Promise<void>;
+      };
+    };
+    const decision = { strategy: 'PLANNING', reasoning: 'exercise failure cleanup' };
+
+    await internals.init();
+    await internals.createStrategyContext(decision).setActiveSessionId('stale-session');
+    await internals.executeStrategy(decision);
+
+    expect(driver.getState().phase).toBe('failed');
+    expect(driver.getState().activeSessionId).toBeNull();
+  });
 });
