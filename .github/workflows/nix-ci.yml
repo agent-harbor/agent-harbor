@@ -11,7 +11,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
       distros:
@@ -146,6 +146,21 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+
+      - name: Verify ah-migrate reproducibility
+        if: matrix.system == 'x86_64-linux'
+        env:
+          AH_PLATFORM_DIR: ${{ github.workspace }}/platform
+        run: just test-ah-migrate-reproducibility
+
+      - name: Upload ah-migrate reproducibility log
+        if: always() && matrix.system == 'x86_64-linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ah-migrate-reproducibility-${{ matrix.system }}
+          path: test-logs/ah-migrate-reproducibility/*.log
+          if-no-files-found: error
+          retention-days: 30
 
       # Force Nix to use the authenticated checkout. The locked platform
       # archive is private and cannot be fetched by credential-free Nix.
