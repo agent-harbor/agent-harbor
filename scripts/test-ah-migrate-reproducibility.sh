@@ -83,17 +83,23 @@ run_test() {
     return 65
   fi
 
-  # A git+file input archives only the exact committed tree. Nix must normalize
-  # that tree to the same NAR hash as the private locked GitHub input; this
-  # keeps the CI check credential-free without changing the production drv.
+  # GitHub Actions checks out the authenticated private submodule at depth one.
+  # Nix refuses any shallow Git repository unless the input declares it, even
+  # when the requested rev is HEAD. A git+file input still archives only that
+  # exact committed tree, and the NAR comparison below proves the shallow local
+  # checkout is identical to the private locked GitHub input.
   platform_override=(
     --override-input platform
-    "git+file:${platform_dir}?rev=${platform_head}"
+    "git+file:${platform_dir}?rev=${platform_head}&shallow=1"
   )
   platform_override_metadata="$(
     command nix --extra-experimental-features 'nix-command flakes' \
       flake metadata --json . "${platform_override[@]}"
   )"
+  if [[ "$(jq -er '.locks.nodes.platform.locked.shallow' <<<"$platform_override_metadata")" != "true" ]]; then
+    printf 'local platform Git source was not declared shallow\n' >&2
+    return 1
+  fi
   if [[ "$(jq -er '.locks.nodes.platform.locked.narHash' <<<"$platform_override_metadata")" != "$platform_override_nar_hash" ]]; then
     printf 'local platform Git source does not match the locked NAR hash\n' >&2
     return 1
