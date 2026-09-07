@@ -6042,10 +6042,17 @@
       parent lineage. Artifact selection uses the dependency cache identity
       across source commits instead of binding Layer 3 to `HEAD`.
     - Clean checkout materialization selectively reapplies checkout attributes
-      in the superproject and recursive submodules. It uses NUL-delimited Git
-      plumbing and rewrites only files whose declared EOL attribute disagrees
-      with the worktree, preserving ordinary unchanged source mtimes needed for
-      incremental compilation.
+      in the superproject and recursive submodules. Its NUL-delimited parser
+      follows Git's `ls-files --eol` meanings: `none` is regular empty or
+      no-newline content, `-text` under `text=auto` is binary content for which
+      conversion is suppressed, and an empty EOL state requires index-mode
+      classification. It also preserves index CRLF/mixed endings when Git's
+      `text=auto` compatibility rule suppresses conversion, while forced-text
+      mixed worktrees are refreshed when checkout converts them to CRLF.
+      Symlinks and gitlinks are not rewritten, missing regular files and genuine
+      EOL mismatches are refreshed through literal paths, and malformed or
+      semantically unhandleable records fail closed. Unrelated source mtimes
+      remain unchanged for incremental compilation.
     - `plan_cloud_vm_build` has adapter phase-contract implementation, but no
       in-repository production caller currently consumes it. This is an
       implementation and live-proof gap, not completed cloud execution.
@@ -6082,13 +6089,27 @@
 
     - test_name: agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes
       description: Executes the production checkout refresh helper against a
-      real superproject and recursively nested submodules, restores CRLF bytes
-      required by attributes, and proves ordinary source mtimes are unchanged.
+      real superproject and recursively nested submodules; accepts exact
+      nine-byte mode-100644 no-newline blobs and genuine binary files, leaves
+      symlinks intact, restores missing and LF/CRLF-mismatched regular files
+      including a tab/newline pathname, and proves unrelated source mtimes are
+      unchanged.
       test_type: integration
       file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
       mocks: none
       status: passed
-      evidence: The fresh follow-up verifier's final focused M68 run on 2026-09-02 passed this regression as part of 24/24 selected tests with 0 failed and 0 ignored. The real-Git fixture recursively covered submodules, retained CRLF bytes, and used content checks in addition to timestamps so coarse filesystem timestamp resolution cannot hide an ordinary-file rewrite.
+      evidence: The fresh follow-up verifier's final focused M68 run on 2026-09-02 passed this regression as part of 24/24 selected tests with 0 failed and 0 ignored. The 2026-09-08 implementation run first executed the expanded regression against the old helper and reproduced its exit-2 rejection for `a-no-newline.txt` with `i/none w/none attr/text=auto eol=lf`. The independent 2026-09-08 verification repeated that old-helper exit-2 reproduction against real Git 2.53.0, corrected the candidate's rejection of clean `text=auto` CRLF/mixed index states, and then passed `just test-rust-single agent_harbor_starting_point_refresh`: 2 selected, 2 passed, 0 failed, 0 ignored. The real-Git fixture covers the superproject, direct submodule, and nested submodule and uses byte, mode, cleanliness, symlink, and timestamp assertions.
+
+    - test_name: agent_harbor_starting_point_refresh_fails_closed_on_invalid_git_plumbing
+      description: Executes the production checkout refresh helper with a Git
+      shim that returns malformed, unterminated, unmerged, and failed plumbing
+      results and proves the helper rejects ambiguous forced-text binary CRLF
+      conversion while preserving exact subprocess failure statuses.
+      test_type: integration regression
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      mocks: Git output only; the production shell helper is extracted and executed
+      status: passed
+      evidence: Independent verification on 2026-09-08 passed this regression and the real-Git recursive regression via `just test-rust-single agent_harbor_starting_point_refresh`, 2 selected and passed with 0 failed and 0 ignored. The owning `just test-rust-package ah-vm-recipe` gate selected 227 tests: 225 passed, 2 failed, and 0 skipped, so it is not represented as passing. Both failures abort during fixture setup when committing inside cloned submodules whose source-local Git author configuration is not inherited; they do not execute the changed shell helper. The previously timed-out Nix plus OCI archive test passed in 1657.74 seconds during this full gate. `just fmt-rust-check`, `just lint-rust`, changed-script `bash -n` and shfmt checks, `git diff --check`, and changed-file `prek run --files` for all three modified paths passed. Repository-wide `just lint-specs` remained non-green only for three unchanged trailing-space/final-newline errors in `third_party/winfsp-sys/README.md`; it reported no error for this plan.
 
     - test_name: production_dependency_context_evaluates_ci_devshell
       description: Materializes the actual production compact dependency context
@@ -6386,7 +6407,9 @@
       failure interval and confirms that QEMU created the configured IOThread;
       it does not isolate the IOThread as the cause because a prior baseline
       also completed a long run. Layer 4 stopped at the existing
-      checkout-attribute rejection, and no Layer-4 success or post-change
+      checkout-attribute rejection. The independently verified 2026-09-08 fix
+      corrects that rejection with real-Git recursive regression coverage, but
+      still awaits a production QEMU rerun; no Layer-4 success or post-change
       devcontainer timing is claimed.
 
 ** M69: Fail-Closed VM Image Inspection

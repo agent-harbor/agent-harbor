@@ -3078,13 +3078,17 @@ fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtim
                 log,
                 "executing real Git attribute and recursive-submodule fixture"
             )?;
-            agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes_impl();
+            agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes_impl(
+                log,
+            );
             Ok(())
         },
     );
 }
 
-fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes_impl() {
+fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes_impl(
+    log: &mut Vec<u8>,
+) {
     let repo = repo_root();
     let stage_script = repo
         .join("scripts")
@@ -3095,6 +3099,17 @@ fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtim
     let guest = temp.path().join("guest-agent-harbor");
     let direct_source = temp.path().join("direct-source");
     let nested_source = temp.path().join("nested-source");
+    let unusual_wrapper = ":(glob)odd*?\tname\nwrapper.cmd";
+    // Sort before the binary fixture so the unfixed helper reaches the exact
+    // i/none w/none regression before its independent binary misclassification.
+    let no_newline_file = "a-no-newline.txt";
+    let binary_file = "binary.dat";
+    let executable_wrapper = "executable.cmd";
+    let legacy_crlf_file = "legacy-crlf.txt";
+    let legacy_mixed_crlf_file = "legacy-mixed-crlf.txt";
+    let missing_wrapper = "missing.cmd";
+    let source_link = "ordinary-link";
+    let binary_contents = b"binary\0payload\r\nwith-lf\n";
 
     let seed = |path: &Path, label: &str| {
         fs::create_dir_all(path).expect("create checkout fixture");
@@ -3104,18 +3119,64 @@ fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtim
         );
         fs::write(
             path.join(".gitattributes"),
-            "* text=auto eol=lf\n*.cmd text eol=crlf\n",
+            "* text=auto eol=lf\n\
+             *.cmd text eol=crlf\n\
+             legacy-crlf.txt -text\n\
+             legacy-mixed-crlf.txt -text\n",
         )
         .expect("write gitattributes");
         fs::write(path.join("wrapper.cmd"), b"@echo off\r\nexit /b 0\r\n")
             .expect("write CRLF wrapper");
+        fs::write(
+            path.join(unusual_wrapper),
+            b"@echo unusual\r\nexit /b 0\r\n",
+        )
+        .expect("write unusual-path CRLF wrapper");
+        fs::write(
+            path.join(missing_wrapper),
+            b"@echo missing\r\nexit /b 0\r\n",
+        )
+        .expect("write CRLF wrapper that will be removed from the worktree");
+        fs::write(
+            path.join(executable_wrapper),
+            b"@echo executable\r\nexit /b 0\r\n",
+        )
+        .expect("write executable CRLF wrapper");
+        fs::set_permissions(
+            path.join(executable_wrapper),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("mark executable wrapper executable");
+        fs::write(path.join(no_newline_file), b"Test task").expect("write regular no-newline file");
+        fs::write(path.join(binary_file), binary_contents).expect("write binary file");
+        fs::write(path.join(legacy_crlf_file), b"legacy\r\ncrlf\r\n")
+            .expect("write legacy CRLF file");
+        fs::write(path.join(legacy_mixed_crlf_file), b"legacy\nmixed-crlf\r\n")
+            .expect("write legacy mixed-EOL file with requested CRLF checkout");
         fs::write(path.join("ordinary.rs"), b"pub fn unchanged() {}\n")
             .expect("write ordinary source");
+        std::os::unix::fs::symlink("ordinary.rs", path.join(source_link))
+            .expect("write tracked source symlink");
         run_command_for_test(
             &format!("git add {label}"),
             Command::new("git").arg("-C").arg(path).args(["add", "-A"]),
         );
         git_commit_all_for_test(path, &format!("seed {label}"));
+        fs::write(
+            path.join(".gitattributes"),
+            "* text=auto eol=lf\n\
+             *.cmd text eol=crlf\n\
+             legacy-mixed-crlf.txt text=auto eol=crlf\n",
+        )
+        .expect("enable automatic EOL handling without renormalizing legacy index blobs");
+        run_command_for_test(
+            &format!("git add final attributes {label}"),
+            Command::new("git").arg("-C").arg(path).args(["add", ".gitattributes"]),
+        );
+        git_commit_all_for_test(
+            path,
+            &format!("enable automatic EOL attributes for {label}"),
+        );
     };
 
     seed(&nested_source, "nested attribute fixture");
@@ -3159,33 +3220,204 @@ fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtim
         guest.join("direct"),
         guest.join("direct/nested"),
     ];
+    let gitlink_report = command_stdout_for_test(
+        "inspect direct submodule gitlink EOL state",
+        Command::new("git")
+            .arg("-C")
+            .arg(&guest)
+            .args(["ls-files", "--stage", "--eol", "--", "direct"]),
+    );
+    assert!(
+        gitlink_report.starts_with("160000 ")
+            && gitlink_report.contains(" 0\ti/      w/")
+            && gitlink_report.ends_with("\tdirect\n"),
+        "fixture must expose the recursive submodule root as a mode-160000 gitlink; report={gitlink_report:?}"
+    );
     for checkout in &checkouts {
         fs::write(checkout.join("wrapper.cmd"), b"@echo off\nexit /b 0\n")
             .expect("write normalized-but-attribute-mismatched wrapper");
-        let normalized_diff = Command::new("git")
-            .arg("-C")
-            .arg(checkout)
-            .args(["diff", "--quiet", "--", "wrapper.cmd"])
-            .output()
-            .expect("run git diff --quiet for LF wrapper");
+        fs::write(
+            checkout.join(unusual_wrapper),
+            b"@echo unusual\nexit /b 0\r\n",
+        )
+        .expect("write unusual-path mixed-EOL attribute-mismatched wrapper");
+        fs::write(
+            checkout.join(executable_wrapper),
+            b"@echo executable\nexit /b 0\n",
+        )
+        .expect("write executable LF attribute-mismatched wrapper");
+        fs::remove_file(checkout.join(missing_wrapper))
+            .expect("remove tracked wrapper from worktree");
+        for wrapper in ["wrapper.cmd", unusual_wrapper, executable_wrapper] {
+            let normalized_diff = Command::new("git")
+                .arg("-C")
+                .arg(checkout)
+                .arg("--literal-pathspecs")
+                .args(["diff", "--quiet", "--"])
+                .arg(wrapper)
+                .output()
+                .expect("run git diff --quiet for LF wrapper");
+            assert!(
+                normalized_diff.status.success(),
+                "fixture must be Git-clean despite the wrong checkout EOL for {wrapper:?} at {}",
+                checkout.display()
+            );
+        }
+        let unusual_eol_report = command_stdout_for_test(
+            "inspect literal unusual-path EOL state",
+            Command::new("git")
+                .arg("-C")
+                .arg(checkout)
+                .arg("--literal-pathspecs")
+                .args(["ls-files", "--eol", "-z", "--"])
+                .arg(unusual_wrapper),
+        );
         assert!(
-            normalized_diff.status.success(),
-            "fixture must be Git-clean despite the wrong checkout EOL at {}",
+            unusual_eol_report.contains("i/lf")
+                && unusual_eol_report.contains("w/mixed")
+                && unusual_eol_report.contains("attr/text eol=crlf")
+                && unusual_eol_report.ends_with(&format!("\t{unusual_wrapper}\0")),
+            "fixture must require CRLF checkout conversion for a literal tab/newline path in {}; report={unusual_eol_report:?}",
             checkout.display()
         );
+
+        let eol_report = command_stdout_for_test(
+            "inspect checkout EOL state matrix",
+            Command::new("git")
+                .arg("-C")
+                .arg(checkout)
+                .args(["ls-files", "--eol", "--"])
+                .args([
+                    no_newline_file,
+                    binary_file,
+                    source_link,
+                    missing_wrapper,
+                    legacy_crlf_file,
+                    legacy_mixed_crlf_file,
+                ]),
+        );
+        let source_link_stage = command_stdout_for_test(
+            "inspect symlink index mode",
+            Command::new("git").arg("-C").arg(checkout).args([
+                "ls-files",
+                "--stage",
+                "--",
+                source_link,
+            ]),
+        );
+        assert!(
+            source_link_stage.starts_with("120000 "),
+            "fixture must store the source link as mode 120000 in {}; stage={source_link_stage:?}",
+            checkout.display()
+        );
+        let executable_stage = command_stdout_for_test(
+            "inspect executable index mode",
+            Command::new("git").arg("-C").arg(checkout).args([
+                "ls-files",
+                "--stage",
+                "--",
+                executable_wrapper,
+            ]),
+        );
+        assert!(
+            executable_stage.starts_with("100755 "),
+            "fixture must store the executable wrapper as mode 100755 in {}; stage={executable_stage:?}",
+            checkout.display()
+        );
+        assert!(
+            eol_report.lines().any(|line| {
+                line.contains("i/none")
+                    && line.contains("w/none")
+                    && line.contains("attr/text=auto eol=lf")
+                    && line.ends_with(no_newline_file)
+            }),
+            "fixture must reproduce Git's regular no-newline state in {}; report={eol_report:?}",
+            checkout.display()
+        );
+        let no_newline_stage = command_stdout_for_test(
+            "inspect regular no-newline index mode",
+            Command::new("git").arg("-C").arg(checkout).args([
+                "ls-files",
+                "--stage",
+                "--",
+                no_newline_file,
+            ]),
+        );
+        assert!(
+            no_newline_stage.starts_with("100644 ")
+                && no_newline_stage.trim_end().ends_with(no_newline_file),
+            "fixture must store the nine-byte no-newline file as a regular mode-100644 blob in {}; stage={no_newline_stage:?}",
+            checkout.display()
+        );
+        assert!(
+            eol_report.lines().any(|line| {
+                line.contains("i/-text")
+                    && line.contains("w/-text")
+                    && line.contains("attr/text=auto eol=lf")
+                    && line.ends_with(binary_file)
+            }),
+            "fixture must expose Git's binary state in {}; report={eol_report:?}",
+            checkout.display()
+        );
+        assert!(
+            eol_report.lines().any(|line| {
+                line.contains("i/  ")
+                    && line.contains("w/  ")
+                    && line.contains("attr/text=auto eol=lf")
+                    && line.ends_with(source_link)
+            }),
+            "fixture must expose Git's non-regular symlink state in {}; report={eol_report:?}",
+            checkout.display()
+        );
+        assert!(
+            eol_report.lines().any(|line| {
+                line.contains("i/lf")
+                    && line.split_whitespace().any(|field| field == "w/")
+                    && line.contains("attr/text eol=crlf")
+                    && line.ends_with(missing_wrapper)
+            }),
+            "fixture must expose an absent regular worktree file in {}; report={eol_report:?}",
+            checkout.display()
+        );
+        for (legacy_file, index_and_worktree_eol, attribute) in [
+            (legacy_crlf_file, "crlf", "attr/text=auto eol=lf"),
+            (legacy_mixed_crlf_file, "mixed", "attr/text=auto eol=crlf"),
+        ] {
+            assert!(
+                eol_report.lines().any(|line| {
+                    line.contains(&format!("i/{index_and_worktree_eol}"))
+                        && line.contains(&format!("w/{index_and_worktree_eol}"))
+                        && line.contains(attribute)
+                        && line.ends_with(legacy_file)
+                }),
+                "fixture must expose Git's preserved text=auto index semantics for {legacy_file} in {}; report={eol_report:?}",
+                checkout.display()
+            );
+        }
     }
-    let source_mtimes = checkouts
+    let preserved_mtimes = checkouts
         .iter()
-        .map(|checkout| {
-            let source_path = checkout.join("ordinary.rs");
-            let historical_mtime =
-                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-            fs::File::open(&source_path)
-                .and_then(|file| file.set_modified(historical_mtime))
-                .expect("set deterministic historical ordinary source mtime");
-            fs::metadata(checkout.join("ordinary.rs"))
-                .and_then(|metadata| metadata.modified())
-                .expect("read ordinary source mtime")
+        .flat_map(|checkout| {
+            [
+                "ordinary.rs",
+                no_newline_file,
+                binary_file,
+                legacy_crlf_file,
+                legacy_mixed_crlf_file,
+            ]
+            .into_iter()
+            .map(move |preserved_file| {
+                let source_path = checkout.join(preserved_file);
+                let historical_mtime = std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_000_000_000);
+                fs::File::open(&source_path)
+                    .and_then(|file| file.set_modified(historical_mtime))
+                    .expect("set deterministic historical source mtime");
+                let mtime = fs::metadata(&source_path)
+                    .and_then(|metadata| metadata.modified())
+                    .expect("read historical source mtime");
+                (source_path, mtime)
+            })
         })
         .collect::<Vec<_>>();
 
@@ -3194,7 +3426,7 @@ fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtim
         .arg(
             r#"
 set -euo pipefail
-eval "$(sed -n '/^ah_starting_point_force_refresh_tracked_checkouts()/,/^}/p' "$1")"
+eval "$(awk '/^ah_starting_point_force_refresh_tracked_checkouts\(\)/ { emit = 1 } /^ah_starting_point_require_git_checkout\(\)/ { exit } emit' "$1")"
 cd "$2"
 ah_starting_point_force_refresh_tracked_checkouts
 "#,
@@ -3204,15 +3436,13 @@ ah_starting_point_force_refresh_tracked_checkouts
         .arg(&guest)
         .output()
         .expect("run tracked checkout refresh helper");
+    writeln!(log, "refresh_status={}", output.status).expect("write helper status to test log");
+    writeln!(log, "refresh_stdout:").expect("write helper stdout header to test log");
+    log.extend_from_slice(&output.stdout);
+    writeln!(log, "refresh_stderr:").expect("write helper stderr header to test log");
+    log.extend_from_slice(&output.stderr);
     if !output.status.success() {
-        let log = write_test_log(
-            "agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes",
-            &output,
-        );
-        panic!(
-            "tracked checkout refresh helper failed; full output written to {}",
-            log.display()
-        );
+        panic!("tracked checkout refresh helper failed");
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3220,22 +3450,200 @@ ah_starting_point_force_refresh_tracked_checkouts
         stderr.contains("refreshing mismatched attribute-dependent checkout files"),
         "refresh helper should log the selective checkout refresh; stderr={stderr}"
     );
-    for (checkout, original_mtime) in checkouts.iter().zip(source_mtimes) {
-        assert_eq!(
-            fs::read(checkout.join("wrapper.cmd")).expect("read refreshed wrapper"),
-            b"@echo off\r\nexit /b 0\r\n",
-            "selective refresh must restore eol=crlf bytes in {}",
+    for checkout in &checkouts {
+        let expected_files: [(&str, &[u8], &str); 8] = [
+            ("wrapper.cmd", b"@echo off\r\nexit /b 0\r\n", "CRLF wrapper"),
+            (
+                unusual_wrapper,
+                b"@echo unusual\r\nexit /b 0\r\n",
+                "literal unusual-path wrapper",
+            ),
+            (
+                executable_wrapper,
+                b"@echo executable\r\nexit /b 0\r\n",
+                "executable wrapper",
+            ),
+            (
+                missing_wrapper,
+                b"@echo missing\r\nexit /b 0\r\n",
+                "missing regular file",
+            ),
+            (no_newline_file, b"Test task", "nine-byte no-newline blob"),
+            (binary_file, binary_contents, "binary blob"),
+            (legacy_crlf_file, b"legacy\r\ncrlf\r\n", "legacy CRLF blob"),
+            (
+                legacy_mixed_crlf_file,
+                b"legacy\nmixed-crlf\r\n",
+                "legacy mixed-EOL blob",
+            ),
+        ];
+        for (path, expected, description) in expected_files {
+            assert_eq!(
+                fs::read(checkout.join(path)).expect("read selectively refreshed file"),
+                expected,
+                "selective refresh produced wrong bytes for {description} in {}",
+                checkout.display()
+            );
+        }
+        assert_ne!(
+            fs::metadata(checkout.join(executable_wrapper))
+                .expect("read executable wrapper metadata")
+                .permissions()
+                .mode()
+                & 0o111,
+            0,
+            "selective refresh must preserve the executable mode in {}",
             checkout.display()
         );
         assert_eq!(
-            fs::metadata(checkout.join("ordinary.rs"))
-                .and_then(|metadata| metadata.modified())
-                .expect("read ordinary source mtime after refresh"),
-            original_mtime,
-            "unchanged ordinary tracked source mtime was rewritten in {}",
+            fs::read_link(checkout.join(source_link)).expect("read tracked source symlink"),
+            Path::new("ordinary.rs"),
+            "non-regular symlinks must remain untouched in {}",
+            checkout.display()
+        );
+        let clean_status = command_stdout_for_test(
+            "inspect checkout status after selective refresh",
+            Command::new("git").arg("-C").arg(checkout).args(["status", "--short"]),
+        );
+        assert_eq!(
+            clean_status,
+            "",
+            "selective refresh must leave the checkout clean in {}",
             checkout.display()
         );
     }
+    for (source_path, original_mtime) in preserved_mtimes {
+        assert_eq!(
+            fs::metadata(&source_path)
+                .and_then(|metadata| metadata.modified())
+                .expect("read preserved source mtime after refresh"),
+            original_mtime,
+            "unchanged tracked source mtime was rewritten for {}",
+            source_path.display()
+        );
+    }
+}
+
+#[test]
+fn agent_harbor_starting_point_refresh_fails_closed_on_invalid_git_plumbing() {
+    run_logged_dependency_recipe_test(
+        "agent-harbor-starting-point-refresh-fails-closed-on-invalid-git-plumbing",
+        |log| {
+            let repo = repo_root();
+            let stage_script = repo
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh");
+            let temp = tempfile::tempdir()?;
+            let checkout = temp.path().join("checkout");
+            let bin_dir = temp.path().join("bin");
+            fs::create_dir_all(&checkout)?;
+            fs::create_dir_all(&bin_dir)?;
+            run_command_for_test(
+                "git init malformed-EOL fixture",
+                Command::new("git").arg("-C").arg(&checkout).arg("init"),
+            );
+            write_executable_script(
+                &bin_dir.join("git"),
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+command=""
+for arg in "$@"; do
+  case "$arg" in
+  ls-files | checkout-index) command="$arg" ;;
+  esac
+done
+case "$command:${AH_FAKE_GIT_SCENARIO:?}" in
+ls-files:unterminated)
+  printf '100644\t0\tnone\tnone\ttext=auto eol=lf\ttruncated.txt'
+  ;;
+ls-files:malformed)
+  printf '100644\t0\tmissing-fields\0'
+  ;;
+ls-files:unmerged)
+  printf '100644\t2\tlf\tlf\ttext eol=lf\tconflict.txt\0'
+  ;;
+ls-files:ls-files-error)
+  echo 'synthetic ls-files failure' >&2
+  exit 73
+  ;;
+ls-files:checkout-error)
+  printf '100644\t0\tlf\t\ttext eol=crlf\t:(glob)literal*.cmd\0'
+  ;;
+checkout-index:checkout-error)
+  echo 'synthetic checkout-index failure' >&2
+  exit 74
+  ;;
+ls-files:forced-binary-crlf)
+  printf '100644\t0\t-text\t-text\ttext eol=crlf\tforced.bin\0'
+  ;;
+*)
+  echo "unexpected fake git invocation for ${AH_FAKE_GIT_SCENARIO:-unset}: $*" >&2
+  exit 97
+  ;;
+esac
+"#,
+            );
+
+            for (scenario, expected_status, expected_diagnostic) in [
+                ("unterminated", 2, "unterminated git ls-files record"),
+                ("malformed", 2, "malformed git ls-files record"),
+                (
+                    "unmerged",
+                    2,
+                    "malformed or non-stage-zero regular index entry",
+                ),
+                ("ls-files-error", 73, "unable to inspect checkout EOL state"),
+                ("checkout-error", 74, "synthetic checkout-index failure"),
+                (
+                    "forced-binary-crlf",
+                    2,
+                    "cannot verify forced-text CRLF conversion for binary index entry",
+                ),
+            ] {
+                let output = Command::new("bash")
+                    .arg("-c")
+                    .arg(
+                        r#"
+set -euo pipefail
+eval "$(awk '/^ah_starting_point_force_refresh_tracked_checkouts\(\)/ { emit = 1 } /^ah_starting_point_require_git_checkout\(\)/ { exit } emit' "$1")"
+cd "$2"
+ah_starting_point_force_refresh_tracked_checkouts
+"#,
+                    )
+                    .arg("--")
+                    .arg(&stage_script)
+                    .arg(&checkout)
+                    .env("AH_FAKE_GIT_SCENARIO", scenario)
+                    .env(
+                        "PATH",
+                        format!(
+                            "{}:{}",
+                            bin_dir.display(),
+                            std::env::var("PATH").unwrap_or_default()
+                        ),
+                    )
+                    .output()?;
+                writeln!(log, "scenario={scenario} status={}", output.status)?;
+                writeln!(log, "stdout:")?;
+                log.extend_from_slice(&output.stdout);
+                writeln!(log, "stderr:")?;
+                log.extend_from_slice(&output.stderr);
+
+                anyhow::ensure!(
+                    output.status.code() == Some(expected_status),
+                    "{scenario} must fail closed with status {expected_status}, got {}",
+                    output.status
+                );
+                anyhow::ensure!(
+                    String::from_utf8_lossy(&output.stderr).contains(expected_diagnostic),
+                    "{scenario} must report diagnostic {expected_diagnostic:?}"
+                );
+            }
+            Ok(())
+        },
+    );
 }
 
 #[test]
