@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
+import tempfile
 from typing import Callable
 
 import yaml
@@ -107,8 +109,10 @@ def validate_script(text: str) -> None:
             'git -C "$platform_dir" rev-parse HEAD',
             '!= "$platform_head"',
             'git -C "$platform_dir" status --porcelain --untracked-files=normal',
-            '"git+file:${platform_dir}?rev=${platform_head}"',
+            '"git+file:${platform_dir}?rev=${platform_head}&shallow=1"',
             "flake metadata --json . \"${platform_override[@]}\"",
+            ".locks.nodes.platform.locked.shallow",
+            '!= "true"',
             ".locks.nodes.platform.locked.narHash",
             '!= "$platform_override_nar_hash"',
         ),
@@ -332,6 +336,122 @@ def git_output(*args: str) -> str:
     ).stdout.strip()
 
 
+def validate_shallow_checkout() -> None:
+    """Exercise Nix against the same depth-one Git shape used by Actions."""
+
+    with tempfile.TemporaryDirectory(prefix="ah-platform-shallow-contract-") as temp:
+        fixture = Path(temp) / "platform"
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "advice.detachedHead=false",
+                "clone",
+                "--quiet",
+                "--depth",
+                "1",
+                "--no-local",
+                f"file://{PLATFORM}",
+                str(fixture),
+            ],
+            cwd=ROOT,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        require(
+            git_output("-C", str(fixture), "rev-parse", "--is-shallow-repository")
+            == "true",
+            "shallow fixture: clone is not genuinely shallow",
+        )
+        require(
+            git_output("-C", str(fixture), "rev-parse", "HEAD") == PLATFORM_REV,
+            "shallow fixture: clone does not contain the reviewed platform revision",
+        )
+        require(
+            git_output(
+                "-C",
+                str(fixture),
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+            )
+            == "",
+            "shallow fixture: clone is dirty",
+        )
+
+        credential_free_env = os.environ.copy()
+        for name in (
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_PROFILE",
+            "ATTIC_TOKEN",
+            "CACHIX_AUTH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+        ):
+            credential_free_env.pop(name, None)
+
+        base_command = [
+            "nix",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "flake",
+            "metadata",
+            "--json",
+            ".",
+            "--override-input",
+            "platform",
+        ]
+        undeclared = subprocess.run(
+            [
+                *base_command,
+                f"git+file:{fixture}?rev={PLATFORM_REV}",
+            ],
+            cwd=ROOT,
+            check=False,
+            env=credential_free_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        require(
+            undeclared.returncode != 0
+            and "is a shallow Git repository" in undeclared.stderr
+            and "shallow repositories are only allowed" in undeclared.stderr,
+            "shallow fixture: undeclared input did not fail for shallow-repository policy",
+        )
+
+        declared = subprocess.run(
+            [
+                *base_command,
+                f"git+file:{fixture}?rev={PLATFORM_REV}&shallow=1",
+            ],
+            cwd=ROOT,
+            check=True,
+            env=credential_free_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        metadata = json.loads(declared.stdout)
+        locked = metadata["locks"]["nodes"]["platform"]["locked"]
+        require(
+            locked.get("shallow") is True,
+            "shallow fixture: normalized Nix input is not marked shallow",
+        )
+        require(
+            locked.get("rev") == PLATFORM_REV,
+            "shallow fixture: normalized Nix revision changed",
+        )
+        require(
+            locked.get("narHash") == PLATFORM_NAR,
+            "shallow fixture: normalized NAR differs from the reviewed input",
+        )
+
+
 def validate_source_identity() -> None:
     lock = json.loads(FLAKE_LOCK.read_text(encoding="utf-8"))
     platform_lock = lock["nodes"]["platform"]["locked"]
@@ -429,6 +549,26 @@ def validate_mutations(script: str, workflow: str, justfile: str) -> int:
             script,
             "status --porcelain --untracked-files=normal",
             "status --porcelain --untracked-files=no",
+        ),
+        "remove-shallow-declaration": replace_once(
+            script,
+            "&shallow=1",
+            "",
+        ),
+        "bypass-shallow-declaration": replace_once(
+            script,
+            "&shallow=1",
+            "&shallow=${AH_PLATFORM_SHALLOW:-1}",
+        ),
+        "wrong-shallow-value": replace_once(
+            script,
+            "&shallow=1",
+            "&shallow=0",
+        ),
+        "reorder-shallow-declaration": replace_once(
+            script,
+            '"git+file:${platform_dir}?rev=${platform_head}&shallow=1"',
+            '"git+file:${platform_dir}?shallow=1&rev=${platform_head}"',
         ),
         "weaken-platform-nar": replace_once(
             script,
@@ -529,6 +669,7 @@ def main() -> None:
     validate_workflow(workflow)
     validate_justfile(justfile)
     validate_source_identity()
+    validate_shallow_checkout()
     mutation_count = validate_mutations(script, workflow, justfile)
     print(f"validated production sources and rejected {mutation_count} hostile mutations")
 
