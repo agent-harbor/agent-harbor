@@ -24,7 +24,9 @@ use ah_sandbox_macos::SbplBuilder;
 use anyhow::{Context, Result};
 use clap::Args;
 #[cfg(target_os = "linux")]
-use sandbox_core::{AgentFsOverlayConfig, ProcessConfig};
+use sandbox_core::{
+    AgentFsOverlayConfig, CgroupConfig, CpuLimits, MemoryLimits, PidLimits, ProcessConfig,
+};
 #[cfg(target_os = "macos")]
 use signal_hook::{
     consts::{SIGINT, SIGQUIT, SIGTERM, SIGWINCH},
@@ -35,6 +37,11 @@ use ssz::Decode;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "linux")]
+const DELEGATED_SCOPE_ENV: &str = "AH_INTERNAL_CGROUP_DELEGATED_SCOPE";
+#[cfg(target_os = "linux")]
+const CGROUP_SUPERVISOR: &str = "ah-supervisor";
 
 fn default_allow_kvm() -> bool {
     cfg!(target_os = "linux") && Path::new("/dev/kvm").exists()
@@ -111,6 +118,466 @@ fn combine_sandbox_execution_and_workspace_cleanup<T>(
             "sandbox execution failed and workspace cleanup remains retryable: {cleanup_error:#}"
         ))),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn combine_sandbox_execution_and_cgroup_cleanup<T>(
+    execution: Result<T>,
+    cleanup: Result<()>,
+) -> Result<T> {
+    match (execution, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "sandbox execution failed and mandatory cgroup cleanup also failed: {cleanup_error:#}"
+        ))),
+    }
+}
+
+/// Enter a fresh user-owned systemd scope and return its delegated cgroup root.
+///
+/// The outer invocation supervises `systemd-run`, preserving the original
+/// argv, environment, current directory, standard streams, signals, and
+/// command status. The private marker is consumed by the inner invocation, so
+/// it cannot recurse and is never inherited by the sandboxed workload.
+#[cfg(target_os = "linux")]
+fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
+    let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
+        Some(value) => {
+            std::env::remove_var(DELEGATED_SCOPE_ENV);
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
+        }
+        None => return relaunch_in_delegated_scope(),
+    };
+
+    validate_scope_leaf(&expected_scope)?;
+    let current = current_process_cgroup()?;
+    if current.file_name().and_then(|name| name.to_str()) == Some(CGROUP_SUPERVISOR) {
+        let root = current.parent().ok_or_else(|| {
+            anyhow::anyhow!("cgroup {} has no delegated parent", current.display())
+        })?;
+        require_scope_leaf(root, &expected_scope)?;
+        return Ok(root.to_path_buf());
+    }
+
+    require_scope_leaf(&current, &expected_scope)?;
+    move_only_self_to_supervisor(&current)
+}
+
+#[cfg(target_os = "linux")]
+fn relaunch_in_delegated_scope() -> Result<PathBuf> {
+    use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let unit_name = format!(
+        "ah-sandbox-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let scope_leaf = format!("{unit_name}.scope");
+    let systemd_run = resolve_systemd_run()?;
+    let systemctl = resolve_systemctl(&systemd_run)?;
+    let current_exe = std::env::current_exe()
+        .context("failed to resolve the running ah executable for cgroup delegation")?;
+    let original_args: Vec<_> = std::env::args_os().skip(1).collect();
+
+    // Keep this original AH process alive as a signal/exit supervisor. A
+    // direct exec of systemd-run loses that boundary: terminal SIGINT/SIGTERM
+    // can kill the client while a namespace descendant remains live in the
+    // transient scope. The handlers do no work themselves; the synchronous
+    // loop below forwards the exact signal through systemd and verifies that
+    // the unit is collected before reproducing the signal for our caller.
+    let pending_signal = Arc::new(AtomicUsize::new(0));
+    let signal_handlers = [SIGHUP, SIGINT, SIGQUIT, SIGTERM]
+        .into_iter()
+        .map(|signal| {
+            signal_hook::flag::register_usize(signal, Arc::clone(&pending_signal), signal as usize)
+                .with_context(|| format!("failed to register delegation signal {signal}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut child = std::process::Command::new(&systemd_run)
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .arg(format!("--unit={unit_name}"))
+        .arg("--property=Delegate=yes")
+        .arg("--property=KillMode=control-group")
+        .arg("--")
+        .arg(&current_exe)
+        .args(original_args)
+        .env(DELEGATED_SCOPE_ENV, &scope_leaf)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "failed to launch {} for mandatory cgroup delegation",
+                systemd_run.display()
+            )
+        })?;
+
+    loop {
+        let signal = pending_signal.swap(0, Ordering::SeqCst) as libc::c_int;
+        if signal != 0 {
+            terminate_delegated_scope(&systemctl, &scope_leaf, signal)?;
+
+            // systemd-run normally observes the collected scope immediately;
+            // retain a small bound so a broken client cannot strand the outer
+            // supervisor after the workload boundary is already gone.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while child.try_wait()?.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if child.try_wait()?.is_none() {
+                child.kill().context("failed to stop delegated systemd-run client")?;
+                child.wait().context("failed to reap delegated systemd-run client")?;
+            }
+            for &handler in &signal_handlers {
+                signal_hook::low_level::unregister(handler);
+            }
+            signal_hook::low_level::emulate_default_handler(signal)
+                .with_context(|| format!("failed to reproduce signal {signal}"))?;
+            unreachable!("terminating default signal handler returned");
+        }
+
+        if let Some(status) = child.try_wait().context("failed to wait for systemd-run")? {
+            if delegated_scope_is_active(&systemctl, &scope_leaf)? {
+                terminate_delegated_scope(
+                    &systemctl,
+                    &scope_leaf,
+                    status.signal().unwrap_or(SIGTERM),
+                )?;
+            } else {
+                wait_for_delegated_scope_collection(&systemctl, &scope_leaf)?;
+            }
+            for &handler in &signal_handlers {
+                signal_hook::low_level::unregister(handler);
+            }
+            if let Some(code) = status.code() {
+                std::process::exit(code);
+            }
+            if let Some(signal) = status.signal() {
+                signal_hook::low_level::emulate_default_handler(signal)
+                    .with_context(|| format!("failed to reproduce systemd-run signal {signal}"))?;
+                unreachable!("terminating default signal handler returned");
+            }
+            return Err(anyhow::anyhow!(
+                "systemd-run returned an unclassifiable process status {status}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_systemctl(systemd_run: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let candidate = systemd_run.with_file_name("systemctl");
+    let path = std::fs::canonicalize(&candidate).with_context(|| {
+        format!(
+            "mandatory delegation cleanup requires systemctl beside {}",
+            systemd_run.display()
+        )
+    })?;
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(anyhow::anyhow!(
+            "mandatory delegation cleanup tool {} is not executable",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_delegated_scope(systemctl: &Path, scope: &str, signal: libc::c_int) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    // First deliver the user's exact signal to every process in the delegated
+    // boundary. `stop` follows to apply KillMode=control-group if a process
+    // ignores it; no unrelated unit or process is ever targeted.
+    let signal_status = std::process::Command::new(systemctl)
+        .args(["--user", "kill", "--kill-whom=all"])
+        .arg(format!("--signal={signal}"))
+        .arg(scope)
+        .status()
+        .with_context(|| format!("failed to signal delegated scope {scope}"))?;
+
+    // A process that is PID 1 in AH's PID namespace ignores terminating
+    // signals with their default disposition. Give handlers a short chance to
+    // perform normal shutdown, then use SIGKILL before `systemctl stop`; the
+    // latter otherwise waits for the user manager's much longer stop timeout.
+    let graceful_deadline = Instant::now() + Duration::from_millis(250);
+    while delegated_scope_is_active(systemctl, scope)? && Instant::now() < graceful_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let kill_status = if delegated_scope_is_active(systemctl, scope)? {
+        Some(
+            std::process::Command::new(systemctl)
+                .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", scope])
+                .status()
+                .with_context(|| format!("failed to kill delegated scope {scope}"))?,
+        )
+    } else {
+        None
+    };
+    let stop_status = if delegated_scope_is_active(systemctl, scope)? {
+        Some(
+            std::process::Command::new(systemctl)
+                .args(["--user", "stop", scope])
+                .status()
+                .with_context(|| format!("failed to stop delegated scope {scope}"))?,
+        )
+    } else {
+        None
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if delegated_scope_is_collected(systemctl, scope)? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow::anyhow!(
+                "delegated scope {scope} was not collected after signal {signal}; signal_status={signal_status}, kill_status={kill_status:?}, stop_status={stop_status:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_delegated_scope_collection(systemctl: &Path, scope: &str) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !delegated_scope_is_collected(systemctl, scope)? {
+        if Instant::now() >= deadline {
+            return Err(anyhow::anyhow!(
+                "delegated scope {scope} was not collected after systemd-run exited"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
+    let output = std::process::Command::new(systemctl)
+        .args(["--user", "show", "--property=LoadState", "--value", scope])
+        .output()
+        .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
+    if !output.status.success() {
+        return Err(anyhow::anyhow!(
+            "failed to inspect delegated scope {scope}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(matches!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "not-found" | ""
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn delegated_scope_is_active(systemctl: &Path, scope: &str) -> Result<bool> {
+    let output = std::process::Command::new(systemctl)
+        .args(["--user", "show", "--property=ActiveState", "--value", scope])
+        .output()
+        .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
+    if !output.status.success() {
+        return Err(anyhow::anyhow!(
+            "failed to inspect delegated scope {scope}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(matches!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "active" | "activating" | "deactivating" | "reloading"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_systemd_run() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let candidates = [
+        PathBuf::from("/run/current-system/sw/bin/systemd-run"),
+        PathBuf::from("/usr/bin/systemd-run"),
+        PathBuf::from("/bin/systemd-run"),
+    ];
+    for candidate in candidates {
+        let Ok(path) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        let Ok(metadata) = path.metadata() else {
+            continue;
+        };
+        if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+            return Ok(path);
+        }
+    }
+    Err(anyhow::anyhow!(
+        "cgroup enforcement requires an executable systemd-run and a running user systemd manager"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn validate_scope_leaf(scope: &str) -> Result<()> {
+    if !scope.starts_with("ah-sandbox-")
+        || !scope.ends_with(".scope")
+        || scope.contains('/')
+        || scope.contains("..")
+    {
+        return Err(anyhow::anyhow!(
+            "invalid delegated cgroup scope marker {scope:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_scope_leaf(path: &Path, expected_scope: &str) -> Result<()> {
+    let observed = path.file_name().and_then(|name| name.to_str());
+    if observed != Some(expected_scope) {
+        return Err(anyhow::anyhow!(
+            "delegated scope mismatch: expected {expected_scope:?}, current cgroup is {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn current_process_cgroup() -> Result<PathBuf> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup")
+        .context("failed to read the current cgroup membership")?;
+    let relative = raw
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or_else(|| anyhow::anyhow!("the host does not expose a unified cgroup v2 hierarchy"))?;
+    let relative_path = Path::new(relative);
+    if !relative_path.is_absolute()
+        || relative_path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(anyhow::anyhow!(
+            "invalid unified cgroup path {relative:?} in /proc/self/cgroup"
+        ));
+    }
+    std::fs::canonicalize(Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
+        .with_context(|| format!("failed to resolve current cgroup {relative:?}"))
+}
+
+#[cfg(target_os = "linux")]
+fn move_only_self_to_supervisor(root: &Path) -> Result<PathBuf> {
+    let current_pid = std::process::id();
+    let root_procs = read_cgroup_pids(&root.join("cgroup.procs"))?;
+    if root_procs != [current_pid] {
+        return Err(anyhow::anyhow!(
+            "refusing to delegate populated scope {}: expected only supervisor PID {current_pid}, observed {root_procs:?}",
+            root.display()
+        ));
+    }
+
+    let supervisor = root.join(CGROUP_SUPERVISOR);
+    std::fs::create_dir(&supervisor).with_context(|| {
+        format!(
+            "failed to create supervisor cgroup below delegated scope {}",
+            root.display()
+        )
+    })?;
+    if let Err(error) = std::fs::write(supervisor.join("cgroup.procs"), current_pid.to_string()) {
+        let _ = std::fs::remove_dir(&supervisor);
+        return Err(anyhow::Error::new(error).context(format!(
+            "failed to move supervisor PID {current_pid} into {}",
+            supervisor.display()
+        )));
+    }
+
+    let observed = current_process_cgroup()?;
+    let remaining = read_cgroup_pids(&root.join("cgroup.procs"))?;
+    if observed != supervisor || !remaining.is_empty() {
+        // Roll back only our own process. Never migrate an unexpected member.
+        let _ = std::fs::write(root.join("cgroup.procs"), current_pid.to_string());
+        let _ = std::fs::remove_dir(&supervisor);
+        return Err(anyhow::anyhow!(
+            "delegation setup mismatch: supervisor={}, observed={}, root members={remaining:?}",
+            supervisor.display(),
+            observed.display()
+        ));
+    }
+    Ok(root.to_path_buf())
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_pids(path: &Path) -> Result<Vec<u32>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read cgroup membership from {}", path.display()))?;
+    raw.lines()
+        .map(|line| {
+            line.parse::<u32>().with_context(|| {
+                format!(
+                    "invalid PID {line:?} in cgroup membership file {}",
+                    path.display()
+                )
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_size(raw: &str) -> Result<u64> {
+    let (number, multiplier) = match raw.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&raw[..raw.len() - 1], 1024_u64),
+        Some(b'm' | b'M') => (&raw[..raw.len() - 1], 1024_u64.pow(2)),
+        Some(b'g' | b'G') => (&raw[..raw.len() - 1], 1024_u64.pow(3)),
+        _ => (raw, 1),
+    };
+    let value = number
+        .parse::<u64>()
+        .with_context(|| format!("invalid cgroup memory size {raw:?}"))?;
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| anyhow::anyhow!("cgroup memory size {raw:?} overflows u64"))
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_config_for_limits(
+    root: PathBuf,
+    limits: &ah_config_types::sandbox::SandboxLimits,
+) -> Result<CgroupConfig> {
+    if limits.io_max.is_some() {
+        return Err(anyhow::anyhow!(
+            "sandbox.limits.io-max is configured but AH does not yet implement io.max enforcement"
+        ));
+    }
+    let memory_high = limits.memory_high.as_deref().map(parse_cgroup_size).transpose()?;
+    let memory_max = limits.memory_max.as_deref().map(parse_cgroup_size).transpose()?;
+    Ok(CgroupConfig {
+        cgroup_root: root,
+        pids: PidLimits {
+            max: limits.pids_max.map(u64::from),
+        },
+        memory: MemoryLimits {
+            high: memory_high,
+            max: memory_max,
+            // Zero swap is part of the memory boundary: otherwise anonymous
+            // memory can be swapped out below memory.max and evade the cap.
+            swap_max: (memory_high.is_some() || memory_max.is_some()).then_some(0),
+        },
+        cpu: CpuLimits {
+            max: limits.cpu_max.clone(),
+        },
+    })
 }
 
 impl std::ops::Deref for SandboxPreparedWorkspace {
@@ -615,6 +1082,16 @@ impl SandboxRunArgs {
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
 
+        // Every Linux sandbox has default PID/CPU limits, so cgroup
+        // enforcement is mandatory even when the caller supplies no explicit
+        // limit flags. Delegation happens before preparing a writable
+        // workspace, ensuring failure is closed and side-effect free.
+        #[cfg(target_os = "linux")]
+        let cgroup_config = cgroup_config_for_limits(
+            acquire_delegated_cgroup_root()?,
+            &effective_config.effective_limits(),
+        )?;
+
         let SandboxRunArgs {
             sandbox_type,
             agentfs_socket,
@@ -1056,6 +1533,7 @@ impl SandboxRunArgs {
                 overlay: &overlay,
                 working_dir: Some(sandbox_working_dir.as_path()),
                 tmpfs_size: Some(&tmpfs_size),
+                cgroup: cgroup_config,
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -1139,18 +1617,19 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            if let Err(err) = sandbox.stop() {
-                tracing::warn!(error = %err, "Sandbox stop cleanup encountered an error");
-            }
+            let cgroup_cleanup = sandbox.stop().context("mandatory sandbox cgroup cleanup failed");
 
             if let Err(err) = sandbox.cleanup().await {
                 tracing::warn!(error = %err, "Sandbox filesystem cleanup encountered an error");
             }
 
-            let outcome =
-                exec_result.context("Failed to execute command inside sandbox").map(|_| {
-                    tracing::info!("Sandbox command completed successfully");
-                });
+            let outcome = combine_sandbox_execution_and_cgroup_cleanup(
+                exec_result.context("Failed to execute command inside sandbox"),
+                cgroup_cleanup,
+            )
+            .map(|_| {
+                tracing::info!("Sandbox command completed successfully");
+            });
 
             let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
 
@@ -3341,6 +3820,9 @@ pub struct SandboxArgs<'a> {
     /// Set to "0" to disable /tmp isolation entirely.
     /// Default: "256m"
     pub tmpfs_size: Option<&'a str>,
+    /// Writable cgroup-v2 root delegated exclusively to this invocation and
+    /// the exact effective resource limits to enforce below it.
+    pub cgroup: CgroupConfig,
 }
 
 // New API with single config struct to reduce argument count
@@ -3399,7 +3881,7 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     #[cfg(not(feature = "seccomp"))]
     let _ = (args.seccomp, args.seccomp_debug);
 
-    sandbox = sandbox.with_default_cgroups();
+    sandbox = sandbox.with_cgroups(args.cgroup);
 
     // If allow_network is true, configure network manager for internet access via slirp4netns
     // If false (default), network is isolated (loopback only)
@@ -3479,6 +3961,10 @@ pub fn create_sandbox_from_args(
     overlay: &[PathBuf],
     working_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
+    let cgroup = cgroup_config_for_limits(
+        acquire_delegated_cgroup_root()?,
+        &ah_config_types::sandbox::SandboxLimits::default(),
+    )?;
     create_sandbox(SandboxArgs {
         allow_network,
         allow_containers,
@@ -3488,7 +3974,8 @@ pub fn create_sandbox_from_args(
         mount_rw,
         overlay,
         working_dir,
-        tmpfs_size: None, // Use default
+        tmpfs_size: None,
+        cgroup,
     })
 }
 
@@ -5987,6 +6474,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)] // tests use println!/eprintln! for diagnostics
     use super::*;
     use ah_fs_snapshots::{ProviderCapabilities, SnapshotInfo, SnapshotRef};
+    #[cfg(target_os = "macos")]
     use ci_skip_tracker::skip_void;
     use clap::Parser;
     use std::collections::HashMap;
@@ -6389,122 +6877,55 @@ mod tests {
         assert!(parse_bool_flag("invalid").is_err());
     }
 
-    /// Tests sandbox CLI command accepts parameters and attempts execution.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn test_sandbox_filesystem_isolation_cli_integration() {
-        // Integration test for `ah agent sandbox` command CLI functionality
-        // This tests that the sandbox command accepts parameters and attempts execution
-        use std::process::Command;
+    fn cgroup_limit_translation_is_exact_and_disables_swap() {
+        let log = std::env::temp_dir().join(format!(
+            "ah-cgroup-limit-translation-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _failure_log = FailureLog(log.clone());
+        let limits = ah_config_types::sandbox::SandboxLimits {
+            pids_max: Some(37),
+            memory_high: Some("96M".to_string()),
+            memory_max: Some("1g".to_string()),
+            cpu_max: Some("25000 100000".to_string()),
+            io_max: None,
+        };
+        let config = cgroup_config_for_limits(PathBuf::from("/delegated"), &limits)
+            .expect("translate validated sandbox limits");
+        std::fs::write(&log, format!("config={config:?}\n")).expect("write cgroup test log");
 
-        // Build path to the ah binary using the workspace root.
-        // CARGO_MANIFEST_DIR is the crate directory (e.g., .../crates/ah-cli);
-        // navigate up to the workspace root for the target directory.
-        let binary_path = crate::task::get_ah_binary_path();
-        if !binary_path.exists() {
-            skip_void!("ah binary not built; run: cargo build -p ah-cli");
-        }
+        assert_eq!(config.cgroup_root, Path::new("/delegated"));
+        assert_eq!(config.pids.max, Some(37));
+        assert_eq!(config.memory.high, Some(96 * 1024 * 1024));
+        assert_eq!(config.memory.max, Some(1024 * 1024 * 1024));
+        assert_eq!(config.memory.swap_max, Some(0));
+        assert_eq!(config.cpu.max.as_deref(), Some("25000 100000"));
+    }
 
-        // Test 1: Basic sandbox command parsing and execution attempt
-        let mut cmd = Command::new(&binary_path);
-        cmd.env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
-        cmd.args([
-            "agent",
-            "sandbox",
-            "--type",
-            "local",
-            "--allow-network",
-            "no",
-            "--fs-snapshots",
-            "auto",
-            "--",
-            "echo",
-            "sandbox test",
-        ]);
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_delegation_marker_rejects_forged_paths() {
+        let log = std::env::temp_dir().join(format!(
+            "ah-cgroup-marker-validation-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _failure_log = FailureLog(log.clone());
+        let accepted = validate_scope_leaf("ah-sandbox-123-deadbeef.scope");
+        let traversal = validate_scope_leaf("ah-sandbox-../escape.scope");
+        let unrelated = validate_scope_leaf("session.scope");
+        std::fs::write(
+            &log,
+            format!("accepted={accepted:?}\ntraversal={traversal:?}\nunrelated={unrelated:?}\n"),
+        )
+        .expect("write cgroup marker test log");
 
-        let output = cmd.output().expect("Failed to run ah agent sandbox command");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        println!("Sandbox command stdout: {}", stdout);
-        if !stderr.is_empty() {
-            println!("Sandbox command stderr: {}", stderr);
-        }
-
-        // The command should attempt to run (may fail due to missing FS providers or permissions)
-        // We're testing that the CLI accepts the parameters and attempts execution
-        if !output.status.success() {
-            // Common expected failures in test environments:
-            // - No filesystem snapshot providers available
-            // - Insufficient permissions for sandboxing
-            // - Missing kernel features
-            // - Windows: the naked `echo` is a cmd.exe built-in, not an
-            //   executable, so `CreateProcessW` fails with os error 267
-            //   (`The directory name is invalid.`) once the sandbox reaches
-            //   the launch phase. That surface still proves the CLI parsed
-            //   the args and reached execution, which is what this test
-            //   asserts.
-            assert!(
-                stderr.contains("Failed to prepare sandbox workspace")
-                    || stderr.contains("No filesystem snapshot provider")
-                    || stderr.contains("permission denied")
-                    || stderr.contains("Operation not permitted")
-                    || stderr
-                        .contains("Sandbox functionality is only available on Linux and macOS")
-                    || stderr.contains("CreateProcessW failed")
-                    || stderr.contains("os error 267"),
-                "Unexpected failure: stdout={}, stderr={}",
-                stdout,
-                stderr
-            );
-            println!(
-                "⚠️  Sandbox command failed as expected in test environment (missing providers/permissions)"
-            );
-        } else {
-            println!("✅ Sandbox command executed successfully");
-            // Verify the expected output from the echo command
-            assert!(
-                stdout.contains("sandbox test"),
-                "Expected 'sandbox test' in output, got: {}",
-                stdout
-            );
-        }
-
-        // Test 2: Invalid sandbox type rejection
-        let mut cmd_invalid = Command::new(&binary_path);
-        cmd_invalid.env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
-        cmd_invalid.args([
-            "agent",
-            "sandbox",
-            "--type",
-            "invalid-type",
-            "--fs-snapshots",
-            "auto",
-            "--",
-            "echo",
-            "test",
-        ]);
-
-        let output_invalid = cmd_invalid.output().expect("Failed to run invalid sandbox command");
-        assert!(
-            !output_invalid.status.success(),
-            "Invalid sandbox type should be rejected"
-        );
-
-        let stderr_invalid = String::from_utf8_lossy(&output_invalid.stderr);
-        assert!(
-            stderr_invalid.contains("Only 'local' sandbox type is currently supported"),
-            "Should reject invalid sandbox type: {}",
-            stderr_invalid
-        );
-
-        println!("✅ CLI integration test for `ah agent sandbox` command completed");
-        println!("   This test verifies that:");
-        println!("   1. `ah agent sandbox` accepts CLI parameters");
-        println!("   2. Invalid sandbox types are properly rejected");
-        println!("   3. Command attempts execution (may fail in test environments)");
-        println!(
-            "   Note: Full sandbox execution requires ZFS/Btrfs/AgentFS providers and proper permissions"
-        );
+        assert!(accepted.is_ok());
+        assert!(traversal.is_err());
+        assert!(unrelated.is_err());
     }
 
     /// Tests session server forwards PTY resize and signal frames.

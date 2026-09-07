@@ -482,7 +482,7 @@ amp-poc-backend = { path = "./crates/amp-poc-backend" }
 anti-halting-v1-acceptance = { path = "./tests/anti-halting-v1-acceptance" }
 ask-expert-integration = { path = "./tests/e2e-tests/ask-expert-integration" }
 browser-credentials-migration = { path = "./crates/browser-credentials-migration" }
-cgroup-enforcement = { path = "./tests/cgroup-enforcement" }
+cgroup-enforcement = { package = "cgroup-enforcement-tests", path = "./tests/cgroup-enforcement" }
 cloud-automation-core = { path = "./crates/cloud-automation-core" }
 cloud-providers = { path = "./crates/cloud-providers" }
 config-core = { path = "./crates/config-core" }

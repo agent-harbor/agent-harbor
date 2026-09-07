@@ -128,6 +128,7 @@ CARGO_BUILD_AH_COMMAND_TRACE_E2E := "-p ah-command-trace-e2e-tests"
 # command-trace helpers above.
 CARGO_BUILD_PARITY_BINARIES := "-p ah-followerd -p ah-fleetctl -p ah-access-pointd"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
+CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM := if os() == "linux" { CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS } else { "" }
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
 CARGO_BUILD_MOCK_TUI_DASHBOARD := "-p mock-tui-dashboard"
 CARGO_BUILD_MOCK_SESSION_VIEWER := "-p mock-session-viewer"
@@ -180,7 +181,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_AH_CLI + " " + \
-  CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
+  CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_MOCK_TUI_DASHBOARD + " " + \
   CARGO_BUILD_MOCK_SESSION_VIEWER + " " + \
@@ -222,7 +223,9 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
 # Unix-only, that code is already behind `#[cfg(unix)]` with `#[cfg(not(unix))]`
 # stubs, and its 31 unit tests exercise only the platform-agnostic layout,
 # tab, render, and vt100 terminal-state logic.
-RUST_TEST_EXCLUDES_WINDOWS := "--exclude unified-e2e"
+RUST_TEST_EXCLUDES_WINDOWS := \
+  "--exclude unified-e2e " + \
+  "--exclude cgroup-enforcement-tests"
 
 # macOS FUSE package exclusions
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
@@ -234,7 +237,8 @@ RUST_TEST_EXCLUDES_WINDOWS := "--exclude unified-e2e"
 RUST_TEST_EXCLUDES_MACOS := \
   "--exclude agentfs-fuse " + \
   "--exclude agentfs-fuse-host " + \
-  "--exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
+  "--exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots " + \
+  "--exclude cgroup-enforcement-tests"
 
 # Linux FUSE package exclusions
 # agentfs-fuse-host must be excluded to prevent nextest from recompiling it without
@@ -2243,8 +2247,11 @@ build-sbx-helper:
 build-ah-macos-launcher:
     cargo build --bin ah-macos-launcher
 
-# Build all test binaries needed for cgroup enforcement tests
-build-cgroup-tests: build-sbx-helper build-cgroup-test-binaries
+# Build the real production CLI plus the bounded pressure/evidence binaries.
+# The cgroup E2E must never substitute sbx-helper for `ah agent sandbox`.
+build-cgroup-tests:
+    cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
+    cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}} --bins
 
 # Build all test binaries needed for overlay enforcement tests
 build-overlay-tests: build-sbx-helper build-overlay-test-binaries
@@ -2745,10 +2752,21 @@ test-mux-zellij:
 test-mux-wezterm-wayland:
     ./scripts/wayland-run-test.sh cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture gui::test_wezterm
 
-# Run cgroup tests with E2E enforcement verification
-test-cgroups:
+# Run bounded helper/teardown regressions serially without a workspace prebuild.
+test-cgroup-safety:
+    just test-rust-package-focused cgroup-enforcement-tests \
+      --lib --test safety_regressions
+
+# Build only the owning helpers, then run the single delegated cgroup E2E.
+test-cgroup-enforcement-e2e:
     just build-cgroup-tests
-    cargo test -p sandbox-integration-tests --verbose
+    just test-rust-package-focused cgroup-enforcement-tests \
+      --test enforcement_e2e
+
+# Run cgroup safety proof before the resource-pressure E2E.
+test-cgroups:
+    just test-cgroup-safety
+    just test-cgroup-enforcement-e2e
 
 # Install Script Generation
 # ==========================

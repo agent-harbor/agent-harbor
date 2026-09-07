@@ -5894,6 +5894,9 @@ dependencies = [
 name = "cgroup-enforcement-tests"
 version = "0.4.0"
 dependencies = [
+ "libc",
+ "signal-hook",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
@@ -15539,6 +15542,7 @@ dependencies = [
 name = "sandbox-cgroups"
 version = "0.4.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -15604,6 +15608,7 @@ dependencies = [
  "ah-sandbox-macos",
  "ah-snapshot-service",
  "anyhow",
+ "cgroup-enforcement-tests",
  "sandbox-core",
  "sandbox-fs",
  "tempfile",
