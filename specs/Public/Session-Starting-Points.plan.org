@@ -6384,6 +6384,83 @@
       a production `plan_cloud_vm_build` consumer, concrete live cloud adapter
       proof, and post-change VM/devcontainer timing and size evidence are still
       outstanding.
+    - A subsequent production
+      `ah vm starting-point --from-recipe .ah/vm-recipe-linux.toml
+      --orchestrator qemu --backend qemu --clean --json` run completed the cold
+      Layer-3 and Layer-4 Cargo warmups, then failed in the Linux finalizer. The
+      finalizer mistook the dependency-first carrier's intentional equal
+      guest-local source and build roots for a host-mounted in-place workspace,
+      even though the recipe declares no Layer-4 host share.
+    - The independently verified fix makes that exception positive and
+      fail-closed. Carrier planning reserves the versioned checkout-marker path
+      from committed and indexed project content. Materialization copies the
+      provider's frozen source identity into a private temporary beside the
+      destination and uses `mv -fT` for atomic, no-follow replacement. A stale
+      regular file or symlink is replaced without changing its target; a
+      directory collision fails before tracked checkout content is changed and
+      is never traversed recursively.
+    - Both provider-delivered finalizers accept directly or canonically equal
+      roots only when dependency priming, the recipe's frozen-checkout
+      declaration, an exact two-line regular marker, current-user ownership,
+      mode 0600, size, and link count all agree, and trusted `findmnt` inspection
+      identifies `/` as the checkout's containing mount while the checkout is
+      not `/` itself. Any non-root mount ancestor is rejected, including a bind
+      boundary whose source and target share a device ID; unavailable boundary
+      tooling fails closed. Accepted primed finalizers verify the materialized
+      checkout directly and never clone, fetch, or reset the root or platform
+      Git state. This validation remains duplicated inside the two
+      provider-controlled actions because moving it into project-common would
+      source checkout-controlled code first. Stage-state repeats the boundary
+      check so a cached success cannot bypass it.
+    - The marker identity is deliberately cache identity, not an authentication
+      token: no second dynamic value visible at this stage is independently
+      more trusted than the provider marker. Isolation instead requires the
+      provider recipe flag, reserved provider publication, and mount-table check
+      together. Both devcontainer recipes set
+      `AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=0` because Layer 4 has no source
+      share and the frozen carrier is already at the destination; the primed
+      finalizer does not call the movable embedded-context checkout helper.
+    - Logged executable regressions passed for atomic collision publication,
+      committed/indexed marker reservation, direct and canonical aliases,
+      marker owner/mode/shape/link validation, guest-root acceptance, nested
+      bind and tmpfs rejection (including the same-device bind case), exact
+      staged and unstaged root/platform Git-state preservation, clean and dirty
+      starting-point marker survival, and stage-state cache invalidation. The
+      complete `just test-rust-package ah-vm-recipe` gate passed 237/237 tests
+      with 0 skipped in 1781.220 seconds; its OCI archive budget test took
+      1643.23 seconds. This is automated contract evidence only: the production
+      QEMU command and a live devcontainer materialization have not been rerun
+      with this fix, so no Layer-4 completion or timing claim is added.
+    - Final gates passed `just lint-rust`, `just fmt-rust-check`, changed-script
+      `bash -n` and shfmt, focused Taplo lint and format checks,
+      `git diff --check`, the focused milestone linter, and every applicable
+      changed-file `prek` hook. The repository-wide `just lint-specs` command
+      reached the Session Starting Points Markdown with no error but exited on
+      three unrelated pre-existing whitespace/newline defects in
+      `third_party/winfsp-sys/README.md`; that unrelated file was not changed.
+    - A fresh acceptance pass did not reuse the earlier 237-test package run as
+      evidence. It found that exported Bash functions could still replace
+      builtins and could cross the boundary again through a descendant Bash
+      executable. The three provider actions now start privileged Bash, remove
+      Bash startup and exported-function variables through a fixed provider
+      `env`, and re-exec without startup files before resolving security-relevant
+      tools from fixed provider paths. Stage identity and cache publication now
+      use those fixed executables and validate malformed Git, hash, ownership,
+      mode, type, size, and link-count results fail-closed. An executable
+      regression keeps the deliberately duplicated sanitizer byte-identical in
+      both finalizers and stage-state; additional regressions exercise hostile
+      functions and startup files, malformed provider-tool output, hard-link
+      marker collisions, and exact and descendant reserved-path collisions.
+    - After the final source edit, the fresh 16-test adversarial selection
+      passed 16/16 and the complete `just test-rust-package ah-vm-recipe` gate
+      passed 242/242 with 0 skipped in 1777.109 seconds; the OCI archive budget
+      test took 1637.51 seconds. Rust formatting and linting, all four changed
+      scripts' Bash syntax and shfmt checks, focused recipe Taplo lint and
+      formatting, focused specification Markdown and milestone structure lint,
+      and `git diff --check` also passed. Repository-wide `just lint-specs`
+      again failed only on the three unchanged
+      `third_party/winfsp-sys/README.md` defects recorded above. No production
+      QEMU command or live devcontainer materialization was rerun in this pass.
 
 *** Key Source Files
     - .ah/devcontainer-recipe.toml
@@ -6424,11 +6501,14 @@
       with the candidate configuration through and beyond the prior 358-second
       failure interval and confirms that QEMU created the configured IOThread;
       it does not isolate the IOThread as the cause because a prior baseline
-      also completed a long run. Layer 4 stopped at the existing
+      also completed a long run. Layer 4 first stopped at the existing
       checkout-attribute rejection. The independently verified 2026-09-08 fix
-      corrects that rejection with real-Git recursive regression coverage, but
-      still awaits a production QEMU rerun; no Layer-4 success or post-change
-      devcontainer timing is claimed.
+      corrected that rejection with real-Git recursive regression coverage. A
+      subsequent production run completed the cold dependency and Layer-4 Cargo
+      warmups, then exposed the equal-root finalizer defect described above.
+      The current automated fix corrects that boundary, but still awaits
+      a production QEMU rerun and live devcontainer materialization; no
+      completed Layer-4 or post-change timing result is claimed.
 
 ** M69: Fail-Closed VM Image Inspection
    :PROPERTIES:

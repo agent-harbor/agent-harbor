@@ -27,6 +27,9 @@ const CARRIER_SCHEMA: &str = "ah-layer3-checkout-carrier/v2";
 const DEPENDENCY_CONTEXT_SCHEMA: &str = "ah-layer3-dependency-context/v1";
 const DEPENDENCY_CONTEXT_PRODUCER: &str = "ah-vm-recipe";
 pub(crate) const DEPENDENCY_CONTEXT_MANIFEST: &str = ".ah-layer3-dependency-context.json";
+const CHECKOUT_MATERIALIZED_MARKER: &str = ".ah-layer3-checkout-materialized";
+const CHECKOUT_MATERIALIZED_CARRIER_FILE: &str = "checkout-materialized.marker";
+const CHECKOUT_MATERIALIZED_VERSION: &str = "ah-layer3-checkout-materialized/v1";
 const CARRIER_TEMP_PREFIX: &str = ".ah-layer3-checkout-seed-";
 const DEPENDENCY_TEMP_PREFIX: &str = ".ah-layer3-dependencies-";
 
@@ -206,7 +209,16 @@ pub(crate) fn plan_layer3_checkout_seed(root: &Path) -> Result<Layer3CheckoutSee
     let superproject_format = git_object_format(frozen_root)?;
     validate_oid(&superproject_commit, &superproject_format)?;
     ensure_supported_index_state(frozen_root)?;
-    ensure_dependency_manifest_path_is_available(frozen_root, &superproject_commit)?;
+    ensure_provider_path_is_available(
+        frozen_root,
+        &superproject_commit,
+        DEPENDENCY_CONTEXT_MANIFEST,
+    )?;
+    ensure_provider_path_is_available(
+        frozen_root,
+        &superproject_commit,
+        CHECKOUT_MATERIALIZED_MARKER,
+    )?;
     ensure_no_staged_gitlink_changes(frozen_root, &superproject_commit)?;
 
     let direct_gitlinks = gitlinks_at_commit(frozen_root, &superproject_commit)?;
@@ -696,6 +708,15 @@ pub(crate) fn materialize_layer3_checkout_seed(
     fs::create_dir_all(temp_root.join("repos/submodules"))?;
     fs::create_dir_all(temp_root.join("patches/submodules"))?;
     fs::create_dir_all(temp_root.join("payloads/submodules"))?;
+    let materialized_marker_payload = temp_root.join(CHECKOUT_MATERIALIZED_CARRIER_FILE);
+    fs::write(
+        &materialized_marker_payload,
+        format!(
+            "{CHECKOUT_MATERIALIZED_VERSION}\n{}\n",
+            plan.source_identity
+        ),
+    )?;
+    set_private(&materialized_marker_payload)?;
 
     let mut manifest = String::new();
     let mut metadata_repositories = Vec::new();
@@ -835,7 +856,12 @@ pub(crate) fn materialize_layer3_checkout_seed(
             "tracked_entries": entry_metadata,
         }));
     }
-    materializer.push_str("rm -f \"$destination/.ah-layer3-dependency-context.json\"\n");
+    materializer.push_str(&format!(
+        "rm -f \"$destination/{DEPENDENCY_CONTEXT_MANIFEST}\"\n\
+         ah_publish_materialization_marker \
+           \"$carrier/{CHECKOUT_MATERIALIZED_CARRIER_FILE}\" \
+           \"$destination/{CHECKOUT_MATERIALIZED_MARKER}\"\n",
+    ));
 
     fs::write(temp_root.join("manifest.tsv"), manifest.as_bytes())?;
     fs::write(
@@ -1197,23 +1223,20 @@ fn ensure_supported_index_state(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_dependency_manifest_path_is_available(repo: &Path, commit: &str) -> Result<()> {
+fn ensure_provider_path_is_available(repo: &Path, commit: &str, reserved_path: &str) -> Result<()> {
     let committed = git_bytes(
         repo,
-        &[
-            "ls-tree",
-            "-z",
-            "--name-only",
-            commit,
-            "--",
-            DEPENDENCY_CONTEXT_MANIFEST,
-        ],
+        &["ls-tree", "-z", "--name-only", commit, "--", reserved_path],
     )?;
     let indexed = tracked_path_modes(repo)?;
-    if !committed.is_empty() || indexed.contains_key(DEPENDENCY_CONTEXT_MANIFEST) {
+    let indexed_collision = indexed.keys().any(|path| {
+        path == reserved_path
+            || path.strip_prefix(reserved_path).is_some_and(|suffix| suffix.starts_with('/'))
+    });
+    if !committed.is_empty() || indexed_collision {
         bail!(
-            "tracked source path '{}' conflicts with the reserved provider manifest path",
-            DEPENDENCY_CONTEXT_MANIFEST
+            "tracked source path '{}' conflicts with a reserved provider metadata path",
+            reserved_path
         );
     }
     Ok(())
@@ -1601,6 +1624,20 @@ fn set_executable(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path) -
     Ok(())
 }
 
+/// Make provider metadata private before it enters a carrier. The guest
+/// materializer independently recreates this mode instead of trusting archive
+/// or cross-platform permission preservation.
+fn set_private(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_mode(0o600);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
 /// The carrier is mounted read-only from a scratch build stage. The script
 /// replaces only tracked paths in the guest-local checkout. Unrelated caches
 /// remain in place, while raw files, symlinks, modes, deletions, and the
@@ -1618,6 +1655,10 @@ esac
 test -r "$carrier/manifest.tsv"
 test -r "$carrier/source-identity.json"
 mkdir -p "$destination"
+if test -d "$destination/.ah-layer3-checkout-materialized" && test ! -L "$destination/.ah-layer3-checkout-materialized"; then
+  echo "unsafe directory at reserved checkout marker path: $destination/.ah-layer3-checkout-materialized" >&2
+  exit 66
+fi
 
 ah_ensure_directory() {
   root=$1
@@ -1693,6 +1734,31 @@ ah_replace_git() {
   rm -rf "$root/.git"
   cp -R "$source" "$root/.git"
   test -d "$root/.git"
+}
+
+ah_publish_materialization_marker() {
+  marker_source=$1
+  marker_destination=$2
+  marker_parent=${marker_destination%/*}
+  test -f "$marker_source" && test ! -L "$marker_source"
+  test -d "$marker_parent" && test ! -L "$marker_parent"
+
+  # The provider owns this reserved path. Populate a private temporary and
+  # atomically replace a stale regular file or symlink without following it. A
+  # directory fails closed: recursively removing it could cross a hostile
+  # nested mount. GNU mv's -T is load-bearing: a racing directory or
+  # symlink-to-directory must never turn the marker into a child file or
+  # redirect publication outside the checkout.
+  marker_temporary=$(mktemp "$marker_parent/.ah-layer3-checkout-materialized.XXXXXX")
+  trap 'test -z "${marker_temporary:-}" || rm -f -- "$marker_temporary"' EXIT
+  trap 'test -z "${marker_temporary:-}" || rm -f -- "$marker_temporary"; exit 1' HUP INT TERM
+  cp -- "$marker_source" "$marker_temporary"
+  chmod 0600 "$marker_temporary"
+  test -f "$marker_temporary" && test ! -L "$marker_temporary"
+  mv -fT -- "$marker_temporary" "$marker_destination"
+  marker_temporary=
+  trap - EXIT HUP INT TERM
+  test -f "$marker_destination" && test ! -L "$marker_destination"
 }
 
 "#;
@@ -2291,6 +2357,17 @@ mod tests {
 
                 let checkout = temp.path().join("checkout");
                 materialize_checkout(log, temp.path(), &carrier, &checkout)?;
+                let materialized_marker =
+                    fs::read_to_string(checkout.join(CHECKOUT_MATERIALIZED_MARKER))?;
+                let expected_marker = format!(
+                    "{CHECKOUT_MATERIALIZED_VERSION}\n{}\n",
+                    plan.source_identity()
+                );
+                if materialized_marker != expected_marker {
+                    bail!(
+                        "checkout materializer did not publish its frozen source identity: {materialized_marker:?}"
+                    );
+                }
                 if git(log, &checkout, &["rev-parse", "HEAD"])? != root_v1 {
                     bail!("materialized superproject did not retain selected commit");
                 }
@@ -2401,6 +2478,214 @@ mod tests {
                 || git(log, &checkout, &["rev-parse", "HEAD"])? != commit
             {
                 bail!("SHA-256 carrier did not materialize the exact source commit");
+            }
+            Ok(())
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn materialized_marker_publication_replaces_collisions_without_following_links() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        run_logged_test("materialized-marker-publication", |log| -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("source");
+            init_repo(log, &root, "sha1")?;
+            write_file(&root.join("tracked.txt"), b"tracked source\n")?;
+            commit_all(log, &root, "marker publication fixture")?;
+
+            let plan = plan_layer3_checkout_seed(&root)?;
+            let expected_marker = format!(
+                "{CHECKOUT_MATERIALIZED_VERSION}\n{}\n",
+                plan.source_identity()
+            );
+            let carrier = temp.path().join("carrier");
+            materialize_layer3_checkout_seed(&plan, &carrier)?;
+
+            for collision in ["regular", "symlink", "hardlink", "directory"] {
+                let checkout = temp.path().join(format!("checkout-{collision}"));
+                fs::create_dir_all(&checkout)?;
+                let marker = checkout.join(CHECKOUT_MATERIALIZED_MARKER);
+                let outside = temp.path().join(format!("outside-{collision}"));
+                write_file(&outside, b"outside sentinel\n")?;
+                match collision {
+                    "regular" => write_file(&marker, b"stale marker\n")?,
+                    "symlink" => symlink(&outside, &marker)?,
+                    "hardlink" => fs::hard_link(&outside, &marker)?,
+                    "directory" => {
+                        fs::create_dir(&marker)?;
+                        write_file(&marker.join("collision-sentinel"), b"directory sentinel\n")?;
+                        write_file(&checkout.join("tracked.txt"), b"preflight sentinel\n")?;
+                    }
+                    _ => unreachable!(),
+                }
+
+                if collision == "directory" {
+                    let output = Command::new(carrier.join("materialize.sh"))
+                        .arg(&carrier)
+                        .arg(&checkout)
+                        .current_dir(temp.path())
+                        .output()?;
+                    writeln!(
+                        log,
+                        "collision={collision} status={}\nstdout:\n{}\nstderr:\n{}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )?;
+                    if output.status.success()
+                        || !marker.is_dir()
+                        || fs::read(marker.join("collision-sentinel"))? != b"directory sentinel\n"
+                        || fs::read(checkout.join("tracked.txt"))? != b"preflight sentinel\n"
+                    {
+                        bail!("directory collision did not fail closed without traversal");
+                    }
+                    if fs::read(&outside)? != b"outside sentinel\n" {
+                        bail!("directory collision modified content outside the marker");
+                    }
+                    for entry in fs::read_dir(&checkout)? {
+                        if entry?
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".ah-layer3-checkout-materialized.")
+                        {
+                            bail!("failed directory collision left a publication temporary behind");
+                        }
+                    }
+                    continue;
+                }
+
+                materialize_checkout(log, temp.path(), &carrier, &checkout)?;
+                let marker_metadata = fs::symlink_metadata(&marker)?;
+                let checkout_metadata = fs::metadata(&checkout)?;
+                if !marker_metadata.file_type().is_file()
+                    || marker_metadata.file_type().is_symlink()
+                    || marker_metadata.permissions().mode() & 0o777 != 0o600
+                    || marker_metadata.uid() != checkout_metadata.uid()
+                    || marker_metadata.nlink() != 1
+                    || marker_metadata.len() != expected_marker.len() as u64
+                    || fs::read_to_string(&marker)? != expected_marker
+                {
+                    bail!(
+                        "{collision} collision did not become the exact private, single-link provider marker"
+                    );
+                }
+                if fs::read(&outside)? != b"outside sentinel\n" {
+                    bail!("{collision} collision redirected marker publication outside checkout");
+                }
+            }
+
+            // Exercise the race-relevant case that the initial directory
+            // preflight cannot see: a directory arrives immediately before
+            // the atomic replacement. The `-T` move must fail instead of
+            // treating it as a destination directory, and cleanup must never
+            // traverse the collision.
+            let checkout = temp.path().join("checkout-racing-directory");
+            let wrapper_bin = temp.path().join("wrapper-bin");
+            fs::create_dir_all(&checkout)?;
+            fs::create_dir(&wrapper_bin)?;
+            write_file(&checkout.join("tracked.txt"), b"before race\n")?;
+            let real_mv = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|directory| directory.join("mv"))
+                .find(|candidate| candidate.is_file())
+                .context("find real mv for marker publication race fixture")?;
+            let mv_wrapper = wrapper_bin.join("mv");
+            write_file(
+                &mv_wrapper,
+                br#"#!/bin/sh
+set -eu
+destination=
+for argument in "$@"; do destination=$argument; done
+if test "${1:-}" = -fT; then
+  mkdir -p -- "$destination"
+  printf 'race sentinel\n' >"$destination/collision-sentinel"
+fi
+exec "$AH_TEST_REAL_MV" "$@"
+"#,
+            )?;
+            set_executable(&mv_wrapper)?;
+            let original_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut wrapper_path = vec![wrapper_bin.clone()];
+            wrapper_path.extend(std::env::split_paths(&original_path));
+            let output = Command::new(carrier.join("materialize.sh"))
+                .arg(&carrier)
+                .arg(&checkout)
+                .current_dir(temp.path())
+                .env("PATH", std::env::join_paths(wrapper_path)?)
+                .env("AH_TEST_REAL_MV", &real_mv)
+                .output()?;
+            writeln!(
+                log,
+                "collision=racing-directory status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )?;
+            let marker = checkout.join(CHECKOUT_MATERIALIZED_MARKER);
+            if output.status.success()
+                || !marker.is_dir()
+                || fs::read(marker.join("collision-sentinel"))? != b"race sentinel\n"
+            {
+                bail!("racing directory collision did not fail closed without traversal");
+            }
+            for entry in fs::read_dir(&checkout)? {
+                if entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".ah-layer3-checkout-materialized.")
+                {
+                    bail!("racing directory collision left a publication temporary behind");
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn checkout_materialization_marker_is_reserved_from_committed_and_indexed_source() {
+        run_logged_test("materialized-marker-reserved-path", |log| -> Result<()> {
+            for reserved_path in [DEPENDENCY_CONTEXT_MANIFEST, CHECKOUT_MATERIALIZED_MARKER] {
+                for state in [
+                    "committed",
+                    "committed-directory",
+                    "indexed",
+                    "indexed-directory",
+                ] {
+                    let temp = tempfile::tempdir()?;
+                    let root = temp.path().join(reserved_path.trim_start_matches('.')).join(state);
+                    init_repo(log, &root, "sha1")?;
+                    write_file(&root.join("tracked.txt"), b"tracked source\n")?;
+                    commit_all(log, &root, "base source")?;
+                    let reserved_entry = if state.ends_with("-directory") {
+                        format!("{reserved_path}/child")
+                    } else {
+                        reserved_path.to_string()
+                    };
+                    write_file(
+                        &root.join(&reserved_entry),
+                        b"project-controlled collision\n",
+                    )?;
+                    git(log, &root, &["add", &reserved_entry])?;
+                    if state.starts_with("committed") {
+                        commit_index(log, &root, "commit reserved provider path")?;
+                    }
+
+                    let error = plan_layer3_checkout_seed(&root)
+                        .expect_err("tracked provider metadata path must fail carrier planning");
+                    let diagnostic = format!("{error:#}");
+                    writeln!(
+                        log,
+                        "reserved_path={reserved_path} state={state} diagnostic={diagnostic}"
+                    )?;
+                    if !diagnostic.contains(reserved_path)
+                        || !diagnostic.contains("reserved provider metadata path")
+                    {
+                        bail!(
+                            "{reserved_path} {state} reserved-path failure lost its diagnostic: {diagnostic}"
+                        );
+                    }
+                }
             }
             Ok(())
         });
