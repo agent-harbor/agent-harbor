@@ -327,7 +327,7 @@ export class PlanningStrategy implements ExecutionStrategy {
         try {
           statusFile = await parseStatusFileFromPath(statusFilePath);
           if (persistedPhaseAtEntry === 'startup' || !context.state.currentMilestone) {
-            context.setCurrentMilestone(statusFile.document.currentMilestone);
+            await context.setCurrentMilestone(statusFile.document.currentMilestone);
           }
           log(`Loaded status file, current milestone: ${statusFile.document.currentMilestone}`);
 
@@ -368,7 +368,7 @@ export class PlanningStrategy implements ExecutionStrategy {
         statusFile = await this.synthesizeFallbackStatusFile(context, statusFilePath);
 
         if (!statusFile) {
-          context.setError('Failed to create status file');
+          await context.setError('Failed to create status file');
           await transitionTo('failed', 'Failed to create status file');
           return {
             success: false,
@@ -378,7 +378,7 @@ export class PlanningStrategy implements ExecutionStrategy {
           };
         }
 
-        context.setCurrentMilestone(statusFile.document.currentMilestone);
+        await context.setCurrentMilestone(statusFile.document.currentMilestone);
         log(`Created status file with ${statusFile.milestones.length} milestones`);
       }
 
@@ -386,7 +386,7 @@ export class PlanningStrategy implements ExecutionStrategy {
       return await this.executeMainLoop(context, statusFile, statusFilePath);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      context.setError(message);
+      await context.setError(message);
       log(`Error in PLANNING execution: ${message}`);
       await transitionTo('failed', message);
 
@@ -631,13 +631,10 @@ export class PlanningStrategy implements ExecutionStrategy {
     let currentStatusFile = statusFile;
     const completedMilestones: string[] = [];
     let lastDecision: SupervisorDecision | null = null;
-    // After LoopDriver.recover(), the driver's public state and the state
-    // machine's durable state are distinct objects. The startup -> planning
-    // transition updates the latter, so the captured strategy view can still
-    // read `startup` here. Normalize that entry case to the phase we just
-    // persisted; otherwise an already-complete recovered plan would attempt
-    // the illegal planning -> completed shortcut.
-    const persistedPhase = context.state.phase === 'startup' ? 'planning' : context.state.phase;
+    // Read the recovery cursor after the optional startup -> planning
+    // transition. Strategy contexts expose the driver's live state, so this is
+    // the exact phase the state machine just persisted.
+    const persistedPhase = context.state.phase;
     const persistedMilestoneId = context.state.currentMilestone;
     const persistedWorkPhase: PlanningWorkPhase | null =
       persistedPhase === 'implementation' ||
@@ -741,7 +738,7 @@ export class PlanningStrategy implements ExecutionStrategy {
               currentStatusFile,
               nextIncomplete.id,
             );
-            context.setCurrentMilestone(nextIncomplete.id);
+            await context.setCurrentMilestone(nextIncomplete.id);
             currentMilestone = nextIncomplete;
           }
         }
@@ -783,7 +780,6 @@ export class PlanningStrategy implements ExecutionStrategy {
           nextPhaseAlreadyPersisted = false;
         } else {
           await transitionTo('implementation', `Working on ${currentMilestone.id}`);
-          await context.setActiveSessionId(null);
         }
         implementationResult = await this.executeImplementationPhase(
           context,
@@ -890,7 +886,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
         if (!coordResult.success) {
           log(`Coordination phase failed: ${coordResult.error}`);
-          context.incrementIteration();
+          await context.incrementIteration();
           nextPhase = 'coordination';
           nextPhaseAlreadyPersisted = true;
           continue;
@@ -901,7 +897,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
         if (coordOutput.abandoned) {
           log(`Coordinator signaled abandonment: ${coordOutput.abandonmentReason}`);
-          context.setError(`Abandoned: ${coordOutput.abandonmentReason}`);
+          await context.setError(`Abandoned: ${coordOutput.abandonmentReason}`);
           await transitionTo('failed', 'Task abandoned by coordinator');
           return {
             success: false,
@@ -987,7 +983,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
       if (!supResult.success) {
         log(`Supervision phase failed: ${supResult.error}`);
-        context.incrementIteration();
+        await context.incrementIteration();
         nextPhase = 'supervision';
         nextPhaseAlreadyPersisted = true;
         continue;
@@ -1035,13 +1031,12 @@ export class PlanningStrategy implements ExecutionStrategy {
       switch (supOutput.decision) {
         case 'CONTINUE_DEVELOPMENT':
           log('Continuing development on current milestone');
-          context.incrementIteration();
+          await context.incrementIteration();
           await transitionTo(
             'implementation',
             `Supervisor requested more development on ${currentMilestone.id}`,
             supOutput.decision,
           );
-          await context.setActiveSessionId(null);
           implementationResult = null;
           selectedReviewers = [];
           reviewOutputs = [];
@@ -1064,13 +1059,12 @@ export class PlanningStrategy implements ExecutionStrategy {
             'Reviewer set persisted for supervisor-requested re-review',
           );
           reviewOutputs = [];
-          context.incrementIteration();
+          await context.incrementIteration();
           await transitionTo(
             'review',
             `Supervisor requested another review round for ${currentMilestone.id}`,
             supOutput.decision,
           );
-          await context.setActiveSessionId(null);
           nextPhase = 'review';
           nextPhaseAlreadyPersisted = true;
           break;
@@ -1125,7 +1119,7 @@ export class PlanningStrategy implements ExecutionStrategy {
               completedMilestoneId,
               nextMilestone.id,
             );
-            context.setCurrentMilestone(nextMilestone.id);
+            await context.setCurrentMilestone(nextMilestone.id);
             log(`Advanced to milestone ${nextMilestone.id}`);
 
             // Record snapshot after milestone advance
@@ -1141,16 +1135,12 @@ export class PlanningStrategy implements ExecutionStrategy {
             implementationResult = null;
             selectedReviewers = [];
             reviewOutputs = [];
-            context.incrementIteration();
+            await context.incrementIteration();
             await transitionTo(
               'implementation',
               `Supervisor accepted ${completedMilestoneId}; advancing to ${nextMilestone.id}`,
               supOutput.decision,
             );
-            // Await an additional state-machine persistence operation after
-            // the synchronous current-milestone update. This closes the
-            // fire-and-forget helper's race before the next phase can start.
-            await context.setActiveSessionId(null);
             nextPhase = 'implementation';
             nextPhaseAlreadyPersisted = true;
           } else {
@@ -1198,7 +1188,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
         case 'BLOCKED':
           log('Development blocked, needs human intervention');
-          context.setError('Blocked: requires human intervention');
+          await context.setError('Blocked: requires human intervention');
           await transitionTo('paused', 'Development blocked', supOutput.decision);
           return {
             success: false,
@@ -1209,7 +1199,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
         case 'ABANDONED':
           log('Development abandoned');
-          context.setError(`Abandoned: ${supOutput.reasoning}`);
+          await context.setError(`Abandoned: ${supOutput.reasoning}`);
           await transitionTo('failed', 'Development abandoned', supOutput.decision);
           return {
             success: false,

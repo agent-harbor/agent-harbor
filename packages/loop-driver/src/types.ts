@@ -900,11 +900,11 @@ export interface StrategyExecutionContext {
   /** Helper to log messages */
   log: (message: string) => void;
 
-  /** Helper to increment iteration counter */
-  incrementIteration: () => void;
+  /** Helper to increment and durably persist the iteration counter */
+  incrementIteration: () => Promise<void>;
 
-  /** Helper to set current milestone */
-  setCurrentMilestone: (milestoneId: string | null) => void;
+  /** Helper to set and durably persist the current milestone */
+  setCurrentMilestone: (milestoneId: string | null) => Promise<void>;
 
   /** Helper to add a session ID to the list */
   addSessionId: (sessionId: string) => Promise<void>;
@@ -912,11 +912,11 @@ export interface StrategyExecutionContext {
   /** Helper to set/clear the active session ID */
   setActiveSessionId: (sessionId: string | null) => Promise<void>;
 
-  /** Helper to set error message */
-  setError: (error: string | null) => void;
+  /** Helper to set and durably persist the error message */
+  setError: (error: string | null) => Promise<void>;
 
-  /** Helper to update strategy in state */
-  setStrategy: (strategy: Strategy) => void;
+  /** Helper to update and durably persist the strategy in state */
+  setStrategy: (strategy: Strategy) => Promise<void>;
 
   /** Check if the loop has been cancelled */
   isCancelled: () => boolean;

@@ -360,14 +360,14 @@ async function createPlanningHarness(
       }
     },
     log,
-    incrementIteration() {
+    async incrementIteration() {
       state.iteration += 1;
-      void stateMachine.updateState({ iteration: state.iteration });
+      await stateMachine.updateState({ iteration: state.iteration });
       log(`iteration=${state.iteration}`);
     },
-    setCurrentMilestone(milestoneId) {
+    async setCurrentMilestone(milestoneId) {
       state.currentMilestone = milestoneId;
-      void stateMachine.updateState({ currentMilestone: milestoneId });
+      await stateMachine.updateState({ currentMilestone: milestoneId });
     },
     async addSessionId(sessionId) {
       await stateMachine.addSessionId(sessionId);
@@ -375,13 +375,13 @@ async function createPlanningHarness(
     async setActiveSessionId(sessionId) {
       await stateMachine.setActiveSessionId(sessionId);
     },
-    setError(error) {
+    async setError(error) {
       state.error = error;
-      void stateMachine.updateState({ error });
+      await stateMachine.updateState({ error });
     },
-    setStrategy(strategy) {
+    async setStrategy(strategy) {
       state.strategy = strategy;
-      void stateMachine.updateState({ strategy });
+      await stateMachine.updateState({ strategy });
     },
     isCancelled: () =>
       options.cancelAfterRole !== undefined &&

@@ -129,6 +129,7 @@ driver handles the full spec-compliant loop (implementation -> coordinator
 - [x] =--mode transparent= copies driver to =.ah/workspace-driver/{task-id}/= for per-task editing
 - [x] =ah implement --dry-run= shows plan without executing (stays in Rust)
 - [x] Explicit valid supervisor decisions override pre-supervision milestone status: =CONTINUE_DEVELOPMENT= re-enters the same milestone and =NEW_REVIEW_ROUND= returns directly to review
+- [x] Strategy context state stays live across recovery object replacement, and all loop-state mutators await invocation-ordered durable snapshots without using active-session writes as barriers
 - [ ] Loop driver receives correct =--api-url= for the running server
 - [ ] Milestone status updated in =.milestones.org= on completion
 - [ ] Failed milestones trigger retry/fix cycle via the loop driver
@@ -146,6 +147,7 @@ driver handles the full spec-compliant loop (implementation -> coordinator
 - [x] copy_dir_recursive skips node_modules verified
 - [x] Mode dispatch string matching verified
 - [x] =planning_supervisor_continue_overrides_complete_status=, =planning_supervisor_new_review_round_skips_implementation=, =planning_supervisor_completion_requires_valid_acceptance=, and =planning_supervisor_persisted_phase_resumes_authoritative_action= drive the real planning control flow through supervisor rejection, re-review, safe malformed-decision fallback, crash recovery, milestone advancement, and accepted completion
+- [x] Controlled-delay and injected-write-failure regressions prove snapshot ordering, per-caller rejection with queue recovery, live recovered driver state, and exact planning phase/milestone/iteration recovery
 
 *** Key Source Files
 - =crates/ah-cli/src/implement.rs=
