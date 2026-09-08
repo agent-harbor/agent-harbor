@@ -2087,9 +2087,11 @@ pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> V
 /// Load merged SQL/cache and AHR histories for a task projection page.
 ///
 /// Store failures are returned to the caller: lifecycle projections must fail
-/// closed instead of presenting stale persisted `running` rows. AHR reads are
-/// grouped in one blocking job so a large task page cannot block Tokio workers
-/// once per session.
+/// closed instead of presenting stale persisted `running` rows. Individual AHR
+/// recording failures are logged and isolated because persisted session state
+/// and valid sibling recordings can still produce a useful task list. AHR reads
+/// are grouped in one blocking job so a large task page cannot block Tokio
+/// workers once per session.
 pub(crate) async fn load_session_events_batch(
     state: &AppState,
     session_ids: &[String],
@@ -2117,13 +2119,18 @@ pub(crate) async fn load_session_events_batch(
                 state.config.recordings_dir.as_deref(),
                 &session_id,
             ) {
-                Some(path) => {
-                    load_ahr_session_events_from_path(&path, &session_id).map_err(|error| {
-                        ServerError::Internal(format!(
-                            "failed to replay task recording for session {session_id}: {error}"
-                        ))
-                    })?
-                }
+                Some(path) => match load_ahr_session_events_from_path(&path, &session_id) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        warn!(
+                            session_id = %session_id,
+                            path = %path.display(),
+                            error = %error,
+                            "ignoring unreadable AHR recording while building task projection"
+                        );
+                        Vec::new()
+                    }
+                },
                 None => Vec::new(),
             };
             events_by_session.insert(session_id, events);
@@ -9946,6 +9953,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The task projection's batched AHR read is isolated per recording: one
+    /// malformed file produces no AHR events for that session without hiding
+    /// events reconstructed from a valid sibling recording.
+    #[tokio::test]
+    async fn task_projection_event_batch_isolates_corrupt_ahr_recording() {
+        let log_path = create_test_log("task-projection-corrupt-ahr-isolation");
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let valid_session_id = "valid-task-projection-session";
+        let corrupt_session_id = "corrupt-task-projection-session";
+        let valid_event = SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000);
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        writer
+            .write_event(valid_session_id, &valid_event, 0)
+            .expect("write valid task projection event");
+        writer.flush_session(valid_session_id);
+
+        let corrupt_path = crate::ahr_events::events_ahr_path(&recordings_dir, corrupt_session_id);
+        std::fs::create_dir_all(corrupt_path.parent().expect("corrupt recording parent"))
+            .expect("create corrupt recording directory");
+        std::fs::write(&corrupt_path, [0_u8; 16]).expect("write invalid AHR magic fixture");
+
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let events = load_session_events_batch(
+            &state,
+            &[valid_session_id.to_string(), corrupt_session_id.to_string()],
+        )
+        .await
+        .expect("one corrupt recording must not fail the event batch");
+
+        assert_eq!(events.get(valid_session_id), Some(&vec![valid_event]));
+        assert_eq!(events.get(corrupt_session_id), Some(&Vec::new()));
+        std::fs::write(
+            &log_path,
+            "valid sibling events preserved; corrupt recording isolated\n",
+        )
+        .expect("write successful test log");
     }
 
     #[tokio::test(flavor = "current_thread")]
