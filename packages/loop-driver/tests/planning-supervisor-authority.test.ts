@@ -34,9 +34,9 @@ vi.mock('../src/session-events.js', () => ({
       sessionId: string;
       getSession(id: string): Promise<unknown>;
     }) => {
-      const session = (await getSession(sessionId)) as { status?: string };
+      const session = (await getSession(sessionId)) as { status?: string; events?: unknown[] };
       return {
-        events: [],
+        events: session.events ?? [],
         finalStatus: session.status ?? 'completed',
       };
     },
@@ -47,6 +47,7 @@ interface TaskCall {
   role: string;
   milestone: string | null;
   iteration: number;
+  prompt: string;
 }
 
 interface TransitionCall {
@@ -70,6 +71,9 @@ interface PlanningHarnessOptions {
   roleStatuses?: Partial<
     Record<'implementation' | 'coordinator' | 'reviewer' | 'supervisor', string[]>
   >;
+  roleEvents?: Partial<
+    Record<'implementation' | 'coordinator' | 'reviewer' | 'supervisor', unknown[][]>
+  >;
   markCompleteOnImplementation?: boolean;
   initialCompletedMilestones?: string[];
   writeInitialStatusFile?: boolean;
@@ -79,6 +83,8 @@ interface PlanningHarnessOptions {
 }
 
 type TestLog = (message: string) => void;
+
+const MISSING_SUPERVISOR_ARTIFACT = Symbol('missing-supervisor-artifact');
 
 async function withUniqueTestLog(
   testName: string,
@@ -233,14 +239,16 @@ async function createPlanningHarness(
   let reviewerOutputIndex = 0;
   const roleStatusIndexes = new Map<string, number>();
   const sessionStatuses = new Map<string, string>();
+  const sessionEvents = new Map<string, unknown[]>();
 
   const apiClient: StrategyExecutionContext['apiClient'] = {
     async createTask(request: CreateTaskRequest) {
       const role = request.labels?.['role'] ?? 'unknown';
       const milestone = milestoneFromPrompt(request.prompt);
       const iteration = Number(request.labels?.['iteration'] ?? '-1');
-      taskCalls.push({ role, milestone, iteration });
+      taskCalls.push({ role, milestone, iteration, prompt: request.prompt });
       log(`task role=${role} milestone=${milestone ?? '-'} iteration=${iteration}`);
+      log(`prompt role=${role}\n${request.prompt}`);
 
       if (
         role === 'implementation' &&
@@ -288,17 +296,19 @@ async function createPlanningHarness(
         if (output === undefined) {
           throw new Error(`Missing scripted supervisor output for ${milestone}`);
         }
-        await writeFile(
-          path.join(
-            workspace,
-            '.ah',
-            'loop-state',
-            'agent-outputs',
-            `${milestone.toLowerCase()}_supervisor_decision.json`,
-          ),
-          typeof output === 'string' ? output : JSON.stringify(output),
-          'utf8',
-        );
+        if (output !== MISSING_SUPERVISOR_ARTIFACT) {
+          await writeFile(
+            path.join(
+              workspace,
+              '.ah',
+              'loop-state',
+              'agent-outputs',
+              `${milestone.toLowerCase()}_supervisor_decision.json`,
+            ),
+            typeof output === 'string' ? output : JSON.stringify(output),
+            'utf8',
+          );
+        }
       }
 
       sessionCounter += 1;
@@ -307,6 +317,9 @@ async function createPlanningHarness(
       const configuredStatuses =
         options.roleStatuses?.[role as keyof NonNullable<PlanningHarnessOptions['roleStatuses']>];
       sessionStatuses.set(sessionId, configuredStatuses?.[statusIndex] ?? 'completed');
+      const configuredEvents =
+        options.roleEvents?.[role as keyof NonNullable<PlanningHarnessOptions['roleEvents']>];
+      sessionEvents.set(sessionId, configuredEvents?.[statusIndex] ?? []);
       roleStatusIndexes.set(role, statusIndex + 1);
       return { task_id: `task-${sessionCounter}`, session_ids: [sessionId] };
     },
@@ -314,7 +327,11 @@ async function createPlanningHarness(
       throw new Error('Unexpected task-bound sub-session');
     },
     async getSession(id: string) {
-      return { id, status: sessionStatuses.get(id) ?? 'completed' };
+      return {
+        id,
+        status: sessionStatuses.get(id) ?? 'completed',
+        events: sessionEvents.get(id) ?? [],
+      };
     },
     async cancelSession() {},
     async sendMessage() {
@@ -411,8 +428,9 @@ async function exerciseProductionRestart(
       const role = request.labels?.['role'] ?? 'unknown';
       const milestone = milestoneFromPrompt(request.prompt);
       const iteration = Number(request.labels?.['iteration'] ?? '-1');
-      taskCalls.push({ role, milestone, iteration });
+      taskCalls.push({ role, milestone, iteration, prompt: request.prompt });
       log(`restart-task role=${role} milestone=${milestone ?? '-'} iteration=${iteration}`);
+      log(`restart-prompt role=${role}\n${request.prompt}`);
 
       if (role === 'implementation' && milestone) {
         await setMilestoneStatusInFile(statusFilePath, milestone, 'completed');
@@ -654,12 +672,23 @@ async function exerciseProductionIdlePhaseRecovery(
 describe('PlanningStrategy supervisor authority', () => {
   it('planning_supervisor_continue_overrides_complete_status', () =>
     withUniqueTestLog('planning-supervisor-continue', async log => {
-      const harness = await createPlanningHarness(log, [
-        { decision: 'CONTINUE_DEVELOPMENT', reasoning: 'Acceptance rejected' },
-        { decision: 'DEVELOPMENT_COMPLETE', reasoning: 'Acceptance granted' },
-      ]);
+      const harness = await createPlanningHarness(
+        log,
+        [
+          { decision: 'CONTINUE_DEVELOPMENT', reasoning: 'Acceptance rejected' },
+          { decision: 'DEVELOPMENT_COMPLETE', reasoning: 'Acceptance granted' },
+        ],
+        ['M1'],
+        undefined,
+        {
+          roleStatuses: { reviewer: ['failed', 'completed'] },
+        },
+      );
       try {
         const result = await new PlanningStrategy().execute(harness.context);
+        const supervisorPrompts = harness.taskCalls
+          .filter(call => call.role === 'supervisor')
+          .map(call => call.prompt);
 
         expect(result.success).toBe(true);
         expect(harness.taskCalls.filter(call => call.role === 'implementation')).toEqual([
@@ -677,6 +706,10 @@ describe('PlanningStrategy supervisor authority', () => {
           'supervisor',
         ]);
         expect(harness.decisions).toEqual(['CONTINUE_DEVELOPMENT', 'DEVELOPMENT_COMPLETE']);
+        expect(supervisorPrompts[0]).toContain('### code-quality');
+        expect(supervisorPrompts[0]).toContain(
+          '- Invalid code-quality review: reviewer session ended with status: failed',
+        );
         expect(harness.transitions.filter(transition => transition.to === 'completed')).toEqual([
           expect.objectContaining({ decision: 'DEVELOPMENT_COMPLETE' }),
         ]);
@@ -701,7 +734,7 @@ describe('PlanningStrategy supervisor authority', () => {
           reviewerOutputs: [
             '{ malformed reviewer output',
             {
-              reviewerType: 'code-quality',
+              reviewerType: 'security',
               fixesApplied: [],
               blockingIssues: [],
               warnings: [],
@@ -711,6 +744,9 @@ describe('PlanningStrategy supervisor authority', () => {
       );
       try {
         const result = await new PlanningStrategy().execute(harness.context);
+        const supervisorPrompts = harness.taskCalls
+          .filter(call => call.role === 'supervisor')
+          .map(call => call.prompt);
 
         expect(result.success).toBe(true);
         expect(roles(harness.taskCalls)).toEqual([
@@ -730,6 +766,11 @@ describe('PlanningStrategy supervisor authority', () => {
           'NEW_REVIEW_ROUND',
           'DEVELOPMENT_COMPLETE',
         ]);
+        expect(supervisorPrompts[2]).toContain('### code-quality');
+        expect(supervisorPrompts[2]).not.toContain('### security');
+        expect(supervisorPrompts[2]).toContain(
+          '- Invalid code-quality review: reviewerType mismatch: expected code-quality, received security',
+        );
         expect(
           harness.transitions.filter(
             transition => transition.to === 'review' && transition.decision === 'NEW_REVIEW_ROUND',
@@ -756,7 +797,21 @@ describe('PlanningStrategy supervisor authority', () => {
             reasoning: 'Invalid status updates invalidate the envelope',
             statusUpdates: { deliverablesCompleted: ['not-an-index'] },
           },
-          { decision: 'MILESTONE_COMPLETE', reasoning: 'M1 accepted' },
+          {
+            decision: 'MILESTONE_COMPLETE',
+            reasoning: 'Unknown fields invalidate the exact envelope',
+            unexpected: true,
+          },
+          { decision: 'MILESTONE_COMPLETE' },
+          {
+            decision: 'MILESTONE_COMPLETE',
+            reasoning: 'M1 accepted with documented status updates',
+            statusUpdates: {
+              deliverablesCompleted: [0],
+              verificationStatus: { verify_m1: 'passing' },
+              notes: 'The zero-based first deliverable is verified.',
+            },
+          },
           { decision: 'MILESTONE_COMPLETE', reasoning: 'Final milestone accepted' },
         ],
         ['M1', 'M2'],
@@ -766,11 +821,16 @@ describe('PlanningStrategy supervisor authority', () => {
         const implementationMilestones = harness.taskCalls
           .filter(call => call.role === 'implementation')
           .map(call => call.milestone);
+        const supervisorPrompts = harness.taskCalls
+          .filter(call => call.role === 'supervisor')
+          .map(call => call.prompt);
 
         expect(result.success).toBe(true);
         expect(result.completedMilestones).toEqual(['M1', 'M2']);
-        expect(implementationMilestones).toEqual(['M1', 'M1', 'M1', 'M1', 'M1', 'M2']);
+        expect(implementationMilestones).toEqual(['M1', 'M1', 'M1', 'M1', 'M1', 'M1', 'M1', 'M2']);
         expect(harness.decisions).toEqual([
+          'CONTINUE_DEVELOPMENT',
+          'CONTINUE_DEVELOPMENT',
           'CONTINUE_DEVELOPMENT',
           'CONTINUE_DEVELOPMENT',
           'CONTINUE_DEVELOPMENT',
@@ -778,6 +838,9 @@ describe('PlanningStrategy supervisor authority', () => {
           'MILESTONE_COMPLETE',
           'MILESTONE_COMPLETE',
         ]);
+        expect(supervisorPrompts[0]).toContain('"deliverablesCompleted": [0]');
+        expect(supervisorPrompts[0]).toContain('"verificationStatus"');
+        expect(supervisorPrompts[0]).toContain('"notes"');
         expect(harness.transitions).toContainEqual(
           expect.objectContaining({ to: 'implementation', decision: 'MILESTONE_COMPLETE' }),
         );
@@ -799,6 +862,39 @@ describe('PlanningStrategy supervisor authority', () => {
         );
       } finally {
         await harness.cleanup();
+      }
+
+      const missingArtifact = await createPlanningHarness(
+        log,
+        [
+          MISSING_SUPERVISOR_ARTIFACT,
+          { decision: 'DEVELOPMENT_COMPLETE', reasoning: 'Written artifact accepted' },
+        ],
+        ['M1'],
+        undefined,
+        {
+          roleEvents: {
+            supervisor: [
+              [
+                JSON.stringify({
+                  decision: 'DEVELOPMENT_COMPLETE',
+                  reasoning: 'Transcript JSON must not replace the required artifact',
+                }),
+              ],
+              [],
+            ],
+          },
+        },
+      );
+      try {
+        const result = await new PlanningStrategy().execute(missingArtifact.context);
+        expect(result.success).toBe(true);
+        expect(
+          missingArtifact.taskCalls.filter(call => call.role === 'implementation'),
+        ).toHaveLength(2);
+        expect(missingArtifact.decisions).toEqual(['CONTINUE_DEVELOPMENT', 'DEVELOPMENT_COMPLETE']);
+      } finally {
+        await missingArtifact.cleanup();
       }
 
       const initiallyComplete = await createPlanningHarness(log, [], ['M1', 'M2'], undefined, {

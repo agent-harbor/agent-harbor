@@ -141,25 +141,6 @@ function parseAcpCmdForScenarioRole(
   return { binary: parsed.binary, args };
 }
 
-function collectEventText(value: unknown, output: string[] = []): string[] {
-  if (typeof value === 'string') {
-    output.push(value);
-    return output;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectEventText(item, output);
-    }
-    return output;
-  }
-  if (value && typeof value === 'object') {
-    for (const child of Object.values(value)) {
-      collectEventText(child, output);
-    }
-  }
-  return output;
-}
-
 async function fileExists(filePath: string): Promise<boolean> {
   try {
     await fs.access(filePath);
@@ -243,17 +224,19 @@ interface SupervisorOutput {
   statusUpdates?: {
     deliverablesCompleted?: number[] | undefined;
     verificationStatus?: Record<string, 'passing' | 'failing'> | undefined;
+    notes?: string | undefined;
   };
 }
 
 const SupervisorStatusUpdatesSchema = z.strictObject({
-  deliverablesCompleted: z.array(z.number().int().positive()).optional(),
+  deliverablesCompleted: z.array(z.number().int().nonnegative()).optional(),
   verificationStatus: z.record(z.string(), z.enum(['passing', 'failing'])).optional(),
+  notes: z.string().optional(),
 });
 
-const SupervisorOutputSchema = z.object({
+const SupervisorOutputSchema = z.strictObject({
   decision: SupervisorDecision,
-  reasoning: z.string().optional(),
+  reasoning: z.string().trim().min(1),
   statusUpdates: SupervisorStatusUpdatesSchema.optional(),
 });
 
@@ -1463,9 +1446,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     for (const reviewerType of reviewers) {
       const result = await this.executeReviewer(context, reviewerType, milestone);
-      if (result) {
-        outputs.push(result);
-      }
+      outputs.push(result);
     }
 
     return outputs;
@@ -1478,7 +1459,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     context: StrategyExecutionContext,
     reviewerType: string,
     milestone: Milestone,
-  ): Promise<ReviewerOutput | null> {
+  ): Promise<ReviewerOutput> {
     const { config, apiClient, recorder, emit, log } = context;
 
     log(`Running reviewer: ${reviewerType}`);
@@ -1500,7 +1481,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     });
     if (!sessionId) {
       log(`No session ID returned for reviewer ${reviewerType}`);
-      return null;
+      return this.invalidReviewerOutput(reviewerType, 'reviewer session returned no session ID');
     }
 
     await context.setActiveSessionId(sessionId);
@@ -1560,7 +1541,14 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     if (finalStatus !== 'completed') {
       log(`Reviewer ${reviewerType} failed with status: ${finalStatus}`);
-      return null;
+      // A failed session's artifact is not valid review evidence. Removing it
+      // also keeps restart recovery from trusting output produced by a session
+      // that never reached the completed lifecycle state.
+      await fs.rm(outputPath.absolute, { force: true });
+      return this.invalidReviewerOutput(
+        reviewerType,
+        `reviewer session ended with status: ${finalStatus}`,
+      );
     }
 
     // Try to read reviewer output
@@ -1661,12 +1649,14 @@ export class PlanningStrategy implements ExecutionStrategy {
       });
     }
 
-    // Try to read supervisor output
+    // Only the required decision artifact is authoritative. Transcript text is
+    // intentionally not a fallback: an agent that printed otherwise-valid JSON
+    // but failed to write the requested file has not satisfied the output gate.
     let output: string | undefined;
     try {
       output = await fs.readFile(decisionPath.absolute, 'utf-8');
     } catch {
-      output = collectEventText(events).join('\n');
+      // Missing decision artifact is parsed conservatively below.
     }
 
     return {
@@ -1783,6 +1773,15 @@ export class PlanningStrategy implements ExecutionStrategy {
         return this.invalidReviewerOutput(reviewerType, 'reviewer output is not a JSON object');
       }
       const candidate = parsed as Record<string, unknown>;
+      const claimedReviewerType = candidate['reviewerType'];
+      if (typeof claimedReviewerType !== 'string' || claimedReviewerType !== reviewerType) {
+        return this.invalidReviewerOutput(
+          reviewerType,
+          typeof claimedReviewerType === 'string'
+            ? `reviewerType mismatch: expected ${reviewerType}, received ${claimedReviewerType}`
+            : 'reviewerType is missing or invalid',
+        );
+      }
       const fixesApplied = candidate['fixesApplied'];
       const blockingIssues = candidate['blockingIssues'];
       const warnings = candidate['warnings'];
@@ -1797,8 +1796,7 @@ export class PlanningStrategy implements ExecutionStrategy {
         return this.invalidReviewerOutput(reviewerType, 'reviewer output fields are invalid');
       }
       return {
-        reviewerType:
-          typeof candidate['reviewerType'] === 'string' ? candidate['reviewerType'] : reviewerType,
+        reviewerType,
         fixesApplied,
         blockingIssues,
         warnings,
@@ -2288,8 +2286,19 @@ ${decisionPath}
 Use this structure:
 {
   "decision": "CONTINUE_DEVELOPMENT | NEW_REVIEW_ROUND | MILESTONE_COMPLETE | DEVELOPMENT_COMPLETE | BLOCKED | ABANDONED",
-  "reasoning": "detailed explanation of your decision"
+  "reasoning": "detailed explanation of your decision",
+  "statusUpdates": {
+    "deliverablesCompleted": [0],
+    "verificationStatus": {
+      "test_name": "passing"
+    },
+    "notes": "optional notes to add to implementation details"
+  }
 }
+
+The \`statusUpdates\` object is optional. If present, deliverable indices are
+zero-based nonnegative integers, verification values are exactly \`passing\` or
+\`failing\`, and \`notes\` is optional. Do not add fields outside this structure.
 
 ## Decision Guidelines
 - Choose MILESTONE_COMPLETE only if all deliverables are checked and tests pass
@@ -2355,7 +2364,7 @@ Use this structure:
 
       return {
         decision: result.data.decision,
-        reasoning: result.data.reasoning ?? 'No reasoning provided',
+        reasoning: result.data.reasoning,
         ...(result.data.statusUpdates ? { statusUpdates: result.data.statusUpdates } : {}),
       };
     } catch {
