@@ -1157,7 +1157,7 @@ impl DurableSessionInspectionStore {
         ensure_private_directory(&self.root)?;
         let file = open_lock_file_no_follow(&self.lock_path())?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata_has_multiple_links(&metadata) {
+        if !metadata.is_file() || file_has_multiple_links(&file) {
             return Err(InspectionCaptureError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "durable inspection lock is not a private regular file",
@@ -1942,7 +1942,7 @@ fn read_regular_file_bounded(path: &Path, maximum: usize) -> std::io::Result<Vec
     let file = open_readonly_no_follow(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
-        || metadata_has_multiple_links(&metadata)
+        || file_has_multiple_links(&file)
         || !metadata_has_private_mode(&metadata)
     {
         return Err(std::io::Error::new(
@@ -2022,19 +2022,50 @@ fn reject_existing_symlink(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn metadata_has_multiple_links(metadata: &fs::Metadata) -> bool {
+fn file_has_multiple_links(file: &File) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    metadata.nlink() != 1
+    match file.metadata() {
+        Ok(metadata) => metadata.nlink() != 1,
+        // A file we cannot stat cannot be shown to have exactly one link.
+        Err(_) => true,
+    }
 }
 
+/// Windows link count, read from the open handle.
+///
+/// `std::os::windows::fs::MetadataExt::number_of_links` is the obvious call and
+/// is NOT usable: it sits behind the unstable `windows_by_handle` feature
+/// (rust-lang/rust#63010), so it does not compile on a stable toolchain and made
+/// the whole workspace fail to build on Windows. `GetFileInformationByHandle` is
+/// the stable equivalent and is in fact the better primitive here -- it answers
+/// for the handle we already hold and just validated, rather than re-resolving
+/// the path, so it cannot be raced between the check and the use.
+///
+/// Note the count is exact on NTFS/ReFS but may read 1 regardless on some SMB
+/// and FAT volumes; on those this check is best-effort, which is why it is one
+/// of several conditions rather than the only one.
 #[cfg(windows)]
-fn metadata_has_multiple_links(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    metadata.number_of_links() != Some(1)
+fn file_has_multiple_links(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is owned by `file` and stays open for this call, and
+    // `information` is a correctly sized, writable, properly aligned output
+    // buffer that the API only writes on success.
+    let queried = unsafe { GetFileInformationByHandle(handle, &mut information) };
+    if queried == 0 {
+        // Fail closed: an unanswerable link count is not evidence of one link.
+        return true;
+    }
+    information.nNumberOfLinks != 1
 }
 
 #[cfg(not(any(unix, windows)))]
-fn metadata_has_multiple_links(_metadata: &fs::Metadata) -> bool {
+fn file_has_multiple_links(_file: &File) -> bool {
     // Platforms without a link-count API cannot establish the single-link
     // invariant, so fail closed instead of trusting an aliased file.
     true

@@ -389,6 +389,10 @@ fuser = { workspace = true, features = ["libfuse"], optional = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
+  # `GetFileInformationByHandle` for the hard-link count in
+  # `durable_session_inspection`. The `std` spelling of that query,
+  # `MetadataExt::number_of_links`, is nightly-only (`windows_by_handle`).
+  "Win32_Storage_FileSystem",
   "Win32_System_Threading",
 ] }
 
