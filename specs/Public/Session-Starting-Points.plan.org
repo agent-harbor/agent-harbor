@@ -6014,6 +6014,11 @@
       host Git state are excluded; dirty tracked changes are serialized as an
       explicit carrier patch. Direct submodules are materialized, while nested
       or unresolved submodules fail closed.
+    - Git fixture commits supply deterministic author and committer names and
+      emails on each commit subprocess. Repository initialization does not
+      install local identity configuration, so commits made in ordinary clones
+      and submodule-add clones do not depend on repository, global, system, or
+      host-HOME identity configuration.
     - `crates/ah-vm-recipe/src/docker.rs` lowers the dependency context before
       the checkout seed, streams BuildKit stdout/stderr into an append-only
       caller log when requested, and exposes the production
@@ -6110,6 +6115,19 @@
       mocks: Git output only; the production shell helper is extracted and executed
       status: passed
       evidence: Independent verification on 2026-09-08 passed this regression and the real-Git recursive regression via `just test-rust-single agent_harbor_starting_point_refresh`, 2 selected and passed with 0 failed and 0 ignored. The owning `just test-rust-package ah-vm-recipe` gate selected 227 tests: 225 passed, 2 failed, and 0 skipped, so it is not represented as passing. Both failures abort during fixture setup when committing inside cloned submodules whose source-local Git author configuration is not inherited; they do not execute the changed shell helper. The previously timed-out Nix plus OCI archive test passed in 1657.74 seconds during this full gate. `just fmt-rust-check`, `just lint-rust`, changed-script `bash -n` and shfmt checks, `git diff --check`, and changed-file `prek run --files` for all three modified paths passed. Repository-wide `just lint-specs` remained non-green only for three unchanged trailing-space/final-newline errors in `third_party/winfsp-sys/README.md`; it reported no error for this plan.
+
+    - test_name: fixture_commits_use_command_local_identity_without_git_config
+      description: Creates a source repository and clone with no local Git
+      identity, disables system and inherited command-scope configuration,
+      installs only `user.useConfigOnly=true` in an explicit isolated global
+      config, clears inherited identity variables, and proves both add-all and
+      staged-index fixture commit paths record the deterministic M68 author and
+      committer without staging unrelated files.
+      test_type: unit regression with real Git repositories
+      file: crates/ah-vm-recipe/src/git_seed.rs
+      mocks: none
+      status: passed
+      evidence: Red-before reproduction retained in the 2026-09-08 JUnit report and unique test logs ran the owning `ah-vm-recipe` package under the test runner's isolated HOME and selected 227 tests: 225 passed, 2 failed, and 0 skipped. `bounded_carrier_preserves_dirty_superproject_submodule_and_layer4_advance` and `carrier_rejects_nested_and_staged_submodule_gitlinks` both reached fixture commits inside submodule-add clones and exited 128 with `Author identity unknown`; the parent helper depended on source-local identity configuration that clones do not inherit. Independent green verification on 2026-09-08 strengthened this regression to exclude inherited global and command-scope Git config, assert source and clone local config contain no identity, assert exact author and committer values after both helper paths, and prove the staged-index helper leaves an unrelated file untracked. Standard `just test-rust-single` runs selected and passed this regression and each of the two exact formerly failing regressions separately: each was 1 passed, 0 failed, and 0 ignored. The owning `just test-rust-package ah-vm-recipe` gate then selected 228 tests: 228 passed, 0 failed, and 0 skipped; `nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget` passed in 1662.19 seconds. Static review found the shared helper is the module's only literal `git commit` call, and history searches across all current local and fetched refs found no equivalent fix. `just fmt-rust-check`, `just lint-rust`, `git diff --check`, and changed-file `prek run --files crates/ah-vm-recipe/src/git_seed.rs specs/Public/Session-Starting-Points.plan.org` passed.
 
     - test_name: production_dependency_context_evaluates_ci_devshell
       description: Materializes the actual production compact dependency context

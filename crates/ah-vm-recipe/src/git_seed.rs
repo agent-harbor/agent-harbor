@@ -1803,6 +1803,13 @@ mod tests {
         command(log, repo, "git", args, None)
     }
 
+    const FIXTURE_GIT_IDENTITY: [(&str, &str); 4] = [
+        ("GIT_AUTHOR_NAME", "M68 Test"),
+        ("GIT_AUTHOR_EMAIL", "m68@example.invalid"),
+        ("GIT_COMMITTER_NAME", "M68 Test"),
+        ("GIT_COMMITTER_EMAIL", "m68@example.invalid"),
+    ];
+
     fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -1881,15 +1888,50 @@ mod tests {
                 &format!("--object-format={object_format}"),
             ],
         )?;
-        git(log, path, &["config", "user.name", "M68 Test"])?;
-        git(log, path, &["config", "user.email", "m68@example.invalid"])?;
         Ok(())
     }
 
     fn commit_all(log: &mut File, repo: &Path, message: &str) -> Result<String> {
-        git(log, repo, &["add", "-A"])?;
-        git(log, repo, &["commit", "--quiet", "-m", message])?;
-        git(log, repo, &["rev-parse", "HEAD"])
+        commit_all_with_environment(log, repo, message, &[])
+    }
+
+    fn commit_all_with_environment(
+        log: &mut File,
+        repo: &Path,
+        message: &str,
+        environment: &[(&str, &str)],
+    ) -> Result<String> {
+        command_with_env(log, repo, "git", &["add", "-A"], None, environment)?;
+
+        commit_index_with_environment(log, repo, message, environment)?;
+        command_with_env(log, repo, "git", &["rev-parse", "HEAD"], None, environment)
+    }
+
+    fn commit_index(log: &mut File, repo: &Path, message: &str) -> Result<()> {
+        commit_index_with_environment(log, repo, message, &[])
+    }
+
+    fn commit_index_with_environment(
+        log: &mut File,
+        repo: &Path,
+        message: &str,
+        environment: &[(&str, &str)],
+    ) -> Result<()> {
+        // A clone, including the clone made by `git submodule add`, does not
+        // inherit the source repository's local identity. Supply both Git
+        // identities on the commit process itself so fixture creation never
+        // consults repository, host, or developer configuration for them.
+        let mut commit_environment = environment.to_vec();
+        commit_environment.extend(FIXTURE_GIT_IDENTITY);
+        command_with_env(
+            log,
+            repo,
+            "git",
+            &["commit", "--quiet", "-m", message],
+            None,
+            &commit_environment,
+        )?;
+        Ok(())
     }
 
     fn add_direct_submodule(
@@ -1988,6 +2030,179 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_commits_use_command_local_identity_without_git_config() {
+        run_logged_test("fixture-commit-hermetic-identity", |log| -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let isolated_home = temp.path().join("home");
+            let isolated_xdg = temp.path().join("xdg");
+            let isolated_global_config = temp.path().join("global.gitconfig");
+            fs::create_dir_all(&isolated_home)?;
+            fs::create_dir_all(&isolated_xdg)?;
+            let home = isolated_home.to_str().context("isolated HOME path UTF-8")?;
+            let xdg = isolated_xdg.to_str().context("isolated XDG_CONFIG_HOME path UTF-8")?;
+            let global_config_path = isolated_global_config
+                .to_str()
+                .context("isolated global Git config path UTF-8")?;
+            let environment = [
+                ("HOME", home),
+                ("USERPROFILE", home),
+                ("XDG_CONFIG_HOME", xdg),
+                ("GIT_CONFIG_GLOBAL", global_config_path),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_COUNT", "0"),
+                ("GIT_CONFIG_PARAMETERS", ""),
+                ("GIT_AUTHOR_NAME", ""),
+                ("GIT_AUTHOR_EMAIL", ""),
+                ("GIT_COMMITTER_NAME", ""),
+                ("GIT_COMMITTER_EMAIL", ""),
+                ("EMAIL", ""),
+            ];
+
+            // Prohibit Git from synthesizing an identity while leaving the
+            // isolated global configuration deliberately free of one.
+            command_with_env(
+                log,
+                temp.path(),
+                "git",
+                &["config", "--global", "user.useConfigOnly", "true"],
+                None,
+                &environment,
+            )?;
+
+            let source = temp.path().join("source");
+            init_repo(log, &source, "sha1")?;
+            let source_local_config = command_with_env(
+                log,
+                &source,
+                "git",
+                &["config", "--local", "--list"],
+                None,
+                &environment,
+            )?;
+            if config_contains_identity(&source_local_config) {
+                bail!(
+                    "repository initialization unexpectedly installed a local Git identity: \
+                     {source_local_config}"
+                );
+            }
+            write_file(&source.join("tracked.txt"), b"source\n")?;
+            commit_all_with_environment(log, &source, "source", &environment)?;
+
+            let clone = temp.path().join("clone");
+            command_with_env(
+                log,
+                temp.path(),
+                "git",
+                &[
+                    "clone",
+                    "--quiet",
+                    source.to_str().context("source repository path UTF-8")?,
+                    clone.to_str().context("clone repository path UTF-8")?,
+                ],
+                None,
+                &environment,
+            )?;
+            let local_config = command_with_env(
+                log,
+                &clone,
+                "git",
+                &["config", "--local", "--list"],
+                None,
+                &environment,
+            )?;
+            if config_contains_identity(&local_config) {
+                bail!("clone unexpectedly inherited a local Git identity: {local_config}");
+            }
+            let global_config = command_with_env(
+                log,
+                &clone,
+                "git",
+                &["config", "--global", "--list"],
+                None,
+                &environment,
+            )?;
+            if config_contains_identity(&global_config) {
+                bail!("isolated HOME unexpectedly contains a Git identity: {global_config}");
+            }
+
+            write_file(&clone.join("tracked.txt"), b"clone\n")?;
+            commit_all_with_environment(log, &clone, "clone", &environment)?;
+            assert_fixture_commit_identity(log, &clone, &environment)?;
+
+            write_file(&clone.join("staged.txt"), b"staged\n")?;
+            command_with_env(
+                log,
+                &clone,
+                "git",
+                &["add", "--", "staged.txt"],
+                None,
+                &environment,
+            )?;
+            write_file(&clone.join("unstaged.txt"), b"unstaged\n")?;
+            commit_index_with_environment(log, &clone, "staged only", &environment)?;
+            assert_fixture_commit_identity(log, &clone, &environment)?;
+
+            let committed_paths = command_with_env(
+                log,
+                &clone,
+                "git",
+                &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                None,
+                &environment,
+            )?;
+            assert_eq!(committed_paths, "staged.txt");
+            let status = command_with_env(
+                log,
+                &clone,
+                "git",
+                &["status", "--porcelain=v1", "--untracked-files=all"],
+                None,
+                &environment,
+            )?;
+            assert_eq!(status, "?? unstaged.txt");
+            Ok(())
+        });
+    }
+
+    fn config_contains_identity(config: &str) -> bool {
+        config.lines().any(|line| {
+            let Some((key, _value)) = line.split_once('=') else {
+                return false;
+            };
+            [
+                "user.name",
+                "user.email",
+                "author.name",
+                "author.email",
+                "committer.name",
+                "committer.email",
+            ]
+            .iter()
+            .any(|identity_key| key.eq_ignore_ascii_case(identity_key))
+        })
+    }
+
+    fn assert_fixture_commit_identity(
+        log: &mut File,
+        repo: &Path,
+        environment: &[(&str, &str)],
+    ) -> Result<()> {
+        let identity = command_with_env(
+            log,
+            repo,
+            "git",
+            &["show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", "HEAD"],
+            None,
+            environment,
+        )?;
+        assert_eq!(
+            identity.as_bytes(),
+            b"M68 Test\0m68@example.invalid\0M68 Test\0m68@example.invalid"
+        );
         Ok(())
     }
 
@@ -2096,14 +2311,10 @@ mod tests {
 
                 let submodule_checkout = root.join("platform");
                 git(log, &submodule_checkout, &["add", "platform.txt"])?;
-                git(
-                    log,
-                    &submodule_checkout,
-                    &["commit", "--quiet", "-m", "platform v2"],
-                )?;
+                commit_index(log, &submodule_checkout, "platform v2")?;
                 let submodule_v2 = git(log, &submodule_checkout, &["rev-parse", "HEAD"])?;
                 git(log, &root, &["add", "tracked.txt", "platform"])?;
-                git(log, &root, &["commit", "--quiet", "-m", "root v2"])?;
+                commit_index(log, &root, "root v2")?;
                 let root_v2 = git(log, &root, &["rev-parse", "HEAD"])?;
 
                 let root_bundle = temp.path().join("root.bundle");
@@ -2713,7 +2924,7 @@ tags = ["latest"]
                         &format!("120000,{oid},tracked-link"),
                     ],
                 )?;
-                git(log, &root, &["commit", "--quiet", "-m", "link fixture"])?;
+                commit_index(log, &root, "link fixture")?;
                 git(log, &root, &["checkout", "--", "tracked-link"])?;
 
                 // The fixture only proves anything if Git really materialized
