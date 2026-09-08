@@ -125,6 +125,17 @@ mechanism beside =branchSession=, which already did the job.
   Removed eight times. Remove it again if =--locked= exits 101.
 - Never =git worktree remove --force= near the junctioned =platform=
   submodule; it follows the junction and empties the real checkout.
+- **Push to =dev=, not to =main=.** =dev= is the integration branch. If =dev=
+  and =main= have diverged, MERGE them with a merge commit and fast-forward
+  push to both — do not force, and do not push a topic branch straight to
+  =main=. =agents= is kept level with them.
+
+  This campaign pushed =HEAD= to all three simultaneously for its whole length.
+  That produced correct results only because the three happened to stay level;
+  it is not the procedure, and it would have quietly diverged the moment
+  someone landed on =dev= alone. Check
+  =git rev-list --left-right --count agent-harbor-product/main...agent-harbor-product/dev=
+  before pushing, and merge if it is not =0 0=.
 - 8 =hosted_boot_pg= / =hosted_rls_boot= tests need
   =just test-hosted-serving-split-pg= and fail on =DATABASE_URL= otherwise.
 
