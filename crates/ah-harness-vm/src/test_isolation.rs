@@ -3855,12 +3855,30 @@ fi"#
                     "--recurse-submodules",
                 ]),
             );
+            // Every path below crosses into Git-Bash, so spell them the way MSYS
+            // accepts: forward slashes. This is the same `bash_path` idiom the
+            // ah-cli Windows sandbox tests use, and on Unix there is no backslash
+            // to replace, so it is a no-op there.
+            //
+            // A native `D:\a\b` reaches GNU tar as a literal name, and
+            // `--force-local` does not help -- that flag only stops the `host:path`
+            // reading of the ARCHIVE name. Reproduced directly:
+            //
+            //   tar -C 'D:\...\out' --force-local -xf 'D:\...\a.tar'
+            //     -> tar: D\:\ah-temp\tt3\\out: Cannot open: No such file
+            //
+            // which is the failure this test hit, verbatim. Note the failing
+            // argument is `-C`, not `-f`: on the create side `-C 'D:\...' -cf -`
+            // happens to work, so the breakage only shows up on extraction, which
+            // is why the archive step reported success right before this.
+            // Both spellings are fixed here rather than only the one that failed.
+            let bash_path = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
             let archive_command = legacy_git_tracked_archive_command(&workspace);
             run(
                 "tracked archive",
                 std::process::Command::new("bash").arg("-lc").arg(format!(
                     "{archive_command} > {}",
-                    shell_escape(&archive_path.display().to_string())
+                    shell_escape(&bash_path(&archive_path))
                 )),
             );
             // Extract with the same shell — and therefore the same `tar` — that
@@ -3883,8 +3901,8 @@ fi"#
                 "archive extraction",
                 std::process::Command::new("bash").arg("-lc").arg(format!(
                     "tar -C {} --no-same-owner --no-overwrite-dir --force-local -xf {}",
-                    shell_escape(&extracted.display().to_string()),
-                    shell_escape(&archive_path.display().to_string()),
+                    shell_escape(&bash_path(&extracted)),
+                    shell_escape(&bash_path(&archive_path)),
                 )),
             );
 

@@ -3398,6 +3398,11 @@ tags = ["latest"]
         );
     }
 
+    // Both helpers exist only for the two `#[cfg(unix)]` warmup-verifier tests
+    // above -- they run the Linux guest script on the host -- so they carry the
+    // same gate. Without it they are dead code on Windows, and `prek` runs clippy
+    // with `-D warnings`.
+    #[cfg(unix)]
     fn run_dependency_warmup_verifier(
         log: &mut File,
         warmup: &Path,
@@ -3407,6 +3412,7 @@ tags = ["latest"]
         run_dependency_warmup_verifier_with_environment(log, warmup, source_root, project_root, &[])
     }
 
+    #[cfg(unix)]
     fn run_dependency_warmup_verifier_with_environment(
         log: &mut File,
         warmup: &Path,
