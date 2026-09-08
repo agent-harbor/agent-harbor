@@ -133,11 +133,14 @@ export {
   createSSEClient,
   waitForSessionCompletion,
   collectSessionEvents,
+  SessionEventCollectionTimeoutError,
   type SSEEventType,
   type SessionEventHandler,
   type ConnectionEventHandler,
   type SSEClientOptions,
 } from '@agent-harbor/sse-client';
+
+export { collectSessionEventsWithStatusFallback } from './session-events.js';
 
 // =============================================================================
 // Status File Parser/Writer (re-exported from @agent-harbor/milestones-file)

@@ -41,11 +41,10 @@
 //! - Unified E2E test (tests/unified-e2e/) passes with the new flow
 //! - `ah agent start --agent codex` continues to work (backward compatibility)
 
-#[cfg(unix)]
-use std::path::Path;
 use std::{
+    ffi::OsString,
     net::{SocketAddr, ToSocketAddrs},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use clap::Args;
@@ -62,6 +61,18 @@ const REVIEW_ACCEPTED_REPORT_STABLE_SECONDS: u64 = 5;
 const REVIEW_ACCEPTED_REPORT_POLL_SECONDS: u64 = 2;
 #[cfg(unix)]
 const REVIEW_ACCEPTED_REPORT_CLEANUP_SECONDS: u64 = 5;
+
+/// Construct an AH-owned recursive process without consulting ambient `PATH`.
+///
+/// `AH_BIN` remains part of the direct-launcher contract because the recording
+/// wrapper uses it for the `--no-record` child. Setting it to the same native
+/// path as the program keeps both process levels on one version and preserves
+/// spaces and non-UTF-8 path bytes through [`std::ffi::OsStr`].
+pub(crate) fn owned_ah_command(executable: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    command.env("AH_BIN", executable);
+    command
+}
 
 /// Compute an auto-generated AHR recording output path.
 ///
@@ -98,31 +109,31 @@ fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
 /// `--no-record` to prevent infinite recursion.
 ///
 /// Returns `(program, args)` suitable for `RecordArgs`.
-fn build_no_record_command() -> (String, Vec<String>) {
-    build_no_record_command_from_args(std::env::args().collect(), std::env::var_os("AH_BIN"))
+fn build_no_record_command() -> anyhow::Result<(String, Vec<String>)> {
+    build_no_record_command_from_args(std::env::args_os().collect(), std::env::var_os("AH_BIN"))
 }
 
 fn build_no_record_command_from_args(
-    mut env_args: Vec<String>,
-    ah_bin: Option<std::ffi::OsString>,
-) -> (String, Vec<String>) {
-    let argv0 = if env_args.is_empty() {
-        None
-    } else {
-        Some(env_args.remove(0))
-    };
+    mut env_args: Vec<OsString>,
+    ah_bin: Option<OsString>,
+) -> anyhow::Result<(String, Vec<String>)> {
+    if !env_args.is_empty() {
+        env_args.remove(0);
+    }
 
     let program = if let Some(ah_bin) = ah_bin {
-        ah_bin.to_string_lossy().to_string()
-    } else if let Some(argv0) = argv0 {
-        argv0
+        recorder_utf8_argument(ah_bin, "AH_BIN")?
     } else {
-        // Fallback: resolve from current exe
-        std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "ah".to_string())
+        let executable = std::env::current_exe()
+            .map_err(|error| anyhow::anyhow!("locating current ah executable: {error}"))?;
+        recorder_utf8_argument(executable.into_os_string(), "current ah executable")?
     };
+
+    let mut env_args = env_args
+        .into_iter()
+        .enumerate()
+        .map(|(index, arg)| recorder_utf8_argument(arg, &format!("argument {index}")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     // Insert --no-record right after the subcommand name.
     // env_args[0] is the subcommand (e.g., "claude", "codex").
@@ -133,7 +144,15 @@ fn build_no_record_command_from_args(
         env_args.push("--no-record".to_string());
     }
 
-    (program, env_args)
+    Ok((program, env_args))
+}
+
+fn recorder_utf8_argument(value: OsString, description: &str) -> anyhow::Result<String> {
+    value.into_string().map_err(|_| {
+        anyhow::anyhow!(
+            "{description} is not valid UTF-8; the session recorder command boundary requires UTF-8"
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -1498,7 +1517,7 @@ macro_rules! define_agent_launcher {
                 prompt: Option<String>,
             ) -> anyhow::Result<()> {
                 let session_id = uuid::Uuid::new_v4().to_string();
-                let (mut command, mut args) = build_no_record_command();
+                let (mut command, mut args) = build_no_record_command()?;
                 if let Some((wrapped_command, wrapped_args)) =
                     wrap_no_record_command_for_review_report_acceptance(&command, &args)
                 {
@@ -1980,15 +1999,14 @@ mod tests {
 
         let (program, args) = build_no_record_command_from_args(
             vec![
-                "/workspace/target/debug/ah".to_string(),
-                "codex".to_string(),
-                "--prompt-file".to_string(),
-                "/tmp/review.prompt.md".to_string(),
+                "/workspace/target/debug/ah".into(),
+                "codex".into(),
+                "--prompt-file".into(),
+                "/tmp/review.prompt.md".into(),
             ],
-            Some(std::ffi::OsString::from(
-                "/tmp/ah-review/run/recording-daemon/ah",
-            )),
-        );
+            Some(OsString::from("/tmp/ah-review/run/recording-daemon/ah")),
+        )
+        .expect("UTF-8 recursive command should be representable by RecordArgs");
 
         assert_eq!(
             program,
@@ -2005,6 +2023,110 @@ mod tests {
                 "/tmp/review.prompt.md".to_string(),
             ],
             "argv0 must be removed before inserting --no-record; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn no_record_command_without_ah_bin_uses_current_executable_not_argv0() {
+        let log = write_test_log(
+            "no-record-command-current-executable-fallback",
+            "verifies recorder recursion cannot be redirected through argv0 or ambient PATH\n",
+        );
+        let expected = std::env::current_exe()
+            .expect("locate current test executable")
+            .into_os_string()
+            .into_string()
+            .expect("test executable path must be UTF-8");
+
+        let (program, args) = build_no_record_command_from_args(
+            vec!["ah-from-ambient-path".into(), "codex".into()],
+            None,
+        )
+        .expect("current executable should be representable by RecordArgs");
+
+        assert_eq!(program, expected, "{}", log_failure_hint(&log));
+        assert_eq!(
+            args,
+            vec!["codex".to_string(), "--no-record".to_string()],
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn owned_ah_command_pins_program_and_recursive_environment_to_one_path() {
+        let log = write_test_log(
+            "owned-ah-command-pins-program-and-environment",
+            "verifies an AH-owned child and its recording recursion use one explicit executable\n",
+        );
+        let executable = PathBuf::from("/tmp/newer ah fixture");
+        let command = owned_ah_command(&executable);
+
+        assert_eq!(
+            command.get_program(),
+            executable.as_os_str(),
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            command.get_envs().any(|(key, value)| {
+                key == std::ffi::OsStr::new("AH_BIN") && value == Some(executable.as_os_str())
+            }),
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_ah_command_preserves_non_utf8_executable_bytes() {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+        let log = write_test_log(
+            "owned-ah-command-preserves-native-path-bytes",
+            "verifies direct recursive process construction does not lossy-convert native paths\n",
+        );
+        let executable = PathBuf::from(OsString::from_vec(b"/tmp/newer-ah-\xff".to_vec()));
+        let command = owned_ah_command(&executable);
+        let recursive = command
+            .get_envs()
+            .find_map(|(key, value)| (key == std::ffi::OsStr::new("AH_BIN")).then_some(value))
+            .flatten()
+            .expect("AH_BIN must be set");
+
+        assert_eq!(
+            command.get_program().as_bytes(),
+            executable.as_os_str().as_bytes(),
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            recursive.as_bytes(),
+            executable.as_os_str().as_bytes(),
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recording_recursion_rejects_non_utf8_ah_bin_without_lossy_execution() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let log = write_test_log(
+            "recording-recursion-rejects-non-utf8-ah-bin",
+            "verifies the UTF-8 RecordArgs boundary fails closed instead of changing an executable path\n",
+        );
+        let error = build_no_record_command_from_args(
+            vec!["ah".into(), "codex".into()],
+            Some(OsString::from_vec(b"/tmp/ah-\xff".to_vec())),
+        )
+        .expect_err("a non-UTF-8 AH_BIN must not be executed through a lossy path");
+
+        assert!(
+            error.to_string().contains("AH_BIN is not valid UTF-8"),
+            "unexpected error: {error:#}; {}",
             log_failure_hint(&log)
         );
     }

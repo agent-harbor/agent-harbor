@@ -184,17 +184,16 @@ pub struct ImplementArgs {
     #[arg(long)]
     pub max_retries: Option<u32>,
 
-    /// Per-session timeout in milliseconds.
+    /// Optional per-session deadline in milliseconds.
     ///
-    /// Threaded to the loop driver's `--timeout`, this bounds how long the driver
-    /// waits for a single agent session (implementation, coordination, review, or
-    /// supervision) to finish before treating it as timed out. The loop driver's
-    /// own default is only 10 minutes (600000 ms), which is far too short for
-    /// real milestone implementation — a milestone that builds a crate with tests
-    /// routinely runs longer — so `ah implement` defaults this to 2 hours. Raise
-    /// it further for very large milestones.
-    #[arg(long, default_value_t = 7_200_000)]
-    pub timeout: u64,
+    /// When omitted, implementation, coordination, review, and supervision
+    /// sessions have no wall-clock deadline and finish through their normal
+    /// lifecycle, cancellation, or process/transport failure. An explicit value
+    /// is threaded to the session-based generalized workflow loops and the
+    /// retained native loop-driver path. Agentic mode rejects this option because
+    /// its supervisor is governed by process liveness and its relaunch watchdog.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=2_147_483_647))]
+    pub timeout: Option<u32>,
 
     /// Categories Agent Harbor may answer automatically (via the Manager)
     /// instead of asking a human. Comma-separated set of
@@ -418,7 +417,6 @@ impl ImplementArgs {
             format!("--agent={}", self.agent),
             format!("--working-copy={}", self.working_copy.as_str()),
             format!("--mode={}", self.mode),
-            format!("--timeout={}", self.timeout),
             format!("--workspace={}", repo_root.display()),
         ];
         if let Some(milestones) = &self.milestones {
@@ -432,6 +430,9 @@ impl ImplementArgs {
         }
         if let Some(max_retries) = self.max_retries {
             args.push(format!("--max-retries={max_retries}"));
+        }
+        if let Some(timeout) = self.timeout {
+            args.push(format!("--timeout={timeout}"));
         }
         if let Some(remote) = &self.remote_server {
             args.push(format!("--remote-server={remote}"));
@@ -968,8 +969,8 @@ pub struct AgenticSupervisorLaunch<'a> {
 /// - writes the driver prompt to a process-scoped file under `.ah/`,
 /// - exports the shared campaign REST server (`AH_REMOTE_SERVER` /
 ///   `AH_REST_BASE_URL`) plus the campaign agent (`AH_AGENT` / `AH_FORCE_AGENT`),
-/// - prepends the current executable's directory to `PATH` so inner bare `ah`
-///   commands resolve to THIS binary, and
+/// - pins `AH_BIN` to the current executable for AH-owned recursion and prepends
+///   its directory to `PATH` for bare `ah` commands authored by the agent, and
 /// - if `max_relaunches > 0`, relaunches the supervisor after an unclean exit
 ///   until either the external `is_campaign_complete` probe reports done or the
 ///   relaunch budget is exhausted. Because each round checkpoints to the durable
@@ -1018,7 +1019,7 @@ pub fn launch_agentic_supervisor(cfg: &AgenticSupervisorLaunch<'_>) -> anyhow::R
 
     let mut attempt: u32 = 0;
     loop {
-        let mut cmd = std::process::Command::new(&ah_bin);
+        let mut cmd = crate::agent_launchers::owned_ah_command(&ah_bin);
         cmd.args(&launch_args);
         cmd.current_dir(cfg.workspace);
         cmd.env(CAMPAIGN_SERVER_ENV, cfg.campaign_api_url);
@@ -1823,7 +1824,7 @@ fn build_loop_driver_args(
     working_copy: ah_fs_snapshots::WorkingCopyMode,
     no_sandbox: bool,
     max_retries: Option<u32>,
-    timeout_ms: u64,
+    timeout_ms: Option<u32>,
     guidance: Option<&str>,
     milestone_strategy: MilestoneStrategy,
     milestone_id: Option<&str>,
@@ -1916,12 +1917,13 @@ fn build_loop_driver_args(
     args.push("--working-copy-mode".to_string());
     args.push(working_copy_mode_to_driver_str(working_copy).to_string());
 
-    // Per-session timeout. The loop driver's own default (600000 ms / 10 min) is
-    // too short for real milestone implementation, so `ah implement` always
-    // states an explicit, generous timeout (defaulting to 2 hours) to avoid the
-    // driver abandoning a session that is legitimately still working.
-    args.push("--timeout".to_string());
-    args.push(timeout_ms.to_string());
+    // A per-session wall-clock deadline exists only when the operator requested
+    // one. Omitting the flag is the type-safe unbounded representation used by
+    // both the TypeScript driver and the generalized workflow loop.
+    if let Some(timeout_ms) = timeout_ms {
+        args.push("--timeout".to_string());
+        args.push(timeout_ms.to_string());
+    }
 
     // Only pass --no-sandbox when the operator requested it. Commander treats
     // --no-sandbox as a negation of the (default-true) `sandbox` option.
@@ -2212,7 +2214,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            None,
             None,
             MilestoneStrategy::Single,
             None,
@@ -2245,8 +2247,6 @@ mod tests {
                 "http://127.0.0.1:3001/api/v1",
                 "--working-copy-mode",
                 "in_place",
-                "--timeout",
-                "600000",
             ]
         );
 
@@ -2261,7 +2261,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -2314,7 +2314,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -2355,8 +2355,7 @@ mod tests {
 
     #[test]
     fn test_timeout_threaded_to_driver() {
-        // The per-session timeout must always be emitted explicitly (the driver's
-        // 10-minute default is too short for real milestone work).
+        // An explicitly requested per-session deadline reaches the driver.
         let args = build_loop_driver_args(
             Path::new("/opt/loop-driver"),
             Path::new("/repo/plan.milestones.org"),
@@ -2367,7 +2366,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             Some(3),
-            7_200_000,
+            Some(7_200_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -2378,6 +2377,69 @@ mod tests {
         );
         let pos = args.iter().position(|a| a == "--timeout").expect("must emit --timeout");
         assert_eq!(args[pos + 1], "7200000");
+    }
+
+    #[test]
+    fn test_timeout_is_omitted_from_driver_by_default() {
+        let args = build_loop_driver_args(
+            Path::new("/opt/loop-driver"),
+            Path::new("/repo/plan.milestones.org"),
+            Some("M2-M7"),
+            "codex",
+            None,
+            "http://127.0.0.1:8891",
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            true,
+            Some(3),
+            None::<u32>,
+            None,
+            MilestoneStrategy::Single,
+            None,
+            None,
+            None,
+            &[],
+            LoopMode::Rigid,
+        );
+
+        assert!(
+            !args.iter().any(|arg| arg == "--timeout"),
+            "the default invocation must not manufacture a session deadline: {args:?}"
+        );
+    }
+
+    #[test]
+    fn timeout_cli_accepts_only_the_supported_timer_range() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: ImplementArgs,
+        }
+
+        let maximum = Wrap::try_parse_from([
+            "implement",
+            "--file",
+            "plan.milestones.org",
+            "--timeout",
+            "2147483647",
+        ])
+        .expect("the maximum supported timer value must parse");
+        assert_eq!(maximum.args.timeout, Some(2_147_483_647));
+
+        for invalid in ["0", "-1", "1.5", "2147483648"] {
+            assert!(
+                Wrap::try_parse_from([
+                    "implement",
+                    "--file",
+                    "plan.milestones.org",
+                    "--timeout",
+                    invalid,
+                ])
+                .is_err(),
+                "unsupported timeout {invalid} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -2397,7 +2459,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             Some(3),
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -2446,7 +2508,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -2480,7 +2542,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             Some(3),
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -2577,7 +2639,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -3085,7 +3147,7 @@ mod tests {
             no_sandbox: false,
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
             max_retries: None,
-            timeout: 7_200_000,
+            timeout: None,
             auto_answer: None,
             allow_unverified_program: false,
         };
@@ -3114,7 +3176,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -3162,7 +3224,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             Some(3),
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -3411,7 +3473,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -3434,7 +3496,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             true,
             None,
-            600_000,
+            Some(600_000),
             Some("focus on the gate"),
             MilestoneStrategy::Single,
             None,
@@ -3478,7 +3540,7 @@ mod tests {
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Backlog,
             Some("M3"),
@@ -3590,7 +3652,7 @@ large = \"heavy\"
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             Some("M3"),
@@ -3624,7 +3686,7 @@ large = \"heavy\"
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             Some("M3"),
@@ -3706,7 +3768,7 @@ large = \"heavy\"
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Auto,
             Some("M3"),
@@ -3741,7 +3803,7 @@ large = \"heavy\"
                 ah_fs_snapshots::WorkingCopyMode::InPlace,
                 false,
                 None,
-                600_000,
+                Some(600_000),
                 None,
                 MilestoneStrategy::Auto,
                 Some("M3"),
@@ -3782,7 +3844,7 @@ large = \"heavy\"
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -3820,7 +3882,7 @@ large = \"heavy\"
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -3847,7 +3909,7 @@ large = \"heavy\"
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Backlog,
             Some("M3"),
@@ -3880,7 +3942,7 @@ large = \"heavy\"
             ah_fs_snapshots::WorkingCopyMode::InPlace,
             false,
             None,
-            600_000,
+            Some(600_000),
             None,
             MilestoneStrategy::Single,
             None,
@@ -3969,7 +4031,7 @@ large = \"heavy\"
             no_sandbox: false,
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
             max_retries: None,
-            timeout: 7_200_000,
+            timeout: None,
             auto_answer: None,
             allow_unverified_program: false,
         }
@@ -4317,6 +4379,7 @@ large = \"heavy\"
         args.no_sandbox = true;
         args.non_interactive = true;
         args.max_retries = Some(3);
+        args.timeout = Some(7_200_000);
         args.remote_server = Some("http://campaign.invalid:7777".to_string());
 
         let forwarded = args.engine_args(Path::new("/repo/p.org"), Path::new("/repo"));
@@ -4342,6 +4405,18 @@ large = \"heavy\"
                 "the hand-off dropped {expected}: {forwarded:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unstated_timeout_is_not_invented_for_the_engine() {
+        let args = args_with_positionals(None, None, "p.org");
+        assert!(
+            !args
+                .engine_args(Path::new("/repo/p.org"), Path::new("/repo"))
+                .iter()
+                .any(|arg| arg.starts_with("--timeout")),
+            "the generalized loop must remain unbounded when the operator gave no deadline"
+        );
     }
 
     /// The consent boundary travels EXPLICITLY or not at all.

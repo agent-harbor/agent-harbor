@@ -35,6 +35,9 @@ export {
   createSSEClient,
   waitForSessionCompletion,
   collectSessionEvents,
+  collectSessionEventsFromClient,
+  SessionEventCollectionTimeoutError,
+  type SessionEventCollectionClient,
 } from './client.js';
 
 // Re-export all types

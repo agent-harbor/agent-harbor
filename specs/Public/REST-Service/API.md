@@ -57,6 +57,46 @@ channel"](#the-enrollment-channel-server--executor) below):
    over the enrollment channel to the executor, awaits the response,
    and serializes the reply into the standard REST shape.
 
+Managed VM and devcontainer executors are ephemeral, but terminal session
+inspection is not. Before tearing down such an executor after a terminal
+launch result, the owning server MUST pull the final session diff, changed-file
+metadata, each per-file diff, and each non-deleted changed file body. It MUST
+validate and persist that data as one bounded, tenant-scoped server-owned
+inspection bundle before removing executor routes or destroying the runtime.
+The canonical remote child session id and every parent recording alias still
+bound to that exact child resolve to the same bundle. Rebound aliases are never
+captured or removed by the completing child.
+
+Terminal inspection bundles MUST survive a server restart and MUST preserve the
+normal REST redaction/share policy and ranged-file response semantics. Payloads
+with unsafe paths, inconsistent identities or file statistics, invalid base64,
+invalid content headers, too many files, or excessive individual/aggregate
+content or diff sizes cannot publish a partially validated bundle. The remote
+executor-RPC phase has a bounded deadline; any timeout or capture/publication
+error fails closed but MUST NOT prevent the subsequent runtime teardown. Once a
+validated filesystem publication starts, the server awaits it to completion so
+request cancellation cannot leave a writer publishing after route cleanup.
+Fresh failed captures leave unreadable reservation markers, while a failed
+same-child retry retains its last complete bundle. Storage is retained with the
+session metadata and reclaimed
+when its final canonical/parent session alias is explicitly deleted. Lookups
+are keyed by both authenticated tenant and session alias and fail closed on
+corruption or an unavailable requested snapshot. Live route bindings always
+take precedence over durable aliases, including for explicit snapshot queries;
+parent rebinding invalidates the superseded durable alias before replacement
+capture. Filesystem I/O, hashing, serialization/deserialization, body decoding,
+redaction, and durable response construction run outside asynchronous request
+workers. Store files and private directory leaves reject symlink substitution,
+and the next mutation sweeps crash-left temporary files and unreferenced
+bundles.
+
+Publication is crash-consistent per alias but is not a transaction spanning the
+canonical child and all parent aliases, so a crash may leave only a subset of
+those aliases readable. Fresh failed-capture reservation markers currently have
+no TTL. Orphan/temp reconciliation runs on the next durable-store mutation, not
+at server startup or on a background schedule; a server that performs no later
+mutation will retain that residue until an external or future reconciler runs.
+
 Endpoints under `/api/v1/sessions/{id}/...` MUST behave identically
 regardless of which side ultimately produces the answer. The server
 is responsible for the routing, not the client:
@@ -67,8 +107,9 @@ is responsible for the routing, not the client:
 2. Otherwise the server forwards a pull RPC over the enrollment
    channel and returns the executor's response, translated into the
    REST shape.
-3. If the executor is unreachable (enrollment connection broken, VM
-   stopped, executor crashed), the server responds with `503 Service
+3. If the executor is unreachable before a terminal inspection bundle was
+   captured (enrollment connection broken, VM stopped, executor crashed), the
+   server responds with `503 Service
 Unavailable` and a machine-readable
    `{ "code": "executor_unreachable", "executor": ... }` body so
    clients can distinguish a "not yet captured" from a "cannot reach
@@ -2892,7 +2933,7 @@ Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search
 
 #### File Operations and Diffs
 
-> **Status: Implemented through M11 for snapshot-backed session diffs and file browsing.** The session-scoped multi-file diff endpoint `GET /api/v1/sessions/{id}/diff` is implemented on AgentFS snapshot anchors for Task Details. M11 adds session file listing, modified-file metadata, ranged raw file content, and per-path diff chunks. The M11 file browsing endpoints read from the session's selected/head snapshot by default, or an explicit `snapshotId` query when supplied; they do not read from the live workspace. Workspace tree browsing endpoints remain planned.
+> **Status: Implemented through M11 for snapshot-backed session diffs and file browsing, with durable terminal executor capture.** The session-scoped multi-file diff endpoint `GET /api/v1/sessions/{id}/diff` is implemented on AgentFS snapshot anchors for Task Details. M11 adds session file listing, modified-file metadata, ranged raw file content, and per-path diff chunks. The file browsing endpoints read from the session's selected/head snapshot by default, or an explicit `snapshotId` query when supplied; they do not read from an unrelated host workspace. VM/devcontainer sessions whose workspace is executor-resident are pulled while live and are captured into the bounded server-owned bundle specified above before terminal teardown, so these same surfaces and their `ah session` CLI clients remain available after route removal and server restart. Workspace tree browsing endpoints remain planned.
 
 Endpoints for TaskDetails page file browsing and diff viewing:
 

@@ -18,6 +18,7 @@ use crate::agentfs_snapshots::{
 use crate::ahr_events;
 use crate::config::DeploymentMode;
 use crate::conversation_export;
+use crate::durable_session_inspection::{DurableSessionInspectionStore, LoadedSessionInspection};
 use crate::error::ServerError;
 use crate::handlers::agentfs::{require_agentfs_branch_access, require_agentfs_snapshot_access};
 use crate::handlers::file_content::raw_file_response;
@@ -2086,9 +2087,11 @@ pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> V
 /// Load merged SQL/cache and AHR histories for a task projection page.
 ///
 /// Store failures are returned to the caller: lifecycle projections must fail
-/// closed instead of presenting stale persisted `running` rows. AHR reads are
-/// grouped in one blocking job so a large task page cannot block Tokio workers
-/// once per session.
+/// closed instead of presenting stale persisted `running` rows. Individual AHR
+/// recording failures are logged and isolated because persisted session state
+/// and valid sibling recordings can still produce a useful task list. AHR reads
+/// are grouped in one blocking job so a large task page cannot block Tokio
+/// workers once per session.
 pub(crate) async fn load_session_events_batch(
     state: &AppState,
     session_ids: &[String],
@@ -2116,13 +2119,18 @@ pub(crate) async fn load_session_events_batch(
                 state.config.recordings_dir.as_deref(),
                 &session_id,
             ) {
-                Some(path) => {
-                    load_ahr_session_events_from_path(&path, &session_id).map_err(|error| {
-                        ServerError::Internal(format!(
-                            "failed to replay task recording for session {session_id}: {error}"
-                        ))
-                    })?
-                }
+                Some(path) => match load_ahr_session_events_from_path(&path, &session_id) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        warn!(
+                            session_id = %session_id,
+                            path = %path.display(),
+                            error = %error,
+                            "ignoring unreadable AHR recording while building task projection"
+                        );
+                        Vec::new()
+                    }
+                },
                 None => Vec::new(),
             };
             events_by_session.insert(session_id, events);
@@ -4699,7 +4707,46 @@ async fn get_session_diff_scoped(
         }
     }
 
+    if let Some(inspection) =
+        load_durable_session_inspection(state, tenant_ctx, &session_id).await?
+    {
+        return run_durable_inspection_blocking(move || {
+            Ok(redacted_json_response(
+                durable_session_diff_response(&session_id, &inspection)?,
+                policy,
+            ))
+        })
+        .await;
+    }
+
     local_session_diff(state, tenant_ctx, session_id, policy).await
+}
+
+fn durable_session_diff_response(
+    session_id: &str,
+    inspection: &LoadedSessionInspection,
+) -> ServerResult<SessionDiffResponse> {
+    let payload = inspection.diff();
+    let files_changed = usize::try_from(payload.files_changed)
+        .map_err(|_| ServerError::Internal("durable changed-file count overflow".to_string()))?;
+    let lines_added = usize::try_from(payload.lines_added)
+        .map_err(|_| ServerError::Internal("durable lines-added count overflow".to_string()))?;
+    let lines_removed = usize::try_from(payload.lines_removed)
+        .map_err(|_| ServerError::Internal("durable lines-removed count overflow".to_string()))?;
+    Ok(SessionDiffResponse {
+        subject: SessionReference {
+            kind: "session".to_string(),
+            id: session_id.to_string(),
+        },
+        from: inspection.from_snapshot(),
+        to: inspection.to_snapshot(),
+        diff: payload.diff.clone(),
+        stat: payload.stat.clone(),
+        files_changed,
+        lines_added,
+        lines_removed,
+        files: inspection.files().cloned().collect(),
+    })
 }
 
 /// Internal: dispatch the M15 pull-RPC and translate the result into the
@@ -5043,6 +5090,21 @@ async fn list_session_files_scoped(
         }
     }
 
+    if let Some(inspection) = load_matching_durable_session_inspection(
+        state,
+        tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?
+    {
+        return run_durable_inspection_blocking(move || {
+            let response = list_durable_session_files(&session_id, &inspection, &query)?;
+            Ok(redacted_json_response(response, policy))
+        })
+        .await;
+    }
+
     let context =
         resolve_session_file_context(state, tenant_ctx, &session_id, query.snapshot_id.as_deref())
             .await;
@@ -5105,6 +5167,77 @@ async fn list_session_files_scoped(
         },
         policy,
     ))
+}
+
+fn list_durable_session_files(
+    session_id: &str,
+    inspection: &LoadedSessionInspection,
+    query: &ListSessionFilesQuery,
+) -> ServerResult<ListSessionFilesResponse> {
+    let status_filters = status_filters(query.status.as_deref());
+    let path_filter = query.path.as_deref();
+    let mut items = inspection
+        .files()
+        .filter(|file| {
+            status_filters
+                .as_ref()
+                .is_none_or(|filters| filters.iter().any(|status| status == &file.status))
+        })
+        .filter(|file| {
+            path_filter.is_none_or(|filter| {
+                path_matches_filter(&file.path, filter)
+                    || file
+                        .old_path
+                        .as_deref()
+                        .is_some_and(|old_path| path_matches_filter(old_path, filter))
+            })
+        })
+        .map(|file| durable_session_file_metadata(session_id, inspection, file))
+        .collect::<ServerResult<Vec<_>>>()?;
+    items.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let total = items.len();
+    let page = query.page.unwrap_or(1).max(1);
+    let per_page = query
+        .per_page
+        .unwrap_or(SESSION_FILE_DEFAULT_PER_PAGE)
+        .clamp(1, SESSION_FILE_MAX_PER_PAGE);
+    let start = (page - 1).saturating_mul(per_page).min(total);
+    let end = start.saturating_add(per_page).min(total);
+    let next_page = (end < total).then_some(page + 1);
+
+    Ok(ListSessionFilesResponse {
+        items: items[start..end].to_vec(),
+        total,
+        page,
+        per_page,
+        next_page,
+        base_snapshot: inspection.from_snapshot(),
+        snapshot: inspection.to_snapshot(),
+    })
+}
+
+fn durable_session_file_metadata(
+    session_id: &str,
+    inspection: &LoadedSessionInspection,
+    stat: &SnapshotDiffFileStat,
+) -> ServerResult<SessionFileMetadata> {
+    let file = inspection
+        .file(&stat.path)
+        .expect("durable file originated from this inspection");
+    Ok(SessionFileMetadata {
+        path: stat.path.clone(),
+        old_path: stat.old_path.clone(),
+        status: stat.status.clone(),
+        lines_added: stat.lines_added,
+        lines_removed: stat.lines_removed,
+        binary: stat.binary,
+        size_bytes: file.size_bytes(),
+        content_type: file.content_type().map(ToOwned::to_owned),
+        session_id: session_id.to_string(),
+        base_snapshot: inspection.from_snapshot(),
+        snapshot: inspection.to_snapshot(),
+    })
 }
 
 async fn try_dispatch_session_files(
@@ -5458,6 +5591,29 @@ pub async fn get_session_file_metadata(
         }
     }
 
+    if let Some(inspection) = load_matching_durable_session_inspection(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?
+    {
+        return run_durable_inspection_blocking(move || {
+            let stat = inspection
+                .file(&requested_path)
+                .ok_or_else(|| {
+                    ServerError::NotFound(format!(
+                        "session '{}' file '{}' was not modified in the durable terminal snapshot",
+                        session_id, requested_path
+                    ))
+                })?
+                .stat();
+            durable_session_file_metadata(&session_id, &inspection, stat).map(Json)
+        })
+        .await;
+    }
+
     let context = resolve_session_file_context(
         &state,
         &tenant_ctx,
@@ -5591,6 +5747,58 @@ async fn read_session_file_content_scoped(
         }
     }
 
+    if let Some(inspection) = load_matching_durable_session_inspection(
+        state,
+        tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?
+    {
+        let file = inspection.file(&requested_path).ok_or_else(|| {
+            ServerError::NotFound(format!(
+                "session '{}' file '{}' was not modified in the durable terminal snapshot",
+                session_id, requested_path
+            ))
+        })?;
+        if file.stat().status == "deleted" {
+            return Err(ServerError::NotFound(format!(
+                "session '{}' file '{}' was deleted in the durable terminal snapshot",
+                session_id, requested_path
+            )));
+        }
+        let content = file
+            .content_async()
+            .await
+            .map_err(|error| ServerError::Internal(error.to_string()))?
+            .ok_or_else(|| {
+                ServerError::Internal(format!(
+                    "durable terminal snapshot omitted content for '{}'",
+                    requested_path
+                ))
+            })?;
+        return run_durable_inspection_blocking(move || {
+            let bytes = maybe_redact_file_bytes(content.bytes, policy);
+            let size_bytes = u64::try_from(bytes.len()).map_err(|_| {
+                ServerError::Internal(
+                    "durable file size does not fit response metadata".to_string(),
+                )
+            })?;
+            raw_file_response(
+                &headers,
+                bytes,
+                &content.content_type,
+                size_bytes,
+                &[
+                    ("x-ah-session-id", session_id),
+                    ("x-ah-snapshot-id", content.snapshot_id),
+                    ("x-ah-file-path", content.path),
+                ],
+            )
+        })
+        .await;
+    }
+
     let context =
         resolve_session_file_context(state, tenant_ctx, &session_id, query.snapshot_id.as_deref())
             .await;
@@ -5678,6 +5886,45 @@ async fn get_session_file_diff_scoped(
                 return Ok(redacted_json_response(diff, policy));
             }
         }
+    }
+
+    if let Some(inspection) = load_matching_durable_session_inspection(
+        state,
+        tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?
+    {
+        return run_durable_inspection_blocking(move || {
+            let file = inspection.file(&requested_path).ok_or_else(|| {
+                ServerError::NotFound(format!(
+                    "session '{}' file '{}' was not modified in the durable terminal snapshot",
+                    session_id, requested_path
+                ))
+            })?;
+            let stat = file.stat();
+            Ok(redacted_json_response(
+                SessionFileDiffResponse {
+                    path: stat.path.clone(),
+                    old_path: stat.old_path.clone(),
+                    status: stat.status.clone(),
+                    diff: file.diff().to_string(),
+                    lines_added: stat.lines_added,
+                    lines_removed: stat.lines_removed,
+                    binary: stat.binary,
+                    context_lines: query
+                        .context
+                        .unwrap_or(SESSION_FILE_DEFAULT_CONTEXT)
+                        .min(SESSION_FILE_MAX_CONTEXT),
+                    session_id,
+                    base_snapshot: inspection.from_snapshot(),
+                    snapshot: inspection.to_snapshot(),
+                },
+                policy,
+            ))
+        })
+        .await;
     }
 
     let context =
@@ -5818,6 +6065,60 @@ async fn resolve_session_file_context(
 
 fn normalize_session_request_path(path: &str) -> ServerResult<String> {
     Ok(safe_agentfs_snapshot_relative_path(path)?.to_string_lossy().replace('\\', "/"))
+}
+
+async fn load_matching_durable_session_inspection(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    snapshot_id: Option<&str>,
+) -> ServerResult<Option<LoadedSessionInspection>> {
+    let Some(inspection) = load_durable_session_inspection(state, tenant_ctx, session_id).await?
+    else {
+        return Ok(None);
+    };
+    if !inspection.matches_head_snapshot(snapshot_id) {
+        return Err(ServerError::NotFound(format!(
+            "snapshot '{}' is not available in the durable terminal inspection for session '{}'",
+            snapshot_id.unwrap_or_default(),
+            session_id
+        )));
+    }
+    Ok(Some(inspection))
+}
+
+async fn load_durable_session_inspection(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Option<LoadedSessionInspection>> {
+    // A current local or executor binding always outranks a bundle left by an
+    // earlier owner of the same parent alias. Explicit snapshot queries skip
+    // live RPC dispatch, so this guard is also required there to prevent a
+    // matching stale snapshot id from reviving superseded inspection state.
+    if route_verified_session(state, tenant_ctx, session_id).await.is_some() {
+        return Ok(None);
+    }
+    let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
+        return Ok(None);
+    };
+    DurableSessionInspectionStore::new(recordings_dir)
+        .load_async(&tenant_id_string(tenant_ctx), session_id)
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))
+}
+
+async fn run_durable_inspection_blocking<T>(
+    operation: impl FnOnce() -> ServerResult<T> + Send + 'static,
+) -> ServerResult<T>
+where
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(operation).await.map_err(|error| {
+        ServerError::Internal(format!(
+            "durable terminal inspection response task failed: {error}"
+        ))
+    })?
 }
 
 #[derive(Debug, Clone)]
@@ -6572,6 +6873,12 @@ pub async fn delete_session(
             | SessionStatus::Stopped
     );
 
+    // The executor is the only authoritative source for remote workspace
+    // inspection. Capture it before task-controller cancellation, status
+    // events, database deletion, or durable-alias reclamation can destroy the
+    // route, executor, or metadata needed by the capture.
+    teardown_active_vm_session_for_lifecycle(&state, &session_id, "delete session").await?;
+
     // Force-cancel the task if it's running. A cancel failure that is_db_unavailable
     // classifies as a Postgres outage falls back to the emergency safety path
     // (Durable-Execution-State-and-HA M8b §4); other cancel failures are
@@ -6584,8 +6891,6 @@ pub async fn delete_session(
         }
     }
 
-    teardown_active_vm_session_for_lifecycle(&state, &session_id, "delete session").await?;
-
     if !was_terminal {
         let event = SessionEvent::status(
             SessionStatus::Cancelled,
@@ -6594,6 +6899,17 @@ pub async fn delete_session(
         if let Err(e) = state.session_store.add_session_event(&session_id, event).await {
             maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
         }
+    }
+
+    if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
+        DurableSessionInspectionStore::new(recordings_dir)
+            .remove_session_async(tenant_ctx.org_id().as_str(), &session_id)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "failed to reclaim durable terminal inspection for session '{session_id}': {error}"
+                ))
+            })?;
     }
 
     // Delete from database. The session-store write IS the OLTP control write;
@@ -6611,6 +6927,9 @@ pub async fn stop_session(
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
     let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    // Stop can delete the executor-side workspace. Finalize any active remote
+    // launch before invoking the controller or mutating terminal state.
+    teardown_active_vm_session_for_lifecycle(&state, &session_id, "stop session").await?;
     if let Some(controller) = state.task_controller.as_ref() {
         if let Err(e) = controller.stop_task(&session_id).await {
             // Durable-Execution-State-and-HA M8b (§4): if the normal stop failed
@@ -6634,7 +6953,6 @@ pub async fn stop_session(
             maybe_safety_fallback_stop(&state, &session_id, &e, "stop session").await?;
         }
     }
-    teardown_active_vm_session_for_lifecycle(&state, &session_id, "stop session").await?;
     Ok(())
 }
 
@@ -9618,6 +9936,118 @@ mod tests {
         std::fs::write(&path, format!("starting {test_name}\n"))
             .expect("test log should be created");
         path
+    }
+
+    struct FailureLog(PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    /// The task projection's batched AHR read is isolated per recording: one
+    /// malformed file produces no AHR events for that session without hiding
+    /// events reconstructed from a valid sibling recording.
+    #[tokio::test]
+    async fn task_projection_event_batch_isolates_corrupt_ahr_recording() {
+        let log_path = create_test_log("task-projection-corrupt-ahr-isolation");
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let valid_session_id = "valid-task-projection-session";
+        let corrupt_session_id = "corrupt-task-projection-session";
+        let valid_event = SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000);
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        writer
+            .write_event(valid_session_id, &valid_event, 0)
+            .expect("write valid task projection event");
+        writer.flush_session(valid_session_id);
+
+        let corrupt_path = crate::ahr_events::events_ahr_path(&recordings_dir, corrupt_session_id);
+        std::fs::create_dir_all(corrupt_path.parent().expect("corrupt recording parent"))
+            .expect("create corrupt recording directory");
+        std::fs::write(&corrupt_path, [0_u8; 16]).expect("write invalid AHR magic fixture");
+
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let events = load_session_events_batch(
+            &state,
+            &[valid_session_id.to_string(), corrupt_session_id.to_string()],
+        )
+        .await
+        .expect("one corrupt recording must not fail the event batch");
+
+        assert_eq!(events.get(valid_session_id), Some(&vec![valid_event]));
+        assert_eq!(events.get(corrupt_session_id), Some(&Vec::new()));
+        std::fs::write(
+            &log_path,
+            "valid sibling events preserved; corrupt recording isolated\n",
+        )
+        .expect("write successful test log");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn durable_inspection_response_work_does_not_block_runtime_worker() {
+        let log_path = create_test_log("durable-inspection-response-blocking-boundary");
+        let _failure_log = FailureLog(log_path.clone());
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blocking_entered = Arc::clone(&entered);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = release_tx.send(());
+        });
+
+        let started = std::time::Instant::now();
+        let work = tokio::spawn(async move {
+            run_durable_inspection_blocking(move || {
+                blocking_entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                release_rx.recv_timeout(Duration::from_secs(2)).map_err(|error| {
+                    ServerError::Internal(format!("release blocking response fixture: {error}"))
+                })?;
+                Ok(())
+            })
+            .await
+        });
+        while !entered.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "durable response work stalled the single Tokio worker for {:?}; log={}",
+            started.elapsed(),
+            log_path.display()
+        );
+
+        work.await
+            .expect("join durable response blocking task")
+            .expect("durable response blocking task succeeds");
+        release.join().expect("join response fixture release thread");
+        std::fs::write(
+            &log_path,
+            "durable response transformation stayed outside the Tokio worker\n",
+        )
+        .expect("write successful response-boundary test log");
     }
 
     async fn echo_decoded_session_route_id(

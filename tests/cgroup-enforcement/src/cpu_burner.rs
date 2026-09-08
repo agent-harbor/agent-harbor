@@ -8,8 +8,12 @@
 //! SAFETY: This program only performs the CPU attack when run inside
 //! the sandbox with the SANDBOX_TEST_MODE environment variable set.
 
-use std::time::Instant;
-use tracing::{info, warn};
+use cgroup_enforcement_tests::{
+    CPU_BURNER_CEILING_ENV, CPU_BURNER_HARD_CEILING_MILLIS, HELPER_ERROR_EXIT_CODE,
+    SAFETY_CEILING_EXIT_CODE, downward_only_ceiling,
+};
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
 
 const SANDBOX_TEST_ENV: &str = "SANDBOX_TEST_MODE";
 
@@ -25,9 +29,19 @@ fn main() {
         std::process::exit(1);
     }
 
-    tracing_subscriber::fmt::init();
-    info!("Running in sandbox test mode - proceeding with CPU burn attack");
-    info!("Starting CPU burner - performing intensive computations...");
+    let _ = tracing_subscriber::fmt::try_init();
+    let safety_ceiling =
+        match downward_only_ceiling(CPU_BURNER_CEILING_ENV, CPU_BURNER_HARD_CEILING_MILLIS) {
+            Ok(milliseconds) => Duration::from_millis(milliseconds),
+            Err(message) => {
+                error!(%message, "invalid CPU burner safety configuration");
+                std::process::exit(HELPER_ERROR_EXIT_CODE);
+            }
+        };
+    info!(
+        safety_ceiling_millis = safety_ceiling.as_millis(),
+        "running in sandbox test mode - proceeding with bounded CPU pressure"
+    );
 
     let start_time = Instant::now();
     let mut iterations = 0u64;
@@ -54,7 +68,13 @@ fn main() {
             );
         }
 
-        // Continue indefinitely to test CPU throttling
-        // In a real test, this would be killed by timeout or signal
+        if start_time.elapsed() >= safety_ceiling {
+            error!(
+                safety_ceiling_millis = safety_ceiling.as_millis(),
+                iterations,
+                "CPU_BURNER_SAFETY_CEILING_REACHED: configured cgroup was not proven before the deadline"
+            );
+            std::process::exit(SAFETY_CEILING_EXIT_CODE);
+        }
     }
 }

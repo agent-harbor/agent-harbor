@@ -581,8 +581,10 @@ export class TaskOrchestrationSDK {
   }
 
   /** Read the durable lifecycle state for a spawned session. */
-  async readSession(sessionId: string): Promise<TaskSessionInfo> {
-    return this.request<TaskSessionInfo>(`/sessions/${encodeURIComponent(sessionId)}`);
+  async readSession(sessionId: string, signal?: AbortSignal): Promise<TaskSessionInfo> {
+    return this.request<TaskSessionInfo>(`/sessions/${encodeURIComponent(sessionId)}`, {
+      ...(signal ? { signal } : {}),
+    });
   }
 
   /**
@@ -907,19 +909,39 @@ export class TaskOrchestrationSDK {
       }),
   };
 
-  async *subscribeEvents(sessionId: string): AsyncGenerator<unknown> {
+  async *subscribeEvents(sessionId: string, signal?: AbortSignal): AsyncGenerator<unknown> {
+    throwIfAborted(signal);
     const response = await this.rawRequest(`/sessions/${encodeURIComponent(sessionId)}/events`, {
       headers: { Accept: 'text/event-stream' },
+      ...(signal ? { signal } : {}),
     });
     if (!response.body) {
+      throwIfAborted(signal);
       return;
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let cancelPromise: Promise<void> | undefined;
+    const cancelReader = (reason?: unknown): Promise<void> => {
+      cancelPromise ??= reader.cancel(reason).then(
+        () => undefined,
+        () => undefined,
+      );
+      return cancelPromise;
+    };
+    const onAbort = () => {
+      void cancelReader(abortReason(signal));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
+      if (signal?.aborted) {
+        await cancelReader(abortReason(signal));
+        throw abortReason(signal);
+      }
       while (true) {
         const { value, done } = await reader.read();
+        throwIfAborted(signal);
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let boundary = buffer.indexOf('\n\n');
@@ -953,7 +975,9 @@ export class TaskOrchestrationSDK {
       // Swallowing the rejection is deliberate: a stream that already errored
       // (a daemon that went away mid-run) rejects here, and the caller's own
       // failure is the one worth reporting.
-      await reader.cancel().catch(() => {});
+      signal?.removeEventListener('abort', onAbort);
+      await cancelReader();
+      reader.releaseLock();
     }
   }
 
@@ -1140,4 +1164,14 @@ function problemDetail(detail: unknown): string | undefined {
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, '');
+}
+
+function abortReason(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  if (signal?.reason !== undefined) return new Error(String(signal.reason));
+  return new Error('Session event subscription cancelled');
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
 }

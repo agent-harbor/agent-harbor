@@ -801,7 +801,7 @@ impl ReviewInvocation {
         }
         let executable = review_launcher_executable(&recording_env)
             .context("failed to resolve review launcher ah binary")?;
-        let mut command = Command::new(executable);
+        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
         command
             .args(&args)
             .stdin(Stdio::inherit())
@@ -896,6 +896,7 @@ impl ReviewInvocation {
             if let Err(cleanup_error) = cleanup_review_workspaces(
                 &review_cleanup_targets_from_plans(&plans),
                 repo_root,
+                run_dir,
                 self.common.keep_workspaces,
                 false,
             )
@@ -1136,7 +1137,8 @@ impl ReviewInvocation {
             .await
             .with_context(|| format!("preparing credentials for {reviewer} reviewer"))?;
             let workspace =
-                prepare_review_workspace(&self.common, repo_root, reviewer, working_copy).await?;
+                prepare_review_workspace(&self.common, repo_root, run_dir, reviewer, working_copy)
+                    .await?;
             let workspace_run_dir = if matches!(working_copy, WorkingCopyMode::InPlace) {
                 run_dir.to_path_buf()
             } else {
@@ -2891,11 +2893,46 @@ fn review_recording_ah_binary_path(run_dir: &Path) -> PathBuf {
     run_dir.join("recording-daemon").join(REVIEW_RECORDING_AH_BINARY_NAME)
 }
 
+fn review_run_ah_command(run_dir: &Path) -> anyhow::Result<Command> {
+    let private_executable = review_recording_ah_binary_path(run_dir);
+    let executable = match fs::symlink_metadata(&private_executable) {
+        Ok(metadata) if metadata.file_type().is_file() => private_executable,
+        Ok(_) => {
+            anyhow::bail!(
+                "private review ah executable is not a regular file: {}",
+                private_executable.display()
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Cleanup commands must remain usable for runs created before the
+            // private executable was introduced. Active reviews always take
+            // the regular-file branch because their daemon guard publishes
+            // the executable before workspace preparation starts.
+            std::env::current_exe().context("locating current ah executable")?
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "inspecting private review ah executable {}",
+                    private_executable.display()
+                )
+            });
+        }
+    };
+    Ok(Command::from(crate::agent_launchers::owned_ah_command(
+        &executable,
+    )))
+}
+
 fn prepare_review_recording_ah_binary(run_dir: &Path) -> anyhow::Result<PathBuf> {
-    let source = std::env::var_os(REVIEW_RECORDING_AH_BIN_ENV)
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(|| std::env::current_exe().context("locating current ah executable"))?;
+    // `AH_BIN` is a child-launch contract, not an authority for identifying
+    // this process. It can legitimately name an installed activation wrapper
+    // inherited by a developer running `target/debug/ah`, and may therefore
+    // select a different Agent Harbor version. Anchor the private review copy
+    // to the payload that is actually executing this review. Every recursive
+    // reviewer, retry, and recording-daemon launch receives that private copy
+    // as its own `AH_BIN` below, so the version stays fixed for the full run.
+    let source = std::env::current_exe().context("locating current ah executable")?;
     prepare_review_recording_ah_binary_from_source(&source, run_dir)
 }
 
@@ -2929,8 +2966,30 @@ fn prepare_review_recording_ah_binary_from_source(
         .with_context(|| format!("reading review ah binary metadata {}", source.display()))?;
     fs::set_permissions(&temp, metadata.permissions())
         .with_context(|| format!("setting review ah binary permissions on {}", temp.display()))?;
-    if dest.exists() {
-        let _ = fs::remove_file(&dest);
+    match fs::symlink_metadata(&dest) {
+        Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
+            fs::remove_file(&dest).with_context(|| {
+                format!(
+                    "removing previous private review ah binary {}",
+                    dest.display()
+                )
+            })?;
+        }
+        Ok(_) => {
+            anyhow::bail!(
+                "private review ah binary destination is not a file: {}",
+                dest.display()
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "inspecting private review ah binary destination {}",
+                    dest.display()
+                )
+            });
+        }
     }
     fs::rename(&temp, &dest)
         .with_context(|| format!("publishing private review ah binary at {}", dest.display()))?;
@@ -3743,6 +3802,7 @@ fn display_arg(arg: &str) -> String {
 async fn prepare_review_workspace(
     common: &ReviewCommonArgs,
     repo_root: &Path,
+    run_dir: &Path,
     reviewer: &str,
     working_copy: WorkingCopyMode,
 ) -> anyhow::Result<PreparedReviewWorkspace> {
@@ -3775,8 +3835,7 @@ async fn prepare_review_workspace(
         reviewer,
         uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>()
     );
-    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
-    let mut command = Command::new(executable);
+    let mut command = review_run_ah_command(run_dir)?;
     command
         .args(["branch", "create", "--json"])
         .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
@@ -4109,7 +4168,7 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
 
         let executable = review_launcher_executable(&plan.recording_env)
             .context("failed to resolve review launcher ah binary")?;
-        let mut command = Command::new(&executable);
+        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
         command
             .args(&plan.args)
             .current_dir(&plan.workspace.exec_path)
@@ -5311,7 +5370,7 @@ async fn cleanup_review_run_resources(
     }
 
     cleanup_review_multiplexer_windows(run_dir, dry_run).await?;
-    cleanup_review_workspaces(targets, repo_root, false, dry_run).await
+    cleanup_review_workspaces(targets, repo_root, run_dir, false, dry_run).await
 }
 
 fn review_window_title(run_dir: &Path) -> String {
@@ -5368,6 +5427,7 @@ async fn cleanup_review_multiplexer_windows(run_dir: &Path, dry_run: bool) -> an
 async fn cleanup_review_workspaces(
     targets: &[ReviewWorkspaceCleanupTarget],
     repo_root: &Path,
+    run_dir: &Path,
     keep_workspaces: bool,
     dry_run: bool,
 ) -> anyhow::Result<()> {
@@ -5376,7 +5436,6 @@ async fn cleanup_review_workspaces(
         return Ok(());
     }
 
-    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     let mut failures = Vec::new();
     for target in targets {
         if let Some(token) = target.cleanup_token.as_deref().filter(|token| !token.is_empty()) {
@@ -5388,7 +5447,7 @@ async fn cleanup_review_workspaces(
                     target.exec_path.display()
                 );
             } else {
-                let output = Command::new(&executable)
+                let output = review_run_ah_command(run_dir)?
                     .args([
                         "agent",
                         "workspace",
@@ -6196,15 +6255,22 @@ fn build_review_shell_command(
 ) -> anyhow::Result<String> {
     let executable = review_launcher_executable(recording_env)
         .context("failed to resolve review shell ah binary")?;
-    let command = format_executable_command(&executable, args);
+    let command = format_executable_command(&executable, args)?;
+    let mut recording_env = recording_env.to_vec();
+    set_spawn_env_override(
+        &mut recording_env,
+        REVIEW_RECORDING_AH_BIN_ENV,
+        executable.as_os_str(),
+    );
+    let env_prelude = review_shell_env_prelude(agent, &recording_env)?;
     let script = build_review_shell_script(
         &command,
         cwd,
         output_file,
         status_file,
         return_cwd,
-        &review_shell_env_prelude(agent, recording_env),
-    );
+        &env_prelude,
+    )?;
     Ok(format!("sh -lc {}", shell_escape(&script)))
 }
 
@@ -6215,9 +6281,9 @@ fn build_review_shell_script(
     status_file: &Path,
     return_cwd: &Path,
     env_prelude: &str,
-) -> String {
+) -> anyhow::Result<String> {
     let status_tmp = status_file.with_extension("status.tmp");
-    format!(
+    Ok(format!(
         r#"cd {cwd}
 {env_prelude}export {report_env}={output_file}
 {command} &
@@ -6247,15 +6313,18 @@ unset {report_env}
 cd {return_cwd}
 echo 'ah review finished with status' "$status"
 exec ${{SHELL:-sh}}"#,
-        cwd = shell_escape(&cwd.display().to_string()),
+        cwd = shell_escape(review_shell_path(cwd, "review workspace")?),
         env_prelude = env_prelude,
         report_env = REVIEW_ACCEPTED_REPORT_FILE_ENV,
         command = command,
-        output_file = shell_escape(&output_file.display().to_string()),
-        status_tmp = shell_escape(&status_tmp.display().to_string()),
-        status_file = shell_escape(&status_file.display().to_string()),
-        return_cwd = shell_escape(&return_cwd.display().to_string()),
-    )
+        output_file = shell_escape(review_shell_path(output_file, "review report")?),
+        status_tmp = shell_escape(review_shell_path(
+            &status_tmp,
+            "review status temporary file"
+        )?),
+        status_file = shell_escape(review_shell_path(status_file, "review status file")?),
+        return_cwd = shell_escape(review_shell_path(return_cwd, "review return directory")?),
+    ))
 }
 
 fn review_shell_env_unset_prelude(agent: AgentSoftware) -> String {
@@ -6269,22 +6338,53 @@ fn review_shell_env_unset_prelude(agent: AgentSoftware) -> String {
 fn review_shell_env_prelude(
     agent: AgentSoftware,
     recording_env: &[(OsString, OsString)],
-) -> String {
+) -> anyhow::Result<String> {
     let mut prelude = review_shell_env_unset_prelude(agent);
-    prelude.push_str(&review_shell_env_export_prelude(recording_env));
-    prelude
+    prelude.push_str(&review_shell_env_export_prelude(recording_env)?);
+    Ok(prelude)
 }
 
-fn review_shell_env_export_prelude(recording_env: &[(OsString, OsString)]) -> String {
+fn review_shell_env_export_prelude(
+    recording_env: &[(OsString, OsString)],
+) -> anyhow::Result<String> {
     let mut prelude = String::new();
     for (key, value) in recording_env {
+        let key = key.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "review environment name is not valid UTF-8 for the multiplexer command boundary: {:?}",
+                key.as_os_str()
+            )
+        })?;
+        if !is_shell_environment_name(key) {
+            anyhow::bail!("review environment name is not a valid shell identifier: {key:?}");
+        }
+        let value = value.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "review environment value for {key} is not valid UTF-8 for the multiplexer command boundary"
+            )
+        })?;
         prelude.push_str("export ");
-        prelude.push_str(&key.to_string_lossy());
+        prelude.push_str(key);
         prelude.push('=');
-        prelude.push_str(&shell_escape(&value.to_string_lossy()));
+        prelude.push_str(&shell_escape(value));
         prelude.push('\n');
     }
-    prelude
+    Ok(prelude)
+}
+
+fn is_shell_environment_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+}
+
+fn review_shell_path<'a>(path: &'a Path, description: &str) -> anyhow::Result<&'a str> {
+    path.to_str().with_context(|| {
+        format!(
+            "{description} path is not valid UTF-8 for the multiplexer command boundary: {:?}",
+            path.as_os_str()
+        )
+    })
 }
 
 fn review_shell_env_unset_prelude_for(
@@ -6339,13 +6439,23 @@ fn review_preserved_credential_env_vars(agent: AgentSoftware) -> &'static [&'sta
     }
 }
 
-fn format_executable_command(executable: &Path, args: &[String]) -> String {
-    let mut rendered = shell_escape(&executable.display().to_string());
+fn format_executable_command(executable: &Path, args: &[String]) -> anyhow::Result<String> {
+    // Direct `Command` launches preserve an arbitrary platform path as an
+    // `OsStr`. Multiplexer backends currently accept a UTF-8 shell command,
+    // however, so fail closed here rather than use `Path::display()` and risk
+    // executing a lossy, different path (or falling through to ambient PATH).
+    let executable = executable.to_str().with_context(|| {
+        format!(
+            "review launcher executable path is not valid UTF-8 for the multiplexer command boundary: {:?}",
+            executable.as_os_str()
+        )
+    })?;
+    let mut rendered = shell_escape(executable);
     for arg in args {
         rendered.push(' ');
         rendered.push_str(&shell_escape(arg));
     }
-    rendered
+    Ok(rendered)
 }
 
 fn shell_escape(value: &str) -> String {
@@ -7747,7 +7857,7 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
         );
         println!("{}", format_command_for_display(&args));
 
-        let mut command = Command::new(executable);
+        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
         command
             .args(&args)
             .current_dir(&self.cwd)
@@ -9357,6 +9467,148 @@ mod tests {
     }
 
     #[test]
+    fn review_run_command_pins_private_executable_for_recursive_children() {
+        let log = write_test_log(
+            "review-run-command-pins-private-executable",
+            "verifies workspace create and cleanup inherit the run-private AH_BIN\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("review run with spaces");
+        let executable = review_recording_ah_binary_path(&run_dir);
+        fs::create_dir_all(executable.parent().expect("private executable parent"))
+            .expect("create private executable parent");
+        fs::write(&executable, b"private ah fixture").expect("write private executable fixture");
+
+        let command = review_run_ah_command(&run_dir).unwrap_or_else(|error| {
+            panic!(
+                "private review command should be constructed: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+        assert_eq!(
+            command.as_std().get_program(),
+            executable.as_os_str(),
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            command.as_std().get_envs().any(|(key, value)| {
+                key == OsStr::new(REVIEW_RECORDING_AH_BIN_ENV)
+                    && value == Some(executable.as_os_str())
+            }),
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn review_run_command_falls_back_to_current_executable_for_legacy_runs() {
+        let log = write_test_log(
+            "review-run-command-legacy-fallback",
+            "verifies old review artifacts without a private binary remain cleanable\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let expected = std::env::current_exe().expect("locate current test executable");
+
+        let command = review_run_ah_command(temp.path()).unwrap_or_else(|error| {
+            panic!(
+                "legacy review command should fall back safely: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+        assert_eq!(
+            command.as_std().get_program(),
+            expected.as_os_str(),
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            command.as_std().get_envs().any(|(key, value)| {
+                key == OsStr::new(REVIEW_RECORDING_AH_BIN_ENV)
+                    && value == Some(expected.as_os_str())
+            }),
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_run_command_rejects_a_symlinked_private_executable() {
+        use std::os::unix::fs::symlink;
+
+        let log = write_test_log(
+            "review-run-command-rejects-private-symlink",
+            "verifies recursive launches cannot follow a substituted private executable link\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("review run");
+        let executable = review_recording_ah_binary_path(&run_dir);
+        let target = temp.path().join("substituted ah");
+        fs::create_dir_all(executable.parent().expect("private executable parent"))
+            .expect("create private executable parent");
+        fs::write(&target, b"substituted executable").expect("write symlink target");
+        symlink(&target, &executable).expect("plant private executable symlink");
+
+        let error = review_run_ah_command(&run_dir)
+            .expect_err("a symlinked private executable must be rejected");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "unexpected private-symlink error: {error:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_review_binary_replaces_destination_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let log = write_test_log(
+            "private-review-binary-replaces-symlink",
+            "verifies publication replaces a destination link rather than its target\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source ah");
+        let victim = temp.path().join("unrelated-target");
+        let run_dir = temp.path().join("review run");
+        let destination = review_recording_ah_binary_path(&run_dir);
+        fs::write(&source, b"current executable bytes").expect("write source fixture");
+        fs::write(&victim, b"must remain unchanged").expect("write symlink target");
+        fs::create_dir_all(destination.parent().expect("destination parent"))
+            .expect("create destination parent");
+        symlink(&victim, &destination).expect("plant destination symlink");
+
+        prepare_review_recording_ah_binary_from_source(&source, &run_dir).unwrap_or_else(|error| {
+            panic!(
+                "private binary publication should replace the symlink: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert_eq!(
+            fs::read(&victim).expect("read symlink target"),
+            b"must remain unchanged",
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            fs::symlink_metadata(&destination)
+                .expect("destination metadata")
+                .file_type()
+                .is_file(),
+            "published executable must be a regular file; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            fs::read(&destination).expect("read published executable"),
+            b"current executable bytes",
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
     fn review_launcher_executable_prefers_recording_ah_bin() {
         let log = write_test_log(
             "review-launcher-executable-ah-bin",
@@ -9519,7 +9771,8 @@ mod tests {
             log_failure_hint(&log)
         );
 
-        let prelude = review_shell_env_export_prelude(&recording_env);
+        let prelude = review_shell_env_export_prelude(&recording_env)
+            .expect("remote review environment should render for the shell wrapper");
         assert!(
             prelude.contains("export AH_VM_SESSION_LAUNCH_URL='http://127.0.0.1:3001'\n"),
             "shell wrapper must export the VM launch URL override; {}",
@@ -10846,6 +11099,7 @@ mod tests {
         let workspace = prepare_review_workspace(
             &args,
             repo.path(),
+            repo.path(),
             "security-execution-boundaries",
             WorkingCopyMode::Isolated,
         )
@@ -10869,6 +11123,7 @@ mod tests {
         let workspace = prepare_review_workspace(
             &args,
             repo.path(),
+            repo.path(),
             "security-lifecycle",
             WorkingCopyMode::Isolated,
         )
@@ -10883,6 +11138,10 @@ mod tests {
 
     #[test]
     fn executable_command_shell_escapes_every_argument() {
+        let log = write_test_log(
+            "executable-command-shell-escaping",
+            "verifies executable and argument text cannot inject multiplexer shell commands\n",
+        );
         let args = vec![
             "claude".to_string(),
             "--prompt-file".to_string(),
@@ -10890,8 +11149,99 @@ mod tests {
         ];
 
         assert_eq!(
-            format_executable_command(Path::new("/tmp/ah binary"), &args),
-            "'/tmp/ah binary' 'claude' '--prompt-file' '/tmp/review'\\''s prompt; touch nope'"
+            format_executable_command(Path::new("/tmp/ah binary"), &args)
+                .expect("UTF-8 executable path should render"),
+            "'/tmp/ah binary' 'claude' '--prompt-file' '/tmp/review'\\''s prompt; touch nope'",
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplexer_command_rejects_non_utf8_executable_without_lossy_fallback() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let log = write_test_log(
+            "multiplexer-command-rejects-non-utf8-executable",
+            "verifies executable paths are never rendered lossily for a shell backend\n",
+        );
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/ah-\xff".to_vec()));
+        let error = format_executable_command(&path, &["codex".to_string()])
+            .expect_err("non-UTF-8 executable must fail closed at a UTF-8 shell boundary");
+
+        assert!(
+            error.to_string().contains("not valid UTF-8"),
+            "unexpected non-UTF-8 path error: {error:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn multiplexer_environment_rejects_shell_identifier_injection() {
+        let log = write_test_log(
+            "multiplexer-environment-rejects-name-injection",
+            "verifies environment names cannot inject shell syntax\n",
+        );
+        let error = review_shell_env_export_prelude(&[(
+            OsString::from("AH_OK; touch injected"),
+            OsString::from("value"),
+        )])
+        .expect_err("a hostile environment name must not reach the shell command");
+
+        assert!(
+            error.to_string().contains("not a valid shell identifier"),
+            "unexpected invalid-name error: {error:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplexer_environment_rejects_non_utf8_values_without_lossy_fallback() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let log = write_test_log(
+            "multiplexer-environment-rejects-non-utf8-value",
+            "verifies shell environment rendering fails closed on native non-UTF-8 bytes\n",
+        );
+        let error = review_shell_env_export_prelude(&[(
+            OsString::from("AH_BIN"),
+            OsString::from_vec(b"/tmp/ah-\xff".to_vec()),
+        )])
+        .expect_err("a non-UTF-8 environment value must not be rendered lossily");
+
+        assert!(
+            error.to_string().contains("not valid UTF-8"),
+            "unexpected non-UTF-8 value error: {error:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplexer_script_rejects_non_utf8_paths_without_lossy_fallback() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let log = write_test_log(
+            "multiplexer-script-rejects-non-utf8-path",
+            "verifies shell path rendering fails closed on native non-UTF-8 bytes\n",
+        );
+        let cwd = PathBuf::from(OsString::from_vec(b"/tmp/review-\xff".to_vec()));
+        let error = build_review_shell_script(
+            "true",
+            &cwd,
+            Path::new("/tmp/report"),
+            Path::new("/tmp/status"),
+            Path::new("/tmp/return"),
+            "",
+        )
+        .expect_err("a non-UTF-8 shell path must not be rendered lossily");
+
+        assert!(
+            error.to_string().contains("not valid UTF-8"),
+            "unexpected non-UTF-8 path error: {error:#}; {}",
+            log_failure_hint(&log)
         );
     }
 
@@ -10962,7 +11312,8 @@ mod tests {
         )];
 
         assert_eq!(
-            review_shell_env_export_prelude(&recording_env),
+            review_shell_env_export_prelude(&recording_env)
+                .expect("recording daemon environment should render"),
             "export AH_DAEMON_PID_FILE='/tmp/ah-review/run/recording-daemon/server.pid'\n"
         );
     }
@@ -11004,6 +11355,47 @@ mod tests {
         assert!(command.contains("ah-review-security.json"));
     }
 
+    #[test]
+    fn review_shell_command_pins_ah_bin_when_recording_environment_omits_it() {
+        let log = write_test_log(
+            "review-shell-command-pins-ah-bin-fallback",
+            "verifies a multiplexer child cannot inherit a stale ambient AH_BIN\n",
+        );
+        let command = build_review_shell_command(
+            &["codex".to_string(), "--no-record".to_string()],
+            AgentSoftware::Codex,
+            Path::new("/workspace/repo"),
+            Path::new("/tmp/report.json"),
+            Path::new("/tmp/report.status"),
+            Path::new("/workspace/repo"),
+            &[],
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "fallback review shell command should render: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert!(
+            command.contains("export AH_BIN="),
+            "multiplexer command must override ambient AH_BIN; {}",
+            log_failure_hint(&log)
+        );
+        let executable_name = std::env::current_exe()
+            .expect("locate current test executable")
+            .file_name()
+            .expect("test executable filename")
+            .to_str()
+            .expect("current test executable filename must be UTF-8")
+            .to_owned();
+        assert!(
+            command.contains(&executable_name),
+            "multiplexer command must name the current executable; {}",
+            log_failure_hint(&log)
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn review_shell_script_accepts_stable_report_without_killing_recorded_launcher() {
@@ -11039,7 +11431,8 @@ mod tests {
             &status_file,
             dir.path(),
             "",
-        );
+        )
+        .expect("UTF-8 review shell paths should render");
 
         let log = fs::OpenOptions::new().append(true).open(&log_file).expect("open log");
         let mut child = Command::new("sh")
@@ -11134,7 +11527,8 @@ mod tests {
             &status_file,
             dir.path(),
             "",
-        );
+        )
+        .expect("UTF-8 review shell paths should render");
 
         let status = Command::new("sh")
             .arg("-c")
@@ -12440,7 +12834,7 @@ mod tests {
             base_commit: None,
         };
 
-        cleanup_review_workspaces(&[target], Path::new("."), false, false)
+        cleanup_review_workspaces(&[target], Path::new("."), dir.path(), false, false)
             .await
             .expect("missing review branch should be treated as already clean");
     }
@@ -12461,7 +12855,7 @@ mod tests {
             base_commit: None,
         };
 
-        cleanup_review_workspaces(&[target], &repo, false, false)
+        cleanup_review_workspaces(&[target], &repo, dir.path(), false, false)
             .await
             .expect("zfs review branch should be cleaned");
 
@@ -14945,7 +15339,8 @@ mod tests {
 
         let mut recording_env = review_recording_daemon_reviewer_env(private_daemon_home.path());
         projection.append_to_env(&mut recording_env);
-        let shell_prelude = review_shell_env_prelude(AgentSoftware::Claude, &recording_env);
+        let shell_prelude = review_shell_env_prelude(AgentSoftware::Claude, &recording_env)
+            .expect("credential projection environment should render");
         assert!(
             shell_prelude.contains(CREDENTIALS_STORAGE_OVERRIDE_ENV)
                 && !shell_prelude.contains("selected-secret-marker")

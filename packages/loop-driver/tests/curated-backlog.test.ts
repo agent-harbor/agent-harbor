@@ -13,6 +13,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { SessionEventCollectionTimeoutError } from '@agent-harbor/sse-client';
 
 import {
   CuratedBacklogStrategy,
@@ -390,29 +391,28 @@ describe('strategy registry', () => {
 });
 
 describe('collectSessionEventsWithStatusFallback', () => {
-  it('continues waiting when event collection times out while REST says the session is active', async () => {
+  it('preserves an explicit timeout while REST says the session is active', async () => {
     let collectCalls = 0;
     const logs: string[] = [];
+    const timeout = new SessionEventCollectionTimeoutError(10);
 
-    const result = await collectSessionEventsWithStatusFallback({
-      eventsUrl: 'http://example.test/sessions/session-1/events',
-      sessionId: 'session-1',
-      timeoutMs: 10,
-      getSession: async () => ({ status: 'running' }),
-      collectEvents: async () => {
-        collectCalls++;
-        if (collectCalls === 1) {
-          throw new Error('Event collection timed out after 10ms');
-        }
-        return [{ type: 'status', status: 'completed' }];
-      },
-      log: message => logs.push(message),
-    });
+    await expect(
+      collectSessionEventsWithStatusFallback({
+        eventsUrl: 'http://example.test/sessions/session-1/events',
+        sessionId: 'session-1',
+        timeoutMs: 10,
+        getSession: async () => ({ status: 'running' }),
+        cancelSession: async () => {},
+        collectEvents: async () => {
+          collectCalls++;
+          throw timeout;
+        },
+        log: message => logs.push(message),
+      }),
+    ).rejects.toBe(timeout);
 
-    expect(collectCalls).toBe(2);
-    expect(result.finalStatus).toBe('completed');
-    expect(result.events).toEqual([{ type: 'status', status: 'completed' }]);
-    expect(logs.join('\n')).toContain('continuing to wait');
+    expect(collectCalls).toBe(1);
+    expect(logs.join('\n')).toContain('preserving the collection error');
   });
 
   it('uses REST terminal status when the stream times out after the session ends', async () => {
@@ -421,8 +421,9 @@ describe('collectSessionEventsWithStatusFallback', () => {
       sessionId: 'session-1',
       timeoutMs: 10,
       getSession: async () => ({ status: 'completed' }),
+      cancelSession: async () => {},
       collectEvents: async () => {
-        throw new Error('Event collection timed out after 10ms');
+        throw new SessionEventCollectionTimeoutError(10);
       },
     });
 

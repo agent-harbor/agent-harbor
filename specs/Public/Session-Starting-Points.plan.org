@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation; complete M7 non-GC backing verification/self-healing and persist durable AgentFS presence control identity for M48; finish M69 provider-native embedded image metadata inspection
-  :last_updated: 2026-08-31
+  :last_updated: 2026-09-07
   :current_milestone: M64
   :milestone_count: 69
   :END:
@@ -5128,10 +5128,10 @@
          ah-vm-recipe= passed all 171 tests with 0 skipped; Rust formatting and
          targeted Clippy passed; and Bash syntax, shfmt, and shellcheck passed.
          Shellcheck retained three pre-existing informational findings outside
-         the changed blocks. Linux Cargo commands still normalize away the
-         unrelated checked-in =detours-rs= dependency on =cc=; the cross-platform
-         lock entry is restored after verification and remains outside this
-         change.
+         the changed blocks. Later Cargo resolution against the pinned
+         =detours-rs= manifest confirmed that it declares only =windows 0.48=
+         and no =cc= dependency; the generated lock therefore correctly omits
+         the stale =detours-rs -> cc= edge.
      - [-] E2E test: local QEMU Layer-3 and Layer-4 image build, launch, and cleanup
        - Partial: the package test exercises the QEMU-style CLI path through the
          deterministic mock orchestrator and verifies artifact recording/cache
@@ -5327,6 +5327,26 @@
          validates the monitoring/API/CLI surfaces without real `ah review`
          credentials or external agent cost. Full live `ah review` and TUI
          inspection remain outstanding.
+       - Completed durable terminal executor inspection slice: managed
+         VM/devcontainer launch teardown now captures a bounded, tenant-scoped
+         final diff/file bundle before removing the executor routes and
+         runtime. Canonical remote child and still-owned parent recording
+         aliases remain inspectable through exact REST diff/files/metadata/
+         content/range/per-file-diff surfaces and production =ah session=
+         commands after server restart. Malformed data cannot publish a partial
+         snapshot and cannot prevent teardown after the bounded RPC attempt;
+         stop/delete uses the same capture boundary;
+         cross-tenant, stale snapshot, and rebound parent lookups fail closed.
+         Store I/O and decoding do not block async request workers, symlinked
+         store paths are rejected, and crash-left unreferenced files are swept
+         before the next mutation. Publication is per alias rather than one
+         multi-alias transaction; fresh failed-capture markers have no TTL, and
+         orphan sweeping does not run at startup or in the background. This
+         deterministic production-path coverage uses the real REST server,
+         dispatch/router, SQLite persistence, REST clients, and CLI with a mock
+         terminal provider and framed loopback-QUIC mock executor. It does not
+         boot a real guest; live Docker/QEMU provider validation remains part of
+         the outstanding matrix.
 
 *** Verification
      - test_name: e2e_image_backed_starting_points_devcontainer
@@ -5643,6 +5663,30 @@
        mocks: deterministic ACP mock-agent scenario only; real REST server, SQLite session store, task/session executor, AHR recording, git worktree diff fallback, and `ah` CLI binary
        command: timeout 900s just test-rust-package acp-client-runs-scenario m66_live_session_monitoring_surfaces_rest_and_cli
        status: passed
+
+     - test_name: terminal_executor_inspection_survives_teardown_restart_and_cli_access
+       description: Real REST lifecycle and production dispatch/router registration use a retained framed loopback-QUIC mock executor to capture terminal session files/diffs before teardown, remove routes/runtime, survive server restart, preserve exact REST content/range headers and parent/canonical aliases, reject cross-tenant and mismatched-snapshot reads, and remain available through production =ah session diff/files/file= commands; no real guest is booted
+       test_type: package-scoped production-path REST/CLI integration
+       mocks: terminal provider lifecycle and executor RPC responses only; real loopback QUIC transport, presence registry, dispatch/router registration, server, SQLite, filesystem durability, auth middleware, REST handlers/client, and =ah= binary
+       command: just test-rust-package ah-cli terminal_executor_inspection_survives_teardown_restart_and_cli_access
+       status: passed
+       evidence: The exact focused test passed 1/1 with no ignored or runtime-skipped test; the grouped required selector passed 35/35, and the final-code =ah-rest-server= and =ah-cli= package runs passed 1,867/1,867 and 3,148/3,148 selected tests. The no-argument workspace run completed both legs: root reported 22,744 passed, five failed, one timed out, and 93 static skips; platform passed 505/505. All six root failures passed exact serial reruns: the dependency-warmup, repository-init, AGY, Grok, and Codex cases passed without contention, and the shipped NixOS Layer-2 OCI archive case passed after the two intended new Rust sources were indexed because Git flakes omit untracked files. Final formatting and lint gates passed; the CLI JUnit records both durable-session cases as passed. =check-cargo-lock= passed all 18 root/platform and supported-target metadata checks with Cargo's resolved lock; the pinned =detours-rs= manifest declares only =windows 0.48=, so the stale =detours-rs -> cc= edge is correctly absent. The final bounded commit-verifier pass on =79bab9ceb1= reran the durable, binding, teardown, SingleUser, and production REST/CLI groups at 21/21, 17/17, 11/11, 1/1, and 2/2; =ah-rest-server= passed 1,867/1,867. The =ah-cli= package invocation passed 3,147/3,148 and hit one unrelated SSH ControlMaster startup timeout; that exact test passed 1/1 in 4.36 seconds on an immediate serial rerun. Locked workspace check, all 18 lock checks, formatting, lint, diff check, and the exact 12-path =prek= gate passed. Per the bounded-delta policy, this pass relies on the prior full root/platform baseline above because all intervening changes were independently audited and orthogonal except the Cargo-resolved dependency-list additions.
+
+     - test_name: malformed_terminal_capture_fails_atomically_but_still_tears_down
+       description: While the loopback-QUIC executor holds ExecuteAgent open, the test observes production-registered child/parent routes and pending durable aliases; malformed remote base64 then publishes no readable complete child or parent snapshot and still completes exact route removal and provider teardown, while a separately tested parent alias bound to another canonical child remains intact
+       test_type: package-scoped production-path lifecycle integration
+       mocks: malformed executor RPC responses and terminal provider lifecycle; production loopback QUIC, presence, dispatch/router, durable store, and teardown code
+       command: just test-rust-package ah-cli malformed_terminal_capture_fails_atomically_but_still_tears_down
+       status: passed
+       evidence: The exact focused test passed 1/1 with no ignored or runtime-skipped test, and the final-code =ah-cli= package run passed all 3,148 selected tests.
+
+     - test_name: single_user_stop_capture_uses_default_tenant_storage_scope
+       description: The production stop teardown in single-user mode persists canonical child and parent-alias captures under the middleware's default tenant rather than stale legacy organization metadata, removes both exact routes, and invokes provider cleanup exactly once
+       test_type: low-layer production lifecycle and tenant-scope regression
+       mocks: recording terminal provider and deterministic pull client; real route registry, stop teardown, durable store, and alias lookup
+       command: just test-rust-single single_user_stop_capture_uses_default_tenant_storage_scope
+       status: passed
+       evidence: The exact focused test passed 1/1 with no ignored or runtime-skipped test, and the final-code =ah-rest-server= package run passed all 1,867 selected tests.
 
      - test_name: rustfmt_acp_client_runs_scenario
        description: Package-scoped rustfmt check for the ACP scenario E2E test target changed in this slice
@@ -5970,6 +6014,11 @@
       host Git state are excluded; dirty tracked changes are serialized as an
       explicit carrier patch. Direct submodules are materialized, while nested
       or unresolved submodules fail closed.
+    - Git fixture commits supply deterministic author and committer names and
+      emails on each commit subprocess. Repository initialization does not
+      install local identity configuration, so commits made in ordinary clones
+      and submodule-add clones do not depend on repository, global, system, or
+      host-HOME identity configuration.
     - `crates/ah-vm-recipe/src/docker.rs` lowers the dependency context before
       the checkout seed, streams BuildKit stdout/stderr into an append-only
       caller log when requested, and exposes the production
@@ -5998,10 +6047,17 @@
       parent lineage. Artifact selection uses the dependency cache identity
       across source commits instead of binding Layer 3 to `HEAD`.
     - Clean checkout materialization selectively reapplies checkout attributes
-      in the superproject and recursive submodules. It uses NUL-delimited Git
-      plumbing and rewrites only files whose declared EOL attribute disagrees
-      with the worktree, preserving ordinary unchanged source mtimes needed for
-      incremental compilation.
+      in the superproject and recursive submodules. Its NUL-delimited parser
+      follows Git's `ls-files --eol` meanings: `none` is regular empty or
+      no-newline content, `-text` under `text=auto` is binary content for which
+      conversion is suppressed, and an empty EOL state requires index-mode
+      classification. It also preserves index CRLF/mixed endings when Git's
+      `text=auto` compatibility rule suppresses conversion, while forced-text
+      mixed worktrees are refreshed when checkout converts them to CRLF.
+      Symlinks and gitlinks are not rewritten, missing regular files and genuine
+      EOL mismatches are refreshed through literal paths, and malformed or
+      semantically unhandleable records fail closed. Unrelated source mtimes
+      remain unchanged for incremental compilation.
     - `plan_cloud_vm_build` has adapter phase-contract implementation, but no
       in-repository production caller currently consumes it. This is an
       implementation and live-proof gap, not completed cloud execution.
@@ -6038,13 +6094,40 @@
 
     - test_name: agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes
       description: Executes the production checkout refresh helper against a
-      real superproject and recursively nested submodules, restores CRLF bytes
-      required by attributes, and proves ordinary source mtimes are unchanged.
+      real superproject and recursively nested submodules; accepts exact
+      nine-byte mode-100644 no-newline blobs and genuine binary files, leaves
+      symlinks intact, restores missing and LF/CRLF-mismatched regular files
+      including a tab/newline pathname, and proves unrelated source mtimes are
+      unchanged.
       test_type: integration
       file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
       mocks: none
       status: passed
-      evidence: The fresh follow-up verifier's final focused M68 run on 2026-09-02 passed this regression as part of 24/24 selected tests with 0 failed and 0 ignored. The real-Git fixture recursively covered submodules, retained CRLF bytes, and used content checks in addition to timestamps so coarse filesystem timestamp resolution cannot hide an ordinary-file rewrite.
+      evidence: The fresh follow-up verifier's final focused M68 run on 2026-09-02 passed this regression as part of 24/24 selected tests with 0 failed and 0 ignored. The 2026-09-08 implementation run first executed the expanded regression against the old helper and reproduced its exit-2 rejection for `a-no-newline.txt` with `i/none w/none attr/text=auto eol=lf`. The independent 2026-09-08 verification repeated that old-helper exit-2 reproduction against real Git 2.53.0, corrected the candidate's rejection of clean `text=auto` CRLF/mixed index states, and then passed `just test-rust-single agent_harbor_starting_point_refresh`: 2 selected, 2 passed, 0 failed, 0 ignored. The real-Git fixture covers the superproject, direct submodule, and nested submodule and uses byte, mode, cleanliness, symlink, and timestamp assertions.
+
+    - test_name: agent_harbor_starting_point_refresh_fails_closed_on_invalid_git_plumbing
+      description: Executes the production checkout refresh helper with a Git
+      shim that returns malformed, unterminated, unmerged, and failed plumbing
+      results and proves the helper rejects ambiguous forced-text binary CRLF
+      conversion while preserving exact subprocess failure statuses.
+      test_type: integration regression
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      mocks: Git output only; the production shell helper is extracted and executed
+      status: passed
+      evidence: Independent verification on 2026-09-08 passed this regression and the real-Git recursive regression via `just test-rust-single agent_harbor_starting_point_refresh`, 2 selected and passed with 0 failed and 0 ignored. The owning `just test-rust-package ah-vm-recipe` gate selected 227 tests: 225 passed, 2 failed, and 0 skipped, so it is not represented as passing. Both failures abort during fixture setup when committing inside cloned submodules whose source-local Git author configuration is not inherited; they do not execute the changed shell helper. The previously timed-out Nix plus OCI archive test passed in 1657.74 seconds during this full gate. `just fmt-rust-check`, `just lint-rust`, changed-script `bash -n` and shfmt checks, `git diff --check`, and changed-file `prek run --files` for all three modified paths passed. Repository-wide `just lint-specs` remained non-green only for three unchanged trailing-space/final-newline errors in `third_party/winfsp-sys/README.md`; it reported no error for this plan.
+
+    - test_name: fixture_commits_use_command_local_identity_without_git_config
+      description: Creates a source repository and clone with no local Git
+      identity, disables system and inherited command-scope configuration,
+      installs only `user.useConfigOnly=true` in an explicit isolated global
+      config, clears inherited identity variables, and proves both add-all and
+      staged-index fixture commit paths record the deterministic M68 author and
+      committer without staging unrelated files.
+      test_type: unit regression with real Git repositories
+      file: crates/ah-vm-recipe/src/git_seed.rs
+      mocks: none
+      status: passed
+      evidence: Red-before reproduction retained in the 2026-09-08 JUnit report and unique test logs ran the owning `ah-vm-recipe` package under the test runner's isolated HOME and selected 227 tests: 225 passed, 2 failed, and 0 skipped. `bounded_carrier_preserves_dirty_superproject_submodule_and_layer4_advance` and `carrier_rejects_nested_and_staged_submodule_gitlinks` both reached fixture commits inside submodule-add clones and exited 128 with `Author identity unknown`; the parent helper depended on source-local identity configuration that clones do not inherit. Independent green verification on 2026-09-08 strengthened this regression to exclude inherited global and command-scope Git config, assert source and clone local config contain no identity, assert exact author and committer values after both helper paths, and prove the staged-index helper leaves an unrelated file untracked. Standard `just test-rust-single` runs selected and passed this regression and each of the two exact formerly failing regressions separately: each was 1 passed, 0 failed, and 0 ignored. The owning `just test-rust-package ah-vm-recipe` gate then selected 228 tests: 228 passed, 0 failed, and 0 skipped; `nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget` passed in 1662.19 seconds. Static review found the shared helper is the module's only literal `git commit` call, and history searches across all current local and fetched refs found no equivalent fix. `just fmt-rust-check`, `just lint-rust`, `git diff --check`, and changed-file `prek run --files crates/ah-vm-recipe/src/git_seed.rs specs/Public/Session-Starting-Points.plan.org` passed.
 
     - test_name: production_dependency_context_evaluates_ci_devshell
       description: Materializes the actual production compact dependency context
@@ -6097,7 +6180,52 @@
       status: passed
       evidence: The focused verifier run passed 1/1 with 0 ignored tests and the final 10/10 package gate included the same regression with 0 skipped.
 
+    - test_name: test_qemu_build_args_place_root_disk_on_dedicated_iothread
+      description: Pins the explicit root-disk drive/device sequence and its
+      unique IOThread assignment while proving the independent cloud-init
+      virtio attachment remains present.
+      test_type: unit regression
+      file: crates/ah-vm/src/backends/qemu_kvm.rs
+      mocks: none; QEMU argument construction uses an isolated temporary VM directory
+      status: passed
+      evidence: The fresh independent correction pass on 2026-09-07 strengthened the regression to reject any additional IOThread object, root-drive ID occurrence, root-drive consumer, or dedicated-IOThread assignment. The exact `just test-rust-single test_qemu_build_args_place_root_disk_on_dedicated_iothread` gate executed the named test once and passed with 0 failed and 0 ignored; the harness reported no skipped-tests directory. `just test-rust-package ah-vm` passed all 215 selected tests with nextest reporting 0 skipped. The unique-log helper creates a new retained file atomically for each invocation and every behavior assertion reports that path on failure. The flake dev shell's QEMU 10.2.2 exposed the `iothread` property on `virtio-blk-pci` for both x86_64 and aarch64, and accepted the exact object/drive/device form through QMP startup on the x86 `pc` and Arm `virt` machines. The retained production proof below independently covers QEMU 9.2.4. `just fmt-rust-check` and `just lint-rust` passed on the corrected source.
+
 *** Independent Review Evidence
+    - With the checkout based at upstream
+      `c34bf60b8766f30d505ce6488893b478be9a2c24` plus the uncommitted IOThread
+      candidate, controlled foreground production-QEMU proof9 used an isolated
+      copy of the existing 6.18.26 base image (SHA-256
+      `f7c1a06f44a63f2a833882453d4ebb7fe4495c376045f4e4730f8fb668441940`)
+      under isolated `HOME`, `AH_HOME`, XDG roots, and catalog state. Retained
+      `/proc` evidence identifies the nested production `ah vm starting-point`
+      process, records the isolated roots, and reports zero forbidden
+      recorder/trace environment variables; the exact outer launch command was
+      not retained and is not claimed as proof.
+      The dependency-only Layer-3 warmup completed, finalized, and shut down
+      cleanly after 31 successful SSH probes out of 33 attempts. Twenty
+      successful probes were later than 358 guest seconds, the maximum guest
+      uptime was 929.44 seconds, and every successful probe reported kernel
+      6.18.26. Both retained production QEMU argument snapshots contain the
+      dedicated `ah-root-disk-iothread` object and explicit root-disk device.
+      A retained HMP `info iothreads` response reported
+      `ah-root-disk-iothread` with `thread_id=2561007`, directly establishing
+      that QEMU accepted and created the configured IOThread. Generic `/proc`
+      `comm` snapshots exposed only truncated `.qemu-system-x8` names and did
+      not identify that thread. Complete serial output was retained with no
+      RCU-stall, hung-task, panic, or OOM marker. Production image/catalog
+      hashes were unchanged and no QEMU process or cleanup watchdog remained.
+      The retained summary records `proof_exit=7`, zero matches from its generic
+      `/proc` thread-name heuristic, and `run_exit=1`. HMP provides the positive
+      IOThread proof that the name heuristic missed. After Layer 3, the existing
+      checkout refresh rejected a non-text index entry during Layer 4. The run
+      establishes availability with the candidate
+      configuration through and beyond the old failure interval, plus an
+      actually accepted IOThread; it does not establish that the IOThread
+      caused that availability because a prior baseline also completed a long
+      run. It does not claim successful Layer 4 or complete starting-point
+      materialization. All evidence is retained under
+      `target/test-logs/qemu-starting-point-availability-20260907-C2lQ3I/`
+      with the `iothread-proof9-` prefix.
     - A production QEMU materialization from `0213b3163c` completed successfully
       before the source-object batching fix. Layer 3 ran the dependency warmup
       for 935577ms and final bootstrap for 1257ms; Layer 4 ran the
@@ -6256,6 +6384,83 @@
       a production `plan_cloud_vm_build` consumer, concrete live cloud adapter
       proof, and post-change VM/devcontainer timing and size evidence are still
       outstanding.
+    - A subsequent production
+      `ah vm starting-point --from-recipe .ah/vm-recipe-linux.toml
+      --orchestrator qemu --backend qemu --clean --json` run completed the cold
+      Layer-3 and Layer-4 Cargo warmups, then failed in the Linux finalizer. The
+      finalizer mistook the dependency-first carrier's intentional equal
+      guest-local source and build roots for a host-mounted in-place workspace,
+      even though the recipe declares no Layer-4 host share.
+    - The independently verified fix makes that exception positive and
+      fail-closed. Carrier planning reserves the versioned checkout-marker path
+      from committed and indexed project content. Materialization copies the
+      provider's frozen source identity into a private temporary beside the
+      destination and uses `mv -fT` for atomic, no-follow replacement. A stale
+      regular file or symlink is replaced without changing its target; a
+      directory collision fails before tracked checkout content is changed and
+      is never traversed recursively.
+    - Both provider-delivered finalizers accept directly or canonically equal
+      roots only when dependency priming, the recipe's frozen-checkout
+      declaration, an exact two-line regular marker, current-user ownership,
+      mode 0600, size, and link count all agree, and trusted `findmnt` inspection
+      identifies `/` as the checkout's containing mount while the checkout is
+      not `/` itself. Any non-root mount ancestor is rejected, including a bind
+      boundary whose source and target share a device ID; unavailable boundary
+      tooling fails closed. Accepted primed finalizers verify the materialized
+      checkout directly and never clone, fetch, or reset the root or platform
+      Git state. This validation remains duplicated inside the two
+      provider-controlled actions because moving it into project-common would
+      source checkout-controlled code first. Stage-state repeats the boundary
+      check so a cached success cannot bypass it.
+    - The marker identity is deliberately cache identity, not an authentication
+      token: no second dynamic value visible at this stage is independently
+      more trusted than the provider marker. Isolation instead requires the
+      provider recipe flag, reserved provider publication, and mount-table check
+      together. Both devcontainer recipes set
+      `AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=0` because Layer 4 has no source
+      share and the frozen carrier is already at the destination; the primed
+      finalizer does not call the movable embedded-context checkout helper.
+    - Logged executable regressions passed for atomic collision publication,
+      committed/indexed marker reservation, direct and canonical aliases,
+      marker owner/mode/shape/link validation, guest-root acceptance, nested
+      bind and tmpfs rejection (including the same-device bind case), exact
+      staged and unstaged root/platform Git-state preservation, clean and dirty
+      starting-point marker survival, and stage-state cache invalidation. The
+      complete `just test-rust-package ah-vm-recipe` gate passed 237/237 tests
+      with 0 skipped in 1781.220 seconds; its OCI archive budget test took
+      1643.23 seconds. This is automated contract evidence only: the production
+      QEMU command and a live devcontainer materialization have not been rerun
+      with this fix, so no Layer-4 completion or timing claim is added.
+    - Final gates passed `just lint-rust`, `just fmt-rust-check`, changed-script
+      `bash -n` and shfmt, focused Taplo lint and format checks,
+      `git diff --check`, the focused milestone linter, and every applicable
+      changed-file `prek` hook. The repository-wide `just lint-specs` command
+      reached the Session Starting Points Markdown with no error but exited on
+      three unrelated pre-existing whitespace/newline defects in
+      `third_party/winfsp-sys/README.md`; that unrelated file was not changed.
+    - A fresh acceptance pass did not reuse the earlier 237-test package run as
+      evidence. It found that exported Bash functions could still replace
+      builtins and could cross the boundary again through a descendant Bash
+      executable. The three provider actions now start privileged Bash, remove
+      Bash startup and exported-function variables through a fixed provider
+      `env`, and re-exec without startup files before resolving security-relevant
+      tools from fixed provider paths. Stage identity and cache publication now
+      use those fixed executables and validate malformed Git, hash, ownership,
+      mode, type, size, and link-count results fail-closed. An executable
+      regression keeps the deliberately duplicated sanitizer byte-identical in
+      both finalizers and stage-state; additional regressions exercise hostile
+      functions and startup files, malformed provider-tool output, hard-link
+      marker collisions, and exact and descendant reserved-path collisions.
+    - After the final source edit, the fresh 16-test adversarial selection
+      passed 16/16 and the complete `just test-rust-package ah-vm-recipe` gate
+      passed 242/242 with 0 skipped in 1777.109 seconds; the OCI archive budget
+      test took 1637.51 seconds. Rust formatting and linting, all four changed
+      scripts' Bash syntax and shfmt checks, focused recipe Taplo lint and
+      formatting, focused specification Markdown and milestone structure lint,
+      and `git diff --check` also passed. Repository-wide `just lint-specs`
+      again failed only on the three unchanged
+      `third_party/winfsp-sys/README.md` defects recorded above. No production
+      QEMU command or live devcontainer materialization was rerun in this pass.
 
 *** Key Source Files
     - .ah/devcontainer-recipe.toml
@@ -6272,6 +6477,7 @@
     - crates/ah-vm-recipe/src/docker.rs
     - crates/ah-vm-recipe/src/driver.rs
     - crates/ah-vm-recipe/src/schema.rs
+    - crates/ah-vm/src/backends/qemu_kvm.rs
     - crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
     - crates/ah-vm-recipe/tests/dependency_context_nix_live.rs
     - crates/ah-vm-recipe/tests/dependency_first_docker_live.rs
@@ -6288,10 +6494,21 @@
       prove adapter consumption with integration coverage.
     - Run live cloud-provider or provider-emulator recipe execution, including
       image/context cleanup and phase-boundary cache proof.
-    - Run a post-change production Linux VM and devcontainer materialization to
-      collect live timing/size evidence for dependency-only Layer-3 reuse across
-      source-only changes and incremental Layer-4 compilation. No such live
-      proof is claimed here.
+    - Complete post-change production Linux VM Layer-4 and devcontainer
+      materializations to collect timing/size evidence for dependency-only
+      Layer-3 reuse across source-only changes and incremental Layer-4
+      compilation. The controlled 2026-09-07 QEMU run establishes availability
+      with the candidate configuration through and beyond the prior 358-second
+      failure interval and confirms that QEMU created the configured IOThread;
+      it does not isolate the IOThread as the cause because a prior baseline
+      also completed a long run. Layer 4 first stopped at the existing
+      checkout-attribute rejection. The independently verified 2026-09-08 fix
+      corrected that rejection with real-Git recursive regression coverage. A
+      subsequent production run completed the cold dependency and Layer-4 Cargo
+      warmups, then exposed the equal-root finalizer defect described above.
+      The current automated fix corrects that boundary, but still awaits
+      a production QEMU rerun and live devcontainer materialization; no
+      completed Layer-4 or post-change timing result is claimed.
 
 ** M69: Fail-Closed VM Image Inspection
    :PROPERTIES:

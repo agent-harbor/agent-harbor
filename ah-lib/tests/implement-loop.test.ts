@@ -78,9 +78,8 @@ vi.mock('@agent-harbor/sdk', () => ({
   },
 }));
 
-const { implementContextFromArgs, runFixedLoop, runMilestone } = await import(
-  '../loops/milestone-execution.js'
-);
+const { implementContextFromArgs, rejectAgenticSessionTimeout, runFixedLoop, runMilestone } =
+  await import('../loops/milestone-execution.js');
 const { applyHeartbeatDecision, readHeartbeatDecision, readOutstandingWork, WIDEN_REVIEW_CEILING } =
   await import('../loops/smart/implement-decision.js');
 const {
@@ -314,6 +313,31 @@ describe('the milestone selector', () => {
     expect(
       (await implementContextFromArgs(args())).selected.map(milestone => milestone.id),
     ).toEqual(['M1']);
+  });
+});
+
+describe('session deadline configuration', () => {
+  it('is unbounded by default and preserves an explicit operator deadline', async () => {
+    expect((await implementContextFromArgs(args())).sessionTimeoutMs).toBeUndefined();
+    expect((await implementContextFromArgs(args({ timeout: '600001' }))).sessionTimeoutMs).toBe(
+      600_001,
+    );
+  });
+
+  it('rejects deadlines that cannot be represented by the platform timer', async () => {
+    await expect(implementContextFromArgs(args({ timeout: '0' }))).rejects.toThrow(
+      /positive integer/,
+    );
+    await expect(implementContextFromArgs(args({ timeout: '2147483648' }))).rejects.toThrow(
+      /positive integer/,
+    );
+  });
+
+  it('rejects an explicit deadline in agentic mode instead of ignoring it', () => {
+    expect(() => rejectAgenticSessionTimeout(args({ timeout: '600000' }))).toThrow(
+      /not supported by `--loop agentic`/,
+    );
+    expect(() => rejectAgenticSessionTimeout(args())).not.toThrow();
   });
 });
 

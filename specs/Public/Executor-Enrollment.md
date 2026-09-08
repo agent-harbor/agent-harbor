@@ -688,6 +688,35 @@ session process for live status. Local services expose narrow
 in-process handlers that the daemon's RPC dispatcher invokes; they
 never need to think about the QUIC wire.
 
+For an ephemeral managed VM/devcontainer, successful live routing is only the
+first half of the lifecycle. When its session reaches a terminal state, the
+server uses the same pull-RPC client to capture a bounded final session diff,
+changed-file metadata and bodies, and per-file diffs into tenant-scoped durable
+host storage before runtime teardown. It then removes both the canonical child
+route and only those parent recording aliases still bound to that exact
+executor child. REST and `ah session` inspection resolve those durable aliases
+after teardown and after server restart; a dead in-memory executor route is not
+a persistence mechanism. The same capture boundary applies when `stop` or
+`delete` initiates teardown. Rebinding a parent invalidates its previous durable
+alias, and an older completion cannot delete a newer binding. Capture errors
+fail closed and are observable, but cannot prevent VM/container teardown after
+the bounded executor-RPC attempt finishes. Once validated publication begins,
+the server awaits its bounded filesystem operation so cancellation cannot leave
+a writer publishing after route cleanup. A failed fresh capture leaves
+unreadable reservation markers; a failed retry for the same canonical child
+retains its last fully validated bundle. The bundle follows session retention
+and is reclaimed after its last canonical/parent alias is deleted; the next
+store mutation also sweeps temporary and unreferenced bundle files left by an
+interrupted publication.
+
+This durability boundary is intentionally per alias, not a transactional
+multi-alias commit: a crash can expose the completed canonical alias before its
+parent aliases are published. Fresh failed-capture reservation markers have no
+TTL, and temporary/unreferenced bundle reclamation runs on a later store
+mutation rather than at startup or in a background retention task. Operators
+that require bounded recovery without subsequent session mutations must add an
+external cleanup trigger or a future startup/background reconciler.
+
 ### 3.6 Credential scope (executor enrollment only)
 
 All "credentials" in this spec refer to **executor enrollment mTLS identity

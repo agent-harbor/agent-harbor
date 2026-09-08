@@ -27,6 +27,145 @@ check_output() {
   fi
 }
 
+check_wlrctl_managed_patch() {
+  local log_dir="${AH_TEST_LOG_DIR:-$PWD/target/test-logs/computer-use}"
+  local log_file
+  local runtime_dir
+  local output
+  mkdir -p "$log_dir"
+  log_file="$(mktemp "$log_dir/wlrctl-managed-pointer-XXXXXX.log")"
+  if ! command -v wlrctl >"$log_file" 2>&1; then
+    echo "missing wlrctl executable" >>"$log_file"
+    echo "  FAIL  wlrctl managed-pointer patch  (log=$log_file size=$(wc -c <"$log_file") bytes)"
+    fail=$((fail + 1))
+    return
+  fi
+  runtime_dir="$(mktemp -d "$log_dir/wlrctl-runtime-XXXXXX")"
+  if (
+    if wlrctl pointer click-at 1920 1 1920 1080; then
+      echo "accepted coordinate equal to pixel extent"
+      exit 1
+    fi
+    if wlrctl pointer scroll-at 1 1 1920 1080 nan 0; then
+      echo "accepted non-finite scroll delta"
+      exit 1
+    fi
+    if wlrctl pointer scroll-at 1 1 1920 1080 0 0; then
+      echo "accepted zero scroll delta"
+      exit 1
+    fi
+    if wlrctl pointer click-at 1 1 1920 1080 left 3; then
+      echo "accepted unsupported click count"
+      exit 1
+    fi
+    if output="$(
+      XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY=missing-ah-display \
+        wlrctl pointer click-at 1 1 1920 1080 left 1 2>&1
+    )"; then
+      echo "valid managed pointer action reported success without a Wayland display"
+      exit 1
+    fi
+    if ! grep -q "Could not connect to Wayland display 'missing-ah-display'" <<<"$output"; then
+      echo "valid managed pointer action did not reach Wayland connection: $output"
+      exit 1
+    fi
+    echo "managed pointer parser validation passed"
+  ) >"$log_file" 2>&1; then
+    echo "  PASS  wlrctl managed-pointer patch"
+    pass=$((pass + 1))
+  else
+    echo "  FAIL  wlrctl managed-pointer patch  (log=$log_file size=$(wc -c <"$log_file") bytes)"
+    fail=$((fail + 1))
+  fi
+  rm -rf "$runtime_dir"
+}
+
+check_atspi_geometry_patch() {
+  local webdriver_py="$1"
+  local log_dir="${AH_TEST_LOG_DIR:-$PWD/target/test-logs/computer-use}"
+  local log_file
+  mkdir -p "$log_dir"
+  log_file="$(mktemp "$log_dir/selenium-webdriver-at-spi-geometry-XXXXXX.log")"
+  if python3 - "$webdriver_py" >"$log_file" 2>&1 <<'PY'; then
+import ast
+import json
+import pathlib
+import sys
+from types import SimpleNamespace
+
+source = pathlib.Path(sys.argv[1]).read_text()
+module = ast.parse(source)
+function = next(
+    node
+    for node in module.body
+    if isinstance(node, ast.FunctionDef) and node.name == "session_element_rect"
+)
+
+
+class FakeApp:
+    def route(self, *_args, **_kwargs):
+        return lambda route: route
+
+
+class FakeComponent:
+    def getPosition(self, coordinate_type):
+        return {0: (900, 700), 1: (40, 200)}[coordinate_type]
+
+    def getSize(self):
+        return (62, 38)
+
+
+class FakeAccessible:
+    def __init__(self, name, role, parent=None):
+        self.name = name
+        self.role = role
+        self.parent = parent
+
+    def getRole(self):
+        return self.role
+
+
+application = FakeAccessible("Fixture", 75)
+window = FakeAccessible("Fixture Window", 23, application)
+panel = FakeAccessible("Panel", 38, window)
+element = FakeAccessible("Login", 42, panel)
+element.queryComponent = lambda: FakeComponent()
+element.get_process_id = lambda: 4242
+
+namespace = {
+    "app": FakeApp(),
+    "json": json,
+    "pyatspi": SimpleNamespace(XY_SCREEN=0, XY_WINDOW=1, ROLE_APPLICATION=75),
+    "sessions": {"session": SimpleNamespace(elements={"element": element})},
+}
+exec(compile(ast.Module(body=[function], type_ignores=[]), sys.argv[1], "exec"), namespace)
+body, status, headers = namespace["session_element_rect"]("session", "element")
+assert status == 200, status
+assert headers == {"content-type": "application/json"}, headers
+actual = json.loads(body)
+expected = {
+    "value": {
+        "x": 900,
+        "y": 700,
+        "width": 62,
+        "height": 38,
+        "ah:windowX": 40,
+        "ah:windowY": 200,
+        "ah:processId": 4242,
+        "ah:windowName": "Fixture Window",
+    }
+}
+assert actual == expected, {"actual": actual, "expected": expected}
+print("managed window geometry metadata passed")
+PY
+    echo "  PASS  selenium-webdriver-at-spi managed-window geometry"
+    pass=$((pass + 1))
+  else
+    echo "  FAIL  selenium-webdriver-at-spi managed-window geometry  (log=$log_file size=$(wc -c <"$log_file") bytes)"
+    fail=$((fail + 1))
+  fi
+}
+
 check_atspi_focus_patch() {
   local webdriver_py="$1"
   local out
@@ -492,6 +631,10 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   # AT-SPI2 via pkg-config
   check_output "pkg-config atspi-2" "^[0-9]" pkg-config --modversion atspi-2
 
+  # wlroots protocol client used for managed Sway pointer injection
+  check_output "wlrctl --version" "^wlrctl v[0-9]" wlrctl --version
+  check_wlrctl_managed_patch
+
   webdriver_bin="$(command -v selenium-webdriver-at-spi-run || true)"
   if [[ -n "$webdriver_bin" ]]; then
     webdriver_root="$(dirname "$(dirname "$(readlink -f "$webdriver_bin")")")"
@@ -504,6 +647,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
       "selenium-webdriver-at-spi nullable descriptions patch" \
       'accessible\.description or ""' \
       grep -E 'accessible\.description or ""' "$webdriver_py"
+    check_atspi_geometry_patch "$webdriver_py"
     check_atspi_focus_patch "$webdriver_py"
     wtype_bin="$(command -v wtype || true)"
     if [[ -n "$wtype_bin" ]]; then
@@ -522,14 +666,17 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 else
   echo "  SKIP  tesseract --version  (not Linux)"
   echo "  SKIP  pkg-config atspi-2   (not Linux)"
+  echo "  SKIP  wlrctl --version  (not Linux)"
+  echo "  SKIP  wlrctl managed-pointer patch  (not Linux)"
   echo "  SKIP  selenium-webdriver-at-spi patches  (not Linux)"
+  echo "  SKIP  selenium-webdriver-at-spi managed-window geometry  (not Linux)"
   echo "  SKIP  selenium-webdriver-at-spi exact-element focus patch  (not Linux)"
   echo "  SKIP  selenium-webdriver-at-spi managed-Wayland synthesis  (not Linux)"
-  skip=$((skip + 6))
+  skip=$((skip + 9))
 fi
 
 if [[ "$(uname -s)" == "Linux" ]]; then
-  expected_pass=11
+  expected_pass=14
   if ((pass != expected_pass)); then
     echo "  FAIL  expected Linux check count  (expected=$expected_pass got=$pass)"
     fail=$((fail + 1))

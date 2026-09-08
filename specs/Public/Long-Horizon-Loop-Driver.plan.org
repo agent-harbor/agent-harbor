@@ -46,6 +46,25 @@
   invocation; no special Loop Driver execution mode is required. The
   standard task-launch path applies.
 
+** Session deadline policy (2026-09-07)
+
+   The current TypeScript loop driver and session-based =ah implement= loops do
+   not impose a per-session wall-clock deadline by default. An omitted
+   =--timeout= is represented as an absent option and schedules no timer;
+   implementation, coordination, review, supervision, synthesis, heartbeat,
+   and program-authoring sessions instead end through terminal lifecycle state,
+   explicit cancellation, or process/transport failure.
+
+   Operators may still supply an explicit positive millisecond deadline no
+   greater than 2147483647. The
+   runtime then reconciles an SSE deadline or transport failure with durable
+   session status, lets an already-persisted terminal status win the race, and
+   cancels a session that remains active after an explicit deadline. The
+   regression suites use fake clocks/event sources to cross the former
+   600000-ms boundary without a real ten-minute sleep and verify timer/listener
+   cleanup. The historical Phase 1 PoC idle-timeout descriptions below remain
+   descriptions of that PoC rather than the current Phase 2 policy.
+
 ** Testing Methodology for TypeScript Loop Driver (Phase 2)
 
    Agent behavior is inherently non-deterministic, making traditional automated unit

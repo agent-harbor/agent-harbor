@@ -25,6 +25,13 @@ path = "src/cpu_burner.rs"
 name = "test_orchestrator"
 path = "src/test_orchestrator.rs"
 
+[[bin]]
+name = "cgroup_probe"
+path = "src/cgroup_probe.rs"
+
 [dependencies]
+libc = { workspace = true }
+signal-hook = { workspace = true }
+tempfile = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

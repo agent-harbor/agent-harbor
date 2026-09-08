@@ -38,6 +38,19 @@ export interface Provenance {
   authoredAt: string;
 }
 
+/** Arguments persisted into the authored-program handoff directive. */
+export function programExecutionArguments(
+  milestoneFile: string,
+  milestoneIds: string[],
+  sessionTimeoutMs?: number,
+): string[] {
+  return [
+    `--file=${milestoneFile}`,
+    `--milestones=${milestoneIds.join(',')}`,
+    ...(sessionTimeoutMs === undefined ? [] : [`--timeout=${sessionTimeoutMs}`]),
+  ];
+}
+
 /**
  * The campaign an authored program belongs to.
  *

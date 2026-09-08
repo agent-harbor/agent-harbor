@@ -320,10 +320,10 @@ fn apply_managed_tree_write_limitations(
         entry.state = CapabilityState::Degraded;
         entry.reason_code = Some("input_not_available".to_string());
         entry.details = Some(format!(
-            "{details}; keyboard and pointer commands require the managed Sway seat0"
+            "{details}; managed keyboard and output-bound virtual-pointer protocols must both be available"
         ));
-        if !entry.requires.iter().any(|requirement| requirement == "managed-sway-seat0") {
-            entry.requires.push("managed-sway-seat0".to_string());
+        if !entry.requires.iter().any(|requirement| requirement == "managed-sway-input") {
+            entry.requires.push("managed-sway-input".to_string());
         }
     }
 }
@@ -756,12 +756,13 @@ mod tests {
         );
         assert_eq!(entry.reason_code.as_deref(), Some("input_not_available"));
         assert!(
-            entry.requires.iter().any(|requirement| requirement == "managed-sway-seat0"),
-            "degraded tree.write entry should expose the missing seat0 requirement: {entry:?}; {}",
+            entry.requires.iter().any(|requirement| requirement == "managed-sway-input"),
+            "degraded tree.write entry should expose the managed input requirement: {entry:?}; {}",
             log_failure_hint(&log)
         );
+        let details = entry.details.as_deref().unwrap_or_default();
         assert!(
-            entry.details.as_deref().unwrap_or_default().contains("no seat0"),
+            details.contains("no seat0") && details.contains("output-bound virtual-pointer"),
             "degraded tree.write details should explain the unavailable managed seat: {entry:?}; {}",
             log_failure_hint(&log)
         );

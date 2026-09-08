@@ -219,39 +219,165 @@ ah_starting_point_force_refresh_tracked_checkouts() {
 set -euo pipefail
 repo="$1"
 entries="$(mktemp "${TMPDIR:-/tmp}/ah-checkout-eol.XXXXXX")"
+trap 'rm -f "$entries"; [[ -z "${paths:-}" ]] || rm -f "$paths"' EXIT
 paths="$(mktemp "${TMPDIR:-/tmp}/ah-checkout-refresh.XXXXXX")"
-trap 'rm -f "$entries" "$paths"' EXIT
-git -C "$repo" ls-files --eol -z >"$entries"
-while IFS= read -r -d '' entry; do
-  if [[ "$entry" != *$'\t'* ]]; then
-    echo "FAIL: malformed git ls-files --eol record in '$repo'" >&2
+
+# Keep every NUL-delimited record self-contained and avoid one index-mode
+# subprocess per path. These are the documented fields behind --eol:
+# https://git-scm.com/docs/git-ls-files#_field_names
+format='%(objectmode)%x09%(stage)%x09%(eolinfo:index)%x09%(eolinfo:worktree)%x09%(eolattr)%x09%(path)'
+if git -C "$repo" ls-files -z --format="$format" >"$entries"; then
+  status=0
+else
+  status=$?
+fi
+if [[ "$status" != "0" ]]; then
+  printf 'FAIL: unable to inspect checkout EOL state in %q\n' "$repo" >&2
+  exit "$status"
+fi
+
+# `none` means regular content with no recognized line endings. An empty index
+# eolinfo means a non-regular entry; an empty worktree eolinfo can also mean a
+# missing regular file:
+# https://git-scm.com/docs/git-ls-files#Documentation/git-ls-files.txt---eol
+while true; do
+  entry=""
+  if IFS= read -r -d '' entry; then
+    :
+  elif [[ -n "$entry" ]]; then
+    printf 'FAIL: unterminated git ls-files record in %q\n' "$repo" >&2
     exit 2
+  else
+    break
   fi
-  metadata="${entry%%$'\t'*}"
-  path="${entry#*$'\t'}"
-  IFS=' ' read -r index_state worktree_state attributes <<<"$metadata"
-  if [[ -z "${index_state:-}" || -z "${worktree_state:-}" || -z "${attributes:-}" ]]; then
-    echo "FAIL: malformed git ls-files --eol metadata for '$path' in '$repo': $metadata" >&2
-    exit 2
-  fi
-  expected=""
-  case " $attributes " in
-  *" eol=crlf "*) expected="w/crlf" ;;
-  *" eol=lf "*) expected="w/lf" ;;
-  esac
-  if [[ -n "$expected" && "$worktree_state" != "$expected" ]]; then
-    if [[ "$index_state" != "i/lf" && "$index_state" != "i/crlf" ]]; then
-      stage_record="$(git -C "$repo" ls-files --stage -- "$path")"
-      index_mode="${stage_record%% *}"
-      if [[ "$index_mode" == "160000" ]]; then
-        continue
-      fi
-      echo "FAIL: cannot reapply EOL attributes to non-text index entry '$path' in '$repo' ($metadata)" >&2
+  fields=()
+  remainder="$entry"
+  for ((field_index = 0; field_index < 5; field_index++)); do
+    if [[ "$remainder" != *$'\t'* ]]; then
+      printf 'FAIL: malformed git ls-files record in %q\n' "$repo" >&2
       exit 2
     fi
-    printf '    refreshing EOL attributes: %s\n' "$path" >&2
-    printf '%s\0' "$path" >>"$paths"
+    fields+=("${remainder%%$'\t'*}")
+    remainder="${remainder#*$'\t'}"
+  done
+  index_mode="${fields[0]}"
+  index_stage="${fields[1]}"
+  index_eol="${fields[2]}"
+  worktree_eol="${fields[3]}"
+  attributes="${fields[4]}"
+  path="$remainder"
+  if [[ -z "$path" ]]; then
+    printf 'FAIL: empty path in git ls-files record in %q\n' "$repo" >&2
+    exit 2
   fi
+  case "$index_eol" in
+  "" | -text | none | lf | crlf | mixed) ;;
+  *)
+    printf 'FAIL: malformed index EOL state for %q in %q: %q\n' \
+      "$path" "$repo" "$index_eol" >&2
+    exit 2
+    ;;
+  esac
+  case "$worktree_eol" in
+  "" | -text | none | lf | crlf | mixed) ;;
+  *)
+    printf 'FAIL: malformed worktree EOL state for %q in %q: %q\n' \
+      "$path" "$repo" "$worktree_eol" >&2
+    exit 2
+    ;;
+  esac
+
+  expected_eol=""
+  case "$attributes" in
+  "" | -text | text | text=auto) ;;
+  "text eol=lf" | "text=auto eol=lf") expected_eol="lf" ;;
+  "text eol=crlf" | "text=auto eol=crlf") expected_eol="crlf" ;;
+  *)
+    printf 'FAIL: unsupported checkout EOL attributes for %q in %q: %q\n' \
+      "$path" "$repo" "$attributes" >&2
+    exit 2
+    ;;
+  esac
+
+  case "$index_mode" in
+  120000 | 160000)
+    if [[ -n "$index_eol" || -n "$worktree_eol" || "$index_stage" != "0" ]]; then
+      printf 'FAIL: malformed non-regular index entry for %q in %q\n' "$path" "$repo" >&2
+      exit 2
+    fi
+    continue
+    ;;
+  100644 | 100755)
+    if [[ -z "$index_eol" || "$index_stage" != "0" ]]; then
+      printf 'FAIL: malformed or non-stage-zero regular index entry for %q in %q\n' \
+        "$path" "$repo" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    printf 'FAIL: unsupported index mode for %q in %q: %s\n' \
+      "$path" "$repo" "$index_mode" >&2
+    exit 2
+    ;;
+  esac
+
+  [[ -n "$expected_eol" ]] || continue
+
+  desired_worktree_eol=""
+  case "$index_eol:$attributes" in
+  none:*)
+    # Empty and no-newline blobs have no line ending for checkout to change.
+    desired_worktree_eol="none"
+    ;;
+  -text:text=auto\ eol=*)
+    # text=auto suppresses all conversion for content Git classifies binary.
+    desired_worktree_eol="-text"
+    ;;
+  -text:text\ eol=lf)
+    # eol=lf copies the index bytes as-is. With eol=crlf, eolinfo cannot tell
+    # whether forced-text conversion has already changed lone LF bytes.
+    desired_worktree_eol="-text"
+    ;;
+  -text:text\ eol=crlf)
+    printf 'FAIL: cannot verify forced-text CRLF conversion for binary index entry %q in %q: %q\n' \
+      "$path" "$repo" "$attributes" >&2
+    exit 2
+    ;;
+  lf:*eol=lf)
+    desired_worktree_eol="lf"
+    ;;
+  lf:*eol=crlf)
+    desired_worktree_eol="crlf"
+    ;;
+  crlf:*)
+    # eol=lf preserves index line endings. eol=crlf has nothing to add when
+    # every line ending in the index is already CRLF.
+    desired_worktree_eol="crlf"
+    ;;
+  mixed:text=auto\ eol=*)
+    # text=auto deliberately leaves content already stored with CRLF bytes
+    # unconverted, even when the requested checkout EOL is CRLF.
+    desired_worktree_eol="mixed"
+    ;;
+  mixed:text\ eol=lf)
+    desired_worktree_eol="mixed"
+    ;;
+  mixed:text\ eol=crlf)
+    desired_worktree_eol="crlf"
+    ;;
+  *)
+    printf 'FAIL: unsupported checkout EOL combination for %q in %q: %q\n' \
+      "$path" "$repo" "$index_eol:$attributes" >&2
+    exit 2
+    ;;
+  esac
+
+  if [[ "$worktree_eol" == "$desired_worktree_eol" ]]; then
+    continue
+  fi
+
+  printf '    refreshing EOL attributes: %q\n' "$path" >&2
+  printf '%s\0' "$path" >>"$paths"
 done <"$entries"
 if [[ -s "$paths" ]]; then
   git -C "$repo" checkout-index --force -z --stdin <"$paths"
@@ -259,17 +385,38 @@ fi
 EOF
   )"
 
-  bash -c "$refresh_script" -- "$PWD"
+  bash -c "$refresh_script" -- "$PWD" || return $?
   if [[ -f .gitmodules ]]; then
-    local submodule_roots
-    submodule_roots="$(mktemp "${TMPDIR:-/tmp}/ah-checkout-submodules.XXXXXX")"
-    trap 'rm -f "$submodule_roots"' RETURN
-    git submodule foreach --quiet --recursive 'printf "%s\0" "$(pwd -P)"' >"$submodule_roots"
-    while IFS= read -r -d '' submodule_root; do
-      bash -c "$refresh_script" -- "$submodule_root"
-    done <"$submodule_roots"
-    rm -f "$submodule_roots"
-    trap - RETURN
+    (
+      submodule_roots="$(mktemp "${TMPDIR:-/tmp}/ah-checkout-submodules.XXXXXX")"
+      trap 'rm -f "$submodule_roots"' EXIT
+      if git submodule foreach --quiet --recursive \
+        'printf "%s\0" "$(pwd -P)"' >"$submodule_roots"; then
+        status=0
+      else
+        status=$?
+      fi
+      if [[ "$status" != "0" ]]; then
+        printf 'FAIL: unable to enumerate recursive submodules from %q\n' "$PWD" >&2
+        exit "$status"
+      fi
+      while true; do
+        submodule_root=""
+        if IFS= read -r -d '' submodule_root; then
+          :
+        elif [[ -n "$submodule_root" ]]; then
+          printf 'FAIL: unterminated recursive submodule record from %q\n' "$PWD" >&2
+          exit 2
+        else
+          break
+        fi
+        if [[ -z "$submodule_root" ]]; then
+          printf 'FAIL: empty recursive submodule record from %q\n' "$PWD" >&2
+          exit 2
+        fi
+        bash -c "$refresh_script" -- "$submodule_root" || exit $?
+      done <"$submodule_roots"
+    ) || return $?
   fi
 }
 
@@ -358,7 +505,13 @@ ah_starting_point_materialize_vcs_baseline() {
   ah_starting_point_apply_submodule_bundles
   ah_starting_point_reset_submodules_to_gitlinks
   git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
-  git clean -fdx -e target/ -e node_modules/ -e .direnv/ -e .ah-layer3-dependencies-primed 2>&1 | tail -3 || true
+  git clean -fdx \
+    -e target/ \
+    -e node_modules/ \
+    -e .direnv/ \
+    -e .ah-layer3-dependencies-primed \
+    -e .ah-layer3-checkout-materialized \
+    2>&1 | tail -3 || true
   ah_starting_point_force_refresh_tracked_checkouts
 }
 

@@ -1223,6 +1223,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "hyper-util",
+ "jsonwebtoken 10.4.0",
  "keyring-core",
  "libc",
  "llm-api-proxy",
@@ -2926,6 +2927,7 @@ dependencies = [
  "dunce",
  "ed25519-dalek",
  "ethereum_ssz",
+ "fs2",
  "fuser",
  "futures",
  "hex",
@@ -5892,6 +5894,9 @@ dependencies = [
 name = "cgroup-enforcement-tests"
 version = "0.4.0"
 dependencies = [
+ "libc",
+ "signal-hook",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
@@ -7344,7 +7349,6 @@ name = "detours-rs"
 version = "0.2.0"
 source = "git+https://github.com/blocksense-network/detours-rs.git?rev=d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014#d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
 dependencies = [
- "cc",
  "windows 0.48.0",
 ]
 
@@ -15538,6 +15542,7 @@ dependencies = [
 name = "sandbox-cgroups"
 version = "0.4.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -15603,6 +15608,7 @@ dependencies = [
  "ah-sandbox-macos",
  "ah-snapshot-service",
  "anyhow",
+ "cgroup-enforcement-tests",
  "sandbox-core",
  "sandbox-fs",
  "tempfile",
@@ -16813,7 +16819,7 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.8.0"
-source = "git+https://github.com/agent-harbor/sqlx?branch=v0.8.0-numidle-fix-3645#228b8d33549011d98ccbf1358617d68791efff17"
+source = "git+https://github.com/agent-harbor/sqlx?branch=v0.8.0-numidle-fix-3645#166dbaa99d0609daa94982d5d775de5bad6f4aab"
 dependencies = [
  "atoi",
  "byteorder",

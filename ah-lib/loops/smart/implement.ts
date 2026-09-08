@@ -52,28 +52,32 @@ async function heartbeat(
 
   const outstanding = await readOutstandingWork(ctx.file, String(milestone.id));
 
-  await runSession(`heartbeat after ${milestone.id} iteration ${iteration}`, {
-    role: 'supervisor',
-    agent: ctx.agent,
-    prompt: renderWorkflowTemplate('milestone-execution/manager-heartbeat.md', {
-      MILESTONE_ID: String(milestone.id),
-      MILESTONE_FILE: ctx.file,
-      ITERATION: String(iteration),
-      MAX_ITERATIONS: String(ctx.maxIterations),
-      SUPERVISOR_ACTION: decision.action,
-      SUPERVISOR_RATIONALE: decision.rationale ? ` — ${decision.rationale}` : '',
-      OUTSTANDING_DELIVERABLES: bulletList(
-        outstanding.deliverables,
-        '(every deliverable is ticked)',
-      ),
-      OUTSTANDING_VERIFICATION: bulletList(
-        outstanding.verification,
-        '(every criterion is passing)',
-      ),
-      OUTPUT_PATH: decisionPath,
-    }),
-    metadata: { milestoneId: milestone.id, phase: 'heartbeat', iteration },
-  });
+  await runSession(
+    `heartbeat after ${milestone.id} iteration ${iteration}`,
+    {
+      role: 'supervisor',
+      agent: ctx.agent,
+      prompt: renderWorkflowTemplate('milestone-execution/manager-heartbeat.md', {
+        MILESTONE_ID: String(milestone.id),
+        MILESTONE_FILE: ctx.file,
+        ITERATION: String(iteration),
+        MAX_ITERATIONS: String(ctx.maxIterations),
+        SUPERVISOR_ACTION: decision.action,
+        SUPERVISOR_RATIONALE: decision.rationale ? ` — ${decision.rationale}` : '',
+        OUTSTANDING_DELIVERABLES: bulletList(
+          outstanding.deliverables,
+          '(every deliverable is ticked)',
+        ),
+        OUTSTANDING_VERIFICATION: bulletList(
+          outstanding.verification,
+          '(every criterion is passing)',
+        ),
+        OUTPUT_PATH: decisionPath,
+      }),
+      metadata: { milestoneId: milestone.id, phase: 'heartbeat', iteration },
+    },
+    ctx.sessionTimeoutMs,
+  );
 
   const heartbeatDecision = readHeartbeatDecision(path.join(iterationDir, 'heartbeat.json'));
   console.log(

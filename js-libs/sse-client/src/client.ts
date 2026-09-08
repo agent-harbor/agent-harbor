@@ -446,12 +446,37 @@ export function createSSEClient(eventsUrl: string, options?: SSEClientOptions): 
 // =============================================================================
 
 /**
+ * Typed failure raised when an operator-supplied event-collection deadline
+ * expires.
+ *
+ * Callers that reconcile the live stream with a durable session resource must
+ * distinguish this deadline from transport and parsing failures. A typed error
+ * keeps that distinction independent of the human-readable error message.
+ */
+export class SessionEventCollectionTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`Event collection timed out after ${timeoutMs}ms`);
+    this.name = 'SessionEventCollectionTimeoutError';
+  }
+}
+
+/** The subset of {@link SSEClient} used by the event collection utility. */
+export interface SessionEventCollectionClient {
+  readonly isClosed: boolean;
+  onEvent(handler: SessionEventHandler): () => void;
+  onError(handler: ConnectionEventHandler): () => void;
+  connect(): void;
+  close(): void;
+}
+
+/**
  * Waits for a session to complete by monitoring SSE events.
  *
  * Returns when the session reaches a terminal state (completed, failed, cancelled, stopped).
  *
  * @param eventsUrl - SSE events endpoint URL
- * @param timeoutMs - Optional timeout in milliseconds
+ * @param timeoutMs - Optional operator deadline in milliseconds; omitted means no deadline
+ * @param signal - Optional caller cancellation signal
  * @returns Promise that resolves with the final status
  * @throws Error if timeout is exceeded
  *
@@ -467,46 +492,14 @@ export function createSSEClient(eventsUrl: string, options?: SSEClientOptions): 
 export async function waitForSessionCompletion(
   eventsUrl: string,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const client = createSSEClient(eventsUrl, { autoReconnect: true });
-    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-
-    const cleanup = () => {
-      if (timeoutHandle) {
-        clearTimeout(timeoutHandle);
-      }
-      client.close();
-    };
-
-    // Set up timeout if specified
-    if (timeoutMs) {
-      timeoutHandle = setTimeout(() => {
-        cleanup();
-        reject(new Error(`Session completion timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    }
-
-    // Terminal session states
-    const terminalStates = new Set(['completed', 'failed', 'cancelled', 'stopped']);
-
-    client.onEvent(event => {
-      if (event.type === 'status') {
-        const statusEvent = event;
-        if (terminalStates.has(statusEvent.status)) {
-          cleanup();
-          resolve(statusEvent.status);
-        }
-      }
-    });
-
-    client.onError((error: Error | undefined) => {
-      // Don't reject on transient errors - the client will reconnect
-      console.error('SSE error while waiting for completion:', error);
-    });
-
-    client.connect();
-  });
+  const events = await collectSessionEvents(eventsUrl, timeoutMs, signal);
+  const finalStatus = [...events].reverse().find(event => event.type === 'status')?.status;
+  if (finalStatus === undefined) {
+    throw new Error('Session event collection ended without a terminal status');
+  }
+  return finalStatus;
 }
 
 /**
@@ -515,7 +508,8 @@ export async function waitForSessionCompletion(
  * Useful for recording session transcripts or debugging.
  *
  * @param eventsUrl - SSE events endpoint URL
- * @param timeoutMs - Optional timeout in milliseconds
+ * @param timeoutMs - Optional operator deadline in milliseconds; omitted means no deadline
+ * @param signal - Optional caller cancellation signal
  * @returns Promise that resolves with all collected events
  * @throws Error if timeout is exceeded
  *
@@ -531,19 +525,57 @@ export async function waitForSessionCompletion(
 export async function collectSessionEvents(
   eventsUrl: string,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<SessionEvent[]> {
+  return collectSessionEventsFromClient(
+    createSSEClient(eventsUrl, { autoReconnect: true }),
+    timeoutMs,
+    signal,
+  );
+}
+
+/**
+ * Collect events from an already-created client.
+ *
+ * This is the lifecycle core behind {@link collectSessionEvents}. Keeping it
+ * separate makes the timer and listener cleanup testable with a controllable
+ * event source instead of a real network connection. An absent timeout is the
+ * unbounded case and deliberately does not call `setTimeout`.
+ */
+export async function collectSessionEventsFromClient(
+  client: SessionEventCollectionClient,
+  timeoutMs?: number,
+  signal?: AbortSignal,
+): Promise<SessionEvent[]> {
+  if (
+    timeoutMs !== undefined &&
+    (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647)
+  ) {
+    throw new RangeError('timeoutMs must be a positive safe integer no greater than 2147483647');
+  }
+
   const events: SessionEvent[] = [];
 
   return new Promise((resolve, reject) => {
-    const client = createSSEClient(eventsUrl, { autoReconnect: true });
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     let settled = false;
+    let unsubscribeEvent = () => {};
+    let unsubscribeError = () => {};
+    const abortError = () => {
+      if (signal?.reason instanceof Error) return signal.reason;
+      if (signal?.reason !== undefined) return new Error(String(signal.reason));
+      return new Error('Session event collection cancelled');
+    };
+    const onAbort = () => rejectOnce(abortError());
 
     const cleanup = () => {
-      if (timeoutHandle) {
+      if (timeoutHandle !== null) {
         clearTimeout(timeoutHandle);
         timeoutHandle = null;
       }
+      unsubscribeEvent();
+      unsubscribeError();
+      signal?.removeEventListener('abort', onAbort);
       client.close();
     };
 
@@ -565,31 +597,54 @@ export async function collectSessionEvents(
       reject(error);
     };
 
-    if (timeoutMs) {
+    if (timeoutMs !== undefined) {
       timeoutHandle = setTimeout(() => {
-        rejectOnce(new Error(`Event collection timed out after ${timeoutMs}ms`));
+        rejectOnce(new SessionEventCollectionTimeoutError(timeoutMs));
       }, timeoutMs);
     }
 
     const terminalStates = new Set(['completed', 'failed', 'cancelled', 'stopped']);
 
-    client.onEvent(event => {
-      events.push(event);
+    try {
+      const removeEvent = client.onEvent(event => {
+        events.push(event);
 
-      if (event.type === 'status') {
-        const statusEvent = event;
-        if (terminalStates.has(statusEvent.status)) {
-          resolveOnce(events);
+        if (event.type === 'status') {
+          const statusEvent = event;
+          if (terminalStates.has(statusEvent.status)) {
+            resolveOnce(events);
+          }
         }
+      });
+      // A controllable/test client may invoke the handler before returning its
+      // remover. Cleanup has already run in that case, so remove the just-added
+      // listener immediately instead of storing a disposer that will never run.
+      if (settled) {
+        removeEvent();
+        return;
       }
-    });
+      unsubscribeEvent = removeEvent;
 
-    client.onError((error: Error | undefined) => {
-      if (client.isClosed) {
-        rejectOnce(error ?? new Error('SSE connection error while collecting events'));
+      const removeError = client.onError((error: Error | undefined) => {
+        if (client.isClosed) {
+          rejectOnce(error ?? new Error('SSE connection error while collecting events'));
+        }
+      });
+      if (settled) {
+        removeError();
+        return;
       }
-    });
+      unsubscribeError = removeError;
 
-    client.connect();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+
+      client.connect();
+    } catch (error) {
+      rejectOnce(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 }
