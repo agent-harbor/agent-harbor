@@ -414,12 +414,21 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
-          if [ -x target/debug/ah ]; then
-            AH_BIN=target/debug/ah
-          else
-            cargo build -p ah-cli --bin ah >/dev/null
-            AH_BIN=target/debug/ah
-          fi
+          # Always build, and resolve the binary through CARGO_TARGET_DIR.
+          #
+          # The previous form was `if [ -x target/debug/ah ]` — reuse it, else
+          # build — and it was wrong twice over on any checkout that redirects
+          # its target directory (this repo does, via the Nix dev shell):
+          #   1. A stale `target/debug/ah` left over from before the redirect
+          #      satisfies the -x test forever, so the gate silently lints with
+          #      whatever binary happens to sit there. Observed running a
+          #      17-day-old `ah` that predated the rules it was meant to enforce.
+          #   2. The else-branch could not fix it either: `cargo build` writes to
+          #      $CARGO_TARGET_DIR, while AH_BIN still pointed at ./target.
+          # A no-op incremental build costs ~2s, which is the right price for a
+          # gate that is otherwise not gating.
+          cargo build -p ah-cli --bin ah >/dev/null
+          AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
           exec "$AH_BIN" lint "$@"
           ' --
         language: system
@@ -446,12 +455,11 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
-          if [ -x target/debug/ah ]; then
-            AH_BIN=target/debug/ah
-          else
-            cargo build -p ah-cli --bin ah >/dev/null
-            AH_BIN=target/debug/ah
-          fi
+          # Same resolution as the milestone-lint hook above, and for the same
+          # reason: a stale ./target/debug/ah shadowed the real binary under
+          # $CARGO_TARGET_DIR, so this gate ran code that predated its own rules.
+          cargo build -p ah-cli --bin ah >/dev/null
+          AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
           exec "$AH_BIN" lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
           ' --
         language: system

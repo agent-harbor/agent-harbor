@@ -29,8 +29,41 @@ check_crlf = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(check_crlf)
 
 
+def _scrubbed_git_env() -> dict[str, str]:
+    """The ambient environment with every `GIT_*` variable removed.
+
+    Load-bearing, and the reason is a defect this file caused rather than
+    caught. Git exports `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_PREFIX` and friends
+    to the processes it runs, so when these tests execute as the
+    `verify-crlf-guard` hook they inherit a pointer to the HOST repository.
+    `subprocess.run(..., cwd=<scratch repo>)` does not undo that: `cwd` moves
+    the working directory, while `GIT_DIR`/`GIT_INDEX_FILE` still name the real
+    repository, and git believes the explicit variables.
+
+    The scratch fixture's own `git add -A` then reads the empty scratch tree
+    and writes the result into the HOST index — recording every tracked file in
+    this repository as deleted. Observed exactly once, staging 9655 phantom
+    deletions during an unrelated commit; the working tree was untouched and
+    `git reset` restored it, but the commit was blocked and the cause looked
+    nothing like its origin.
+
+    Scrubbing the whole `GIT_*` namespace rather than the two known names is
+    deliberate: `GIT_WORK_TREE`, `GIT_OBJECT_DIRECTORY` and
+    `GIT_ALTERNATE_OBJECT_DIRECTORIES` reach the same repository by other
+    routes, and a future git may add more.
+    """
+
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+    subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        env=_scrubbed_git_env(),
+    )
 
 
 @contextmanager
@@ -50,10 +83,23 @@ def scratch_repo(attributes: str = "* text=auto eol=lf\n"):
         _git(repo, "commit", "-q", "-m", "initial")
         previous = Path.cwd()
         os.chdir(repo)
+        # Strip `GIT_*` from the ambient environment for the body of the test,
+        # not only from the `_git` subprocesses above. The cases call
+        # `check_crlf.main()` IN-PROCESS, and the hook module runs its own
+        # `git show HEAD:<path>` / `git check-attr` through `subprocess`; those
+        # inherit `os.environ` directly, so an unscrubbed `GIT_DIR` would send
+        # them at the host repository while `cwd` pointed at the scratch one.
+        # That does not merely risk corruption — it silently answers every
+        # assertion from the WRONG repository, which is a green suite that
+        # tested nothing. See `_scrubbed_git_env`.
+        inherited_git_vars = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+        for name in inherited_git_vars:
+            del os.environ[name]
         try:
             yield repo
         finally:
             os.chdir(previous)
+            os.environ.update(inherited_git_vars)
 
 
 class CrlfGuardTests(unittest.TestCase):
@@ -151,6 +197,86 @@ class RepositoryIsLfTests(unittest.TestCase):
             "tracked text files carry CRLF; run "
             "`python3 scripts/hooks/check-crlf.py --fix <paths>`",
         )
+
+
+class GitEnvironmentIsolationTests(unittest.TestCase):
+    """The fixture must not reach the repository git points it at.
+
+    These tests run as the `verify-crlf-guard` pre-commit hook, and git exports
+    `GIT_DIR`/`GIT_INDEX_FILE` to its hooks. Before `_scrubbed_git_env`, the
+    scratch fixture's `git add -A` wrote through those variables into the HOST
+    index and staged every tracked file in this repository as deleted.
+    """
+
+    def test_scratch_fixture_does_not_write_through_an_inherited_git_dir(self) -> None:
+        """A hook-shaped environment must leave the pointed-at repo untouched.
+
+        Builds a decoy repository, points `GIT_DIR`/`GIT_INDEX_FILE` at it
+        exactly as git would for a hook, then drives the fixture. The decoy's
+        index must be byte-identical afterwards. Without the scrub this fails
+        with the decoy's files staged as deleted.
+        """
+
+        with tempfile.TemporaryDirectory() as raw:
+            decoy = Path(raw)
+            _git(decoy, "init", "-q", "-b", "main")
+            _git(decoy, "config", "user.email", "decoy@example.invalid")
+            _git(decoy, "config", "user.name", "Decoy")
+            (decoy / "tracked.txt").write_bytes(b"keep me\n")
+            _git(decoy, "add", "-A")
+            _git(decoy, "commit", "-q", "-m", "initial")
+
+            index_before = (decoy / ".git" / "index").read_bytes()
+
+            preserved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+            os.environ["GIT_DIR"] = str(decoy / ".git")
+            os.environ["GIT_INDEX_FILE"] = str(decoy / ".git" / "index")
+            try:
+                # The body is irrelevant; building and entering the fixture is
+                # what used to corrupt the decoy.
+                with scratch_repo():
+                    self.assertEqual(check_crlf.main(["source.rs"]), 0)
+            finally:
+                for name in ("GIT_DIR", "GIT_INDEX_FILE"):
+                    os.environ.pop(name, None)
+                os.environ.update(preserved)
+
+            self.assertEqual(
+                (decoy / ".git" / "index").read_bytes(),
+                index_before,
+                "the fixture wrote through an inherited GIT_DIR into another "
+                "repository's index",
+            )
+            status = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=decoy,
+                capture_output=True,
+                text=True,
+                check=True,
+                env=_scrubbed_git_env(),
+            )
+            self.assertEqual(
+                status.stdout,
+                "",
+                "the pointed-at repository was modified by the fixture",
+            )
+
+    def test_scrubbed_env_drops_every_git_variable(self) -> None:
+        """The scrub covers the namespace, not a hand-list of two names."""
+
+        preserved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+        os.environ["GIT_DIR"] = "/nonexistent/decoy.git"
+        os.environ["GIT_WORK_TREE"] = "/nonexistent/worktree"
+        os.environ["GIT_OBJECT_DIRECTORY"] = "/nonexistent/objects"
+        try:
+            scrubbed = _scrubbed_git_env()
+            leaked = sorted(k for k in scrubbed if k.startswith("GIT_"))
+            self.assertEqual(leaked, [], f"GIT_* variables survived the scrub: {leaked}")
+            self.assertIn("PATH", scrubbed, "the scrub must preserve the rest of the env")
+        finally:
+            for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY"):
+                os.environ.pop(name, None)
+            os.environ.update(preserved)
 
 
 if __name__ == "__main__":

@@ -116,7 +116,14 @@ class RustfmtHookTests(unittest.TestCase):
             self.assertEqual(result, 0, self.context())
             self.assertIn("skip_children=true", command, self.context())
             self.assertNotIn("cargo", command, self.context())
-            self.assertEqual(command[-1], str(source), self.context())
+            # Compare against the RESOLVED path: `run_rustfmt` passes
+            # `source.resolve()` (run-rustfmt.py), and on macOS the temp dir
+            # `/var/folders/...` is a symlink to `/private/var/folders/...`, so
+            # an unresolved comparison fails here and only here. The product is
+            # right — resolving is what keeps rustfmt off a symlinked duplicate
+            # of a file it has already formatted — so the fixture matches it
+            # rather than the reverse.
+            self.assertEqual(command[-1], str(source.resolve()), self.context())
 
     def test_hook_configuration_uses_the_isolated_wrapper(self) -> None:
         config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
