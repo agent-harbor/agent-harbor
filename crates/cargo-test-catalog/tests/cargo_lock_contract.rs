@@ -137,25 +137,55 @@ fn cargo_lock_matches_windows_dependency_resolution() {
             )
         })
         .collect();
+    // The pinned d2551ceb manifest declares TWO dependencies, and this is
+    // `cargo metadata`'s own output for it, not an assumption:
+    //
+    //   {"name":"windows", ..., "kind":null,    "req":"^0.48"}
+    //   {"name":"cc",      ..., "kind":"build", "req":"^1"}
+    //
+    // `cc` is real -- the crate's `build.rs` calls `cc::Build::new()` -- so the
+    // lock must carry the edge. Expecting `windows` alone here is what kept
+    // deleting it from `Cargo.lock`, and Cargo puts it straight back: with the
+    // edge removed, `cargo metadata --locked` over the COMPLETE graph fails with
+    //
+    //   error: the lock file ... needs to be updated but --locked was passed
+    //   + "cc"
+    //
+    // which is the oscillation this entry has shown for months. Note the
+    // complete-graph check is target-independent, so a `--filter-platform` run
+    // that omits build dependencies does not disagree -- it just does not look.
     if detours_metadata_packages.len() != 1
         || declared_dependencies
-            != vec![(
-                Some("windows"),
-                Some(WINDOWS_REGISTRY_SOURCE),
-                Some("^0.48"),
-                None,
-                None,
-                None,
-                Some(false),
-                Some(true),
-                BTreeSet::from([
-                    "Data_Xml_Dom",
-                    "Win32_Foundation",
-                    "Win32_Security",
-                    "Win32_System_Threading",
-                    "Win32_UI_WindowsAndMessaging",
-                ]),
-            )]
+            != vec![
+                (
+                    Some("windows"),
+                    Some(WINDOWS_REGISTRY_SOURCE),
+                    Some("^0.48"),
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    Some(true),
+                    BTreeSet::from([
+                        "Data_Xml_Dom",
+                        "Win32_Foundation",
+                        "Win32_Security",
+                        "Win32_System_Threading",
+                        "Win32_UI_WindowsAndMessaging",
+                    ]),
+                ),
+                (
+                    Some("cc"),
+                    Some(WINDOWS_REGISTRY_SOURCE),
+                    Some("^1"),
+                    Some("build"),
+                    None,
+                    None,
+                    Some(false),
+                    Some(true),
+                    BTreeSet::new(),
+                ),
+            ]
     {
         panic!(
             "the exact pinned detours-rs manifest metadata changed: package_count={}, dependencies={declared_dependencies:?}; log={} ({} bytes)",
@@ -219,13 +249,34 @@ fn cargo_lock_matches_windows_dependency_resolution() {
             )
         })
         .collect();
-    let expected_resolved_dependencies = vec![(
-        Some("windows"),
-        "windows",
-        WINDOWS_VERSION,
-        Some(WINDOWS_REGISTRY_SOURCE),
-        vec![(None, None)],
-    )];
+    // Cargo sorts a node's `deps` by package id, so `cc` comes before `windows`.
+    // `cc`'s version is deliberately NOT pinned: it floats on `^1`, and pinning
+    // the patch would turn every routine `cc` bump into a red test without
+    // telling us anything about the contract under scrutiny, which is that the
+    // pinned detours-rs resolves a crates.io `cc` as a BUILD dependency and a
+    // crates.io `windows 0.48` as a normal one. Everything identifying the edge
+    // -- name, package, source, and dep kind -- is still matched exactly.
+    let resolved_cc_version = resolved_dependencies
+        .iter()
+        .find(|(_, package_name, _, _, _)| *package_name == "cc")
+        .map(|(_, _, version, _, _)| *version)
+        .unwrap_or_default();
+    let expected_resolved_dependencies = vec![
+        (
+            Some("cc"),
+            "cc",
+            resolved_cc_version,
+            Some(WINDOWS_REGISTRY_SOURCE),
+            vec![(Some("build"), None)],
+        ),
+        (
+            Some("windows"),
+            "windows",
+            WINDOWS_VERSION,
+            Some(WINDOWS_REGISTRY_SOURCE),
+            vec![(None, None)],
+        ),
+    ];
 
     let lock_path = root.join("Cargo.lock");
     let lock_text = fs::read_to_string(&lock_path).unwrap_or_else(|error| {

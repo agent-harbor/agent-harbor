@@ -55,6 +55,56 @@ export class SessionFailedError extends Error {
   }
 }
 
+/**
+ * How long a terminal status frame may run ahead of the durable session row.
+ *
+ * The gap is the reap in `crates/ah-rest-server/src/executor.rs` noticing the
+ * process handle finished, so it is normally milliseconds; the budget only has
+ * to outlast a loaded machine. Polling (rather than waiting for a second frame)
+ * keeps this bounded even when the reap's own frame is missed or coalesced.
+ *
+ * This is NOT an operator deadline: it never cancels a session and never fails
+ * one. If it expires, the caller simply goes back to reading the stream.
+ */
+const DURABLE_STATUS_TIMEOUT_MS = 30_000;
+const DURABLE_STATUS_POLL_MS = 50;
+
+/**
+ * Wait for the durable session row to catch up with a terminal status frame.
+ *
+ * Returns true once the row reaches ANY terminal status, which is the point the
+ * reap has run and the workspace writes are observable. Returns false if the row
+ * has not caught up in time, leaving the caller to keep consuming the stream
+ * rather than treating a stale row as an answer.
+ *
+ * Deliberately does NOT fail the session when the row says `failed` while the
+ * stream said completed. This exists to fix a TIMING defect; that contradiction
+ * is a separate, pre-existing one -- the amp backend finishes its work and
+ * leaves a `failed` row, so `loop_mode_design_rigid_amp` passes today on the
+ * completed frame alone. Adjudicating the disagreement here would turn a
+ * bookkeeping bug into a loop failure and regress that test, so the frame stays
+ * authoritative for the VERDICT and the row is consulted only for TIMING. The
+ * disagreement is logged rather than swallowed, so it stays visible until the
+ * amp status path is fixed at its source.
+ */
+async function durableTerminalStatus(sessionId: string): Promise<boolean> {
+  const deadline = Date.now() + DURABLE_STATUS_TIMEOUT_MS;
+  for (;;) {
+    const session = await sdk.readSession(sessionId);
+    const status = session.status?.toLowerCase();
+    if (status && FAILED_STATUSES.has(status)) {
+      console.warn(
+        `     note: session ${sessionId} reported a completed status frame but its durable ` +
+          `record says "${status}"; proceeding on the frame`,
+      );
+      return true;
+    }
+    if (status && COMPLETED_STATUSES.has(status)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, DURABLE_STATUS_POLL_MS));
+  }
+}
+
 /** Failure raised when an explicit operator session deadline expires. */
 export class SessionTimeoutError extends Error {
   constructor(
@@ -162,9 +212,29 @@ export async function waitForSession(sessionId: string, timeoutMs?: number): Pro
           throw new SessionFailedError(sessionId, status);
         }
         if (status && COMPLETED_STATUSES.has(status)) {
-          // DatabaseSessionStore persists a status event before broadcasting it,
-          // so a terminal status frame is already the durable lifecycle boundary.
-          return;
+          // A terminal status FRAME is not by itself the durable boundary, and
+          // the claim that the store "persists a status event before
+          // broadcasting it" conflated two different records. Agent-sourced
+          // terminal frames exist: ACP `session_ended` / `exitCode == 0` is
+          // mapped to `Completed` in `crates/ah-tui/src/acp_client.rs` and
+          // forwarded verbatim by the task-manager socket path in
+          // `crates/ah-rest-server/src/executor.rs`. That path reaches
+          // `append_and_broadcast_event` (`crates/ah-rest-server/src/models.rs`),
+          // which appends the EVENT and broadcasts it but never sets
+          // `session.status`; only the reap, gated on `handle.is_finished()`,
+          // writes the row.
+          //
+          // So the frame can arrive while the agent -- and the shell grandchild
+          // still writing the workspace -- are alive. The design loops then read
+          // a review verdict before the write lands and re-run the round, which
+          // is the surplus scoring round behind the nondeterministic
+          // `loop_modes` failures: a concept scored below the bar once too
+          // often, on a per-concept cursor that was in fact perfectly
+          // independent.
+          //
+          // Wait for the row, which only the reap sets.
+          if (await durableTerminalStatus(sessionId)) return;
+          continue;
         }
       }
     } catch (error) {

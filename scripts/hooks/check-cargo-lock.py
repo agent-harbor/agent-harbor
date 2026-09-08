@@ -7,19 +7,33 @@
 #
 # Why this exists
 # ---------------
-# `Cargo.lock` has repeatedly acquired a `detours-rs -> cc` edge even though
-# the immutable manifest at the pinned d2551ceb revision declares only
-# `windows 0.48`. The first edge was hand-written and later copies arrived via
-# merges or another hand edit. It is not a Windows dependency: both the Windows
-# Cargo pin and the Nix Cargo pin reject it, including when metadata is filtered
-# for a Windows target. While it is present, `cargo metadata --locked` exits 101
-# and NOTHING in the workspace builds `--locked`.
+# The `detours-rs -> cc` edge in `Cargo.lock` has flip-flopped for months, on
+# the belief that it was spurious -- that the pinned d2551ceb manifest declares
+# only `windows 0.48`. That belief is false, and believing it is exactly what
+# kept the entry oscillating. `cargo metadata` says so itself:
 #
-# Historically nothing caught it because the relevant hosts did not run the
-# same check. This gate makes the contract identical everywhere. Its regression
-# tests compare the pinned package's manifest and resolved dependency node from
-# Cargo metadata with the lock entry, rather than assigning dependencies based
-# on assumptions about what a build script does.
+#     {"name":"windows", ..., "kind":null,    "req":"^0.48"}
+#     {"name":"cc",      ..., "kind":"build", "req":"^1"}
+#
+# `cc` is a real build dependency -- the crate's `build.rs` calls
+# `cc::Build::new()` -- so the lock MUST carry the edge. Delete it and the very
+# next `cargo metadata --locked` over the complete graph fails with
+#
+#     error: the lock file ... needs to be updated but --locked was passed
+#     + "cc"
+#
+# i.e. Cargo puts it straight back. Do not remove it again.
+#
+# The reason this looked host-specific is the check below: the complete,
+# unfiltered graph is the lock-integrity gate, while a `--filter-platform` run
+# can omit build dependencies and therefore never notices the missing edge. A
+# green filtered run is not evidence that the edge is unnecessary.
+#
+# Historically nothing caught the drift because the relevant hosts did not run
+# the same check. This gate makes the contract identical everywhere. Its
+# regression tests compare the pinned package's manifest and resolved
+# dependency node from Cargo metadata with the lock entry, rather than
+# assigning dependencies based on assumptions about what a build script does.
 #
 # Cargo's own diagnostic is:
 #
