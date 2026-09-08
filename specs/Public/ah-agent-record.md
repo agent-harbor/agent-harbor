@@ -704,8 +704,28 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 The recorder provides an IPC interface for receiving snapshot notifications from external commands, primarily `ah agent fs snapshot`. When a filesystem snapshot is taken during recording, the snapshot command notifies the recorder, which writes a `REC_SNAPSHOT` record to the `.ahr` file.
 
 - **Transport:**
-  - Unix: default **Unix domain socket** at `<out-dir>/ipc.sock`.
-  - Windows: TCP `127.0.0.1:<ephemeral>` (logged in meta), or named pipe (later).
+  - Unix: a Unix domain socket at
+    `<socket-base>/rec-<random>/recorder.sock`. `AH_SOCKET_DIR` selects the
+    preferred socket base; otherwise Agent Harbor uses the platform runtime or
+    temporary directory. The complete path, including the randomized directory,
+    is measured as raw pathname bytes against a conservative 100-byte portable
+    bound. When the preferred complete path would reach that bound, the
+    allocator creates the private directory directly beneath canonical `/tmp`.
+  - Windows: a named pipe derived by `ah-ipc` from the same unique logical
+    endpoint path.
+
+  The recorder publishes the selected endpoint in
+  `AH_RECORDER_IPC_SOCKET`. On Unix, the randomized directory is mode `0700`
+  and the bound socket is mode `0600`. Every component of the selected absolute
+  base is inspected without following its final directory entry: components
+  must be directories owned by root or the effective user, and group- or
+  world-writable components must be sticky. A user-owned final base is
+  tightened to `0700` unless it is itself a shared sticky directory such as
+  `/tmp`. Current-directory components are normalized away, parent-directory
+  components and symlinks are rejected, and a concurrently created component
+  is validated before use. These checks treat root and processes with the same
+  effective user ID as trusted. The scoped directory remains alive for the IPC
+  server's lifetime and is removed during recorder cleanup.
 
 - **Protocol:** Little endian length-prefixed raw binary SSZ with tagged unions.
 
