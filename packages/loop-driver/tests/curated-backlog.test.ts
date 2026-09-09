@@ -13,6 +13,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { SessionEventCollectionTimeoutError } from '@agent-harbor/sse-client';
 
 import {
   CuratedBacklogStrategy,
@@ -390,29 +391,28 @@ describe('strategy registry', () => {
 });
 
 describe('collectSessionEventsWithStatusFallback', () => {
-  it('continues waiting when event collection times out while REST says the session is active', async () => {
+  it('preserves an explicit timeout while REST says the session is active', async () => {
     let collectCalls = 0;
     const logs: string[] = [];
+    const timeout = new SessionEventCollectionTimeoutError(10);
 
-    const result = await collectSessionEventsWithStatusFallback({
-      eventsUrl: 'http://example.test/sessions/session-1/events',
-      sessionId: 'session-1',
-      timeoutMs: 10,
-      getSession: async () => ({ status: 'running' }),
-      collectEvents: async () => {
-        collectCalls++;
-        if (collectCalls === 1) {
-          throw new Error('Event collection timed out after 10ms');
-        }
-        return [{ type: 'status', status: 'completed' }];
-      },
-      log: message => logs.push(message),
-    });
+    await expect(
+      collectSessionEventsWithStatusFallback({
+        eventsUrl: 'http://example.test/sessions/session-1/events',
+        sessionId: 'session-1',
+        timeoutMs: 10,
+        getSession: async () => ({ status: 'running' }),
+        cancelSession: async () => {},
+        collectEvents: async () => {
+          collectCalls++;
+          throw timeout;
+        },
+        log: message => logs.push(message),
+      }),
+    ).rejects.toBe(timeout);
 
-    expect(collectCalls).toBe(2);
-    expect(result.finalStatus).toBe('completed');
-    expect(result.events).toEqual([{ type: 'status', status: 'completed' }]);
-    expect(logs.join('\n')).toContain('continuing to wait');
+    expect(collectCalls).toBe(1);
+    expect(logs.join('\n')).toContain('preserving the collection error');
   });
 
   it('uses REST terminal status when the stream times out after the session ends', async () => {
@@ -421,8 +421,9 @@ describe('collectSessionEventsWithStatusFallback', () => {
       sessionId: 'session-1',
       timeoutMs: 10,
       getSession: async () => ({ status: 'completed' }),
+      cancelSession: async () => {},
       collectEvents: async () => {
-        throw new Error('Event collection timed out after 10ms');
+        throw new SessionEventCollectionTimeoutError(10);
       },
     });
 
@@ -479,10 +480,19 @@ describe('CuratedBacklogStrategy.ensureBacklogFile', () => {
 describe('CuratedBacklogStrategy.buildContextFiles', () => {
   it('registers backlog, process-observations, instructions, and learned-context by default', () => {
     const strategy = new CuratedBacklogStrategy();
-    const workspace = '/tmp/ws';
-    const backlogPath = '/tmp/ws/.ah/backlog.md';
+    const workspace = path.join(os.tmpdir(), 'ws');
+    const backlogPath = path.join(workspace, '.ah', 'backlog.md');
 
     const files = strategy.buildContextFiles({ workspace, learnedContext: true }, backlogPath);
+
+    // The property is "directly under the workspace's `.ah` directory", and
+    // these paths are handed to an agent to open on the LOCAL filesystem — so
+    // the separator is the host's, not always POSIX. Spelling the expectation
+    // as a POSIX literal asserted the separator rather than the location, and
+    // failed on Windows against a perfectly correct `path.join`. The segments
+    // stay explicit so this still checks that the right directory and filename
+    // were joined, rather than echoing the implementation's own string.
+    const inDotAh = (file: string): string => path.join(workspace, '.ah', file);
 
     const byName = Object.fromEntries(files.map(f => [f.name, f]));
     expect(byName['backlog']).toBeDefined();
@@ -491,16 +501,20 @@ describe('CuratedBacklogStrategy.buildContextFiles', () => {
     expect(byName['backlog']?.appendOnly).toBe(false);
 
     expect(byName['process-observations']).toBeDefined();
-    expect(byName['process-observations']?.path).toBe('/tmp/ws/.ah/process-observations.md');
+    expect(byName['process-observations']?.path).toBe(inDotAh('process-observations.md'));
     expect(byName['process-observations']?.editable).toBe(false);
     expect(byName['process-observations']?.appendOnly).toBe(true);
 
     expect(byName['instructions']).toBeDefined();
-    expect(byName['instructions']?.path).toBe('/tmp/ws/.ah/instructions.md');
+    expect(byName['instructions']?.path).toBe(inDotAh('instructions.md'));
     expect(byName['instructions']?.editable).toBe(true);
     expect(byName['instructions']?.appendOnly).toBe(true);
 
     expect(byName['learned-context']).toBeDefined();
+    // Asserted like its siblings rather than left to editable/appendOnly alone:
+    // a learned-context registered at the wrong path is the one failure mode
+    // that loses cross-milestone memory silently.
+    expect(byName['learned-context']?.path).toBe(inDotAh('learned-context.md'));
     expect(byName['learned-context']?.editable).toBe(true);
     expect(byName['learned-context']?.appendOnly).toBe(false);
 
@@ -741,12 +755,12 @@ Backlog changed, but no commit was created.
       },
       emit: () => undefined,
       log: () => undefined,
-      incrementIteration: () => undefined,
-      setCurrentMilestone: () => undefined,
-      addSessionId: () => undefined,
-      setActiveSessionId: () => undefined,
-      setError: () => undefined,
-      setStrategy: () => undefined,
+      incrementIteration: async () => undefined,
+      setCurrentMilestone: async () => undefined,
+      addSessionId: async () => undefined,
+      setActiveSessionId: async () => undefined,
+      setError: async () => undefined,
+      setStrategy: async () => undefined,
       isCancelled: () => false,
       pauseCheckpoint: async () => true,
       checkAndDeliverFeedback: async () => [],
@@ -808,14 +822,14 @@ Run the full baseline and archive the result.
       },
       emit: () => undefined,
       log: () => undefined,
-      incrementIteration: () => {
+      incrementIteration: async () => {
         incrementCalls++;
       },
-      setCurrentMilestone: () => undefined,
-      addSessionId: () => undefined,
-      setActiveSessionId: () => undefined,
-      setError: () => undefined,
-      setStrategy: () => undefined,
+      setCurrentMilestone: async () => undefined,
+      addSessionId: async () => undefined,
+      setActiveSessionId: async () => undefined,
+      setError: async () => undefined,
+      setStrategy: async () => undefined,
       isCancelled: () => false,
       pauseCheckpoint: async () => true,
       checkAndDeliverFeedback: async () => [],
@@ -882,12 +896,12 @@ Run the full baseline and archive the result.
       },
       emit: () => undefined,
       log: () => undefined,
-      incrementIteration: () => undefined,
-      setCurrentMilestone: () => undefined,
-      addSessionId: () => undefined,
-      setActiveSessionId: () => undefined,
-      setError: () => undefined,
-      setStrategy: () => undefined,
+      incrementIteration: async () => undefined,
+      setCurrentMilestone: async () => undefined,
+      addSessionId: async () => undefined,
+      setActiveSessionId: async () => undefined,
+      setError: async () => undefined,
+      setStrategy: async () => undefined,
       isCancelled: () => cancelled,
       pauseCheckpoint: async () => true,
       checkAndDeliverFeedback: async () => [],
@@ -969,12 +983,12 @@ Backlog advanced without creating a commit because the campaign is in-place.
       },
       emit: () => undefined,
       log: () => undefined,
-      incrementIteration: () => undefined,
-      setCurrentMilestone: () => undefined,
-      addSessionId: () => undefined,
-      setActiveSessionId: () => undefined,
-      setError: () => undefined,
-      setStrategy: () => undefined,
+      incrementIteration: async () => undefined,
+      setCurrentMilestone: async () => undefined,
+      addSessionId: async () => undefined,
+      setActiveSessionId: async () => undefined,
+      setError: async () => undefined,
+      setStrategy: async () => undefined,
       isCancelled: () => false,
       pauseCheckpoint: async () => true,
       checkAndDeliverFeedback: async () => [],
@@ -1031,12 +1045,12 @@ Do the thing.
       },
       emit: () => undefined,
       log: () => undefined,
-      incrementIteration: () => undefined,
-      setCurrentMilestone: () => undefined,
-      addSessionId: () => undefined,
-      setActiveSessionId: () => undefined,
-      setError: () => undefined,
-      setStrategy: () => undefined,
+      incrementIteration: async () => undefined,
+      setCurrentMilestone: async () => undefined,
+      addSessionId: async () => undefined,
+      setActiveSessionId: async () => undefined,
+      setError: async () => undefined,
+      setStrategy: async () => undefined,
       isCancelled: () => false,
       pauseCheckpoint: async () => true,
       checkAndDeliverFeedback: async () => [],

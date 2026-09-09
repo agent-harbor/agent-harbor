@@ -19,27 +19,16 @@
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
-// `build_isolated_git_snapshot` — this module's only public entry — bails on
-// non-unix, so on Windows the entire LIB half of the module is unreachable and
-// every helper below trips `dead_code`. The module still has to COMPILE here,
-// because its git index/tree parser tests are platform-independent and run on
-// every OS. Say that once, rather than annotating each item: the alternative,
-// `#[cfg(unix)]`-gating the helpers, would delete them from the Windows TEST
-// build and silently stop those parser tests from running.
-#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
-// `CString` is used only by the `#[cfg(unix)]` `c_path_component`, so it can be
-// gated outright. `OpenOptions` is different: its lib-build uses are all
-// `#[cfg(unix)]`, but the CROSS-PLATFORM `mod tests` below also uses it, so
-// gating it would break the Windows test build. Silence the lib-build warning
-// instead of removing the import.
+// `CString` is used only by the `#[cfg(unix)]` `c_path_component`; the Windows
+// traversal encodes components as UTF-16 `UNICODE_STRING`s instead.
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
@@ -51,14 +40,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 
-// Consumed only by the `#[cfg(unix)]` implementation below — the Windows arm of
-// `build_isolated_git_snapshot` bails before any of this is reached.
-#[cfg(unix)]
+// The Windows counterparts of `openat` / `fstatat` / `readlinkat`. This is the
+// crate's only FFI boundary and the only module allowed to use `unsafe`.
+#[cfg(windows)]
+mod winat;
+
 const SOURCE_SNAPSHOT_FORMAT_VERSION: u32 = 1;
-// NOT `#[cfg(unix)]`: `build_isolated_git_snapshot` passes it on every platform,
-// including the Windows arm that bails immediately afterwards.
 const MAX_SUBMODULE_DEPTH: usize = 32;
-#[cfg(unix)]
 const MAX_SYMLINK_TARGET_BYTES: usize = 1024 * 1024;
 const ALLOWED_INDEX_MODES: &[&str] = &["100644", "100755", "120000", "160000"];
 const ALLOWED_TREE_MODES: &[&str] = &["040000", "100644", "100755", "120000", "160000"];
@@ -151,6 +139,20 @@ struct IndexEntry {
     path: PathBuf,
 }
 
+#[derive(Clone, Debug)]
+struct ObjectTypeRequest {
+    oid: String,
+    expected_type: &'static str,
+    description: String,
+}
+
+const BATCH_CHECK_STDERR_LIMIT: usize = 64 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static BATCH_CHECK_PROCESS_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl IndexEntry {
     fn is_gitlink(&self) -> bool {
         self.mode == "160000"
@@ -173,18 +175,107 @@ struct RepositorySource {
     safe_fsmonitor_hook: PathBuf,
 }
 
+/// Filesystem identity of one object, used only for equality.
+///
+/// `device` is `st_dev` on unix and `BY_HANDLE_FILE_INFORMATION::
+/// dwVolumeSerialNumber` on Windows; `inode` is `st_ino` on unix and the NTFS
+/// file ID on Windows. Both halves are opaque to this crate and are never
+/// compared across hosts or persisted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileIdentity {
     device: u64,
-    inode: u64,
+    inode: u128,
 }
 
-#[cfg(unix)]
+/// Platform-independent classification of a tracked worktree object, always
+/// derived without following the final path component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackedEntryKind {
+    Directory,
+    Regular,
+    Symlink,
+    /// Anything a Git tree cannot express: FIFOs, sockets and devices on unix;
+    /// junctions (`IO_REPARSE_TAG_MOUNT_POINT`), OneDrive placeholders,
+    /// AppExecLinks and every other reparse tag on Windows.
+    Unsupported,
+}
+
+/// The cross-platform subset of `stat(2)` this crate relies on.
+///
+/// Every field is read without following symbolic links or reparse points, and
+/// every field is compared only against another value read from the same host
+/// during the same snapshot. Nothing here is interpreted or persisted, so the
+/// differing units between platforms (nanoseconds on unix, 100-nanosecond NT
+/// ticks on Windows) are irrelevant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedMetadata {
+    kind: TrackedEntryKind,
+    identity: FileIdentity,
+    /// `st_nlink` / `FILE_STAT_INFORMATION::NumberOfLinks`.
+    ///
+    /// Exact on ext4/APFS/XFS and on NTFS/ReFS. On FAT and exFAT it is always
+    /// 1, which is correct because those filesystems have no hard links. Over
+    /// SMB some servers report 1 unconditionally, so hard-link rejection is
+    /// best-effort on a network worktree — a narrowing versus `st_nlink` that
+    /// only affects network paths.
+    link_count: u64,
+    length: u64,
+    /// Last data modification, in platform ticks.
+    modified: i128,
+    /// Inode/metadata change time (`st_ctime` / NT `ChangeTime`).
+    changed: i128,
+    /// `st_mode` on unix, `dwFileAttributes` on Windows.
+    raw_mode: u32,
+    /// True when the object redirects name resolution.
+    ///
+    /// On unix that is exactly "is a symbolic link". On Windows it is *any*
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`, which is strictly broader: a junction
+    /// escapes a path just as effectively as a symlink and must never be
+    /// traversed. Parent components are rejected on this predicate.
+    indirect: bool,
+}
+
+impl TrackedMetadata {
+    fn is_regular(self) -> bool {
+        self.kind == TrackedEntryKind::Regular
+    }
+}
+
+/// A tracked Git `120000` entry together with the way the host worktree stores
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrackedSymlink {
+    /// The link target exactly as the host filesystem reports it.
+    target: PathBuf,
+    representation: SymlinkRepresentation,
+}
+
+/// How a symbolic link is physically represented in the host worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SymlinkRepresentation {
+    /// A real filesystem symbolic link. `directory` selects `symlink_dir` over
+    /// `symlink_file` when the link is recreated on Windows; it is meaningless
+    /// on unix, where a single `symlink(2)` covers both.
+    Native { directory: bool },
+    /// A plain file whose bytes *are* the link target text.
+    ///
+    /// This is how Git-for-Windows checks a `120000` entry out when
+    /// `core.symlinks=false`, which is its default because creating a symbolic
+    /// link requires `SeCreateSymbolicLinkPrivilege` (Developer Mode). Git
+    /// reads the same bytes back as the `120000` blob, so the representation
+    /// round-trips through the generated repository unchanged.
+    #[cfg(windows)]
+    PlainFile,
+}
+
 enum OpenedTrackedPath {
     Missing,
     Directory(FileIdentity),
-    Regular { file: File, metadata: fs::Metadata },
-    Symlink(PathBuf),
+    Regular {
+        file: File,
+        metadata: TrackedMetadata,
+    },
+    Symlink(TrackedSymlink),
 }
 
 /// Build a bounded, self-contained shallow Git checkout from a host worktree.
@@ -216,20 +307,10 @@ pub fn build_isolated_git_snapshot_with_max_submodule_depth(
     host_workspace: impl AsRef<Path>,
     max_depth: usize,
 ) -> Result<IsolatedGitSnapshot> {
-    #[cfg(not(unix))]
-    {
-        let _ = (host_workspace, max_depth);
-        bail!("isolated Git source snapshots currently require a Unix host");
-    }
-
-    #[cfg(unix)]
-    {
-        build_isolated_git_snapshot_unix(host_workspace.as_ref(), max_depth)
-    }
+    build_isolated_git_snapshot_impl(host_workspace.as_ref(), max_depth)
 }
 
-#[cfg(unix)]
-fn build_isolated_git_snapshot_unix(
+fn build_isolated_git_snapshot_impl(
     host_workspace: &Path,
     max_submodule_depth: usize,
 ) -> Result<IsolatedGitSnapshot> {
@@ -292,7 +373,6 @@ fn build_isolated_git_snapshot_unix(
     })
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn materialize_repository(
     host_path: &Path,
@@ -350,7 +430,7 @@ fn materialize_repository(
     let mut child_specs = Vec::new();
     for entry in source.entries.iter().filter(|entry| entry.is_gitlink()) {
         let child_host_path = source.host_path.join(&entry.path);
-        let OpenedTrackedPath::Directory(child_identity) = open_tracked_path(&source, &entry.path)?
+        let OpenedTrackedPath::Directory(child_identity) = open_tracked_path(&source, entry)?
         else {
             bail!(
                 "tracked submodule {} is not an initialized real directory at {}",
@@ -423,7 +503,6 @@ fn materialize_repository(
     Ok(())
 }
 
-#[cfg(unix)]
 fn inspect_repository(
     host_path: &Path,
     relative_path: &Path,
@@ -475,7 +554,6 @@ fn inspect_repository(
     })
 }
 
-#[cfg(unix)]
 fn initialize_generated_repository(
     source: &RepositorySource,
     generated_path: &Path,
@@ -571,21 +649,25 @@ fn initialize_generated_repository(
     Ok(())
 }
 
-#[cfg(unix)]
 fn collect_snapshot_object_ids(source: &RepositorySource) -> Result<BTreeSet<String>> {
     let mut object_ids = BTreeSet::new();
+    let mut type_requests = Vec::new();
     for commit_oid in &source.boundary_commits {
         validate_oid(commit_oid, &source.object_format)?;
-        let object_type = git_stdout_text(&source.host_path, &["cat-file", "-t", commit_oid])?;
-        ensure!(
-            object_type == "commit",
-            "required shallow boundary {commit_oid} in {} is {object_type}, not a commit",
-            source.host_path.display()
-        );
+        type_requests.push(ObjectTypeRequest {
+            oid: commit_oid.clone(),
+            expected_type: "commit",
+            description: format!("required shallow boundary {commit_oid}"),
+        });
         object_ids.insert(commit_oid.clone());
         let tree_expr = format!("{commit_oid}^{{tree}}");
         let root_tree = git_stdout_text(&source.host_path, &["rev-parse", "--verify", &tree_expr])?;
         validate_oid(&root_tree, &source.object_format)?;
+        type_requests.push(ObjectTypeRequest {
+            oid: root_tree.clone(),
+            expected_type: "tree",
+            description: format!("root tree for shallow boundary {commit_oid}"),
+        });
         object_ids.insert(root_tree);
 
         let tree_output = git_output_os(
@@ -604,6 +686,16 @@ fn collect_snapshot_object_ids(source: &RepositorySource) -> Result<BTreeSet<Str
             let entry = parse_tree_entry(record, &source.object_format)?;
             validate_repo_relative_path(&entry.path)?;
             if entry.mode != "160000" {
+                let expected_type = object_type_for_mode(&entry.mode)?;
+                type_requests.push(ObjectTypeRequest {
+                    oid: entry.oid.clone(),
+                    expected_type,
+                    description: format!(
+                        "tree object {} for {} at shallow boundary {commit_oid}",
+                        entry.oid,
+                        entry.path.display()
+                    ),
+                });
                 object_ids.insert(entry.oid);
             }
         }
@@ -613,20 +705,246 @@ fn collect_snapshot_object_ids(source: &RepositorySource) -> Result<BTreeSet<Str
         if entry.is_gitlink() {
             continue;
         }
-        let object_type = git_stdout_text(&source.host_path, &["cat-file", "-t", &entry.oid])?;
-        ensure!(
-            object_type == "blob",
-            "index object {} for {} is {object_type}, not a blob",
-            entry.oid,
-            entry.path.display()
-        );
+        type_requests.push(ObjectTypeRequest {
+            oid: entry.oid.clone(),
+            expected_type: "blob",
+            description: format!("index object {} for {}", entry.oid, entry.path.display()),
+        });
         object_ids.insert(entry.oid.clone());
     }
+
+    validate_object_types_batch(&source.host_path, &source.object_format, &type_requests)?;
 
     Ok(object_ids)
 }
 
-#[cfg(unix)]
+fn validate_object_types_batch(
+    host_repo: &Path,
+    object_format: &str,
+    requests: &[ObjectTypeRequest],
+) -> Result<()> {
+    ensure!(
+        !requests.is_empty(),
+        "refusing to validate an empty source-object batch"
+    );
+
+    for request in requests {
+        validate_oid(&request.oid, object_format).with_context(|| {
+            format!(
+                "validating object ID for {} in {}",
+                request.description,
+                host_repo.display()
+            )
+        })?;
+    }
+    let stdout_limit = batch_check_stdout_limit(requests)?;
+
+    let mut command = git_command(host_repo);
+    // Git documents that batch output preserves input order and uses
+    // `<input> missing` for an unresolved object. Full OIDs make the line
+    // protocol unambiguous without invoking a shell or revision parser.
+    // https://git-scm.com/docs/git-cat-file#_batch_output
+    command
+        .arg("cat-file")
+        .arg("--batch-check=%(objectname) %(objecttype)")
+        .arg("--buffer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let command_description = format!("{command:?}");
+
+    #[cfg(test)]
+    BATCH_CHECK_PROCESS_COUNT.with(|count| count.set(count.get() + 1));
+
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("starting source-object batch check {command_description}"))?;
+    let Some(mut stdin) = child.stdin.take() else {
+        terminate_child(&mut child);
+        bail!("opening source-object batch-check stdin");
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        terminate_child(&mut child);
+        bail!("opening source-object batch-check stdout");
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        terminate_child(&mut child);
+        bail!("opening source-object batch-check stderr");
+    };
+
+    let (status, stdin_result, stdout_result, stderr_result) = std::thread::scope(|scope| {
+        let stdin_thread = scope.spawn(move || -> io::Result<()> {
+            for request in requests {
+                stdin.write_all(request.oid.as_bytes())?;
+                stdin.write_all(b"\n")?;
+            }
+            stdin.flush()
+        });
+        let stdout_thread =
+            scope.spawn(move || read_to_end_bounded(&mut stdout, stdout_limit, "stdout"));
+        let stderr_thread = scope
+            .spawn(move || read_to_end_bounded(&mut stderr, BATCH_CHECK_STDERR_LIMIT, "stderr"));
+
+        let status = child.wait();
+        if status.is_err() {
+            terminate_child(&mut child);
+        }
+        (
+            status,
+            stdin_thread.join(),
+            stdout_thread.join(),
+            stderr_thread.join(),
+        )
+    });
+
+    let stdout = joined_pipe_result(stdout_result, "reading source-object batch-check stdout")?;
+    let stderr = joined_pipe_result(stderr_result, "reading source-object batch-check stderr")?;
+    let status = status
+        .with_context(|| format!("waiting for source-object batch check {command_description}"))?;
+    ensure!(
+        status.success(),
+        "source-object batch check failed ({command_description}): {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    joined_pipe_result(stdin_result, "writing source-object batch-check stdin")?;
+    ensure!(
+        stderr.is_empty(),
+        "source-object batch check wrote unexpected stderr ({command_description}): {}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    validate_batch_check_output(host_repo, requests, &stdout)
+}
+
+fn batch_check_stdout_limit(requests: &[ObjectTypeRequest]) -> Result<usize> {
+    // The longest valid record is `<full oid> missing\n`. Git ignores the
+    // custom format for missing objects, and every successful object type is
+    // shorter than `missing`.
+    requests.iter().try_fold(0usize, |total, request| {
+        total
+            .checked_add(request.oid.len() + b" missing\n".len())
+            .context("source-object batch-check output bound overflow")
+    })
+}
+
+fn read_to_end_bounded(
+    reader: &mut impl Read,
+    limit: usize,
+    stream_name: &str,
+) -> io::Result<Vec<u8>> {
+    let mut retained = Vec::with_capacity(limit.min(8 * 1024));
+    let mut total = 0usize;
+    let mut buffer = [0u8; 8 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total.checked_add(read).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source-object batch-check {stream_name} byte count overflow"),
+            )
+        })?;
+        if retained.len() < limit {
+            let retained_now = read.min(limit - retained.len());
+            retained.extend_from_slice(&buffer[..retained_now]);
+        }
+    }
+    if total > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "source-object batch-check {stream_name} exceeded {limit} bytes ({total} bytes read)"
+            ),
+        ));
+    }
+    Ok(retained)
+}
+
+fn joined_pipe_result<T>(result: std::thread::Result<io::Result<T>>, operation: &str) -> Result<T> {
+    let result = result.map_err(|_| anyhow::anyhow!("{operation} worker panicked"))?;
+    result.with_context(|| operation.to_string())
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn validate_batch_check_output(
+    host_repo: &Path,
+    requests: &[ObjectTypeRequest],
+    stdout: &[u8],
+) -> Result<()> {
+    let stdout = stdout
+        .strip_suffix(b"\n")
+        .context("source-object batch-check output is not newline terminated")?;
+    let record_count = stdout.iter().filter(|byte| **byte == b'\n').count() + 1;
+    ensure!(
+        record_count == requests.len(),
+        "source-object batch check for {} returned {} records for {} requests",
+        host_repo.display(),
+        record_count,
+        requests.len()
+    );
+
+    for (position, (request, record)) in
+        requests.iter().zip(stdout.split(|byte| *byte == b'\n')).enumerate()
+    {
+        let record = std::str::from_utf8(record).with_context(|| {
+            format!(
+                "source-object batch-check record {} for {} is not UTF-8",
+                position + 1,
+                request.description
+            )
+        })?;
+        let Some((returned_oid, returned_type)) = record.split_once(' ') else {
+            bail!(
+                "malformed source-object batch-check record {} for {}: {record:?}",
+                position + 1,
+                request.description
+            );
+        };
+        ensure!(
+            !returned_oid.is_empty() && !returned_type.is_empty() && !returned_type.contains(' '),
+            "malformed source-object batch-check record {} for {}: {record:?}",
+            position + 1,
+            request.description
+        );
+        ensure!(
+            returned_oid == request.oid,
+            "source-object batch-check record {} for {} returned object ID {:?}, expected {}",
+            position + 1,
+            request.description,
+            returned_oid,
+            request.oid
+        );
+        ensure!(
+            returned_type != "missing",
+            "{} is missing from {}",
+            request.description,
+            host_repo.display()
+        );
+        ensure!(
+            matches!(returned_type, "blob" | "tree" | "commit" | "tag"),
+            "{} in {} has unexpected object type {:?}",
+            request.description,
+            host_repo.display(),
+            returned_type
+        );
+        ensure!(
+            returned_type == request.expected_type,
+            "{} in {} is {}, not a {}",
+            request.description,
+            host_repo.display(),
+            returned_type,
+            request.expected_type
+        );
+    }
+    Ok(())
+}
+
 fn create_minimal_pack(host_repo: &Path, object_ids: &BTreeSet<String>, path: &Path) -> Result<()> {
     ensure!(
         !object_ids.is_empty(),
@@ -668,7 +986,6 @@ fn create_minimal_pack(host_repo: &Path, object_ids: &BTreeSet<String>, path: &P
     Ok(())
 }
 
-#[cfg(unix)]
 fn import_pack(generated_repo: &Path, pack_path: &Path) -> Result<()> {
     let pack_file = File::open(pack_path)
         .with_context(|| format!("opening generated pack {}", pack_path.display()))?;
@@ -678,7 +995,6 @@ fn import_pack(generated_repo: &Path, pack_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn materialize_current_tracked_bytes(
     source: &RepositorySource,
     generated_path: &Path,
@@ -687,26 +1003,22 @@ fn materialize_current_tracked_bytes(
     for entry in source.entries.iter().filter(|entry| !entry.is_gitlink()) {
         validate_repo_relative_path(&entry.path)?;
         let destination = generated_path.join(&entry.path);
-        match open_tracked_path(source, &entry.path)? {
+        match open_tracked_path(source, entry)? {
             OpenedTrackedPath::Missing | OpenedTrackedPath::Directory(_) => continue,
-            OpenedTrackedPath::Symlink(target) => {
+            OpenedTrackedPath::Symlink(link) => {
                 create_tracked_parent(&destination)?;
-                symlink(&target, &destination).with_context(|| {
-                    format!(
-                        "creating tracked symlink {} -> {}",
-                        destination.display(),
-                        target.display()
-                    )
-                })?;
+                materialize_tracked_symlink(&destination, &link)?;
             }
             OpenedTrackedPath::Regular { file, metadata } => {
                 create_tracked_parent(&destination)?;
-                copy_open_regular_file(file, &destination, &metadata).with_context(|| {
-                    format!(
-                        "copying tracked source file {}",
-                        source.host_path.join(&entry.path).display()
-                    )
-                })?;
+                copy_open_regular_file(file, &destination, &metadata, &entry.mode).with_context(
+                    || {
+                        format!(
+                            "copying tracked source file {}",
+                            source.host_path.join(&entry.path).display()
+                        )
+                    },
+                )?;
             }
         }
         materialized += 1;
@@ -714,21 +1026,69 @@ fn materialize_current_tracked_bytes(
     Ok(materialized)
 }
 
-#[cfg(unix)]
 fn create_tracked_parent(destination: &Path) -> Result<()> {
     let parent = destination.parent().context("tracked path has no parent")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("creating tracked destination parent {}", parent.display()))
 }
 
+/// Recreate a tracked symbolic link inside the generated checkout.
+///
+/// The unix arm is a plain `symlink(2)`. The Windows arm reproduces whichever
+/// representation the host worktree used, because the generated repository
+/// inherits the source's `core.symlinks` setting and Git only agrees with one
+/// of them.
 #[cfg(unix)]
+fn materialize_tracked_symlink(destination: &Path, link: &TrackedSymlink) -> Result<()> {
+    symlink(&link.target, destination).with_context(|| {
+        format!(
+            "creating tracked symlink {} -> {}",
+            destination.display(),
+            link.target.display()
+        )
+    })
+}
+
+#[cfg(windows)]
+fn materialize_tracked_symlink(destination: &Path, link: &TrackedSymlink) -> Result<()> {
+    match link.representation {
+        SymlinkRepresentation::PlainFile => {
+            // Byte-for-byte what Git itself writes for a `120000` entry when
+            // `core.symlinks=false`, so Git reads these bytes straight back as
+            // the link blob and the generated worktree stays clean.
+            fs::write(destination, os_str_bytes(link.target.as_os_str())).with_context(|| {
+                format!(
+                    "writing tracked symlink {} as its core.symlinks=false representation",
+                    destination.display()
+                )
+            })
+        }
+        SymlinkRepresentation::Native { directory } => {
+            let created = if directory {
+                std::os::windows::fs::symlink_dir(&link.target, destination)
+            } else {
+                std::os::windows::fs::symlink_file(&link.target, destination)
+            };
+            created.with_context(|| {
+                format!(
+                    "creating tracked symlink {} -> {} (creating a symbolic link on Windows \
+                     requires Developer Mode or SeCreateSymbolicLinkPrivilege)",
+                    destination.display(),
+                    link.target.display()
+                )
+            })
+        }
+    }
+}
+
 fn copy_open_regular_file(
     mut input: File,
     destination: &Path,
-    expected_metadata: &fs::Metadata,
+    expected_metadata: &TrackedMetadata,
+    indexed_mode: &str,
 ) -> Result<()> {
     ensure!(
-        expected_metadata.is_file() && expected_metadata.nlink() == 1,
+        expected_metadata.is_regular() && expected_metadata.link_count == 1,
         "tracked source is not an isolated regular file"
     );
     let mut output = OpenOptions::new()
@@ -742,61 +1102,83 @@ fn copy_open_regular_file(
         .sync_all()
         .with_context(|| format!("syncing tracked snapshot file {}", destination.display()))?;
     let final_metadata =
-        input.metadata().context("reading tracked source metadata after copying")?;
+        file_metadata(&input).context("reading tracked source metadata after copying")?;
     ensure!(
         stable_file_metadata(expected_metadata, &final_metadata),
         "tracked source changed while snapshotting"
     );
-    let executable = final_metadata.permissions().mode() & 0o111 != 0;
+    apply_tracked_file_mode(destination, &final_metadata, indexed_mode)
+}
+
+/// Reproduce the tracked file's executable mode in the generated checkout.
+///
+/// On unix the bit is read from the *worktree*, which is what Git itself does
+/// when `core.filemode=true`: an unstaged `chmod +x` is genuine source state
+/// and must travel alongside unstaged content.
+///
+/// On Windows there is no bit to read. NTFS has none, and Git-for-Windows
+/// writes `core.filemode=false` at `git init` — `inspect_repository` reads that
+/// setting and `initialize_generated_repository` copies it, so the generated
+/// repository is self-consistent and never consults the missing bit. The index
+/// mode is the only surviving statement about executability, and it reaches the
+/// guest through the byte-identical replayed index that
+/// `validate_generated_repository` compares against the source.
+///
+/// Documented narrowing: an executable-mode change that was never staged is
+/// unobservable on a Windows host and therefore does not travel. This is not a
+/// weakened security check — no content can be smuggled by it — and it is
+/// exactly what Git itself does with `core.filemode=false`.
+#[cfg(unix)]
+fn apply_tracked_file_mode(
+    destination: &Path,
+    metadata: &TrackedMetadata,
+    _indexed_mode: &str,
+) -> Result<()> {
+    let executable = metadata.raw_mode & 0o111 != 0;
     fs::set_permissions(
         destination,
         fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
     )
-    .with_context(|| format!("setting tracked file mode {}", destination.display()))?;
+    .with_context(|| format!("setting tracked file mode {}", destination.display()))
+}
+
+#[cfg(not(unix))]
+fn apply_tracked_file_mode(
+    _destination: &Path,
+    _metadata: &TrackedMetadata,
+    indexed_mode: &str,
+) -> Result<()> {
+    ensure!(
+        matches!(indexed_mode, "100644" | "100755" | "120000"),
+        "tracked regular file has index mode {indexed_mode}, which no generated \
+         worktree entry can represent"
+    );
     Ok(())
 }
 
-#[cfg(unix)]
-fn stable_file_metadata(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    before.is_file()
-        && after.is_file()
-        && before.dev() == after.dev()
-        && before.ino() == after.ino()
-        && before.nlink() == 1
-        && after.nlink() == 1
-        && before.len() == after.len()
-        && before.mtime() == after.mtime()
-        && before.mtime_nsec() == after.mtime_nsec()
-        && before.ctime() == after.ctime()
-        && before.ctime_nsec() == after.ctime_nsec()
-        && before.permissions().mode() == after.permissions().mode()
+/// True when two metadata readings of the same open handle describe an
+/// unchanged, isolated regular file.
+///
+/// Every field the platform exposes is compared, so a concurrent truncate,
+/// rewrite, relink or mode change between the two readings is rejected.
+fn stable_file_metadata(before: &TrackedMetadata, after: &TrackedMetadata) -> bool {
+    before == after && before.is_regular() && before.link_count == 1
 }
 
-#[cfg(unix)]
 fn assert_materialized_worktree_matches(
     source: &RepositorySource,
     generated_path: &Path,
 ) -> Result<()> {
     for entry in source.entries.iter().filter(|entry| !entry.is_gitlink()) {
         let destination = generated_path.join(&entry.path);
-        match open_tracked_path(source, &entry.path)? {
+        match open_tracked_path(source, entry)? {
             OpenedTrackedPath::Missing | OpenedTrackedPath::Directory(_) => ensure!(
                 fs::symlink_metadata(&destination).is_err(),
                 "tracked deletion was materialized in generated repository: {}",
                 entry.path.display()
             ),
-            OpenedTrackedPath::Symlink(target) => {
-                let generated_target = fs::read_link(&destination).with_context(|| {
-                    format!(
-                        "reading generated tracked symlink {}",
-                        destination.display()
-                    )
-                })?;
-                ensure!(
-                    generated_target == target,
-                    "tracked symlink target changed while snapshotting {}",
-                    entry.path.display()
-                );
+            OpenedTrackedPath::Symlink(link) => {
+                assert_materialized_symlink_matches(&destination, &link, &entry.path)?;
             }
             OpenedTrackedPath::Regular { mut file, metadata } => {
                 let generated_metadata = fs::symlink_metadata(&destination).with_context(|| {
@@ -807,12 +1189,12 @@ fn assert_materialized_worktree_matches(
                     "generated tracked path changed type: {}",
                     entry.path.display()
                 );
-                ensure!(
-                    (metadata.permissions().mode() & 0o111 != 0)
-                        == (generated_metadata.permissions().mode() & 0o111 != 0),
-                    "tracked executable mode changed while snapshotting {}",
-                    entry.path.display()
-                );
+                assert_tracked_executable_mode_matches(
+                    &metadata,
+                    &generated_metadata,
+                    &entry.mode,
+                    &entry.path,
+                )?;
                 let mut generated_file = File::open(&destination).with_context(|| {
                     format!("opening generated tracked file {}", destination.display())
                 })?;
@@ -824,6 +1206,114 @@ fn assert_materialized_worktree_matches(
             }
         }
     }
+    Ok(())
+}
+
+/// Verify that the generated checkout reproduced a tracked symbolic link.
+#[cfg(unix)]
+fn assert_materialized_symlink_matches(
+    destination: &Path,
+    link: &TrackedSymlink,
+    relative_path: &Path,
+) -> Result<()> {
+    let generated_target = fs::read_link(destination).with_context(|| {
+        format!(
+            "reading generated tracked symlink {}",
+            destination.display()
+        )
+    })?;
+    ensure!(
+        generated_target == link.target,
+        "tracked symlink target changed while snapshotting {}",
+        relative_path.display()
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn assert_materialized_symlink_matches(
+    destination: &Path,
+    link: &TrackedSymlink,
+    relative_path: &Path,
+) -> Result<()> {
+    match link.representation {
+        SymlinkRepresentation::PlainFile => {
+            let generated_metadata = fs::symlink_metadata(destination).with_context(|| {
+                format!(
+                    "reading generated tracked symlink representation {}",
+                    destination.display()
+                )
+            })?;
+            ensure!(
+                generated_metadata.is_file() && !generated_metadata.file_type().is_symlink(),
+                "generated tracked symlink changed type: {}",
+                relative_path.display()
+            );
+            let generated_target = fs::read(destination).with_context(|| {
+                format!(
+                    "reading generated tracked symlink target {}",
+                    destination.display()
+                )
+            })?;
+            ensure!(
+                generated_target == os_str_bytes(link.target.as_os_str()),
+                "tracked symlink target changed while snapshotting {}",
+                relative_path.display()
+            );
+        }
+        SymlinkRepresentation::Native { .. } => {
+            let generated_target = fs::read_link(destination).with_context(|| {
+                format!(
+                    "reading generated tracked symlink {}",
+                    destination.display()
+                )
+            })?;
+            ensure!(
+                generated_target == link.target,
+                "tracked symlink target changed while snapshotting {}",
+                relative_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verify that the generated checkout reproduced a tracked file's executable
+/// mode. See [`apply_tracked_file_mode`] for why the two platforms consult
+/// different sources of truth.
+#[cfg(unix)]
+fn assert_tracked_executable_mode_matches(
+    source_metadata: &TrackedMetadata,
+    generated_metadata: &fs::Metadata,
+    _indexed_mode: &str,
+    relative_path: &Path,
+) -> Result<()> {
+    ensure!(
+        (source_metadata.raw_mode & 0o111 != 0)
+            == (generated_metadata.permissions().mode() & 0o111 != 0),
+        "tracked executable mode changed while snapshotting {}",
+        relative_path.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn assert_tracked_executable_mode_matches(
+    _source_metadata: &TrackedMetadata,
+    _generated_metadata: &fs::Metadata,
+    indexed_mode: &str,
+    relative_path: &Path,
+) -> Result<()> {
+    // There is no worktree bit on either side to compare. What travels is the
+    // index mode, and `validate_generated_repository` already asserts the
+    // generated index is byte-identical to the captured source index, so the
+    // remaining obligation here is that the mode is one the carrier can carry.
+    ensure!(
+        matches!(indexed_mode, "100644" | "100755" | "120000"),
+        "tracked path {} has index mode {indexed_mode}, which no generated worktree \
+         entry can represent",
+        relative_path.display()
+    );
     Ok(())
 }
 
@@ -842,8 +1332,19 @@ fn streams_equal(left: &mut File, right: &mut File) -> Result<bool> {
     }
 }
 
-#[cfg(unix)]
-fn open_tracked_path(source: &RepositorySource, relative_path: &Path) -> Result<OpenedTrackedPath> {
+/// Open one tracked index entry in the host worktree, descriptor-relatively.
+///
+/// The repository root is opened once by full path without following a final
+/// symlink; every component below it is opened relative to the previously
+/// opened directory *handle*, never by name. Each hop re-verifies that the
+/// handle it just obtained has the identity the preceding metadata read
+/// reported, so a component swapped between the two operations is rejected
+/// rather than followed.
+///
+/// This function is shared verbatim by both platforms; only the primitives
+/// below it are `cfg`-selected. See `winat.rs` for the Windows mapping.
+fn open_tracked_path(source: &RepositorySource, entry: &IndexEntry) -> Result<OpenedTrackedPath> {
+    let relative_path = entry.path.as_path();
     validate_repo_relative_path(relative_path)?;
     let root = open_directory_without_following(&source.host_path).with_context(|| {
         format!(
@@ -852,7 +1353,7 @@ fn open_tracked_path(source: &RepositorySource, relative_path: &Path) -> Result<
         )
     })?;
     ensure!(
-        metadata_identity(&root.metadata().context("reading opened repository root")?)
+        file_metadata(&root).context("reading opened repository root")?.identity
             == source.root_identity,
         "repository root changed while snapshotting {}",
         source.host_path.display()
@@ -870,13 +1371,16 @@ fn open_tracked_path(source: &RepositorySource, relative_path: &Path) -> Result<
         let Some(metadata) = metadata_at(&parent, name)? else {
             return Ok(OpenedTrackedPath::Missing);
         };
-        if is_symlink_mode(metadata.st_mode) {
+        // Any indirection in a parent component is a path-escape vector, which
+        // is exactly what `O_NOFOLLOW` / `FILE_OPEN_REPARSE_POINT` closes. On
+        // Windows this rejects junctions too, not only symbolic links.
+        if metadata.indirect {
             bail!(
-                "tracked source parent is a symlink: {}",
+                "tracked source parent is a symlink or reparse point: {}",
                 relative_path.display()
             );
         }
-        if !is_directory_mode(metadata.st_mode) {
+        if metadata.kind != TrackedEntryKind::Directory {
             return Ok(OpenedTrackedPath::Missing);
         }
         let next = open_directory_at(&parent, name).with_context(|| {
@@ -886,8 +1390,8 @@ fn open_tracked_path(source: &RepositorySource, relative_path: &Path) -> Result<
             )
         })?;
         ensure!(
-            metadata_identity(&next.metadata().context("reading tracked parent metadata")?)
-                == raw_stat_identity(&metadata),
+            file_metadata(&next).context("reading tracked parent metadata")?.identity
+                == metadata.identity,
             "tracked source parent changed while snapshotting {}",
             relative_path.display()
         );
@@ -903,48 +1407,132 @@ fn open_tracked_path(source: &RepositorySource, relative_path: &Path) -> Result<
     let Some(metadata) = metadata_at(&parent, name)? else {
         return Ok(OpenedTrackedPath::Missing);
     };
-    if is_directory_mode(metadata.st_mode) {
-        return Ok(OpenedTrackedPath::Directory(raw_stat_identity(&metadata)));
-    }
-    if is_symlink_mode(metadata.st_mode) {
-        let target = read_link_at(&parent, name)?;
-        let after = metadata_at(&parent, name)?.context("tracked symlink disappeared")?;
-        ensure!(
-            is_symlink_mode(after.st_mode)
-                && raw_stat_identity(&metadata) == raw_stat_identity(&after),
-            "tracked symlink changed while snapshotting {}",
-            relative_path.display()
-        );
-        return Ok(OpenedTrackedPath::Symlink(target));
+    match metadata.kind {
+        TrackedEntryKind::Directory => {
+            return Ok(OpenedTrackedPath::Directory(metadata.identity));
+        }
+        TrackedEntryKind::Symlink => {
+            let (target, directory) = read_link_at(&parent, name)?;
+            let after = metadata_at(&parent, name)?.context("tracked symlink disappeared")?;
+            ensure!(
+                after.kind == TrackedEntryKind::Symlink && metadata.identity == after.identity,
+                "tracked symlink changed while snapshotting {}",
+                relative_path.display()
+            );
+            return Ok(OpenedTrackedPath::Symlink(TrackedSymlink {
+                target,
+                representation: SymlinkRepresentation::Native { directory },
+            }));
+        }
+        TrackedEntryKind::Regular => {}
+        TrackedEntryKind::Unsupported => bail!(
+            "tracked path {} has unsupported filesystem type",
+            source.host_path.join(relative_path).display()
+        ),
     }
     ensure!(
-        is_regular_mode(metadata.st_mode),
-        "tracked path {} has unsupported filesystem type",
-        source.host_path.join(relative_path).display()
-    );
-    ensure!(
-        metadata.st_nlink == 1,
+        metadata.link_count == 1,
         "tracked source is hard-linked and cannot be isolated safely: {}",
         source.host_path.join(relative_path).display()
     );
-    let file = open_regular_at(&parent, name).with_context(|| {
+    let mut file = open_regular_at(&parent, name).with_context(|| {
         format!(
             "opening tracked file without symlink traversal {}",
             source.host_path.join(relative_path).display()
         )
     })?;
-    let opened_metadata = file.metadata().context("reading opened tracked file metadata")?;
+    let opened_metadata = file_metadata(&file).context("reading opened tracked file metadata")?;
     ensure!(
-        opened_metadata.is_file()
-            && metadata_identity(&opened_metadata) == raw_stat_identity(&metadata)
-            && opened_metadata.nlink() == 1,
+        opened_metadata.is_regular()
+            && opened_metadata.identity == metadata.identity
+            && opened_metadata.link_count == 1,
         "tracked source changed type or identity while snapshotting: {}",
         source.host_path.join(relative_path).display()
     );
+    if let Some(link) = symlink_stored_as_plain_file(source, entry, &mut file)? {
+        ensure!(
+            stable_file_metadata(
+                &opened_metadata,
+                &file_metadata(&file).context("re-reading tracked symlink representation")?
+            ),
+            "tracked symlink changed while snapshotting {}",
+            relative_path.display()
+        );
+        return Ok(OpenedTrackedPath::Symlink(link));
+    }
     Ok(OpenedTrackedPath::Regular {
         file,
         metadata: opened_metadata,
     })
+}
+
+/// Recognize a `120000` index entry that the host worktree stores as a plain
+/// file rather than as a real symbolic link.
+///
+/// On unix the worktree type is authoritative and this never fires: a plain
+/// file at a `120000` path is a genuine typechange and is carried as a regular
+/// file, exactly as it was before this crate was ported.
+#[cfg(unix)]
+fn symlink_stored_as_plain_file(
+    _source: &RepositorySource,
+    _entry: &IndexEntry,
+    _file: &mut File,
+) -> Result<Option<TrackedSymlink>> {
+    Ok(None)
+}
+
+/// On Windows the worktree type cannot be authoritative. Git-for-Windows sets
+/// `core.symlinks=false` at `git init` unless the process holds
+/// `SeCreateSymbolicLinkPrivilege`, and with that setting it checks a `120000`
+/// index entry out as a *plain file whose bytes are the target text*. Deciding
+/// from the filesystem type alone would therefore turn every tracked symbolic
+/// link into a `100644` regular file on the way to the guest — a silent
+/// typechange in the Linux guest, and a Layer-3 cache key that partitions per
+/// host for the same repository.
+///
+/// The index mode is consulted first, and only when the repository itself says
+/// symbolic links are not representable. A repository with
+/// `core.symlinks=true` whose worktree holds a plain file at a `120000` path is
+/// a real typechange and still reaches the regular-file path, matching unix.
+#[cfg(windows)]
+fn symlink_stored_as_plain_file(
+    source: &RepositorySource,
+    entry: &IndexEntry,
+    file: &mut File,
+) -> Result<Option<TrackedSymlink>> {
+    if entry.mode != "120000" || source.core_symlinks {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SYMLINK_TARGET_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| {
+            format!(
+                "reading tracked symlink representation {}",
+                source.host_path.join(&entry.path).display()
+            )
+        })?;
+    ensure!(
+        bytes.len() <= MAX_SYMLINK_TARGET_BYTES,
+        "tracked symlink target exceeds {MAX_SYMLINK_TARGET_BYTES} bytes: {}",
+        entry.path.display()
+    );
+    ensure!(
+        !bytes.is_empty(),
+        "tracked symlink target is empty: {}",
+        entry.path.display()
+    );
+    // `bytes_to_path` rejects an embedded NUL and, on Windows, non-UTF-8.
+    let target = bytes_to_path(&bytes).with_context(|| {
+        format!(
+            "decoding tracked symlink target for {}",
+            entry.path.display()
+        )
+    })?;
+    Ok(Some(TrackedSymlink {
+        target,
+        representation: SymlinkRepresentation::PlainFile,
+    }))
 }
 
 #[cfg(unix)]
@@ -956,6 +1544,11 @@ fn open_directory_without_following(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+#[cfg(windows)]
+fn open_directory_without_following(path: &Path) -> std::io::Result<File> {
+    winat::open_directory_without_following(path)
+}
+
 #[cfg(unix)]
 fn open_directory_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
     open_at(
@@ -965,6 +1558,11 @@ fn open_directory_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
     )
 }
 
+#[cfg(windows)]
+fn open_directory_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
+    winat::open_directory_at(parent, name)
+}
+
 #[cfg(unix)]
 fn open_regular_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
     open_at(
@@ -972,6 +1570,11 @@ fn open_regular_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
         name,
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
     )
+}
+
+#[cfg(windows)]
+fn open_regular_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
+    winat::open_regular_at(parent, name)
 }
 
 #[cfg(unix)]
@@ -990,7 +1593,7 @@ fn open_at(parent: &File, name: &OsStr, flags: libc::c_int) -> std::io::Result<F
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn metadata_at(parent: &File, name: &OsStr) -> Result<Option<libc::stat>> {
+fn metadata_at(parent: &File, name: &OsStr) -> Result<Option<TrackedMetadata>> {
     let name = c_path_component(name)?;
     // SAFETY: a zeroed `stat` is a valid output buffer and all pointers remain
     // live for the duration of `fstatat`.
@@ -1005,7 +1608,7 @@ fn metadata_at(parent: &File, name: &OsStr) -> Result<Option<libc::stat>> {
         )
     };
     if result == 0 {
-        return Ok(Some(metadata));
+        return Ok(Some(tracked_metadata_from_stat(&metadata)));
     }
     let error = std::io::Error::last_os_error();
     if error.kind() == std::io::ErrorKind::NotFound {
@@ -1015,9 +1618,122 @@ fn metadata_at(parent: &File, name: &OsStr) -> Result<Option<libc::stat>> {
     }
 }
 
+#[cfg(windows)]
+fn metadata_at(parent: &File, name: &OsStr) -> Result<Option<TrackedMetadata>> {
+    Ok(winat::metadata_at(parent, name)
+        .context("reading tracked path metadata without following symlinks")?
+        .map(tracked_metadata_from_raw))
+}
+
+/// Read the metadata of an already open handle: the `fstat(2)` analogue.
+#[cfg(unix)]
+fn file_metadata(file: &File) -> Result<TrackedMetadata> {
+    let metadata = file.metadata().context("reading open file metadata")?;
+    Ok(tracked_metadata_from_fs(&metadata))
+}
+
+#[cfg(windows)]
+fn file_metadata(file: &File) -> Result<TrackedMetadata> {
+    Ok(tracked_metadata_from_raw(
+        winat::file_metadata(file).context("reading open file metadata")?,
+    ))
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn tracked_metadata_from_stat(metadata: &libc::stat) -> TrackedMetadata {
+    let mode = metadata.st_mode as u32;
+    TrackedMetadata {
+        kind: unix_entry_kind(mode),
+        identity: FileIdentity {
+            device: metadata.st_dev as u64,
+            inode: metadata.st_ino as u128,
+        },
+        link_count: metadata.st_nlink as u64,
+        length: metadata.st_size as u64,
+        modified: i128::from(metadata.st_mtime as i64) * 1_000_000_000
+            + i128::from(metadata.st_mtime_nsec as i64),
+        changed: i128::from(metadata.st_ctime as i64) * 1_000_000_000
+            + i128::from(metadata.st_ctime_nsec as i64),
+        raw_mode: mode,
+        indirect: unix_entry_kind(mode) == TrackedEntryKind::Symlink,
+    }
+}
+
+#[cfg(unix)]
+fn tracked_metadata_from_fs(metadata: &fs::Metadata) -> TrackedMetadata {
+    let mode = metadata.mode();
+    TrackedMetadata {
+        kind: unix_entry_kind(mode),
+        identity: FileIdentity {
+            device: metadata.dev(),
+            inode: u128::from(metadata.ino()),
+        },
+        link_count: metadata.nlink(),
+        length: metadata.len(),
+        modified: i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec()),
+        changed: i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()),
+        raw_mode: mode,
+        indirect: unix_entry_kind(mode) == TrackedEntryKind::Symlink,
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn unix_entry_kind(mode: u32) -> TrackedEntryKind {
+    match mode & libc::S_IFMT as u32 {
+        format if format == libc::S_IFDIR as u32 => TrackedEntryKind::Directory,
+        format if format == libc::S_IFREG as u32 => TrackedEntryKind::Regular,
+        format if format == libc::S_IFLNK as u32 => TrackedEntryKind::Symlink,
+        // FIFOs, sockets, block and character devices. A FIFO in particular is
+        // why `open_regular_at` passes `O_NONBLOCK`: reaching this rejection
+        // must not be able to block the snapshot.
+        _ => TrackedEntryKind::Unsupported,
+    }
+}
+
+#[cfg(windows)]
+fn tracked_metadata_from_raw(raw: winat::RawFileMetadata) -> TrackedMetadata {
+    let kind = if raw.has_reparse_point() {
+        if raw.is_symlink() {
+            TrackedEntryKind::Symlink
+        } else {
+            // Junctions, OneDrive placeholders, AppExecLinks, deduplication
+            // stubs and every future tag. None is representable in a Git tree
+            // and none may be traversed, so all of them fail closed. A
+            // directory symlink is *not* here: it carries
+            // `IO_REPARSE_TAG_SYMLINK` and is classified above, before the
+            // directory attribute is even consulted.
+            TrackedEntryKind::Unsupported
+        }
+    } else if raw.is_directory_attribute() {
+        TrackedEntryKind::Directory
+    } else {
+        TrackedEntryKind::Regular
+    };
+    TrackedMetadata {
+        kind,
+        identity: FileIdentity {
+            device: u64::from(raw.volume_serial_number),
+            inode: u128::from(raw.file_id as u64),
+        },
+        link_count: u64::from(raw.number_of_links),
+        length: raw.end_of_file.max(0) as u64,
+        modified: i128::from(raw.last_write_time),
+        changed: i128::from(raw.change_time),
+        raw_mode: raw.file_attributes,
+        indirect: raw.has_reparse_point(),
+    }
+}
+
+/// Read a symbolic link relative to an open directory handle.
+///
+/// The boolean reports whether the link designates a directory, which only
+/// Windows needs (`symlink_dir` versus `symlink_file`); unix always reports
+/// `false` because `symlink(2)` makes no such distinction.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn read_link_at(parent: &File, name: &OsStr) -> Result<PathBuf> {
+fn read_link_at(parent: &File, name: &OsStr) -> Result<(PathBuf, bool)> {
     let name = c_path_component(name)?;
     let mut capacity = 256_usize;
     loop {
@@ -1042,10 +1758,21 @@ fn read_link_at(parent: &File, name: &OsStr) -> Result<PathBuf> {
         let length = usize::try_from(length).context("negative symlink target length")?;
         if length < buffer.len() {
             buffer.truncate(length);
-            return Ok(PathBuf::from(OsString::from_vec(buffer)));
+            return Ok((PathBuf::from(OsString::from_vec(buffer)), false));
         }
         capacity = capacity.checked_mul(2).context("tracked symlink target size overflow")?;
     }
+}
+
+#[cfg(windows)]
+fn read_link_at(parent: &File, name: &OsStr) -> Result<(PathBuf, bool)> {
+    let (target, directory) =
+        winat::read_link_at(parent, name).context("reading tracked symlink target")?;
+    ensure!(
+        os_str_bytes(target.as_os_str()).len() <= MAX_SYMLINK_TARGET_BYTES,
+        "tracked symlink target exceeds {MAX_SYMLINK_TARGET_BYTES} bytes"
+    );
+    Ok((target, directory))
 }
 
 #[cfg(unix)]
@@ -1058,48 +1785,14 @@ fn c_path_component(name: &OsStr) -> std::io::Result<CString> {
     })
 }
 
-#[cfg(unix)]
-fn is_directory_mode(mode: libc::mode_t) -> bool {
-    mode & libc::S_IFMT == libc::S_IFDIR
-}
-
-#[cfg(unix)]
-fn is_regular_mode(mode: libc::mode_t) -> bool {
-    mode & libc::S_IFMT == libc::S_IFREG
-}
-
-#[cfg(unix)]
-fn is_symlink_mode(mode: libc::mode_t) -> bool {
-    mode & libc::S_IFMT == libc::S_IFLNK
-}
-
-#[cfg(unix)]
-fn metadata_identity(metadata: &fs::Metadata) -> FileIdentity {
-    FileIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    }
-}
-
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
-fn raw_stat_identity(metadata: &libc::stat) -> FileIdentity {
-    FileIdentity {
-        device: metadata.st_dev as u64,
-        inode: metadata.st_ino as u64,
-    }
-}
-
-#[cfg(unix)]
 fn repository_root_identity(path: &Path) -> Result<FileIdentity> {
     let root = open_directory_without_following(path)
         .with_context(|| format!("opening repository root {}", path.display()))?;
-    Ok(metadata_identity(&root.metadata().with_context(|| {
-        format!("reading repository root {}", path.display())
-    })?))
+    Ok(file_metadata(&root)
+        .with_context(|| format!("reading repository root {}", path.display()))?
+        .identity)
 }
 
-#[cfg(unix)]
 fn validate_generated_repository(source: &RepositorySource, generated_path: &Path) -> Result<()> {
     let generated_head = git_stdout_text(generated_path, &["rev-parse", "--verify", "HEAD"])?;
     ensure!(
@@ -1126,7 +1819,6 @@ fn validate_generated_repository(source: &RepositorySource, generated_path: &Pat
     Ok(())
 }
 
-#[cfg(unix)]
 fn assert_source_repository_unchanged(source: &RepositorySource) -> Result<()> {
     ensure!(
         repository_root_identity(&source.host_path)? == source.root_identity,
@@ -1161,7 +1853,6 @@ fn assert_source_repository_unchanged(source: &RepositorySource) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn validate_recursive_submodules(workspace: &Path) -> Result<()> {
     let output = git_output(
         workspace,
@@ -1245,7 +1936,6 @@ fn is_permitted_generated_config_key(lowercase_key: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
 fn audit_generated_metadata(
     workspace: &Path,
     repositories: &[SnapshotRepositoryStats],
@@ -1361,10 +2051,6 @@ fn set_local_config(repo: &Path, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-// Reachable from the `#[cfg(unix)]` snapshot builder and from the
-// cross-platform `mod tests` below. On Windows the lib build has no caller,
-// so silence dead_code there rather than `#[cfg(unix)]`-gating it — gating
-// would delete it from the Windows TEST build too and break those tests.
 fn commit_gitlink_oid(repo: &Path, commit_oid: &str, path: &Path) -> Result<Option<String>> {
     let output = git_output_os(
         repo,
@@ -1471,10 +2157,6 @@ fn validate_index_flag_inventory(
     Ok(())
 }
 
-// Reachable from the `#[cfg(unix)]` snapshot builder and from the
-// cross-platform `mod tests` below. On Windows the lib build has no caller,
-// so silence dead_code there rather than `#[cfg(unix)]`-gating it — gating
-// would delete it from the Windows TEST build too and break those tests.
 fn parse_index_entries(bytes: &[u8], object_format: &str) -> Result<Vec<IndexEntry>> {
     validate_nul_stream(bytes, "git ls-files --stage")?;
     let mut entries = Vec::new();
@@ -1515,10 +2197,6 @@ fn parse_index_entries(bytes: &[u8], object_format: &str) -> Result<Vec<IndexEnt
     Ok(entries)
 }
 
-// Reachable from the `#[cfg(unix)]` snapshot builder and from the
-// cross-platform `mod tests` below. On Windows the lib build has no caller,
-// so silence dead_code there rather than `#[cfg(unix)]`-gating it — gating
-// would delete it from the Windows TEST build too and break those tests.
 fn parse_tree_entry(record: &[u8], object_format: &str) -> Result<IndexEntry> {
     let tab = record
         .iter()
@@ -1532,11 +2210,7 @@ fn parse_tree_entry(record: &[u8], object_format: &str) -> Result<IndexEntry> {
         "unsupported tree mode {:?}",
         fields[0]
     );
-    let expected_type = match fields[0] {
-        "040000" => "tree",
-        "160000" => "commit",
-        _ => "blob",
-    };
+    let expected_type = object_type_for_mode(fields[0])?;
     ensure!(
         fields[1] == expected_type,
         "tree mode {} has object type {:?}, expected {expected_type:?}",
@@ -1549,6 +2223,15 @@ fn parse_tree_entry(record: &[u8], object_format: &str) -> Result<IndexEntry> {
         oid: fields[2].to_string(),
         path: bytes_to_path(&record[tab + 1..])?,
     })
+}
+
+fn object_type_for_mode(mode: &str) -> Result<&'static str> {
+    match mode {
+        "040000" => Ok("tree"),
+        "100644" | "100755" | "120000" => Ok("blob"),
+        "160000" => Ok("commit"),
+        other => bail!("unsupported Git object mode {other:?}"),
+    }
 }
 
 fn validate_oid(oid: &str, object_format: &str) -> Result<()> {
@@ -1652,17 +2335,20 @@ fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
 
 #[cfg(not(unix))]
 fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
+    ensure!(!bytes.contains(&0), "path contains NUL byte");
     Ok(PathBuf::from(
         std::str::from_utf8(bytes).context("non-UTF-8 Git paths require a Unix host")?,
     ))
 }
 
-#[cfg(unix)]
 fn create_safe_fsmonitor_hook(path: &Path) -> Result<()> {
-    let mut hook = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    // Git runs the hook through `sh` on both platforms; only unix needs — and
+    // only unix has — an executable bit for it.
+    #[cfg(unix)]
+    options.mode(0o700);
+    let mut hook = options
         .open(path)
         .with_context(|| format!("creating isolated fsmonitor hook {}", path.display()))?;
     hook.write_all(b"#!/bin/sh\nset -eu\ntest \"$1\" = 2\nprintf '%s\\0' \"$2\"\n")
@@ -1671,14 +2357,42 @@ fn create_safe_fsmonitor_hook(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Render a hook path the way Git's own hook runner expects to receive it.
+///
+/// Git-for-Windows executes a `core.fsmonitor` value by handing it to `sh`,
+/// which treats a backslash as an escape character and silently destroys a
+/// native Windows path — the hook then fails to launch and Git falls back to a
+/// full scan without an error, which would make
+/// `validate_index_flag_inventory` depend on undefined behaviour. Forward
+/// slashes are accepted everywhere on Windows. POSIX paths are passed through
+/// untouched because a backslash is a legal character in a POSIX filename.
+fn git_hook_path(path: &Path) -> Result<OsString> {
+    #[cfg(windows)]
+    {
+        let text = path.to_str().context("isolated fsmonitor hook path is not valid UTF-8")?;
+        Ok(OsString::from(text.replace('\\', "/")))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.as_os_str().to_owned())
+    }
+}
+
 #[cfg(unix)]
 fn os_str_bytes(value: &OsStr) -> &[u8] {
     value.as_bytes()
 }
 
+/// The lossless byte view of an `OsStr` on non-unix hosts.
+///
+/// `OsStr::as_encoded_bytes` returns the WTF-8 encoding, so two distinct
+/// `OsStr` values never share a byte string. The previous
+/// `to_str().unwrap_or("")` fallback collapsed every non-UTF-8 name to the
+/// empty slice, which would make `unique_pack_name` hash two different
+/// submodule paths to the same pack filename.
 #[cfg(not(unix))]
 fn os_str_bytes(value: &OsStr) -> &[u8] {
-    value.to_str().unwrap_or("").as_bytes()
+    value.as_encoded_bytes()
 }
 
 fn git_stdout_text(repo: &Path, args: &[&str]) -> Result<String> {
@@ -1708,7 +2422,7 @@ fn git_output_with_safe_fsmonitor(
     command
         .env("GIT_CONFIG_COUNT", "4")
         .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
-        .env("GIT_CONFIG_VALUE_1", safe_fsmonitor_hook)
+        .env("GIT_CONFIG_VALUE_1", git_hook_path(safe_fsmonitor_hook)?)
         .env("GIT_CONFIG_KEY_3", "core.fsmonitorHookVersion")
         .env("GIT_CONFIG_VALUE_3", "2")
         .args(args)
@@ -1862,6 +2576,22 @@ mod tests {
         }
     }
 
+    /// Keep Windows' plain-file symlink representation out of Unix builds.
+    ///
+    /// This deliberately uses an irrefutable pattern: compiling the test fails
+    /// if another representation is made available on Unix without updating
+    /// the Unix materialization and verification paths.
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlink_representation_is_native_only() {
+        let mut log = TestLog::create("unix-symlink-representation-native-only");
+        let SymlinkRepresentation::Native { directory } =
+            SymlinkRepresentation::Native { directory: false };
+
+        assert!(!directory, "fixture preserves its native file-link kind");
+        log.record("Unix compilation exposes only the native symlink representation");
+    }
+
     fn run_logged_command(log: &mut TestLog, mut command: Command, operation: &str) -> Output {
         command
             .env("GIT_AUTHOR_NAME", "AH Source Snapshot Test")
@@ -1966,6 +2696,117 @@ mod tests {
         git_text(log, repo, &["rev-parse", "HEAD"])
     }
 
+    fn inspect_test_repository(log: &mut TestLog, repo: &Path) -> (TempDir, RepositorySource) {
+        let support = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-inspection-")
+            .tempdir()
+            .expect("create source inspection support directory");
+        let safe_fsmonitor_hook = support.path().join("fsmonitor-hook");
+        create_safe_fsmonitor_hook(&safe_fsmonitor_hook).expect("create safe fsmonitor hook");
+        let mut required_commits = BTreeSet::new();
+        let source = inspect_repository(
+            repo,
+            Path::new(""),
+            &mut required_commits,
+            &safe_fsmonitor_hook,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "inspect test repository: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        (support, source)
+    }
+
+    fn batch_check_process_count() -> usize {
+        BATCH_CHECK_PROCESS_COUNT.with(std::cell::Cell::get)
+    }
+
+    /// Create an NTFS directory junction, the reparse point that a Git tree can
+    /// never represent and that the traversal must therefore refuse to follow.
+    ///
+    /// `mklink /J` needs no privilege, unlike `CreateSymbolicLinkW`, which is
+    /// exactly why junctions are the realistic hostile reparse point on a
+    /// default Windows box.
+    #[cfg(windows)]
+    fn make_junction(log: &mut TestLog, link: &Path, target: &Path) {
+        let mut command = Command::new("cmd");
+        command.arg("/c").arg("mklink").arg("/J").arg(link).arg(target);
+        run_logged_command(log, command, "create NTFS junction");
+        let metadata = fs::symlink_metadata(link).expect("read created junction");
+        assert!(
+            metadata.file_type().is_symlink(),
+            "fixture did not create a reparse point at {}; full log: {}",
+            link.display(),
+            log.path().display()
+        );
+    }
+
+    /// Write a Git blob and stage it at `relative` with an explicit index mode.
+    ///
+    /// This is how a `120000` entry is created on a host that cannot make
+    /// symbolic links: the mode lives only in the index, and Git materializes
+    /// the worktree side itself.
+    #[cfg(windows)]
+    fn stage_blob_with_mode(
+        log: &mut TestLog,
+        repo: &Path,
+        relative: &str,
+        mode: &str,
+        contents: &[u8],
+    ) -> String {
+        let mut command = sanitized_git_command();
+        command
+            .arg("-C")
+            .arg(repo)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("start git hash-object");
+        child
+            .stdin
+            .take()
+            .expect("open git hash-object stdin")
+            .write_all(contents)
+            .expect("write git hash-object stdin");
+        let output = child.wait_with_output().expect("wait for git hash-object");
+        assert!(
+            output.status.success(),
+            "git hash-object failed: {}; full log: {}",
+            String::from_utf8_lossy(&output.stderr),
+            log.path().display()
+        );
+        let oid = output_text(output, "git hash-object").expect("decode git hash-object output");
+        run_git(
+            log,
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("{mode},{oid},{relative}"),
+            ],
+        );
+        oid
+    }
+
+    /// True when this process may create a symbolic link. Windows requires
+    /// `SeCreateSymbolicLinkPrivilege`, which Developer Mode grants.
+    #[cfg(windows)]
+    fn windows_symlinks_are_creatable(fixture: &Path) -> bool {
+        let probe = fixture.join("symlink-privilege-probe");
+        let target = fixture.join("symlink-privilege-target");
+        if fs::write(&target, b"probe").is_err() {
+            return false;
+        }
+        let creatable = std::os::windows::fs::symlink_file(&target, &probe).is_ok();
+        let _ = fs::remove_file(&probe);
+        let _ = fs::remove_file(&target);
+        creatable
+    }
+
     #[cfg(unix)]
     fn recursive_file_inventory(root: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
         let mut inventory = Vec::new();
@@ -2062,6 +2903,255 @@ mod tests {
     }
 
     #[test]
+    fn batch_object_validation_checks_every_request_in_one_process() {
+        let mut log = TestLog::create("batch-object-validation");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-batch-objects-")
+            .tempdir()
+            .expect("create batch object fixture");
+
+        for object_format in ["sha1", "sha256"] {
+            let workspace = fixture.path().join(object_format);
+            init_test_repository(&mut log, &workspace, object_format);
+            for index in 0..2048 {
+                fs::write(
+                    workspace.join(format!("tracked-{index:03}.txt")),
+                    format!("unique tracked payload {object_format} {index}\n"),
+                )
+                .expect("write unique tracked fixture");
+            }
+            fs::write(workspace.join("duplicate-a.txt"), b"duplicate payload\n")
+                .expect("write first duplicate fixture");
+            fs::write(workspace.join("duplicate-b.txt"), b"duplicate payload\n")
+                .expect("write second duplicate fixture");
+            commit_all(&mut log, &workspace, "batch validation fixture");
+
+            let (_support, mut source) = inspect_test_repository(&mut log, &workspace);
+            assert!(
+                source.entries.len() > 2048,
+                "fixture must exceed normal pipe capacity and distinguish a bounded batch from \
+                 process-per-object validation; full log: {}",
+                log.path().display()
+            );
+            let duplicate_oid = source
+                .entries
+                .iter()
+                .find(|entry| entry.path == Path::new("duplicate-a.txt"))
+                .expect("first duplicate index entry")
+                .oid
+                .clone();
+            assert_eq!(
+                source.entries.iter().filter(|entry| entry.oid == duplicate_oid).count(),
+                2,
+                "fixture must submit duplicate OIDs positionally; full log: {}",
+                log.path().display()
+            );
+
+            let before = batch_check_process_count();
+            let object_ids = collect_snapshot_object_ids(&source).unwrap_or_else(|error| {
+                panic!(
+                    "validate {object_format} snapshot objects: {error:#}; full log: {}",
+                    log.path().display()
+                )
+            });
+            assert_eq!(
+                batch_check_process_count() - before,
+                1,
+                "one repository collection must spawn exactly one cat-file batch process; \
+                 full log: {}",
+                log.path().display()
+            );
+            for entry in &source.entries {
+                assert!(
+                    entry.is_gitlink() || object_ids.contains(&entry.oid),
+                    "tracked entry {} was omitted from the validated object set; full log: {}",
+                    entry.path.display(),
+                    log.path().display()
+                );
+            }
+            for boundary in &source.boundary_commits {
+                assert!(
+                    object_ids.contains(boundary),
+                    "boundary commit was omitted from the validated object set; full log: {}",
+                    log.path().display()
+                );
+            }
+
+            let final_index = source.entries.len() - 1;
+            let original_oid = source.entries[final_index].oid.clone();
+            source.entries[final_index].oid = source.head_oid.clone();
+            let before = batch_check_process_count();
+            let wrong_type = collect_snapshot_object_ids(&source)
+                .expect_err("a commit substituted for the final index blob must fail closed");
+            assert_eq!(batch_check_process_count() - before, 1);
+            log.record(format!(
+                "{object_format} wrong-type rejection: {wrong_type:#}"
+            ));
+            assert!(
+                format!("{wrong_type:#}").contains("is commit, not a blob"),
+                "unexpected wrong-type error: {wrong_type:#}; full log: {}",
+                log.path().display()
+            );
+
+            let missing_payload = fixture.path().join(format!("missing-{object_format}.txt"));
+            fs::write(
+                &missing_payload,
+                format!(
+                    "unstored object payload for {object_format} {}\n",
+                    source.head_oid
+                ),
+            )
+            .expect("write missing-object payload");
+            let missing_oid = git_text(
+                &mut log,
+                &workspace,
+                &[
+                    "hash-object",
+                    missing_payload.to_str().expect("UTF-8 missing payload path"),
+                ],
+            );
+            run_git_expect_failure(&mut log, &workspace, &["cat-file", "-e", &missing_oid]);
+            source.entries[final_index].oid = missing_oid.clone();
+            let before = batch_check_process_count();
+            let missing = collect_snapshot_object_ids(&source)
+                .expect_err("a missing final index blob must fail closed");
+            assert_eq!(batch_check_process_count() - before, 1);
+            log.record(format!(
+                "{object_format} missing-object rejection: {missing:#}"
+            ));
+            assert!(
+                format!("{missing:#}").contains("is missing from"),
+                "unexpected missing-object error: {missing:#}; full log: {}",
+                log.path().display()
+            );
+            source.entries[final_index].oid = original_oid;
+        }
+    }
+
+    #[test]
+    fn batch_check_parser_rejects_truncated_reordered_and_malformed_output() {
+        let mut log = TestLog::create("batch-check-parser");
+        let oid_a = "0123456789012345678901234567890123456789";
+        let oid_b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let requests = vec![
+            ObjectTypeRequest {
+                oid: oid_a.to_string(),
+                expected_type: "blob",
+                description: "first duplicate-aware request".to_string(),
+            },
+            ObjectTypeRequest {
+                oid: oid_b.to_string(),
+                expected_type: "tree",
+                description: "final request".to_string(),
+            },
+        ];
+        let cases = [
+            (format!("{oid_a} blob\n").into_bytes(), "returned 1 records"),
+            (
+                format!("{oid_b} tree\n{oid_a} blob\n").into_bytes(),
+                "returned object ID",
+            ),
+            (
+                format!("{oid_a} blob\n{oid_b} missing\n").into_bytes(),
+                "is missing from",
+            ),
+            (
+                format!("{oid_a} blob\n{oid_b} delta\n").into_bytes(),
+                "unexpected object type",
+            ),
+            (
+                format!("{oid_a} blob extra\n{oid_b} tree\n").into_bytes(),
+                "malformed",
+            ),
+            (
+                format!("{oid_a} blob\n{oid_b} tree\n{oid_a} blob\n").into_bytes(),
+                "returned 3 records",
+            ),
+            (
+                format!("{oid_a} \n{oid_b} tree\n").into_bytes(),
+                "malformed",
+            ),
+            (
+                {
+                    let mut output = format!("{oid_a} blob\n{oid_b} tree\n").into_bytes();
+                    output[0] = 0xff;
+                    output
+                },
+                "not UTF-8",
+            ),
+            (
+                format!("{oid_a} blob\n{oid_b} tree").into_bytes(),
+                "not newline terminated",
+            ),
+        ];
+        for (output, expected_error) in cases {
+            let error = validate_batch_check_output(Path::new("fixture"), &requests, &output)
+                .expect_err("malformed batch-check output must fail closed");
+            log.record(format!("rejected output as {error:#}"));
+            assert!(
+                format!("{error:#}").contains(expected_error),
+                "unexpected parser error: {error:#}; full log: {}",
+                log.path().display()
+            );
+        }
+
+        let duplicate_requests = vec![requests[0].clone(), requests[0].clone()];
+        let duplicate_output = format!("{oid_a} blob\n{oid_a} blob\n");
+        validate_batch_check_output(
+            Path::new("fixture"),
+            &duplicate_requests,
+            duplicate_output.as_bytes(),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "positionally repeated OIDs must remain valid: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        let truncated_duplicate = format!("{oid_a} blob\n");
+        let error = validate_batch_check_output(
+            Path::new("fixture"),
+            &duplicate_requests,
+            truncated_duplicate.as_bytes(),
+        )
+        .expect_err("collapsing duplicate OID responses must fail closed");
+        assert!(format!("{error:#}").contains("returned 1 records"));
+        log.record(format!(
+            "rejected collapsed duplicate response as {error:#}"
+        ));
+    }
+
+    #[test]
+    fn batch_check_output_reader_drains_and_rejects_oversized_streams() {
+        let mut log = TestLog::create("batch-check-bounded-output");
+        let payload = vec![b'x'; 8 * 1024 + 17];
+        let mut oversized = io::Cursor::new(payload.clone());
+        let error = read_to_end_bounded(&mut oversized, 31, "test stdout")
+            .expect_err("oversized child output must fail closed");
+        assert_eq!(
+            oversized.position(),
+            payload.len() as u64,
+            "the reader must drain excess output so the child cannot block; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            format!("{error:#}").contains("exceeded 31 bytes"),
+            "unexpected oversized-output error: {error:#}; full log: {}",
+            log.path().display()
+        );
+        log.record(format!(
+            "drained oversized output and rejected it: {error:#}"
+        ));
+
+        let mut exact = io::Cursor::new(b"exactly bounded".to_vec());
+        let exact_limit = exact.get_ref().len();
+        let retained = read_to_end_bounded(&mut exact, exact_limit, "test stderr")
+            .expect("output at the exact limit must be retained");
+        assert_eq!(retained, b"exactly bounded");
+        assert_eq!(exact.position(), exact_limit as u64);
+    }
+
+    #[test]
     fn rejects_archive_and_git_administration_paths() {
         let mut log = TestLog::create("rejects-unsafe-paths");
         for path in [
@@ -2132,7 +3222,6 @@ mod tests {
         log.record(format!("parsed entries: {entries:?}"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_special_index_flags_hard_links_and_fifos() {
         let mut log = TestLog::create("rejects-special-source-state");
@@ -2172,13 +3261,15 @@ mod tests {
 
         let test_fsmonitor = fixture.path().join("test-fsmonitor-hook");
         create_safe_fsmonitor_hook(&test_fsmonitor).expect("create test fsmonitor hook");
+        let test_fsmonitor_value =
+            git_hook_path(&test_fsmonitor).expect("render test fsmonitor hook path");
         run_git(
             &mut log,
             &workspace,
             &[
                 "config",
                 "core.fsmonitor",
-                test_fsmonitor.to_str().expect("UTF-8 fsmonitor path"),
+                test_fsmonitor_value.to_str().expect("UTF-8 fsmonitor path"),
             ],
         );
         let mut enable_fsmonitor = Command::new("git");
@@ -2246,15 +3337,28 @@ mod tests {
         );
 
         fs::remove_file(workspace.join("tracked.txt")).expect("remove tracked hardlink");
-        let mut mkfifo = Command::new("mkfifo");
-        mkfifo.arg(workspace.join("tracked.txt"));
-        run_logged_command(&mut log, mkfifo, "create tracked FIFO");
-        let fifo_error = build_isolated_git_snapshot(&workspace)
-            .expect_err("tracked FIFO must fail closed without blocking");
-        log.record(format!("FIFO rejection: {fifo_error:#}"));
+        // The final case is "the tracked leaf is a filesystem object no Git
+        // tree can express". The two platforms reach it through different
+        // objects — a FIFO on unix, a junction on Windows — but the rejection
+        // is the same one and neither platform loses coverage.
+        #[cfg(unix)]
+        {
+            let mut mkfifo = Command::new("mkfifo");
+            mkfifo.arg(workspace.join("tracked.txt"));
+            run_logged_command(&mut log, mkfifo, "create tracked FIFO");
+        }
+        #[cfg(windows)]
+        {
+            let junction_target = fixture.path().join("junction-target");
+            fs::create_dir(&junction_target).expect("create junction target directory");
+            make_junction(&mut log, &workspace.join("tracked.txt"), &junction_target);
+        }
+        let special_error = build_isolated_git_snapshot(&workspace)
+            .expect_err("a tracked special file must fail closed without blocking");
+        log.record(format!("special-file rejection: {special_error:#}"));
         assert!(
-            fifo_error.to_string().contains("unsupported filesystem type"),
-            "unexpected FIFO error: {fifo_error:#}; full log: {}",
+            special_error.to_string().contains("unsupported filesystem type"),
+            "unexpected special-file error: {special_error:#}; full log: {}",
             log.path().display()
         );
     }
@@ -2418,7 +3522,6 @@ mod tests {
         log.record(format!("snapshot stats: {:?}", snapshot.stats()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_unmerged_and_resolve_undo_index_state() {
         let mut log = TestLog::create("rejects-conflict-index-state");
@@ -2465,7 +3568,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn excludes_untracked_only_submodule_state_without_losing_initialized_gitlinks() {
         let mut log = TestLog::create("untracked-only-submodule");
@@ -3219,5 +4321,376 @@ mod tests {
         run_git(&mut log, generated, &["submodule", "status", "--recursive"]);
 
         log.record("all recursive isolated source-state assertions passed");
+    }
+
+    /// Pin the Windows half of the executable-mode rule against a future
+    /// "simplification" back to worktree modes.
+    ///
+    /// The unix arm of
+    /// `builds_deterministic_recursive_snapshot_without_host_metadata_or_untracked_files`
+    /// asserts the *divergence* between the worktree bit and the index mode in
+    /// both directions. Windows has no worktree bit at all — NTFS has none and
+    /// Git-for-Windows writes `core.filemode=false` — so the index is the only
+    /// surviving statement about executability. The guarantee that must hold is
+    /// that it survives materialization untouched in both directions (a staged
+    /// `100755` stays `100755`, an unstaged path stays `100644`) and that the
+    /// generated checkout reports exactly the same tracked status as the
+    /// source: neither losing the staged mode change nor inventing worktree
+    /// dirt for the bit Windows cannot store.
+    #[cfg(windows)]
+    #[test]
+    fn exec_bit_comes_from_the_index_on_windows() {
+        let mut log = TestLog::create("windows-exec-bit-from-index");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-windows-exec-bit-")
+            .tempdir()
+            .expect("create exec-bit fixture");
+        let workspace = fixture.path().join("workspace");
+        init_test_repository(&mut log, &workspace, "sha1");
+
+        let executable_bytes = b"#!/bin/sh\nexit 0\n";
+        let plain_bytes = b"#!/bin/sh\nexit 1\n";
+        fs::write(workspace.join("script.sh"), executable_bytes).expect("write executable script");
+        fs::write(workspace.join("plain.sh"), plain_bytes).expect("write plain script");
+        commit_all(&mut log, &workspace, "exec-bit baseline");
+        // `--chmod=+x` is how executability is expressed on a host with no
+        // executable bit: it edits the index and nothing else.
+        run_git(
+            &mut log,
+            &workspace,
+            &["update-index", "--chmod=+x", "script.sh"],
+        );
+        assert!(
+            git_text(&mut log, &workspace, &["ls-files", "--stage", "script.sh"])
+                .starts_with("100755 "),
+            "fixture failed to stage an executable index mode; full log: {}",
+            log.path().display()
+        );
+
+        let snapshot = build_isolated_git_snapshot(&workspace).unwrap_or_else(|error| {
+            panic!(
+                "build Windows exec-bit snapshot: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        let generated = snapshot.workspace_path();
+
+        assert!(
+            git_text(&mut log, generated, &["ls-files", "--stage", "script.sh"])
+                .starts_with("100755 "),
+            "generated index lost the executable mode; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            git_text(&mut log, generated, &["ls-files", "--stage", "plain.sh"])
+                .starts_with("100644 "),
+            "generated index invented an executable mode; full log: {}",
+            log.path().display()
+        );
+        assert_eq!(
+            fs::read(generated.join("script.sh")).expect("read generated executable script"),
+            executable_bytes,
+            "generated executable worktree bytes changed; full log: {}",
+            log.path().display()
+        );
+        assert_eq!(
+            fs::read(generated.join("plain.sh")).expect("read generated plain script"),
+            plain_bytes,
+            "generated plain worktree bytes changed; full log: {}",
+            log.path().display()
+        );
+        // The staged mode change is real source state: `script.sh` is `100644`
+        // in HEAD and `100755` in the index. The generated checkout must report
+        // exactly the same tracked status as the source — neither losing the
+        // staged mode change nor inventing worktree dirt for the missing bit.
+        let status_args = ["status", "--porcelain=v1", "-z", "--untracked-files=no"];
+        let generated_status = run_git(&mut log, generated, &status_args).stdout;
+        assert_eq!(
+            generated_status,
+            run_git(&mut log, &workspace, &status_args).stdout,
+            "generated tracked status differs from the source; full log: {}",
+            log.path().display()
+        );
+        assert_eq!(
+            generated_status,
+            b"M  script.sh\0",
+            "the staged executable-mode change was not preserved; full log: {}",
+            log.path().display()
+        );
+        log.record("windows exec-bit assertions passed");
+    }
+
+    /// The load-bearing Windows symlink case.
+    ///
+    /// Git-for-Windows defaults to `core.symlinks=false` and then checks a
+    /// `120000` index entry out as a plain file whose bytes are the target
+    /// text. Classifying from the filesystem type alone would turn every
+    /// tracked symbolic link into a `100644` regular file on the way to the
+    /// Linux guest.
+    #[cfg(windows)]
+    #[test]
+    fn symlinks_survive_a_core_symlinks_false_checkout() {
+        let mut log = TestLog::create("windows-core-symlinks-false");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-windows-symlinks-")
+            .tempdir()
+            .expect("create symlink fixture");
+        let workspace = fixture.path().join("workspace");
+        init_test_repository(&mut log, &workspace, "sha1");
+        run_git(&mut log, &workspace, &["config", "core.symlinks", "false"]);
+
+        fs::create_dir(workspace.join("nested")).expect("create nested directory");
+        fs::write(workspace.join("nested/file.txt"), b"nested payload\n")
+            .expect("write nested file");
+        run_git(&mut log, &workspace, &["add", "nested/file.txt"]);
+        let target = b"nested/file.txt";
+        stage_blob_with_mode(&mut log, &workspace, "tracked-link", "120000", target);
+        // A second link whose target escapes the repository, proving the
+        // snapshot copies the link rather than resolving it.
+        let escaping_target = b"../outside-target";
+        stage_blob_with_mode(
+            &mut log,
+            &workspace,
+            "escaping-link",
+            "120000",
+            escaping_target,
+        );
+        run_git(&mut log, &workspace, &["commit", "--quiet", "-m", "links"]);
+        run_git(&mut log, &workspace, &["checkout", "--", "."]);
+
+        // The fixture is only meaningful if Git really did materialize the
+        // links as plain files; otherwise this test would silently exercise
+        // the native-symlink path instead.
+        for relative in ["tracked-link", "escaping-link"] {
+            let metadata =
+                fs::symlink_metadata(workspace.join(relative)).expect("read fixture link");
+            assert!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "fixture did not reproduce the core.symlinks=false representation for \
+                 {relative}; full log: {}",
+                log.path().display()
+            );
+        }
+
+        let snapshot = build_isolated_git_snapshot(&workspace).unwrap_or_else(|error| {
+            panic!(
+                "build core.symlinks=false snapshot: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        let generated = snapshot.workspace_path();
+
+        for (relative, expected) in [
+            ("tracked-link", target.as_slice()),
+            ("escaping-link", escaping_target.as_slice()),
+        ] {
+            assert!(
+                git_text(&mut log, generated, &["ls-files", "--stage", relative])
+                    .starts_with("120000 "),
+                "generated index lost the symlink mode for {relative}; full log: {}",
+                log.path().display()
+            );
+            assert_eq!(
+                run_git(&mut log, generated, &["show", &format!(":{relative}")]).stdout,
+                expected,
+                "generated index blob is not the link target for {relative}; full log: {}",
+                log.path().display()
+            );
+            assert_eq!(
+                fs::read(generated.join(relative)).expect("read generated link representation"),
+                expected,
+                "generated worktree lost the link target for {relative}; full log: {}",
+                log.path().display()
+            );
+        }
+        let status_args = ["status", "--porcelain=v1", "-z", "--untracked-files=no"];
+        let generated_status = run_git(&mut log, generated, &status_args).stdout;
+        assert_eq!(
+            generated_status,
+            run_git(&mut log, &workspace, &status_args).stdout,
+            "generated tracked status differs from the source; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            generated_status.is_empty(),
+            "generated worktree is dirty against its own index; full log: {}",
+            log.path().display()
+        );
+        log.record("windows core.symlinks=false assertions passed");
+    }
+
+    /// The `core.symlinks=true` counterpart: a real reparse point must be read
+    /// through `FSCTL_GET_REPARSE_POINT` and recreated as a real symbolic link.
+    ///
+    /// This is the only test that exercises the `REPARSE_DATA_BUFFER` parser
+    /// end to end against a link the operating system produced, so it must
+    /// never pass quietly when the privilege it needs is missing.
+    #[cfg(windows)]
+    #[test]
+    fn core_symlinks_true_checkout_round_trips() {
+        let mut log = TestLog::create("windows-core-symlinks-true");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-windows-native-symlinks-")
+            .tempdir()
+            .expect("create native symlink fixture");
+        if !windows_symlinks_are_creatable(fixture.path()) {
+            let message = "SKIPPED core_symlinks_true_checkout_round_trips: this process lacks \
+                           SeCreateSymbolicLinkPrivilege (enable Windows Developer Mode). The \
+                           native-symlink traversal and reparse-buffer parser were NOT exercised.";
+            log.record(message);
+            writeln!(std::io::stderr().lock(), "{message}").ok();
+            return;
+        }
+
+        let workspace = fixture.path().join("workspace");
+        init_test_repository(&mut log, &workspace, "sha1");
+        run_git(&mut log, &workspace, &["config", "core.symlinks", "true"]);
+        fs::create_dir(workspace.join("nested")).expect("create nested directory");
+        fs::write(workspace.join("nested/file.txt"), b"nested payload\n")
+            .expect("write nested file");
+        run_git(&mut log, &workspace, &["add", "nested/file.txt"]);
+        let target = b"nested/file.txt";
+        stage_blob_with_mode(&mut log, &workspace, "tracked-link", "120000", target);
+        run_git(
+            &mut log,
+            &workspace,
+            &["commit", "--quiet", "-m", "native link"],
+        );
+        run_git(&mut log, &workspace, &["checkout", "--", "tracked-link"]);
+
+        let metadata =
+            fs::symlink_metadata(workspace.join("tracked-link")).expect("read fixture link");
+        assert!(
+            metadata.file_type().is_symlink(),
+            "Git did not create a native symbolic link even with core.symlinks=true; \
+             full log: {}",
+            log.path().display()
+        );
+
+        let snapshot = build_isolated_git_snapshot(&workspace).unwrap_or_else(|error| {
+            panic!(
+                "build core.symlinks=true snapshot: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        let generated = snapshot.workspace_path();
+        let generated_metadata =
+            fs::symlink_metadata(generated.join("tracked-link")).expect("read generated link");
+        assert!(
+            generated_metadata.file_type().is_symlink(),
+            "generated checkout did not reproduce a native symbolic link; full log: {}",
+            log.path().display()
+        );
+        assert_eq!(
+            fs::read_link(generated.join("tracked-link")).expect("read generated link target"),
+            fs::read_link(workspace.join("tracked-link")).expect("read source link target"),
+            "reparse-buffer round trip changed the link target; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            git_text(
+                &mut log,
+                generated,
+                &["ls-files", "--stage", "tracked-link"]
+            )
+            .starts_with("120000 "),
+            "generated index lost the symlink mode; full log: {}",
+            log.path().display()
+        );
+        assert_eq!(
+            run_git(&mut log, generated, &["show", ":tracked-link"]).stdout,
+            target,
+            "generated index blob is not the link target; full log: {}",
+            log.path().display()
+        );
+        log.record("windows core.symlinks=true assertions passed");
+    }
+
+    /// Reparse points that are not symbolic links must never become a `120000`
+    /// entry, and no reparse point of any tag may appear in a traversed parent
+    /// component. Getting either rule wrong reintroduces exactly the path
+    /// escape `O_NOFOLLOW` closes on unix, and nothing else in the suite would
+    /// notice.
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junctions_and_unsupported_reparse_points() {
+        let mut log = TestLog::create("windows-rejects-reparse-points");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-windows-reparse-")
+            .tempdir()
+            .expect("create reparse fixture");
+        let outside = fixture.path().join("outside");
+        fs::create_dir(&outside).expect("create outside directory");
+        fs::write(outside.join("secret.txt"), b"must not cross").expect("write outside secret");
+
+        // (a) A traversed PARENT component replaced by a junction.
+        let parent_workspace = fixture.path().join("parent-workspace");
+        init_test_repository(&mut log, &parent_workspace, "sha1");
+        fs::create_dir(parent_workspace.join("nested")).expect("create tracked parent");
+        fs::write(
+            parent_workspace.join("nested/file.txt"),
+            b"nested payload\n",
+        )
+        .expect("write tracked nested file");
+        commit_all(&mut log, &parent_workspace, "parent baseline");
+        let saved_nested = fixture.path().join("saved-nested");
+        fs::rename(parent_workspace.join("nested"), &saved_nested)
+            .expect("move tracked parent aside");
+        make_junction(&mut log, &parent_workspace.join("nested"), &outside);
+        let parent_error = build_isolated_git_snapshot(&parent_workspace)
+            .expect_err("a junction in a tracked parent must fail closed");
+        log.record(format!("junction parent rejection: {parent_error:#}"));
+        assert!(
+            parent_error.to_string().contains("is a symlink or reparse point"),
+            "unexpected junction parent error: {parent_error:#}; full log: {}",
+            log.path().display()
+        );
+
+        // (b) A tracked SUBMODULE directory replaced by a junction. A junction
+        // is not a symbolic link, so it is rejected one step earlier than the
+        // unix "initialized real directory" message, by filesystem type.
+        let child_origin = fixture.path().join("child-origin");
+        init_test_repository(&mut log, &child_origin, "sha1");
+        fs::write(child_origin.join("child.txt"), b"child payload\n")
+            .expect("write child tracked file");
+        commit_all(&mut log, &child_origin, "child baseline");
+        let super_workspace = fixture.path().join("super-workspace");
+        init_test_repository(&mut log, &super_workspace, "sha1");
+        fs::write(super_workspace.join("root.txt"), b"root payload\n")
+            .expect("write root tracked file");
+        run_git(
+            &mut log,
+            &super_workspace,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                "--",
+                child_origin.to_str().expect("UTF-8 fixture path"),
+                "child",
+            ],
+        );
+        commit_all(&mut log, &super_workspace, "super baseline");
+        fs::remove_dir_all(super_workspace.join("child")).expect("remove initialized submodule");
+        make_junction(&mut log, &super_workspace.join("child"), &outside);
+        let submodule_error = build_isolated_git_snapshot(&super_workspace)
+            .expect_err("a junction at a tracked submodule must fail closed");
+        log.record(format!("junction submodule rejection: {submodule_error:#}"));
+        assert!(
+            submodule_error.to_string().contains("unsupported filesystem type"),
+            "unexpected junction submodule error: {submodule_error:#}; full log: {}",
+            log.path().display()
+        );
+
+        // Nothing from outside the repositories may have been captured.
+        assert!(
+            outside.join("secret.txt").exists(),
+            "the rejection path mutated the junction target; full log: {}",
+            log.path().display()
+        );
+        drop(saved_nested);
+        log.record("windows reparse-point rejections passed");
     }
 }

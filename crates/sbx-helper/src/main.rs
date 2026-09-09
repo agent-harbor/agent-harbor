@@ -6,7 +6,7 @@
 use clap::Parser;
 
 #[cfg(target_os = "linux")]
-use sandbox_core::{NamespaceConfig, ProcessConfig, Sandbox};
+use sandbox_core::{CgroupConfig, NamespaceConfig, ProcessConfig, Sandbox};
 #[cfg(target_os = "linux")]
 use sandbox_fs::{FilesystemConfig, FilesystemManager};
 
@@ -88,6 +88,30 @@ struct Args {
     /// Allow KVM access for virtual machines
     #[arg(long)]
     allow_kvm: bool,
+
+    /// Writable cgroup v2 root delegated to this helper
+    #[arg(long, value_name = "PATH")]
+    cgroup_root: Option<std::path::PathBuf>,
+
+    /// Override the sandbox pids.max limit
+    #[arg(long, value_name = "COUNT")]
+    pids_max: Option<u64>,
+
+    /// Override the sandbox memory.high limit in bytes
+    #[arg(long, value_name = "BYTES")]
+    memory_high: Option<u64>,
+
+    /// Override the sandbox memory.max limit in bytes
+    #[arg(long, value_name = "BYTES")]
+    memory_max: Option<u64>,
+
+    /// Override the sandbox memory.swap.max limit in bytes
+    #[arg(long, value_name = "BYTES")]
+    memory_swap_max: Option<u64>,
+
+    /// Override the sandbox cpu.max value (for example, "20000 100000")
+    #[arg(long, value_name = "QUOTA PERIOD")]
+    cpu_max: Option<String>,
 }
 
 #[tokio::main]
@@ -160,10 +184,43 @@ async fn main() -> anyhow::Result<()> {
     fs_config.overlay_paths = args.overlay.clone();
     fs_config.blacklist_paths = args.blacklist.clone();
 
-    // Initialize sandbox with cgroups, seccomp, and networking enabled
-    let mut sandbox = Sandbox::with_namespace_config(namespace_config)
-        .with_process_config(process_config)
-        .with_default_cgroups();
+    if args.cgroup_root.is_none()
+        && (args.pids_max.is_some()
+            || args.memory_high.is_some()
+            || args.memory_max.is_some()
+            || args.memory_swap_max.is_some()
+            || args.cpu_max.is_some())
+    {
+        anyhow::bail!("cgroup limit overrides require --cgroup-root");
+    }
+    let mut cgroup_config = args.cgroup_root.clone().map(|root| CgroupConfig {
+        cgroup_root: root,
+        ..CgroupConfig::default()
+    });
+    if let Some(max) = args.pids_max {
+        cgroup_config.as_mut().expect("root checked above").pids.max = Some(max);
+    }
+    if let Some(high) = args.memory_high {
+        cgroup_config.as_mut().expect("root checked above").memory.high = Some(high);
+    }
+    if let Some(max) = args.memory_max {
+        cgroup_config.as_mut().expect("root checked above").memory.max = Some(max);
+    }
+    if let Some(max) = args.memory_swap_max {
+        cgroup_config.as_mut().expect("root checked above").memory.swap_max = Some(max);
+    }
+    if let Some(max) = args.cpu_max.clone() {
+        cgroup_config.as_mut().expect("root checked above").cpu.max = Some(max);
+    }
+
+    // Initialize sandbox with cgroups, seccomp, and networking enabled.
+    // Supplying a manager makes enforcement mandatory: setup and attachment
+    // errors propagate instead of degrading to an unconstrained workload.
+    let mut sandbox =
+        Sandbox::with_namespace_config(namespace_config).with_process_config(process_config);
+    if let Some(cgroup_config) = cgroup_config {
+        sandbox = sandbox.with_cgroups(cgroup_config);
+    }
 
     // Enable networking if requested
     if args.allow_network {
@@ -215,33 +272,44 @@ async fn main() -> anyhow::Result<()> {
 
     let fs_manager = FilesystemManager::with_config(fs_config);
 
-    // Start sandbox (enter all namespaces in single unshare() call)
-    // After this point, we are within the user namespace and have root privileges there
+    // Start sandbox (enter all namespaces in single unshare() call). Once this
+    // succeeds, every later path is funneled through both filesystem and
+    // cgroup cleanup, including setup failures before the workload starts.
     sandbox.start().await?;
 
-    // Add current process to cgroup if cgroups are enabled
-    sandbox.add_process_to_cgroup(std::process::id())?;
+    let execution = async {
+        // Set up filesystem isolation (executed within user namespace context).
+        fs_manager.setup_mounts().await?;
 
-    // Set up filesystem isolation (executed within user namespace context)
-    fs_manager.setup_mounts().await?;
-
-    // Set network target PID if networking is enabled
-    if args.allow_network {
-        let current_pid = std::process::id();
-        sandbox.set_network_target_pid(current_pid)?;
-        info!("Set network target PID to {}", current_pid);
-    }
-
-    // Execute the process as PID 1 in child process, wait for completion
-    // Parent process will return after child completes
-    match sandbox.exec_process().await {
-        Ok(_) => {
-            info!("Sandbox execution completed successfully");
-            std::process::exit(0);
+        // Set network target PID if networking is enabled.
+        if args.allow_network {
+            let current_pid = std::process::id();
+            sandbox.set_network_target_pid(current_pid)?;
+            info!("Set network target PID to {}", current_pid);
         }
-        Err(e) => {
-            error!("Failed to execute process: {}", e);
-            std::process::exit(1);
+
+        // Execute the process as PID 1 in the child and wait for completion.
+        sandbox.exec_process().await
+    }
+    .await;
+    let cgroup_cleanup = sandbox.stop();
+    let filesystem_cleanup = fs_manager.cleanup_mounts().await;
+    match (execution, cgroup_cleanup, filesystem_cleanup) {
+        (Ok(()), Ok(()), Ok(())) => {
+            info!("Sandbox execution completed successfully");
+            Ok(())
+        }
+        (execution, cgroup_cleanup, filesystem_cleanup) => {
+            error!(
+                ?execution,
+                ?cgroup_cleanup,
+                ?filesystem_cleanup,
+                "Sandbox execution or cleanup failed"
+            );
+            execution?;
+            cgroup_cleanup?;
+            filesystem_cleanup?;
+            Ok(())
         }
     }
 }

@@ -229,8 +229,12 @@ export const LoopConfigSchema = z.object({
   /** Maximum iterations before forced termination */
   maxIterations: z.number().int().positive().default(10),
 
-  /** Timeout for individual sessions in milliseconds */
-  sessionTimeoutMs: z.number().int().positive().default(600000), // 10 minutes
+  /**
+   * Optional operator deadline for an individual session, in milliseconds.
+   * Absent means the session is allowed to run until a terminal lifecycle
+   * event, cancellation, or a transport/process failure ends the wait.
+   */
+  sessionTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
 
   /** Whether to enable parallel review execution (requires snapshot support) */
   parallelReviews: z.boolean().default(false),
@@ -896,11 +900,11 @@ export interface StrategyExecutionContext {
   /** Helper to log messages */
   log: (message: string) => void;
 
-  /** Helper to increment iteration counter */
-  incrementIteration: () => void;
+  /** Helper to increment and durably persist the iteration counter */
+  incrementIteration: () => Promise<void>;
 
-  /** Helper to set current milestone */
-  setCurrentMilestone: (milestoneId: string | null) => void;
+  /** Helper to set and durably persist the current milestone */
+  setCurrentMilestone: (milestoneId: string | null) => Promise<void>;
 
   /** Helper to add a session ID to the list */
   addSessionId: (sessionId: string) => Promise<void>;
@@ -908,14 +912,17 @@ export interface StrategyExecutionContext {
   /** Helper to set/clear the active session ID */
   setActiveSessionId: (sessionId: string | null) => Promise<void>;
 
-  /** Helper to set error message */
-  setError: (error: string | null) => void;
+  /** Helper to set and durably persist the error message */
+  setError: (error: string | null) => Promise<void>;
 
-  /** Helper to update strategy in state */
-  setStrategy: (strategy: Strategy) => void;
+  /** Helper to update and durably persist the strategy in state */
+  setStrategy: (strategy: Strategy) => Promise<void>;
 
   /** Check if the loop has been cancelled */
   isCancelled: () => boolean;
+
+  /** Aborted when immediate loop cancellation must stop an active event wait. */
+  abortSignal?: AbortSignal;
 
   /**
    * Pause checkpoint - should be called at safe points in the loop.

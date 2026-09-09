@@ -31,5 +31,6 @@ ureq = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
+ah-scenario-format = { workspace = true }
 sysinfo = { workspace = true }
 uuid = { workspace = true }

@@ -4555,6 +4555,10 @@ mod tests {
         fn record(&mut self, message: impl AsRef<str>) {
             writeln!(self.file, "{}", message.as_ref()).expect("write test log");
         }
+
+        fn display(&self) -> std::path::Display<'_> {
+            self.path.display()
+        }
     }
 
     impl Drop for TestLog {
@@ -4574,6 +4578,189 @@ mod tests {
     /// Helper to create an in-memory database for testing.
     async fn setup_test_db() -> Database {
         Database::open_in_memory().await.expect("Failed to create in-memory database")
+    }
+
+    fn projection_test_layer4_params(
+        suffix: &str,
+        mode: &str,
+    ) -> RecordLayer4BranchStartingPointArtifactParams {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: "https://example.invalid/provenance-projection.git".to_string(),
+            resolved_source_commit: format!("commit-{suffix}"),
+            source_ref: Some("refs/heads/dev".to_string()),
+            recipe_cache_key: format!("recipe-{suffix}"),
+            recipe_name: "projection-test".to_string(),
+            mode: mode.to_string(),
+            parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+            artifact_kind: StartingPointArtifactKind::LocalVmImage,
+            provider: "qemu".to_string(),
+            provider_reference: format!("ah-projection-{suffix}"),
+            provider_metadata: std::collections::BTreeMap::from([(
+                "targetWorkspaceIdentity".to_string(),
+                "/workspace".to_string(),
+            )]),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                name: "qemu".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            size_bytes: 30_000,
+            actual_size_bytes: Some(18_000),
+            logical_size_bytes: Some(30_000),
+            build_duration: std::time::Duration::from_millis(2_500),
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-08-31T12:00:00Z")
+                .expect("valid timestamp")
+                .with_timezone(&chrono::Utc),
+        }
+    }
+
+    #[tokio::test]
+    async fn layer4_provenance_projection_is_narrow_idempotent_and_fails_closed_on_tampering() {
+        let mut log = TestLog::new("layer4-provenance-projection-boundary");
+        let source_db = setup_test_db().await;
+        let target_db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let source_store = StartingPointStore::for_database(&source_db, &tenant);
+        let target_store = StartingPointStore::for_database(&target_db, &tenant);
+
+        let selected = source_store
+            .record_layer4_branch_starting_point_artifact(&projection_test_layer4_params(
+                "selected", "clean",
+            ))
+            .await
+            .expect("record selected canonical Layer-4 artifact");
+        let unrelated = source_store
+            .record_layer4_branch_starting_point_artifact(&projection_test_layer4_params(
+                "unrelated",
+                "clean",
+            ))
+            .await
+            .expect("record unrelated canonical Layer-4 artifact");
+        source_store
+            .record_usage(&selected.id)
+            .await
+            .expect("record mutable source usage");
+        let mut selected = source_store
+            .get(&selected.id)
+            .await
+            .expect("read selected source record")
+            .expect("selected source record exists");
+        selected.working_copy_patch = Some(b"private dirty workspace bytes".to_vec());
+
+        let projected = target_store
+            .project_layer4_image_provenance(&selected)
+            .await
+            .expect("project validated provenance");
+        let repeated = target_store
+            .project_layer4_image_provenance(&selected)
+            .await
+            .expect("repeat projection idempotently");
+        log.record(format!(
+            "selected={} identity={:?} unrelated={} projected={}",
+            selected.id, selected.artifact_identity, unrelated.id, projected.id
+        ));
+
+        assert_eq!(projected.id, selected.id, "log={}", log.display());
+        assert_eq!(repeated.id, selected.id, "log={}", log.display());
+        assert_eq!(projected.use_count, 0, "log={}", log.display());
+        assert_eq!(
+            projected.artifact_use_count,
+            Some(0),
+            "log={}",
+            log.display()
+        );
+        assert!(projected.last_used_at.is_none(), "log={}", log.display());
+        assert!(
+            projected.artifact_last_used_at.is_none(),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            projected.working_copy_patch.is_none(),
+            "log={}",
+            log.display()
+        );
+        projected.parse_persisted_backing().unwrap_or_else(|error| {
+            panic!(
+                "projected record must remain canonical: {error}; log={}",
+                log.display()
+            )
+        });
+
+        let target_records = target_store
+            .list_by_repo(&selected.repo_url)
+            .await
+            .expect("list private target records");
+        assert_eq!(
+            target_records.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
+            vec![selected.id.as_str()],
+            "projection must not copy unrelated parent-store rows; log={}",
+            log.display()
+        );
+
+        let mut tampered = selected.clone();
+        tampered.artifact_identity = Some("sp-artifact-sha256-forged".to_string());
+        let tamper_error = target_store
+            .project_layer4_image_provenance(&tampered)
+            .await
+            .expect_err("tampered indexed identity must fail closed");
+        log.record(format!("tamper rejected: {tamper_error}"));
+        assert!(
+            tamper_error.to_string().contains("inconsistent image artifact identity"),
+            "unexpected tamper error: {tamper_error}; log={}",
+            log.display()
+        );
+
+        let mut tampered_id = selected.clone();
+        tampered_id.id = "sp-artifact-sha256-forged-record-id".to_string();
+        let tampered_id_error = target_store
+            .project_layer4_image_provenance(&tampered_id)
+            .await
+            .expect_err("tampered record ID must fail closed");
+        log.record(format!("record ID tamper rejected: {tampered_id_error}"));
+        assert!(
+            tampered_id_error
+                .to_string()
+                .contains("record ID does not match canonical artifact"),
+            "unexpected record-ID tamper error: {tampered_id_error}; log={}",
+            log.display()
+        );
+
+        let mut tampered_commit = selected.clone();
+        tampered_commit.base_commit = "forged-source-commit".to_string();
+        let tampered_commit_error = target_store
+            .project_layer4_image_provenance(&tampered_commit)
+            .await
+            .expect_err("tampered base commit must fail closed");
+        log.record(format!(
+            "base commit tamper rejected: {tampered_commit_error}"
+        ));
+        assert!(
+            tampered_commit_error
+                .to_string()
+                .contains("base commit does not match canonical artifact provenance"),
+            "unexpected base-commit tamper error: {tampered_commit_error}; log={}",
+            log.display()
+        );
+        assert_eq!(
+            target_store
+                .list_by_repo(&selected.repo_url)
+                .await
+                .expect("re-list private target records")
+                .len(),
+            1,
+            "failed projection must not mutate the private store; log={}",
+            log.display()
+        );
     }
 
     /// Helper to create and insert a minimal TaskRecord for testing.
@@ -8237,6 +8424,67 @@ impl StartingPointRecord {
             )));
         }
 
+        if self.recipe_cache_key != artifact.recipe_cache_key {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed recipe cache key",
+                self.id
+            )));
+        }
+        if self.resolved_source_commit.as_deref() != Some(artifact.resolved_source_commit.as_str())
+        {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed resolved source commit",
+                self.id
+            )));
+        }
+        if self.source_ref != artifact.source_ref {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed source ref",
+                self.id
+            )));
+        }
+
+        let execution_environment_json =
+            self.execution_environment_json.as_deref().ok_or_else(|| {
+                crate::Error::generic(format!(
+                    "starting point {} is image-backed but has no indexed execution environment",
+                    self.id
+                ))
+            })?;
+        let indexed_execution_environment: ah_domain_types::starting_point::StartingPointExecutionEnvironment =
+            serde_json::from_str(execution_environment_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse indexed execution environment for starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+        if indexed_execution_environment != artifact.execution_environment {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed execution environment",
+                self.id
+            )));
+        }
+
+        let architecture_json = self.architecture_json.as_deref().ok_or_else(|| {
+            crate::Error::generic(format!(
+                "starting point {} is image-backed but has no indexed architecture",
+                self.id
+            ))
+        })?;
+        let indexed_architecture: ah_domain_types::starting_point::StartingPointArchitecture =
+            serde_json::from_str(architecture_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse indexed architecture for starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+        if indexed_architecture != artifact.architecture {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed architecture",
+                self.id
+            )));
+        }
+
         let artifact_parent = artifact.parent_layer.as_ref().map(|id| id.as_str());
         if self.parent_artifact_identity.as_deref() != artifact_parent {
             return Err(crate::Error::generic(format!(
@@ -8314,7 +8562,8 @@ pub struct CreateStartingPointArtifactParams {
 pub struct RecordLayer3ProjectImageArtifactParams {
     /// Repository URL or local repository identifier.
     pub repo_url: String,
-    /// Resolved source commit used to build the project image.
+    /// Resolved Git commit materialized in the project image, or the commit
+    /// from which declared inputs were captured for dependency-only Layer 3.
     pub resolved_source_commit: String,
     /// Source ref requested before resolution, when known.
     pub source_ref: Option<String>,
@@ -8322,6 +8571,14 @@ pub struct RecordLayer3ProjectImageArtifactParams {
     pub recipe_cache_key: String,
     /// Recipe name from `[recipe].name`.
     pub recipe_name: String,
+    /// Verbatim validated recipe TOML used to produce the image.
+    ///
+    /// AH secret entries contain source names, and host values resolved during
+    /// the build are never added to these bytes. Other user-authored literals
+    /// are retained verbatim and therefore must not contain secrets.
+    pub recipe_toml: String,
+    /// Source boundary represented by the Layer-3 image.
+    pub source_materialization: ah_domain_types::starting_point::StartingPointSourceMaterialization,
     /// Parent Layer-2/base image reference.
     pub parent_base_image: String,
     /// Parent Layer-2/base digest or alias fallback used in the cache key.
@@ -8346,6 +8603,24 @@ pub struct RecordLayer3ProjectImageArtifactParams {
     pub build_duration: std::time::Duration,
     /// Artifact creation time.
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Maximum validated recipe source retained in immutable artifact metadata.
+///
+/// Recipe source is duplicated into both the full artifact JSON and the indexed
+/// provider reference. Bounding it prevents a valid but oversized recipe from
+/// causing disproportionate local-catalog growth.
+pub const MAX_PERSISTED_RECIPE_TOML_BYTES: usize = 1024 * 1024;
+
+fn validate_persisted_recipe_toml_size(recipe_toml: &str) -> crate::Result<()> {
+    if recipe_toml.len() > MAX_PERSISTED_RECIPE_TOML_BYTES {
+        return Err(crate::Error::generic(format!(
+            "validated recipe TOML is {} bytes; immutable artifact provenance is limited to {} bytes",
+            recipe_toml.len(),
+            MAX_PERSISTED_RECIPE_TOML_BYTES
+        )));
+    }
+    Ok(())
 }
 
 /// Parameters for recording a successful Layer-4 branch starting-point image.
@@ -8559,6 +8834,143 @@ impl StartingPointStore {
         }
     }
 
+    /// Project one active Layer-4 image record into this store's tenant.
+    ///
+    /// This is the narrow provenance handoff for an isolated execution owner
+    /// that must validate a caller-selected image without sharing the caller's
+    /// mutable database. The source row is fully validated before insertion,
+    /// including recomputing the artifact identity and checking every indexed
+    /// selector against the canonical artifact document. Only the image's
+    /// immutable launch provenance is copied: working-copy bytes, usage
+    /// counters, last-used timestamps, sessions, and all unrelated rows stay in
+    /// the source store.
+    ///
+    /// Repeating the same projection is idempotent. A destination row that
+    /// claims the same artifact identity under a different record ID fails
+    /// closed, because launch requests name the record ID as well as the
+    /// immutable artifact identity.
+    pub async fn project_layer4_image_provenance(
+        &self,
+        source: &StartingPointRecord,
+    ) -> crate::Result<StartingPointRecord> {
+        if source.status != "active" {
+            return Err(crate::Error::generic(format!(
+                "cannot project starting point {} because its status is {:?}",
+                source.id, source.status
+            )));
+        }
+        if is_blank_or_padded(&source.id) {
+            return Err(crate::Error::generic(
+                "cannot project a starting point with a blank or padded ID",
+            ));
+        }
+
+        let PersistedStartingPointBacking::ImageArtifact { artifact } =
+            source.parse_persisted_backing()?
+        else {
+            return Err(crate::Error::generic(format!(
+                "cannot project starting point {} because it is not image-backed",
+                source.id
+            )));
+        };
+        if source.id != artifact.id.as_str() {
+            return Err(crate::Error::generic(format!(
+                "cannot project Layer-4 starting point {} because its record ID does not match canonical artifact {}",
+                source.id, artifact.id
+            )));
+        }
+        if source.base_commit != artifact.resolved_source_commit {
+            return Err(crate::Error::generic(format!(
+                "cannot project Layer-4 starting point {} because its base commit does not match canonical artifact provenance",
+                source.id
+            )));
+        }
+        let storage: serde_json::Value = serde_json::from_str(&source.storage_json)?;
+        if storage.get("layer").and_then(serde_json::Value::as_u64) != Some(4) {
+            return Err(crate::Error::generic(format!(
+                "cannot project starting point {} because it is not a Layer-4 image",
+                source.id
+            )));
+        }
+
+        let mode = match source.kind.as_str() {
+            "clean-build" => "clean",
+            "dirty" => "dirty",
+            other => {
+                return Err(crate::Error::generic(format!(
+                    "cannot project Layer-4 starting point {} with kind {other:?}",
+                    source.id
+                )));
+            }
+        };
+
+        let mut artifact = *artifact;
+        artifact.last_used_at = None;
+        artifact.use_count = 0;
+        let artifact_identity = artifact.id.as_str().to_string();
+        let parent_artifact_identity =
+            artifact.parent_layer.as_ref().map(|identity| identity.as_str().to_string());
+        let storage_json = serde_json::json!({
+            "type": "image-artifact",
+            "layer": 4,
+            "mode": mode,
+            "artifact_identity": artifact_identity,
+            "parent_artifact_identity": parent_artifact_identity,
+            "provider": artifact.provider_native_artifact_ref.provider.clone(),
+            "reference": artifact.provider_native_artifact_ref.reference.clone(),
+        })
+        .to_string();
+        let artifact_params = CreateStartingPointArtifactParams {
+            artifact_json: serde_json::to_string(&artifact)?,
+            artifact_kind: artifact.kind.as_str().to_string(),
+            artifact_identity: artifact.id.as_str().to_string(),
+            parent_artifact_identity: artifact
+                .parent_layer
+                .as_ref()
+                .map(|identity| identity.as_str().to_string()),
+            recipe_cache_key: artifact.recipe_cache_key.clone(),
+            resolved_source_commit: artifact.resolved_source_commit.clone(),
+            source_ref: artifact.source_ref.clone(),
+            execution_environment_json: serde_json::to_string(&artifact.execution_environment)?,
+            architecture_json: serde_json::to_string(&artifact.architecture)?,
+            provider_artifact_ref_json: serde_json::to_string(
+                &artifact.provider_native_artifact_ref,
+            )?,
+            artifact_size_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+            artifact_build_duration_ms: i64::try_from(artifact.build_duration.as_millis())
+                .unwrap_or(i64::MAX),
+            artifact_created_at: artifact.created_at.to_rfc3339(),
+            artifact_last_used_at: None,
+            artifact_use_count: 0,
+            retention_class: artifact.retention_class.as_str().to_string(),
+        };
+        let projected = self
+            .insert_or_get_existing_artifact(
+                &CreateStartingPointParams {
+                    id: Some(source.id.clone()),
+                    kind: source.kind.clone(),
+                    repo_url: source.repo_url.clone(),
+                    base_commit: source.base_commit.clone(),
+                    working_copy_patch: None,
+                    storage_json,
+                    disk_usage_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+                    creation_duration_ms: i64::try_from(artifact.build_duration.as_millis())
+                        .unwrap_or(i64::MAX),
+                    artifact: Some(artifact_params),
+                },
+                artifact.id.as_str(),
+            )
+            .await?;
+        if projected.id != source.id {
+            return Err(crate::Error::generic(format!(
+                "cannot project starting point {} because destination artifact {} is already bound to record {}",
+                source.id, artifact.id, projected.id
+            )));
+        }
+        projected.parse_persisted_backing()?;
+        Ok(projected)
+    }
+
     async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'_, Any>> {
         if let Some(database) = &self.database {
             database.begin_tenant_tx(self.tenant.org_id().as_str()).await
@@ -8589,7 +9001,34 @@ impl StartingPointStore {
         use ah_domain_types::starting_point::{
             ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactIdentityInput,
             StartingPointArtifactInit, StartingPointRetentionClass,
+            StartingPointSourceMaterialization,
         };
+
+        validate_persisted_recipe_toml_size(&params.recipe_toml)?;
+        if params.source_materialization == StartingPointSourceMaterialization::DependencyInputsOnly
+        {
+            let valid_cache_key = params.recipe_cache_key.len() == 64
+                && params.recipe_cache_key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && params.recipe_cache_key.bytes().all(|byte| !byte.is_ascii_uppercase());
+            let valid_commit = matches!(params.resolved_source_commit.len(), 40 | 64)
+                && params
+                    .resolved_source_commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+            if !valid_cache_key || !valid_commit {
+                return Err(crate::Error::generic(
+                    "dependency-only Layer-3 artifacts require a lowercase SHA-256 cache key and a resolved SHA-1 or SHA-256 Git OID",
+                ));
+            }
+            if !params
+                .provider_reference
+                .ends_with(&format!("layer3-{}", params.recipe_cache_key))
+            {
+                return Err(crate::Error::generic(
+                    "dependency-only Layer-3 provider reference is not content-addressed by the complete cache key",
+                ));
+            }
+        }
 
         let mut parent_metadata = BTreeMap::new();
         parent_metadata.insert(
@@ -8607,6 +9046,7 @@ impl StartingPointStore {
                 kind: params.artifact_kind,
                 parent_layer: None,
                 recipe_cache_key: None,
+                source_materialization: StartingPointSourceMaterialization::FullCheckout,
                 resolved_source_commit: &params.parent_base_image_digest,
                 source_ref: None,
                 execution_environment: &params.execution_environment,
@@ -8617,6 +9057,7 @@ impl StartingPointStore {
         let mut provider_metadata = BTreeMap::new();
         provider_metadata.insert("layer".to_string(), "3".to_string());
         provider_metadata.insert("recipe_name".to_string(), params.recipe_name.clone());
+        provider_metadata.insert("recipe_toml".to_string(), params.recipe_toml.clone());
         provider_metadata.insert(
             "parent_base_image".to_string(),
             params.parent_base_image.clone(),
@@ -8625,6 +9066,21 @@ impl StartingPointStore {
             "parent_base_image_digest".to_string(),
             params.parent_base_image_digest.clone(),
         );
+        if params.source_materialization == StartingPointSourceMaterialization::DependencyInputsOnly
+        {
+            provider_metadata.insert(
+                "source_materialization".to_string(),
+                "dependency-inputs-only".to_string(),
+            );
+            provider_metadata.insert(
+                "dependency_cache_key".to_string(),
+                params.recipe_cache_key.clone(),
+            );
+            provider_metadata.insert(
+                "immutable_reference".to_string(),
+                "content-addressed-v1".to_string(),
+            );
+        }
         let provider_native_artifact_ref = ProviderNativeArtifactRef {
             provider: params.provider.clone(),
             reference: params.provider_reference.clone(),
@@ -8634,6 +9090,7 @@ impl StartingPointStore {
             kind: params.artifact_kind,
             parent_layer: Some(parent_layer),
             recipe_cache_key: Some(params.recipe_cache_key.clone()),
+            source_materialization: params.source_materialization,
             resolved_source_commit: params.resolved_source_commit.clone(),
             source_ref: params.source_ref.clone(),
             execution_environment: params.execution_environment.clone(),
@@ -8715,6 +9172,10 @@ impl StartingPointStore {
             StartingPointArtifactInit, StartingPointRetentionClass,
         };
 
+        if let Some(recipe_toml) = params.provider_metadata.get("recipe_toml") {
+            validate_persisted_recipe_toml_size(recipe_toml)?;
+        }
+
         let parent_layer = StartingPointArtifactId::new(params.parent_artifact_identity.clone());
         let mut provider_metadata = BTreeMap::new();
         provider_metadata.insert("layer".to_string(), "4".to_string());
@@ -8740,6 +9201,8 @@ impl StartingPointStore {
             kind: params.artifact_kind,
             parent_layer: Some(parent_layer),
             recipe_cache_key: Some(params.recipe_cache_key.clone()),
+            source_materialization:
+                ah_domain_types::starting_point::StartingPointSourceMaterialization::FullCheckout,
             resolved_source_commit: params.resolved_source_commit.clone(),
             source_ref: params.source_ref.clone(),
             execution_environment: params.execution_environment.clone(),
@@ -9732,6 +10195,52 @@ impl StartingPointStore {
         let rows = query.fetch_all(tx.as_mut()).await?;
 
         let mut result = Vec::new();
+        for row in rows {
+            result.push(Self::map_row(&row)?);
+        }
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Find a bounded set of active artifacts by repository and recipe key.
+    ///
+    /// Dependency-only Layer-3 selection uses this indexed lookup instead of
+    /// scanning every historical starting point for a repository.
+    pub async fn find_by_recipe_cache_key(
+        &self,
+        repo_url: &str,
+        recipe_cache_key: &str,
+        limit: u32,
+    ) -> crate::Result<Vec<StartingPointRecord>> {
+        if !(1..=100).contains(&limit) {
+            return Err(crate::Error::generic(
+                "Layer-3 recipe-cache lookup limit must be between 1 and 100",
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let template = format!(
+            "SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json, \
+                    created_at, disk_usage_bytes, creation_duration_ms, \
+                    status, tombstoned_at, updated_at, last_used_at, use_count, \
+                    artifact_json, artifact_kind, artifact_identity, \
+                    parent_artifact_identity, recipe_cache_key, resolved_source_commit, \
+                    source_ref, execution_environment_json, architecture_json, \
+                    provider_artifact_ref_json, artifact_size_bytes, \
+                    artifact_build_duration_ms, artifact_created_at, \
+                    artifact_last_used_at, artifact_use_count, retention_class \
+             FROM starting_points \
+             WHERE CAST(org_id AS TEXT) = ? AND repo_url = ? \
+               AND recipe_cache_key = ? AND status = 'active' \
+             ORDER BY created_at DESC LIMIT {limit}",
+        );
+        let sql = portable_conn(tx.as_mut(), &template);
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(repo_url)
+            .bind(recipe_cache_key)
+            .fetch_all(tx.as_mut())
+            .await?;
+        let mut result = Vec::with_capacity(rows.len());
         for row in rows {
             result.push(Self::map_row(&row)?);
         }

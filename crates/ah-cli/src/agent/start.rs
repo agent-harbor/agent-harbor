@@ -227,6 +227,20 @@ fn non_blank_str(value: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+/// Keep the persisted task relationship distinct from the foreground session
+/// that orchestrated a remote launch. `AH_SESSION_ID` is independently
+/// authorized by the server as `parent_session_id`; only an explicit
+/// `AH_TASK_ID` may claim that the new VM session belongs to a persisted task.
+fn vm_session_owner_ids<'a>(
+    task_id: Option<&'a str>,
+    parent_session_id: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    (
+        task_id.and_then(non_blank_str),
+        parent_session_id.and_then(non_blank_str),
+    )
+}
+
 fn remote_session_task_label_from_env() -> Option<String> {
     std::env::var(RECORD_TASK_PROMPT_ENV)
         .ok()
@@ -645,12 +659,30 @@ async fn select_remote_starting_point_image(
     runtime: StartingPointRuntimeSelector,
     accepted_providers: &[&str],
 ) -> anyhow::Result<Option<RemoteStartingPointImage>> {
+    let db = crate::vm::recipe::open_starting_point_database().await?;
+    select_remote_starting_point_record_from_database(
+        &db,
+        working_dir,
+        mode,
+        runtime,
+        accepted_providers,
+    )
+    .await?
+    .as_ref()
+    .map(|record| remote_starting_point_image_from_record(record, accepted_providers))
+    .transpose()
+}
+
+pub(crate) async fn select_remote_starting_point_record_from_database(
+    db: &Database,
+    working_dir: &Path,
+    mode: StartingPointImageSelectionMode,
+    runtime: StartingPointRuntimeSelector,
+    accepted_providers: &[&str],
+) -> anyhow::Result<Option<StartingPointRecord>> {
     let Some(source) = remote_starting_point_image_source(working_dir) else {
         return Ok(None);
     };
-    let db = Database::open_default()
-        .await
-        .context("open local starting-point artifact database")?;
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
     let mut records = store.list_by_repo(&source.repo_url).await.with_context(|| {
@@ -669,9 +701,11 @@ async fn select_remote_starting_point_image(
         source.commit.as_deref(),
         source.branch.as_deref(),
     );
-    select_image_backed_layer4_record(&records, mode, &source_selector, &runtime)
-        .map(|record| remote_starting_point_image_from_record(record, accepted_providers))
-        .transpose()
+    let selected = select_image_backed_layer4_record(&records, mode, &source_selector, &runtime);
+    if let Some(record) = selected {
+        remote_starting_point_image_from_record(record, accepted_providers)?;
+    }
+    Ok(selected.cloned())
 }
 
 async fn select_exact_remote_starting_point_image(
@@ -679,19 +713,32 @@ async fn select_exact_remote_starting_point_image(
     runtime: StartingPointRuntimeSelector,
     accepted_providers: &[&str],
 ) -> anyhow::Result<RemoteStartingPointImage> {
-    let db = Database::open_default()
-        .await
-        .context("open local starting-point artifact database")?;
+    let db = crate::vm::recipe::open_starting_point_database().await?;
+    let record = select_exact_remote_starting_point_record_from_database(
+        &db,
+        id,
+        runtime,
+        accepted_providers,
+    )
+    .await?;
+    remote_starting_point_image_from_record(&record, accepted_providers)
+}
+
+pub(crate) async fn select_exact_remote_starting_point_record_from_database(
+    db: &Database,
+    id: &str,
+    runtime: StartingPointRuntimeSelector,
+    accepted_providers: &[&str],
+) -> anyhow::Result<StartingPointRecord> {
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
     let record = store.get_including_tombstoned(id).await.with_context(|| {
         format!("query starting-point image artifact '{id}' from the local artifact database")
     })?;
     validate_exact_image_backed_layer4_record(record.as_ref(), id, &runtime)?;
-    remote_starting_point_image_from_record(
-        record.as_ref().context("validated exact starting-point record disappeared")?,
-        accepted_providers,
-    )
+    let record = record.context("validated exact starting-point record disappeared")?;
+    remote_starting_point_image_from_record(&record, accepted_providers)?;
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -721,7 +768,10 @@ fn starting_point_image_selection_mode_label(
     }
 }
 
-fn supports_legacy_linux_vm_starting_points(vm_orchestrator: &str, vm_guest_os: &str) -> bool {
+pub(crate) fn supports_legacy_linux_vm_starting_points(
+    vm_orchestrator: &str,
+    vm_guest_os: &str,
+) -> bool {
     match vm_orchestrator {
         "qemu" if cfg!(target_os = "linux") => vm_guest_os != "macos",
         "tart" if cfg!(target_os = "macos") => vm_guest_os == "linux",
@@ -730,7 +780,9 @@ fn supports_legacy_linux_vm_starting_points(vm_orchestrator: &str, vm_guest_os: 
     }
 }
 
-fn legacy_linux_vm_starting_point_providers(vm_orchestrator: &str) -> &'static [&'static str] {
+pub(crate) fn legacy_linux_vm_starting_point_providers(
+    vm_orchestrator: &str,
+) -> &'static [&'static str] {
     match vm_orchestrator {
         "qemu" | "auto" if cfg!(target_os = "linux") => {
             &["qemu", "qemu-linux", "qemu-kvm", "qemu-default"]
@@ -9447,9 +9499,9 @@ impl AgentStartArgs {
             let tenant_id_env = std::env::var("AH_VM_SESSION_TENANT_ID").ok();
             let project_id_env = std::env::var("AH_VM_SESSION_PROJECT_ID").ok();
             let task_label = remote_session_task_label_from_env();
-            let parent_session_id = args.session_id.as_deref().and_then(non_blank_str);
             let task_id_env = std::env::var("AH_TASK_ID").ok();
-            let task_id = task_id_env.as_deref().and_then(non_blank_str).or(parent_session_id);
+            let (task_id, parent_session_id) =
+                vm_session_owner_ids(task_id_env.as_deref(), args.session_id.as_deref());
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
@@ -12216,6 +12268,44 @@ mod tests {
             remote_session_task_label_from_env(),
             None,
             "blank recorder task labels must not override the real execution prompt"
+        );
+    }
+
+    #[test]
+    fn vm_session_owner_ids_do_not_treat_foreground_review_session_as_task() {
+        let log = create_test_log("vm-session-owner-ids-foreground-review");
+        let _failure_log = FailureLog(log.clone());
+        let foreground_session = "7d27c42a-0974-4b2f-86f4-fe28fe65af51";
+
+        let foreground = vm_session_owner_ids(None, Some(foreground_session));
+        assert_eq!(
+            foreground,
+            (None, Some(foreground_session)),
+            "a recorder-created foreground review session must be sent only as parent_session_id; log={}",
+            log.display()
+        );
+
+        let task_backed = vm_session_owner_ids(
+            Some("  persisted-team-task  "),
+            Some("  recorder-parent-session  "),
+        );
+        assert_eq!(
+            task_backed,
+            (Some("persisted-team-task"), Some("recorder-parent-session")),
+            "an explicit AH_TASK_ID must remain a distinct, server-verified task link; log={}",
+            log.display()
+        );
+
+        let blank_task = vm_session_owner_ids(Some(" \n\t "), Some(foreground_session));
+        assert_eq!(
+            blank_task,
+            (None, Some(foreground_session)),
+            "blank task input must not claim ownership or suppress the authorized parent; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            "foreground task_id=None parent_session_id=7d27c42a-0974-4b2f-86f4-fe28fe65af51; explicit task remains separate; blank task omitted",
         );
     }
 
@@ -15159,10 +15249,44 @@ mod tests {
             .run_in_vm(proxy_config, AgentSoftware::Claude, false, None)
             .await
             .expect_err("VM path should reach starting-point resolution after proxy capture");
-        assert!(
-            format!("{error:#}").contains("missing-proxied-starting-point"),
-            "expected the production VM starting-point failure after proxy capture, got {error:#}"
-        );
+        let rendered = format!("{error:#}");
+        // What this test pins is the ORDER: `run_in_vm` must refresh the
+        // selected account and capture proxy material BEFORE it touches
+        // starting points, so the proxy never sees a stale token. The failure
+        // it observes at the starting-point step is therefore the marker, and
+        // *which* refusal that step emits is not a property of this test — it
+        // is `supports_legacy_linux_vm_starting_points`, whose runtime scope
+        // (QEMU on Linux, explicit Tart-Linux on macOS, nothing anywhere else)
+        // is pinned by
+        // `legacy_vm_starting_point_build_on_miss_is_scoped_to_linux_local_backends`.
+        // Asserting the Linux-only spelling unconditionally made this test red
+        // on every other host for a reason that had nothing to do with credential
+        // ordering, so key the expectation off the same predicate the production
+        // code branches on.
+        if super::supports_legacy_linux_vm_starting_points(&args.vm_orchestrator, &args.vm_guest_os)
+        {
+            assert!(
+                rendered.contains("missing-proxied-starting-point"),
+                "expected the production VM starting-point lookup to fail on the requested \
+                 id after proxy capture, got {rendered}"
+            );
+        } else {
+            // Off the legacy image-backed runtimes the same step must refuse an
+            // explicit `--starting-point` outright rather than silently ignoring
+            // it and booting a default image — the fail-closed half of the same
+            // contract. Assert the refusal names the requested mode AND points at
+            // the supported runtimes, so a regression that degrades this into a
+            // generic error (or a silent `Ok(None)`) still fails here.
+            assert!(
+                rendered.contains("does not support legacy image-backed starting points"),
+                "off QEMU-on-Linux / Tart-Linux-on-macOS the VM starting-point step must \
+                 refuse an explicit --starting-point, got {rendered}"
+            );
+            assert!(
+                rendered.contains("REST task-launch path"),
+                "the refusal must name the supported alternative, got {rendered}"
+            );
+        }
         events.lock().unwrap().push("starting-point");
         assert_eq!(
             *events.lock().unwrap(),

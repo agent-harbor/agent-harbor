@@ -89,7 +89,6 @@ export interface SchemaViolation {
   message: string;
 }
 
-
 /**
  * A capability the work NEEDS, in the vocabulary the executor fleet already
  * advertises (Executor-Enrollment.md §"Capability advertisement").
@@ -241,13 +240,7 @@ export interface TaskGraph {
   schemas?: Record<string, JsonSchema>;
 }
 
-export type NodeStatus =
-  | 'pending'
-  | 'running'
-  | 'succeeded'
-  | 'failed'
-  | 'skipped'
-  | 'deferred';
+export type NodeStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'deferred';
 
 export interface NodeState {
   id: string;
@@ -587,6 +580,13 @@ export class TaskOrchestrationSDK {
     );
   }
 
+  /** Read the durable lifecycle state for a spawned session. */
+  async readSession(sessionId: string, signal?: AbortSignal): Promise<TaskSessionInfo> {
+    return this.request<TaskSessionInfo>(`/sessions/${encodeURIComponent(sessionId)}`, {
+      ...(signal ? { signal } : {}),
+    });
+  }
+
   /**
    * Declare what this session produced.
    *
@@ -731,12 +731,12 @@ export class TaskOrchestrationSDK {
    * reason a barrier gets written.
    */
   parallel(nodes: readonly TaskGraphNode[], options?: { then?: TaskGraphNode }): TaskGraph {
-    const fanOut = nodes.map((node) => ({ ...node, dependsOn: node.dependsOn ?? [] }));
+    const fanOut = nodes.map(node => ({ ...node, dependsOn: node.dependsOn ?? [] }));
     const all: TaskGraphNode[] = [...fanOut];
     if (options?.then) {
       all.push({
         ...options.then,
-        dependsOn: options.then.dependsOn ?? fanOut.map((node) => node.id),
+        dependsOn: options.then.dependsOn ?? fanOut.map(node => node.id),
       });
     }
     return { nodes: all };
@@ -909,19 +909,39 @@ export class TaskOrchestrationSDK {
       }),
   };
 
-  async *subscribeEvents(sessionId: string): AsyncGenerator<unknown> {
+  async *subscribeEvents(sessionId: string, signal?: AbortSignal): AsyncGenerator<unknown> {
+    throwIfAborted(signal);
     const response = await this.rawRequest(`/sessions/${encodeURIComponent(sessionId)}/events`, {
       headers: { Accept: 'text/event-stream' },
+      ...(signal ? { signal } : {}),
     });
     if (!response.body) {
+      throwIfAborted(signal);
       return;
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let cancelPromise: Promise<void> | undefined;
+    const cancelReader = (reason?: unknown): Promise<void> => {
+      cancelPromise ??= reader.cancel(reason).then(
+        () => undefined,
+        () => undefined,
+      );
+      return cancelPromise;
+    };
+    const onAbort = () => {
+      void cancelReader(abortReason(signal));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
+      if (signal?.aborted) {
+        await cancelReader(abortReason(signal));
+        throw abortReason(signal);
+      }
       while (true) {
         const { value, done } = await reader.read();
+        throwIfAborted(signal);
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let boundary = buffer.indexOf('\n\n');
@@ -943,7 +963,7 @@ export class TaskOrchestrationSDK {
       // CANCEL, not merely release the lock.
       //
       // A consumer stops reading this stream the moment its session reports a
-      // terminal event — `waitForSession` breaks out of the `for await` — which
+      // terminal status event — `waitForSession` breaks out of the `for await` — which
       // runs this `finally`. Releasing the lock detaches the reader but leaves
       // the response body, and therefore the HTTP connection, open. Node keeps
       // an open socket as a live handle, so a loop that spawned six sessions
@@ -955,7 +975,9 @@ export class TaskOrchestrationSDK {
       // Swallowing the rejection is deliberate: a stream that already errored
       // (a daemon that went away mid-run) rejects here, and the caller's own
       // failure is the one worth reporting.
-      await reader.cancel().catch(() => {});
+      signal?.removeEventListener('abort', onAbort);
+      await cancelReader();
+      reader.releaseLock();
     }
   }
 
@@ -1142,4 +1164,14 @@ function problemDetail(detail: unknown): string | undefined {
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, '');
+}
+
+function abortReason(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  if (signal?.reason !== undefined) return new Error(String(signal.reason));
+  return new Error('Session event subscription cancelled');
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
 }

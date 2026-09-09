@@ -509,8 +509,13 @@ export async function prepareReviewRound(
 }
 
 /** Wait for every branched reviewer session to finish. */
-export async function awaitBranchedReviewers(round: PreparedReviewRound): Promise<void> {
-  await Promise.all(round.workspaces.map(workspace => waitForSession(workspace.sessionId)));
+export async function awaitBranchedReviewers(
+  round: PreparedReviewRound,
+  timeoutMs?: number,
+): Promise<void> {
+  await Promise.all(
+    round.workspaces.map(workspace => waitForSession(workspace.sessionId, timeoutMs)),
+  );
 }
 
 /**

@@ -31,7 +31,11 @@ REST-provisioned worktrees therefore use the visible
 `~/AgentHarborWorkspaces` cache by default. Deployments can override this with
 the absolute, non-hidden `AH_ANTIGRAVITY_WORKSPACE_CACHE_HOME` path. This
 override applies only to AntiGravity workspace provisioning and cleanup; other
-agents retain the configured workspace provider cache.
+agents retain the configured workspace provider cache. Explicit overrides must
+have no dot-prefixed component anywhere. For the default cache, the resolved
+home is the Agent Harbor isolation boundary, so the visibility check applies to
+the application-owned `AgentHarborWorkspaces` suffix; hidden components in the
+trusted home prefix do not make the workspace path invalid.
 
 Scenario-driven file edits use AntiGravity's native `write_to_file` tool. The
 proxy derives and confines the target to the absolute active workspace declared

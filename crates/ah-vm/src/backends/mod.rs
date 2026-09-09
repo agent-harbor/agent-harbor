@@ -34,6 +34,7 @@ pub mod docker;
 pub mod hyperv;
 pub mod lima;
 pub mod qemu_kvm;
+mod ssh_archive;
 pub mod tart;
 pub mod utm;
 pub mod wsl;

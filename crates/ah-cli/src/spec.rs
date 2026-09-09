@@ -5092,7 +5092,7 @@ fn launch_apply_agent(
         std::env::join_paths(entries).ok()
     });
 
-    let mut cmd = std::process::Command::new(&ah_bin);
+    let mut cmd = crate::agent_launchers::owned_ah_command(&ah_bin);
     cmd.args(&launch_args);
     cmd.current_dir(project_dir);
     cmd.env("AH_AGENT", agent);

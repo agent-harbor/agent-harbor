@@ -21,8 +21,8 @@
  * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M15 milestone
  */
 
-import { collectSessionEvents } from '@agent-harbor/sse-client';
 import type { ExecutionStrategy, StrategyExecutionContext, StrategyResult } from '../types.js';
+import { collectSessionEventsWithStatusFallback } from '../session-events.js';
 import { buildAgentSettingsFields, parseAcpCmd, buildExecutionModeFields } from './utils.js';
 
 // =============================================================================
@@ -127,12 +127,15 @@ export class OneOffStrategy implements ExecutionStrategy {
 
       // Wait for session to complete while collecting events
       const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-      const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-
-      // Find the final status from events
-      const statusEvents = events.filter(e => e.type === 'status');
-      const lastStatusEvent = statusEvents[statusEvents.length - 1];
-      const finalStatus = lastStatusEvent?.status ?? 'unknown';
+      const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+        eventsUrl,
+        sessionId,
+        timeoutMs: config.sessionTimeoutMs,
+        signal: context.abortSignal,
+        getSession: id => apiClient.getSession(id),
+        cancelSession: id => apiClient.cancelSession(id),
+        log,
+      });
 
       await context.setActiveSessionId(null);
 
@@ -172,7 +175,7 @@ export class OneOffStrategy implements ExecutionStrategy {
           completedMilestones: [],
         };
       } else {
-        context.setError(`Session ended with status: ${finalStatus}`);
+        await context.setError(`Session ended with status: ${finalStatus}`);
         await transitionTo('failed', `Session ${finalStatus}`);
         return {
           success: false,
@@ -183,7 +186,7 @@ export class OneOffStrategy implements ExecutionStrategy {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      context.setError(message);
+      await context.setError(message);
       log(`Error in ONE_OFF execution: ${message}`);
       await transitionTo('failed', message);
 

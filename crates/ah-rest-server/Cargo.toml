@@ -176,6 +176,9 @@ dirs = { workspace = true }
 # Windows-safe canonicalize (avoids \\?\ prefix)
 dunce = "1.0"
 
+# Durable terminal-inspection store locking
+fs2 = { workspace = true }
+
 # SSE streaming
 futures = { workspace = true }
 
@@ -241,7 +244,7 @@ ureq = { workspace = true }
 # behind and drops it. Sitting where the sorter already wants it is what lets the
 # rationale survive `prek run`.
 jsonschema = "0.29"
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 ssz = { package = "ethereum_ssz", version = "0.8" }
@@ -386,6 +389,10 @@ fuser = { workspace = true, features = ["libfuse"], optional = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
+  # `GetFileInformationByHandle` for the hard-link count in
+  # `durable_session_inspection`. The `std` spelling of that query,
+  # `MetadataExt::number_of_links`, is nightly-only (`windows_by_handle`).
+  "Win32_Storage_FileSystem",
   "Win32_System_Threading",
 ] }
 

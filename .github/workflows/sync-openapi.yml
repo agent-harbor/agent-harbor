@@ -9,7 +9,6 @@
 #
 # Prerequisites (GitHub Secrets):
 #   CI_TOKEN_PROVIDER_APP_ID / _PRIVATE_KEY - GitHub App with contents:write on agent-harbor-public
-#   CACHIX_AUTH_TOKEN       - Nix binary cache authentication
 #
 # Repository Variables:
 #   ENABLE_PUBLIC_RELEASE  - Set to 'true' to enable sync
@@ -57,10 +56,8 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Build ah binary

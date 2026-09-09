@@ -104,7 +104,10 @@ timeline:
             content: 'The brutalist direction is on disk.'
 
   # Phase 2 — screenshot-driven visual iteration. Round 1 is below the bar and
-  # carries findings; round 2, after the refinement, clears it.
+  # carries findings; round 2, after the refinement, clears it. The verdict file
+  # already exists in round 2, so the real reviewer reads that exact path before
+  # replacing it. An empty response boundary keeps Claude from executing the
+  # adjacent Read and Write as parallel calls.
   - role: review_minimalist
     userInputs:
       - relativeTime: 0
@@ -128,6 +131,20 @@ timeline:
     userInputs:
       - relativeTime: 0
         input: 'You are a visual design reviewer'
+  - role: review_minimalist
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-minimalist-review-round-2
+      args:
+        path: '${prompt_between:Write `|`}'
+      result: File read successfully
+      status: ok
+  # Claude receives the overwrite only after this Read result; the marker is
+  # explicitly inapplicable to other agents, which keep adjacent aggregation.
+  - role: review_minimalist
+    llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
   - role: review_minimalist
     agentEdits:
       files:
@@ -166,6 +183,18 @@ timeline:
     userInputs:
       - relativeTime: 0
         input: 'You are a visual design reviewer'
+  - role: review_brutalist
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-brutalist-review-round-2
+      args:
+        path: '${prompt_between:Write `|`}'
+      result: File read successfully
+      status: ok
+  - role: review_brutalist
+    llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
   - role: review_brutalist
     agentEdits:
       files:

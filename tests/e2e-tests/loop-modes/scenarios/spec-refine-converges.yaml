@@ -13,8 +13,8 @@
 # distinct perspectives rather than one twice.
 #
 # Every response here is what the mocked provider hands the REAL agent, and the
-# apply step's edits are performed by that agent's own Write tool in the run's
-# workspace.
+# apply step's edits are performed by that agent's own Read and Write tools in
+# the run's workspace.
 #
 # The two lenses are separated by a marker COMBINATION rather than by ordering:
 # roles are scanned in unspecified order, so the beta lens is named by the
@@ -293,15 +293,34 @@ timeline:
   # real one decides it from the findings, and the real agent's own Write tool
   # performs the edit.
   #
+  # Claude requires an existing file to be read in the same session before
+  # Write may replace it, so every scripted overwrite first reads the exact
+  # target. The empty response event is a causal boundary for Claude: it makes
+  # the Read result return before the next model response carries Write, without
+  # inventing assistant text. The marker explicitly applies only to Claude, so
+  # other agents preserve their established adjacent-tool transcript.
   # Each turn keeps every line the previous round left in place and adds the one
   # the round's finding asked for: the gutting floor refuses an edit that loses
-  # the document, so an apply that re-emitted a stub would fail the round
-  # exactly as a real agent's would.
+  # the document, so an apply that re-emitted a stub would fail the round exactly
+  # as a real agent's would.
   - &apply_in
     role: apply
     userInputs:
       - relativeTime: 0
         input: '# Apply Specification-Refinement Findings'
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-1
+      args:
+        path: 'specs/demo/Architecture.md'
+      result: File read successfully
+      status: ok
+  - &apply_read_complete
+    role: apply
+    llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
   - role: apply
     agentEdits:
       files:
@@ -325,6 +344,15 @@ timeline:
             content: 'Applied the accepted finding to Architecture.md.'
 
   - *apply_in
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-2
+      args:
+        path: 'specs/demo/Architecture.md'
+      result: File read successfully
+      status: ok
+  - *apply_read_complete
   - &apply_full
     role: apply
     agentEdits:
@@ -347,15 +375,51 @@ timeline:
   # here so that a campaign which DOES apply again re-states the document rather
   # than running out of script mid-edit.
   - *apply_in
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-3
+      args:
+        path: 'specs/demo/Architecture.md'
+      result: File read successfully
+      status: ok
+  - *apply_read_complete
   - *apply_full
   - *apply_done
   - *apply_in
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-4
+      args:
+        path: 'specs/demo/Architecture.md'
+      result: File read successfully
+      status: ok
+  - *apply_read_complete
   - *apply_full
   - *apply_done
   - *apply_in
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-5
+      args:
+        path: 'specs/demo/Architecture.md'
+      result: File read successfully
+      status: ok
+  - *apply_read_complete
   - *apply_full
   - *apply_done
   - *apply_in
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-6
+      args:
+        path: 'specs/demo/Architecture.md'
+      result: File read successfully
+      status: ok
+  - *apply_read_complete
   - *apply_full
   - *apply_done
 

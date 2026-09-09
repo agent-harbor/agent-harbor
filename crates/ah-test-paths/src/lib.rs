@@ -29,7 +29,13 @@
 //!
 //! Everything here therefore honors `CARGO_TARGET_DIR`, and the lookup logic
 //! lives in one place with high fan-in rather than being re-derived per test
-//! crate.
+//! crate. On Unix and macOS, the test entrypoints also set
+//! `RUSTC_WORKSPACE_WRAPPER` to a no-op script inside the active checkout.
+//! Cargo includes that path in workspace-member artifact hashes, preventing a
+//! deliberately shared target directory from returning a test binary whose
+//! compile-time paths belong to another checkout while retaining dependency
+//! artifact reuse. Native Windows keeps Cargo's default `target/` inside each
+//! checkout instead of trying to execute a Bash compiler wrapper.
 //!
 //! # Usage
 //!

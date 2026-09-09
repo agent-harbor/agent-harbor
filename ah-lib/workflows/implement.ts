@@ -48,7 +48,10 @@ implementWorkflow.addOption('--non-interactive', 'Non-interactive mode');
 implementWorkflow.addOption('--mode <mode>', 'Driver mode (opaque|transparent)');
 implementWorkflow.addOption('--remote-server <url>', 'Remote REST API server URL');
 implementWorkflow.addOption('--max-retries <n>', 'Max implement/review iterations per milestone');
-implementWorkflow.addOption('--timeout <ms>', 'Per-session timeout in milliseconds');
+implementWorkflow.addOption(
+  '--timeout <ms>',
+  'Optional per-session deadline in milliseconds (default: no deadline)',
+);
 implementWorkflow.addOption('--auto-answer <set>', 'Manager consent boundary');
 implementWorkflow.addOption('--workspace <dir>', 'Working copy the campaign runs in');
 implementWorkflow.addOption(

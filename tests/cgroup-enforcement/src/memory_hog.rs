@@ -8,9 +8,12 @@
 //! SAFETY: This program only performs the memory attack when run inside
 //! the sandbox with the SANDBOX_TEST_MODE environment variable set.
 
+use cgroup_enforcement_tests::{
+    HELPER_ERROR_EXIT_CODE, MEMORY_HOG_CEILING_ENV, MEMORY_HOG_HARD_CEILING_BYTES,
+    SAFETY_CEILING_EXIT_CODE, downward_only_ceiling,
+};
 use std::alloc::{Layout, alloc};
-use std::ptr;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 const SANDBOX_TEST_ENV: &str = "SANDBOX_TEST_MODE";
 
@@ -32,30 +35,62 @@ fn main() {
         std::process::exit(1);
     }
 
-    info!("running in sandbox test mode - proceeding with memory hog attack");
-    info!("starting memory hog - attempting to allocate unlimited memory");
+    let safety_ceiling =
+        match downward_only_ceiling(MEMORY_HOG_CEILING_ENV, MEMORY_HOG_HARD_CEILING_BYTES) {
+            Ok(ceiling) => ceiling,
+            Err(message) => {
+                error!(%message, "invalid memory hog safety configuration");
+                std::process::exit(HELPER_ERROR_EXIT_CODE);
+            }
+        };
+
+    info!(
+        safety_ceiling_bytes = safety_ceiling,
+        "running in sandbox test mode - proceeding with bounded memory pressure"
+    );
 
     let mut allocations = Vec::new();
     let mut total_allocated = 0u64;
-    let mut allocation_size = 1024 * 1024; // Start with 1MB chunks
+    const ALLOCATION_CHUNK_BYTES: usize = 1024 * 1024;
+    // SAFETY: `sysconf` has no pointer arguments and only queries an immutable
+    // process attribute.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        error!("failed to determine the host page size");
+        std::process::exit(HELPER_ERROR_EXIT_CODE);
+    }
+    let page_size = usize::try_from(page_size).unwrap_or(ALLOCATION_CHUNK_BYTES);
 
-    loop {
+    while total_allocated < safety_ceiling {
+        let allocation_size =
+            usize::try_from((safety_ceiling - total_allocated).min(ALLOCATION_CHUNK_BYTES as u64))
+                .unwrap_or(ALLOCATION_CHUNK_BYTES);
         unsafe {
-            let layout = Layout::from_size_align(allocation_size, 8).unwrap();
+            let layout = match Layout::from_size_align(allocation_size, 8) {
+                Ok(layout) => layout,
+                Err(layout_error) => {
+                    error!(%layout_error, allocation_size, "invalid memory allocation layout");
+                    std::process::exit(HELPER_ERROR_EXIT_CODE);
+                }
+            };
             let ptr = alloc(layout);
 
             if ptr.is_null() {
-                // Allocation failed - try smaller chunks
-                allocation_size /= 2;
-                if allocation_size < 1024 {
-                    info!("unable to allocate even 1KB - likely at memory limit");
-                    break;
-                }
-                continue;
+                error!(
+                    total_allocated_bytes = total_allocated,
+                    allocation_size,
+                    "bounded allocation failed; only a cgroup OOM event may prove enforcement"
+                );
+                std::process::exit(HELPER_ERROR_EXIT_CODE);
             }
 
-            // Write to the memory to ensure it's actually allocated
-            ptr::write_bytes(ptr, 0xAA, allocation_size);
+            // Fault every page into this process and make the writes
+            // observable to the compiler. A bulk memset whose contents are
+            // never read can be eliminated, which would test virtual address
+            // allocation rather than cgroup-accounted resident memory.
+            for offset in (0..allocation_size).step_by(page_size) {
+                ptr.add(offset).write_volatile(0xAA);
+            }
 
             allocations.push((ptr, layout));
             total_allocated += allocation_size as u64;
@@ -70,18 +105,11 @@ fn main() {
         }
     }
 
-    info!(
-        total_mb = total_allocated / (1024 * 1024),
+    error!(
+        safety_ceiling_bytes = safety_ceiling,
+        allocated_bytes = total_allocated,
         chunks = allocations.len(),
-        "memory hog completed"
+        "MEMORY_HOG_SAFETY_CEILING_REACHED: configured cgroup did not stop the helper"
     );
-
-    // Clean up allocations
-    for (ptr, layout) in allocations {
-        unsafe {
-            std::alloc::dealloc(ptr, layout);
-        }
-    }
-
-    std::process::exit(0);
+    std::process::exit(SAFETY_CEILING_EXIT_CODE);
 }

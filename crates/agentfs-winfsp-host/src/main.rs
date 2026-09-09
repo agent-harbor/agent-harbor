@@ -2473,7 +2473,12 @@ fn build_config_from_cli(args: &Args) -> Result<agentfs_core::FsConfig> {
     }
 
     // WinFsp-host-specific tweaks layered on top of for_workspace defaults.
-    config.case_sensitivity = agentfs_core::CaseSensitivity::InsensitivePreserving;
+    // Windows mounts are case-preserving but case-insensitive
+    // (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6).  Go
+    // through the shared helper rather than naming the variant here, so the
+    // WinFsp host and the interpose daemon cannot drift apart on what a
+    // Windows-facing mount means.
+    config.case_sensitivity = agentfs_core::config::default_case_sensitivity_for_host();
     config.memory = agentfs_core::MemoryPolicy {
         max_bytes_in_memory: Some(512 * 1024 * 1024),
         spill_directory: None,

@@ -1278,15 +1278,38 @@ fn status_string_from_task(status: &DomainToolStatus) -> &'static str {
 /// server and client agree on where to find the socket without extra
 /// configuration. On non-Unix platforms the value is still computed but
 /// callers should gate UDS usage behind `cfg(unix)`.
+/// Insert the dev-mode worktree-isolation component, so two checkouts running
+/// tests at once do not contend for one ACP access point.
+///
+/// `ah-daemon`'s `paths.rs` already does this for the daemon's own PID file and
+/// control socket, and `run-test-suite.sh` does the equivalent for the tmux
+/// socket and the temp root — but this socket was left shared on every
+/// platform. On Windows that is worse than a collision: an `IpcListener::bind`
+/// of a named pipe a live process already owns fails outright with
+/// `Access is denied`, which surfaces at the call site as
+/// "daemon exited during initialisation before signalling readiness" rather
+/// than as contention.
+///
+/// Returns the input unchanged outside dev mode, so a production install keeps
+/// the well-known path its clients connect to.
+fn with_worktree_isolation(app_dir: PathBuf) -> PathBuf {
+    match ah_domain_types::workspace::get_worktree_suffix() {
+        Some(suffix) => app_dir.join(suffix),
+        None => app_dir,
+    }
+}
+
 pub fn default_uds_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Library")
-            .join("Caches")
-            .join("io.agentharbor")
-            .join("acp.sock")
+        with_worktree_isolation(
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Library")
+                .join("Caches")
+                .join("io.agentharbor"),
+        )
+        .join("acp.sock")
     }
     #[cfg(target_os = "windows")]
     {
@@ -1295,18 +1318,22 @@ pub fn default_uds_path() -> PathBuf {
         // `AppData\Local` is absent beneath the resolved profile — the shape of
         // an isolated test home — and a literal fallback put this socket back in
         // a shared location. See `ah_core::resolve_effective_local_data_dir`.
-        ah_core::resolve_effective_local_data_dir()
-            .expect("no resolvable local application-data directory for the ACP socket")
-            .join("AgentHarbor")
-            .join("acp.sock")
+        with_worktree_isolation(
+            ah_core::resolve_effective_local_data_dir()
+                .expect("no resolvable local application-data directory for the ACP socket")
+                .join("AgentHarbor"),
+        )
+        .join("acp.sock")
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        dirs::runtime_dir()
-            .or_else(dirs::data_local_dir)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("agentharbor")
-            .join("acp.sock")
+        with_worktree_isolation(
+            dirs::runtime_dir()
+                .or_else(dirs::data_local_dir)
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join("agentharbor"),
+        )
+        .join("acp.sock")
     }
 }
 
@@ -1388,6 +1415,50 @@ mod tests {
     fn default_uds_path_uses_expected_filename() {
         let path = default_uds_path();
         assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("acp.sock"));
+    }
+
+    /// Regression: this socket was the one endpoint left UNISOLATED between
+    /// worktrees, while `ah-daemon`'s `paths.rs` isolates the daemon's own PID
+    /// file and control socket and `run-test-suite.sh` isolates the tmux socket
+    /// and temp root. Two checkouts running tests at once therefore contended
+    /// for a single ACP access point — and on Windows a named-pipe bind of a
+    /// name a live process already owns fails with `Access is denied`, which
+    /// reads as "daemon exited during initialisation" rather than contention.
+    ///
+    /// Meaningful on every platform: the assertion is that the dev-mode path
+    /// differs from the production one and carries the worktree suffix, which
+    /// the old unconditional path fails everywhere.
+    #[test]
+    fn default_uds_path_is_worktree_isolated_in_dev_mode() {
+        // `get_worktree_suffix()` reads AH_DEV_MODE, so drive it explicitly and
+        // read the expected suffix while it is still set — reading it after the
+        // reset would yield `None` and make the check vacuous.
+        let restore = std::env::var_os("AH_DEV_MODE");
+        unsafe { std::env::set_var("AH_DEV_MODE", "1") };
+        let isolated = default_uds_path();
+        let suffix = ah_domain_types::workspace::get_worktree_suffix();
+        match restore {
+            Some(value) => unsafe { std::env::set_var("AH_DEV_MODE", value) },
+            None => unsafe { std::env::remove_var("AH_DEV_MODE") },
+        }
+
+        // Only assert when this checkout actually resolves a worktree
+        // identifier; otherwise `None` is correct and the path is the
+        // production one by design.
+        if let Some(suffix) = suffix {
+            let parent = isolated
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .expect("isolated socket has a named parent directory");
+            assert_eq!(
+                parent,
+                suffix,
+                "the dev-mode ACP socket must sit under the worktree-scoped \
+                 directory so two checkouts cannot share one access point; got {}",
+                isolated.display()
+            );
+        }
     }
 
     /// Verifies that ToolCallUpdate JSON can be parsed and translated to ToolResult.

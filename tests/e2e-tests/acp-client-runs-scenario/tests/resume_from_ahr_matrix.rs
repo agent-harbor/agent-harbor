@@ -1074,11 +1074,14 @@ fn claude_resume_config_seeds_legacy_and_modern_locations() {
         resume_home.join(".claude.json"),
         config_dir.join(".claude.json"),
     ];
-    let project_key = project_dir
-        .canonicalize()
-        .expect("canonical project path")
-        .to_string_lossy()
-        .to_string();
+    // Derive the `projects` key through the SAME shared helper the seed writes
+    // with. `write_claude_onboarding_skip` documents this as the one spelling it
+    // deliberately shares, because "two independent spellings of the same path is
+    // exactly the drift that silently disables the whole seed" -- and rolling one
+    // here was that drift: `Path::canonicalize` yields `\\?\D:\...` with
+    // backslashes, whereas Claude Code keys `projects` by the non-verbatim path
+    // with POSIX separators on every platform. The lookup could only return None.
+    let project_key = ah_agents::claude::claude_project_key(&project_dir);
 
     let mut logged_configs = Vec::new();
     for config_path in config_paths {
@@ -1228,7 +1231,15 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
     // `ToolProfiles` canonicalizes the workspace root and joins components with
     // the platform-native separator, so build the expectation the same way
     // instead of hardcoding a forward slash (which would fail on Windows).
-    let expected_path = std::fs::canonicalize(&workspace)
+    //
+    // Use `dunce::canonicalize`, NOT `std::fs::canonicalize`: the production side
+    // is `ToolProfiles::canonicalize_workspace_root`, which is documented to use
+    // dunce precisely so the root never carries the `\\?\` verbatim prefix -- no
+    // Node-based agent ever emits that spelling. Building the expectation with
+    // the std call reintroduces the prefix on Windows and can only ever mismatch.
+    // Compare the sibling helpers in this file at the `dunce::canonicalize` call
+    // sites, which make the same point.
+    let expected_path = dunce::canonicalize(&workspace)
         .expect("canonicalize workspace")
         .join("src")
         .join("utils.rs")

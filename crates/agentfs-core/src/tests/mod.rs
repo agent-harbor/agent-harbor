@@ -7,6 +7,8 @@ use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};
 #[cfg(unix)]
 mod unix;
 
+mod case_sensitivity;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,
@@ -3650,7 +3652,14 @@ fn test_fd_open_windows_resolve_refuses_blacklisted_path() {
     );
 }
 
-#[cfg(windows)]
+/// An interpose-mode core shaped like a Windows sandbox session: absolute host
+/// paths under a workspace root, a HostFs backstore as the session upper.
+///
+/// Not gated to Windows: the interpose + HostFs-backstore topology is the same
+/// on every platform (`merge_backstore_dir_entries`' doc comment says as much),
+/// and `fd_open_windows_resolve` is a pure path resolver with no Windows-only
+/// syscalls, so tests built on this fixture are meaningful — and worth
+/// running — everywhere.
 fn windows_interpose_test_core(
     workspace_dir: &tempfile::TempDir,
     backstore_dir: &tempfile::TempDir,
@@ -3791,5 +3800,105 @@ fn test_interpose_rename_replaces_existing_backstore_file() {
         std::fs::read(&config_upper).unwrap(),
         b"new config",
         "destination backstore file must contain the lockfile content"
+    );
+}
+
+/// A file that exists ONLY in the physical backstore must be openable, not just
+/// enumerable.
+///
+/// Regression for the Windows `agentfs-interpose` symptom where
+/// `git fetch` produced a `.git` listing containing
+///
+/// ```text
+/// -????????? ? ?      ?        ?            ? FETCH_HEAD
+/// ```
+///
+/// — `readdir` returned the name (all-`?` because `ls` then failed to `lstat`
+/// it), while `stat`, `cat`, `git rev-parse FETCH_HEAD` and
+/// `git checkout FETCH_HEAD` all reported "No such file or directory". The file
+/// was sitting in the session upper the whole time: interpose hands the child a
+/// real kernel handle, so a create issued relative to that handle reaches the
+/// backstore without the shim ever seeing a path to register a VFS node for.
+///
+/// `merge_backstore_dir_entries` already merged such children into directory
+/// listings; path resolution did not, so the two disagreed. This pins the
+/// symmetry: whatever `readdir` shows, lookup must be able to open.
+///
+/// Fails on the pre-fix code at the very first `getattr` assertion.
+#[test]
+fn backstore_only_entry_is_resolvable_not_just_enumerable() {
+    let workspace_dir = tempfile::tempdir().expect("workspace tempdir");
+    let backstore_dir = tempfile::tempdir().expect("backstore tempdir");
+    // The directory exists in the lower layer, exactly as `.git` does after a
+    // `git init` whose later writes went through the fd-forwarding path.
+    std::fs::create_dir_all(workspace_dir.path().join("repo/.git")).unwrap();
+
+    let core = windows_interpose_test_core(&workspace_dir, &backstore_dir);
+    let pid = core.register_process(4321, 4321, 1000, 1000);
+
+    // Simulate the unhooked write: the bytes land in the session upper with no
+    // VFS node behind them.
+    let git_dir = workspace_dir.path().join("repo/.git");
+    let fetch_head = git_dir.join("FETCH_HEAD");
+    let upper_git_dir = backstore_dir.path().join("repo/.git");
+    std::fs::create_dir_all(&upper_git_dir).unwrap();
+    std::fs::write(
+        upper_git_dir.join("FETCH_HEAD"),
+        b"deadbeef\tbranch 'HEAD'\n",
+    )
+    .unwrap();
+    let expected_len = b"deadbeef\tbranch 'HEAD'\n".len() as u64;
+
+    // Enumeration has always shown it — assert that so the test cannot pass by
+    // the listing silently losing the entry instead.
+    let listed: Vec<String> = core
+        .readdir_plus(&pid, &git_dir)
+        .expect("readdir of the git dir")
+        .into_iter()
+        .map(|(entry, _)| entry.name)
+        .collect();
+    assert!(
+        listed.iter().any(|name| name == "FETCH_HEAD"),
+        "readdir must list the backstore-only entry, got {listed:?}"
+    );
+
+    // ...and now lookup must agree with it.
+    let attrs = core
+        .getattr(&pid, &fetch_head)
+        .expect("a name readdir returned must be stat-able, not ENOENT");
+    assert!(!attrs.is_dir, "the adopted entry must be a regular file");
+    assert_eq!(
+        attrs.len, expected_len,
+        "the adopted entry must report the backstore file's real size"
+    );
+
+    // Opening it must resolve to the backstore copy rather than re-copying from
+    // (or falling through to) the lower layer, which does not have the file.
+    let resolved = core
+        .fd_open_windows_resolve(4321, &fetch_head, crate::platform::O_RDONLY)
+        .expect("open of a backstore-only entry must succeed");
+    assert_eq!(
+        std::fs::read(&resolved).unwrap(),
+        b"deadbeef\tbranch 'HEAD'\n",
+        "the resolved path must be the backstore file that already holds the data"
+    );
+
+    // Deleting it must stick. Adoption keys off bytes still present in the
+    // backstore, so without honouring the branch whiteout an unlinked file
+    // would resurrect on the next lookup.
+    core.unlink(&pid, &fetch_head).expect("unlink the adopted entry");
+    assert!(
+        matches!(core.getattr(&pid, &fetch_head), Err(FsError::NotFound)),
+        "an unlinked entry must not be resurrected by backstore adoption"
+    );
+    let after_unlink: Vec<String> = core
+        .readdir_plus(&pid, &git_dir)
+        .expect("readdir after unlink")
+        .into_iter()
+        .map(|(entry, _)| entry.name)
+        .collect();
+    assert!(
+        !after_unlink.iter().any(|name| name == "FETCH_HEAD"),
+        "an unlinked entry must not be listed either, got {after_unlink:?}"
     );
 }

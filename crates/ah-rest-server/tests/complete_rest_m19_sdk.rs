@@ -13,7 +13,8 @@ use std::{
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
-    Database, PoolConfig, TaskLaunchParamsStore as DbTaskLaunchParamsStore, TenantContext,
+    Database, PoolConfig, SessionStore as DbSessionStore,
+    TaskLaunchParamsStore as DbTaskLaunchParamsStore, TenantContext,
 };
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
@@ -107,6 +108,7 @@ impl Drop for CurrentDirGuard {
 
 struct RunningServer {
     base_url: String,
+    db: Arc<Database>,
     sdk_issuer: Arc<SdkTokenIssuer>,
     session_store: Arc<dyn SessionStore>,
     handle: JoinHandle<()>,
@@ -130,6 +132,7 @@ impl RunningServer {
 
 async fn start_server(state: AppState, expose_port_env: bool) -> anyhow::Result<RunningServer> {
     let config = state.config.clone();
+    let db = Arc::clone(&state.db);
     let sdk_issuer = Arc::clone(&state.sdk_tokens);
     let session_store = Arc::clone(&state.session_store);
     let server = Server::with_state(config, state).await?;
@@ -145,6 +148,7 @@ async fn start_server(state: AppState, expose_port_env: bool) -> anyhow::Result<
 
     Ok(RunningServer {
         base_url,
+        db,
         sdk_issuer,
         session_store,
         handle,
@@ -670,6 +674,115 @@ async fn test_sdk_scope_rejects_non_sdk_endpoint() -> anyhow::Result<()> {
         server.api_url(&format!("/sessions/{task_b_session}/events")),
         &token,
         StatusCode::FORBIDDEN,
+    )
+    .await?;
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sdk_reads_reviewer_after_task_binding_race_but_denies_cross_task_reviewer()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("reviewer-task-binding-race");
+    let temp = tempfile::tempdir()?;
+    let workspace_a = create_workspace(temp.path(), "workspace-a")?;
+    let workspace_b = create_workspace(temp.path(), "workspace-b")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task_a = create_task(&server, &workspace_a, "M19 reviewer task A").await?;
+    let task_b = create_task(&server, &workspace_b, "M19 reviewer task B").await?;
+    let token_a = server.mint_sdk_token(&task_a.task_id)?;
+    let token_b = server.mint_sdk_token(&task_b.task_id)?;
+    let http = Client::new();
+
+    let reviewer_a = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task_a.task_id)),
+        &token_a,
+        Some(json!({
+            "role": "reviewer",
+            "prompt": "review task A",
+            "parentSessionIds": [task_a.session_ids.first().expect("task A root session")]
+        })),
+    )
+    .await?;
+    assert_eq!(reviewer_a.status(), StatusCode::CREATED);
+    let reviewer_a: Value = reviewer_a.json().await?;
+    let reviewer_a_id = reviewer_a["id"].as_str().expect("task A reviewer id").to_string();
+
+    let reviewer_b = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task_b.task_id)),
+        &token_b,
+        Some(json!({
+            "role": "reviewer",
+            "prompt": "review task B",
+            "parentSessionIds": [task_b.session_ids.first().expect("task B root session")]
+        })),
+    )
+    .await?;
+    assert_eq!(reviewer_b.status(), StatusCode::CREATED);
+    let reviewer_b: Value = reviewer_b.json().await?;
+    let reviewer_b_id = reviewer_b["id"].as_str().expect("task B reviewer id").to_string();
+    log.record(format!(
+        "task_a={} reviewer_a={reviewer_a_id} task_b={} reviewer_b={reviewer_b_id}",
+        task_a.task_id, task_b.task_id
+    ));
+
+    // Reproduce the durable outcome of the cache-before-database race seen by
+    // the loop-mode suite: the live cache still has the server-owned task
+    // association, but a lifecycle update has left the persisted row unbound.
+    let detached = sqlx::query("UPDATE sessions SET task_id = NULL WHERE id = ?")
+        .bind(&reviewer_a_id)
+        .execute(server.db.pool())
+        .await?;
+    assert_eq!(detached.rows_affected(), 1);
+    let tenant = TenantContext::default();
+    let durable_store = DbSessionStore::new(server.db.pool(), &tenant);
+    assert_eq!(
+        durable_store.get(&reviewer_a_id).await?.expect("durable reviewer A").task_id,
+        None,
+        "fixture must expose the missing durable task binding"
+    );
+
+    let mut reviewer_a_session = server
+        .session_store
+        .get_session(&reviewer_a_id)
+        .await?
+        .expect("cached reviewer A");
+    reviewer_a_session.session.status = SessionStatus::Completed;
+    server.session_store.update_session(&reviewer_a_id, &reviewer_a_session).await?;
+    let repaired = durable_store.get(&reviewer_a_id).await?.expect("repaired reviewer A");
+    log.record(format!(
+        "repaired_task_id={:?} repaired_status={}",
+        repaired.task_id, repaired.status
+    ));
+    assert_eq!(repaired.task_id.as_deref(), Some(task_a.task_id.as_str()));
+
+    assert_sdk_status(
+        &http,
+        Method::GET,
+        server.api_url(&format!("/sessions/{reviewer_a_id}")),
+        &token_a,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_sdk_status(
+        &http,
+        Method::GET,
+        server.api_url(&format!("/sessions/{reviewer_b_id}")),
+        &token_a,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    assert_sdk_status(
+        &http,
+        Method::GET,
+        server.api_url(&format!("/sessions/{reviewer_b_id}")),
+        &token_b,
+        StatusCode::OK,
     )
     .await?;
 

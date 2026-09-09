@@ -19,7 +19,14 @@ sandbox-core = { workspace = true }
 sandbox-fs = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+# `tracing` is used from platform-neutral code (`test_filesystem_isolation_
+# principles`) and from the macOS skip path, not only from Linux-gated code.
+# Declaring it Linux-only broke the build everywhere else with "use of
+# unresolved module or unlinked crate `tracing`".
 tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cgroup-enforcement = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

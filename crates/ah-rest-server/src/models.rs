@@ -2808,6 +2808,12 @@ impl SessionStore for DatabaseSessionStore {
         let session = &stamped;
         let tenant = self.tenant_context_for_session_record(session_id, Some(session)).await?;
         let record = Self::internal_session_to_record(session)?;
+        // `InternalSession` does not carry its task binding. The cache-side
+        // index is published before the session cache and durable row, so it is
+        // the authority during that create window. Capture it before touching
+        // the database: an executor may advance the cached session while the
+        // insert transaction is still pending.
+        let cached_task_id = self.session_task_ids.read().await.get(session_id).cloned();
 
         // Update the in-memory cache
         let previous_status = {
@@ -2821,7 +2827,14 @@ impl SessionStore for DatabaseSessionStore {
             let session_store = self.db_session_store(&tenant);
             let mut record = record;
             if let Some(existing) = session_store.get(session_id).await? {
-                record.task_id = existing.task_id;
+                // A committed non-null binding remains authoritative, including
+                // after a legitimate reassignment. A null binding can be the
+                // result of the cache-before-database race: an update observes
+                // no row, waits behind the insert, then writes a task-less
+                // projection over the inserted row. Recover that missing value
+                // from the server-owned cache index instead of permanently
+                // detaching the running session from its task.
+                record.task_id = existing.task_id.or_else(|| cached_task_id.clone());
                 record.repo_id = existing.repo_id;
                 record.workspace_id = existing.workspace_id;
                 record.agent_id = existing.agent_id;
@@ -2865,6 +2878,11 @@ impl SessionStore for DatabaseSessionStore {
                 if record.starting_point_fallback_reason.is_none() {
                     record.starting_point_fallback_reason = existing.starting_point_fallback_reason;
                 }
+            } else {
+                // `update` affects no rows in this branch, but carrying the
+                // binding closes the read-before-insert TOCTOU when the insert
+                // commits before the UPDATE obtains its connection.
+                record.task_id = cached_task_id;
             }
             session_store.update(&record).await?;
         }
@@ -4616,6 +4634,23 @@ mod tests {
                 .get(task_id)
                 .is_none_or(HashSet::is_empty),
             "a stale cache binding must not override a durable task reassignment"
+        );
+
+        let mut lifecycle_update = internal.clone();
+        lifecycle_update.session.status = SessionStatus::Completed;
+        store.update_session(&internal.session.id, &lifecycle_update).await?;
+        let binding_after_update = DbSessionStore::new(db.pool(), &tenant)
+            .get(&internal.session.id)
+            .await?
+            .expect("reassigned session remains durable")
+            .task_id;
+        log.record(format!(
+            "binding after lifecycle update: {binding_after_update:?}"
+        ))?;
+        assert_eq!(
+            binding_after_update.as_deref(),
+            Some(reassigned_task_id),
+            "a lifecycle update must prefer the non-null durable binding over the stale cache index"
         );
 
         store.delete_session(&internal.session.id).await?;

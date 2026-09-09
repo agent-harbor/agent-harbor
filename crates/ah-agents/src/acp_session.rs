@@ -3206,26 +3206,53 @@ impl AcpAgentSession {
                         .unwrap_or("")
                         .to_string();
 
-                    let executor = terminal_executor.lock().await;
-                    let killed = executor.kill(&terminal_id).await;
-                    drop(executor);
+                    // Clone the retained terminal handle under the executor lock,
+                    // then release that lock before shutdown/finalization. This
+                    // keeps output, release, and unrelated terminal operations
+                    // available while this request waits for confirmed completion.
+                    let terminal = {
+                        let executor = terminal_executor.lock().await;
+                        executor.get_terminal(&terminal_id).await
+                    };
+                    let kill_result = match terminal {
+                        Some(terminal) => terminal.kill().await,
+                        None => Err(anyhow::anyhow!("Terminal {terminal_id} does not exist")),
+                    };
 
-                    let response = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "result": {}
-                    });
+                    let response = match &kill_result {
+                        Ok(_) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {}
+                        }),
+                        Err(error) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!("terminal/kill failed: {error}")
+                            }
+                        }),
+                    };
 
                     use futures::SinkExt;
                     let mut process_guard = agent_process.lock().await;
                     if let Some(process) = process_guard.as_mut() {
                         let _ = process.stdin_writer.send(response.to_string()).await;
-                        debug!(
-                            session_id = %session_id,
-                            terminal_id = %terminal_id,
-                            killed = killed,
-                            "Sent terminal/kill response"
-                        );
+                        match kill_result {
+                            Ok(exit_status) => debug!(
+                                session_id = %session_id,
+                                terminal_id = %terminal_id,
+                                exit_code = ?exit_status.code,
+                                "Sent confirmed terminal/kill response"
+                            ),
+                            Err(error) => warn!(
+                                session_id = %session_id,
+                                terminal_id = %terminal_id,
+                                error = %error,
+                                "Sent terminal/kill error response"
+                            ),
+                        }
                     }
                     drop(process_guard);
                 }
@@ -3615,6 +3642,30 @@ mod tests {
             .unwrap_or_else(|error| panic!("open test log {}: {error}", log_path.display()));
         writeln!(log, "{}", line.as_ref())
             .unwrap_or_else(|error| panic!("write test log {}: {error}", log_path.display()));
+    }
+
+    struct AcpRegressionLog {
+        path: PathBuf,
+    }
+
+    impl AcpRegressionLog {
+        fn new(path: PathBuf) -> Self {
+            Self { path }
+        }
+    }
+
+    impl Drop for AcpRegressionLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size =
+                    std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
     }
 
     /// Verifies default session config has expected protocol version and PTY size.
@@ -5211,6 +5262,9 @@ done
     /// in the executor so a later wait/output can still read its exit status.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_kill_replies_empty_and_keeps_terminal() {
+        let log_path = unique_acp_test_log("terminal-kill-completion");
+        let _log_guard = AcpRegressionLog::new(log_path.clone());
+        append_test_log(&log_path, "phase=setup");
         let session_id = "disp-kill";
         let entry = dispatch_test_entry(session_id);
         let executor = entry.executor();
@@ -5223,6 +5277,7 @@ done
             .await
             .expect("create terminal");
 
+        let started = std::time::Instant::now();
         let line = json!({
             "jsonrpc": "2.0",
             "id": "k1",
@@ -5233,30 +5288,103 @@ done
         drive_line(session_id, &line, &entry, &executor, &agent_process).await;
 
         let reply = read_reply_json(&mut stdout).await.expect("kill reply");
+        append_test_log(
+            &log_path,
+            format!("kill_elapsed={:?} reply={reply}", started.elapsed()),
+        );
         assert_eq!(reply["id"], json!("k1"));
         assert_eq!(
             reply["result"],
             json!({}),
-            "kill result must be empty object"
+            "kill result must be empty object; log={}",
+            log_path.display()
         );
-        // Kill-but-KEEP: the terminal must remain registered.
         assert_eq!(
             executor.lock().await.active_count().await,
             1,
-            "kill must NOT release the terminal"
+            "kill must NOT release the terminal; log={}",
+            log_path.display()
+        );
+        assert!(
+            !executor.lock().await.is_running(&term_id).await,
+            "a successful kill reply must happen after completion is published; log={}",
+            log_path.display()
+        );
+        assert!(
+            executor.lock().await.get_exit_status(&term_id).await.is_some(),
+            "a successful kill reply must make final status observable; log={}",
+            log_path.display()
         );
 
-        // The child should terminate; wait until it is no longer running so the
-        // exit status is retrievable (proving output/wait still work post-kill).
-        let mut running = true;
-        for _ in 0..100 {
-            if !executor.lock().await.is_running(&term_id).await {
-                running = false;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(!running, "killed terminal's child must stop running");
+        let output_line = json!({
+            "jsonrpc": "2.0",
+            "id": "out-after-kill",
+            "method": "terminal/output",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &output_line, &entry, &executor, &agent_process).await;
+        let output_reply = read_reply_json(&mut stdout).await.expect("output-after-kill reply");
+        append_test_log(&log_path, format!("output_reply={output_reply}"));
+        assert_eq!(output_reply["id"], json!("out-after-kill"));
+        assert_eq!(output_reply["result"]["isComplete"], json!(true));
+        assert!(
+            output_reply["result"]["exitStatus"].is_object(),
+            "terminal/output must retain killed status; log={}",
+            log_path.display()
+        );
+
+        let wait_line = json!({
+            "jsonrpc": "2.0",
+            "id": "wait-after-kill",
+            "method": "terminal/wait_for_exit",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &wait_line, &entry, &executor, &agent_process).await;
+        let wait_reply = read_reply_json(&mut stdout).await.expect("wait-after-kill reply");
+        append_test_log(&log_path, format!("wait_reply={wait_reply}"));
+        assert_eq!(wait_reply["id"], json!("wait-after-kill"));
+        assert!(wait_reply["result"].get("exitCode").is_some());
+        assert!(wait_reply["result"].get("signal").is_some());
+
+        let repeated_line = json!({
+            "jsonrpc": "2.0",
+            "id": "k2",
+            "method": "terminal/kill",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(
+            session_id,
+            &repeated_line,
+            &entry,
+            &executor,
+            &agent_process,
+        )
+        .await;
+        let repeated_reply = read_reply_json(&mut stdout).await.expect("repeated kill reply");
+        append_test_log(&log_path, format!("repeated_reply={repeated_reply}"));
+        assert_eq!(repeated_reply["result"], json!({}));
+        assert_eq!(executor.lock().await.active_count().await, 1);
+
+        let missing_line = json!({
+            "jsonrpc": "2.0",
+            "id": "missing-kill",
+            "method": "terminal/kill",
+            "params": { "sessionId": session_id, "terminalId": "not-registered" }
+        })
+        .to_string();
+        drive_line(session_id, &missing_line, &entry, &executor, &agent_process).await;
+        let missing_reply = read_reply_json(&mut stdout).await.expect("missing kill error reply");
+        append_test_log(&log_path, format!("missing_reply={missing_reply}"));
+        assert_eq!(missing_reply["error"]["code"], json!(-32000));
+        assert_eq!(
+            missing_reply["error"]["message"],
+            json!("terminal/kill failed: Terminal not-registered does not exist"),
+            "unknown terminal kill must return a precise protocol error; log={}",
+            log_path.display(),
+        );
 
         executor.lock().await.release(&term_id).await;
     }

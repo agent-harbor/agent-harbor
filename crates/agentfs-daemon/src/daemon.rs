@@ -685,6 +685,10 @@ impl AgentFsDaemon {
             let (owner_uid, owner_gid) = (Self::effective_uid(), Self::effective_gid());
 
             FsConfig {
+                // Serve the host OS's own case-lookup semantics.  On
+                // Windows this is mandatory: see
+                // `agentfs_core::config::default_case_sensitivity_for_host`.
+                case_sensitivity: agentfs_core::config::default_case_sensitivity_for_host(),
                 interpose: InterposeConfig {
                     enabled: true,
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
@@ -718,6 +722,10 @@ impl AgentFsDaemon {
             // Use default FsCore configuration (overlay disabled, in-memory operations)
             // Only linkat/symlinkat operations use direct filesystem calls for e2e test visibility
             FsConfig {
+                // Serve the host OS's own case-lookup semantics.  On
+                // Windows this is mandatory: see
+                // `agentfs_core::config::default_case_sensitivity_for_host`.
+                case_sensitivity: agentfs_core::config::default_case_sensitivity_for_host(),
                 interpose: InterposeConfig {
                     enabled: true,
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
@@ -839,6 +847,10 @@ impl AgentFsDaemon {
                 lower.display()
             );
             FsConfig {
+                // Serve the host OS's own case-lookup semantics.  On
+                // Windows this is mandatory: see
+                // `agentfs_core::config::default_case_sensitivity_for_host`.
+                case_sensitivity: agentfs_core::config::default_case_sensitivity_for_host(),
                 interpose: InterposeConfig {
                     enabled: true,
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
@@ -873,6 +885,10 @@ impl AgentFsDaemon {
         } else {
             // Use default FsCore configuration with custom backstore
             FsConfig {
+                // Serve the host OS's own case-lookup semantics.  On
+                // Windows this is mandatory: see
+                // `agentfs_core::config::default_case_sensitivity_for_host`.
+                case_sensitivity: agentfs_core::config::default_case_sensitivity_for_host(),
                 interpose: InterposeConfig {
                     enabled: true,
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB

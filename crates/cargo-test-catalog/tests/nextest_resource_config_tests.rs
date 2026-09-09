@@ -45,6 +45,10 @@ const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-live";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str = "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)\n| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer)\n";
 const PRODUCTION_WEBUI_CSR_BUILD_SELECTOR: &str = "package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)";
+const PRODUCTION_LAYER4_BUDGET_TEST: &str =
+    "vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget";
+const PRODUCTION_LAYER4_BUDGET_SELECTOR: &str = "package(=ah-cli) & binary(=ah_cli) & test(=vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget)";
+const PRODUCTION_LAYER2_BUDGET_SELECTOR: &str = "package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)";
 const LOOP_MODES_SELECTOR: &str = "package(loop-modes-e2e)";
 const LOOP_MODES_DESIGN_FANOUT_SELECTOR: &str = "package(loop-modes-e2e) & test(/design_fanout/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
@@ -53,7 +57,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-migrate) & binary(migration_pg)",
-    "package(ah-rest-server) & binary(/^(hosted_boot_pg|hosted_rls_boot)$/)",
+    "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS: &[&str] = &[
     "(package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))",
@@ -98,6 +102,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-migrate",
         cargo_target_args: &["--test", "migration_pg"],
         nextest_target: "ah-migrate::migration_pg",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/draft_store_request_role_pg.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "draft_store_request_role_pg"],
+        nextest_target: "ah-rest-server::draft_store_request_role_pg",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-rest-server/tests/hosted_boot_pg.rs",
@@ -1125,6 +1135,257 @@ fn the_known_contention_flakes_are_marked_with_retries() {
              if it was dropped by accident, restore it.\nfilter was:\n{filter}"
         );
     }
+}
+
+#[test]
+fn e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let overrides = profile_overrides(&config, "default");
+    let layer4_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(PRODUCTION_LAYER4_BUDGET_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let webui_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(PRODUCTION_WEBUI_CSR_BUILD_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let layer2_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(PRODUCTION_LAYER2_BUDGET_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let design_fanout_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(LOOP_MODES_DESIGN_FANOUT_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let loop_modes_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str) == Some(LOOP_MODES_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let pgcrypto_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("test-group").and_then(toml::Value::as_str)
+                == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
+        })
+        .collect::<Vec<_>>();
+    let default_timeout = config
+        .get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|profiles| profiles.get("default"))
+        .and_then(toml::Value::as_table)
+        .and_then(|profile| profile.get("slow-timeout"));
+    let list_result = run_nextest_list_for_layer4_budget_test(&root);
+    let mut evidence = format!(
+        "selector={PRODUCTION_LAYER4_BUDGET_SELECTOR}\n\
+         layer4 selector indexes={:?}\n\
+         production WebUI selector indexes={:?}\n\
+         production Layer-2 selector indexes={:?}\n\
+         shared pgcrypto authority indexes={:?}\n\
+         design_fanout selector indexes={:?}\n\
+         loop-modes selector indexes={:?}\n\
+         profile.default.slow-timeout={default_timeout:#?}\n",
+        layer4_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        webui_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        layer2_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        pgcrypto_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        design_fanout_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        loop_modes_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+    )
+    .into_bytes();
+    match &list_result {
+        Ok(output) => {
+            evidence.extend_from_slice(
+                format!("nextest-list-status={}\n--- stdout ---\n", output.status).as_bytes(),
+            );
+            evidence.extend_from_slice(&output.stdout);
+            evidence.extend_from_slice(b"\n--- stderr ---\n");
+            evidence.extend_from_slice(&output.stderr);
+        }
+        Err(error) => {
+            evidence.extend_from_slice(format!("nextest-list-error={error}\n").as_bytes());
+        }
+    }
+    let log = write_resource_config_log(&root, "production-layer4-budget-reservation", evidence);
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        layer4_matches.len(),
+        1,
+        "profile.default must define exactly one production Layer-4 budget reservation; {context}"
+    );
+    let (layer4_index, layer4_override) = layer4_matches[0];
+    assert_eq!(
+        layer4_override.get("threads-required").and_then(toml::Value::as_str),
+        Some("num-test-threads"),
+        "the production Layer-4 Nix evaluation must reserve every nextest worker; {context}"
+    );
+    assert_eq!(
+        layer4_override.len(),
+        3,
+        "the Layer-4 reservation must contain only its exact filter, all-worker reservation, and bounded timeout; {context}"
+    );
+    let layer4_timeout = layer4_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| {
+            panic!("the Layer-4 reservation must define a bounded timeout; {context}")
+        });
+    assert_eq!(
+        layer4_timeout.len(),
+        3,
+        "the Layer-4 timeout must contain only period, termination count, and grace period; {context}"
+    );
+    assert_eq!(
+        nextest_slow_timeout_budget(layer4_timeout),
+        Some((60, 300)),
+        "the measured production evaluation needs five minutes, not an unbounded or image-build-sized window; {context}"
+    );
+    assert_eq!(
+        layer4_timeout.get("grace-period").and_then(toml::Value::as_str),
+        Some("10s"),
+        "the Layer-4 timeout must retain a bounded termination grace period; {context}"
+    );
+
+    assert_eq!(
+        webui_matches.len(),
+        1,
+        "the protected production WebUI reservation must remain unique; {context}"
+    );
+    assert_eq!(
+        webui_matches[0].0, 0,
+        "the protected production WebUI reservation must remain first; {context}"
+    );
+    assert_eq!(
+        pgcrypto_matches.len(),
+        1,
+        "the protected shared pgcrypto authority override must remain unique; {context}"
+    );
+    let pgcrypto_index = pgcrypto_matches[0].0;
+    assert!(
+        preceding_test_group_overrides(&overrides, pgcrypto_index).is_empty(),
+        "the shared pgcrypto authority must remain the first test-group override; {context}"
+    );
+
+    assert_eq!(
+        layer2_matches.len(),
+        1,
+        "the protected production Layer-2 reservation must remain unique; {context}"
+    );
+    let (layer2_index, layer2_override) = layer2_matches[0];
+    assert_eq!(
+        layer2_override.len(),
+        3,
+        "the production Layer-2 reservation must retain only its filter, all-worker reservation, and timeout; {context}"
+    );
+    assert_eq!(
+        layer2_override.get("threads-required").and_then(toml::Value::as_str),
+        Some("num-test-threads"),
+        "the production Layer-2 archive build must retain its all-worker reservation; {context}"
+    );
+    let layer2_timeout = layer2_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| {
+            panic!(
+                "the production Layer-2 archive build must retain its bounded timeout; {context}"
+            )
+        });
+    assert_eq!(
+        layer2_timeout.len(),
+        3,
+        "the production Layer-2 timeout must contain only period, termination count, and grace period; {context}"
+    );
+    assert_eq!(
+        nextest_slow_timeout_budget(layer2_timeout),
+        Some((300, 1_800)),
+        "the production Layer-2 archive build must retain its 30-minute budget; {context}"
+    );
+    assert_eq!(
+        layer2_timeout.get("grace-period").and_then(toml::Value::as_str),
+        Some("30s"),
+        "the production Layer-2 archive build must retain its 30-second termination grace; {context}"
+    );
+
+    assert_eq!(
+        design_fanout_matches.len(),
+        1,
+        "the protected design_fanout override must remain unique; {context}"
+    );
+    assert_eq!(
+        loop_modes_matches.len(),
+        1,
+        "the protected package-wide loop-modes override must remain unique; {context}"
+    );
+    assert!(
+        layer2_index > webui_matches[0].0
+            && layer2_index > pgcrypto_index
+            && layer2_index < layer4_index
+            && layer4_index < design_fanout_matches[0].0
+            && design_fanout_matches[0].0 < loop_modes_matches[0].0,
+        "the production reservations and loop-mode overrides must retain their relative first-match order; {context}"
+    );
+
+    let default_timeout = default_timeout
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("profile.default slow-timeout must be configured; {context}"));
+    assert_eq!(
+        default_timeout.len(),
+        3,
+        "profile.default slow-timeout must retain only period, termination count, and grace period; {context}"
+    );
+    assert_eq!(
+        nextest_slow_timeout_budget(default_timeout),
+        Some((30, 60)),
+        "the Layer-4-specific budget must not weaken the default timeout for any other test; {context}"
+    );
+    assert_eq!(
+        default_timeout.get("grace-period").and_then(toml::Value::as_str),
+        Some("10s"),
+        "profile.default must retain its 10-second termination grace period; {context}"
+    );
+
+    let list_output = list_result.unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to list the production Layer-4 nextest selector: {error}"),
+            &log,
+        )
+    });
+    assert!(
+        list_output.status.success(),
+        "cargo nextest list must accept the exact Layer-4 selector; {context}"
+    );
+    let listed_tests = String::from_utf8_lossy(&list_output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed_tests,
+        [format!("ah-cli {PRODUCTION_LAYER4_BUDGET_TEST}")],
+        "the exact Layer-4 selector must match only its intended production test; {context}"
+    );
 }
 
 #[test]
@@ -6711,6 +6972,27 @@ fn write_pgcrypto_nextest_resolution_log(
         ),
         evidence,
     )
+}
+
+fn run_nextest_list_for_layer4_budget_test(root: &Path) -> io::Result<Output> {
+    Command::new("cargo")
+        .current_dir(root)
+        .args([
+            "nextest",
+            "list",
+            "--cargo-quiet",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(root.join("Cargo.toml"))
+        .args([
+            "-p",
+            "ah-cli",
+            "--lib",
+            "-E",
+            PRODUCTION_LAYER4_BUDGET_SELECTOR,
+        ])
+        .output()
 }
 
 fn run_nextest_test_group_semantics_check(

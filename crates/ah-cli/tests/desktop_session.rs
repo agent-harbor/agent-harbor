@@ -1958,12 +1958,9 @@ fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices(
         "clear payload changed; {}",
         env.failure_context()
     );
-    let sway_calls = fs::read_to_string(&sway_log).expect("read swaymsg log");
-    let expected_preflight = format!("args=-s {} -t get_seats", sway_socket.display());
-    assert_eq!(
-        sway_calls.lines().collect::<Vec<_>>(),
-        [expected_preflight.as_str(), expected_preflight.as_str()],
-        "each semantic action must preflight without injecting pointer input; {}",
+    assert!(
+        !sway_log.exists(),
+        "editable AT-SPI actions must not require an unrelated compositor input preflight; {}",
         env.failure_context()
     );
 
@@ -1979,20 +1976,32 @@ fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices(
 
 #[test]
 #[cfg(target_os = "linux")]
-fn e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session() {
-    let env = TestEnv::new("e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session");
-    let (endpoint, server) = spawn_actions_failing_webdriver_server();
+fn e2e_desktop_click_uses_virtual_pointer_for_managed_session() {
+    let env = TestEnv::new("e2e_desktop_click_uses_virtual_pointer_for_managed_session");
+    let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let sway_log = env._tmp.path().join("swaymsg.log");
+    let wlrctl_log = env._tmp.path().join("wlrctl.log");
     write_executable(
         &fake_bin.join("swaymsg"),
-        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"identifier\":\"fake-keyboard\"}]}]\\n' ;;\nesac\n",
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_outputs '*) printf '[{\"name\":\"HEADLESS-1\",\"active\":true,\"rect\":{\"x\":0,\"y\":0,\"width\":1920,\"height\":1080}}]\\n' ;;\nesac\n",
+    );
+    write_executable(
+        &fake_bin.join("wlrctl"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\nxdg=%s\\nwayland=%s\\ndisplay=%s\\n' \"$*\" \"${XDG_RUNTIME_DIR-unset}\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" >> \"$FAKE_WLRCTL_LOG\"\n",
     );
 
-    let (session_id, mut session_host) = env.register_real_desktop_session("sway-click", &endpoint);
+    let (session_id, mut session_host) = env.register_real_desktop_session("sway-click", endpoint);
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
+    let display_handle = env.runtime_dir.join("wayland-pointer-test");
+    let metadata_dir = env.write_desktop_metadata(
+        &session_id,
+        endpoint,
+        &display_handle.display().to_string(),
+        "unix:path=/tmp/fake-at-spi",
+    );
 
     let path = format!(
         "{}:{}",
@@ -2012,11 +2021,14 @@ fn e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session() {
         ])
         .env("PATH", &path)
         .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("FAKE_WLRCTL_LOG", &wlrctl_log)
+        .env("DISPLAY", ":99")
         .output()
         .expect("run desktop click");
     env.log_output(
-        "desktop-click-sway-fallback",
+        "desktop-click-virtual-pointer",
         &["desktop", "click", "--json", "--session", &session_id],
         &output,
     );
@@ -2031,24 +2043,15 @@ fn e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session() {
     });
     assert_eq!(report["success"], true);
 
-    let requests = server.join().expect("join fake WebDriver").unwrap_or_else(|error| {
-        panic!(
-            "fake WebDriver failed: {error}; log={}",
-            env.log_path.display()
-        )
-    });
-    assert_eq!(
-        request_routes(&requests),
-        [
-            "GET /status",
-            "POST /session",
-            "POST /session/actions-1/actions",
-            "DELETE /session/actions-1",
-        ],
-        "desktop click should complete the Appium action attempt before sway fallback; log={}",
-        env.log_path.display()
+    assert_managed_pointer_call(
+        &env,
+        &sway_log,
+        &wlrctl_log,
+        &sway_socket,
+        &env.runtime_dir,
+        "wayland-pointer-test",
+        "pointer click-at 12 34 1920 1080 left 1",
     );
-    assert_sway_left_click(&env, &sway_log, &sway_socket, 12, 34);
 
     let _ = env
         .real_desktop_command()
@@ -2062,21 +2065,151 @@ fn e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn e2e_desktop_click_falls_back_promptly_when_appium_status_stalls() {
-    let env = TestEnv::new("e2e_desktop_click_falls_back_promptly_when_appium_status_stalls");
-    let (endpoint, server) = spawn_status_stalling_webdriver_server();
+fn e2e_desktop_element_click_uses_geometry_then_virtual_pointer() {
+    let env = TestEnv::new("e2e_desktop_element_click_uses_geometry_then_virtual_pointer");
+    let element_path = "/desktop_frame/application/frame/panel/panel/button[0]";
+    let expected_xpath = "/desktop_frame/application/frame/panel/panel/button[1]".to_string();
+    let (endpoint, server) = spawn_element_action_webdriver_server(expected_xpath, ["rect"]);
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let sway_log = env._tmp.path().join("swaymsg.log");
+    let wlrctl_log = env._tmp.path().join("wlrctl.log");
     write_executable(
         &fake_bin.join("swaymsg"),
-        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"identifier\":\"fake-keyboard\"}]}]\\n' ;;\nesac\n",
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_outputs '*) printf '[{\"name\":\"HEADLESS-1\",\"active\":true,\"rect\":{\"x\":50,\"y\":30,\"width\":1920,\"height\":1080}}]\\n' ;;\n  *' -t get_tree '*) printf '{\"nodes\":[{\"pid\":4242,\"name\":\"Fixture Window\",\"visible\":true,\"rect\":{\"x\":170,\"y\":110,\"width\":800,\"height\":600},\"window_rect\":{\"x\":3,\"y\":20,\"width\":794,\"height\":577},\"nodes\":[],\"floating_nodes\":[]}],\"floating_nodes\":[]}\\n' ;;\nesac\n",
+    );
+    write_executable(
+        &fake_bin.join("wlrctl"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\nxdg=%s\\nwayland=%s\\ndisplay=%s\\n' \"$*\" \"${XDG_RUNTIME_DIR-unset}\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" >> \"$FAKE_WLRCTL_LOG\"\n",
     );
 
     let (session_id, mut session_host) =
-        env.register_real_desktop_session("sway-click-stalled-appium", &endpoint);
+        env.register_real_desktop_session("element-pointer", &endpoint);
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
+    let display_handle = env.runtime_dir.join("wayland-element-pointer");
+    let metadata_dir = env.write_desktop_metadata(
+        &session_id,
+        &endpoint,
+        &display_handle.display().to_string(),
+        "unix:path=/tmp/fake-at-spi",
+    );
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "action",
+            "--json",
+            "--session",
+            &session_id,
+            element_path,
+            "click",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("FAKE_WLRCTL_LOG", &wlrctl_log)
+        .env("DISPLAY", ":99")
+        .output()
+        .expect("run desktop element click");
+    env.log_output(
+        "desktop-element-click-virtual-pointer",
+        &["desktop", "action", "--json", "--session", &session_id],
+        &output,
+    );
+    env.assert_success("desktop element click virtual pointer", &output);
+    let report: Value = serde_json::from_slice(&output.stdout).expect("element click JSON");
+    assert_eq!(
+        report["success"],
+        true,
+        "report={report}; {}",
+        env.failure_context()
+    );
+
+    let requests = server.join().expect("join fake WebDriver").unwrap_or_else(|error| {
+        panic!("fake WebDriver failed: {error}; {}", env.failure_context())
+    });
+    assert_eq!(
+        request_routes(&requests),
+        [
+            "GET /status",
+            "POST /session",
+            "POST /session/actions-1/element",
+            "GET /session/actions-1/element/-org-a11y-atspi-accessible-266/rect",
+            "DELETE /session/actions-1",
+        ],
+        "managed element click must use WebDriver only for geometry; {}",
+        env.failure_context()
+    );
+    let sway_calls = fs::read_to_string(&sway_log).expect("read sway log");
+    assert_eq!(
+        sway_calls.lines().collect::<Vec<_>>(),
+        [
+            format!("args=-s {} -t get_outputs", sway_socket.display()),
+            format!("args=-s {} -t get_tree", sway_socket.display()),
+        ],
+        "managed semantic click must resolve pointer output and target window origin; {}",
+        env.failure_context()
+    );
+    let wlrctl_calls = fs::read_to_string(&wlrctl_log).expect("read wlrctl log");
+    let expected_runtime = format!("xdg={}", env.runtime_dir.display());
+    assert_eq!(
+        wlrctl_calls.lines().collect::<Vec<_>>(),
+        [
+            "args=pointer click-at 194 319 1920 1080 left 1",
+            expected_runtime.as_str(),
+            "wayland=wayland-element-pointer",
+            "display=unset",
+        ],
+        "window-relative element center must include the compositor window origin and remove the output origin; {}",
+        env.failure_context()
+    );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_click_propagates_virtual_pointer_failure() {
+    let env = TestEnv::new("e2e_desktop_click_propagates_virtual_pointer_failure");
+    let endpoint = "http://127.0.0.1:9";
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let sway_log = env._tmp.path().join("swaymsg.log");
+    let wlrctl_log = env._tmp.path().join("wlrctl.log");
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_outputs '*) printf '[{\"name\":\"HEADLESS-1\",\"active\":true,\"rect\":{\"x\":0,\"y\":0,\"width\":1920,\"height\":1080}}]\\n' ;;\nesac\n",
+    );
+    write_executable(
+        &fake_bin.join("wlrctl"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\nxdg=%s\\nwayland=%s\\ndisplay=%s\\n' \"$*\" \"${XDG_RUNTIME_DIR-unset}\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" >> \"$FAKE_WLRCTL_LOG\"\nprintf 'virtual pointer protocol rejected input\\n' >&2\nexit 23\n",
+    );
+
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("sway-click-stalled-appium", endpoint);
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
+    fs::write(&sway_socket, "").expect("fake sway socket marker");
+    let display_handle = env.runtime_dir.join("wayland-pointer-failure");
+    let metadata_dir = env.write_desktop_metadata(
+        &session_id,
+        endpoint,
+        &display_handle.display().to_string(),
+        "unix:path=/tmp/fake-at-spi",
+    );
 
     let path = format!(
         "{}:{}",
@@ -2096,7 +2229,9 @@ fn e2e_desktop_click_falls_back_promptly_when_appium_status_stalls() {
         ])
         .env("PATH", &path)
         .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("FAKE_WLRCTL_LOG", &wlrctl_log)
         .output()
         .expect("run desktop click with stalled Appium");
     env.log_output(
@@ -2104,7 +2239,11 @@ fn e2e_desktop_click_falls_back_promptly_when_appium_status_stalls() {
         &["desktop", "click", "--json", "--session", &session_id],
         &output,
     );
-    env.assert_success("desktop click stalled Appium fallback", &output);
+    assert!(
+        !output.status.success(),
+        "wlrctl failure must propagate as a non-zero CLI status; {}",
+        env.failure_context()
+    );
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(
@@ -2113,25 +2252,24 @@ fn e2e_desktop_click_falls_back_promptly_when_appium_status_stalls() {
             String::from_utf8_lossy(&output.stdout)
         )
     });
-    assert_eq!(report["success"], true);
-    let observation = server.join().expect("join stalled fake WebDriver").unwrap_or_else(|error| {
-        panic!(
-            "stalled fake WebDriver failed: {error}; log={}",
-            env.log_path.display()
-        )
-    });
-    assert_eq!(
-        request_routes(&observation.requests),
-        ["GET /status"],
-        "click should probe Appium once before falling back; log={}",
-        env.log_path.display()
-    );
+    assert_eq!(report["success"], false);
+    assert_eq!(report["error"]["source"], "wlrctl");
     assert!(
-        observation.peer_disconnected,
-        "the bounded Appium attempt should cancel the stalled HTTP request; log={}",
-        env.log_path.display()
+        report["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("virtual pointer protocol rejected input")),
+        "JSON diagnostics must preserve injector stderr; report={report}; {}",
+        env.failure_context()
     );
-    assert_sway_left_click(&env, &sway_log, &sway_socket, 56, 78);
+    assert_managed_pointer_call(
+        &env,
+        &sway_log,
+        &wlrctl_log,
+        &sway_socket,
+        &env.runtime_dir,
+        "wayland-pointer-failure",
+        "pointer click-at 56 78 1920 1080 left 1",
+    );
 
     let _ = env
         .real_desktop_command()
@@ -2145,21 +2283,123 @@ fn e2e_desktop_click_falls_back_promptly_when_appium_status_stalls() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn e2e_desktop_click_does_not_drop_modifiers_during_sway_fallback() {
-    let env = TestEnv::new("e2e_desktop_click_does_not_drop_modifiers_during_sway_fallback");
-    let (endpoint, server) = spawn_actions_failing_webdriver_server();
+fn e2e_desktop_click_bounds_virtual_pointer_timeout() {
+    let env = TestEnv::new("e2e_desktop_click_bounds_virtual_pointer_timeout");
+    let endpoint = "http://127.0.0.1:9";
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let sway_log = env._tmp.path().join("swaymsg.log");
     write_executable(
         &fake_bin.join("swaymsg"),
-        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"identifier\":\"fake-keyboard\"}]}]\\n' ;;\nesac\n",
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_outputs '*) printf '[{\"name\":\"HEADLESS-1\",\"active\":true,\"rect\":{\"x\":0,\"y\":0,\"width\":1920,\"height\":1080}}]\\n' ;;\nesac\n",
+    );
+    write_executable(
+        &fake_bin.join("wlrctl"),
+        "#!/bin/sh\nset -eu\nprintf 'virtual pointer stopped responding\\n' >&2\nexec sleep 60\n",
     );
 
     let (session_id, mut session_host) =
-        env.register_real_desktop_session("sway-click-modifiers", &endpoint);
+        env.register_real_desktop_session("sway-click-timeout", endpoint);
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
+    let display_handle = env.runtime_dir.join("wayland-pointer-timeout");
+    let metadata_dir = env.write_desktop_metadata(
+        &session_id,
+        endpoint,
+        &display_handle.display().to_string(),
+        "unix:path=/tmp/fake-at-spi",
+    );
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+
+    let started = Instant::now();
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "click",
+            "--json",
+            "--session",
+            &session_id,
+            "56",
+            "78",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .output()
+        .expect("run desktop click with stalled virtual pointer");
+    let elapsed = started.elapsed();
+    env.log_output(
+        "desktop-click-virtual-pointer-timeout",
+        &["desktop", "click", "--json", "--session", &session_id],
+        &output,
+    );
+    assert!(
+        !output.status.success(),
+        "a timed-out virtual pointer must return a non-zero CLI status; {}",
+        env.failure_context()
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "virtual pointer timeout was not bounded; elapsed={elapsed:?}; {}",
+        env.failure_context()
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("pointer timeout JSON");
+    assert_eq!(report["success"], false);
+    assert_eq!(report["error"]["source"], "wlrctl");
+    assert!(
+        report["error"]["message"].as_str().is_some_and(|message| {
+            message.contains("timed out after 2s")
+                && message.contains("virtual pointer stopped responding")
+        }),
+        "timeout report must retain bounded-wait and stderr diagnostics; report={report}; {}",
+        env.failure_context()
+    );
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_click_preserves_modifiers_with_virtual_pointer() {
+    let env = TestEnv::new("e2e_desktop_click_preserves_modifiers_with_virtual_pointer");
+    let endpoint = "http://127.0.0.1:9";
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let sway_log = env._tmp.path().join("swaymsg.log");
+    let wlrctl_log = env._tmp.path().join("wlrctl.log");
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_outputs '*) printf '[{\"name\":\"HEADLESS-1\",\"active\":true,\"rect\":{\"x\":0,\"y\":0,\"width\":1920,\"height\":1080}}]\\n' ;;\nesac\n",
+    );
+    write_executable(
+        &fake_bin.join("wlrctl"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\nxdg=%s\\nwayland=%s\\ndisplay=%s\\n' \"$*\" \"${XDG_RUNTIME_DIR-unset}\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" >> \"$FAKE_WLRCTL_LOG\"\n",
+    );
+
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("sway-click-modifiers", endpoint);
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
+    fs::write(&sway_socket, "").expect("fake sway socket marker");
+    let display_handle = env.runtime_dir.join("wayland-pointer-modifiers");
+    let metadata_dir = env.write_desktop_metadata(
+        &session_id,
+        endpoint,
+        &display_handle.display().to_string(),
+        "unix:path=/tmp/fake-at-spi",
+    );
 
     let path = format!(
         "{}:{}",
@@ -2181,7 +2421,9 @@ fn e2e_desktop_click_does_not_drop_modifiers_during_sway_fallback() {
         ])
         .env("PATH", &path)
         .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("FAKE_WLRCTL_LOG", &wlrctl_log)
         .output()
         .expect("run desktop click with modifiers");
     env.log_output(
@@ -2189,7 +2431,7 @@ fn e2e_desktop_click_does_not_drop_modifiers_during_sway_fallback() {
         &["desktop", "click", "--json", "--session", &session_id],
         &output,
     );
-    env.assert_success("desktop click modifier error report", &output);
+    env.assert_success("desktop click with virtual modifiers", &output);
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(
@@ -2198,27 +2440,16 @@ fn e2e_desktop_click_does_not_drop_modifiers_during_sway_fallback() {
             String::from_utf8_lossy(&output.stdout)
         )
     });
-    assert_eq!(report["success"], false);
-    assert_eq!(report["error"]["source"], "appium");
-
-    let requests = server.join().expect("join fake WebDriver").unwrap_or_else(|error| {
-        panic!(
-            "fake WebDriver failed: {error}; log={}",
-            env.log_path.display()
-        )
-    });
-    assert_eq!(
-        request_routes(&requests),
-        [
-            "GET /status",
-            "POST /session",
-            "POST /session/actions-1/actions",
-            "DELETE /session/actions-1",
-        ],
-        "modified click should still attempt Appium; log={}",
-        env.log_path.display()
+    assert_eq!(report["success"], true);
+    assert_managed_pointer_call(
+        &env,
+        &sway_log,
+        &wlrctl_log,
+        &sway_socket,
+        &env.runtime_dir,
+        "wayland-pointer-modifiers",
+        "pointer click-at 12 34 1920 1080 left 1 CTRL",
     );
-    assert_sway_preflight_only(&env, &sway_log, &sway_socket);
 
     let _ = env
         .real_desktop_command()
@@ -2232,29 +2463,12 @@ fn e2e_desktop_click_does_not_drop_modifiers_during_sway_fallback() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn e2e_desktop_click_does_not_fall_back_after_success_when_appium_cleanup_stalls() {
-    let env = TestEnv::new(
-        "e2e_desktop_click_does_not_fall_back_after_success_when_appium_cleanup_stalls",
-    );
+fn e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded() {
+    let env = TestEnv::new("e2e_desktop_click_keeps_non_managed_appium_cleanup_bounded");
     let (endpoint, server) = spawn_cleanup_stalling_webdriver_server();
-    let fake_bin = env._tmp.path().join("fake-bin");
-    fs::create_dir_all(&fake_bin).expect("fake bin dir");
-    let sway_log = env._tmp.path().join("swaymsg.log");
-    write_executable(
-        &fake_bin.join("swaymsg"),
-        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"identifier\":\"fake-keyboard\"}]}]\\n' ;;\nesac\n",
-    );
 
     let (session_id, mut session_host) =
-        env.register_real_desktop_session("sway-click-cleanup-stall", &endpoint);
-    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
-    fs::write(&sway_socket, "").expect("fake sway socket marker");
-
-    let path = format!(
-        "{}:{}",
-        fake_bin.display(),
-        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
-    );
+        env.register_real_desktop_session("appium-click-cleanup-stall", &endpoint);
     let output = env
         .real_desktop_command()
         .args([
@@ -2266,9 +2480,6 @@ fn e2e_desktop_click_does_not_fall_back_after_success_when_appium_cleanup_stalls
             "90",
             "91",
         ])
-        .env("PATH", &path)
-        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
-        .env("FAKE_SWAYMSG_LOG", &sway_log)
         .output()
         .expect("run desktop click with stalled Appium cleanup");
     env.log_output(
@@ -2309,8 +2520,6 @@ fn e2e_desktop_click_does_not_fall_back_after_success_when_appium_cleanup_stalls
         "bounded cleanup should cancel the stalled DELETE request; log={}",
         env.log_path.display()
     );
-    assert_sway_preflight_only(&env, &sway_log, &sway_socket);
-
     let _ = env
         .real_desktop_command()
         .args(["desktop", "session", "kill", &session_id])
@@ -2323,58 +2532,171 @@ fn e2e_desktop_click_does_not_fall_back_after_success_when_appium_cleanup_stalls
 
 #[test]
 #[cfg(target_os = "linux")]
-fn e2e_desktop_click_accepts_headless_sway_seat() {
-    let env = TestEnv::new("e2e_desktop_click_accepts_headless_sway_seat");
+fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
+    let env = TestEnv::new("e2e_desktop_scroll_and_drag_use_virtual_pointer");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let sway_log = env._tmp.path().join("swaymsg.log");
+    let wlrctl_log = env._tmp.path().join("wlrctl.log");
     write_executable(
         &fake_bin.join("swaymsg"),
-        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":0,\"devices\":[]}]\\n' ;;\nesac\n",
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_outputs '*) printf '[{\"name\":\"HEADLESS-1\",\"active\":true,\"rect\":{\"x\":0,\"y\":0,\"width\":1920,\"height\":1080}}]\\n' ;;\nesac\n",
+    );
+    write_executable(
+        &fake_bin.join("wlrctl"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\nxdg=%s\\nwayland=%s\\ndisplay=%s\\n' \"$*\" \"${XDG_RUNTIME_DIR-unset}\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" >> \"$FAKE_WLRCTL_LOG\"\n",
     );
 
     let (session_id, mut session_host) =
-        env.register_real_desktop_session("sway-no-input", "http://127.0.0.1:9");
+        env.register_real_desktop_session("sway-pointer-operations", "http://127.0.0.1:9");
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
+    let display_handle = env.runtime_dir.join("wayland-pointer-operations");
+    let metadata_dir = env.write_desktop_metadata(
+        &session_id,
+        "http://127.0.0.1:9",
+        &display_handle.display().to_string(),
+        "unix:path=/tmp/fake-at-spi",
+    );
 
     let path = format!(
         "{}:{}",
         fake_bin.display(),
         std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
     );
-    let output = env
+    let invalid_scroll_output = env
         .real_desktop_command()
         .args([
             "desktop",
-            "click",
+            "scroll",
             "--json",
             "--session",
             &session_id,
-            "12",
-            "34",
+            "--x",
+            "960",
+            "--y",
+            "350",
+            "--direction",
+            "up",
+            "--amount=-9223372036854775808",
         ])
         .env("PATH", &path)
         .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
         .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("FAKE_WLRCTL_LOG", &wlrctl_log)
         .output()
-        .expect("run desktop click");
+        .expect("run desktop scroll with unrepresentable reversed amount");
     env.log_output(
-        "desktop-click-headless-seat",
-        &["desktop", "click", "--json", "--session", &session_id],
-        &output,
+        "desktop-scroll-rejects-overflow",
+        &["desktop", "scroll", "--json", "--session", &session_id],
+        &invalid_scroll_output,
     );
-    env.assert_success("desktop click headless seat", &output);
+    assert!(
+        !invalid_scroll_output.status.success(),
+        "an amount that overflows direction reversal must fail; {}",
+        env.failure_context()
+    );
+    let invalid_stderr = String::from_utf8_lossy(&invalid_scroll_output.stderr);
+    assert!(
+        invalid_stderr.contains("cannot be safely reversed")
+            && !invalid_stderr.contains("panicked"),
+        "overflow must be rejected as an ordinary input error; stderr={invalid_stderr}; {}",
+        env.failure_context()
+    );
+    assert!(
+        !sway_log.exists() && !wlrctl_log.exists(),
+        "invalid scroll input must be rejected before compositor discovery or injection; {}",
+        env.failure_context()
+    );
 
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+    let scroll_output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "scroll",
+            "--json",
+            "--session",
+            &session_id,
+            "--x",
+            "960",
+            "--y",
+            "350",
+            "--direction",
+            "down",
+            "--amount",
+            "120",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("FAKE_WLRCTL_LOG", &wlrctl_log)
+        .output()
+        .expect("run desktop scroll");
+    env.log_output(
+        "desktop-scroll-virtual-pointer",
+        &["desktop", "scroll", "--json", "--session", &session_id],
+        &scroll_output,
+    );
+    env.assert_success("desktop scroll virtual pointer", &scroll_output);
+
+    let scroll_report: Value =
+        serde_json::from_slice(&scroll_output.stdout).unwrap_or_else(|err| {
+            panic!(
+                "scroll output should be JSON ({err}); log={}\nstdout:\n{}",
+                env.log_path.display(),
+                String::from_utf8_lossy(&scroll_output.stdout)
+            )
+        });
+    assert_eq!(scroll_report["success"], true);
+
+    let drag_output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "drag",
+            "--json",
+            "--session",
+            &session_id,
+            "--from",
+            "960,472",
+            "--to",
+            "1400,472",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("FAKE_WLRCTL_LOG", &wlrctl_log)
+        .output()
+        .expect("run desktop drag");
+    env.log_output(
+        "desktop-drag-virtual-pointer",
+        &["desktop", "drag", "--json", "--session", &session_id],
+        &drag_output,
+    );
+    env.assert_success("desktop drag virtual pointer", &drag_output);
+    let drag_report: Value = serde_json::from_slice(&drag_output.stdout).unwrap_or_else(|err| {
         panic!(
-            "click output should be JSON ({err}); log={}\nstdout:\n{}",
+            "drag output should be JSON ({err}); log={}\nstdout:\n{}",
             env.log_path.display(),
-            String::from_utf8_lossy(&output.stdout)
+            String::from_utf8_lossy(&drag_output.stdout)
         )
     });
-    assert_eq!(report["success"], true);
-    assert_sway_left_click(&env, &sway_log, &sway_socket, 12, 34);
+    assert_eq!(drag_report["success"], true);
+    assert_managed_pointer_calls(
+        &env,
+        &sway_log,
+        &wlrctl_log,
+        &sway_socket,
+        &env.runtime_dir,
+        "wayland-pointer-operations",
+        &[
+            "pointer scroll-at 960 350 1920 1080 120 0",
+            "pointer drag 960 472 1400 472 1920 1080",
+        ],
+    );
 
     let _ = env
         .real_desktop_command()
@@ -2388,8 +2710,8 @@ fn e2e_desktop_click_accepts_headless_sway_seat() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment() {
-    let env = TestEnv::new("e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment");
+fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
+    let env = TestEnv::new("e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let wtype_log = env._tmp.path().join("wtype.log");
@@ -2403,7 +2725,7 @@ fn e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment() {
         "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":0,\"devices\":[]}]\\n' ;;\nesac\n",
     );
 
-    let (key_endpoint, key_server) = spawn_actions_failing_webdriver_server_for_attempts(2);
+    let key_endpoint = "http://127.0.0.1:9".to_string();
     let (session_id, mut session_host) =
         env.register_real_desktop_session("wtype-input", &key_endpoint);
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
@@ -2460,11 +2782,11 @@ fn e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment() {
         .output()
         .expect("run desktop key");
     env.log_output(
-        "desktop-key-wtype-fallback",
+        "desktop-key-wtype-managed",
         &["desktop", "key", "--json", "--session", &session_id],
         &key_output,
     );
-    env.assert_success("desktop key wtype fallback", &key_output);
+    env.assert_success("desktop key wtype managed", &key_output);
     let key_report: Value = serde_json::from_slice(&key_output.stdout).unwrap_or_else(|err| {
         panic!(
             "key output should be JSON ({err}); log={}\nstdout:\n{}",
@@ -2495,11 +2817,11 @@ fn e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment() {
         .output()
         .expect("run desktop type");
     env.log_output(
-        "desktop-type-wtype-fallback",
+        "desktop-type-wtype-managed",
         &["desktop", "type", "--json", "--session", &session_id],
         &type_output,
     );
-    env.assert_success("desktop type wtype fallback", &type_output);
+    env.assert_success("desktop type wtype managed", &type_output);
     let type_report: Value = serde_json::from_slice(&type_output.stdout).unwrap_or_else(|err| {
         panic!(
             "type output should be JSON ({err}); log={}\nstdout:\n{}",
@@ -2508,29 +2830,14 @@ fn e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment() {
         )
     });
     assert_eq!(type_report["success"], true);
-    let key_requests = key_server
-        .join()
-        .expect("join fake key/type WebDriver")
-        .expect("key/type server ok");
-    assert_eq!(
-        key_requests
-            .iter()
-            .filter(
-                |request| request.method == "POST" && request.path == "/session/actions-1/actions"
-            )
-            .count(),
-        2,
-        "desktop key and type should both try Appium actions before wtype fallback: {key_requests:#?}"
-    );
-
     let wtype_calls = fs::read_to_string(&wtype_log).expect("wtype log");
     assert!(
         wtype_calls.contains("args=-M ctrl -k s -m ctrl"),
-        "key fallback should translate ctrl+s for wtype; log={wtype_calls}"
+        "managed key should translate ctrl+s for wtype; log={wtype_calls}"
     );
     assert!(
         wtype_calls.contains("args=-- hello webui"),
-        "type fallback should pass text after --; log={wtype_calls}"
+        "managed type should pass text after --; log={wtype_calls}"
     );
     assert!(
         wtype_calls.matches("wayland=wayland-wtype-test").count() >= 2,
@@ -2548,6 +2855,112 @@ fn e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment() {
     assert!(
         sway_calls.contains("-t get_seats"),
         "key/type should verify managed sway input before reporting success; log={sway_calls}"
+    );
+
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\nprintf '[]\\n'\n",
+    );
+    let unavailable_output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "key",
+            "--json",
+            "--session",
+            &session_id,
+            "Return",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_WTYPE_LOG", &wtype_log)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .output()
+        .expect("run managed key without seat0");
+    env.log_output(
+        "desktop-key-managed-preflight-failure",
+        &["desktop", "key", "--json", "--session", &session_id],
+        &unavailable_output,
+    );
+    assert!(
+        !unavailable_output.status.success(),
+        "managed JSON preflight failures must return a non-zero CLI status; {}",
+        env.failure_context()
+    );
+    let unavailable_report: Value =
+        serde_json::from_slice(&unavailable_output.stdout).expect("preflight failure JSON");
+    assert_eq!(unavailable_report["success"], false);
+    assert_eq!(unavailable_report["error"]["source"], "sway");
+
+    let wtype_before_timeout = fs::read_to_string(&wtype_log).expect("wtype log before timeout");
+    let stalled_sway_pid = env._tmp.path().join("stalled-swaymsg.pid");
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > \"$FAKE_SWAYMSG_PID\"\nprintf 'managed sway seat query stalled\\n' >&2\nexec sleep 60\n",
+    );
+    let started = Instant::now();
+    let timeout_output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "key",
+            "--json",
+            "--session",
+            &session_id,
+            "Return",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_WTYPE_LOG", &wtype_log)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("FAKE_SWAYMSG_PID", &stalled_sway_pid)
+        .output()
+        .expect("run managed key with stalled seat inspection");
+    let elapsed = started.elapsed();
+    env.log_output(
+        "desktop-key-managed-preflight-timeout",
+        &["desktop", "key", "--json", "--session", &session_id],
+        &timeout_output,
+    );
+    assert!(
+        !timeout_output.status.success(),
+        "a stalled managed input preflight must return non-zero; {}",
+        env.failure_context()
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "managed seat inspection exceeded its bounded wait; elapsed={elapsed:?}; {}",
+        env.failure_context()
+    );
+    let timeout_report: Value =
+        serde_json::from_slice(&timeout_output.stdout).expect("preflight timeout JSON");
+    assert_eq!(timeout_report["success"], false);
+    assert_eq!(timeout_report["error"]["source"], "sway");
+    assert!(
+        timeout_report["error"]["message"].as_str().is_some_and(|message| {
+            message.contains("timed out after 2s")
+                && message.contains("managed sway seat query stalled")
+        }),
+        "timeout JSON must preserve the deadline and subprocess diagnostic; report={timeout_report}; {}",
+        env.failure_context()
+    );
+    let stalled_pid = fs::read_to_string(&stalled_sway_pid)
+        .expect("stalled swaymsg pid")
+        .trim()
+        .parse::<u32>()
+        .expect("numeric stalled swaymsg pid");
+    assert!(
+        !Path::new(&format!("/proc/{stalled_pid}")).exists(),
+        "timed-out swaymsg process {stalled_pid} was not killed and reaped; {}",
+        env.failure_context()
+    );
+    assert_eq!(
+        fs::read_to_string(&wtype_log).expect("wtype log after timeout"),
+        wtype_before_timeout,
+        "keyboard injection must not run after a timed-out preflight; {}",
+        env.failure_context()
     );
 
     let _ = env
@@ -3222,11 +3635,6 @@ fn spawn_tree_webdriver_server_with_source(
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_actions_failing_webdriver_server() -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
-    spawn_actions_failing_webdriver_server_for_attempts(1)
-}
-
-#[cfg(target_os = "linux")]
 fn spawn_element_action_webdriver_server(
     expected_xpath: String,
     operations: impl IntoIterator<Item = &'static str> + Send + 'static,
@@ -3279,7 +3687,12 @@ fn spawn_element_action_webdriver_server(
             if xpath_matches {
                 let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
                 if request.path.ends_with(&format!("/{operation}")) {
-                    write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
+                    let response = if operation == "rect" {
+                        r#"{"value":{"x":4,"y":5,"width":62,"height":38,"ah:windowX":40,"ah:windowY":200,"ah:processId":4242,"ah:windowName":"Fixture Window"}}"#
+                    } else {
+                        r#"{"value":null}"#
+                    };
+                    write_http_response(&mut stream, "200 OK", response)?;
                 } else {
                     write_http_response(
                         &mut stream,
@@ -3298,72 +3711,6 @@ fn spawn_element_action_webdriver_server(
         Ok(requests)
     });
     (endpoint, FakeWebDriverServer::new(cancelled, handle, true))
-}
-
-#[cfg(target_os = "linux")]
-fn spawn_actions_failing_webdriver_server_for_attempts(
-    attempts: usize,
-) -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake WebDriver");
-    listener.set_nonblocking(true).expect("set nonblocking");
-    let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let server_cancelled = Arc::clone(&cancelled);
-    let handle = thread::spawn(move || {
-        let mut requests = Vec::new();
-
-        for _ in 0..attempts {
-            let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
-            write_http_response(
-                &mut stream,
-                "200 OK",
-                r#"{"value":{"ready":true,"message":"fake webdriver ready"}}"#,
-            )?;
-            requests.push(request);
-
-            let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
-            write_http_response(
-                &mut stream,
-                "200 OK",
-                r#"{"value":{"sessionId":"actions-1","capabilities":{"app":"Root"}}}"#,
-            )?;
-            requests.push(request);
-
-            let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
-            write_http_response(
-                &mut stream,
-                "500 Internal Server Error",
-                r#"{"value":{"error":"unknown error","message":"actions only work with nested kwin, or with the parent kwin pid passed in to KWIN_PID manually!"}}"#,
-            )?;
-            requests.push(request);
-
-            let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
-            write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
-            requests.push(request);
-        }
-
-        Ok(requests)
-    });
-    (endpoint, FakeWebDriverServer::new(cancelled, handle, true))
-}
-
-#[cfg(target_os = "linux")]
-fn spawn_status_stalling_webdriver_server() -> (String, FakeWebDriverServer<StatusStallObservation>)
-{
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind stalled fake WebDriver");
-    listener.set_nonblocking(true).expect("set nonblocking");
-    let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let server_cancelled = Arc::clone(&cancelled);
-    let handle = thread::spawn(move || {
-        let (stream, request) = accept_http_request(&listener, &server_cancelled)?;
-        let peer_disconnected = wait_for_http_peer_disconnect(&stream, &server_cancelled)?;
-        Ok(StatusStallObservation {
-            requests: vec![request],
-            peer_disconnected,
-        })
-    });
-    (endpoint, FakeWebDriverServer::new(cancelled, handle, false))
 }
 
 #[cfg(target_os = "linux")]
@@ -3441,31 +3788,36 @@ fn request_routes(requests: &[HttpRequest]) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn assert_sway_left_click(env: &TestEnv, sway_log: &Path, sway_socket: &Path, x: i64, y: i64) {
-    let sway_calls = fs::read_to_string(sway_log).unwrap_or_else(|error| {
-        panic!(
-            "read swaymsg log {} failed: {error}; log={}",
-            sway_log.display(),
-            env.log_path.display()
-        )
-    });
-    let socket = sway_socket.display();
-    let expected = [
-        format!("args=-s {socket} -t get_seats"),
-        format!("args=-s {socket} seat seat0 cursor set {x} {y}"),
-        format!("args=-s {socket} seat seat0 cursor press button1"),
-        format!("args=-s {socket} seat seat0 cursor release button1"),
-    ];
-    assert_eq!(
-        sway_calls.lines().collect::<Vec<_>>(),
-        expected.iter().map(String::as_str).collect::<Vec<_>>(),
-        "sway fallback should inspect the target seat and synthesize exactly one left click; log={}",
-        env.log_path.display()
+fn assert_managed_pointer_call(
+    env: &TestEnv,
+    sway_log: &Path,
+    wlrctl_log: &Path,
+    sway_socket: &Path,
+    runtime_dir: &Path,
+    display_name: &str,
+    expected_call: &str,
+) {
+    assert_managed_pointer_calls(
+        env,
+        sway_log,
+        wlrctl_log,
+        sway_socket,
+        runtime_dir,
+        display_name,
+        &[expected_call],
     );
 }
 
 #[cfg(target_os = "linux")]
-fn assert_sway_preflight_only(env: &TestEnv, sway_log: &Path, sway_socket: &Path) {
+fn assert_managed_pointer_calls(
+    env: &TestEnv,
+    sway_log: &Path,
+    wlrctl_log: &Path,
+    sway_socket: &Path,
+    runtime_dir: &Path,
+    display_name: &str,
+    expected_calls: &[&str],
+) {
     let sway_calls = fs::read_to_string(sway_log).unwrap_or_else(|error| {
         panic!(
             "read swaymsg log {} failed: {error}; log={}",
@@ -3473,10 +3825,36 @@ fn assert_sway_preflight_only(env: &TestEnv, sway_log: &Path, sway_socket: &Path
             env.log_path.display()
         )
     });
+    let expected_sway = format!("args=-s {} -t get_outputs", sway_socket.display());
     assert_eq!(
         sway_calls.lines().collect::<Vec<_>>(),
-        [format!("args=-s {} -t get_seats", sway_socket.display())],
-        "sway should perform preflight without injecting pointer input; log={}",
+        vec![expected_sway.as_str(); expected_calls.len()],
+        "managed pointer operations must inspect the exact target output; log={}",
+        env.log_path.display()
+    );
+
+    let wlrctl_calls = fs::read_to_string(wlrctl_log).unwrap_or_else(|error| {
+        panic!(
+            "read wlrctl log {} failed: {error}; log={}",
+            wlrctl_log.display(),
+            env.log_path.display()
+        )
+    });
+    let expected_wlrctl: Vec<String> = expected_calls
+        .iter()
+        .flat_map(|call| {
+            [
+                format!("args={call}"),
+                format!("xdg={}", runtime_dir.display()),
+                format!("wayland={display_name}"),
+                "display=unset".to_string(),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        wlrctl_calls.lines().collect::<Vec<_>>(),
+        expected_wlrctl.iter().map(String::as_str).collect::<Vec<_>>(),
+        "managed pointer operations must use the session Wayland environment and exact protocol command; log={}",
         env.log_path.display()
     );
 }

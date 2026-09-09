@@ -18,7 +18,7 @@
 #   tests/mock-cloud/run.sh --list
 #
 # Env:
-#   AH_BIN   path to the `ah` binary (default: nix build .#agent-harbor-cli,
+#   AH_BIN   path to the `ah` binary (default: nix build .#agent-harbor,
 #            falling back to a pre-built ./target/{debug,release}/ah).
 #   MOCK_HOST  interface the mocks bind/are dialed on (default 127.0.0.1).
 
@@ -55,8 +55,20 @@ resolve_ah_bin() {
       return
     fi
   done
-  log "building ah via nix (.#agent-harbor-cli)..." >&2
-  echo "$(nix build "$REPO#agent-harbor-cli" --no-link --print-out-paths)/bin/ah"
+  log "building ah via nix (.#agent-harbor)..." >&2
+  local store_path build_status
+  if store_path=$(nix build "$REPO#agent-harbor" --no-link --print-out-paths); then
+    :
+  else
+    build_status=$?
+    log "nix failed to build .#agent-harbor (exit $build_status)"
+    return "$build_status"
+  fi
+  if [[ -z "$store_path" ]]; then
+    log "nix returned an empty .#agent-harbor output path"
+    return 1
+  fi
+  printf '%s/bin/ah\n' "$store_path"
 }
 
 PIDS=()
@@ -161,7 +173,14 @@ main() {
   command -v nix >/dev/null 2>&1 || fail "nix not on PATH"
   command -v jq >/dev/null 2>&1 || fail "jq not on PATH"
 
-  AH_MOCK_BIN="$(resolve_ah_bin)"
+  local resolve_status
+  if AH_MOCK_BIN="$(resolve_ah_bin)"; then
+    :
+  else
+    resolve_status=$?
+    log "could not resolve ah binary (exit $resolve_status)"
+    return "$resolve_status"
+  fi
   [ -x "$AH_MOCK_BIN" ] || fail "ah binary '$AH_MOCK_BIN' is not executable"
   log "ah binary: $AH_MOCK_BIN"
   # `ah` reads the `AH_BIN` env var and re-execs through it; keep it out
@@ -185,4 +204,6 @@ main() {
   return "$rc"
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

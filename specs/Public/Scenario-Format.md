@@ -279,7 +279,7 @@ expect:
     run at the same time answer from their own positions instead of consuming
     each other's turn. Timeline events are assigned to a role with `role:`.
 
-    A role **MUST** declare how a request is recognised as belonging to it.
+    A role **MUST** declare how a request is recognized as belonging to it.
     Scenario load is refused, naming the offending roles, when it declares none
     of the four below. This is not a style rule: under fan-out several
     sub-sessions are in flight and their requests interleave in no fixed order,

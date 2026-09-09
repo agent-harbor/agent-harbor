@@ -61,8 +61,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize,
-    VmImageStoreReconcileOptions, VmImageStoreReconcileReport, VmInfo, VmOrchestrator, VmState,
+    BootstrapCarrierPolicy, ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId,
+    VmImageSize, VmImageStoreReconcileOptions, VmImageStoreReconcileReport, VmInfo, VmOrchestrator,
+    VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -666,6 +667,23 @@ impl VmOrchestrator for MockVmOrchestrator {
 
         self.vms.lock().expect("lock poisoned").insert(vm_id.clone(), mock_vm);
         Ok(vm_id)
+    }
+
+    fn create_vm_with_bootstrap_carrier_policy(
+        &self,
+        opts: &VmCreateOptions,
+        policy: BootstrapCarrierPolicy,
+    ) -> Result<VmId, VmError> {
+        self.record(
+            "create_vm_with_bootstrap_carrier_policy",
+            vec![format!("policy={policy:?}")],
+        );
+        match policy {
+            BootstrapCarrierPolicy::Required => self.create_vm(opts),
+            BootstrapCarrierPolicy::AllowMissingForLocalImageBuild => Err(VmError::NotAvailable(
+                "carrierless local image-build bootstrap",
+            )),
+        }
     }
 
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {

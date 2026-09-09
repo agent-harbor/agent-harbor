@@ -1223,6 +1223,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "hyper-util",
+ "jsonwebtoken 10.4.0",
  "keyring-core",
  "libc",
  "llm-api-proxy",
@@ -2731,6 +2732,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dirs 5.0.1",
+ "dunce",
  "futures",
  "regex",
  "serde",
@@ -2925,6 +2927,7 @@ dependencies = [
  "dunce",
  "ed25519-dalek",
  "ethereum_ssz",
+ "fs2",
  "fuser",
  "futures",
  "hex",
@@ -3210,6 +3213,7 @@ dependencies = [
  "anyhow",
  "libc",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3558,6 +3562,7 @@ dependencies = [
  "serde_yaml",
  "serial_test",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
@@ -5889,6 +5894,9 @@ dependencies = [
 name = "cgroup-enforcement-tests"
 version = "0.4.0"
 dependencies = [
+ "libc",
+ "signal-hook",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
@@ -11498,6 +11506,7 @@ name = "loop-modes-e2e"
 version = "0.1.0"
 dependencies = [
  "ah-daemon",
+ "ah-scenario-format",
  "ah-test-paths",
  "anyhow",
  "ci-skip-tracker",
@@ -15533,6 +15542,7 @@ dependencies = [
 name = "sandbox-cgroups"
 version = "0.4.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -15598,6 +15608,7 @@ dependencies = [
  "ah-sandbox-macos",
  "ah-snapshot-service",
  "anyhow",
+ "cgroup-enforcement-tests",
  "sandbox-core",
  "sandbox-fs",
  "tempfile",
@@ -16808,7 +16819,7 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.8.0"
-source = "git+https://github.com/agent-harbor/sqlx?branch=v0.8.0-numidle-fix-3645#228b8d33549011d98ccbf1358617d68791efff17"
+source = "git+https://github.com/agent-harbor/sqlx?branch=v0.8.0-numidle-fix-3645#166dbaa99d0609daa94982d5d775de5bad6f4aab"
 dependencies = [
  "atoi",
  "byteorder",

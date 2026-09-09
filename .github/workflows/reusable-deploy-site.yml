@@ -28,8 +28,6 @@ on:
         required: true
       CLOUDFLARE_ACCOUNT_ID:
         required: true
-      CACHIX_AUTH_TOKEN:
-        required: true
       NEXT_PUBLIC_WORKER_URL:
         required: true
       NEXT_PUBLIC_API_KEY:
@@ -40,6 +38,15 @@ on:
       deployment-url:
         description: 'The URL of the deployed site'
         value: ${{ jobs.deploy-site.outputs.deployment-url }}
+      pages-deployment-id:
+        description: 'The immutable Cloudflare Pages deployment identifier'
+        value: ${{ jobs.deploy-site.outputs.pages-deployment-id }}
+      pages-deployment-alias-url:
+        description: 'The Cloudflare Pages deployment alias URL, when present'
+        value: ${{ jobs.deploy-site.outputs.pages-deployment-alias-url }}
+      pages-environment:
+        description: 'The Cloudflare Pages deployment environment'
+        value: ${{ jobs.deploy-site.outputs.pages-environment }}
 
 jobs:
   deploy-site:
@@ -47,6 +54,9 @@ jobs:
     timeout-minutes: 10
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
+      pages-deployment-id: ${{ steps.deploy-site.outputs.pages-deployment-id }}
+      pages-deployment-alias-url: ${{ steps.deploy-site.outputs.pages-deployment-alias-url }}
+      pages-environment: ${{ steps.deploy-site.outputs.pages-environment }}
 
     steps:
       - uses: actions/checkout@v5
@@ -54,10 +64,8 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Install JS deps
@@ -72,7 +80,7 @@ jobs:
 
       - name: Deploy ${{ inputs.label }} to Cloudflare Pages
         id: deploy-site
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

@@ -117,7 +117,18 @@ CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
 # package here makes `build-rust-test-binaries` sufficient on its own, so a
 # narrowed run does not have to rediscover them.
 CARGO_BUILD_AH_COMMAND_TRACE_E2E := "-p ah-command-trace-e2e-tests"
+# The CLI parity tests (`*_parity_test.rs`) exec these standalone daemons and
+# CLIs from `target/debug` to diff their `--help` against `ah`'s subcommands.
+# Nothing else in the test build depends on their BINARIES — `ah-cli` depends on
+# the crates as libraries, which does not produce `target/debug/<name>.exe` — so
+# after a `cargo clean` the parity tests failed with
+# `failed to execute ah-followerd --help: NotFound`. That reads as a product
+# regression rather than a missing artifact. Naming them here makes
+# `build-rust-test-binaries` sufficient on its own, same rationale as the
+# command-trace helpers above.
+CARGO_BUILD_PARITY_BINARIES := "-p ah-followerd -p ah-fleetctl -p ah-access-pointd"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
+CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM := if os() == "linux" { CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS } else { "" }
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
 CARGO_BUILD_MOCK_TUI_DASHBOARD := "-p mock-tui-dashboard"
 CARGO_BUILD_MOCK_SESSION_VIEWER := "-p mock-session-viewer"
@@ -170,7 +181,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_AH_CLI + " " + \
-  CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
+  CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_MOCK_TUI_DASHBOARD + " " + \
   CARGO_BUILD_MOCK_SESSION_VIEWER + " " + \
@@ -178,6 +189,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
   CARGO_BUILD_LLM_API_PROXY + " " + \
+  CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
 
 # Windows builds the AgentFS test surface that applies there: the WinFSP
@@ -201,6 +213,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_AH_CLI + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
+  CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_LLM_API_PROXY
 
 # Windows test exclusions:
@@ -210,7 +223,9 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
 # Unix-only, that code is already behind `#[cfg(unix)]` with `#[cfg(not(unix))]`
 # stubs, and its 31 unit tests exercise only the platform-agnostic layout,
 # tab, render, and vt100 terminal-state logic.
-RUST_TEST_EXCLUDES_WINDOWS := "--exclude unified-e2e"
+RUST_TEST_EXCLUDES_WINDOWS := \
+  "--exclude unified-e2e " + \
+  "--exclude cgroup-enforcement-tests"
 
 # macOS FUSE package exclusions
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
@@ -222,7 +237,8 @@ RUST_TEST_EXCLUDES_WINDOWS := "--exclude unified-e2e"
 RUST_TEST_EXCLUDES_MACOS := \
   "--exclude agentfs-fuse " + \
   "--exclude agentfs-fuse-host " + \
-  "--exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
+  "--exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots " + \
+  "--exclude cgroup-enforcement-tests"
 
 # Linux FUSE package exclusions
 # agentfs-fuse-host must be excluded to prevent nextest from recompiling it without
@@ -594,15 +610,16 @@ telegram-bot-stats:
 # that hole.
 
 # `Cargo.lock` must satisfy `--locked` or nothing in the workspace builds
-# `--locked` at all. This has silently broken at HEAD five times, always via a
-# `detours-rs` -> `cc` edge the pinned revision does not declare and that cargo
-# therefore cannot produce — it is carried in by merges and rebases from the one
-# commit that added it by hand. Cargo's own error names neither the package nor
-# the edge, which is why it was misdiagnosed and re-introduced repeatedly; the
-# script re-resolves and prints the exact drift.
+# `--locked` at all. The recurring `detours-rs` -> `cc` edge is absent from the
+# immutable pinned manifest: it began as a hand edit and was propagated through
+# later merges and hand edits, not by target-specific Cargo resolution. Cargo's
+# own error names neither the package nor the edge, which is why the defect was
+# repeatedly misdiagnosed. The script checks the complete graph and then every
+# production target filter, re-resolving and printing exact drift on failure.
 #
-# Reads no network and builds nothing. Runs as a `check` prerequisite and as a
-# prek hook (`cargo-lock-is-locked`), so CI refuses the merge either way.
+# Builds nothing. Runs as a `check` prerequisite and in both the Nix and Windows
+# prek configurations (`cargo-lock-is-locked`), so CI refuses the merge either
+# way.
 
 # Assert every workspace lockfile satisfies `cargo metadata --locked`
 check-cargo-lock:
@@ -2230,8 +2247,11 @@ build-sbx-helper:
 build-ah-macos-launcher:
     cargo build --bin ah-macos-launcher
 
-# Build all test binaries needed for cgroup enforcement tests
-build-cgroup-tests: build-sbx-helper build-cgroup-test-binaries
+# Build the real production CLI plus the bounded pressure/evidence binaries.
+# The cgroup E2E must never substitute sbx-helper for `ah agent sandbox`.
+build-cgroup-tests:
+    cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
+    cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}} --bins
 
 # Build all test binaries needed for overlay enforcement tests
 build-overlay-tests: build-sbx-helper build-overlay-test-binaries
@@ -2732,10 +2752,21 @@ test-mux-zellij:
 test-mux-wezterm-wayland:
     ./scripts/wayland-run-test.sh cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture gui::test_wezterm
 
-# Run cgroup tests with E2E enforcement verification
-test-cgroups:
+# Run bounded helper/teardown regressions serially without a workspace prebuild.
+test-cgroup-safety:
+    just test-rust-package-focused cgroup-enforcement-tests \
+      --lib --test safety_regressions
+
+# Build only the owning helpers, then run the single delegated cgroup E2E.
+test-cgroup-enforcement-e2e:
     just build-cgroup-tests
-    cargo test -p sandbox-integration-tests --verbose
+    just test-rust-package-focused cgroup-enforcement-tests \
+      --test enforcement_e2e
+
+# Run cgroup safety proof before the resource-pressure E2E.
+test-cgroups:
+    just test-cgroup-safety
+    just test-cgroup-enforcement-e2e
 
 # Install Script Generation
 # ==========================
@@ -3350,6 +3381,22 @@ test-webui-embedded-assets-release: webui-build-csr
 # Validate the explicit, WebUI-only Cloudflare Pages production dispatch.
 test-production-webui-deploy-workflow:
     @"{{root-dir}}/tests/production-webui-deploy-workflow-test"
+
+# Validate least-privilege Attic reads and the two explicit Nix CI publishers.
+test-attic-workflow-contract:
+    @"{{root-dir}}/tests/attic-workflow-contract-test"
+
+# Validate current executable flake outputs and fail-closed installer evaluation.
+test-nix-flake-output-contract:
+    @"{{root-dir}}/tests/nix-flake-output-contract-test"
+
+# Validate the shared crates.io CDN policy without evaluating the private root flake.
+test-cargo-registry-contract:
+    @"{{root-dir}}/tests/cargo-registry-contract-test"
+
+# Validate milestone hooks against relocated and default Cargo target directories.
+test-milestone-hook-target-contract:
+    @"{{root-dir}}/tests/milestone-hook-target-contract-test"
 
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
@@ -4954,6 +5001,13 @@ test-ahpr-m01-bridge-phase-pg:
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         cargo nextest run -p ah-migrate --profile single
+
+# Rebuild the exact Linux migrator derivation with Nix's independent
+# --rebuild comparison and require stable path/NAR metadata. The script keeps
+# complete output in a unique log while the console remains context-efficient.
+test-ah-migrate-reproducibility:
+    bash "{{root-dir}}/tests/ah-migrate-reproducibility-contract-test"
+    bash "{{root-dir}}/scripts/test-ah-migrate-reproducibility.sh"
 
 # Pure module-evaluation guard for the hosted request/worker/maintenance
 # credential split. No credential contents or cloud access are required.
@@ -6620,6 +6674,11 @@ computer-use-fixtures-smoke:
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh
     tests/computer-use/e2e_linux_zero_touch_session_bootstrap.sh
+    tests/computer-use/e2e_linux_click_scroll_drag_roundtrip.sh
+
+# Exercise real pointer and semantic input in an AH-managed headless Sway session
+computer-use-linux-pointer:
+    tests/computer-use/e2e_linux_click_scroll_drag_roundtrip.sh
 
 # Run the unified E2E test
 test-unified-e2e *args:

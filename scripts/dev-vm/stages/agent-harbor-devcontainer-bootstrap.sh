@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env -S bash -p
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
@@ -34,8 +34,15 @@
 #                            warmups and generated artifacts. Defaults
 #                            to `$HOME/agent-harbor`.
 #   AH_WORKSPACE_ISOLATION_MODE — defaults to `isolated`. Setting this
-#                            to `in-place` is the only way to allow
-#                            AH_PROJECT_BUILD_ROOT == AH_PROJECT_SOURCE_ROOT.
+#                            to `in-place` explicitly permits equal source and
+#                            build roots without claiming provider
+#                            materialization. Use only for a Linux-compatible
+#                            writable checkout.
+#   AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED — set to `1` only by a
+#                            dependency-first Layer-4 finalizer whose source
+#                            and build roots both name the guest-local frozen
+#                            checkout. The provider materialization marker is
+#                            also required before equality is accepted.
 #   AH_PROJECT_ROOT        — deprecated alias for AH_PROJECT_BUILD_ROOT.
 #   AH_SKIP_DEVSHELL_WARMUP — set to "1" to skip the nix-develop
 #                             warmup (useful when the operator is
@@ -44,7 +51,50 @@
 
 set -euo pipefail
 
-USER_NAME="$(id -un)"
+# Keep this bootstrap byte-for-byte synchronized with both Agent Harbor
+# finalizers. It cannot live in checkout-controlled project-common code because
+# inherited Bash functions must be removed before any trust-boundary command or
+# later shell-script executable runs. Privileged Bash prevents initial import;
+# the fixed `env` re-exec also removes raw function and shell-startup entries so
+# descendants cannot import them again, while preserving operational state such
+# as Nix paths, interposition variables, and recipe inputs.
+ah_provider_sanitize_exported_functions() {
+  local env_bin=""
+  local candidate environment_entry environment_name
+  local -a unset_arguments=()
+
+  for candidate in \
+    /usr/bin/env \
+    /bin/env \
+    /run/current-system/sw/bin/env \
+    /nix/var/nix/profiles/default/bin/env; do
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      env_bin="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$env_bin" ]]; then
+    echo "trusted environment sanitization tooling is unavailable" >&2
+    return 1
+  fi
+
+  while IFS= read -r environment_entry; do
+    environment_name="${environment_entry%%=*}"
+    case "$environment_name" in
+    BASH_ENV | ENV | SHELLOPTS | BASHOPTS | CDPATH | GLOBIGNORE | BASH_FUNC_*%%)
+      unset_arguments+=(-u "$environment_name")
+      ;;
+    esac
+  done < <("$env_bin")
+
+  if ((${#unset_arguments[@]} > 0)); then
+    exec "$env_bin" "${unset_arguments[@]}" \
+      "$BASH" --noprofile --norc -p "$0" "$@"
+  fi
+}
+
+ah_provider_sanitize_exported_functions "$@" || exit 1
+
 USER_HOME="${HOME:-}"
 if [[ -z "$USER_HOME" ]]; then
   USER_HOME="$(cd ~ && pwd)"
@@ -62,13 +112,175 @@ PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbo
 SOURCE_TARGET_ROOT="${CARGO_TARGET_DIR:-$SOURCE_ROOT/target}"
 ISOLATION_MODE="${AH_WORKSPACE_ISOLATION_MODE:-isolated}"
 DEPENDENCIES_PRIMED="${AH_PROJECT_DEPENDENCIES_PRIMED:-0}"
+FROZEN_CHECKOUT_MATERIALIZED="${AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED:-0}"
+BOUNDARY_COMMAND_PATH="/usr/local/sbin:/usr/local/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+AH_COMMAND_PATH="/usr/local/bin:$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin"
 COMMON="$SOURCE_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
 
-if [[ "$PROJECT_ROOT" == "$SOURCE_ROOT" && "$ISOLATION_MODE" != "in-place" ]]; then
-  echo "FAIL: AH_PROJECT_BUILD_ROOT must not equal AH_PROJECT_SOURCE_ROOT unless AH_WORKSPACE_ISOLATION_MODE=in-place" >&2
-  echo "      source/build root: $PROJECT_ROOT" >&2
+# Resolve only executable filesystem entries under the provider's fixed path.
+# A PATH-scoped `command -v` is insufficient because Bash reports inherited
+# functions before executables, and invoking the returned bare name would then
+# execute project-controlled function code.
+ah_devcontainer_boundary_executable() {
+  local name="$1"
+  local search_path="${2:-$BOUNDARY_COMMAND_PATH}"
+  local remaining="$search_path"
+  local directory candidate
+
+  while :; do
+    if [[ "$remaining" == *:* ]]; then
+      directory="${remaining%%:*}"
+      remaining="${remaining#*:}"
+    else
+      directory="$remaining"
+      remaining=""
+    fi
+    candidate="$directory/$name"
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    [[ -n "$remaining" ]] || return 1
+  done
+}
+
+ah_devcontainer_project_roots_are_equal() {
+  if [[ "$SOURCE_ROOT" == "$PROJECT_ROOT" ]]; then
+    return 0
+  fi
+  [[ -d "$SOURCE_ROOT" && -d "$PROJECT_ROOT" ]] || return 1
+  [[ "$(cd "$SOURCE_ROOT" && pwd -P)" == "$(cd "$PROJECT_ROOT" && pwd -P)" ]]
+}
+
+# This guard intentionally remains local to the provider-delivered stage
+# action and runs before COMMON is sourced. Sharing it through the checkout's
+# project-common helper would move the isolation decision behind
+# project-controlled code. It may be deduplicated only into another
+# provider-delivered, ownership-validated action that is available here first.
+ah_devcontainer_require_materialized_checkout() {
+  if [[ "$DEPENDENCIES_PRIMED" != "1" || "$FROZEN_CHECKOUT_MATERIALIZED" != "1" ]]; then
+    echo "dependency-first Layer-4 checkout flags are absent"
+    return 1
+  fi
+
+  local marker="$PROJECT_ROOT/.ah-layer3-checkout-materialized"
+  local marker_version marker_identity marker_extra marker_metadata marker_size stat_bin findmnt_bin
+  if [[ ! -f "$marker" || -L "$marker" ]]; then
+    echo "frozen-checkout materialization marker is missing or unsafe"
+    return 1
+  fi
+  stat_bin="$(ah_devcontainer_boundary_executable stat)" || {
+    echo "trusted mount-boundary inspection tooling is unavailable"
+    return 1
+  }
+  findmnt_bin="$(ah_devcontainer_boundary_executable findmnt)" || {
+    echo "trusted mount-boundary inspection tooling is unavailable"
+    return 1
+  }
+  marker_version="ah-layer3-checkout-materialized/v1"
+  marker_size=$((${#marker_version} + 66))
+  marker_metadata="$("$stat_bin" -c '%u:%a:%s:%h' -- "$marker" 2>/dev/null)" || {
+    echo "frozen-checkout materialization marker metadata is unreadable"
+    return 1
+  }
+  if [[ "$marker_metadata" != "$EUID:600:$marker_size:1" ]]; then
+    echo "frozen-checkout materialization marker owner, mode, size, or link count is unsafe"
+    return 1
+  fi
+  if ! {
+    IFS= read -r marker_version &&
+      IFS= read -r marker_identity &&
+      ! IFS= read -r marker_extra
+  } <"$marker"; then
+    echo "frozen-checkout materialization marker is unreadable or not newline-terminated"
+    return 1
+  fi
+  if [[ "$marker_version" != "ah-layer3-checkout-materialized/v1" ]] ||
+    [[ ! "$marker_identity" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "frozen-checkout materialization marker is invalid"
+    return 1
+  fi
+  # The identity is deliberately not treated as an authentication token: no
+  # second dynamic value available to this stage is more trusted than the
+  # provider marker itself. Its bytes invalidate stage-state reuse; isolation
+  # is established by the explicit dependency-first recipe flag, reserved
+  # provider publication, and the mount-boundary check together.
+
+  local project_real mount_root mount_real
+  project_real="$(CDPATH= cd -- "$PROJECT_ROOT" && pwd -P)" || {
+    echo "project root cannot be canonicalized"
+    return 1
+  }
+  # `stat -c %m` infers boundaries from device IDs and misses bind mounts
+  # whose source is on the same filesystem. findmnt reads the kernel mount
+  # table, so the deepest bind/virtiofs/filesystem mount containing the
+  # checkout remains visible even when PROJECT_ROOT is nested below it.
+  mount_root="$("$findmnt_bin" --target "$project_real" --noheadings --first-only --output TARGET 2>/dev/null)" || {
+    echo "source/build root mount boundary cannot be inspected"
+    return 1
+  }
+  if [[ "$mount_root" != /* ]]; then
+    echo "source/build root mount boundary is not absolute"
+    return 1
+  fi
+  mount_real="$(CDPATH= cd -- "$mount_root" && pwd -P)" || {
+    echo "source/build root mount boundary cannot be canonicalized"
+    return 1
+  }
+  if [[ "$project_real" == "/" ]]; then
+    echo "source/build root is the guest root mount point"
+    return 1
+  fi
+  if [[ "$mount_real" == "/" ]]; then
+    return 0
+  fi
+  case "$project_real" in
+  "$mount_real" | "$mount_real"/*)
+    echo "source/build root is on a non-root mounted filesystem at $mount_real"
+    return 1
+    ;;
+  *)
+    echo "source/build root mount boundary is inconsistent with its canonical path"
+    return 1
+    ;;
+  esac
+}
+
+if ah_devcontainer_project_roots_are_equal; then
+  equal_root_rejection="dependency-first Layer-4 checkout flags are absent"
+  if [[ "$FROZEN_CHECKOUT_MATERIALIZED" == "1" ]]; then
+    if equal_root_rejection="$(ah_devcontainer_require_materialized_checkout)"; then
+      equal_root_rejection=""
+    fi
+  elif [[ "$ISOLATION_MODE" == "in-place" ]]; then
+    # This is the legacy explicit write-through mode. It deliberately neither
+    # requires nor claims a provider-materialized frozen checkout.
+    equal_root_rejection=""
+  fi
+  if [[ -n "$equal_root_rejection" ]]; then
+    echo "FAIL: devcontainer project build root may equal the source root only with AH_WORKSPACE_ISOLATION_MODE=in-place or for a guest-local dependency-first Layer-4 checkout" >&2
+    echo "      source/build root: $PROJECT_ROOT" >&2
+    echo "      reason: $equal_root_rejection" >&2
+    exit 2
+  fi
+fi
+
+id_bin="$(ah_devcontainer_boundary_executable id)" || {
+  echo "FAIL: trusted user identity tooling is unavailable" >&2
+  exit 2
+}
+USER_NAME="$("$id_bin" -un)" || {
+  echo "FAIL: current guest user identity cannot be resolved" >&2
+  exit 2
+}
+if [[ ! "$USER_NAME" =~ ^[A-Za-z_][A-Za-z0-9_.-]*\$?$ || ${#USER_NAME} -gt 256 ]]; then
+  echo "FAIL: current guest user identity is malformed" >&2
   exit 2
 fi
+AH_BIN="$(ah_devcontainer_boundary_executable ah "$AH_COMMAND_PATH")" || {
+  echo "FAIL: provider-installed 'ah' executable is unavailable" >&2
+  exit 3
+}
 
 if [[ ! -r "$COMMON" ]]; then
   echo "FAIL: shared project bootstrap component missing at '$COMMON'" >&2
@@ -82,7 +294,18 @@ echo "    base flavor:  $BASE_FLAVOR" >&2
 echo "    source root:  $SOURCE_ROOT" >&2
 echo "    project root: $PROJECT_ROOT" >&2
 
-ah_project_checkout_from_source "$SOURCE_ROOT" "$PROJECT_ROOT" 1
+if [[ "$DEPENDENCIES_PRIMED" == "1" && "$FROZEN_CHECKOUT_MATERIALIZED" == "1" ]]; then
+  # The checkout carrier already installed the exact frozen source after the
+  # dependency-only layer. Fetching from SOURCE_ROOT when both paths name that
+  # checkout would reset the Layer-4 staged/unstaged state in place.
+  ah_project_verify_source_root "$PROJECT_ROOT"
+  if [[ ! -e "$PROJECT_ROOT/platform/.git" ]]; then
+    echo "FAIL: platform submodule is not available at '$PROJECT_ROOT/platform'" >&2
+    exit 2
+  fi
+else
+  ah_project_checkout_from_source "$SOURCE_ROOT" "$PROJECT_ROOT" 1
+fi
 cd "$PROJECT_ROOT"
 if [[ "$DEPENDENCIES_PRIMED" == "1" ]] &&
   [[ "$(cat .ah-layer3-dependencies-primed 2>/dev/null || true)" != "ah-layer3-dependencies/v1" ]]; then
@@ -134,19 +357,15 @@ ah_devcontainer_ensure_group_member() {
   rm -f "$tmp"
 }
 
-if id ah-enroll >/dev/null 2>&1; then
+if "$id_bin" ah-enroll >/dev/null 2>&1; then
   ah_devcontainer_ensure_group_member ah-enroll-admin ah-enroll
   ah_devcontainer_ensure_group_member ah-enroll-client ah-enroll
 fi
 
 # 1. Sanity-check that the agentic toolchain inherited from
 # Layer-2.5 is available.
-if ! command -v ah >/dev/null 2>&1; then
-  echo "FAIL: 'ah' not on PATH; Layer-2.5 must ship it" >&2
-  exit 3
-fi
-echo "    ah:     $(command -v ah || echo '(missing)')" >&2
-ah --version >&2
+echo "    ah:     $AH_BIN" >&2
+"$AH_BIN" --version >&2
 
 # Keep the project devcontainer's control-plane binary in lockstep with
 # the host checkout used to build the image. The Layer-2 base carries the
@@ -157,11 +376,16 @@ if [[ ! -x "$HOST_AH" && -x /tmp/ah-vm-build/host-ah ]]; then
   HOST_AH=/tmp/ah-vm-build/host-ah
 fi
 if [[ -x "$HOST_AH" ]]; then
-  BAKED_AH_VER="$(ah --version 2>/dev/null || echo unknown)"
+  BAKED_AH_VER="$("$AH_BIN" --version 2>/dev/null || echo unknown)"
   echo ">>> installing host build of ah from $HOST_AH (baked was: $BAKED_AH_VER)" >&2
   sudo -n install -d -m 0755 /usr/local/bin
   sudo -n install -m 0755 "$HOST_AH" /usr/local/bin/ah
   hash -r 2>/dev/null || true
+  AH_BIN=/usr/local/bin/ah
+  [[ -f "$AH_BIN" && -x "$AH_BIN" ]] || {
+    echo "FAIL: host ah override was not installed as an executable regular file" >&2
+    exit 3
+  }
   if [[ -d /etc/sudoers.d ]]; then
     sudo -n install -m 0755 -d /etc/sudoers.d
     {
@@ -170,8 +394,8 @@ if [[ -x "$HOST_AH" ]]; then
     } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
     sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah
   fi
-  echo "    ah:     $(command -v ah) (after host override)" >&2
-  ah --version >&2
+  echo "    ah:     $AH_BIN (after host override)" >&2
+  "$AH_BIN" --version >&2
 else
   echo "WARN: host-side target/debug/ah missing; keeping base-image binary" >&2
 fi
@@ -238,4 +462,12 @@ if [[ -f package.json && -f yarn.lock ]]; then
   echo "    node_modules: populated" >&2
 fi
 
+case "$0" in
+*/*) stage_action_dir=${0%/*} ;;
+*) stage_action_dir=. ;;
+esac
+STAGE_STATE="$stage_action_dir/check.sh"
+if [[ -x "$STAGE_STATE" ]]; then
+  "$STAGE_STATE" record "$0"
+fi
 echo "==> [SC28 bootstrap] done." >&2

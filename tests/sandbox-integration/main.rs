@@ -216,17 +216,24 @@ fn test_ah_macos_launcher_denies_write_outside_tmp() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_cgroups_integration() {
+    use cgroup_enforcement::TestLog;
     use sandbox_core::{NamespaceConfig, ProcessConfig, Sandbox};
 
-    // Create custom cgroup configuration for testing
+    let mut log = TestLog::create("sandbox-cgroup-non-cgroup-root-fails-closed")
+        .expect("create unique full-output cgroup integration log");
+    let fake_root = tempfile::tempdir().expect("create fake cgroup root");
+
+    // An ordinary writable directory must never be accepted as a cgroup root,
+    // even if a test could populate it with plausible controller files.
     let cgroup_config = sandbox_core::CgroupConfig {
-        cgroup_root: std::path::PathBuf::from("/sys/fs/cgroup"),
+        cgroup_root: fake_root.path().to_path_buf(),
         pids: sandbox_core::PidLimits {
             max: Some(512), // Lower limit for testing
         },
         memory: sandbox_core::MemoryLimits {
             high: Some(100 * 1024 * 1024), // 100MB
             max: Some(200 * 1024 * 1024),  // 200MB
+            swap_max: Some(0),
         },
         cpu: sandbox_core::CpuLimits {
             max: Some("25000 100000".to_string()), // 25% of one CPU
@@ -235,12 +242,12 @@ async fn test_cgroups_integration() {
 
     // Create sandbox with cgroups enabled
     let namespace_config = NamespaceConfig {
-        user_ns: true,
-        mount_ns: true,
-        pid_ns: true,
-        uts_ns: true,
-        ipc_ns: true,
-        net_ns: true,
+        user_ns: false,
+        mount_ns: false,
+        pid_ns: false,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: false,
         time_ns: false,
         uid_map: None,
         gid_map: None,
@@ -264,107 +271,66 @@ async fn test_cgroups_integration() {
         resolver_control_fd: None,
     };
 
-    let mut sandbox = Sandbox::with_namespace_config(namespace_config)
-        .with_process_config(process_config)
+    let mut sandbox = Sandbox::with_namespace_config(namespace_config.clone())
+        .with_process_config(process_config.clone())
         .with_cgroups(cgroup_config);
 
-    // Test cgroup setup and cleanup
-    assert!(sandbox.start().await.is_ok());
+    let start_result = sandbox.start().await;
 
-    // Test metrics collection
-    let metrics = sandbox.collect_metrics().unwrap();
-    assert!(metrics.is_some());
-    let metrics = metrics.unwrap();
+    // The real ah-cli path invokes `exec_process()` without an earlier
+    // `start()` or explicit attachment. Its cgroup setup must fail before the
+    // configured workload can run when no delegated root is available.
+    let sentinel_dir = tempfile::tempdir().expect("create cgroup fail-closed sentinel directory");
+    let sentinel = sentinel_dir.path().join("workload-ran");
+    let mut process_config = process_config;
+    process_config.command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!("printf ran > {}", sentinel.display()),
+    ];
+    let mut direct_exec_sandbox = Sandbox::with_namespace_config(namespace_config)
+        .with_process_config(process_config)
+        .with_cgroups(sandbox_core::CgroupConfig {
+            cgroup_root: fake_root.path().to_path_buf(),
+            ..sandbox_core::CgroupConfig::default()
+        });
+    let exec_result = direct_exec_sandbox.exec_process().await;
 
-    // Metrics might be None if cgroup operations failed in test environment
-    // but the structure should be present
-    assert!(metrics.current_pids.is_none() || metrics.current_pids.is_some());
-    assert!(metrics.memory_current.is_none() || metrics.memory_current.is_some());
-    assert!(metrics.cpu_usage.is_none() || metrics.cpu_usage.is_some());
-
-    // Test cleanup
-    assert!(sandbox.stop().is_ok());
+    let _ = log.record(format!(
+        "start_result={start_result:?}\nexec_result={exec_result:?}\nsentinel_exists={}",
+        sentinel.exists()
+    ));
+    if start_result.is_ok() || exec_result.is_ok() || sentinel.exists() {
+        let summary = log.failure_summary();
+        panic!("{summary}");
+    }
 }
 
 /// Verifies CgroupManager setup, metrics collection, and cleanup without sandbox.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_cgroups_manager_direct() {
-    // Test direct cgroup manager usage
-    let config = sandbox_core::CgroupConfig::default();
+    use cgroup_enforcement::TestLog;
+
+    let mut log = TestLog::create("cgroup-manager-rejects-operations-before-setup")
+        .expect("create unique full-output direct-manager log");
+    let fake_root = tempfile::tempdir().expect("create fake cgroup root");
+    let config = sandbox_core::CgroupConfig {
+        cgroup_root: fake_root.path().to_path_buf(),
+        ..sandbox_core::CgroupConfig::default()
+    };
     let mut manager = sandbox_core::CgroupManager::new(config);
 
-    // Test setup (may fail in test environments without privileges)
-    let _setup_result = manager.setup_limits();
-    // We don't assert success since this may fail in test environments
-
-    // Test metrics collection (should work even without cgroup setup)
-    let metrics = manager.collect_metrics().unwrap();
-    assert!(metrics.current_pids.is_none()); // No cgroup created
-    assert!(metrics.memory_current.is_none());
-    assert!(metrics.memory_events.is_none());
-    assert!(metrics.cpu_usage.is_none());
-    assert!(metrics.cpu_user.is_none());
-    assert!(metrics.cpu_system.is_none());
-
-    // Test cleanup (should not fail even if no cgroup exists)
-    assert!(manager.cleanup().is_ok());
-}
-
-/// Runs E2E cgroup enforcement tests using test_orchestrator binary.
-#[cfg(target_os = "linux")]
-#[test]
-fn test_cgroups_enforcement_e2e() {
-    // This test runs the full E2E cgroup enforcement test suite
-    // It requires the test binaries to be built and available
-
-    use std::process::Command;
-
-    // Resolve helper binaries under the Cargo target directory.
-    let target_debug = target_dir().join("debug");
-    let orchestrator_path = target_debug.join("test_orchestrator");
-    let helper_path = target_debug.join("sbx-helper");
-
-    println!("Looking for orchestrator at: {:?}", orchestrator_path);
-    println!(
-        "Current working directory: {:?}",
-        std::env::current_dir().unwrap_or_default()
-    );
-
-    if !orchestrator_path.exists() {
-        println!("⚠️  Skipping E2E cgroup enforcement test - test_orchestrator binary not found");
-        println!("   Build with: cargo build --bin test_orchestrator");
-        println!("   Looking in: {:?}", orchestrator_path);
-        return;
-    }
-
-    if !helper_path.exists() {
-        println!("⚠️  Skipping E2E cgroup enforcement test - sbx-helper binary not found");
-        println!("   Build with: cargo build --bin sbx-helper");
-        return;
-    }
-
-    // Run the test orchestrator
-    println!("🧪 Running E2E cgroup enforcement tests...");
-    let output = Command::new(orchestrator_path)
-        .output()
-        .expect("Failed to run test orchestrator");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    println!("Test orchestrator stdout:\n{}", stdout);
-    if !stderr.is_empty() {
-        eprintln!("Test orchestrator stderr:\n{}", stderr);
-    }
-
-    // Check if the orchestrator succeeded
-    if output.status.success() {
-        println!("✅ E2E cgroup enforcement tests PASSED");
-    } else {
-        println!("❌ E2E cgroup enforcement tests FAILED");
-        println!("Exit code: {:?}", output.status.code());
-        panic!("Cgroup enforcement E2E tests failed");
+    let setup = manager.setup_limits();
+    let attachment = manager.add_process(std::process::id());
+    let metrics = manager.collect_metrics();
+    let cleanup = manager.cleanup();
+    let _ = log.record(format!(
+        "setup={setup:?}\nattachment={attachment:?}\nmetrics={metrics:?}\ncleanup={cleanup:?}"
+    ));
+    if setup.is_ok() || attachment.is_ok() || metrics.is_ok() || cleanup.is_err() {
+        let summary = log.failure_summary();
+        panic!("{summary}");
     }
 }
 

@@ -334,11 +334,13 @@ timeline:
 
   # --- the apply session -------------------------------------------------------
   #
-  # The real agent's own Write tool performs the edit, in the run's workspace.
-  # Each turn keeps every line the previous round left in place and adds the one
-  # this round's finding asked for: the gutting floor refuses an edit that loses
-  # the document, so an apply that re-emitted a stub would fail the round exactly
-  # as a real agent's would.
+  # The real agent's own Read and Write tools perform the edit, in the run's
+  # workspace. Claude requires an existing file to be read in the same session
+  # before Write may replace it; scripting Write alone makes the real binary
+  # reject the tool call and leaves the round clean. Each turn keeps every line
+  # the previous round left in place and adds the one this round's finding asked
+  # for: the gutting floor refuses an edit that loses the document, so an apply
+  # that re-emitted a stub would fail the round exactly as a real agent's would.
   #
   # `__TARGET_DOC__` is substituted per CAMPAIGN, by `Campaign::start`, and it has
   # to be: the apply prompt names its target as `Architecture.md` and carries
@@ -347,18 +349,24 @@ timeline:
   # provider, so each gets its own resolved copy of this file instead.
   #
   # The value is a path RELATIVE TO THE APPLY SESSION'S WORKING DIRECTORY, which
-  # is what the real agent resolves the Write against — the proxy hands Claude
-  # the scenario's path verbatim. That directory is not the same for the two
-  # loops: `ah research refine` runs its apply session in the PROJECT directory
-  # and `ah spec refine` runs it at the REPOSITORY ROOT, which is why the
-  # loop-mode matrix's own spec-refine scenario names `specs/demo/Architecture.md`
-  # while a research campaign would name `Architecture.md`. Substituting the
-  # value rather than hard-coding one is what lets one file serve both.
+  # is what the real agent resolves the Read and Write against — the proxy hands
+  # Claude the scenario's path verbatim. The shared refinement engine runs all
+  # three domains' apply sessions at the REPOSITORY ROOT, so each campaign uses
+  # `<output-dir>/<project>/Architecture.md`. Substituting the value rather than
+  # hard-coding one is what lets one file serve every campaign.
   - &apply_in
     role: apply
     userInputs:
       - relativeTime: 0
         input: '# Apply Specification-Refinement Findings'
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-1
+      args:
+        path: '__TARGET_DOC__'
+      result: File read successfully
+      status: ok
   - role: apply
     agentEdits:
       files:
@@ -381,6 +389,14 @@ timeline:
           - relativeTime: 10
             content: 'Applied the accepted finding to Architecture.md.'
   - *apply_in
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-2
+      args:
+        path: '__TARGET_DOC__'
+      result: File read successfully
+      status: ok
   - &apply_full
     role: apply
     agentEdits:
@@ -403,9 +419,25 @@ timeline:
   # here so that a campaign which DOES apply again re-states the document rather
   # than running out of script mid-edit.
   - *apply_in
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-3
+      args:
+        path: '__TARGET_DOC__'
+      result: File read successfully
+      status: ok
   - *apply_full
   - *apply_done
   - *apply_in
+  - role: apply
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-apply-target-4
+      args:
+        path: '__TARGET_DOC__'
+      result: File read successfully
+      status: ok
   - *apply_full
   - *apply_done
 

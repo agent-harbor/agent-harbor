@@ -27,6 +27,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   credentialObjection,
   excludeFromGit,
+  programExecutionArguments,
   trackedPathObjection,
 } from '../loops/program/artifact.js';
 import {
@@ -236,6 +237,23 @@ describe('the authoring prompt', () => {
     expect(readLoopDesignGuidance()).toContain(
       'This set is not exhaustive and a novel shape is permitted',
     );
+  });
+});
+
+describe('the authored-program handoff', () => {
+  it('omits the session deadline by default', () => {
+    expect(programExecutionArguments('/repo/plan.milestones.org', ['M0', 'M1'])).toEqual([
+      '--file=/repo/plan.milestones.org',
+      '--milestones=M0,M1',
+    ]);
+  });
+
+  it('persists an explicit session deadline for the authored program', () => {
+    expect(programExecutionArguments('/repo/plan.milestones.org', ['M0'], 600_001)).toEqual([
+      '--file=/repo/plan.milestones.org',
+      '--milestones=M0',
+      '--timeout=600001',
+    ]);
   });
 });
 

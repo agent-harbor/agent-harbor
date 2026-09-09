@@ -562,17 +562,39 @@
         # A 186 GB in-tree target/ (plus a 55k-file .cargo-home) makes
         # file-scanning agents (e.g. `agy`) choke on startup and makes
         # concurrent worktrees fight over one target/. So:
-        #   * CARGO_TARGET_DIR is per-worktree, keyed by the same scheme as
-        #     ah's workspace_id (first 16 hex of sha256 of the canonical path).
+        #   * CARGO_TARGET_DIR defaults to per-worktree, keyed by the same
+        #     scheme as ah's workspace_id (first 16 hex of sha256 of the
+        #     canonical path).
         #   * CARGO_HOME is a single shared cache (cargo file-locks it safely),
         #     which also saves disk and avoids re-downloading crates per tree.
         # Both honor a pre-set value (e.g. from .env) so contributors can opt out.
-        _ah_ws_id="$(printf '%s' "$(cd "$PWD" && pwd -P)" | sha256sum | cut -c1-16)"
+        # Walk upward instead of treating $PWD as the root: `nix develop` may be
+        # entered from a nested directory, including inside the platform
+        # submodule. Canonicalization also gives one salt for symlinked paths.
+        _ah_repo_root="$(pwd -P)"
+        while [[ "$_ah_repo_root" != / && ! -x "$_ah_repo_root/scripts/rustc-workspace-wrapper.sh" ]]; do
+          _ah_repo_root="$(dirname "$_ah_repo_root")"
+        done
+        if [[ ! -x "$_ah_repo_root/scripts/rustc-workspace-wrapper.sh" ]]; then
+          echo "ERROR: enter the Agent Harbor dev shell from inside its checkout; workspace compiler wrapper not found from $PWD" >&2
+          exit 1
+        fi
+
+        _ah_ws_id="$(printf '%s' "$_ah_repo_root" | sha256sum | cut -c1-16)"
         export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/$_ah_ws_id}"
         export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
         mkdir -p "$CARGO_TARGET_DIR" "$CARGO_HOME"
 
-        export PATH="$PWD/dev-bin:$PATH:$CARGO_TARGET_DIR/debug"
+        # A caller may deliberately point several worktrees at one target
+        # directory. Isolate workspace-member artifacts because they can embed
+        # checkout-absolute CARGO_MANIFEST_DIR/include_* data. Cargo includes
+        # this checkout-local wrapper path in member artifact hashes, but does
+        # not apply RUSTC_WORKSPACE_WRAPPER to shareable dependencies. This
+        # intentionally replaces inherited workspace wrappers; put user tools
+        # such as sccache in RUSTC_WRAPPER, which Cargo nests outside this one.
+        export RUSTC_WORKSPACE_WRAPPER="$_ah_repo_root/scripts/rustc-workspace-wrapper.sh"
+
+        export PATH="$_ah_repo_root/dev-bin:$PATH:$CARGO_TARGET_DIR/debug"
 
         # libclang for bindgen (used by whisper-rs-sys in ah-voice)
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"

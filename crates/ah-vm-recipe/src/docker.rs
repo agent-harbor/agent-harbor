@@ -72,9 +72,18 @@ use ah_source_snapshot::{IsolatedGitSnapshot, build_isolated_git_snapshot};
 use crate::git_seed::{
     Layer3SourcePlan, capture_layer3_source_plan, materialize_layer3_dependency_context_from_plan,
 };
-use crate::schema::{BaseFlavor, BaseKind, Recipe};
+use crate::host_file::resolve_host_file_source;
+use crate::schema::{
+    BaseFlavor, BaseKind, Recipe, STAGE_DEFINITION_IDENTITY_ENV, stage_definition_identity,
+};
 
 const PRECOMPUTED_DIRTY_PATCH: &str = ".ah-vm-dirty.patch";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DockerBuildScope {
+    Layer3,
+    FullGraph,
+}
 
 /// OCI image label carrying the Agent Harbor recipe cache key.
 pub const AGENT_HARBOR_CACHE_KEY_LABEL: &str = "org.agent-harbor.cache-key";
@@ -143,7 +152,14 @@ pub fn build_devcontainer_image(
     output_image_tag: &str,
     opts: &DockerBuildOptions,
 ) -> Result<DockerBuildOutcome, DockerBuildError> {
-    build_devcontainer_image_with_source_plan(recipe, recipe_root, output_image_tag, opts, None)
+    build_devcontainer_image_with_source_plan(
+        recipe,
+        recipe_root,
+        output_image_tag,
+        opts,
+        None,
+        DockerBuildScope::FullGraph,
+    )
 }
 
 /// Internal entry point that consumes the caller's already frozen source plan.
@@ -155,6 +171,7 @@ pub(crate) fn build_devcontainer_image_with_source_plan(
     output_image_tag: &str,
     opts: &DockerBuildOptions,
     supplied_source_plan: Option<&Layer3SourcePlan>,
+    scope: DockerBuildScope,
 ) -> Result<DockerBuildOutcome, DockerBuildError> {
     recipe.validate().map_err(|err| DockerBuildError::InvalidRecipe {
         message: err.to_string(),
@@ -216,7 +233,7 @@ pub(crate) fn build_devcontainer_image_with_source_plan(
     };
     let source_plan = supplied_source_plan.or(captured_source_plan.as_ref());
 
-    let stage_host_files = materialize_stage_host_files(recipe, recipe_root, &context_dir)?;
+    let stage_host_files = materialize_stage_host_files(recipe, recipe_root, &context_dir, scope)?;
 
     // 2. Render the Dockerfile.
     let uses_sibling_dockerfile = sibling_dockerfile.is_some();
@@ -228,11 +245,11 @@ pub(crate) fn build_devcontainer_image_with_source_plan(
             std::fs::read_to_string(&sibling_dockerfile).map_err(|e| DockerBuildError::Io {
                 message: format!("read {sibling_dockerfile:?}: {e}"),
             })?;
-        render_dockerfile_with_sibling_and_host_files(&body, recipe, &stage_host_files)
+        render_dockerfile_with_sibling_and_host_files(&body, recipe, &stage_host_files, scope)
     } else {
         // No sibling Dockerfile — generate one from scratch using
         // `base.image` + each stage as `COPY` + `RUN`.
-        render_dockerfile_from_scratch_and_host_files(recipe, &stage_host_files)
+        render_dockerfile_from_scratch_and_host_files(recipe, &stage_host_files, scope)
     };
 
     // 3. Materialize the build context: Dockerfile + all stage
@@ -248,15 +265,24 @@ pub(crate) fn build_devcontainer_image_with_source_plan(
     if uses_sibling_dockerfile {
         materialize_recipe_root_context(recipe, recipe_root, &context_dir)?;
     }
-    if recipe.execution_stages().into_iter().any(|stage| !stage.shares.is_empty()) {
-        materialize_stage_share_contexts(recipe, recipe_root, &context_dir, source_plan)?;
+    if docker_execution_stages(recipe, scope)
+        .into_iter()
+        .any(|stage| !stage.shares.is_empty())
+    {
+        materialize_stage_share_contexts(recipe, recipe_root, &context_dir, source_plan, scope)?;
     }
 
     // Copy each stage action script into the build context so the generated
-    // `COPY` lines resolve. The dest path mirrors the recipe-relative path so
-    // debugging is straightforward.
-    for stage in recipe.execution_stages() {
-        for script in stage.idempotence_script_paths() {
+    // `COPY` lines resolve. Explicit idempotence actions are grouped by stage;
+    // Docker can then install the complete check/repair/verify contract in one
+    // filesystem layer without weakening the stage-owned destination boundary.
+    for stage in docker_execution_stages(recipe, scope) {
+        let action_scripts = if stage.has_explicit_idempotence() {
+            stage_action_scripts(stage)
+        } else {
+            vec![("repair", stage.repair_script())]
+        };
+        for (phase, script) in action_scripts {
             let src = recipe_root.join(script);
             let is_pre_warmup_script = source_plan.is_some_and(|_| {
                 recipe.layer3_source_warmup_index().is_some_and(|last| {
@@ -271,11 +297,15 @@ pub(crate) fn build_devcontainer_image_with_source_plan(
                     path: src,
                 });
             }
-            // If the script is already under `scripts/` it was copied
-            // by the recursive copy above; skip the duplicate.
-            let rel = match src.strip_prefix(recipe_root) {
-                Ok(r) => r.to_path_buf(),
-                Err(_) => PathBuf::from(format!("stages/{}.sh", stage.name)),
+            let rel = if stage.has_explicit_idempotence() {
+                stage_action_context_dir(stage).join(format!("{phase}.sh"))
+            } else {
+                // If the script is already under `scripts/` it was copied by
+                // the recursive copy above; preserve that legacy layout.
+                match src.strip_prefix(recipe_root) {
+                    Ok(r) => r.to_path_buf(),
+                    Err(_) => PathBuf::from(format!("stages/{}.sh", stage.name)),
+                }
             };
             let dest = context_dir.join(&rel);
             if dest.exists() {
@@ -701,16 +731,20 @@ fn materialize_stage_share_contexts(
     recipe_root: &Path,
     context_dir: &Path,
     source_plan: Option<&Layer3SourcePlan>,
+    scope: DockerBuildScope,
 ) -> Result<(), DockerBuildError> {
     if recipe.layer3_source.is_some() {
         let source_plan = source_plan.ok_or_else(|| DockerBuildError::InvalidRecipe {
             message: "missing frozen dependency-first source plan".to_string(),
         })?;
-        materialize_dependency_first_contexts(recipe, context_dir, source_plan)?;
+        materialize_dependency_first_contexts(recipe, context_dir, source_plan, scope)?;
     }
 
     let mut seen = std::collections::BTreeSet::new();
-    for share in recipe.execution_stages().into_iter().flat_map(|stage| stage.shares.iter()) {
+    for share in docker_execution_stages(recipe, scope)
+        .into_iter()
+        .flat_map(|stage| stage.shares.iter())
+    {
         if recipe.layer3_source.as_ref().is_some_and(|source| source.share == share.tag) {
             continue;
         }
@@ -730,6 +764,7 @@ fn materialize_dependency_first_contexts(
     recipe: &Recipe,
     context_dir: &Path,
     plan: &Layer3SourcePlan,
+    scope: DockerBuildScope,
 ) -> Result<(), DockerBuildError> {
     let source = recipe.layer3_source.as_ref().ok_or_else(|| DockerBuildError::InvalidRecipe {
         message: "dependency-first context requested without [layer3_source]".to_string(),
@@ -741,12 +776,14 @@ fn materialize_dependency_first_contexts(
         },
     )?;
 
-    plan.materialize_frozen_checkout_carrier(
-        &context_dir.join(checkout_seed_context_rel(&source.share)),
-    )
-    .map_err(|error| DockerBuildError::Io {
-        message: format!("materialize bounded Layer-3 checkout carrier: {error:#}"),
-    })?;
+    if dependency_first_build_includes_checkout(recipe, scope) {
+        plan.materialize_frozen_checkout_carrier(
+            &context_dir.join(checkout_seed_context_rel(&source.share)),
+        )
+        .map_err(|error| DockerBuildError::Io {
+            message: format!("materialize bounded Layer-3 checkout carrier: {error:#}"),
+        })?;
+    }
     Ok(())
 }
 
@@ -1404,38 +1441,22 @@ fn materialize_stage_host_files(
     recipe: &Recipe,
     recipe_root: &Path,
     context_dir: &Path,
+    scope: DockerBuildScope,
 ) -> Result<DockerStageHostFiles, DockerBuildError> {
     let mut files = DockerStageHostFiles::new();
-    for stage in recipe.execution_stages() {
+    for stage in docker_execution_stages(recipe, scope) {
         for (index, host_file) in stage.host_files.iter().enumerate() {
-            let Some(source_path) = resolve_env_path(&host_file.source) else {
-                if host_file.optional {
-                    continue;
-                }
-                return Err(DockerBuildError::Io {
-                    message: format!(
-                        "stage '{}': host_file source '{}' has unresolved ${{VAR}} substitution",
-                        stage.name, host_file.source
-                    ),
-                });
-            };
-            let source_path = if source_path.is_relative() {
-                recipe_root.join(source_path)
-            } else {
-                source_path
-            };
-            if host_file.optional && !source_path.exists() {
+            let Some(source_path) =
+                resolve_host_file_source(&host_file.source, recipe_root, host_file.optional)
+                    .map_err(|error| DockerBuildError::Io {
+                        message: format!(
+                            "stage '{}': resolve host_file source '{}': {error}",
+                            stage.name, host_file.source
+                        ),
+                    })?
+            else {
                 continue;
-            }
-            if !source_path.is_file() {
-                return Err(DockerBuildError::Io {
-                    message: format!(
-                        "stage '{}': host_file source '{}' is not a readable file",
-                        stage.name,
-                        source_path.display()
-                    ),
-                });
-            }
+            };
 
             let file_name =
                 source_path.file_name().and_then(|name| name.to_str()).unwrap_or("blob");
@@ -1517,49 +1538,25 @@ fn docker_context_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn resolve_env_path(src: &str) -> Option<PathBuf> {
-    let mut out = String::with_capacity(src.len());
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(end_rel) = src[i + 2..].find('}') {
-                let var = &src[i + 2..i + 2 + end_rel];
-                let val = std::env::var(var).ok()?;
-                out.push_str(&val);
-                i = i + 2 + end_rel + 1;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    if let Some(stripped) = out.strip_prefix('~') {
-        if let Some(home) = std::env::var_os("HOME") {
-            let mut buf = PathBuf::from(home);
-            if let Some(rest) = stripped.strip_prefix('/') {
-                buf.push(rest);
-            }
-            return Some(buf);
-        }
-    }
-    Some(PathBuf::from(out))
-}
-
 /// Generate a Dockerfile that wraps the recipe's `[[stage]]` blocks
 /// as `COPY` + `RUN` directives appended to a minimal `FROM <base>`
 /// header. Used when the recipe does NOT ship a sibling Dockerfile.
 #[cfg(test)]
 fn render_dockerfile_from_scratch(recipe: &Recipe) -> String {
-    render_dockerfile_from_scratch_and_host_files(recipe, &DockerStageHostFiles::new())
+    render_dockerfile_from_scratch_and_host_files(
+        recipe,
+        &DockerStageHostFiles::new(),
+        DockerBuildScope::FullGraph,
+    )
 }
 
 fn render_dockerfile_from_scratch_and_host_files(
     recipe: &Recipe,
     host_files: &DockerStageHostFiles,
+    scope: DockerBuildScope,
 ) -> String {
     if recipe.layer3_source.is_some() {
-        return render_dependency_first_dockerfile(recipe, host_files);
+        return render_dependency_first_dockerfile(recipe, host_files, scope);
     }
 
     let mut s = String::new();
@@ -1568,7 +1565,7 @@ fn render_dockerfile_from_scratch_and_host_files(
         recipe.recipe.name, recipe.base.image,
     ));
     s.push_str("WORKDIR /tmp/ah-vm-build\n");
-    for stage in recipe.execution_stages() {
+    for stage in docker_execution_stages(recipe, scope) {
         append_stage_shares(&mut s, stage);
         append_stage_action_copies(&mut s, stage, "stage");
         append_stage_host_files(&mut s, stage, host_files);
@@ -1578,13 +1575,14 @@ fn render_dockerfile_from_scratch_and_host_files(
         append_stage_run(&mut s, stage);
     }
     append_output_env(&mut s, recipe);
-    append_final_workdir(&mut s, recipe);
+    append_final_workdir(&mut s, recipe, scope);
     s
 }
 
 fn render_dependency_first_dockerfile(
     recipe: &Recipe,
     host_files: &DockerStageHostFiles,
+    scope: DockerBuildScope,
 ) -> String {
     let source = recipe.layer3_source.as_ref().expect("caller checked [layer3_source]");
     let warmup_index = recipe
@@ -1611,24 +1609,30 @@ fn render_dependency_first_dockerfile(
         }
         append_stage_run(&mut s, stage);
 
-        if index == warmup_index {
+        if index == warmup_index && dependency_first_build_includes_checkout(recipe, scope) {
             append_checkout_seed_boundary(&mut s, source, source_user);
         }
     }
 
-    for stage in recipe.layer4_stages() {
-        append_stage_shares_except(&mut s, stage, Some(&source.share));
-        append_stage_action_copies(&mut s, stage, "layer4-stage");
-        append_stage_host_files(&mut s, stage, host_files);
-        if let Some(user) = &stage.user {
-            s.push_str(&format!("USER {user}\n"));
+    if scope == DockerBuildScope::FullGraph {
+        for stage in recipe.layer4_stages() {
+            append_stage_shares_except(&mut s, stage, Some(&source.share));
+            append_stage_action_copies(&mut s, stage, "layer4-stage");
+            append_stage_host_files(&mut s, stage, host_files);
+            if let Some(user) = &stage.user {
+                s.push_str(&format!("USER {user}\n"));
+            }
+            append_stage_run(&mut s, stage);
         }
-        append_stage_run(&mut s, stage);
     }
 
     append_output_env(&mut s, recipe);
-    append_final_workdir(&mut s, recipe);
+    append_final_workdir(&mut s, recipe, scope);
     s
+}
+
+fn dependency_first_build_includes_checkout(recipe: &Recipe, scope: DockerBuildScope) -> bool {
+    !recipe.has_dependency_only_layer3() || scope == DockerBuildScope::FullGraph
 }
 
 fn append_dependency_context(
@@ -1687,13 +1691,19 @@ fn append_checkout_seed_boundary(
 /// of a sibling Dockerfile body.
 #[cfg(test)]
 fn render_dockerfile_with_sibling(body: &str, recipe: &Recipe) -> String {
-    render_dockerfile_with_sibling_and_host_files(body, recipe, &DockerStageHostFiles::new())
+    render_dockerfile_with_sibling_and_host_files(
+        body,
+        recipe,
+        &DockerStageHostFiles::new(),
+        DockerBuildScope::FullGraph,
+    )
 }
 
 fn render_dockerfile_with_sibling_and_host_files(
     body: &str,
     recipe: &Recipe,
     host_files: &DockerStageHostFiles,
+    scope: DockerBuildScope,
 ) -> String {
     let mut s = body.trim_end().to_string();
     s.push('\n');
@@ -1701,7 +1711,7 @@ fn render_dockerfile_with_sibling_and_host_files(
         "\n# Appended by ah-vm-recipe::docker — recipe: {}\n",
         recipe.recipe.name,
     ));
-    for stage in recipe.execution_stages() {
+    for stage in docker_execution_stages(recipe, scope) {
         append_stage_shares(&mut s, stage);
         append_stage_action_copies(&mut s, stage, "probe-stage");
         append_stage_host_files(&mut s, stage, host_files);
@@ -1711,7 +1721,7 @@ fn render_dockerfile_with_sibling_and_host_files(
         append_stage_run(&mut s, stage);
     }
     append_output_env(&mut s, recipe);
-    append_final_workdir(&mut s, recipe);
+    append_final_workdir(&mut s, recipe, scope);
     s
 }
 
@@ -1721,27 +1731,20 @@ fn append_output_env(s: &mut String, recipe: &Recipe) {
     }
 }
 
-fn append_final_workdir(s: &mut String, recipe: &Recipe) {
-    if let Some(workdir) = recipe
-        .execution_stages()
-        .into_iter()
+fn append_final_workdir(s: &mut String, recipe: &Recipe, scope: DockerBuildScope) {
+    let stages = docker_execution_stages(recipe, scope);
+    if let Some(workdir) = stages
+        .iter()
         .rev()
         .find_map(|stage| stage.env.0.get("AH_PROJECT_BUILD_ROOT"))
-        .or_else(|| {
-            recipe
-                .execution_stages()
-                .into_iter()
-                .rev()
-                .find_map(|stage| stage.env.0.get("AH_PROJECT_ROOT"))
-        })
+        .or_else(|| stages.iter().rev().find_map(|stage| stage.env.0.get("AH_PROJECT_ROOT")))
     {
         s.push_str(&format!("WORKDIR {workdir}\n"));
         return;
     }
 
-    if let Some(tag) = recipe
-        .execution_stages()
-        .into_iter()
+    if let Some(tag) = stages
+        .iter()
         .flat_map(|stage| stage.shares.iter())
         .map(|share| share.tag.as_str())
         .next()
@@ -1772,20 +1775,21 @@ fn append_stage_run(s: &mut String, stage: &crate::schema::Stage) {
 
 fn append_stage_action_copies(s: &mut String, stage: &crate::schema::Stage, label: &str) {
     if stage.has_explicit_idempotence() {
+        let action_dir = stage_action_dir(stage);
+        let context_dir = docker_context_path(&stage_action_context_dir(stage));
+        let context_source = format!("{context_dir}/");
+        let action_destination = format!("{action_dir}/");
         s.push_str(&format!(
             "# {label}: {} (check/repair/verify)\n",
             stage.name
         ));
-        for (phase, script) in stage_action_scripts(stage) {
-            s.push_str(&format!(
-                "COPY {} /tmp/ah-vm-build/{}-{phase}.sh\n",
-                script, stage.name,
-            ));
-        }
+        s.push_str(&format!(
+            "COPY {}\n",
+            dockerfile_json_array(&[context_source.as_str(), action_destination.as_str()])
+        ));
         s.push_str("USER root\n");
         s.push_str(&format!(
-            "RUN chmod +x /tmp/ah-vm-build/{name}-check.sh /tmp/ah-vm-build/{name}-repair.sh /tmp/ah-vm-build/{name}-verify.sh\n",
-            name = stage.name,
+            "RUN chmod +x {action_dir}/check.sh {action_dir}/repair.sh {action_dir}/verify.sh\n",
         ));
     } else {
         s.push_str(&format!(
@@ -1813,10 +1817,19 @@ fn stage_action_scripts(stage: &crate::schema::Stage) -> Vec<(&'static str, &str
 }
 
 fn stage_idempotence_shell(stage: &crate::schema::Stage) -> String {
-    let check = format!("/tmp/ah-vm-build/{}-check.sh", stage.name);
-    let repair = format!("/tmp/ah-vm-build/{}-repair.sh", stage.name);
-    let verify = format!("/tmp/ah-vm-build/{}-verify.sh", stage.name);
+    let action_dir = stage_action_dir(stage);
+    let check = format!("{action_dir}/check.sh");
+    let repair = format!("{action_dir}/repair.sh");
+    let verify = format!("{action_dir}/verify.sh");
     format!("if ! {check}; then {repair}; fi; {verify}")
+}
+
+fn stage_action_dir(stage: &crate::schema::Stage) -> String {
+    format!("/tmp/ah-vm-build/stages/{}", stage.name)
+}
+
+fn stage_action_context_dir(stage: &crate::schema::Stage) -> PathBuf {
+    PathBuf::from("_ah_stage_actions").join(sanitize_context_component(&stage.name))
 }
 
 fn append_stage_host_files(
@@ -1853,13 +1866,24 @@ fn dockerfile_json_array(values: &[&str]) -> String {
 }
 
 fn stage_env_shell_prefix(stage: &crate::schema::Stage) -> String {
-    stage
+    let mut values = stage
         .env
         .0
         .iter()
         .map(|(key, value)| format!("{key}={}", shell_quote(value)))
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect::<Vec<_>>();
+    values.push(format!(
+        "{STAGE_DEFINITION_IDENTITY_ENV}={}",
+        shell_quote(&stage_definition_identity(stage))
+    ));
+    values.join(" ")
+}
+
+fn docker_execution_stages(recipe: &Recipe, scope: DockerBuildScope) -> Vec<&crate::schema::Stage> {
+    match scope {
+        DockerBuildScope::Layer3 => recipe.layer3_stages().iter().collect(),
+        DockerBuildScope::FullGraph => recipe.execution_stages(),
+    }
 }
 
 fn shell_quote(value: &str) -> String {
@@ -3223,7 +3247,15 @@ AH_AGENT_NIX_DEVELOP = "auto"
 
         let df = render_dockerfile_from_scratch(&recipe);
 
-        assert!(df.contains("RUN BUILD_ONLY='stage' /tmp/ah-vm-build/bootstrap-script.sh"));
+        let bootstrap_run = df
+            .lines()
+            .find(|line| {
+                line.starts_with("RUN BUILD_ONLY='stage' ")
+                    && line.contains("AH_RECIPE_STAGE_DEFINITION_SHA256='")
+                    && line.ends_with(" /tmp/ah-vm-build/bootstrap-script.sh")
+            })
+            .expect("stage environment and definition identity must qualify bootstrap RUN");
+        assert!(!bootstrap_run.contains("chmod"));
         assert!(df.contains("ENV AH_AGENT_NIX_DEVELOP=\"auto\""));
         assert!(df.contains("ENV AH_NIX_DEVSHELL=\"lean\""));
     }
@@ -3298,14 +3330,22 @@ tags = ["latest"]
         );
 
         for stage in ["project-image", "starting-point"] {
+            let bundled_copy = format!(
+                "COPY [\"_ah_stage_actions/{stage}/\",\"/tmp/ah-vm-build/stages/{stage}/\"]"
+            );
+            assert_eq!(
+                df.matches(&bundled_copy).count(),
+                1,
+                "Dockerfile must install one stage-owned action directory for {stage}:\n{df}"
+            );
             let check = df
-                .find(&format!("/tmp/ah-vm-build/{stage}-check.sh"))
+                .find(&format!("/tmp/ah-vm-build/stages/{stage}/check.sh"))
                 .unwrap_or_else(|| panic!("{stage} check script rendered"));
             let repair = df
-                .find(&format!("/tmp/ah-vm-build/{stage}-repair.sh"))
+                .find(&format!("/tmp/ah-vm-build/stages/{stage}/repair.sh"))
                 .unwrap_or_else(|| panic!("{stage} repair script rendered"));
             let verify = df
-                .find(&format!("/tmp/ah-vm-build/{stage}-verify.sh"))
+                .find(&format!("/tmp/ah-vm-build/stages/{stage}/verify.sh"))
                 .unwrap_or_else(|| panic!("{stage} verify script rendered"));
             assert!(
                 check < repair && repair < verify,
@@ -3313,11 +3353,18 @@ tags = ["latest"]
             );
         }
         assert!(
-            df.contains("RUN PROJECT_ENV='layer3' sh -eu -c"),
+            !df.lines().any(|line| {
+                line.starts_with("COPY stages/l3-") || line.starts_with("COPY stages/l4-")
+            }),
+            "explicit action scripts must not consume one Docker layer per phase:\n{df}"
+        );
+        assert!(
+            df.contains("RUN PROJECT_ENV='layer3' AH_RECIPE_STAGE_DEFINITION_SHA256='")
+                && df.contains("sh -eu -c"),
             "Layer-3 env must be preserved in Dockerfile lowering:\n{df}"
         );
         assert!(
-            df.contains("RUN POINT_ENV='layer4' sh -eu -c"),
+            df.contains("RUN POINT_ENV='layer4' AH_RECIPE_STAGE_DEFINITION_SHA256='"),
             "Layer-4 env must be preserved in Dockerfile lowering:\n{df}"
         );
     }
@@ -4841,15 +4888,25 @@ env = { M68_RETAINED = "yes" }
                     mode: "0755".to_string(),
                 },
             );
-            let direct_render =
-                render_dockerfile_from_scratch_and_host_files(&recipe, &direct_host_files);
+            let direct_render = render_dockerfile_from_scratch_and_host_files(
+                &recipe,
+                &direct_host_files,
+                DockerBuildScope::FullGraph,
+            );
             writeln!(log, "direct Dockerfile:\n{direct_render}")?;
             let dependency_copy = direct_render
                 .find("_ah_dependencies/workspace/")
                 .context("dependency context COPY missing")?;
+            let warmup_command = direct_render
+                .lines()
+                .find(|line| {
+                    line.starts_with("RUN AH_RECIPE_STAGE_DEFINITION_SHA256='")
+                        && line.ends_with(" /tmp/ah-vm-build/dependency-warmup-script.sh")
+                })
+                .context("digest-qualified warmup RUN missing")?;
             let warmup_run = direct_render
-                .find("RUN /tmp/ah-vm-build/dependency-warmup-script.sh")
-                .context("warmup RUN missing")?;
+                .find(warmup_command)
+                .context("digest-qualified warmup RUN position missing")?;
             let carrier_copy = direct_render
                 .find("_ah_checkout_seed/workspace/")
                 .context("checkout carrier COPY missing")?;
@@ -4858,9 +4915,16 @@ env = { M68_RETAINED = "yes" }
                 .context("checkout materialization RUN missing")?;
             let host_ah =
                 direct_render.find("/tmp/host-ah").context("post-warmup host ah COPY missing")?;
+            let final_command = direct_render
+                .lines()
+                .find(|line| {
+                    line.starts_with("RUN AH_RECIPE_STAGE_DEFINITION_SHA256='")
+                        && line.ends_with(" /tmp/ah-vm-build/finalize-checkout-script.sh")
+                })
+                .context("digest-qualified final checkout RUN missing")?;
             let final_run = direct_render
-                .find("RUN /tmp/ah-vm-build/finalize-checkout-script.sh")
-                .context("final checkout RUN missing")?;
+                .find(final_command)
+                .context("digest-qualified final checkout RUN position missing")?;
             anyhow::ensure!(
                 dependency_copy < warmup_run
                     && warmup_run < carrier_copy
@@ -4953,6 +5017,339 @@ env = { M68_RETAINED = "yes" }
             anyhow::ensure!(
                 !context_listing.iter().any(|path| path.ends_with("untracked-secret")),
                 "untracked secret entered Docker context"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn production_dependency_only_devcontainer_scope_excludes_checkout_and_layer4() {
+        run_logged_docker_test("production-dependency-only-scope", |log| {
+            let repository_root =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()?;
+            let recipe_text =
+                std::fs::read_to_string(repository_root.join(".ah/devcontainer-recipe.toml"))?;
+            let recipe = Recipe::from_str(&recipe_text)?;
+            anyhow::ensure!(
+                recipe.has_dependency_only_layer3(),
+                "production devcontainer recipe is no longer dependency-only at Layer 3"
+            );
+
+            let layer3 = render_dockerfile_from_scratch_and_host_files(
+                &recipe,
+                &DockerStageHostFiles::new(),
+                DockerBuildScope::Layer3,
+            );
+            let full_graph = render_dockerfile_from_scratch_and_host_files(
+                &recipe,
+                &DockerStageHostFiles::new(),
+                DockerBuildScope::FullGraph,
+            );
+            writeln!(log, "Layer-3 Dockerfile:\n{layer3}")?;
+            writeln!(log, "full-graph Dockerfile:\n{full_graph}")?;
+
+            anyhow::ensure!(
+                layer3.contains("_ah_dependencies/workspaces/"),
+                "Layer-3 Dockerfile omitted the bounded dependency context"
+            );
+            anyhow::ensure!(
+                layer3.contains("# layer3-stage: agent-harbor-dependency-warmup"),
+                "Layer-3 Dockerfile omitted the dependency warmup"
+            );
+            anyhow::ensure!(
+                !layer3.contains("_ah_checkout_seed")
+                    && !layer3.contains("ah-layer3-checkout-carrier")
+                    && !layer3.contains("agent-harbor-starting-point")
+                    && !layer3.contains("agent-harbor-devcontainer-bootstrap")
+                    && !layer3.contains("_ah_host_files"),
+                "Layer-3 Dockerfile crossed the dependency-only boundary"
+            );
+
+            anyhow::ensure!(
+                full_graph.matches("_ah_checkout_seed/workspaces/").count() == 1,
+                "full-graph Dockerfile must copy one bounded checkout carrier"
+            );
+            anyhow::ensure!(
+                full_graph.matches("materialize.sh /tmp/ah-layer3-seed").count() == 1,
+                "full-graph Dockerfile must materialize bounded source exactly once"
+            );
+            anyhow::ensure!(
+                full_graph
+                    .matches(
+                        "# layer4-stage: agent-harbor-starting-point (check/repair/verify)",
+                    )
+                    .count()
+                    == 1
+                    && full_graph
+                        .matches(
+                            "# layer4-stage: agent-harbor-devcontainer-bootstrap (check/repair/verify)",
+                        )
+                        .count()
+                        == 1,
+                "full-graph Dockerfile must retain each production Layer-4 stage once"
+            );
+
+            let context = tempfile::tempdir()?;
+            let layer3_host_files = materialize_stage_host_files(
+                &recipe,
+                &repository_root,
+                context.path(),
+                DockerBuildScope::Layer3,
+            )?;
+            anyhow::ensure!(
+                layer3_host_files.is_empty() && recursive_context_paths(context.path())?.is_empty(),
+                "Layer-3 host-file materialization included a Layer-4 carrier"
+            );
+            Ok(())
+        });
+    }
+
+    // POSIX-only, same as its siblings above: the assertions are about `/bin/sh`
+    // action scripts, their mode bits, and a symlinked restricted `PATH` — none of
+    // which exist on Windows, where the crate previously failed to even compile its
+    // test target. The behavior under test runs inside the Linux build container.
+    #[cfg(unix)]
+    #[test]
+    fn production_style_stage_state_executes_check_repair_verify_paths() {
+        run_logged_docker_test("production-stage-state-actions", |log| {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let repository_root =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()?;
+            let recipe_text =
+                std::fs::read_to_string(repository_root.join(".ah/devcontainer-recipe.toml"))?;
+            let recipe = Recipe::from_str(&recipe_text)?;
+            let stage = recipe
+                .layer3_stages()
+                .first()
+                .context("production Layer-3 warmup stage missing")?;
+            anyhow::ensure!(
+                stage.name == "agent-harbor-dependency-warmup"
+                    && stage.has_complete_idempotence_contract(),
+                "production warmup stage lost its explicit idempotence contract"
+            );
+
+            let generated_shell = stage_idempotence_shell(stage);
+            let expected_shell = "if ! /tmp/ah-vm-build/stages/agent-harbor-dependency-warmup/check.sh; then /tmp/ah-vm-build/stages/agent-harbor-dependency-warmup/repair.sh; fi; /tmp/ah-vm-build/stages/agent-harbor-dependency-warmup/verify.sh";
+            anyhow::ensure!(
+                generated_shell == expected_shell,
+                "Docker lowering changed the production action path: {generated_shell}"
+            );
+
+            let temp = tempfile::tempdir()?;
+            let action_dir = temp.path().join("stages/agent-harbor-dependency-warmup");
+            let project_root = temp.path().join("project");
+            let marker_root = temp.path().join("markers");
+            let repair_log = temp.path().join("repairs.log");
+            std::fs::create_dir_all(&action_dir)?;
+            std::fs::create_dir_all(&project_root)?;
+            std::fs::write(
+                project_root.join(".ah-layer3-dependency-context.json"),
+                b"{\"dependency\":1}\n",
+            )?;
+
+            let state_script = std::fs::read(
+                repository_root.join("scripts/dev-vm/stages/agent-harbor-stage-state.sh"),
+            )?;
+            let check = action_dir.join("check.sh");
+            let repair = action_dir.join("repair.sh");
+            let verify = action_dir.join("verify.sh");
+            std::fs::write(&check, &state_script)?;
+            std::fs::write(&verify, &state_script)?;
+            std::fs::write(
+                &repair,
+                br#"#!/usr/bin/env bash
+set -euo pipefail
+printf 'repair\n' >>"$AH_TEST_REPAIR_LOG"
+printf 'ah-layer3-dependencies/v1\n' >"$AH_PROJECT_BUILD_ROOT/.ah-layer3-dependencies-primed"
+case "$0" in
+  */*) action_dir=${0%/*} ;;
+  *) action_dir=. ;;
+esac
+"$action_dir/check.sh" record "$0"
+"#,
+            )?;
+            for path in [&check, &repair, &verify] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+            }
+
+            let restricted_bin = temp.path().join("restricted-bin");
+            std::fs::create_dir(&restricted_bin)?;
+            for command in [
+                "bash",
+                "cat",
+                "chmod",
+                "id",
+                "install",
+                "mktemp",
+                "mv",
+                "rm",
+                "sha256sum",
+                "sh",
+                "stat",
+            ] {
+                std::os::unix::fs::symlink(
+                    which::which(command)
+                        .with_context(|| format!("resolve required command {command}"))?,
+                    restricted_bin.join(command),
+                )?;
+            }
+            anyhow::ensure!(
+                !restricted_bin.join("dirname").exists(),
+                "restricted stage-action PATH unexpectedly contains dirname"
+            );
+
+            let executable_shell = format!(
+                "if ! {}; then {}; fi; {}",
+                check.display(),
+                repair.display(),
+                verify.display()
+            );
+            let run_actions = |definition: &str| -> anyhow::Result<std::process::Output> {
+                Ok(Command::new("sh")
+                    .args(["-eu", "-c", &executable_shell])
+                    .env("HOME", temp.path().join("home"))
+                    .env("AH_RECIPE_STAGE_NAME", &stage.name)
+                    .env("AH_RECIPE_STAGE_DEFINITION_SHA256", definition)
+                    .env("AH_PROJECT_BUILD_ROOT", &project_root)
+                    .env("AH_RECIPE_STAGE_MARKER_ROOT", &marker_root)
+                    .env("AH_TEST_REPAIR_LOG", &repair_log)
+                    .env("PATH", &restricted_bin)
+                    .output()?)
+            };
+            let log_output = |log: &mut File,
+                              label: &str,
+                              output: &std::process::Output|
+             -> anyhow::Result<()> {
+                writeln!(log, "{label}.status={}", output.status)?;
+                writeln!(
+                    log,
+                    "{label}.stdout={}",
+                    String::from_utf8_lossy(&output.stdout)
+                )?;
+                writeln!(
+                    log,
+                    "{label}.stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                )?;
+                Ok(())
+            };
+
+            let initial_definition = stage_definition_identity(stage);
+            let first = run_actions(&initial_definition)?;
+            log_output(log, "first", &first)?;
+            anyhow::ensure!(first.status.success(), "initial action sequence failed");
+            let second = run_actions(&initial_definition)?;
+            log_output(log, "second", &second)?;
+            anyhow::ensure!(second.status.success(), "idempotent action sequence failed");
+            anyhow::ensure!(
+                std::fs::read_to_string(&repair_log)?.lines().count() == 1,
+                "unchanged stage repaired more than once"
+            );
+
+            let marker = marker_root.join(format!("{}.sha256", stage.name));
+            let original_marker = std::fs::read(&marker)?;
+            let forged_marker = temp.path().join("forged-marker");
+            std::fs::write(&forged_marker, &original_marker)?;
+            std::fs::remove_file(&marker)?;
+            std::os::unix::fs::symlink(&forged_marker, &marker)?;
+            let symlinked_marker = Command::new(&verify)
+                .env("HOME", temp.path().join("home"))
+                .env("AH_RECIPE_STAGE_NAME", &stage.name)
+                .env("AH_RECIPE_STAGE_DEFINITION_SHA256", &initial_definition)
+                .env("AH_PROJECT_BUILD_ROOT", &project_root)
+                .env("AH_RECIPE_STAGE_MARKER_ROOT", &marker_root)
+                .env("AH_TEST_REPAIR_LOG", &repair_log)
+                .env("PATH", &restricted_bin)
+                .output()?;
+            log_output(log, "symlinked_marker", &symlinked_marker)?;
+            anyhow::ensure!(
+                !symlinked_marker.status.success(),
+                "verify accepted a symlink-spoofed marker"
+            );
+            let repaired_symlink = run_actions(&initial_definition)?;
+            log_output(log, "repaired_symlink", &repaired_symlink)?;
+            anyhow::ensure!(
+                repaired_symlink.status.success()
+                    && !marker.symlink_metadata()?.file_type().is_symlink()
+                    && std::fs::read_to_string(&repair_log)?.lines().count() == 2,
+                "repair did not safely replace the symlink-spoofed marker"
+            );
+
+            let mut changed_verify = state_script.clone();
+            changed_verify.extend_from_slice(b"\n# action identity changed\n");
+            std::fs::write(&verify, changed_verify)?;
+            let action_changed = run_actions(&initial_definition)?;
+            log_output(log, "action_changed", &action_changed)?;
+            anyhow::ensure!(
+                action_changed.status.success()
+                    && std::fs::read_to_string(&repair_log)?.lines().count() == 3,
+                "verify-action content change did not invalidate the marker"
+            );
+
+            let mut changed_stage = stage.clone();
+            changed_stage
+                .env
+                .0
+                .insert("AH_M68_IDENTITY_PROBE".to_string(), "changed".to_string());
+            let changed_definition = stage_definition_identity(&changed_stage);
+            let changed = run_actions(&changed_definition)?;
+            log_output(log, "definition_changed", &changed)?;
+            anyhow::ensure!(
+                changed.status.success(),
+                "definition change was not repaired"
+            );
+            anyhow::ensure!(
+                std::fs::read_to_string(&repair_log)?.lines().count() == 4,
+                "stage-definition change did not invalidate the marker"
+            );
+
+            std::fs::write(
+                project_root.join(".ah-layer3-dependency-context.json"),
+                b"{\"dependency\":2}\n",
+            )?;
+            let input_changed = run_actions(&changed_definition)?;
+            log_output(log, "input_changed", &input_changed)?;
+            anyhow::ensure!(
+                input_changed.status.success(),
+                "input change was not repaired"
+            );
+            anyhow::ensure!(
+                std::fs::read_to_string(&repair_log)?.lines().count() == 5,
+                "runtime input change did not invalidate the marker"
+            );
+
+            std::fs::set_permissions(&repair, std::fs::Permissions::from_mode(0o777))?;
+            let weak_action_permissions = Command::new(&verify)
+                .env("HOME", temp.path().join("home"))
+                .env("AH_RECIPE_STAGE_NAME", &stage.name)
+                .env("AH_RECIPE_STAGE_DEFINITION_SHA256", &changed_definition)
+                .env("AH_PROJECT_BUILD_ROOT", &project_root)
+                .env("AH_RECIPE_STAGE_MARKER_ROOT", &marker_root)
+                .env("AH_TEST_REPAIR_LOG", &repair_log)
+                .env("PATH", &restricted_bin)
+                .output()?;
+            log_output(log, "weak_action_permissions", &weak_action_permissions)?;
+            anyhow::ensure!(
+                !weak_action_permissions.status.success(),
+                "verify accepted a group/world-writable repair action"
+            );
+            std::fs::set_permissions(&repair, std::fs::Permissions::from_mode(0o755))?;
+
+            std::fs::remove_file(project_root.join(".ah-layer3-dependencies-primed"))?;
+            let failed_verify = Command::new(&verify)
+                .env("HOME", temp.path().join("home"))
+                .env("AH_RECIPE_STAGE_NAME", &stage.name)
+                .env("AH_RECIPE_STAGE_DEFINITION_SHA256", &changed_definition)
+                .env("AH_PROJECT_BUILD_ROOT", &project_root)
+                .env("AH_RECIPE_STAGE_MARKER_ROOT", &marker_root)
+                .env("AH_TEST_REPAIR_LOG", &repair_log)
+                .env("PATH", &restricted_bin)
+                .output()?;
+            log_output(log, "failed_verify", &failed_verify)?;
+            anyhow::ensure!(
+                !failed_verify.status.success(),
+                "verify accepted a marker after the required stage state disappeared"
             );
             Ok(())
         });

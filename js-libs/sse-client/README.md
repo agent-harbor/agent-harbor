@@ -98,11 +98,13 @@ client.connect();
 ```typescript
 import { waitForSessionCompletion } from '@agent-harbor/sse-client';
 
-// Wait up to 5 minutes for the session to complete
+// With no second argument, wait without a wall-clock deadline.
 const finalStatus = await waitForSessionCompletion(
   'http://localhost:8080/api/v1/sessions/abc123/events',
-  300000, // 5 minute timeout
 );
+
+// Operators may supply an explicit deadline when one is required:
+// await waitForSessionCompletion(eventsUrl, 300000);
 
 console.log('Session finished with status:', finalStatus);
 // finalStatus will be one of: 'completed', 'failed', 'cancelled', 'stopped'
@@ -113,11 +115,11 @@ console.log('Session finished with status:', finalStatus);
 ```typescript
 import { collectSessionEvents } from '@agent-harbor/sse-client';
 
-// Collect all events until session completes
-const events = await collectSessionEvents(
-  'http://localhost:8080/api/v1/sessions/abc123/events',
-  300000, // 5 minute timeout
-);
+// Collect all events until the session completes, with no deadline timer.
+const events = await collectSessionEvents('http://localhost:8080/api/v1/sessions/abc123/events');
+
+// Operators may supply an explicit deadline when one is required:
+// await collectSessionEvents(eventsUrl, 300000);
 
 console.log('Collected', events.length, 'events');
 
@@ -202,12 +204,12 @@ The main client class for SSE connections.
 
 ### Utility Functions
 
-| Function                                  | Description                         |
-| ----------------------------------------- | ----------------------------------- |
-| `createSSEClient(url, options?)`          | Create a new SSE client             |
-| `waitForSessionCompletion(url, timeout?)` | Wait for session to finish          |
-| `collectSessionEvents(url, timeout?)`     | Collect all events until completion |
-| `isTerminalStatus(status)`                | Check if status is terminal         |
+| Function                                           | Description                                                   |
+| -------------------------------------------------- | ------------------------------------------------------------- |
+| `createSSEClient(url, options?)`                   | Create a new SSE client                                       |
+| `waitForSessionCompletion(url, timeout?, signal?)` | Wait for session to finish; no deadline when omitted          |
+| `collectSessionEvents(url, timeout?, signal?)`     | Collect all events until completion; no deadline when omitted |
+| `isTerminalStatus(status)`                         | Check if status is terminal                                   |
 
 ## License
 

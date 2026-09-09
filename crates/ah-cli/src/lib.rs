@@ -43,6 +43,8 @@ pub mod extras;
 pub mod extras_resolve;
 pub mod feedback_cmd;
 pub mod gc;
+#[cfg(target_os = "linux")]
+pub(crate) mod headless_sway;
 pub mod health;
 pub mod implement;
 pub mod lint;

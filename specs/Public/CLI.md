@@ -3762,11 +3762,21 @@ OPTIONS
                         `auto|cow-overlay|worktree|in-place` (the legacy alias
                         `isolated` decodes to `auto`). Mapped to the loop driver's
                         `--working-copy-mode`. (default: in-place)
-  --timeout <MS>        Per-session timeout in milliseconds, threaded to the loop
-                        driver's `--timeout`. The driver's own default is 10
-                        minutes, which is far too short for real milestone work, so
-                        `ah implement` defaults this to 2 hours.
-                        (default: 7200000)
+  --timeout <MS>        Optional per-session wall-clock deadline in milliseconds
+                        (integer 1..2147483647).
+                        Omit it for the default unbounded behavior: implementation,
+                        coordination, reviewer, supervisor, heartbeat, and
+                        program-authoring sessions wait for terminal lifecycle
+                        state, cancellation, or process/transport failure, with no
+                        deadline timer. An explicit deadline cancels a session that
+                        is still active when it expires. Session-based rigid, smart,
+                        and program loops support this option; agentic mode rejects
+                        it because its live supervisor is governed by process
+                        liveness and the relaunch watchdog instead. The retained
+                        native loop-driver path also honors an explicit value. In
+                        curated-backlog direct-agent mode, expiry terminates the
+                        child as an iteration cap so the outer restart can resume
+                        from the work already produced.
   --max-retries <N>     Max implement->review iterations per milestone before the
                         loop gives up on it. Threaded to the loop driver's
                         `--max-iterations`. NO CLI DEFAULT: when omitted, the loop
@@ -6274,16 +6284,47 @@ ARGUMENTS
 
 OPTIONS
   --recipe                Print only the recipe TOML embedded in the
-                          image.
+                          image's immutable provenance. Fails when the
+                          selected image predates recipe provenance.
   --cache-key             Print only the cache key.
+  --json                  Emit a versioned JSON object. Applies to the
+                          normal view and either projection.
+
+  --recipe and --cache-key are mutually exclusive.
 
 OUTPUT
-  image:   <name>
-  backend: <orchestrator-id>
-  digest:  <sha256>
+  The normal human view prints the image, owning backend, integrity
+  digest, validated catalog artifact identity, layer, recipe/cache/source
+  provenance, execution target, and complete Layer-4 -> Layer-3 ->
+  Layer-2 base lineage. An image that is not managed by the local
+  starting-point catalog still prints its backend and digest, followed by
+  an explicit "metadata: unavailable" line.
 
-  or "image '<name>' not found in any orchestrator's image store" when
-  no backend knows the image.
+  --recipe prints the exact persisted TOML bytes in human mode.
+  --cache-key prints the cache key followed by a newline in human mode.
+
+  JSON output always has schema_version, found, and image. The normal
+  found=true document also has backend, digest, metadata_source,
+  artifact (nullable), and base_lineage. Projection documents add
+  projection plus recipe_toml or cache_key. A missing image is a
+  successful found=false JSON document with null backend/digest/artifact
+  and an empty base_lineage.
+
+  The command validates the selected catalog artifact's canonical
+  identity, indexed fields, layer/type continuity, and every persisted
+  parent before rendering provenance. An ambiguous or duplicate provider
+  reference, malformed/missing lineage, backend read error, or unavailable
+  required digest is an error; these conditions are never reported as image
+  absence. File-backed VM providers may hash the complete image to produce
+  the integrity digest, so inspection cost is proportional to image size and
+  hashing failures are fatal. Current local VM/devcontainer builds persist
+  verbatim validated recipe TOML, capped at 1 MiB, in immutable catalog
+  metadata. AH never substitutes resolved host secret values into these
+  bytes, but all user-authored literals are retained and must not contain
+  secrets. Normal output does not include recipe TOML; only the explicit
+  --recipe projection returns it.
+  Reading provider-native metadata directly from images before falling
+  back to this catalog remains tracked by SC4.
 ```
 
 #### ah vm shell (SC4)

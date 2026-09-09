@@ -1,0 +1,396 @@
+diff --git a/include/common.h b/include/common.h
+--- a/include/common.h
++++ b/include/common.h
+@@ -18,0 +19,3 @@
++	struct wl_output *wl_output;
++	uint32_t wl_output_count;
++	bool pointer_output_required;
+diff --git a/include/pointer.h b/include/pointer.h
+--- a/include/pointer.h
++++ b/include/pointer.h
+@@ -5,0 +6 @@
++	POINTER_ACTION_PROBE,
+@@ -6,0 +8 @@
++	POINTER_ACTION_CLICK_AT,
+@@ -8,0 +11,2 @@
++	POINTER_ACTION_SCROLL_AT,
++	POINTER_ACTION_DRAG,
+@@ -13,0 +18,3 @@
++	uint32_t click_count;
++	uint32_t mods_depressed;
++	uint32_t x, y, to_x, to_y, x_extent, y_extent;
+@@ -16,0 +24 @@
++	struct zwp_virtual_keyboard_v1 *keyboard;
+diff --git a/main.c b/main.c
+--- a/main.c
++++ b/main.c
+@@ -35,0 +36,10 @@
++	if (strcmp(interface, wl_output_interface.name) == 0 &&
++			state->cmd_type == WLRCTL_COMMAND_POINTER &&
++			state->pointer_output_required) {
++		state->wl_output_count++;
++		if (!state->wl_output) {
++			state->wl_output = wl_registry_bind(
++				registry, name, &wl_output_interface, 1
++			);
++		}
++	}
+@@ -39 +49,3 @@
+-		if (state->cmd_type == WLRCTL_COMMAND_KEYBOARD) {
++		if (state->cmd_type == WLRCTL_COMMAND_KEYBOARD ||
++				(state->cmd_type == WLRCTL_COMMAND_POINTER &&
++				 state->pointer_output_required)) {
+@@ -177 +189,5 @@
+-	assert(state.display);
++	if (!state.display) {
++		const char *display_name = getenv("WAYLAND_DISPLAY");
++		die("Could not connect to Wayland display '%s'\n",
++			display_name ? display_name : "(default)");
++	}
+@@ -213,0 +230 @@
++			state.failed = true;
+diff --git a/pointer.c b/pointer.c
+--- a/pointer.c
++++ b/pointer.c
+@@ -0,0 +1 @@
++#define _GNU_SOURCE
+@@ -1,0 +3,3 @@
++#include <ctype.h>
++#include <errno.h>
++#include <fcntl.h>
+@@ -2,0 +7,3 @@
++#include <math.h>
++#include <stdbool.h>
++#include <stdint.h>
+@@ -5,0 +13,3 @@
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
+@@ -11,0 +22 @@
++#include "virtual-keyboard-unstable-v1-client-protocol.h"
+@@ -13,0 +25,2 @@
++extern const char keymap_ascii_raw[];
++
+@@ -18,0 +32 @@
++		{"probe",  POINTER_ACTION_PROBE },
+@@ -19,0 +34 @@
++		{"click-at", POINTER_ACTION_CLICK_AT},
+@@ -22,0 +38,2 @@
++		{"scroll-at", POINTER_ACTION_SCROLL_AT},
++		{"drag", POINTER_ACTION_DRAG},
+@@ -29,0 +47,44 @@
++parse_click_count(const char *count)
++{
++	char *end;
++	errno = 0;
++	long value = strtol(count, &end, 10);
++	if (end == count || *end || errno == ERANGE || (value != 1 && value != 2)) {
++		die("Click count must be 1 or 2, got: '%s'\n", count);
++	}
++	return (uint32_t)value;
++}
++
++static uint32_t
++parse_modifiers(const char *modifiers)
++{
++	uint32_t depressed = 0;
++	char *keys = strdup(modifiers);
++	char *key;
++
++	if (!keys || !*keys) {
++		die("Pointer modifiers cannot be empty\n");
++	}
++	key = strtok(keys, ",");
++	while (key != NULL) {
++		for (size_t i = 0; i < strlen(key); i++) {
++			key[i] = toupper((unsigned char)key[i]);
++		}
++		if (strcmp(key, "SHIFT") == 0) {
++			depressed |= 1;
++		} else if (strcmp(key, "CTRL") == 0) {
++			depressed |= 4;
++		} else if (strcmp(key, "ALT") == 0) {
++			depressed |= 8;
++		} else if (strcmp(key, "SUPER") == 0) {
++			depressed |= 64;
++		} else {
++			die("Unsupported modifier: '%s'\n", key);
++		}
++		key = strtok(NULL, ",");
++	}
++	free(keys);
++	return depressed;
++}
++
++static uint32_t
+@@ -57,0 +119,52 @@
++static void
++parse_managed_fixed(const char *value, wl_fixed_t *fixed)
++{
++	char *end;
++	errno = 0;
++	double parsed = strtod(value, &end);
++	if (end == value || *end || errno == ERANGE || !isfinite(parsed) ||
++			parsed < (double)INT32_MIN / 256.0 ||
++			parsed > (double)INT32_MAX / 256.0) {
++		die("Bad fixed-point value: '%s'\n", value);
++	}
++	*fixed = wl_fixed_from_double(parsed);
++}
++
++static void
++parse_uint(const char *value, uint32_t *parsed, bool nonzero)
++{
++	char *end;
++	errno = 0;
++	if (*value == '-') {
++		die("Bad unsigned integer value: '%s'\n", value);
++	}
++	unsigned long result = strtoul(value, &end, 10);
++	if (end == value || *end || errno == ERANGE || result > UINT32_MAX ||
++			(nonzero && result == 0)) {
++		die("Bad unsigned integer value: '%s'\n", value);
++	}
++	*parsed = (uint32_t)result;
++}
++
++static void
++parse_position_and_extent(struct wlrctl_pointer_command *cmd, char *argv[])
++{
++	parse_uint(argv[1], &cmd->x, false);
++	parse_uint(argv[2], &cmd->y, false);
++	parse_uint(argv[3], &cmd->x_extent, true);
++	parse_uint(argv[4], &cmd->y_extent, true);
++	/* Extents are pixel dimensions, so extent itself is not a pixel. */
++	if (cmd->x >= cmd->x_extent || cmd->y >= cmd->y_extent) {
++		die("Pointer position is outside the coordinate extent\n");
++	}
++}
++
++static void
++set_pointer_button(struct wlrctl_pointer_command *cmd, const char *button)
++{
++	cmd->button = parse_button(button);
++	if (!cmd->button) {
++		die("Unknown button: '%s'\n", button);
++	}
++}
++
+@@ -64,0 +167,5 @@
++	if (argc == 0) {
++		die("Missing pointer action\n");
++	}
++	cmd->click_count = 1;
++
+@@ -66,0 +174,4 @@
++	state->pointer_output_required = cmd->action == POINTER_ACTION_PROBE ||
++		cmd->action == POINTER_ACTION_CLICK_AT ||
++		cmd->action == POINTER_ACTION_SCROLL_AT ||
++		cmd->action == POINTER_ACTION_DRAG;
+@@ -67,0 +179,5 @@
++	case POINTER_ACTION_PROBE:
++		if (argc != 1) {
++			die("Usage: wlrctl pointer probe\n");
++		}
++		break;
+@@ -78,0 +198,13 @@
++	case POINTER_ACTION_CLICK_AT:
++		if (argc < 5 || argc > 8) {
++			die("Usage: wlrctl pointer click-at <x> <y> <x-extent> <y-extent> [button] [count] [modifiers]\n");
++		}
++		parse_position_and_extent(cmd, argv);
++		set_pointer_button(cmd, argc >= 6 ? argv[5] : "left");
++		if (argc >= 7) {
++			cmd->click_count = parse_click_count(argv[6]);
++		}
++		if (argc == 8) {
++			cmd->mods_depressed = parse_modifiers(argv[7]);
++		}
++		break;
+@@ -93,0 +226,26 @@
++	case POINTER_ACTION_SCROLL_AT:
++		if (argc != 7) {
++			die("Usage: wlrctl pointer scroll-at <x> <y> <x-extent> <y-extent> <dy> <dx>\n");
++		}
++		parse_position_and_extent(cmd, argv);
++		parse_managed_fixed(argv[5], &cmd->dy);
++		parse_managed_fixed(argv[6], &cmd->dx);
++		if (!cmd->dx && !cmd->dy) {
++			die("Scroll delta cannot be zero\n");
++		}
++		break;
++	case POINTER_ACTION_DRAG:
++		if (argc != 7) {
++			die("Usage: wlrctl pointer drag <from-x> <from-y> <to-x> <to-y> <x-extent> <y-extent>\n");
++		}
++		parse_uint(argv[1], &cmd->x, false);
++		parse_uint(argv[2], &cmd->y, false);
++		parse_uint(argv[3], &cmd->to_x, false);
++		parse_uint(argv[4], &cmd->to_y, false);
++		parse_uint(argv[5], &cmd->x_extent, true);
++		parse_uint(argv[6], &cmd->y_extent, true);
++		if (cmd->x >= cmd->x_extent || cmd->y >= cmd->y_extent ||
++				cmd->to_x >= cmd->x_extent || cmd->to_y >= cmd->y_extent) {
++			die("Drag position is outside the coordinate extent\n");
++		}
++		break;
+@@ -119,0 +278 @@
++	(void)serial;
+@@ -130,0 +290,33 @@
++setup_modifier_keyboard(struct wlrctl_pointer_command *cmd)
++{
++	int size = strlen(keymap_ascii_raw) + 1;
++	int fd;
++#if defined(MEMFD_CREATE)
++	fd = memfd_create("keymap", 0);
++#elif defined(__FreeBSD__)
++	fd = shm_open(SHM_ANON, O_RDWR, 0600);
++#else
++	char name[] = "/tmp/keymap-XXXXXX";
++	fd = mkstemp(name);
++	unlink(name);
++#endif
++	if (fd < 0 || ftruncate(fd, size) < 0) {
++		die("Could not allocate shm for pointer modifier keymap\n");
++	}
++	void *keymap_data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++	if (keymap_data == MAP_FAILED) {
++		die("Could not map pointer modifier keymap\n");
++	}
++	strcpy(keymap_data, keymap_ascii_raw);
++	munmap(keymap_data, size);
++
++	cmd->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(
++		cmd->state->vkbd_mgr, cmd->state->seat);
++	zwp_virtual_keyboard_v1_keymap(cmd->keyboard,
++		WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, size);
++	close(fd);
++	zwp_virtual_keyboard_v1_modifiers(cmd->keyboard,
++		cmd->mods_depressed, 0, 0, 0);
++}
++
++static void
+@@ -155,0 +348,61 @@
++pointer_move_to(struct zwlr_virtual_pointer_v1 *vptr, uint32_t x, uint32_t y,
++		uint32_t x_extent, uint32_t y_extent)
++{
++	zwlr_virtual_pointer_v1_motion_absolute(vptr, timestamp(),
++		x, y, x_extent, y_extent);
++	zwlr_virtual_pointer_v1_frame(vptr);
++}
++
++static void
++sync_pointer(struct wlrctl *state, const char *operation)
++{
++	if (wl_display_roundtrip(state->display) < 0) {
++		die("Wayland connection failed while %s\n", operation);
++	}
++}
++
++static void
++pointer_focus_at(struct wlrctl_pointer_command *cmd)
++{
++	/* The first motion maps a newly attached device; the second rebases the
++	 * seat's surface focus before dependent button or axis events. */
++	pointer_move_to(cmd->device, cmd->x, cmd->y,
++		cmd->x_extent, cmd->y_extent);
++	sync_pointer(cmd->state, "positioning virtual pointer");
++	pointer_move_to(cmd->device, cmd->x, cmd->y,
++		cmd->x_extent, cmd->y_extent);
++	sync_pointer(cmd->state, "establishing virtual pointer focus");
++	usleep(50 * 1000);
++}
++
++static int32_t
++pointer_axis_steps(wl_fixed_t delta)
++{
++	double value = wl_fixed_to_double(delta);
++	int32_t steps = (int32_t)(value / 120.0);
++	if (steps == 0) {
++		steps = value < 0 ? -1 : 1;
++	}
++	return steps;
++}
++
++static void
++pointer_scroll_wheel(struct zwlr_virtual_pointer_v1 *vptr,
++		wl_fixed_t dy, wl_fixed_t dx)
++{
++	if (dx) {
++		zwlr_virtual_pointer_v1_axis_discrete(vptr, timestamp(),
++			WL_POINTER_AXIS_HORIZONTAL_SCROLL, dx, pointer_axis_steps(dx));
++	}
++	if (dy) {
++		zwlr_virtual_pointer_v1_axis_discrete(vptr, timestamp(),
++			WL_POINTER_AXIS_VERTICAL_SCROLL, dy, pointer_axis_steps(dy));
++	}
++	/* wl_pointer permits source and discrete events in either order, but only
++	 * one source event per frame. wlroots associates this trailing request
++	 * with the pending axis data when the virtual-pointer frame is committed. */
++	zwlr_virtual_pointer_v1_axis_source(vptr, WL_POINTER_AXIS_SOURCE_WHEEL);
++	zwlr_virtual_pointer_v1_frame(vptr);
++}
++
++static void
+@@ -185,4 +435,24 @@
+-	cmd->device =
+-	zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
+-		state->vp_mgr, state->seat
+-	);
++	if (state->pointer_output_required) {
++		if (!state->wl_output || state->wl_output_count != 1) {
++			die("Managed virtual pointer requires exactly one Wayland output (found %u)\n",
++				state->wl_output_count);
++		}
++		cmd->device =
++		zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
++			state->vp_mgr, state->seat, state->wl_output
++		);
++		if (wl_display_roundtrip(state->display) < 0) {
++			die("Could not initialize virtual pointer\n");
++		}
++	} else {
++		cmd->device =
++		zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
++			state->vp_mgr, state->seat
++		);
++	}
++	if (cmd->mods_depressed) {
++		if (!state->vkbd_mgr || !state->seat) {
++			die("Virtual Keyboard interface or seat not found for pointer modifiers!\n");
++		}
++		setup_modifier_keyboard(cmd);
++	}
+@@ -189,0 +460,2 @@
++	case POINTER_ACTION_PROBE:
++		break;
+@@ -193,0 +466,7 @@
++	case POINTER_ACTION_CLICK_AT:
++		pointer_focus_at(cmd);
++		for (uint32_t i = 0; i < cmd->click_count; i++) {
++			pointer_press(cmd->device, cmd->button);
++			pointer_release(cmd->device, cmd->button);
++		}
++		break;
+@@ -199,0 +479,13 @@
++	case POINTER_ACTION_SCROLL_AT:
++		pointer_focus_at(cmd);
++		pointer_scroll_wheel(cmd->device, cmd->dy, cmd->dx);
++		break;
++	case POINTER_ACTION_DRAG:
++		pointer_focus_at(cmd);
++		pointer_press(cmd->device, BTN_LEFT);
++		sync_pointer(state, "pressing virtual pointer button");
++		pointer_move_to(cmd->device, cmd->to_x, cmd->to_y,
++			cmd->x_extent, cmd->y_extent);
++		sync_pointer(state, "dragging virtual pointer");
++		pointer_release(cmd->device, BTN_LEFT);
++		break;
+@@ -203,0 +496,3 @@
++	if (cmd->keyboard) {
++		zwp_virtual_keyboard_v1_modifiers(cmd->keyboard, 0, 0, 0, 0);
++	}
+@@ -212,0 +508,3 @@
++	if (cmd->keyboard) {
++		zwp_virtual_keyboard_v1_destroy(cmd->keyboard);
++	}
