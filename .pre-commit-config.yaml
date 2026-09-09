@@ -108,8 +108,11 @@ repos:
         # Refuses a Cargo.lock that does not satisfy the complete dependency
         # graph or any supported OS target graph. Cargo's generic diagnostic
         # names neither the package nor the edge, so the hook also prints the
-        # exact drift. The recurring detours-rs -> cc edge IS in the pinned
-        # manifest (a build dependency); see check-cargo-lock.py's header.
+        # exact drift. The recurring detours-rs -> cc edge is NOT in the pinned
+        # manifest: revision d2551ceb declares no [build-dependencies] at all
+        # and its build.rs never calls cc::Build::new(). Removing the edge and
+        # re-resolving keeps it removed. If it reappears, a merge or a hand edit
+        # put it back -- drop it. See check-cargo-lock.py's header.
         entry: python3 scripts/hooks/check-cargo-lock.py
         language: system
         files: ^(?:.*/)?Cargo\.(?:lock|toml)$
