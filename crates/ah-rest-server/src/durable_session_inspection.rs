@@ -2201,6 +2201,10 @@ fn ensure_private_directory(path: &Path) -> std::io::Result<()> {
     }
 
     for directory in missing.iter().rev() {
+        // `mut` is needed only by the unix arm below, which sets the mode. On
+        // other targets nothing mutates it, so the binding would warn -- and
+        // `prek` runs clippy with `-D warnings`.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {
