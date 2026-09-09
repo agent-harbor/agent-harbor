@@ -36,6 +36,7 @@ import {
   subsystemHasConverged,
   type RefinementDomain,
 } from '@agent-harbor/workflow-sdk';
+import { readCompletedSession } from './session-double.js';
 
 let tmp: string;
 
@@ -168,6 +169,12 @@ vi.mock('../loops/ask.js', () => ({
 
 vi.mock('@agent-harbor/sdk', () => ({
   sdk: {
+    // The durable session read `waitForSession` performs on every exit;
+    // `tests/session-double.ts` explains why it must report completion.
+    // Called through a wrapper, not passed by reference: `vi.mock` is hoisted
+    // above the imports, so touching the binding while the factory object is
+    // being built can hit its temporal dead zone.
+    readSession: () => readCompletedSession(),
     appendMilestoneEntry: async () => ({}),
     spawnSession: async () => ({ id: 'session-1' }),
     // The consolidation pass the cadence fires on a clean round runs as a
