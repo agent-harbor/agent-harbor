@@ -29,8 +29,23 @@
 # derive the expected edge set from Cargo metadata rather than from assumptions,
 # and they pass with the edge absent.
 #
-# So: if `cc` reappears under `detours-rs`, it was reintroduced by a merge or a
-# stale lock, not by cargo. Remove it and re-run this hook.
+# So: if `cc` reappears under `detours-rs`, it was reintroduced by a merge, a
+# stale lock, or a MODIFIED CARGO CHECKOUT -- not by cargo resolving the pinned
+# revision. Remove it and re-run this hook.
+#
+# That third cause is worth naming because it is the convincing one. Cargo reads
+# `CARGO_HOME/git/checkouts/detours-rs-*/<short-rev>/` as a working tree, so if
+# anything edits a file there, `cargo metadata` faithfully reports a manifest
+# that does not exist at the pinned revision and `--locked` then insists the lock
+# match it. That happened on a Windows dev box: the checkout had gained a
+# hand-added `[build-dependencies] cc = "1"`, which made every tool agree the
+# edge was required and produced a very convincing wrong answer. Check the
+# checkout before believing the tool:
+#
+#     git -C <checkout> status --porcelain          # must be empty
+#     git -C <checkout> show <rev>:Cargo.toml       # object store, not worktree
+#
+# and restore it with `git -C <checkout> checkout -- .` if it is dirty.
 #
 # Historically nothing caught the drift because the relevant hosts did not run
 # the same check. This gate makes the contract identical everywhere. Its
