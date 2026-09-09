@@ -1083,17 +1083,22 @@ impl FsSnapshotProvider for AgentFsProvider {
             // On macOS/Linux, AgentFS can use either FUSE or interpose mode.
             // The mode is determined by the configured AgentFsMode.
             let effective_mode = self.effective_mode();
-            tracing::info!(mode = ?effective_mode, "AgentFS mode for macOS");
+            tracing::info!(
+                mode = ?effective_mode,
+                platform = std::env::consts::OS,
+                "AgentFS mode selected"
+            );
 
             match effective_mode {
                 AgentFsMode::Fuse => {
-                    // FUSE mode requested - this requires macFUSE and a FUSE mount
-                    tracing::info!("Using macOS FUSE mode");
+                    // FUSE mode requested - this requires a FUSE mount
+                    // (libfuse on Linux, macFUSE on macOS).
+                    tracing::info!("Using AgentFS FUSE mode");
                     match self.prepare_fuse_workspace(repo, mode) {
                         Ok(workspace) => {
                             tracing::info!(
                                 workspace = %workspace.exec_path.display(),
-                                "Successfully prepared macOS FUSE workspace"
+                                "Successfully prepared AgentFS FUSE workspace"
                             );
                             return Ok(workspace);
                         }
@@ -1147,8 +1152,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                     ));
                 }
                 AgentFsMode::Auto | AgentFsMode::Interpose => {
-                    // Use interpose mode (default on macOS)
-                    tracing::info!("Using macOS interpose mode");
+                    // Use interpose mode (the default on macOS; also available
+                    // on Linux via library injection).
+                    tracing::info!("Using AgentFS interpose mode");
                 }
             }
 
