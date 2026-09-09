@@ -274,6 +274,26 @@ For example, `ah tui --name dev` starts a "dev" dashboard that runs alongside th
 
 **Auto-naming**: when no `--name` is given and a default dashboard session already exists, the next available numeric name ("2", "3", ..., "99") is chosen automatically, falling back to `pid-<PID>` if all slots are occupied.
 
+#### Multiplexer window references
+
+A session's window and pane references are recorded when the session is created
+and used for its whole lifetime — to attach to it, to send it input, and to tear
+it down.
+
+**Invariant: a reference resolves to the same pane for as long as the session
+exists.** Creating a later session must never change which pane an earlier
+session's reference addresses.
+
+This is a correctness requirement rather than a convenience. A reference that
+silently re-points sends one session's input to another session's pane and tears
+down the wrong window on cleanup — a cross-session failure that produces no
+error at the point where it occurs.
+
+Multiplexer backends must therefore append new windows rather than inserting
+them at an index that shifts existing windows. Where a backend can only express
+positional insertion, it must resolve and store an identifier that later
+positional changes cannot invalidate.
+
 #### Arena Mode (TUI Feature)
 
 **Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Arena mode is a TUI-level feature activated from draft cards in the dashboard. It has no dedicated CLI subcommand; instead, it is controlled via the dashboard UI and configuration keys.
@@ -351,6 +371,66 @@ the prompt against about seven phrases (`"dogfooding campaign"`, `"fix all
 failing tests"`, `"repeated focused passes"`, …). Any other prompt ran locally
 and `--remote-server` was silently ignored. That heuristic has been removed
 rather than extended.
+
+##### The task branch
+
+`BRANCH_NAME` names the branch the task's work is **delivered on**. It is the
+name the caller will look for afterwards, and the name `--push-to-remote`
+publishes.
+
+Internally a task's agent works on a session branch named after the session id,
+allocated by [`ah branch create --task-id`](#ah-branch). That name is an
+implementation detail: callers are not expected to discover it, and it is not
+the contract.
+
+Invariants:
+
+- `BRANCH_NAME` **exists and contains the task's work** once the task reaches a
+  terminal state. A caller who named a branch and later finds only task
+  metadata on it has been told nothing went wrong while receiving nothing.
+- `--push-to-remote` publishes `BRANCH_NAME` **only after** it carries the
+  work. Publishing at creation time, before the agent has run, publishes an
+  empty branch and is a defect rather than a race.
+- Advancing `BRANCH_NAME` onto the session branch is a **fast-forward**. If it
+  cannot fast-forward, the command reports the divergence rather than merging
+  or force-updating: the caller's branch is never silently rewritten.
+- Omitting `BRANCH_NAME` is supported; the session branch is then the only
+  branch and no delivery step is implied.
+
+> **Status — unimplemented, and the gap is load-bearing.** As of 2026-09
+> nothing advances `BRANCH_NAME` onto the session branch, and the push path
+> runs at _create_ time, before the agent starts. Two resolutions are open, and
+> the choice spans the CLI, the daemon and the REST surface:
+>
+> 1. **Delivery-on-completion** (proposed): the session's terminal transition
+>    fast-forwards `BRANCH_NAME`, and push moves to that point. This matches
+>    what a caller typing a branch name expects and keeps one contract for both
+>    local and remote execution.
+> 2. **Session branch is the contract**: `BRANCH_NAME` becomes a base selector
+>    only, the session branch is surfaced in the CLI output and the REST
+>    payload, and `--push-to-remote` publishes that instead. Honest, but it
+>    makes the caller learn a name they did not choose.
+>
+> Until this is settled, `--push-to-remote` is unreliable for `ah task create`.
+
+##### Workspace allocation
+
+Creating a task allocates **exactly one** workspace.
+
+Determining _which_ provider and working-copy mode a task will use is a
+**query**, answered from capability detection. It must not allocate: no
+worktree, no snapshot, no mount, no daemon start, and no mutation of process
+environment. Planning that allocates is indistinguishable from a leak, because
+the caller holds no handle with which to release what it never asked for.
+
+This follows the resource discipline in
+[Task-Resource-Management](Task-Resource-Management.milestones.org): a durable
+cleanup obligation is recorded **before** a resource is allocated. A resource
+allocated by a planning step has no obligation recorded against it and is
+therefore impossible to reclaim by construction.
+
+`--fs-snapshots disable` resolves to in-place mode and keeps the caller's own
+working copy — the single case in which no workspace is allocated at all.
 
 #### ah ssh / ah winrm (SSH Remote Sessions)
 
