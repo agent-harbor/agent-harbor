@@ -36,6 +36,7 @@ import {
   subsystemHasConverged,
   type RefinementDomain,
 } from '@agent-harbor/workflow-sdk';
+import { readCompletedSession } from './session-double.js';
 
 let tmp: string;
 
@@ -47,6 +48,19 @@ let reviewPrompts: string[] = [];
 let triagePrompts: string[] = [];
 /** Which reviewer lens the triage cannot be read for, this test. */
 let unreadableFor: string[] = [];
+/**
+ * Whether the first round's triage accepts a finding.
+ *
+ * `Spec-Writing.md` clause 5 refuses to converge a campaign in which no round
+ * ever found anything, so a convergence CONTROL has to drive a campaign that
+ * found something and then stopped finding things — which is what convergence
+ * means. Opt-in rather than always-on: the unreadable-verdict case below asserts
+ * the exact `:reviewers:` list of every round, and a seeded finding would give
+ * its first round a different one.
+ */
+let seedFindingInFirstRound = false;
+/** How many rounds have been recorded, so the seed applies to the first only. */
+let recordedRounds = 0;
 /** The loop body's promise, so a `runLoop`-launched body can be awaited. */
 let body: Promise<void> | undefined;
 
@@ -77,8 +91,16 @@ vi.mock('../loops/ask.js', () => ({
       // against what the writer was actually told.
       const ledger = args.find(a => a.startsWith('--ledger='))!.slice('--ledger='.length);
       const reviewers = args.find(a => a.startsWith('--reviewers='))!.slice('--reviewers='.length);
-      const newMustFix = args.find(a => a.startsWith('--new-must-fix='))!.slice(16);
-      const frame = args.find(a => a.startsWith('--frame-challenges='))!.slice(19);
+      // Sliced by the FLAG's own length rather than a hand-counted offset:
+      // `--new-must-fix=` is 15 characters, and the literal 16 that used to be
+      // here dropped the first digit of every value. It went unnoticed because
+      // every round this file drove recorded `0`, whose first digit is the
+      // whole number — so the double silently reported "nothing found" for a
+      // round that found something.
+      const flagValue = (flag: string): string =>
+        args.find(a => a.startsWith(`${flag}=`))!.slice(flag.length + 1);
+      const newMustFix = flagValue('--new-must-fix');
+      const frame = flagValue('--frame-challenges');
       fs.mkdirSync(path.dirname(ledger), { recursive: true });
       const existing = fs.existsSync(ledger) ? fs.readFileSync(ledger, 'utf8') : '';
       const roundNumber = (existing.match(/^\*\*\*\* Round /gm) ?? []).length + 1;
@@ -96,6 +118,7 @@ vi.mock('../loops/ask.js', () => ({
           `:rounds_since_new_must_fix: ${roundNumber}\n` +
           `:consolidation_passes: 0\n:END:\n\n`,
       );
+      recordedRounds += 1;
       return 'needs_changes\n';
     }
     return '';
@@ -122,12 +145,36 @@ vi.mock('../loops/ask.js', () => ({
         reason: 'no provider produced the triage in the declared shape',
       };
     }
+    if (seedFindingInFirstRound && recordedRounds === 0) {
+      return {
+        kind: 'value',
+        provider: 'mock',
+        value: {
+          findings: [
+            {
+              status: 'ACCEPT',
+              severity: 'high',
+              location: 'Architecture.md',
+              section: 'Reliability',
+              summary: 'Define retry budgets.',
+              instruction: 'Specify bounded retries.',
+            },
+          ],
+        },
+      };
+    }
     return { kind: 'value', provider: 'mock', value: { findings: [] } };
   },
 }));
 
 vi.mock('@agent-harbor/sdk', () => ({
   sdk: {
+    // The durable session read `waitForSession` performs on every exit;
+    // `tests/session-double.ts` explains why it must report completion.
+    // Called through a wrapper, not passed by reference: `vi.mock` is hoisted
+    // above the imports, so touching the binding while the factory object is
+    // being built can hit its temporal dead zone.
+    readSession: () => readCompletedSession(),
     appendMilestoneEntry: async () => ({}),
     spawnSession: async () => ({ id: 'session-1' }),
     // The consolidation pass the cadence fires on a clean round runs as a
@@ -185,6 +232,8 @@ beforeEach(() => {
   reviewPrompts = [];
   triagePrompts = [];
   unreadableFor = [];
+  seedFindingInFirstRound = false;
+  recordedRounds = 0;
   body = undefined;
 });
 
@@ -302,16 +351,30 @@ describe('one refinement engine, three domains', () => {
     it(`converges the same ${domain} campaign once both verdicts are readable`, async () => {
       // The control. Without it the case above would also pass against an
       // engine that simply never converges anything, which is not the property.
+      //
+      // Three rounds, the first of which finds something: that is what a
+      // converging campaign LOOKS like under the full gate — a finding, then
+      // two independent re-reviews that surface nothing new. A campaign of
+      // clean rounds alone is refused by clause 5 in every domain, and using
+      // one here would make this control assert a convergence the gate does
+      // not grant.
       unreadableFor = [];
-      await runRigidLoop(domain, 2);
+      seedFindingInFirstRound = true;
+      await runRigidLoop(domain, 3);
 
       const calls = recordRoundCalls();
-      expect(calls.length).toBeGreaterThanOrEqual(2);
+      expect(calls.length).toBeGreaterThanOrEqual(3);
       for (const call of calls) {
         expect(flagOf(call, '--reviewers').split(',').filter(Boolean)).toHaveLength(2);
       }
       const ledger = flagOf(calls[0]!, '--ledger');
       const parsed = parseRefinementLedger(fs.readFileSync(ledger, 'utf8'));
+      // The productive round reached the ledger, in this domain's own ledger
+      // file: clause 5 is a property of the recorded history, so a loop that
+      // found something and failed to record it would converge nothing.
+      expect(parsed.subsystems[0]!.rounds.filter(round => round.newMustFixCount > 0)).toHaveLength(
+        1,
+      );
       expect(subsystemHasConverged(parsed.subsystems[0]!)).toBe(true);
     });
   }

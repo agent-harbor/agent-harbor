@@ -175,7 +175,7 @@ export class OneOffStrategy implements ExecutionStrategy {
           completedMilestones: [],
         };
       } else {
-        context.setError(`Session ended with status: ${finalStatus}`);
+        await context.setError(`Session ended with status: ${finalStatus}`);
         await transitionTo('failed', `Session ${finalStatus}`);
         return {
           success: false,
@@ -186,7 +186,7 @@ export class OneOffStrategy implements ExecutionStrategy {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      context.setError(message);
+      await context.setError(message);
       log(`Error in ONE_OFF execution: ${message}`);
       await transitionTo('failed', message);
 

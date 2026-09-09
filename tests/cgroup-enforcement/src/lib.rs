@@ -391,6 +391,15 @@ impl Drop for OwnedProcessGroup {
     }
 }
 
+/// Become the subreaper for the boundary about to be spawned.
+///
+/// `PR_SET_CHILD_SUBREAPER` is a Linux-only `prctl(2)` operation
+/// (<https://man7.org/linux/man-pages/man2/prctl.2.html>): it makes orphaned
+/// descendants reparent to this process instead of PID 1, which is what lets
+/// [`OwnedProcessGroup`] positively reap the whole boundary rather than merely
+/// signal it. `libc::prctl` and `libc::PR_SET_CHILD_SUBREAPER` do not exist in
+/// the libc bindings for other targets, so the call site has to be gated.
+#[cfg(target_os = "linux")]
 fn enable_child_subreaper() -> io::Result<()> {
     // SAFETY: `prctl` receives the documented integer-only
     // `PR_SET_CHILD_SUBREAPER` operation and no pointers.
@@ -399,6 +408,24 @@ fn enable_child_subreaper() -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Refuse to establish an owned boundary where no subreaper equivalent exists.
+///
+/// Non-Linux targets (macOS in particular) have no `PR_SET_CHILD_SUBREAPER`
+/// analogue, so an orphaned grandchild reparents to PID 1 and
+/// `waitpid(-pgid, ...)` reports `ECHILD` instead of the descendant. Returning
+/// `Ok(())` here would leave [`OwnedProcessGroup`] silently claiming a
+/// containment guarantee it cannot deliver, so this fails loudly instead. The
+/// crate builds everywhere (the repo-wide clippy hook runs on macOS); only the
+/// Linux-only guarantee is withheld.
+#[cfg(not(target_os = "linux"))]
+fn enable_child_subreaper() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "PR_SET_CHILD_SUBREAPER has no equivalent on this target; an owned \
+         process boundary cannot reap reparented descendants here",
+    ))
 }
 
 /// Probe whether any process (including a zombie) remains in a group.

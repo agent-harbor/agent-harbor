@@ -7,27 +7,30 @@
 #
 # Why this exists
 # ---------------
-# The `detours-rs -> cc` edge in `Cargo.lock` has flip-flopped for months, on
-# the belief that it was spurious -- that the pinned d2551ceb manifest declares
-# only `windows 0.48`. That belief is false, and believing it is exactly what
-# kept the entry oscillating. `cargo metadata` says so itself:
+# The `detours-rs -> cc` edge in `Cargo.lock` has flip-flopped for months. It is
+# spurious, and it must NOT be in the lock. The pinned d2551ceb manifest is the
+# authority, and it declares exactly one dependency:
 #
-#     {"name":"windows", ..., "kind":null,    "req":"^0.48"}
-#     {"name":"cc",      ..., "kind":"build", "req":"^1"}
+#     [dependencies.windows]
+#     version = "0.48"
 #
-# `cc` is a real build dependency -- the crate's `build.rs` calls
-# `cc::Build::new()` -- so the lock MUST carry the edge. Delete it and the very
-# next `cargo metadata --locked` over the complete graph fails with
+# There is no `[build-dependencies]` section at all. The crate does ship a
+# `build.rs`, but it shells out to `nmake` to build Detours and then emits
+# `cargo:rustc-link-*`; it never calls `cc::Build::new()`. So `cc` is not a
+# dependency of this package by any route.
 #
-#     error: the lock file ... needs to be updated but --locked was passed
-#     + "cc"
+# An earlier revision of this header asserted the opposite -- that `cc` was a
+# real build dependency and that cargo would "put it straight back" if removed.
+# That was checked and is false. With the edge deleted, `cargo metadata` over
+# the complete unfiltered graph re-resolves and *keeps* it deleted, and this
+# hook then passes for the complete graph and for all nine production targets,
+# including both `*-pc-windows-msvc` targets -- the ones the edge was supposed
+# to be required for. The regression tests in `scripts/test_check_cargo_lock.py`
+# derive the expected edge set from Cargo metadata rather than from assumptions,
+# and they pass with the edge absent.
 #
-# i.e. Cargo puts it straight back. Do not remove it again.
-#
-# The reason this looked host-specific is the check below: the complete,
-# unfiltered graph is the lock-integrity gate, while a `--filter-platform` run
-# can omit build dependencies and therefore never notices the missing edge. A
-# green filtered run is not evidence that the edge is unnecessary.
+# So: if `cc` reappears under `detours-rs`, it was reintroduced by a merge or a
+# stale lock, not by cargo. Remove it and re-run this hook.
 #
 # Historically nothing caught the drift because the relevant hosts did not run
 # the same check. This gate makes the contract identical everywhere. Its

@@ -13,6 +13,7 @@ import {
   assertNotGutted,
   bundleTopic,
   contradictoryKeys,
+  DESIGN_VOICE_BANNED_MARKERS,
   designVoiceViolations,
   guttingFloorViolation,
   lintDesignAsPlannedVoice,
@@ -31,6 +32,68 @@ describe('design-as-planned voice', () => {
     expect(violations).toHaveLength(1);
     expect(violations[0]!.marker).toBe('was updated');
     expect(violations[0]!.line).toContain('backoff');
+  });
+
+  // Every marker on the list, stated INDEPENDENTLY of the list.
+  //
+  // Two mutations shaped this test, and the second is the interesting one:
+  //
+  //  1. The hand-picked cases above sample three of the list's TWENTY-TWO
+  //     markers, so nineteen were unguarded. Deleting `'changed from'` from
+  //     `DESIGN_VOICE_BANNED_MARKERS` left this whole suite green. The Rust twin
+  //     (`crates/ah-cli/src/spec.rs`, byte-identical list, used by the
+  //     `--apply-findings` voice-repair loop) sampled a DIFFERENT four and did
+  //     catch that particular phrase — but it sampled only four, and deleting
+  //     `"per the review"` there left its whole `spec::` suite green. And
+  //     because the two lists are independent duplicates, neither language's
+  //     suite can see an edit to the other's list at all.
+  //  2. Re-writing this case to LOOP OVER `DESIGN_VOICE_BANNED_MARKERS` does not
+  //     fix that: the deletion stays green, because a test that derives its
+  //     cases from the constant it guards simply loses a case when the constant
+  //     loses an entry. That is a gate whose input is stated by the thing being
+  //     gated — the shape this campaign keeps finding.
+  //
+  // So the expected list is written out here, literally. It is also the parity
+  // mechanism for the two implementations: the lists are byte-identical by
+  // contract, so changing one language's markers means changing this golden list
+  // and the Rust one, where a reviewer can see both halves of the change.
+  it('bans exactly this list of markers, and trips on every one of them', () => {
+    const expected = [
+      'previously documented',
+      'previously said',
+      'previously specified',
+      'previously stated',
+      'previously required',
+      'changed from',
+      'addresses issue',
+      'addresses the issue',
+      'review found',
+      'as noted in the review',
+      'per the review',
+      'changelog',
+      'was updated',
+      'has been updated',
+      'now updated',
+      'we updated',
+      'updated to reflect',
+      'updated to address',
+      'was fixed',
+      'has been fixed',
+      'now fixed',
+      'we fixed',
+    ];
+    expect(Array.from(DESIGN_VOICE_BANNED_MARKERS)).toEqual(expected);
+
+    for (const marker of expected) {
+      const original = '# S\n\n- Baseline.\n';
+      // The scaffold carries no marker of its own, so the only thing this line
+      // can trip is `marker` itself.
+      const line = `- The retry budget ${marker} five attempts.`;
+      const violations = designVoiceViolations(original, `${original}${line}\n`);
+      expect(violations, `expected ${JSON.stringify(marker)} to trip the voice lint`).toEqual([
+        { marker, line },
+      ]);
+    }
   });
 
   it('ignores a pre-existing slip that this edit did not add', () => {

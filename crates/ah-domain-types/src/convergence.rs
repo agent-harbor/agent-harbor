@@ -25,6 +25,11 @@
 //!   [`meets_survived_re_review_floor`] — the streak rule, which is where the
 //!   reviewer floor has to be applied to EVERY round of the streak rather than
 //!   only to the last one.
+//! * [`MIN_ROUNDS_WITH_FINDINGS`] / [`round_recorded_a_finding`] /
+//!   [`meets_findings_history_floor`] — the INERTNESS floor. Every rule above
+//!   reads the clean end of a round, so all of them together are cleared by a
+//!   campaign that reviewed diligently and found nothing ever. This one is the
+//!   only rule that reads the subsystem's whole history rather than its tail.
 //!
 //! What is deliberately NOT here: how a verdict is *derived*. The graph reads a
 //! node's validated `result`; the ledger reads a recorded round. Those are
@@ -39,6 +44,12 @@
 //! | `ah-cli::spec::subsystem_has_converged` | the DURABLE org ledger `:status:` | `use` |
 //! | `packages/workflow-sdk/src/ledger.ts` | the in-memory ledger gate | generated constants |
 //! | `ah-lib/loops/refinement.ts` | the round's eligibility check | re-export of the above |
+//!
+//! The task-graph gate is the one caller that does NOT apply the inertness
+//! floor, and the omission is structural rather than an oversight: it decides
+//! one round's reviewer nodes and has no subsystem history to read. The floor is
+//! a statement about a round SEQUENCE, so the two ledger gates — which do hold a
+//! history — are the only places it can be applied.
 //!
 //! TypeScript cannot `use` a Rust module, so the seam for the two TS callers is
 //! GENERATED CONSTANTS: [`typescript_module`] renders the checked-in file at
@@ -157,6 +168,44 @@ pub fn meets_survived_re_review_floor(survived_re_reviews: usize) -> bool {
     survived_re_reviews >= MIN_SURVIVED_RE_REVIEWS
 }
 
+/// A subsystem converges only after at least this many of its rounds recorded a
+/// new must-fix finding.
+///
+/// `Spec-Writing.md` §"Convergence, defined" clause 5. The first four gate
+/// conditions all read the CLEAN end of a round: reviewers that found nothing,
+/// no contradiction, no open frame challenge, a streak of such rounds. Every one
+/// of them is satisfied by a campaign whose review, triage or apply step is
+/// INERT — reviewers dispatched and read, triage accepting nothing it is given,
+/// an apply step guarded by `findings.length > 0` that therefore never runs. Two
+/// such rounds clear the streak floor and the subsystem is stamped `completed`
+/// having changed nothing and learned nothing.
+///
+/// Clause 4's own rationale is why one finding is enough to ask for: subsystems
+/// reliably surface a fresh tail on their first re-review, so a history without a
+/// single finding is anomalous, and this floor is what makes the anomaly refuse
+/// rather than certify.
+pub const MIN_ROUNDS_WITH_FINDINGS: usize = 1;
+
+/// Did this round record a new must-fix finding?
+///
+/// The one signal that distinguishes "the reviewers found nothing" from "the
+/// pipeline cannot produce a finding". It is deliberately NOT conditioned on the
+/// reviewer floor: a round that found something found something, whatever its
+/// roster looked like, and the streak rule above is where roster size matters.
+pub fn round_recorded_a_finding(new_must_fix_count: usize) -> bool {
+    new_must_fix_count > 0
+}
+
+/// Has the subsystem's history shown that its reviewers can find anything?
+///
+/// There is deliberately no waiver. A genuinely finding-free subsystem never
+/// converges under this floor and is stopped by `--rounds N` instead — stopping
+/// at a round cap claims nothing, whereas a waiver would let the one party
+/// holding no evidence certify the evidence.
+pub fn meets_findings_history_floor(rounds_with_findings: usize) -> bool {
+    rounds_with_findings >= MIN_ROUNDS_WITH_FINDINGS
+}
+
 /// Where [`typescript_module`]'s output is checked in, relative to the repo root.
 pub const GENERATED_TYPESCRIPT_PATH: &str = "packages/workflow-sdk/src/generated/convergence.ts";
 
@@ -215,9 +264,39 @@ export function roundCountsAsSurvivedReReview(
 ): boolean {{
   return newMustFixCount === 0 && distinctCleanReviewers >= MIN_CLEAN_INDEPENDENT_REVIEWERS;
 }}
+
+/**
+ * A subsystem converges only after at least this many of its rounds recorded a
+ * new must-fix finding.
+ *
+ * `Spec-Writing.md` clause 5. The other four gate conditions all read the CLEAN
+ * end of a round, so an INERT campaign — reviewers read, triage accepting
+ * nothing, an apply step that never runs — satisfies every one of them.
+ */
+export const MIN_ROUNDS_WITH_FINDINGS = {min_with_findings};
+
+/**
+ * Did this round record a new must-fix finding?
+ *
+ * Mirrors `round_recorded_a_finding` in the Rust home.
+ */
+export function roundRecordedAFinding(newMustFixCount: number): boolean {{
+  return newMustFixCount > 0;
+}}
+
+/**
+ * Has the subsystem's history shown that its reviewers can find anything?
+ *
+ * Mirrors `meets_findings_history_floor` in the Rust home. There is no waiver:
+ * a genuinely finding-free subsystem is stopped by `--rounds N`, not converged.
+ */
+export function meetsFindingsHistoryFloor(roundsWithFindings: number): boolean {{
+  return roundsWithFindings >= MIN_ROUNDS_WITH_FINDINGS;
+}}
 "#,
         min_clean = MIN_CLEAN_INDEPENDENT_REVIEWERS,
         min_survived = MIN_SURVIVED_RE_REVIEWS,
+        min_with_findings = MIN_ROUNDS_WITH_FINDINGS,
     )
 }
 
@@ -306,6 +385,55 @@ mod tests {
              AH_UPDATE_GENERATED=1 rather than editing either side by hand.",
             generated.display()
         );
+    }
+
+    /// The inertness floor, stated over the shape it exists for: a history of
+    /// rounds that were reviewed, were clean, and found nothing — ever.
+    ///
+    /// Every round below individually PASSES `round_counts_as_survived_re_review`
+    /// with a full reviewer roster, which is what makes the case dangerous: the
+    /// streak floor, the reviewer floor, the contradiction signal and the frame
+    /// challenge are all satisfied. Only this floor separates it from a campaign
+    /// that actually did something.
+    #[test]
+    fn a_history_that_never_found_anything_does_not_clear_the_findings_floor() {
+        let inert = [0usize; 5];
+        let found = inert.iter().copied().filter(|c| round_recorded_a_finding(*c)).count();
+        assert_eq!(found, 0);
+        assert!(!meets_findings_history_floor(found));
+        // …while every one of those rounds is a survived re-review on its own.
+        for count in inert {
+            assert!(round_counts_as_survived_re_review(
+                count,
+                MIN_CLEAN_INDEPENDENT_REVIEWERS
+            ));
+        }
+
+        // The CONTROL: one round that found something is enough, and it is
+        // enough even though that round is not itself a survived re-review.
+        let productive = [2usize, 0, 0];
+        let found = productive.iter().copied().filter(|c| round_recorded_a_finding(*c)).count();
+        assert_eq!(found, 1);
+        assert!(meets_findings_history_floor(found));
+        assert!(!round_counts_as_survived_re_review(
+            productive[0],
+            MIN_CLEAN_INDEPENDENT_REVIEWERS
+        ));
+    }
+
+    /// The floor is about the FINDING, not about who was in the room.
+    ///
+    /// A round that surfaced a must-fix gap with a roster too small to certify
+    /// anything still proves the pipeline can produce a finding, which is the
+    /// only thing this floor asks. Conditioning it on the reviewer floor as well
+    /// would make a small-roster campaign unable to ever clear it, and the
+    /// reviewer floor is already enforced where roster size belongs.
+    #[test]
+    fn the_findings_floor_is_independent_of_the_reviewer_floor() {
+        assert!(round_recorded_a_finding(1));
+        assert!(!round_recorded_a_finding(0));
+        assert!(meets_findings_history_floor(MIN_ROUNDS_WITH_FINDINGS));
+        assert!(!meets_findings_history_floor(MIN_ROUNDS_WITH_FINDINGS - 1));
     }
 
     #[test]

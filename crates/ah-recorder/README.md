@@ -10,6 +10,7 @@ This crate implements the core functionality for `ah agent record` command, prov
 - **Terminal State Tracking**: Faithful terminal emulation using `vt100` parser
 - **Compressed Recording Format**: Brotli-compressed `.ahr` file format with timestamped PTY records
 - **Snapshots**: JSONL-based snapshot tracking for instruction anchoring
+- **Snapshot IPC**: Private Unix socket or Windows named-pipe endpoint for snapshot notifications
 - **Byte-perfect Fidelity**: Preserves all terminal output including control sequences
 
 ## File Format
@@ -101,6 +102,7 @@ ah agent record --cols 120 --rows 40 -- vim file.txt
 2. **writer.rs**: Block-based writer with Brotli compression
 3. **pty.rs**: PTY management and vt100 terminal state tracking
 4. **snapshots.rs**: JSONL snapshot writer and reader
+5. **ipc.rs**: Cross-platform snapshot notification server and SSZ protocol
 
 ### Design Principles
 
@@ -114,7 +116,7 @@ ah agent record --cols 120 --rows 40 -- vim file.txt
 The crate includes comprehensive unit tests:
 
 ```bash
-cargo test -p ah-recorder
+just test-rust-package ah-recorder
 ```
 
 Tests cover:
@@ -132,14 +134,10 @@ See [specs/Public/ah-agent-record.md](../../specs/Public/ah-agent-record.md) for
 
 ## Future Work
 
-The following features are planned for future iterations:
+The following extensions remain planned:
 
-- **Live Ratatui Viewer**: Real-time TUI rendering from vt100 model
-- **IPC Server**: Unix domain socket for external instruction injection
-- **Replay Command**: `ah agent replay` with export functionality
-- **Interleaved Reports**: Export final lines merged with snapshots (md/json/csv)
 - **Frame Index**: Optional footer for faster random access
-- **SSE Bridge**: Streaming events to external dashboards
+- **External SSE Bridge**: Direct streaming to external dashboards
 
 ## License
 

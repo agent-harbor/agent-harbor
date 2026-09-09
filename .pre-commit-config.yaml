@@ -108,8 +108,11 @@ repos:
         # Refuses a Cargo.lock that does not satisfy the complete dependency
         # graph or any supported OS target graph. Cargo's generic diagnostic
         # names neither the package nor the edge, so the hook also prints the
-        # exact drift. The recurring detours-rs -> cc edge IS in the pinned
-        # manifest (a build dependency); see check-cargo-lock.py's header.
+        # exact drift. The recurring detours-rs -> cc edge is NOT in the pinned
+        # manifest: revision d2551ceb declares no [build-dependencies] at all
+        # and its build.rs never calls cc::Build::new(). Removing the edge and
+        # re-resolving keeps it removed. If it reappears, a merge or a hand edit
+        # put it back -- drop it. See check-cargo-lock.py's header.
         entry: python3 scripts/hooks/check-cargo-lock.py
         language: system
         files: ^(?:.*/)?Cargo\.(?:lock|toml)$
@@ -414,10 +417,23 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
+          # Resolve the binary through CARGO_TARGET_DIR, and always build it.
+          #
+          # The previous form was `if [ -x target/debug/ah ]` — reuse it, else
+          # build — and it was wrong twice over on any checkout that redirects
+          # its target directory (this repo does, via the Nix dev shell):
+          #   1. `cargo build` writes to $CARGO_TARGET_DIR while AH_BIN pointed
+          #      at ./target, so the else-branch resolved the wrong path.
+          #   2. Reusing an existing binary at all is unsound: a stale
+          #      `target/debug/ah` satisfies the -x test forever, so the gate
+          #      silently lints with whatever binary happens to sit there.
+          #      Observed running a 17-day-old `ah` that predated the rules it
+          #      was meant to enforce, and that exited 1 on a file the current
+          #      binary accepts.
+          # A no-op incremental build costs ~2s, which is the right price for a
+          # gate that is otherwise not gating.
           AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
-          if [ ! -x "$AH_BIN" ]; then
-            cargo build -p ah-cli --bin ah >/dev/null
-          fi
+          cargo build -p ah-cli --bin ah >/dev/null
           exec "$AH_BIN" lint "$@"
           ' --
         language: system
@@ -444,10 +460,11 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
+          # Same resolution as the milestone-lint hook above, and for the same
+          # reason: a stale ./target/debug/ah shadowed the real binary under
+          # $CARGO_TARGET_DIR, so this gate ran code that predated its own rules.
           AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
-          if [ ! -x "$AH_BIN" ]; then
-            cargo build -p ah-cli --bin ah >/dev/null
-          fi
+          cargo build -p ah-cli --bin ah >/dev/null
           exec "$AH_BIN" lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
           ' --
         language: system

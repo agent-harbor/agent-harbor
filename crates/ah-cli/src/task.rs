@@ -6937,18 +6937,45 @@ exit {}
         // absent. Record it instead of reporting "program not found" as a
         // product failure.
         //
-        // Gated on the PLATFORM, not on whether `zfs` happens to be on PATH:
-        // on unix a missing dataset/delegation must stay a hard error, since
-        // that is the case where a stale environment could otherwise
-        // masquerade as a passing run. Contrast the ledger-only
+        // Contrast the ledger-only
         // `production_zfs_intent_precedes_substrate_allocation`, which carries
         // no substrate dependency and therefore runs on every platform.
+        //
+        // The two skips below are the complete set of UNPROVISIONABLE hosts,
+        // and nothing else skips: everything after them is a hard error, so a
+        // host that could have the dataset but does not still fails loudly.
         if cfg!(windows) {
             ci_skip_tracker::skip!(
                 "ZFS has no Windows implementation (the provider and its \
                  privileged snapshot daemon are unix-gated), so the ZFS \
                  substrate integration test cannot run on this platform. Runs \
                  unskipped on unix hosts with the test dataset provisioned."
+            );
+        }
+        // The second unprovisionable case, and the ONLY other one: a unix host
+        // with no ZFS userland at all. `scripts/create-test-filesystems.sh`
+        // gates its whole ZFS section on `command -v zfs`/`zpool` and prints
+        // "ZFS not available, skipping ZFS setup" otherwise, so on such a host
+        // `just create-test-filesystems` cannot produce the dataset no matter
+        // how often it is run — stock macOS ships no ZFS, and the Nix dev shell
+        // adds none. Reporting "program not found" as a product failure there
+        // makes a red run on a developer laptop indistinguishable from a real
+        // regression.
+        //
+        // Deliberately NARROW: only the absence of the `zfs` program skips.
+        // Once `zfs` exists the host is one where the dataset CAN be
+        // provisioned, so a missing/unmounted dataset or an incomplete
+        // delegation stays a hard error below — that is the stale-environment
+        // case, and letting it skip is exactly how a broken setup would start
+        // masquerading as a passing run.
+        if which::which("zfs").is_err() {
+            ci_skip_tracker::skip!(
+                "no ZFS userland on this host (`zfs` is not on PATH), so the \
+                 test dataset cannot be provisioned here at all — \
+                 `just create-test-filesystems` skips its ZFS section on the \
+                 same condition. Runs unskipped on any unix host with OpenZFS \
+                 installed and the test dataset provisioned; a host that HAS \
+                 `zfs` but lacks the dataset or the delegation still fails."
             );
         }
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test

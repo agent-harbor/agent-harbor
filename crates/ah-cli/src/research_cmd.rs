@@ -356,12 +356,6 @@ impl ResearchStatusArgs {
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         self.to_spec_status().run(config, ah_lib).await
     }
-
-    /// Render the coverage-ledger dashboard as a string (test seam).
-    #[cfg(test)]
-    fn render(&self) -> Result<String> {
-        self.to_spec_status().render_status_dashboard()
-    }
 }
 
 /// Arguments for the `ah research new` pipeline (also the bare
@@ -1310,97 +1304,22 @@ That's it!"#;
         );
     }
 
-    /// M7: `ah research status` renders the seeded `.feature-discovery` coverage
-    /// ledger — features-added, contradictions-introduced,
-    /// rounds-since-new-feature, and completeness state. No LLM.
-    #[tokio::test]
-    async fn test_research_status_renders_coverage_ledger() {
-        let tmp = tempfile::tempdir().unwrap();
-        let output_dir = tmp.path().join("specs/features");
-        let project_dir = output_dir.join("demo");
-        // `ah research status` locates the coverage ledger a level up from the
-        // project dir (`<output_dir>/demo`), i.e. at
-        // `<output_dir>/.feature-discovery/<project>.milestones.org`. Seed it there.
-        let ledger_root = output_dir.join(".feature-discovery");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        std::fs::create_dir_all(&ledger_root).unwrap();
-
-        // Seed a coverage ledger exactly as a real campaign would: one area with a
-        // new-feature round, one area driven to completeness (a new-feature round
-        // + two clean re-sweeps).
-        let ledger_path = ledger_root.join("demo.milestones.org");
-        std::fs::write(
-            &ledger_path,
-            crate::spec::initial_refinement_ledger(
-                "demo",
-                &project_dir,
-                RefinementDomain::Research,
-            ),
-        )
-        .unwrap();
-        crate::spec::seed_ledger_round(
-            &ledger_path,
-            "core",
-            "# File: core.md\n\n# core\n",
-            &["mock:market", "mock:technical"],
-            1,
-            0,
-            Some("abc123"),
-            &["Add bulk import."],
-        )
-        .unwrap();
-        crate::spec::seed_ledger_round(
-            &ledger_path,
-            "market",
-            "# File: market.md\n\n# market\n",
-            &["mock:market", "mock:technical"],
-            1,
-            0,
-            Some("def456"),
-            &["Add competitor parity."],
-        )
-        .unwrap();
-        for _ in 0..2 {
-            crate::spec::seed_ledger_round(
-                &ledger_path,
-                "market",
-                "# File: market.md\n\n# market\n",
-                &["mock:market", "mock:technical"],
-                0,
-                0,
-                None,
-                &[],
-            )
-            .unwrap();
-        }
-
-        let rendered = ResearchStatusArgs {
-            bundle_glob: None,
-            output_dir,
-            project_name: Some("demo".to_string()),
-        }
-        .render()
-        .unwrap();
-
-        // Coverage-ledger location and completeness vocabulary.
-        assert!(rendered.contains(&format!("Refinement ledger: {}", ledger_path.display())));
-        assert!(rendered.contains("FeaturesAdded"));
-        assert!(rendered.contains("RoundsSinceNewFeature"));
-        assert!(rendered.contains("Completeness"));
-
-        // The `core` area is still open with one feature added and zero
-        // contradictions; the `market` area reached completeness after two clean
-        // re-sweeps (rounds-since-new-feature = 2).
-        assert!(rendered.contains("M1       in_progress  core"));
-        assert!(
-            rendered.contains(
-                "1              0                  0                        needs_changes"
-            )
-        );
-        assert!(rendered.contains("M2       completed    market"));
-        assert!(
-            rendered
-                .contains("0              0                  2                        converged")
-        );
-    }
+    // M36 removed `test_research_status_renders_coverage_ledger`. It drove the
+    // retired native ledger-status renderer through a `#[cfg(test)]`
+    // `ResearchStatusArgs::render` seam that existed only to reach it. `ah
+    // research status` ships as the ah-lib `spec-status` loop in the Research
+    // domain, and the properties this test asserted are asserted against that
+    // shipped renderer:
+    //
+    // - the completeness column vocabulary (`FeaturesAdded`,
+    //   `RoundsSinceNewFeature`, `Completeness`), the `Refinement ledger: <path>`
+    //   header, and the gate's verdict rather than the last round's claim —
+    //   `packages/workflow-sdk/tests/ledger.test.ts`, "renderLedgerStatus" →
+    //   "uses the domain column vocabulary and reports the gate verdict";
+    // - the per-area row itself — milestone ID, status, area name, and each
+    //   ledger signal under its own column — same file, "carries each subsystem
+    //   identity and each signal into its own column";
+    // - the `.feature-discovery` coverage-ledger path the dashboard names —
+    //   `ah-lib/tests/ledger-path.test.ts`, "derives the same research ledger
+    //   from --output-dir as --ledger-root names".
 }

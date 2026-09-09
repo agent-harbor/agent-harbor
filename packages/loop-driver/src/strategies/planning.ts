@@ -34,8 +34,8 @@ import {
   writeStatusFileToPath,
   setCurrentMilestoneInFile,
   setMilestoneStatusInFile,
-  advanceToNextMilestone,
   updateDocumentProperties,
+  updateMilestone,
   type StatusFile,
   type Milestone,
 } from '@agent-harbor/milestones-file';
@@ -50,11 +50,12 @@ import {
 } from '../learned-context.js';
 import { appendProcessObservation, computeMetrics, type TranscriptEvent } from '../meta-review.js';
 import { recordStatusFileSnapshotFromPath } from '../status-file-snapshot.js';
+import { SupervisorDecision } from '../types.js';
+import { z } from 'zod';
 import type {
   ExecutionStrategy,
   StrategyExecutionContext,
   StrategyResult,
-  SupervisorDecision,
   SessionRole,
   CreateTaskRequest,
   Strategy,
@@ -140,25 +141,6 @@ function parseAcpCmdForScenarioRole(
   return { binary: parsed.binary, args };
 }
 
-function collectEventText(value: unknown, output: string[] = []): string[] {
-  if (typeof value === 'string') {
-    output.push(value);
-    return output;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectEventText(item, output);
-    }
-    return output;
-  }
-  if (value && typeof value === 'object') {
-    for (const child of Object.values(value)) {
-      collectEventText(child, output);
-    }
-  }
-  return output;
-}
-
 async function fileExists(filePath: string): Promise<boolean> {
   try {
     await fs.access(filePath);
@@ -240,10 +222,27 @@ interface SupervisorOutput {
   decision: SupervisorDecision;
   reasoning: string;
   statusUpdates?: {
-    deliverablesCompleted?: number[];
-    verificationStatus?: Record<string, 'passing' | 'failing'>;
+    deliverablesCompleted?: number[] | undefined;
+    verificationStatus?: Record<string, 'passing' | 'failing'> | undefined;
+    notes?: string | undefined;
   };
 }
+
+const SupervisorStatusUpdatesSchema = z.strictObject({
+  deliverablesCompleted: z.array(z.number().int().nonnegative()).optional(),
+  verificationStatus: z.record(z.string(), z.enum(['passing', 'failing'])).optional(),
+  notes: z.string().optional(),
+});
+
+const SupervisorOutputSchema = z.strictObject({
+  decision: SupervisorDecision,
+  reasoning: z.string().trim().min(1),
+  statusUpdates: SupervisorStatusUpdatesSchema.optional(),
+});
+
+const DEFAULT_REVIEWERS = ['code-quality'] as const;
+
+type PlanningWorkPhase = 'implementation' | 'coordination' | 'review' | 'supervision';
 
 // =============================================================================
 // PLANNING Strategy Implementation
@@ -269,17 +268,6 @@ export class PlanningStrategy implements ExecutionStrategy {
   readonly name: Strategy = 'PLANNING';
 
   /**
-   * When true, the status file was synthesized from the user prompt because
-   * the planning agent did not write a `.status.org` file. This flips the
-   * default supervisor decision (used when the supervisor session does not
-   * write a decision JSON) from `CONTINUE_DEVELOPMENT` to
-   * `DEVELOPMENT_COMPLETE`: for a synthesized single-milestone plan the
-   * sensible default after one pipeline pass is "we are done", not "keep
-   * iterating until maxIterations".
-   */
-  private statusFileSynthesized = false;
-
-  /**
    * Executes the PLANNING strategy.
    *
    * @param context - Strategy execution context
@@ -287,8 +275,19 @@ export class PlanningStrategy implements ExecutionStrategy {
    */
   async execute(context: StrategyExecutionContext): Promise<StrategyResult> {
     const { config, decision, log, transitionTo, recorder } = context;
+    const persistedPhaseAtEntry = context.state.phase;
 
     log('Executing PLANNING strategy');
+
+    if (persistedPhaseAtEntry === 'completed' || persistedPhaseAtEntry === 'failed') {
+      log(`PLANNING strategy will not re-enter terminal ${persistedPhaseAtEntry} state`);
+      return {
+        success: persistedPhaseAtEntry === 'completed',
+        decision: persistedPhaseAtEntry === 'completed' ? 'DEVELOPMENT_COMPLETE' : null,
+        summary: `PLANNING already ${persistedPhaseAtEntry}`,
+        completedMilestones: [],
+      };
+    }
 
     // Log planning hints if available
     if (decision.planningHints) {
@@ -299,8 +298,14 @@ export class PlanningStrategy implements ExecutionStrategy {
       }
     }
 
-    // Transition to planning phase
-    await transitionTo('planning', 'Starting planning phase');
+    // A recovered loop already has a durable active phase. Re-entering through
+    // `planning` would both discard that recovery signal and be an invalid
+    // state-machine transition from implementation/review/supervision.
+    if (persistedPhaseAtEntry === 'startup') {
+      await transitionTo('planning', 'Starting planning phase');
+    } else {
+      log(`Resuming PLANNING strategy from persisted ${persistedPhaseAtEntry} phase`);
+    }
 
     // Check for cancellation
     if (context.isCancelled()) {
@@ -321,7 +326,9 @@ export class PlanningStrategy implements ExecutionStrategy {
       if (config.statusFilePath || (await fileExists(statusFilePath))) {
         try {
           statusFile = await parseStatusFileFromPath(statusFilePath);
-          context.setCurrentMilestone(statusFile.document.currentMilestone);
+          if (persistedPhaseAtEntry === 'startup' || !context.state.currentMilestone) {
+            await context.setCurrentMilestone(statusFile.document.currentMilestone);
+          }
           log(`Loaded status file, current milestone: ${statusFile.document.currentMilestone}`);
 
           // Record initial snapshot
@@ -361,7 +368,7 @@ export class PlanningStrategy implements ExecutionStrategy {
         statusFile = await this.synthesizeFallbackStatusFile(context, statusFilePath);
 
         if (!statusFile) {
-          context.setError('Failed to create status file');
+          await context.setError('Failed to create status file');
           await transitionTo('failed', 'Failed to create status file');
           return {
             success: false,
@@ -371,8 +378,7 @@ export class PlanningStrategy implements ExecutionStrategy {
           };
         }
 
-        this.statusFileSynthesized = true;
-        context.setCurrentMilestone(statusFile.document.currentMilestone);
+        await context.setCurrentMilestone(statusFile.document.currentMilestone);
         log(`Created status file with ${statusFile.milestones.length} milestones`);
       }
 
@@ -380,7 +386,7 @@ export class PlanningStrategy implements ExecutionStrategy {
       return await this.executeMainLoop(context, statusFile, statusFilePath);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      context.setError(message);
+      await context.setError(message);
       log(`Error in PLANNING execution: ${message}`);
       await transitionTo('failed', message);
 
@@ -625,6 +631,66 @@ export class PlanningStrategy implements ExecutionStrategy {
     let currentStatusFile = statusFile;
     const completedMilestones: string[] = [];
     let lastDecision: SupervisorDecision | null = null;
+    // Read the recovery cursor after the optional startup -> planning
+    // transition. Strategy contexts expose the driver's live state, so this is
+    // the exact phase the state machine just persisted.
+    const persistedPhase = context.state.phase;
+    const persistedMilestoneId = context.state.currentMilestone;
+    const persistedWorkPhase: PlanningWorkPhase | null =
+      persistedPhase === 'implementation' ||
+      persistedPhase === 'coordination' ||
+      persistedPhase === 'review' ||
+      persistedPhase === 'supervision'
+        ? persistedPhase
+        : null;
+    let currentMilestone =
+      (persistedWorkPhase || persistedPhase === 'paused') && persistedMilestoneId
+        ? currentStatusFile.milestones.find(milestone => milestone.id === persistedMilestoneId)
+        : undefined;
+    let selectedReviewers: string[] = [];
+    let reviewOutputs: ReviewerOutput[] = [];
+    let implementationResult: PhaseResult | null =
+      persistedPhase === 'coordination'
+        ? {
+            success: true,
+            sessionId: context.state.sessionIds.at(-1) ?? '',
+            status: 'completed before loop-driver recovery',
+          }
+        : null;
+    let nextPhase: PlanningWorkPhase = persistedWorkPhase ?? 'implementation';
+    let nextPhaseAlreadyPersisted = persistedWorkPhase !== null;
+
+    if (
+      (persistedWorkPhase || persistedPhase === 'paused') &&
+      (!persistedMilestoneId || !currentMilestone)
+    ) {
+      throw new Error(
+        `Cannot recover ${persistedPhase} phase: persisted milestone ` +
+          `${persistedMilestoneId ?? '<missing>'} is not present in the status file`,
+      );
+    }
+
+    if ((persistedPhase === 'review' || persistedPhase === 'supervision') && currentMilestone) {
+      selectedReviewers = (await this.readCoordinatorOutput(config.workspace, currentMilestone))
+        .selectedReviewers;
+    }
+
+    if (persistedPhase === 'supervision' && currentMilestone) {
+      reviewOutputs = await this.readReviewerOutputs(
+        config.workspace,
+        selectedReviewers,
+        currentMilestone,
+      );
+    }
+
+    if (persistedPhase === 'paused') {
+      // A recovered paused planning run represents an explicit operator resume
+      // after human intervention. Restart implementation for the same owned
+      // milestone; never re-select from potentially optimistic status markers.
+      await transitionTo('implementation', `Resuming paused work on ${currentMilestone!.id}`);
+      nextPhase = 'implementation';
+      nextPhaseAlreadyPersisted = true;
+    }
 
     // Main loop - iterate until completion or max iterations
     while (context.state.iteration < config.maxIterations) {
@@ -639,43 +705,53 @@ export class PlanningStrategy implements ExecutionStrategy {
         };
       }
 
-      // Get current milestone. The document's `:current_milestone:` pointer can
-      // be stale — it may still name an already-`completed` milestone (e.g. a
-      // plan where M1 is done but the pointer was never advanced). Implementing
-      // an already-completed milestone wastes an iteration, so when the pointer
-      // resolves to a completed (or missing) milestone, skip forward to the
-      // first milestone that still has outstanding work.
-      let currentMilestone = getCurrentMilestone(currentStatusFile);
-      if (!currentMilestone || !isMilestoneIncomplete(currentMilestone)) {
-        const nextIncomplete = findFirstIncompleteMilestone(currentStatusFile);
-        if (nextIncomplete && nextIncomplete.id !== currentMilestone?.id) {
-          if (currentMilestone) {
-            log(
-              `Current milestone ${currentMilestone.id} is already complete; ` +
-                `skipping to first incomplete milestone ${nextIncomplete.id}`,
+      // Select from status markers only when no milestone is under active
+      // supervision. Once selected, reloaded milestone data remains evidence,
+      // but its status cannot release the milestone: only an accepted
+      // MILESTONE_COMPLETE or DEVELOPMENT_COMPLETE decision may do that.
+      // This keeps an explicit CONTINUE_DEVELOPMENT / NEW_REVIEW_ROUND
+      // authoritative when an earlier agent optimistically marked the
+      // milestone complete before supervisor acceptance.
+      const selectingMilestone = !currentMilestone;
+      if (selectingMilestone) {
+        currentMilestone = getCurrentMilestone(currentStatusFile);
+        if (!currentMilestone || !isMilestoneIncomplete(currentMilestone)) {
+          const nextIncomplete = findFirstIncompleteMilestone(currentStatusFile);
+          if (nextIncomplete && nextIncomplete.id !== currentMilestone?.id) {
+            if (currentMilestone) {
+              log(
+                `Current milestone ${currentMilestone.id} is already complete; ` +
+                  `skipping to first incomplete milestone ${nextIncomplete.id}`,
+              );
+            }
+            // Advance both the in-memory document pointer and the durable
+            // context pointer to the selected incomplete milestone.
+            currentStatusFile = updateDocumentProperties(currentStatusFile, {
+              currentMilestone: nextIncomplete.id,
+            });
+            // Surgical write: only the `:current_milestone:` pointer changes on
+            // disk; all other (human-authored) content is preserved byte-for-byte.
+            // A full re-serialization here would strip org emphasis and drop
+            // properties like `:depends_on:` that the ordering logic relies on.
+            await this.persistCurrentMilestonePointer(
+              statusFilePath,
+              currentStatusFile,
+              nextIncomplete.id,
             );
+            await context.setCurrentMilestone(nextIncomplete.id);
+            currentMilestone = nextIncomplete;
           }
-          // Advance BOTH the in-memory status file's document pointer and the
-          // context pointer to the first incomplete milestone. Updating
-          // currentStatusFile matters because advanceToNextMilestone() (run on
-          // MILESTONE_COMPLETE) reads document.currentMilestone to decide the
-          // next index — if we only updated the context it would advance from
-          // the stale pointer and loop on this milestone forever.
-          currentStatusFile = updateDocumentProperties(currentStatusFile, {
-            currentMilestone: nextIncomplete.id,
-          });
-          // Surgical write: only the `:current_milestone:` pointer changes on
-          // disk; all other (human-authored) content is preserved byte-for-byte.
-          // A full re-serialization here would strip org emphasis and drop
-          // properties like `:depends_on:` that the ordering logic relies on.
-          await setCurrentMilestoneInFile(statusFilePath, nextIncomplete.id);
-          context.setCurrentMilestone(nextIncomplete.id);
-          currentMilestone = nextIncomplete;
         }
       }
-      if (!currentMilestone || !isMilestoneIncomplete(currentMilestone)) {
+      if (!currentMilestone || (selectingMilestone && !isMilestoneIncomplete(currentMilestone))) {
         log('No incomplete milestone found, development complete');
-        await transitionTo('completed', 'All milestones completed');
+        // The formal graph intentionally has no planning -> completed edge.
+        // Cross the implementation boundary without launching a session, then
+        // terminate through the legal implementation -> completed edge.
+        if (persistedPhase === 'planning') {
+          await transitionTo('implementation', 'No incomplete milestones require execution');
+        }
+        await transitionTo('completed', 'All milestones were already completed');
         return {
           success: true,
           decision: 'DEVELOPMENT_COMPLETE',
@@ -695,140 +771,190 @@ export class PlanningStrategy implements ExecutionStrategy {
         timestamp: new Date(),
       });
 
-      // Step 2a: Implementation Agent
-      await transitionTo('implementation', `Working on ${currentMilestone.id}`);
-      const implResult = await this.executeImplementationPhase(
-        context,
-        currentMilestone,
-        currentStatusFile,
-      );
-
-      if (!implResult.success) {
-        log(`Implementation phase failed: ${implResult.error}`);
-        // Continue to coordinator to assess the situation
-      }
-
-      // Smart-loop hook (M4): Manager heartbeat fires here when the strategy
-      // overrides onAfterImplementationPhase (e.g. SmartLoopStrategy). The
-      // base PlanningStrategy no-op keeps PLANNING behavior identical.
-      try {
-        await this.onAfterImplementationPhase(context, implResult, currentMilestone);
-      } catch (err) {
-        log(
-          `Manager heartbeat failed (non-fatal, loop continues): ` +
-            `${err instanceof Error ? err.message : String(err)}`,
+      if (nextPhase === 'implementation') {
+        // Step 2a: Implementation Agent. Supervisor decisions transition to
+        // their next phase immediately so that the directive is durable before
+        // another loop pass begins; consume that already-persisted transition
+        // instead of attempting an invalid self-transition here.
+        if (nextPhaseAlreadyPersisted) {
+          nextPhaseAlreadyPersisted = false;
+        } else {
+          await transitionTo('implementation', `Working on ${currentMilestone.id}`);
+        }
+        implementationResult = await this.executeImplementationPhase(
+          context,
+          currentMilestone,
+          currentStatusFile,
         );
-      }
 
-      // Process meta-review (Enhancement 3) — best-effort, non-fatal.
-      // Computes objective metrics from this iteration's transcript and
-      // appends them to .ah/process-observations.md.
-      if (implResult.sessionId && implResult.events) {
+        if (!implementationResult.success) {
+          log(`Implementation phase failed: ${implementationResult.error}`);
+          // Continue to coordinator to assess the situation
+        }
+
+        // Smart-loop hook (M4): Manager heartbeat fires here when the strategy
+        // overrides onAfterImplementationPhase (e.g. SmartLoopStrategy). The
+        // base PlanningStrategy no-op keeps PLANNING behavior identical.
         try {
-          const metrics = computeMetrics({
-            iterationId: `${currentMilestone.id}-iter-${context.state.iteration + 1}`,
-            sessionId: implResult.sessionId,
-            finalStatus: implResult.status,
-            events: implResult.events as TranscriptEvent[],
-          });
-          await appendProcessObservation(config.workspace, metrics);
+          await this.onAfterImplementationPhase(context, implementationResult, currentMilestone);
         } catch (err) {
           log(
-            `Meta-review metrics step failed (non-fatal): ` +
+            `Manager heartbeat failed (non-fatal, loop continues): ` +
               `${err instanceof Error ? err.message : String(err)}`,
           );
         }
-      }
 
-      // Record status file snapshot after implementation
-      if (recorder) {
-        try {
-          await recordStatusFileSnapshotFromPath(
-            recorder,
-            statusFilePath,
-            `iter-${context.state.iteration}-impl`,
-          );
-        } catch {
-          // Status file might not have been updated
+        // Process meta-review (Enhancement 3) — best-effort, non-fatal.
+        // Computes objective metrics from this iteration's transcript and
+        // appends them to .ah/process-observations.md.
+        if (implementationResult.sessionId && implementationResult.events) {
+          try {
+            const metrics = computeMetrics({
+              iterationId: `${currentMilestone.id}-iter-${context.state.iteration + 1}`,
+              sessionId: implementationResult.sessionId,
+              finalStatus: implementationResult.status,
+              events: implementationResult.events as TranscriptEvent[],
+            });
+            await appendProcessObservation(config.workspace, metrics);
+          } catch (err) {
+            log(
+              `Meta-review metrics step failed (non-fatal): ` +
+                `${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         }
-      }
-      // Reload status file in case the agent updated it. This is separate from
-      // snapshot recording so split-directory inputs are not skipped by EISDIR.
-      try {
-        currentStatusFile = await parseStatusFileFromPath(statusFilePath);
-      } catch {
-        // Status file might not have been updated
-      }
 
-      // Check for cancellation
-      if (context.isCancelled()) {
-        await transitionTo('failed', 'Loop cancelled after implementation');
-        return {
-          success: false,
-          decision: null,
-          summary: `PLANNING cancelled after implementation in iteration ${context.state.iteration + 1}`,
-          completedMilestones,
-        };
-      }
-
-      // Step 2b: Coordinator Review Agent
-      await transitionTo('coordination', 'Coordinator reviewing implementation');
-      const coordResult = await this.executeCoordinationPhase(
-        context,
-        implResult,
-        currentMilestone,
-      );
-
-      if (!coordResult.success) {
-        log(`Coordination phase failed: ${coordResult.error}`);
-        context.incrementIteration();
-        continue;
-      }
-
-      // Parse coordinator output
-      const coordOutput = this.parseCoordinatorOutput(coordResult.output ?? '');
-
-      if (coordOutput.abandoned) {
-        log(`Coordinator signaled abandonment: ${coordOutput.abandonmentReason}`);
-        context.setError(`Abandoned: ${coordOutput.abandonmentReason}`);
-        await transitionTo('failed', 'Task abandoned by coordinator');
-        return {
-          success: false,
-          decision: 'ABANDONED',
-          summary: `PLANNING abandoned: ${coordOutput.abandonmentReason}`,
-          completedMilestones,
-        };
-      }
-
-      // Step 2c: Review Agents (sequential for M15)
-      let reviewOutputs: ReviewerOutput[] = [];
-      if (coordOutput.selectedReviewers.length > 0) {
-        await transitionTo('review', 'Running review agents');
-        reviewOutputs = await this.executeReviewPhase(
-          context,
-          coordOutput.selectedReviewers,
-          currentMilestone,
-        );
-
-        // Record status file snapshot after reviews
+        // Record status file snapshot after implementation
         if (recorder) {
           try {
             await recordStatusFileSnapshotFromPath(
               recorder,
               statusFilePath,
-              `iter-${context.state.iteration}-review`,
+              `iter-${context.state.iteration}-impl`,
             );
           } catch {
             // Status file might not have been updated
           }
         }
+        // Reload status file in case the agent updated it. This is separate from
+        // snapshot recording so split-directory inputs are not skipped by EISDIR.
         try {
           currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+          currentMilestone =
+            currentStatusFile.milestones.find(milestone => milestone.id === currentMilestone?.id) ??
+            currentMilestone;
         } catch {
           // Status file might not have been updated
         }
-      } else {
-        log('No reviewers selected, skipping review phase');
+
+        // Check for cancellation
+        if (context.isCancelled()) {
+          await transitionTo('failed', 'Loop cancelled after implementation');
+          return {
+            success: false,
+            decision: null,
+            summary: `PLANNING cancelled after implementation in iteration ${context.state.iteration + 1}`,
+            completedMilestones,
+          };
+        }
+
+        reviewOutputs = [];
+        nextPhase = 'coordination';
+        nextPhaseAlreadyPersisted = false;
+      }
+
+      if (nextPhase === 'coordination') {
+        // Step 2b: Coordinator Review Agent. A recovered coordination phase
+        // uses the durable phase as its cursor and a minimal description of
+        // the already-finished implementation session; it never re-runs the
+        // implementation merely to reconstruct an in-memory PhaseResult.
+        if (nextPhaseAlreadyPersisted) {
+          nextPhaseAlreadyPersisted = false;
+        } else {
+          await transitionTo('coordination', 'Coordinator reviewing implementation');
+        }
+        implementationResult ??= {
+          success: true,
+          sessionId: context.state.sessionIds.at(-1) ?? '',
+          status: 'completed before loop-driver recovery',
+        };
+        const coordResult = await this.executeCoordinationPhase(
+          context,
+          implementationResult,
+          currentMilestone,
+        );
+
+        if (!coordResult.success) {
+          log(`Coordination phase failed: ${coordResult.error}`);
+          await context.incrementIteration();
+          nextPhase = 'coordination';
+          nextPhaseAlreadyPersisted = true;
+          continue;
+        }
+
+        // Parse coordinator output
+        const coordOutput = this.parseCoordinatorOutput(coordResult.output ?? '');
+
+        if (coordOutput.abandoned) {
+          log(`Coordinator signaled abandonment: ${coordOutput.abandonmentReason}`);
+          await context.setError(`Abandoned: ${coordOutput.abandonmentReason}`);
+          await transitionTo('failed', 'Task abandoned by coordinator');
+          return {
+            success: false,
+            decision: 'ABANDONED',
+            summary: `PLANNING abandoned: ${coordOutput.abandonmentReason}`,
+            completedMilestones,
+          };
+        }
+        selectedReviewers = coordOutput.selectedReviewers;
+        nextPhase = 'review';
+        nextPhaseAlreadyPersisted = false;
+      }
+
+      // Step 2c: Review Agents (sequential for M15)
+      if (nextPhase === 'review') {
+        if (nextPhaseAlreadyPersisted) {
+          nextPhaseAlreadyPersisted = false;
+        } else {
+          await transitionTo(
+            'review',
+            selectedReviewers.length > 0 ? 'Running review agents' : 'No review agents selected',
+          );
+        }
+        reviewOutputs = [];
+        if (selectedReviewers.length > 0) {
+          reviewOutputs = await this.executeReviewPhase(
+            context,
+            selectedReviewers,
+            currentMilestone,
+          );
+
+          // Record status file snapshot after reviews
+          if (recorder) {
+            try {
+              await recordStatusFileSnapshotFromPath(
+                recorder,
+                statusFilePath,
+                `iter-${context.state.iteration}-review`,
+              );
+            } catch {
+              // Status file might not have been updated
+            }
+          }
+          try {
+            currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+            currentMilestone =
+              currentStatusFile.milestones.find(
+                milestone => milestone.id === currentMilestone?.id,
+              ) ?? currentMilestone;
+          } catch {
+            // Status file might not have been updated
+          }
+        } else {
+          log('No reviewers selected, skipping review phase');
+        }
+        nextPhase = 'supervision';
+        nextPhaseAlreadyPersisted = false;
       }
 
       // Check for cancellation
@@ -843,7 +969,11 @@ export class PlanningStrategy implements ExecutionStrategy {
       }
 
       // Step 2d: Supervisor Agent
-      await transitionTo('supervision', 'Supervisor evaluating progress');
+      if (nextPhaseAlreadyPersisted) {
+        nextPhaseAlreadyPersisted = false;
+      } else {
+        await transitionTo('supervision', 'Supervisor evaluating progress');
+      }
       const supResult = await this.executeSupervisionPhase(
         context,
         currentMilestone,
@@ -853,20 +983,16 @@ export class PlanningStrategy implements ExecutionStrategy {
 
       if (!supResult.success) {
         log(`Supervision phase failed: ${supResult.error}`);
-        context.incrementIteration();
+        await context.incrementIteration();
+        nextPhase = 'supervision';
+        nextPhaseAlreadyPersisted = true;
         continue;
       }
 
-      // Parse supervisor output. For synthesized single-milestone plans the
-      // supervisor session typically does not write a structured decision
-      // file (no real planning happened), so the parser would otherwise
-      // default to CONTINUE_DEVELOPMENT and loop until maxIterations.
-      // Pass `defaultDecision: 'DEVELOPMENT_COMPLETE'` in that case so a
-      // single successful pipeline pass terminates the loop cleanly.
-      const supDefaultDecision: SupervisorDecision = this.statusFileSynthesized
-        ? 'DEVELOPMENT_COMPLETE'
-        : 'CONTINUE_DEVELOPMENT';
-      const supOutput = this.parseSupervisorOutput(supResult.output ?? '', supDefaultDecision);
+      // Only a schema-valid JSON decision may release active work. Missing,
+      // malformed, free-form, or unknown output safely means more development,
+      // including for synthesized single-task plans.
+      const supOutput = this.parseSupervisorOutput(supResult.output ?? '');
       lastDecision = supOutput.decision;
 
       // Emit decision event
@@ -894,6 +1020,9 @@ export class PlanningStrategy implements ExecutionStrategy {
       }
       try {
         currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+        currentMilestone =
+          currentStatusFile.milestones.find(milestone => milestone.id === currentMilestone?.id) ??
+          currentMilestone;
       } catch {
         // Status file might not have been updated
       }
@@ -902,14 +1031,42 @@ export class PlanningStrategy implements ExecutionStrategy {
       switch (supOutput.decision) {
         case 'CONTINUE_DEVELOPMENT':
           log('Continuing development on current milestone');
-          context.incrementIteration();
+          await context.incrementIteration();
+          await transitionTo(
+            'implementation',
+            `Supervisor requested more development on ${currentMilestone.id}`,
+            supOutput.decision,
+          );
+          implementationResult = null;
+          selectedReviewers = [];
+          reviewOutputs = [];
+          nextPhase = 'implementation';
+          nextPhaseAlreadyPersisted = true;
           break;
 
         case 'NEW_REVIEW_ROUND':
           log('Starting new review round');
-          // Don't increment iteration, go back to review phase
-          // In practice, we'll loop back and the coordinator will run again
-          context.incrementIteration();
+          if (selectedReviewers.length === 0) {
+            selectedReviewers = [...DEFAULT_REVIEWERS];
+          }
+          // Persist the exact reviewer set before the phase transition. A
+          // restart from `review` can therefore execute a real review even
+          // when the preceding coordinator selected zero reviewers.
+          await this.writeCoordinatorOutput(
+            config.workspace,
+            currentMilestone,
+            selectedReviewers,
+            'Reviewer set persisted for supervisor-requested re-review',
+          );
+          reviewOutputs = [];
+          await context.incrementIteration();
+          await transitionTo(
+            'review',
+            `Supervisor requested another review round for ${currentMilestone.id}`,
+            supOutput.decision,
+          );
+          nextPhase = 'review';
+          nextPhaseAlreadyPersisted = true;
           break;
 
         case 'MILESTONE_COMPLETE': {
@@ -928,26 +1085,42 @@ export class PlanningStrategy implements ExecutionStrategy {
             log(`Synthesizer phase failed (non-fatal): ${synthMsg}`);
           }
 
-          // Advance to next milestone in status file. `advanceToNextMilestone`
-          // updates the in-memory model (marks the finished milestone
-          // `completed` and repoints `:current_milestone:`); we mirror exactly
-          // those two field changes to disk with a SURGICAL edit rather than a
-          // lossy full re-serialization, so the human-authored prose, org
-          // emphasis, and other milestone properties (e.g. `:depends_on:`) are
-          // preserved byte-for-byte.
+          // Advance from the milestone the supervisor accepted, never from a
+          // status-file pointer an earlier agent may have moved. Mirror only
+          // the accepted status and next pointer to disk; wiki writes use the
+          // milestone library's surgical page/index updater.
           const completedMilestoneId = currentMilestone.id;
-          const updated = advanceToNextMilestone(currentStatusFile);
-          if (updated) {
-            currentStatusFile = updated;
-            const nextMilestoneId = currentStatusFile.document.currentMilestone;
-            await setMilestoneStatusInFile(
-              statusFilePath,
-              completedMilestoneId,
-              'completed',
-              nextMilestoneId,
+          let acceptedStatus = updateMilestone(currentStatusFile, completedMilestoneId, {
+            status: 'completed',
+          });
+          acceptedStatus = updateDocumentProperties(acceptedStatus, {
+            currentMilestone: completedMilestoneId,
+          });
+          const acceptedIndex = acceptedStatus.milestones.findIndex(
+            milestone => milestone.id === completedMilestoneId,
+          );
+          if (acceptedIndex < 0) {
+            throw new Error(
+              `Supervisor accepted missing milestone ${completedMilestoneId}; refusing to advance`,
             );
-            context.setCurrentMilestone(currentStatusFile.document.currentMilestone);
-            log(`Advanced to milestone ${currentStatusFile.document.currentMilestone}`);
+          }
+          const orderedRemaining = [
+            ...acceptedStatus.milestones.slice(acceptedIndex + 1),
+            ...acceptedStatus.milestones.slice(0, Math.max(acceptedIndex, 0)),
+          ];
+          const nextMilestone = orderedRemaining.find(isMilestoneIncomplete);
+          if (nextMilestone) {
+            currentStatusFile = updateDocumentProperties(acceptedStatus, {
+              currentMilestone: nextMilestone.id,
+            });
+            await this.persistAcceptedMilestone(
+              statusFilePath,
+              currentStatusFile,
+              completedMilestoneId,
+              nextMilestone.id,
+            );
+            await context.setCurrentMilestone(nextMilestone.id);
+            log(`Advanced to milestone ${nextMilestone.id}`);
 
             // Record snapshot after milestone advance
             if (recorder) {
@@ -958,9 +1131,28 @@ export class PlanningStrategy implements ExecutionStrategy {
                 currentStatusFile,
               );
             }
+            currentMilestone = undefined;
+            implementationResult = null;
+            selectedReviewers = [];
+            reviewOutputs = [];
+            await context.incrementIteration();
+            await transitionTo(
+              'implementation',
+              `Supervisor accepted ${completedMilestoneId}; advancing to ${nextMilestone.id}`,
+              supOutput.decision,
+            );
+            nextPhase = 'implementation';
+            nextPhaseAlreadyPersisted = true;
           } else {
             // No more milestones
-            await transitionTo('completed', 'All milestones completed');
+            currentStatusFile = acceptedStatus;
+            await this.persistAcceptedMilestone(
+              statusFilePath,
+              currentStatusFile,
+              completedMilestoneId,
+              completedMilestoneId,
+            );
+            await transitionTo('completed', 'All milestones completed', supOutput.decision);
             return {
               success: true,
               decision: 'DEVELOPMENT_COMPLETE',
@@ -968,14 +1160,25 @@ export class PlanningStrategy implements ExecutionStrategy {
               completedMilestones,
             };
           }
-          context.incrementIteration();
           break;
         }
 
         case 'DEVELOPMENT_COMPLETE':
           log('Development complete');
           completedMilestones.push(currentMilestone.id);
-          await transitionTo('completed', 'Development complete');
+          currentStatusFile = updateMilestone(currentStatusFile, currentMilestone.id, {
+            status: 'completed',
+          });
+          currentStatusFile = updateDocumentProperties(currentStatusFile, {
+            currentMilestone: currentMilestone.id,
+          });
+          await this.persistAcceptedMilestone(
+            statusFilePath,
+            currentStatusFile,
+            currentMilestone.id,
+            currentMilestone.id,
+          );
+          await transitionTo('completed', 'Development complete', supOutput.decision);
           return {
             success: true,
             decision: 'DEVELOPMENT_COMPLETE',
@@ -985,8 +1188,8 @@ export class PlanningStrategy implements ExecutionStrategy {
 
         case 'BLOCKED':
           log('Development blocked, needs human intervention');
-          context.setError('Blocked: requires human intervention');
-          await transitionTo('paused', 'Development blocked');
+          await context.setError('Blocked: requires human intervention');
+          await transitionTo('paused', 'Development blocked', supOutput.decision);
           return {
             success: false,
             decision: 'BLOCKED',
@@ -996,18 +1199,14 @@ export class PlanningStrategy implements ExecutionStrategy {
 
         case 'ABANDONED':
           log('Development abandoned');
-          context.setError(`Abandoned: ${supOutput.reasoning}`);
-          await transitionTo('failed', 'Development abandoned');
+          await context.setError(`Abandoned: ${supOutput.reasoning}`);
+          await transitionTo('failed', 'Development abandoned', supOutput.decision);
           return {
             success: false,
             decision: 'ABANDONED',
             summary: `PLANNING abandoned: ${supOutput.reasoning}`,
             completedMilestones,
           };
-
-        default:
-          log(`Unknown supervisor decision: ${supOutput.decision}`);
-          context.incrementIteration();
       }
     }
 
@@ -1237,9 +1436,7 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     for (const reviewerType of reviewers) {
       const result = await this.executeReviewer(context, reviewerType, milestone);
-      if (result) {
-        outputs.push(result);
-      }
+      outputs.push(result);
     }
 
     return outputs;
@@ -1252,7 +1449,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     context: StrategyExecutionContext,
     reviewerType: string,
     milestone: Milestone,
-  ): Promise<ReviewerOutput | null> {
+  ): Promise<ReviewerOutput> {
     const { config, apiClient, recorder, emit, log } = context;
 
     log(`Running reviewer: ${reviewerType}`);
@@ -1274,7 +1471,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     });
     if (!sessionId) {
       log(`No session ID returned for reviewer ${reviewerType}`);
-      return null;
+      return this.invalidReviewerOutput(reviewerType, 'reviewer session returned no session ID');
     }
 
     await context.setActiveSessionId(sessionId);
@@ -1334,20 +1531,22 @@ export class PlanningStrategy implements ExecutionStrategy {
 
     if (finalStatus !== 'completed') {
       log(`Reviewer ${reviewerType} failed with status: ${finalStatus}`);
-      return null;
+      // A failed session's artifact is not valid review evidence. Removing it
+      // also keeps restart recovery from trusting output produced by a session
+      // that never reached the completed lifecycle state.
+      await fs.rm(outputPath.absolute, { force: true });
+      return this.invalidReviewerOutput(
+        reviewerType,
+        `reviewer session ended with status: ${finalStatus}`,
+      );
     }
 
     // Try to read reviewer output
     try {
       const output = await fs.readFile(outputPath.absolute, 'utf-8');
-      return JSON.parse(output);
+      return this.parseReviewerOutput(output, reviewerType);
     } catch {
-      return {
-        reviewerType,
-        fixesApplied: [],
-        blockingIssues: [],
-        warnings: [],
-      };
+      return this.invalidReviewerOutput(reviewerType, 'missing reviewer output JSON');
     }
   }
 
@@ -1440,12 +1639,14 @@ export class PlanningStrategy implements ExecutionStrategy {
       });
     }
 
-    // Try to read supervisor output
+    // Only the required decision artifact is authoritative. Transcript text is
+    // intentionally not a fallback: an agent that printed otherwise-valid JSON
+    // but failed to write the requested file has not satisfied the output gate.
     let output: string | undefined;
     try {
       output = await fs.readFile(decisionPath.absolute, 'utf-8');
     } catch {
-      output = collectEventText(events).join('\n');
+      // Missing decision artifact is parsed conservatively below.
     }
 
     return {
@@ -1470,6 +1671,138 @@ export class PlanningStrategy implements ExecutionStrategy {
     }
     // Default to workspace/.status.org
     return path.join(config.workspace, '.status.org');
+  }
+
+  /**
+   * Persists only the document pointer while preserving human-authored Org
+   * content. Wiki status files need the library's page-aware surgical writer;
+   * ordinary single-file plans use the narrower pointer helper.
+   */
+  private async persistCurrentMilestonePointer(
+    statusFilePath: string,
+    statusFile: StatusFile,
+    milestoneId: string,
+  ): Promise<void> {
+    if (statusFile.wiki) {
+      await writeStatusFileToPath(statusFilePath, statusFile);
+      return;
+    }
+    await setCurrentMilestoneInFile(statusFilePath, milestoneId);
+  }
+
+  /** Persists an accepted milestone status and optional next pointer surgically. */
+  private async persistAcceptedMilestone(
+    statusFilePath: string,
+    statusFile: StatusFile,
+    acceptedMilestoneId: string,
+    nextMilestoneId?: string,
+  ): Promise<void> {
+    if (statusFile.wiki) {
+      await writeStatusFileToPath(statusFilePath, statusFile);
+      return;
+    }
+    await setMilestoneStatusInFile(
+      statusFilePath,
+      acceptedMilestoneId,
+      'completed',
+      nextMilestoneId,
+    );
+  }
+
+  private async readCoordinatorOutput(
+    workspace: string,
+    milestone: Milestone,
+  ): Promise<CoordinatorOutput> {
+    const outputPath = coordinatorOutputPath(workspace, milestone);
+    try {
+      return this.parseCoordinatorOutput(await fs.readFile(outputPath.absolute, 'utf8'));
+    } catch {
+      return this.parseCoordinatorOutput('');
+    }
+  }
+
+  private async writeCoordinatorOutput(
+    workspace: string,
+    milestone: Milestone,
+    selectedReviewers: string[],
+    reasoning: string,
+  ): Promise<void> {
+    const outputPath = coordinatorOutputPath(workspace, milestone);
+    await fs.mkdir(path.dirname(outputPath.absolute), { recursive: true });
+    await fs.writeFile(
+      outputPath.absolute,
+      JSON.stringify({ selectedReviewers, reasoning, abandoned: false }, null, 2),
+      'utf8',
+    );
+  }
+
+  private async readReviewerOutputs(
+    workspace: string,
+    reviewers: string[],
+    milestone: Milestone,
+  ): Promise<ReviewerOutput[]> {
+    return Promise.all(
+      reviewers.map(async reviewerType => {
+        const outputPath = reviewerOutputPath(workspace, reviewerType, milestone);
+        try {
+          return this.parseReviewerOutput(
+            await fs.readFile(outputPath.absolute, 'utf8'),
+            reviewerType,
+          );
+        } catch {
+          return this.invalidReviewerOutput(reviewerType, 'missing persisted reviewer output JSON');
+        }
+      }),
+    );
+  }
+
+  private parseReviewerOutput(output: string, reviewerType: string): ReviewerOutput {
+    try {
+      const parsed: unknown = JSON.parse(output);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return this.invalidReviewerOutput(reviewerType, 'reviewer output is not a JSON object');
+      }
+      const candidate = parsed as Record<string, unknown>;
+      const claimedReviewerType = candidate['reviewerType'];
+      if (typeof claimedReviewerType !== 'string' || claimedReviewerType !== reviewerType) {
+        return this.invalidReviewerOutput(
+          reviewerType,
+          typeof claimedReviewerType === 'string'
+            ? `reviewerType mismatch: expected ${reviewerType}, received ${claimedReviewerType}`
+            : 'reviewerType is missing or invalid',
+        );
+      }
+      const fixesApplied = candidate['fixesApplied'];
+      const blockingIssues = candidate['blockingIssues'];
+      const warnings = candidate['warnings'];
+      if (
+        !Array.isArray(fixesApplied) ||
+        !fixesApplied.every(item => typeof item === 'string') ||
+        !Array.isArray(blockingIssues) ||
+        !blockingIssues.every(item => typeof item === 'string') ||
+        !Array.isArray(warnings) ||
+        !warnings.every(item => typeof item === 'string')
+      ) {
+        return this.invalidReviewerOutput(reviewerType, 'reviewer output fields are invalid');
+      }
+      return {
+        reviewerType,
+        fixesApplied,
+        blockingIssues,
+        warnings,
+      };
+    } catch {
+      return this.invalidReviewerOutput(reviewerType, 'reviewer output is malformed JSON');
+    }
+  }
+
+  private invalidReviewerOutput(reviewerType: string, reason: string): ReviewerOutput {
+    return {
+      reviewerType,
+      fixesApplied: [],
+      blockingIssues: [`Invalid ${reviewerType} review: ${reason}`],
+      warnings: [],
+    };
   }
 
   private async createSessionForRole(
@@ -1943,8 +2276,19 @@ ${decisionPath}
 Use this structure:
 {
   "decision": "CONTINUE_DEVELOPMENT | NEW_REVIEW_ROUND | MILESTONE_COMPLETE | DEVELOPMENT_COMPLETE | BLOCKED | ABANDONED",
-  "reasoning": "detailed explanation of your decision"
+  "reasoning": "detailed explanation of your decision",
+  "statusUpdates": {
+    "deliverablesCompleted": [0],
+    "verificationStatus": {
+      "test_name": "passing"
+    },
+    "notes": "optional notes to add to implementation details"
+  }
 }
+
+The \`statusUpdates\` object is optional. If present, deliverable indices are
+zero-based nonnegative integers, verification values are exactly \`passing\` or
+\`failing\`, and \`notes\` is optional. Do not add fields outside this structure.
 
 ## Decision Guidelines
 - Choose MILESTONE_COMPLETE only if all deliverables are checked and tests pass
@@ -1960,16 +2304,33 @@ Use this structure:
    */
   private parseCoordinatorOutput(output: string): CoordinatorOutput {
     try {
-      const parsed = JSON.parse(output);
+      const parsed: unknown = JSON.parse(output);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Coordinator output must be a JSON object');
+      }
+      const candidate = parsed as Record<string, unknown>;
+      const selectedReviewers = candidate['selectedReviewers'];
+      const abandoned = candidate['abandoned'];
+      if (
+        !Array.isArray(selectedReviewers) ||
+        !selectedReviewers.every(reviewer => typeof reviewer === 'string') ||
+        (abandoned !== undefined && typeof abandoned !== 'boolean')
+      ) {
+        throw new Error('Coordinator output fields are invalid');
+      }
       return {
-        selectedReviewers: parsed.selectedReviewers ?? [],
-        reasoning: parsed.reasoning ?? '',
-        abandoned: parsed.abandoned ?? false,
-        abandonmentReason: parsed.abandonmentReason,
+        selectedReviewers: [...new Set(selectedReviewers.map(reviewer => reviewer.trim()))].filter(
+          Boolean,
+        ),
+        reasoning: typeof candidate['reasoning'] === 'string' ? candidate['reasoning'] : '',
+        abandoned: abandoned ?? false,
+        ...(typeof candidate['abandonmentReason'] === 'string'
+          ? { abandonmentReason: candidate['abandonmentReason'] }
+          : {}),
       };
     } catch {
       return {
-        selectedReviewers: ['code-quality'],
+        selectedReviewers: [...DEFAULT_REVIEWERS],
         reasoning: 'Default reviewer selection due to parse failure',
       };
     }
@@ -1978,50 +2339,27 @@ Use this structure:
   /**
    * Parses supervisor output.
    *
-   * @param output - Raw supervisor session output (JSON or free-text transcript).
-   * @param defaultDecision - Decision to return when no decision can be
-   *   parsed from `output`. Defaults to `CONTINUE_DEVELOPMENT` to preserve
-   *   legacy behavior for real PLANNING scenarios; callers that synthesize
-   *   a single-milestone plan should pass `DEVELOPMENT_COMPLETE` to avoid
-   *   an infinite default-decision loop.
+   * @param output - Raw supervisor decision file. Only schema-valid JSON is
+   *   authoritative; transcript prose and malformed/unknown JSON are rejected.
    */
-  private parseSupervisorOutput(
-    output: string,
-    defaultDecision: SupervisorDecision = 'CONTINUE_DEVELOPMENT',
-  ): SupervisorOutput {
+  private parseSupervisorOutput(output: string): SupervisorOutput {
     try {
-      const parsed = JSON.parse(output);
-      return {
-        decision: parsed.decision ?? defaultDecision,
-        reasoning: parsed.reasoning ?? 'No reasoning provided',
-        statusUpdates: parsed.statusUpdates,
-      };
-    } catch {
-      const decisions = [...output.matchAll(/^\s*Decision:\s*([A-Z_]+)\b/gim)]
-        .map(match => match[1])
-        .filter((decision): decision is SupervisorDecision =>
-          [
-            'CONTINUE_DEVELOPMENT',
-            'NEW_REVIEW_ROUND',
-            'MILESTONE_COMPLETE',
-            'DEVELOPMENT_COMPLETE',
-            'BLOCKED',
-            'ABANDONED',
-          ].includes(decision ?? ''),
-        );
-      const decision = decisions[decisions.length - 1];
-      if (decision) {
-        const reasoning =
-          output.match(/^\s*Reasoning:\s*(.+)$/im)?.[1]?.trim() ??
-          `Parsed ${decision} from supervisor transcript`;
+      const result = SupervisorOutputSchema.safeParse(JSON.parse(output) as unknown);
+      if (!result.success) {
         return {
-          decision,
-          reasoning,
+          decision: 'CONTINUE_DEVELOPMENT',
+          reasoning: 'Default decision due to invalid supervisor decision JSON',
         };
       }
 
       return {
-        decision: defaultDecision,
+        decision: result.data.decision,
+        reasoning: result.data.reasoning,
+        ...(result.data.statusUpdates ? { statusUpdates: result.data.statusUpdates } : {}),
+      };
+    } catch {
+      return {
+        decision: 'CONTINUE_DEVELOPMENT',
         reasoning: 'Default decision due to parse failure',
       };
     }

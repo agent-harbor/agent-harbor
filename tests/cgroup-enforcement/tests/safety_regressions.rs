@@ -2,16 +2,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Host-safe regressions for cgroup enforcement helper ceilings and teardown.
+//!
+//! The helper-boundary cases rest on `OwnedProcessGroup`, whose containment
+//! guarantee comes from the Linux `PR_SET_CHILD_SUBREAPER` mode. That mode has
+//! no equivalent on other targets, so those cases -- and the imports they alone
+//! need -- are gated to Linux, the way `enforcement_e2e.rs` gates its
+//! orchestrator case. The purely path-based negative regression carries no such
+//! dependency and keeps running everywhere.
 
+#[cfg(target_os = "linux")]
 use cgroup_enforcement_tests::{
     CPU_BURNER_CEILING_ENV, CleanupOutcome, FORK_BOMB_CEILING_ENV, FORK_BOMB_CHILD_LIFETIME_ENV,
     MEMORY_HOG_CEILING_ENV, OwnedProcessGroup, SAFETY_CEILING_EXIT_CODE, TerminationPolicy,
-    TestLog, isolate_irrelevant_instrumentation, process_group_exists, process_group_members,
-    validate_ah_child_path,
+    isolate_irrelevant_instrumentation, process_group_exists, process_group_members,
 };
+use cgroup_enforcement_tests::{TestLog, validate_ah_child_path};
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 fn logged_regression(name: &str, test: impl FnOnce(&mut TestLog) -> Result<(), String>) {
@@ -23,6 +34,7 @@ fn logged_regression(name: &str, test: impl FnOnce(&mut TestLog) -> Result<(), S
     }
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_logged_helper(
     binary: &Path,
     environment: &[(&str, &str)],
@@ -47,6 +59,7 @@ fn spawn_logged_helper(
         .map_err(|error| format!("failed to spawn {}: {error}", binary.display()))
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_safety_exit(
     boundary: &mut OwnedProcessGroup,
     timeout: Duration,
@@ -56,6 +69,7 @@ fn wait_for_safety_exit(
         .map_err(|error| error.to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn finish_boundary(
     boundary: &mut OwnedProcessGroup,
     log: &mut TestLog,
@@ -75,6 +89,7 @@ fn finish_boundary(
 
 /// Proves memory pressure stops at the independent ceiling when no cgroup is
 /// present, without allocating more than four MiB in the regression process.
+#[cfg(target_os = "linux")]
 #[test]
 fn memory_hog_fails_loudly_at_independent_ceiling() {
     logged_regression("memory-hog-independent-safety-ceiling", |log| {
@@ -96,6 +111,7 @@ fn memory_hog_fails_loudly_at_independent_ceiling() {
 
 /// Proves a missing PID controller cannot create more than the helper's hard,
 /// downward-only process ceiling.
+#[cfg(target_os = "linux")]
 #[test]
 fn fork_bomb_fails_loudly_at_independent_ceiling() {
     logged_regression("fork-bomb-independent-safety-ceiling", |log| {
@@ -136,6 +152,7 @@ fn fork_bomb_fails_loudly_at_independent_ceiling() {
 /// Regression for the original parent-only `Child::kill()` defect: the leader
 /// has already exited, yet cleanup must kill, reap, and prove absence of every
 /// still-running descendant in its cached process-group boundary.
+#[cfg(target_os = "linux")]
 #[test]
 fn cleanup_reaps_descendants_after_leader_exit() {
     logged_regression("cleanup-reaps-descendants-after-leader-exit", |log| {
@@ -173,6 +190,7 @@ fn cleanup_reaps_descendants_after_leader_exit() {
 
 /// Proves CPU pressure has its own short wall-time ceiling when controller
 /// setup is absent.
+#[cfg(target_os = "linux")]
 #[test]
 fn cpu_burner_fails_loudly_at_independent_ceiling() {
     logged_regression("cpu-burner-independent-safety-ceiling", |log| {

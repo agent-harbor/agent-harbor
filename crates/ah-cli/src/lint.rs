@@ -35,9 +35,16 @@ pub struct LintArgs {
     #[arg(long)]
     pub fix: bool,
 
-    /// Only validate test name references (milestone files)
+    /// Additionally verify that every non-pending verification pointer
+    /// resolves to a real test (milestone files). Opt-in: the pre-commit hook
+    /// runs plain `ah lint` and checks structure/vocabulary only.
     #[arg(long)]
     pub check_tests: bool,
+
+    /// Additionally verify that every Key Source Files path exists
+    /// (milestone files). Opt-in for the same reason as `--check-tests`.
+    #[arg(long)]
+    pub check_paths: bool,
 
     /// Run the evidence-derived milestone status gate: fail the build when a
     /// milestone whose `:status:` is `completed` has any linked verification
@@ -91,10 +98,14 @@ pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Default behavior (no --check-tests) matches the old linter run with
-    // `--skip-test-check --skip-path-check`: structure/vocabulary only.
+    // Test-existence and path checking are both opt-in, per
+    // `specs/Public/Milestones-Files.md` §"Test Name Validation" /
+    // §"Path Validation": plain `ah lint` (what the pre-commit hook runs)
+    // validates structure and vocabulary only. `check_paths` used to be
+    // hard-wired to `false`, which made `check_file_paths` unreachable from
+    // the CLI; `--check-paths` is the flag the spec names for it.
     let check_tests = args.check_tests;
-    let check_paths = false;
+    let check_paths = args.check_paths;
 
     let mut total_errors = 0;
     let mut total_warnings = 0;
