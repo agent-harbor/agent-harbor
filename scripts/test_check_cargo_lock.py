@@ -149,6 +149,35 @@ def _record_result(
         )
 
 
+def _scrubbed_git_env() -> dict[str, str]:
+    """The ambient environment with every `GIT_*` variable removed.
+
+    Load-bearing, and the reason is a defect this file caused rather than
+    caught. Git exports `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_PREFIX` and friends
+    to the processes it runs, so when these tests execute as the
+    `verify-cargo-lock-guard` hook they inherit a pointer to the HOST
+    repository. `subprocess.run(..., cwd=<fixture repo>)` does not undo that:
+    `cwd` moves the working directory, while `GIT_DIR` still names the real
+    repository, and git believes the explicit variable.
+
+    The fixtures below then run `git config user.name/user.email`,
+    `commit.gpgsign false` and `core.hooksPath .git/no-hooks` — intending a
+    throwaway repo, but writing into the SHARED config of this one, which every
+    worktree reads. Observed: three commits authored `Test
+    <test@example.invalid>`, GPG signing silently disabled, and hooks pointed at
+    a directory that does not exist, so later commits skipped every gate. A
+    stray fixture commit also landed on the branch.
+
+    Scrubbing the whole `GIT_*` namespace rather than a hand-list is deliberate:
+    `GIT_WORK_TREE`, `GIT_OBJECT_DIRECTORY` and
+    `GIT_ALTERNATE_OBJECT_DIRECTORIES` reach the same repository by other
+    routes, and a future git may add more. `scripts/test_check_crlf.py` carries
+    the same guard for the same reason.
+    """
+
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _run_fixture_command(
     command: list[str],
     *,
@@ -164,6 +193,7 @@ def _run_fixture_command(
         encoding="utf-8",
         errors="replace",
         check=False,
+        env=_scrubbed_git_env(),
     )
     _record_result(log_path, label, result)
     if result.returncode != 0:
@@ -702,6 +732,79 @@ class ThisRepositoryTests(LoggedCargoTestCase):
             before,
             self.detail("the read-only lock gate modified Cargo.lock"),
         )
+
+
+class GitEnvironmentIsolationTests(unittest.TestCase):
+    """The fixtures must not reach the repository git points them at.
+
+    These tests run as the `verify-cargo-lock-guard` pre-commit hook, and git
+    exports `GIT_DIR`/`GIT_INDEX_FILE` to its hooks. Before `_scrubbed_git_env`
+    the fixtures' `git config` calls wrote into the HOST repository's shared
+    config — disabling GPG signing, pointing `core.hooksPath` at a directory
+    that does not exist, and replacing the committer identity, so subsequent
+    real commits were misattributed and skipped every hook.
+    """
+
+    def test_fixture_git_commands_do_not_write_through_an_inherited_git_dir(self) -> None:
+        """A hook-shaped environment must leave the pointed-at repo's config alone."""
+
+        with tempfile.TemporaryDirectory() as raw:
+            decoy = Path(raw) / "decoy"
+            decoy.mkdir()
+            fixture = Path(raw) / "fixture"
+            fixture.mkdir()
+            log_path = Path(raw) / "probe.log"
+
+            subprocess.run(
+                ["git", "init", "--quiet"],
+                cwd=decoy,
+                check=True,
+                capture_output=True,
+                env=_scrubbed_git_env(),
+            )
+            config_path = decoy / ".git" / "config"
+            config_before = config_path.read_bytes()
+
+            preserved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+            os.environ["GIT_DIR"] = str(decoy / ".git")
+            try:
+                # Exactly the calls the fixtures make, in a DIFFERENT directory.
+                for command in (
+                    ["git", "init", "--quiet"],
+                    ["git", "config", "user.name", "Cargo lock fixture"],
+                    ["git", "config", "user.email", "fixture@example.invalid"],
+                    ["git", "config", "commit.gpgsign", "false"],
+                    ["git", "config", "core.hooksPath", ".git/no-hooks"],
+                ):
+                    _run_fixture_command(
+                        command, cwd=fixture, log_path=log_path, label="probe"
+                    )
+            finally:
+                os.environ.pop("GIT_DIR", None)
+                os.environ.update(preserved)
+
+            self.assertEqual(
+                config_path.read_bytes(),
+                config_before,
+                "fixture git config wrote through an inherited GIT_DIR into "
+                "another repository's config",
+            )
+
+    def test_scrubbed_env_drops_every_git_variable(self) -> None:
+        """The scrub covers the namespace, not a hand-list of two names."""
+
+        preserved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+        os.environ["GIT_DIR"] = "/nonexistent/decoy.git"
+        os.environ["GIT_WORK_TREE"] = "/nonexistent/worktree"
+        try:
+            scrubbed = _scrubbed_git_env()
+            leaked = sorted(k for k in scrubbed if k.startswith("GIT_"))
+            self.assertEqual(leaked, [], f"GIT_* variables survived the scrub: {leaked}")
+            self.assertIn("PATH", scrubbed, "the scrub must preserve the rest of the env")
+        finally:
+            for name in ("GIT_DIR", "GIT_WORK_TREE"):
+                os.environ.pop(name, None)
+            os.environ.update(preserved)
 
 
 if __name__ == "__main__":
