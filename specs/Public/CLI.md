@@ -5277,6 +5277,20 @@ BEHAVIOR
   without requiring a live agent login. For Grok Build, `ah agent models
   --agent grok` returns the catalog models `grok-build` (default) and
   `grok-composer-2.5-fast`.
+
+  The listing is NOT authoritative for account entitlement. Determinism and
+  working without a live login are the point of the catalog, and the ACP probe
+  reports what the ACP adapter advertises — neither is a query against the
+  vendor backend for the credential in use. Consequently:
+
+    - A listed model may be unavailable to the account actually in use.
+    - An unlisted model may be perfectly valid and is NOT rejected: `--model`
+      is passed through to the agent verbatim, and the agent (or its vendor
+      backend) is the authority on whether it resolves.
+
+  Treat the output as a discovery aid, not an allow-list. To confirm what a
+  given credential can reach, consult the agent's own account-scoped model
+  listing.
 ```
 
 #### ah agent workspace prepare

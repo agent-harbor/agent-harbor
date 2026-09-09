@@ -286,6 +286,10 @@ impl AgentModelsArgs {
             if result.error.is_none() {
                 println!("No models available.");
             }
+            // An empty listing is the case where the non-authoritative caveat
+            // matters most: it must not be read as "this agent has no usable
+            // models", so emit the note here too rather than returning first.
+            Self::print_entitlement_note();
             return;
         }
 
@@ -317,6 +321,23 @@ impl AgentModelsArgs {
         if let Some(source) = &result.source {
             println!("Source: {}", source);
         }
+
+        Self::print_entitlement_note();
+    }
+
+    /// Per `specs/Public/CLI.md` "ah agent models": this listing comes from the
+    /// built-in catalog or an ACP probe, neither of which queries the vendor
+    /// backend for the credential in use. It is a discovery aid, not an
+    /// allow-list -- `--model` is passed through verbatim, so an unlisted model
+    /// may still resolve, and a listed one may not be entitled.
+    ///
+    /// Text output only; the JSON path stays machine-parseable.
+    fn print_entitlement_note() {
+        println!();
+        println!(
+            "Note: not authoritative for account entitlement -- an unlisted model may still \
+             be valid (--model is passed through verbatim)."
+        );
     }
 }
 
