@@ -434,6 +434,7 @@
     "0.143.0"
     "0.144.0"
     "0.144.1"
+    "0.153.4"
   ];
 
   codex-sources = {
@@ -687,6 +688,30 @@
       "linux-x64" = {
         target = "x86_64-unknown-linux-musl";
         sha256 = "84091ae20c65fcc7d4120db97d1bd57d7ff8df9c7609fb781c78c2ebbd4f5a28";
+      };
+    };
+    # codex 0.153.4. Windows hashes for this version already live in
+    # scripts/windows-devenv/toolchain-versions.env; these are the unix
+    # `codex-<target>.tar.gz` release assets that nix/package-sets/tools.nix
+    # fetches. Upstream's `codex-package_SHA256SUMS` manifest covers only the
+    # `*-package-*` assets, so these are SHA256s of the downloaded archives
+    # themselves (the fallback the M8 deliverable prescribes).
+    "0.153.4" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "8cf911ea676523bfb2121ec561848d2aba564890ad536db4d8a3353f2b9850b1";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "d69200f0bf841b1d1a07f80b80cf742a2e4fc2bab91ae8a44b1042f8e8ca9fa4";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "5cda6182bd94c3a30f2eb63a495489ebf7f691fddb14d70f48c6c1a5071b6cde";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "f479424eca092484dc40d87ae28c44f4cc40234a60045d6131e493800d814a30";
       };
     };
   };
