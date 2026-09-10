@@ -15,7 +15,7 @@ name: Cloud adapter mocks
 
 on:
   push:
-    branches: [main]
+    branches: [dev]
     paths:
       - 'crates/ah-cloud-vm/**'
       - 'crates/ah-cli/**'
@@ -24,7 +24,7 @@ on:
       - 'flake.lock'
       - 'Cargo.lock'
   pull_request:
-    branches: [main]
+    branches: [dev]
     paths:
       - 'crates/ah-cloud-vm/**'
       - 'crates/ah-cli/**'

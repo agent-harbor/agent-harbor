@@ -34,7 +34,7 @@ on:
   workflow_dispatch:
   pull_request:
     branches:
-      - main
+      - dev
   merge_group:
 
 concurrency:

@@ -18,7 +18,7 @@ name: Sync OpenAPI spec to public repo
 
 on:
   push:
-    branches: [main]
+    branches: [dev]
     paths:
       - 'crates/ah-rest-api-contract/**'
 

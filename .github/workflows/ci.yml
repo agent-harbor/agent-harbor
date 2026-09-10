@@ -27,7 +27,7 @@ on:
   # Run on PRs that target `main`:
   pull_request:
     branches:
-      - main
+      - dev
 
   # Run the pipeline for each PR part of merge queues as well
   merge_group:
@@ -89,7 +89,7 @@ jobs:
 
       - name: Store binary size benchmark
         # Only run on main where gh-pages branch exists for benchmark storage
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/dev'
         uses: benchmark-action/github-action-benchmark@v1
         with:
           name: 'Binary Sizes'
