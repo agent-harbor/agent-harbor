@@ -39,11 +39,18 @@
 //!     reaches `/api/v1/user/me` with its live org/team memberships, and can reach
 //!     `/api/v1/tasks`; the in-memory readiness store is not involved.
 //!
-//! All three boot through the SAME shared forced-RLS path the production
+//!   * [`real_hosted_byo_task_command_roundtrip_uses_restricted_roles`] (part d)
+//!     — an authenticated hosted task crosses the real HTTP handler, durable
+//!     assignment, detached background router, gateway command claim/result,
+//!     and request-visible terminal state while FORCE RLS admits only the exact
+//!     request and worker identities. It preserves the deployed O18 RLS error
+//!     as a negative control and makes a request-pool background enqueue fail.
+//!
+//! All four boot through the SAME shared forced-RLS path the production
 //! `ah-rest-server` uses (`boot_prepared_hosted_serving_cell`
 //! — for (a)/(b) directly with the front-door wrap the server applies; for (c) the
 //! full `ah_rest_server::Server`). Parts (a)/(b) use `oneshot` for hermetic,
-//! deterministic request injection; part (c) binds a real socket.
+//! deterministic request injection; parts (c)/(d) bind a real socket.
 //!
 //! PostgreSQL is mandatory: absence of `DATABASE_URL` panics. The canonical
 //! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
@@ -66,9 +73,11 @@ use ah_domain_types::scheduled_task::{
     ScheduledTask, ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec,
     ScheduledTaskStatus,
 };
+use ah_executor_control_proto::{AgentExitPayload, PullRpcRequest, PullRpcResponse};
 use ah_local_db::{
-    DEFAULT_CELL_ID, Database, ExecutorGatewayStore, IssuedSvidRow, IssuedSvidStore, PoolConfig,
-    ScheduledTasksStore, ServerNodeStore, TenantContext, TenantId, WakeupKind,
+    CommandStore, DEFAULT_CELL_ID, Database, EnqueueCommand, ExecutorGatewayStore,
+    HostedExecutorAssignmentStore, IssuedSvidRow, IssuedSvidStore, PoolConfig, ScheduledTasksStore,
+    ServerNodeStore, TenantContext, TenantId, WakeupKind, shard_id_for,
 };
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::front_door::{
@@ -824,12 +833,20 @@ async fn teardown(admin: &AnyPool, names: &PgNames) {
 }
 
 fn bearer_for(user_id: &str, email: &str) -> String {
+    bearer_with_org(user_id, email, None)
+}
+
+fn bearer_for_org(user_id: &str, email: &str, org_id: &str) -> String {
+    bearer_with_org(user_id, email, Some(org_id))
+}
+
+fn bearer_with_org(user_id: &str, email: &str, org_id: Option<&str>) -> String {
     let config = trusted_jwt();
     let claims = AccessTokenClaims {
         sub: user_id.to_string(),
         email: email.to_string(),
         tenant_id: None,
-        org_id: None,
+        org_id: org_id.map(str::to_string),
         role: None,
         iss: config.issuer.clone(),
         aud: config.audience.clone(),
@@ -1573,6 +1590,504 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     tokio::join!(request_close, worker_close);
     drop(state);
     drop(admin);
+    drop_test_database(&admin_url, &dbname).await;
+    drop_test_roles(&admin_url, &names).await;
+}
+
+// Regression for the exact production O18 boundary: the authenticated WebUI
+// task request succeeded far enough to create a session, but its detached BYO
+// job tried to enqueue `commands` through the forced-RLS request pool and died
+// with "new row violates row-level security policy for table commands". This
+// test crosses the production server's real durable PostgreSQL boundary under
+// distinct restricted request, maintenance, and worker logins. The gateway
+// consumer below is synthetic and in-process, using the migration-created
+// worker login; this is not evidence for real QUIC transport or a separately
+// deployed gateway/executor process.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
+    let mut log = TestLog::new("byo-task-command-roundtrip");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedbyocommand_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+
+    pre_rename_migrator()
+        .run(&admin)
+        .await
+        .expect("prepare authentic pre-rename product catalog");
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare additive product catalog and platform roles");
+    assert_exact_product_rls_registry(&admin, &names).await;
+
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+    let worker = admin_pool(&worker_url).await;
+    let raw_request = admin_pool(&request_url).await;
+    let request_identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&raw_request)
+        .await
+        .expect("read restricted request identity");
+    let worker_identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&worker)
+        .await
+        .expect("read restricted gateway identity");
+    assert_eq!(request_identity, names.request);
+    assert_eq!(worker_identity, names.worker);
+    assert_ne!(request_identity, worker_identity);
+
+    let seed = schema_pool(&url, &names).await;
+    let email = format!("hosted-byo-command-{}@example.test", uniq());
+    let user_id = create_user(&seed, &email).await;
+    let org_id = create_org(&seed, &format!("hosted-byo-command-{}", uniq()), &user_id).await;
+    let team_id = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &seed,
+        &org_id,
+        &user_id,
+        &team_id,
+        "O18 command boundary",
+        &format!("hosted-byo-command-team-{}", uniq()),
+        "active",
+    )
+    .await;
+    let executor_id = format!("hosted-byo-executor-{}", uniq());
+    let gateway_id = format!("hosted-byo-gateway-{}", uniq());
+    seed_live_byo_gateway(
+        &seed,
+        &executor_id,
+        &gateway_id,
+        &org_id,
+        &team_id,
+        &format!("c0ffee{}", uniq()),
+    )
+    .await;
+    seed.close().await;
+
+    // A raw request-role operation has table DML but no signed organization
+    // transaction. Preserve the exact O18 failure as a negative control: FORCE
+    // RLS must reject it rather than silently granting a process-wide bypass.
+    let unscoped_error = CommandStore::new(&raw_request)
+        .enqueue(&EnqueueCommand {
+            command_id: format!("unscoped-request-command-{}", uniq()),
+            executor_id: executor_id.clone(),
+            cell_id: DEFAULT_CELL_ID.to_string(),
+            shard_id: "unscoped-request-shard".to_string(),
+            org_id: org_id.clone(),
+            shard_epoch: 1,
+            verb: "execute_agent".to_string(),
+            payload: None,
+            idempotent: false,
+            priority: 0,
+            expires_in_secs: Some(60),
+        })
+        .await
+        .expect_err("unsigned request-role command insert must fail closed");
+    let unscoped_error = unscoped_error.to_string();
+    log.record(format!("unsigned request insert refused: {unscoped_error}"));
+    assert!(
+        unscoped_error.contains("row-level security") && unscoped_error.contains("commands"),
+        "unsigned request write must reproduce the exact O18 forced-RLS boundary: {unscoped_error}"
+    );
+    raw_request.close().await;
+
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: request_url.clone(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            serving_database_url: Some(request_url.clone()),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sso_secrets_kek: Some(test_sso_kek()),
+            canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
+            marketing_root: None,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
+            managed_executor_enabled: false,
+        },
+        hosted_pg_names: Some(names.clone()),
+        ..Default::default()
+    };
+    let server = Server::new(config)
+        .await
+        .expect("production hosted server must accept exact restricted principals");
+
+    // Turn the role split into an execution-time identity tripwire after the
+    // production boot assertions have passed. The HTTP request role can still
+    // create every request-scoped task/session/assignment row, but it can no
+    // longer insert a command even with valid signed context. Record the
+    // inserting session identity in the database as well: that distinguishes
+    // the exact worker login from every request, maintenance, owner, or
+    // migration-capable fallback rather than inferring it from configuration.
+    sqlx::raw_sql(&format!(
+        "REVOKE INSERT ON TABLE public.commands FROM {request};
+         CREATE TABLE public.o18_command_insert_identity_probe (
+             command_id TEXT PRIMARY KEY,
+             session_identity TEXT NOT NULL
+         );
+         CREATE FUNCTION public.o18_record_command_insert_identity()
+         RETURNS trigger
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = pg_catalog, public
+         AS $probe$
+         BEGIN
+             INSERT INTO public.o18_command_insert_identity_probe (
+                 command_id, session_identity
+             ) VALUES (NEW.command_id, session_user);
+             RETURN NEW;
+         END
+         $probe$;
+         REVOKE ALL ON FUNCTION public.o18_record_command_insert_identity() FROM PUBLIC;
+         CREATE TRIGGER o18_record_command_insert_identity
+         AFTER INSERT ON public.commands
+         FOR EACH ROW EXECUTE FUNCTION public.o18_record_command_insert_identity()",
+        request = names.request,
+    ))
+    .execute(&admin)
+    .await
+    .expect("install request-role command identity tripwire");
+
+    let bound = server.bind().await.expect("bind production hosted server");
+    let addr = bound.local_addr();
+    let base = format!("http://{addr}");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let task_prompt = format!("O18 restricted command roundtrip {}", uniq());
+    let workspace_path = "/workspace/o18-command-roundtrip";
+    let task_request: ah_rest_api_contract::CreateTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": task_prompt,
+            "repo": {"mode": "none"},
+            "runtime": {"type": "local"},
+            "workspace_path": workspace_path,
+            "working_copy_mode": "in_place",
+            "output": {"format": "text", "flavor": "native"},
+            "agents": [{
+                "agent": {"software": "Codex", "version": "latest"},
+                "model": "o18-test-model",
+                "count": 1,
+                "settings": {}
+            }],
+            "taskExecutor": {"engine": "native"},
+            "labels": {"agentHarbor.executorId": executor_id}
+        }))
+        .expect("construct contract-valid hosted BYO task request");
+    let bearer = bearer_for_org(&user_id, &email, &org_id);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client");
+    let response = client
+        .post(format!("{base}/api/v1/tasks"))
+        .header("host", "agent-harbor.com")
+        .header(reqwest::header::AUTHORIZATION, &bearer)
+        .header("X-AH-Tenant", &org_id)
+        .header("X-AH-Team", &team_id)
+        .json(&task_request)
+        .send()
+        .await
+        .expect("submit authenticated hosted BYO task");
+    let status = response.status();
+    let body = response.text().await.expect("read create-task response");
+    log.record(format!("create task status={status} body={body}"));
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "production hosted BYO task creation failed: {body}"
+    );
+    let created: ah_rest_api_contract::CreateTaskResponse =
+        serde_json::from_str(&body).expect("decode create-task response");
+    assert_eq!(created.session_ids.len(), 1);
+    let task_id = created.task_id;
+    let session_id = created.session_ids[0].clone();
+
+    let commands = CommandStore::new(&worker);
+    let claimed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(command) = commands
+                .claim_next_for(&gateway_id, std::slice::from_ref(&executor_id), 60)
+                .await
+                .expect("restricted worker claims hosted command")
+            {
+                break command;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("hosted background router must enqueue a command through the worker pool");
+    log.record(format!(
+        "claimed command={} executor={} org={} attempt={}",
+        claimed.command_id, claimed.executor_id, claimed.org_id, claimed.attempt_count
+    ));
+
+    assert_eq!(claimed.executor_id, executor_id);
+    assert_eq!(claimed.cell_id, DEFAULT_CELL_ID);
+    assert_eq!(claimed.org_id, org_id);
+    assert_eq!(
+        claimed.shard_id,
+        shard_id_for(&org_id, "session", &session_id)
+    );
+    assert_eq!(claimed.shard_epoch, 1);
+    assert_eq!(claimed.verb, "execute_agent");
+    assert!(
+        !claimed.idempotent,
+        "agent launch must remain non-idempotent"
+    );
+    assert_eq!(claimed.attempt_count, 1);
+
+    let envelope: serde_json::Value = serde_json::from_str(
+        claimed.payload.as_deref().expect("command carries the pull-RPC envelope"),
+    )
+    .expect("decode durable command envelope");
+    let delivered_request: PullRpcRequest = serde_json::from_value(
+        envelope.get("request").cloned().expect("durable command envelope has request"),
+    )
+    .expect("decode executor-delivered pull-RPC request");
+    match &delivered_request {
+        PullRpcRequest::ExecuteAgent {
+            session_id: delivered_session,
+            agent,
+            prompt,
+            cwd,
+            model,
+            acp_agent_cmd,
+            non_interactive,
+            fs_snapshots,
+            credential_files,
+            credential_env,
+            output_files,
+        } => {
+            assert_eq!(delivered_session.as_deref(), Some(session_id.as_str()));
+            assert_eq!(agent, "codex");
+            assert_eq!(prompt.as_deref(), Some(task_prompt.as_str()));
+            assert_eq!(cwd.as_deref(), Some(workspace_path));
+            assert_eq!(model.as_deref(), Some("o18-test-model"));
+            assert_eq!(acp_agent_cmd, &None);
+            assert!(*non_interactive);
+            assert_eq!(fs_snapshots.as_deref(), Some("in_place"));
+            assert!(credential_files.is_empty());
+            assert!(credential_env.is_empty());
+            assert!(output_files.is_empty());
+        }
+        other => panic!("hosted BYO command delivered wrong request: {other:?}"),
+    }
+
+    let assignment = HostedExecutorAssignmentStore::new(&worker)
+        .get(&session_id)
+        .await
+        .expect("read hosted assignment as restricted worker")
+        .expect("hosted assignment exists");
+    assert_eq!(assignment.command_id, claimed.command_id);
+    assert_eq!(assignment.org_id, org_id);
+    assert_eq!(assignment.team_id.as_deref(), Some(team_id.as_str()));
+    assert_eq!(assignment.executor_id, executor_id);
+    assert_eq!(assignment.executor_session_id, session_id);
+    assert_eq!(
+        serde_json::from_str::<PullRpcRequest>(&assignment.request_payload)
+            .expect("decode assignment request"),
+        delivered_request
+    );
+
+    let binding: (String, Option<String>, String, String, Option<String>) = sqlx::query_as(
+        "SELECT CAST(s.org_id AS TEXT), s.team_id, s.task_id, CAST(t.org_id AS TEXT), t.team_id \
+         FROM sessions s JOIN tasks t ON t.id = s.task_id WHERE s.id = $1",
+    )
+    .bind(&session_id)
+    .fetch_one(&worker)
+    .await
+    .expect("restricted worker observes exact session/task binding");
+    assert_eq!(binding.0, org_id);
+    assert_eq!(binding.1.as_deref(), Some(team_id.as_str()));
+    assert_eq!(binding.2, task_id);
+    assert_eq!(binding.3, org_id);
+    assert_eq!(binding.4.as_deref(), Some(team_id.as_str()));
+
+    assert!(
+        commands
+            .claim_next_for(
+                &format!("{gateway_id}-competitor"),
+                std::slice::from_ref(&executor_id),
+                60,
+            )
+            .await
+            .expect("competing gateway claim remains valid")
+            .is_none(),
+        "a second gateway must not claim an already-claimed launch"
+    );
+    assert!(
+        commands
+            .mark_sent(&claimed.command_id, &gateway_id)
+            .await
+            .expect("gateway marks exact command sent")
+    );
+    let executor_stdout = format!("o18 executor completed exactly once {}", uniq());
+    let executor_result = PullRpcResponse::AgentExited(AgentExitPayload {
+        exit_code: 0,
+        stdout: executor_stdout.clone(),
+        stderr: String::new(),
+        output_files: Vec::new(),
+    });
+    let encoded_result = serde_json::to_string(&executor_result).expect("encode executor result");
+    commands
+        .mark_succeeded(&claimed.command_id, Some(&encoded_result), &gateway_id)
+        .await
+        .expect("gateway persists the fenced executor result");
+    assert!(
+        commands
+            .mark_succeeded(&claimed.command_id, Some(&encoded_result), &gateway_id)
+            .await
+            .is_err(),
+        "a duplicate terminal delivery must lose the claim fence"
+    );
+
+    let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let task_response = client
+                .get(format!("{base}/api/v1/tasks/{task_id}"))
+                .header("host", "agent-harbor.com")
+                .header(reqwest::header::AUTHORIZATION, &bearer)
+                .header("X-AH-Tenant", &org_id)
+                .header("X-AH-Team", &team_id)
+                .send()
+                .await
+                .expect("observe hosted task through request role");
+            let session_response = client
+                .get(format!("{base}/api/v1/sessions/{session_id}"))
+                .header("host", "agent-harbor.com")
+                .header(reqwest::header::AUTHORIZATION, &bearer)
+                .header("X-AH-Tenant", &org_id)
+                .header("X-AH-Team", &team_id)
+                .send()
+                .await
+                .expect("observe hosted session through request role");
+            assert_eq!(task_response.status(), StatusCode::OK);
+            assert_eq!(session_response.status(), StatusCode::OK);
+            let task: serde_json::Value = task_response.json().await.expect("task JSON");
+            let session: serde_json::Value = session_response.json().await.expect("session JSON");
+            let assignment = HostedExecutorAssignmentStore::new(&worker)
+                .get(&session_id)
+                .await
+                .expect("poll assignment as restricted worker")
+                .expect("assignment remains durable");
+            if task["status"] == "completed"
+                && session["status"] == "completed"
+                && assignment.status == "succeeded"
+            {
+                break (task, session, assignment);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server must accept the durable result and publish terminal state");
+    assert_eq!(terminal.0["id"], task_id);
+    assert_eq!(terminal.0["session_count"], 1);
+    assert_eq!(terminal.1["id"], session_id);
+    assert_eq!(terminal.1["org_id"], org_id);
+    assert_eq!(terminal.2.command_id, claimed.command_id);
+
+    let persisted_result = commands
+        .result_of(&claimed.command_id)
+        .await
+        .expect("read persisted executor result")
+        .expect("executor result remains present");
+    assert_eq!(
+        serde_json::from_str::<PullRpcResponse>(&persisted_result)
+            .expect("decode persisted result"),
+        executor_result
+    );
+    assert_eq!(
+        commands
+            .attempt_count_of(&claimed.command_id)
+            .await
+            .expect("read durable attempt count"),
+        Some(1)
+    );
+    let command_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM commands WHERE command_id = $1 AND executor_id = $2 \
+         AND CAST(org_id AS TEXT) = $3",
+    )
+    .bind(&claimed.command_id)
+    .bind(&executor_id)
+    .bind(&org_id)
+    .fetch_one(&worker)
+    .await
+    .expect("count exact command as restricted worker");
+    assert_eq!(
+        command_count, 1,
+        "the launch must have one durable command row"
+    );
+    let insert_identities: Vec<(String, String)> = sqlx::query_as(
+        "SELECT command_id, session_identity
+           FROM public.o18_command_insert_identity_probe
+          ORDER BY command_id",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("read database-side command insert identities");
+    assert_eq!(
+        insert_identities,
+        vec![(claimed.command_id.clone(), names.worker.clone())],
+        "the one durable launch must be inserted by the exact restricted worker login"
+    );
+    let output_event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_events WHERE session_id = $1 AND payload LIKE $2",
+    )
+    .bind(&session_id)
+    .bind(format!("%{executor_stdout}%"))
+    .fetch_one(&worker)
+    .await
+    .expect("observe accepted executor output through restricted worker storage");
+    assert_eq!(
+        output_event_count, 1,
+        "executor output must be accepted exactly once"
+    );
+    log.record(format!(
+        "terminal task={task_id} session={session_id} command={} result={persisted_result}",
+        claimed.command_id
+    ));
+
+    shutdown_tx.send(()).expect("signal production server shutdown");
+    server_handle
+        .await
+        .expect("hosted server task joins")
+        .expect("production structured shutdown succeeds");
+    worker.close().await;
+    teardown(&admin, &names).await;
+    admin.close().await;
     drop_test_database(&admin_url, &dbname).await;
     drop_test_roles(&admin_url, &names).await;
 }
