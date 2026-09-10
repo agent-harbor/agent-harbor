@@ -1,0 +1,140 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The mocked PROVIDER for `review_shutdown_removes_projected_credentials_but_
+# keeps_recording_artifacts`. The REAL `claude` binary runs; only the upstream
+# LLM is simulated, per the policy at
+# `specs/Public/ah-workflow-commands.milestones.org` ("no test may reach a real
+# cloud LLM service ... Everything below that seam is the real thing: the real
+# agent binary, the real argv contract, the real session files, the real
+# launcher").
+#
+# `ah review` launches the reviewer as `claude --print
+# --dangerously-skip-permissions` with the prompt on stdin
+# (`crates/ah-agents/src/claude.rs:1599`, `:1612`, `:1638`), so the tool calls
+# scripted below execute without an interactive permission prompt.
+#
+# The report path is NOT hardcoded: it is a temp directory that changes every
+# run. It is recovered from the prompt itself, which names it verbatim in
+# `ah-lib/review-agents/Shared-Review-Harness.md:39`:
+#
+#   - You MUST write your final report to the file specified in the prompt
+#     variable `<abs path>`.
+#
+# so `${prompt_between:the prompt variable `|`.}` slices out exactly that path.
+#
+# ## Why this scripts three tool rounds rather than one
+#
+# A single "write the report" round is enough to make the command succeed, and
+# that is what this scenario did first. It leaves most of the real agent path
+# untested: one Write call exercises neither the Bash tool, nor a multi-round
+# conversation, nor Claude Code's real interaction with git. Converting a suite
+# below the seam must not cost coverage, so the reviewer here does what a real
+# reviewer does — edits, COMMITS with real git from inside Claude Code, and only
+# then reports a fix it can actually point at.
+#
+# ## What this does NOT prove
+#
+# It does NOT arm the fix-without-commit or hallucination guards. Those are
+# structurally unreachable on this command's path: `run_single_reviewer` passes
+# `base_commit: None` (`crates/ah-cli/src/review.rs:837`), and both guards
+# return `Ok(())` when `base_commit` is `None` regardless of what
+# `fixes_applied` holds (`review.rs:6986-6988`, `:7054-7056`). Arming them needs
+# `base_commit: Some(..)`, which only the prepared-workspaces path supplies
+# (`review.rs:4092`, `:4249`) — a different invocation, and a different test.
+# Guard coverage lives in `review_gate_cells.rs`. Do not read the non-empty
+# `fixes_applied` below as guard coverage; it is agent-path coverage.
+#
+# Turn accounting: one HTTP request per assistant turn, so N tool calls need N+1
+# turns (`tests/e2e-tests/loop-modes/src/proxy.rs:354`). Three tool calls plus a
+# terminal turn, plus the two explicit round boundaries described below.
+
+name: review-recording-cleanup-success
+description: A security reviewer that edits, commits with real git, then reports the fix
+
+server:
+  mode: mock
+  roles:
+    # Two anchors rather than one: the first is unique to the security
+    # reviewer's own role file (`ah-lib/review-agents/Security-Reviewer.md:26`),
+    # the second is emitted by the review command itself
+    # (`crates/ah-cli/src/review.rs:1457`). Together they cannot match a
+    # different reviewer or a different command.
+    security_reviewer:
+      promptContains:
+        - 'TOPIC: SECURITY REVIEW (blocking by default)'
+        - '# REVIEW INVOCATION CONTEXT'
+
+timeline:
+  - role: security_reviewer
+    userInputs:
+      - relativeTime: 0
+        input: 'TOPIC: SECURITY REVIEW (blocking by default)'
+
+  # Round 1 — the fix itself. A workspace-relative path: the proxy resolves it
+  # against `--scenario-define workspace_root=<repo>`, which `LlmProxy::start`
+  # always passes (`proxy.rs:83-92`).
+  - role: security_reviewer
+    agentEdits:
+      files:
+        - path: 'src/input_validation.rs'
+          content: |
+            // Added by the security reviewer: bound untrusted input length.
+            pub fn validate_len(input: &str) -> Result<(), &'static str> {
+                if input.len() > 4096 {
+                    return Err("input exceeds the maximum accepted length");
+                }
+                Ok(())
+            }
+          mode: create
+          linesAdded: 7
+          linesRemoved: 0
+      verifyWrite: true
+
+  # An explicit round boundary. Without it Claude batches this write and the
+  # next call as PARALLEL tool calls in one turn, and the commit can be issued
+  # before the file exists. The marker is claude-specific because other agents
+  # keep adjacent aggregation — same reason as
+  # `tests/e2e-tests/loop-modes/scenarios/design-logo.yaml:141-146`.
+  - role: security_reviewer
+    llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+
+  # Round 2 — commit it, with real git, through Claude Code's own Bash tool.
+  # The canonical `runCmd` maps to Claude's `bash` tool
+  # (`crates/llm-api-proxy/src/scenario/tool_profiles.rs:587-608`). The
+  # repository fixture sets `user.email`, `user.name` and `commit.gpgsign=false`
+  # locally, so this commit does not depend on the developer's global git config
+  # and cannot block on a signing key.
+  - role: security_reviewer
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: security-fix-commit
+      args:
+        command: 'git add src/input_validation.rs && git commit -m "review(security): bound untrusted input length"'
+        description: 'Commit the security fix'
+      result: 'committed'
+      status: ok
+
+  - role: security_reviewer
+    llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+
+  # Round 3 — the report, naming the fix that is now genuinely committed.
+  - role: security_reviewer
+    agentEdits:
+      files:
+        - path: '${prompt_between:the prompt variable `|`.}'
+          content: '{"summary": "Bounded untrusted input length in src/input_validation.rs.", "fixes_applied": [{"path": "src/input_validation.rs", "description": "Reject input longer than 4096 bytes.", "verification": "Verified by `just test-rust-package review-harness`."}], "blocking_issues": [], "warnings": [], "verdict": "pass"}'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: security_reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Committed the input-validation fix and wrote the report.'

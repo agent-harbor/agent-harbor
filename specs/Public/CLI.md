@@ -6692,6 +6692,12 @@ DESCRIPTION
 OPTIONS
   --fix                      Auto-fix issues where possible (passed to sub-linters)
   --check-tests              Only validate test name references (milestone files)
+  --check-paths              Additionally verify that every Key Source Files path
+                             exists (milestone files). Opt-in for the same reason
+                             as `--check-tests`: the pre-commit hook runs plain
+                             `ah lint`, which validates structure and vocabulary
+                             only, so a path check that walks the tree stays off
+                             the commit path and runs where it is asked for.
   --status-gate              Run ONLY the evidence-derived milestone status gate:
                              fail when a milestone whose `:status:` is `completed`
                              has any linked verification test that is not passing.

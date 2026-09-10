@@ -201,10 +201,26 @@ fn expand_tilde(value: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
+/// The home whose `bin` directories this resolver searches.
+///
+/// Routed through [`crate::resolve_real_user_home`] rather than reading `HOME` /
+/// `USERPROFILE` directly, for two reasons that pull the same way:
+///
+/// * **Isolation.** `resolve_real_user_home` honours `_AH_TEST_HOME`, the single
+///   override a test uses to redirect every home this process resolves. Reading
+///   the raw variables ignored it, so a test that redirected its home still had
+///   this function search the DEVELOPER'S real `~/.local/bin` — and this
+///   resolver then SPAWNS what it finds, to probe `--version`
+///   (see [`AgentBinary::from_agent_type`]). That is a real agent launch behind
+///   an isolated test's back.
+/// * **Correctness.** On Windows the raw variables are not authoritative for the
+///   real profile, and on unix `HOME` is trivially reassigned; the shared
+///   resolver consults the passwd database / known-folder API instead.
+///
+/// This deliberately matches the sibling resolver in
+/// `ah_agents::binary_resolver`, which already used the shared helper.
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+    crate::resolve_real_user_home()
 }
 
 fn is_executable_candidate(path: &Path) -> bool {
