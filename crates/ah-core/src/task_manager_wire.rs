@@ -392,6 +392,12 @@ impl ScopedSocketPath {
     }
 }
 
+// `relative_path` is consumed only by the `#[cfg(unix)]` arm below, which
+// nests the socket under it; the non-unix arm uses the base directly. Naming
+// it `_relative_path` would be wrong -- it IS used on unix -- so silence the
+// warning only where the parameter is genuinely dead. `prek` runs clippy with
+// `-D warnings`, so an unused parameter fails the lint gate on Windows.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn scoped_socket_base_dir(relative_path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     let configured_base = configured_socket_dir();
     let preferred_base = absolute_scoped_socket_base(&configured_base)?;
@@ -705,6 +711,12 @@ pub fn portable_socket_path(file_name: &str) -> std::path::PathBuf {
     portable_socket_base_dir(relative_path).join(relative_path)
 }
 
+// `relative_path` is consumed only by the `#[cfg(unix)]` arm below, which
+// nests the socket under it; the non-unix arm uses the base directly. Naming
+// it `_relative_path` would be wrong -- it IS used on unix -- so silence the
+// warning only where the parameter is genuinely dead. `prek` runs clippy with
+// `-D warnings`, so an unused parameter fails the lint gate on Windows.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn portable_socket_base_dir(relative_path: &std::path::Path) -> std::path::PathBuf {
     let configured_base = configured_socket_dir();
 

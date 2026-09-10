@@ -27,7 +27,14 @@ const AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER_ENV: &str = "AH_CLAUDE_DYNAMIC_CREDENT
 const AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV: &str = "AH_CLAUDE_AUTH_HELPER_TOKEN_FILE";
 const CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV: &str = "CLAUDE_CODE_API_KEY_HELPER_TTL_MS";
 const AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE: &str = "agent-harbor-auth-token";
+/// The `apiKeyHelper` script Claude Code executes. The extension is load-bearing
+/// on Windows: the file is spawned by Claude Code through the platform shell, so
+/// it must be a batch file there rather than a `#!/bin/sh` script. See
+/// `install_dynamic_claude_auth_helper`.
+#[cfg(not(windows))]
 const AGENT_HARBOR_CLAUDE_AUTH_HELPER: &str = "agent-harbor-auth-helper.sh";
+#[cfg(windows)]
+const AGENT_HARBOR_CLAUDE_AUTH_HELPER: &str = "agent-harbor-auth-helper.cmd";
 
 /// Credential paths for Claude Code and claude-code-acp.
 /// These paths are relative to the HOME directory.
@@ -334,9 +341,32 @@ async fn install_dynamic_claude_auth_helper(
             ))
         })?;
 
+    // The helper is spawned by Claude Code, not by us, so it has to be something
+    // the HOST can execute. A `#!/bin/sh` script is not: Windows has no shebang
+    // handling and no `/bin/sh`, so Claude Code ran the file and got nothing back,
+    // reporting `apiKeyHelper failed: did not return a value` and then exiting 1.
+    // Windows therefore gets a batch file with the same contract.
+    //
+    // Both spellings prefer the env var (which `run_claude` always sets from
+    // `projection.token_file`) and fall back to the token file next to this
+    // helper. The unix fallback is `$HOME/.claude/...`; the Windows one bakes in
+    // the absolute path instead of `%USERPROFILE%`, deliberately -- the projected
+    // home here need not be the OS profile directory, and on Windows those two
+    // genuinely differ.
+    #[cfg(not(windows))]
     let helper_script = format!(
         "#!/bin/sh\nset -eu\nTOKEN_FILE=\"${{{}:-$HOME/.claude/{}}}\"\nexec cat \"$TOKEN_FILE\"\n",
         AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV, AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE
+    );
+    #[cfg(windows)]
+    let helper_script = format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         if defined {env} (set \"TOKEN_FILE=%{env}%\") else (set \"TOKEN_FILE={default}\")\r\n\
+         if not exist \"%TOKEN_FILE%\" exit /b 1\r\n\
+         type \"%TOKEN_FILE%\"\r\n",
+        env = AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV,
+        default = token_file.display()
     );
     tokio::fs::write(&helper_path, helper_script).await.map_err(|e| {
         AgentError::ConfigCreationFailed(format!(
@@ -4036,6 +4066,53 @@ mod tests {
                 .unwrap();
         let helper_path = PathBuf::from(settings["apiKeyHelper"].as_str().expect("apiKeyHelper"));
         assert!(helper_path.exists(), "helper script should exist");
+    }
+
+    /// The helper must actually RUN on the host and print the token.
+    ///
+    /// The sibling tests above only assert the file exists, which is precisely
+    /// why a `#!/bin/sh` helper shipped to Windows unnoticed: the file was there,
+    /// the settings pointed at it, and every assertion passed -- but Claude Code
+    /// could not execute it, so it reported `apiKeyHelper failed: did not return
+    /// a value` and exited 1. This test spawns the helper the way Claude Code
+    /// does and checks what it writes to stdout, so the same defect cannot
+    /// recur silently on any platform.
+    #[tokio::test]
+    async fn dynamic_auth_helper_executes_and_prints_the_token() {
+        use tempfile::TempDir;
+
+        let temp_home = TempDir::new().unwrap();
+        let projection =
+            install_dynamic_claude_auth_helper(temp_home.path(), "sk-ant-oat01-exec-test")
+                .await
+                .unwrap();
+
+        // Spawn it exactly as a shell-less consumer would: the file itself, with
+        // the same environment variable the agent launch path sets.
+        let output = std::process::Command::new(&projection.helper_path)
+            .env(
+                AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV,
+                &projection.token_file,
+            )
+            .output()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "apiKeyHelper {:?} must be executable on this host: {error}",
+                    projection.helper_path
+                )
+            });
+
+        assert!(
+            output.status.success(),
+            "apiKeyHelper exited with {:?}; stderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "sk-ant-oat01-exec-test",
+            "apiKeyHelper must print exactly the projected token"
+        );
     }
 
     #[tokio::test]
