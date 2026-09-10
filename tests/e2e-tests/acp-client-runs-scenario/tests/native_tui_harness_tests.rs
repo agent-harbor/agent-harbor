@@ -301,12 +301,24 @@ fn read_claude_session_states(session_root: &Path) -> Result<Vec<ClaudeSessionSt
                     // These are current Claude bootstrap/control artifacts, not
                     // conversational messages. Keep their exact types as evidence
                     // and do not broadly discard unknown record shapes.
+                    //
+                    // `last-prompt` joined this list when Claude Code began
+                    // emitting it. It is metadata, not conversation, and this
+                    // tree already says so independently: the watcher classifies
+                    // it as `SessionEntryType::Unknown` and
+                    // `native_session_file_metadata_is_not_uploaded_as_rest_events`
+                    // (`crates/ah-cli/src/server/in_vm_local_services.rs`) uses
+                    // `last-prompt` as its worked example of a Claude metadata row
+                    // that must NOT surface as a visible REST log event. Listing
+                    // it here keeps the fail-closed arm below intact for genuinely
+                    // new shapes rather than widening the match.
                     "mode"
                     | "permission-mode"
                     | "file-history-snapshot"
                     | "attachment"
                     | "ai-title"
                     | "system"
+                    | "last-prompt"
                     | "queue-operation" => {
                         bootstrap_record_types.push(record_type.to_string());
                     }
