@@ -756,7 +756,7 @@ The proxy-level auth-mode vocabulary intentionally distinguishes:
 For every supported third-party agent version bump:
 
 1. Record the exact version, package/source commit, date, platform, and launch command in
-   `specs/Public/Third-Party-Agents/`.
+   `specs/Public/3rd-Party-Agents/`.
 2. Run the transparent capture sentinel for the exact production hostname/model path. Abort if the
    sentinel is not captured before any real provider request.
 3. Run `just probe-agent-credential-reload <agent> ...` and record whether retries use the primary
@@ -788,7 +788,7 @@ For every supported third-party agent version bump:
 12. Verify terminal prompt handling. If a provider changes the native login command so that choosing
     browser login cannot be pre-seeded by config or flags, add or update the Rust expect driver
     before enabling web re-auth for that agent/version.
-13. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
+13. Update `AgentSoftware::credential_switching_capability()` and the 3rd-Party-Agents matrix in
     the same change as any code or config that depends on the new behavior.
 14. Add or update automated regression tests for provider detection, alternate filtering, billing
     model preservation, header construction, credential projection, transient retry, credential

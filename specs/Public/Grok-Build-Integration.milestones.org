@@ -12,7 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Achieve full Grok Build CLI (`grok`) support in every Agent Harbor integration surface at parity with tier-1 agents (Claude Code, Codex, Gemini, Cursor) and tier-2 agents (OpenCode, Goose): core adapter, credentials management (add/import/reauth/reload/fault switching), monitoring/MITM/AHR fusion, session forking/time-travel, all E2E matrices, REST/TUI/WebUI catalog, health/models CLI, Nix packaging, and documentation.
-  :related_specs: [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]], [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]], [[file:AHR-Event-Fusion.md][AHR Event Fusion]], [[file:LLM-Request-Capture.md][LLM Request Capture]], [[file:3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]], [[file:LLM-API-Proxy-MITM.status.md][LLM API Proxy MITM Status]], [[file:Credentials-Management.md][Credentials Management]], [[file:Credentials-Integration-Guide.md][Credentials Integration Guide]], [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection and Credential Switching]], [[file:Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]], [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]], [[file:Scenario-Format.md][Scenario Format]], [[file:CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]], [[file:OpenCode-Integration.plan.org][OpenCode Integration (reference campaign)]], [[file:ACP-Test-Matrix-Refactor.plan.org][ACP Test Matrix Refactor]], [[file:Outbound-Secret-Shielding.milestones.org][Outbound Secret Shielding]], [[file:agent-harbor-public/ah-lib/specs/Milestones-Files.md][Milestones Files Specification]]
+  :related_specs: [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]], [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]], [[file:AHR-Event-Fusion.md][AHR Event Fusion]], [[file:LLM-Request-Capture.md][LLM Request Capture]], [[file:3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]], [[file:LLM-API-Proxy-MITM.status.md][LLM API Proxy MITM Status]], [[file:Credentials-Management.md][Credentials Management]], [[file:Credentials-Integration-Guide.md][Credentials Integration Guide]], [[file:3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection and Credential Switching]], [[file:Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]], [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]], [[file:Scenario-Format.md][Scenario Format]], [[file:CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]], [[file:OpenCode-Integration.plan.org][OpenCode Integration (reference campaign)]], [[file:ACP-Test-Matrix-Refactor.plan.org][ACP Test Matrix Refactor]], [[file:Outbound-Secret-Shielding.milestones.org][Outbound Secret Shielding]], [[file:agent-harbor-public/ah-lib/specs/Milestones-Files.md][Milestones Files Specification]]
   :END:
 
   Grok Build CLI is xAI's terminal coding agent (`grok`, currently v0.2.x). It is
@@ -660,7 +660,7 @@
     - [X] Add Grok to =cross_client_resume.rs= because ACP/session-file resume is supported
     - [X] Add =grok= to =scripts/probe_agent_credential_reload.py= and =just probe-agent-credential-reload-all=
     - [X] Add Grok inference paths to =scripts/probe_agent_fault_matrix.py=
-    - [X] Document Grok row in [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] (auth_mode, reload behavior, proxy switching, billing model)
+    - [X] Document Grok row in [[file:3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] (auth_mode, reload behavior, proxy switching, billing model)
     - [X] Document Grok resume/fork semantics in agent spec
 
 *** Verification
@@ -818,7 +818,7 @@
     - [X] Wire AH-managed agent home projection: OAuth/session accounts project to synthetic =~/.grok/auth.json=; API-key accounts launch with =XAI_API_KEY= because flat API keys are not native Grok =auth.json= syntax.
     - [X] Implement proxy-side stored-credential extraction for transparent MITM, preserving subscription OAuth bearer vs =XAI_API_KEY= / =GROK_CODE_XAI_API_KEY= API-key billing modes.
     - [X] Document per-agent capability row in [[file:Credentials-Management.md][Credentials Management]] §agent matrix (reload behavior, subscription strategy, proxy switching).
-    - [X] Complete Grok row in [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] with empirical =just probe-agent-credential-reload grok 90= result: installed Grok =0.2.73= cached the xAI OAuth bearer across post-fault retries after =auth.json= rewrite, so active-run recovery must use proxy-side auth switching.
+    - [X] Complete Grok row in [[file:3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] with empirical =just probe-agent-credential-reload grok 90= result: installed Grok =0.2.73= cached the xAI OAuth bearer across post-fault retries after =auth.json= rewrite, so active-run recovery must use proxy-side auth switching.
     - [X] Do not add fake Grok =verify= or =refresh-usage= support: no stable xAI/Grok usage metadata surface is exposed for AH to consume. This limitation is documented in [[file:Credentials-Management.md][Credentials Management]].
 
 *** Verification
@@ -963,7 +963,7 @@
     - [X] Finalize =specs/Public/3rd-Party-Agents/Grok-Build.md= with implementation findings
     - [X] Update [[file:AHR-Event-Fusion.md][AHR Event Fusion]] agent-specific table with Grok session format and timing
     - [X] Update [[file:LLM-Request-Capture.md][LLM Request Capture]] and [[file:LLM-API-Proxy-MITM.status.md][MITM Status]] with Grok transport policy results
-    - [X] Update [[file:Credentials-Management.md][Credentials Management]] and [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] Grok rows (from M18)
+    - [X] Update [[file:Credentials-Management.md][Credentials Management]] and [[file:3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] Grok rows (from M18)
     - [X] Update [[file:CLI.md][CLI.md]] (=ah session-file=, =ah health=, =ah agent models=, =agent-preference=) with grok
     - [X] Confirm parity checklist table: every row is backed by completed M0-M15/M17-M20 implementation evidence and this M16 documentation refresh
     - [X] Run =just lint-rust= and =just test-rust-package ah-agents= clean
@@ -1093,5 +1093,5 @@
   - [[file:3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]] — per-agent trust injection and =just test-mitm-*= harness patterns
   - [[file:Outbound-Secret-Shielding.milestones.org][Outbound Secret Shielding]] — secret_shield_matrix extension for Grok
   - [[file:Credentials-Management.md][Credentials Management]] — tier-1 credential acquisition target for M18
-  - [[file:Third-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] — credential reload and fault-switching research checklist
+  - [[file:3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] — credential reload and fault-switching research checklist
   - [[file:Platform-Login-and-Credential-Sync.md][Platform Login]] — orthogonal to agent credentials but referenced for OAuth patterns

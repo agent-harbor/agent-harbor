@@ -170,7 +170,7 @@ fn verify_probe_agent_credential_reload_grok() {
     let justfile = read(&root.join("Justfile"));
     let probe = read(&root.join("scripts/probe_agent_credential_reload.py"));
     let fault_doc = read(
-        &root.join("specs/Public/Third-Party-Agents/Fault-Injection-and-Credential-Switching.md"),
+        &root.join("specs/Public/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md"),
     );
 
     assert_contains(

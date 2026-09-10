@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Intercept and route the tool commands (and, in agentfs mode, the file/connect syscalls) of LD_PRELOAD-immune agents — statically-linked / static-pie / Go binaries such as the grok CLI — that the LD_PRELOAD command-trace + AgentFS interpose shims cannot load into. Two mechanisms: an external ptrace exec-supervisor (shipped default, linkage-agnostic) and a body-patch + seccomp-backstop hybrid (inject → patch → arm → detach; near-zero steady-state overhead + in-process file/connect/sudo parity).
-  :related_specs: Static-Binary-Command-Interception.md, SSH-Remote-Sessions.md, SSH-Remote-Sessions.milestones.org (M20 — the proxy-sourced allowlist prerequisite), Proxy-Driven-Command-Routing.md, Third-Party-Agents/Grok.md, Configuration.md
+  :related_specs: Static-Binary-Command-Interception.md, SSH-Remote-Sessions.md, SSH-Remote-Sessions.milestones.org (M20 — the proxy-sourced allowlist prerequisite), Proxy-Driven-Command-Routing.md, 3rd-Party-Agents/Grok-Recording-Notes.md, Configuration.md
   :END:
 
   Design + rationale live in ~Static-Binary-Command-Interception.md~. This file
