@@ -1381,11 +1381,28 @@ fn e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout()
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    assert_eq!(
-        listed_tests,
-        [format!("ah-cli {PRODUCTION_LAYER4_BUDGET_TEST}")],
-        "the exact Layer-4 selector must match only its intended production test; {context}"
-    );
+    // Everything above is a property of `.config/nextest.toml` and is asserted on
+    // every platform. THIS check additionally requires the selector's SUBJECT to
+    // be compiled, and it is not on Windows: `vm::recipe::tests` is declared
+    // `#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]`
+    // (`crates/ah-cli/src/vm/recipe.rs`), so `cargo nextest list` correctly
+    // returns an empty set there and the comparison could only ever fail.
+    //
+    // Scoped to the subject's own platforms rather than gating the whole test,
+    // so the reservation and timeout invariants keep their Windows coverage --
+    // those are the parts a Windows regression could actually break.
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert_eq!(
+            listed_tests,
+            [format!("ah-cli {PRODUCTION_LAYER4_BUDGET_TEST}")],
+            "the exact Layer-4 selector must match only its intended production test; {context}"
+        );
+    } else {
+        assert!(
+            listed_tests.is_empty(),
+            "the Layer-4 subject test is compiled only on linux/macOS, so the selector              must match nothing elsewhere; a match here means the subject's cfg gate              changed and this platform split is now stale; {context}"
+        );
+    }
 }
 
 #[test]
