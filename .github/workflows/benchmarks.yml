@@ -5,7 +5,7 @@ name: Benchmarks
 
 on:
   push:
-    branches: [main]
+    branches: [dev]
     paths:
       - 'crates/ah-cli/**'
       - 'crates/ah-fs-snapshots/**'
@@ -83,7 +83,7 @@ jobs:
 
       - name: Store benchmark results
         # Only track on main where gh-pages branch exists for benchmark storage
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/dev'
         uses: benchmark-action/github-action-benchmark@v1
         with:
           name: 'Agent Harbor Performance'

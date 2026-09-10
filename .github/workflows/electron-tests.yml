@@ -5,7 +5,7 @@ name: Electron Tests
 
 on:
   push:
-    branches: [main, develop, packaging]
+    branches: [dev, develop, packaging]
     paths:
       - 'electron-app/**'
       - 'webui/app/**'
