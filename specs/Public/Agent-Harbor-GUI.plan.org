@@ -92,7 +92,13 @@
 
 *** Deliverables
     - [X] webui.autoStart (boolean, default: true)
-    - [X] webui.port (number or null, default: null)
+    - [X] webui.port (number or null, default: null) — RETIRED/SUPERSEDED: the key was
+      removed. Port discovery is handled entirely by ~ah webui~, which writes the chosen
+      port to a PID file that the Electron main process reads. Evidence: =WebuiConfig= in
+      =electron-app/src/main/config.ts= has no =port= member, the module header there
+      states the supersession, and the =webui.*= settings table in
+      [[file:Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] (§Configuration) no longer lists a
+      port key.
     - [X] webui.startupTimeout (number, default: 10000)
     - [X] webui.restartOnCrash (boolean, default: true)
     - [X] webui.maxRestartAttempts (number, default: 3)
@@ -103,14 +109,17 @@
       description: Verifies default values match spec
       status: passing
 
-    - test_name: should use configured port if set
-      file: electron-app/src/main/__tests__/config.test.ts
-      description: Verifies fixed port configuration is used
-      status: passing
+    NOTE: the former entry "should use configured port if set" is RETIRED along with the
+    ~webui.port~ deliverable above. No such test exists any more; the header of
+    =electron-app/src/main/__tests__/config.test.ts= records why verbatim — "Port
+    configuration has been removed. Port discovery is now handled entirely by `ah webui`
+    which writes the chosen port to a PID file." Port selection is therefore verified on
+    the ~ah webui~ side (PID-file discovery), not by the Electron config module.
 
 *** Implementation Details
     Created config.ts module using electron-store with typed schema. Subprocess
-    management reads config values for timeouts, restart behavior, and port selection.
+    management reads config values for timeouts and restart behavior. Port selection is
+    NOT configured here — ~ah webui~ picks the port and publishes it via the PID file.
 
 *** Key Source Files
     - electron-app/src/main/config.ts - Configuration management

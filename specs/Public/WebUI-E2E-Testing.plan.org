@@ -843,7 +843,7 @@
 
     - test_name: test_session_card_active_always_three_rows
       file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
-      description: Verifies active cards always show exactly 3 activity rows
+      description: Verifies active cards render exactly 3 activity rows at 0, 1, 3 and 5 events — blank padding rows keep the card height fixed, and events past the newest 3 are dropped (WebUI-PRD.md "ALWAYS 3 fixed-height activity rows (never empty, never more, never less)")
       status: passing
 
     - test_name: test_session_card_status_icon_completed
@@ -898,12 +898,12 @@
 
     - test_name: test_session_card_keyboard_selected_cyan_border
       file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
-      description: Verifies blue border when keyboard-selected
+      description: Verifies cyan ring/border (ring-cyan-400/50, border-cyan-400/50) when keyboard-selected
       status: passing
 
     - test_name: test_session_card_keyboard_selected_cyan_background
       file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
-      description: Verifies blue background when keyboard-selected
+      description: Verifies cyan background tint (bg-cyan-500/5) when keyboard-selected
       status: passing
 
     - test_name: test_session_card_click_no_selection
