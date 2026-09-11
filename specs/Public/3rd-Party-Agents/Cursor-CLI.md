@@ -264,6 +264,11 @@ Cursor CLI stores authentication tokens in a SQLite database shared with the Cur
 
 Agent Harbor automatically extracts the access token from the system Cursor database and passes it via `--api-key` flag, avoiding the need to copy the entire SQLite database.
 
+**Subscription-backed headless credential (AH).** `CURSOR_API_KEY` is the recommended CI/headless
+auth and **draws the account's shared subscription usage pool** (same request pools as IDE/Cloud
+Agents), so AH can treat it as a **shareable long-lived** credential rather than the opaque rotating
+GUI session. Cross-agent comparison: [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
+
 ### Agent Harbor Output Options Mapping
 
 Cursor CLI has comprehensive support for different output modes.

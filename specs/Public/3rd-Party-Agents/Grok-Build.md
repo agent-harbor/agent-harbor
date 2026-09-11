@@ -778,6 +778,11 @@ Agent Harbor adapter paths (relative to synthetic `HOME`):
 
 Test fixture: `crates/ah-agents/tests/fixtures/grok/auth.json`.
 
+**Subscription-backed headless credential (AH).** `XAI_API_KEY` is a static, **shareable** key. The
+OAuth/OIDC `auth.json` session (below) is treated as a **per-executor lineage** (rotation/reuse
+undocumented). AH targets xAI's **official OAuth `grok` CLI**, not the API-key-only community fork.
+Cross-agent comparison: [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
+
 #### `auth.json` schema (observed v0.2.73)
 
 Grok stores credentials as a JSON object. File mode is `0600` (user read/write only).

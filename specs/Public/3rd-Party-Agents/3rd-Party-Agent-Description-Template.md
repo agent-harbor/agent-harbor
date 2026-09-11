@@ -110,6 +110,30 @@ Provide the exact command-line options, configuration files, or environment vari
 
 Where are the agent login credentials stored? What are the precise paths of its settings and credentials files? If the help screens don't provide this information, use web search to find a definitive answer and provide links to the discovered resources.
 
+**Cross-cutting views.** Credential _lifecycle automation_ (refresh, expiry, unattended 2FA) is
+specified in [Credential-Automation.md](../Credential-Automation.md); the cross-agent comparison of
+subscription-backed headless credentials lives in
+[Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md). This per-agent §Credentials section is
+the **source of truth** — those docs are views over it.
+
+**Structured metadata (recommended).** Emit a machine-readable block so the cross-cutting views can
+be _generated_ rather than hand-maintained (worked example in `Claude-Code.md`). This is the
+resolution to the per-agent-vs-per-aspect ("expression problem") tension: add a new agent by adding a
+block, add a new aspect by reading a new field.
+
+```yaml
+# ah:credentials
+kind: rotating-oauth # static-key | long-lived-token | rotating-oauth | browser-session
+native_paths: ['~/.foo/auth.json']
+auth_modes: ['api_key', 'oauth_subscription']
+rotation: true # does refresh rotate (and invalidate) the refresh token?
+reuse_detection: unknown # true | false | unknown
+headless_token: null # CLAUDE_CODE_OAUTH_TOKEN | CURSOR_API_KEY | CODEX_ACCESS_TOKEN | null
+token_lifetime: null # "1y" | "7-90d" | "configurable" | null
+subscription_backed: false # does the headless token draw the subscription entitlement?
+multi_executor: per-executor # shareable | per-executor
+```
+
 ### Agent Harbor Output Options Mapping
 
 Agent Harbor uses two output configuration knobs that need to be mapped to each agent's native options:

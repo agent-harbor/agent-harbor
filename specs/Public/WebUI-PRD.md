@@ -1605,6 +1605,12 @@ The Task Details activity feed supports drilling into sub-agent activity:
 
 ### Browser Profile Manager
 
+> **Superseded / expanded by** the unified **Credentials & Sessions** page in
+> [Credential-Automation.md](Credential-Automation.md) §"Credentials & Sessions page",
+> which absorbs this manager as its "Browser Sessions & Profiles" tab and adds credential
+> expiry/health/urgency, automated refresh, and 2FA-factor management. The layout below
+> remains the baseline for the profiles tab.
+
 Provides a management interface for browser automation profiles used by AI agent web integrations (ChatGPT, Claude, Gemini, Grok). Each profile stores a persistent browser session with authentication state, enabling automated interactions with web-based AI services.
 
 **Layout:**
