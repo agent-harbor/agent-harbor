@@ -3404,7 +3404,10 @@ impl FsCore {
                         overlay_path.display()
                     );
                 }
-                backstore.snapshot_clonefile_materialize(&snapshot_name, &upper_files)?;
+                // Pass the ID, not `snapshot_name`: the backstore turns this
+                // into a directory, and caller-supplied names may carry path
+                // syntax (`:` on Windows, `..`, separators).
+                backstore.snapshot_clonefile_materialize(snapshot_id, &upper_files)?;
             }
         }
 

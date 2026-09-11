@@ -64,11 +64,23 @@ impl SessionStore for MockControlSessionStore {
         &self,
         request: &ah_rest_api_contract::CreateTaskRequest,
     ) -> anyhow::Result<Vec<String>> {
-        // Extract tenant key from request
-        let tenant_key = TenantKey::new(
-            request.org_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
-            request.project_id.clone(),
-        );
+        // Store under the scope the CALLER asked for, not the one the request
+        // arrived carrying.
+        //
+        // In SingleUser mode the tenant middleware forces tenant zero and the
+        // hardened `create_task` handler overwrites `request.org_id` with it, so
+        // `request.org_id` here is always the default tenant and cannot identify
+        // the E2E context that issued the write. `current_mock_request_scope()`
+        // recovers the caller's intent from the URL query or the request body
+        // before that rewrite (see `mock_control::MOCK_REQUEST_SCOPE`), which is
+        // what lets `list_sessions_for_tenant` stay per-test isolated instead of
+        // folding the entire default tenant into every scoped read.
+        let tenant_key = crate::mock_control::current_mock_request_scope().unwrap_or_else(|| {
+            TenantKey::new(
+                request.org_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
+                request.project_id.clone(),
+            )
+        });
 
         let mut session_ids = Vec::new();
 
@@ -359,23 +371,27 @@ impl SessionStore for MockControlSessionStore {
             org_id
         };
         tenant_filters.org_id = Some(effective_tenant_id.to_string());
-        let mut sessions = self.list_sessions(&tenant_filters).await?;
+        let sessions = self.list_sessions(&tenant_filters).await?;
 
-        // In SingleUser deployment mode the tenant middleware always resolves
-        // requests to the default tenant (DEFAULT_TENANT_ID, the zero UUID),
-        // and the hardened `create_task` handler overwrites any client-supplied
-        // org_id with that authoritative value before persisting sessions.
-        // So when the URL query carries a non-default org_id (used purely for
-        // Playwright test isolation), unscoped reads must ALSO surface sessions
-        // stored under the real default tenant — otherwise round-tripping a task
-        // created in SingleUser mode would never list. The previous literal
-        // "default" never matched any persisted key, leaving this fallback dead.
-        if allow_unscoped && effective_tenant_id != DEFAULT_TENANT_ID {
-            let mut default_filters = filters.clone();
-            default_filters.org_id = Some(DEFAULT_TENANT_ID.to_string());
-            sessions.extend(self.list_sessions(&default_filters).await?);
-        }
-
+        // NOTE: there is deliberately no default-tenant fallback here.
+        //
+        // This used to fold the ENTIRE default tenant into every scoped read,
+        // because in SingleUser mode the hardened `create_task` handler stores
+        // sessions under tenant zero regardless of the scope the caller asked
+        // for, so a task round-trip would otherwise never list. But because the
+        // fallback could not tell *whose* default-tenant sessions those were, it
+        // made every parallel Playwright spec visible to every other: a spec
+        // asserting on its own three seeded sessions received thirteen, the
+        // extra ten belonging to the `complete-rest-*` specs running alongside
+        // it, and which spec failed depended on timing.
+        //
+        // `create_session` now attributes each write to the scope the caller
+        // actually requested (recovered from the URL query or request body
+        // before the tenant middleware and `create_task` rewrite it — see
+        // `mock_control::MOCK_REQUEST_SCOPE`), so a round-tripped task is found
+        // in the scope that created it and no cross-scope fallback is needed.
+        // `DeploymentMode::SingleUser`'s tenant-zero guarantee is untouched:
+        // this is the mock store only, and nothing here widens a real read.
         Ok(sessions)
     }
 

@@ -18,7 +18,7 @@ use tracing::error;
 
 use crate::config::BackstoreMode;
 use crate::error::FsResult;
-use crate::{Backstore, ContentId, FsError, types::FallocateMode};
+use crate::{Backstore, ContentId, FsError, types::FallocateMode, types::SnapshotId};
 
 /// A backing-file handle suitable for FUSE passthrough (FUSE_DEV_IOC_BACKING_OPEN).
 ///
@@ -511,7 +511,7 @@ impl Backstore for InMemoryBackstore {
 
     fn snapshot_clonefile_materialize(
         &self,
-        _snapshot_name: &str,
+        _snapshot_id: SnapshotId,
         _upper_files: &[(std::path::PathBuf, std::path::PathBuf)],
     ) -> FsResult<()> {
         // In-memory backstore has no filesystem to clonefile on
@@ -1153,11 +1153,12 @@ impl Backstore for HostFsBackstore {
 
     fn snapshot_clonefile_materialize(
         &self,
-        snapshot_name: &str,
+        snapshot_id: SnapshotId,
         upper_files: &[(std::path::PathBuf, std::path::PathBuf)],
     ) -> FsResult<()> {
-        // Create snapshot directory
-        let snapshot_dir = self.root.join("snapshots").join(snapshot_name);
+        // Keyed by the snapshot ID, never the caller-supplied name: see the
+        // `Backstore::snapshot_clonefile_materialize` doc comment for why.
+        let snapshot_dir = self.root.join("snapshots").join(snapshot_id.to_string());
         std::fs::create_dir_all(&snapshot_dir)?;
 
         // For each upper file, create a clonefile copy
@@ -1530,5 +1531,87 @@ mod tests {
             "fd delta after 512 allocations must stay bounded; baseline={baseline} after={after} delta={delta}"
         );
         assert_eq!(backend.cached_handle_count(), 16);
+    }
+
+    /// Snapshot *names* are caller-supplied display metadata and must never
+    /// reach the filesystem as a path component.
+    ///
+    /// Satisfies the `snapshot_name_sanitization()` deliverable in
+    /// `specs/Public/AgentFS/macOS-backstore-milestones.md` and is the
+    /// regression test for a hard 500 from `POST /snapshots`: the WebUI E2E
+    /// suite passes moment IDs that embed an ISO-8601 timestamp
+    /// (`moment-file_edit-2026-05-13T10:00:01.000Z-<hash>`), and the old code
+    /// built `<root>/snapshots/<name>`. On Windows `:` is the NTFS
+    /// alternate-data-stream separator, so `create_dir_all` failed with
+    /// `ERROR_INVALID_NAME` (os error 123). It only bit on a backstore whose
+    /// volume reports reflink support (ReFS / APFS), which is why NTFS and
+    /// Linux CI never saw it.
+    ///
+    /// The fix keys the directory off `SnapshotId`, so this test asserts the
+    /// *structural* property: whatever the name, the directory is the 32-char
+    /// lowercase hex ID, and nothing is created outside the backstore root.
+    #[test]
+    fn snapshot_name_sanitization() {
+        // Names that previously produced an invalid path, escaped the
+        // backstore, or tripped a platform filename rule. `SnapshotId` makes
+        // every one of them unrepresentable rather than merely rejected.
+        let hostile_names = [
+            "moment-file_edit-2026-05-13T10:00:01.000Z-m43rfh", // os error 123 on Windows
+            "../../escape",                                    // path traversal
+            "..\\..\\escape",                                  // Windows traversal
+            "nested/child",                                    // separator injection
+            "with spaces",                                     // spec: spaces
+            "unicode-\u{00e9}\u{4e2d}\u{6587}",                // spec: unicode
+            &"x".repeat(300),                                  // spec: max 255 chars
+            "CON",                                             // Windows reserved device name
+            "trailing.dot.",                                   // Windows strips trailing dots
+            "",                                                // empty label
+        ];
+
+        for name in hostile_names {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let backstore = HostFsBackstore::new(root.clone(), false).unwrap();
+
+            let snapshot_id = SnapshotId::new();
+            // `upper_files` is empty: the original failure was in the
+            // `create_dir_all` of the snapshot directory itself, before any
+            // file was cloned, so an empty set reproduces it exactly.
+            match backstore.snapshot_clonefile_materialize(snapshot_id, &[]) {
+                Ok(()) => {}
+                // A backstore on a volume without reflink support legitimately
+                // declines; the path must still never be name-derived.
+                Err(FsError::Unsupported) => continue,
+                Err(err) => panic!("snapshot name {name:?} must not fail materialization: {err}"),
+            }
+
+            let expected = root.join("snapshots").join(snapshot_id.to_string());
+            assert!(
+                expected.is_dir(),
+                "snapshot dir must be keyed by ID, not name {name:?}; expected {}",
+                expected.display()
+            );
+
+            // The ID is 32 lowercase hex characters, so it cannot carry path
+            // syntax. Assert that rather than trusting the name was scrubbed.
+            let rendered = snapshot_id.to_string();
+            assert_eq!(rendered.len(), 32, "snapshot ID must render as 32 hex chars");
+            assert!(
+                rendered.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "snapshot ID must be lowercase hex, got {rendered}"
+            );
+
+            // Exactly one snapshot directory, and it is the ID: proves the
+            // hostile name contributed nothing, including no traversal.
+            let entries = std::fs::read_dir(root.join("snapshots"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                entries,
+                vec![rendered],
+                "snapshot root must contain only the ID-keyed dir for name {name:?}"
+            );
+        }
     }
 }

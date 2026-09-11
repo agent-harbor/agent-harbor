@@ -4146,6 +4146,31 @@ fn system_time_from_nanos(nanos: i128) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::new(secs, sub))
 }
 
+/// Render a failed `git` invocation into a diagnosable error string.
+///
+/// `stderr` alone is not enough: when the child never reaches `main` — a
+/// Windows loader failure such as `STATUS_DLL_INIT_FAILED` (0xC0000142), or a
+/// signal on Unix — it exits non-zero with *empty* stderr, and the old message
+/// ("git diff failed: ") named a real failure while identifying nothing. Always
+/// include the exit status so the code is recoverable from logs.
+fn git_command_failure(label: &str, output: &std::process::Output) -> ServerError {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    let status = match output.status.code() {
+        // Also render hex: Windows loader/exception codes (0xC0000142,
+        // 0xC0000005, ...) are unreadable in decimal.
+        Some(code) => format!("exit code {code} ({code:#010x})"),
+        None => format!("terminated by signal ({})", output.status),
+    };
+    if stderr.is_empty() {
+        ServerError::Internal(format!(
+            "{label} failed: {status}; no stderr (the process likely never started)"
+        ))
+    } else {
+        ServerError::Internal(format!("{label} failed: {status}: {stderr}"))
+    }
+}
+
 fn git_diff(from_dir: &Path, to_dir: &Path, stat: bool) -> ServerResult<String> {
     let (working_dir, from_name, to_name) = no_index_paths(from_dir, to_dir)?;
     let mut command = Command::new("git");
@@ -4164,10 +4189,7 @@ fn git_diff(from_dir: &Path, to_dir: &Path, stat: bool) -> ServerResult<String> 
     if output.status.success() || output.status.code() == Some(1) {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        Err(ServerError::Internal(format!(
-            "git diff failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )))
+        Err(git_command_failure("git diff", &output))
     }
 }
 
@@ -4229,10 +4251,7 @@ fn git_name_status(from_dir: &Path, to_dir: &Path) -> ServerResult<Vec<NameStatu
         .map_err(|err| ServerError::Internal(format!("failed to execute git diff: {}", err)))?;
 
     if !(output.status.success() || output.status.code() == Some(1)) {
-        return Err(ServerError::Internal(format!(
-            "git diff --name-status failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
+        return Err(git_command_failure("git diff --name-status", &output));
     }
 
     parse_name_status_z(&output.stdout)
@@ -4253,10 +4272,7 @@ fn git_numstat(from_dir: &Path, to_dir: &Path) -> ServerResult<Vec<SnapshotDiffF
         .map_err(|err| ServerError::Internal(format!("failed to execute git diff: {}", err)))?;
 
     if !(output.status.success() || output.status.code() == Some(1)) {
-        return Err(ServerError::Internal(format!(
-            "git diff --numstat failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
+        return Err(git_command_failure("git diff --numstat", &output));
     }
 
     parse_numstat_z(&output.stdout)

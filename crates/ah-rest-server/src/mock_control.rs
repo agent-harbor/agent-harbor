@@ -681,8 +681,15 @@ pub async fn mock_expectation_middleware(
         return mock_response_into_axum(response);
     }
 
+    // Publish the caller's *requested* scope for the rest of this request so the
+    // mock session store can attribute writes to the E2E context that made them.
+    // The URL wins when present; otherwise fall back to the body, which is the
+    // only place `POST /api/v1/tasks` records it. See `MOCK_REQUEST_SCOPE`.
+    let requested_scope =
+        explicit_scope_from_uri(&uri).or_else(|| explicit_scope_from_body(&body_bytes));
+
     let request = Request::from_parts(parts, Body::from(body_bytes));
-    next.run(request).await
+    MOCK_REQUEST_SCOPE.scope(requested_scope, next.run(request)).await
 }
 
 fn match_mock_expectation(
@@ -792,6 +799,75 @@ fn uri_path_and_query(uri: &Uri) -> String {
     uri.path_and_query()
         .map(|path_and_query| path_and_query.as_str().to_string())
         .unwrap_or_else(|| uri.path().to_string())
+}
+
+tokio::task_local! {
+    /// Scope explicitly requested by the in-flight `/api/v1/` request, if any.
+    ///
+    /// Set by [`mock_expectation_middleware`] for the duration of each request
+    /// so [`crate::mock_control_store::MockControlSessionStore`] can attribute a
+    /// *write* to the E2E context that issued it.
+    ///
+    /// Why this exists: in `DeploymentMode::SingleUser` the tenant middleware
+    /// forces every unauthenticated request to tenant zero — a deliberate
+    /// security guarantee we must not relax — and the hardened `create_task`
+    /// handler overwrites `CreateTaskRequest::org_id` with that value before
+    /// the store ever sees it. The caller's *intended* scope is therefore lost
+    /// by the time a session is persisted, which is why the mock store used to
+    /// fold the whole default tenant into every scoped read. That made parallel
+    /// Playwright specs mutually visible: a spec asserting on its own three
+    /// seeded sessions saw thirteen, the extra ten belonging to whichever
+    /// `complete-rest-*` specs happened to be running beside it.
+    ///
+    /// Capturing the scope here — before hardening, and from the request the
+    /// client actually sent — lets writes be attributed without touching any
+    /// shared or production tenant-resolution code.
+    static MOCK_REQUEST_SCOPE: Option<TenantKey>;
+}
+
+/// Scope of the in-flight mock request, or `None` outside a mock request or
+/// when the caller did not name one.
+pub fn current_mock_request_scope() -> Option<TenantKey> {
+    MOCK_REQUEST_SCOPE.try_with(|scope| scope.clone()).ok().flatten()
+}
+
+/// Extract an explicitly requested scope from a request's URL query.
+///
+/// Unlike [`tenant_key_candidates_from_uri`] this never falls back to a default
+/// tenant: absence of `org_id` means "caller named no scope", which the caller
+/// must be able to distinguish from "caller asked for the default tenant".
+fn explicit_scope_from_uri(uri: &Uri) -> Option<TenantKey> {
+    let mut org_id = None;
+    let mut project_id = None;
+    if let Some(query) = uri.query() {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "org_id" if !value.is_empty() => org_id = Some(value.into_owned()),
+                "project_id" if !value.is_empty() => project_id = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+    }
+    org_id.map(|org_id| TenantKey::new(org_id, project_id))
+}
+
+/// Extract an explicitly requested scope from a JSON request body.
+///
+/// `POST /api/v1/tasks` carries no query string (neither `RestClient::create_task`
+/// nor the E2E `postApi` helpers add one), so for writes the body's `org_id` is
+/// the only surviving record of the caller's intent — the tenant middleware and
+/// `create_task` have both rewritten it to tenant zero by the time the store
+/// runs. Non-object or non-JSON bodies simply yield `None`.
+fn explicit_scope_from_body(body: &[u8]) -> Option<TenantKey> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let org_id = object.get("org_id")?.as_str().filter(|value| !value.is_empty())?;
+    let project_id = object
+        .get("project_id")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+    Some(TenantKey::new(org_id.to_string(), project_id))
 }
 
 fn tenant_key_candidates_from_uri(uri: &Uri) -> Vec<TenantKey> {

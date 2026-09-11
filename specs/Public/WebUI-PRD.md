@@ -368,14 +368,43 @@ An empty task card is always visible at the top of the task feed for immediate t
 - **Validation state**: Shows reachability check status
   - idle → validating (spinner) → valid (green check) → invalid (red X with error message)
 - **Recent repositories**: Quick access to recently used repos
+- **Repository-free option**: The selector always offers an explicit
+  "No repository" entry (`repo.mode = "none"`), which launches a
+  local-runtime task against an enrolled executor without a Git checkout.
+- **Default selection**: A newly created draft starts **repository-free**
+  (`repo.mode = "none"`). See the decision note under
+  [Branch Selector Details](#branch-selector-details).
 
 ##### Branch Selector Details
 
-- **Dropdown with fuzzy search** using TOM Select
+- **Shown only for drafts that have a repository.** When the selected
+  repository is the repository-free entry (`repo.mode = "none"`) the branch
+  selector is **not rendered at all** — a task with no checkout has no branch
+  to pick.
+- **Dropdown with fuzzy search** using TOM Select (when rendered)
 - **Live autocomplete** from git repository
 - **Branch caching**: Per-repository branch cache with debounce refresh
 - **Validation state**: Branch existence check
-- **Default**: Current branch or main/master
+- **Default**: Current branch or main/master — applies once a repository is
+  selected, not to the repository-free default.
+
+> **Decision note (repository-free default).** This behaviour was decided
+> deliberately; it is not drift. Commit `0d3a9a45f`
+> ("feat(drafts): persist repository-free task drafts") changed the new-draft
+> default from `repo: { mode: 'git', url: '', branch: 'main' }` to
+> `repo: { mode: 'none' }`. The previous default was **unpersistable**: an
+> empty `url` fails `url::Url::parse` in the drafts handler, so a draft
+> carrying it could never round-trip through `POST/PUT /api/v1/drafts`. It
+> only ever "worked" because the dashboard never sent it to the server.
+>
+> An earlier revision of this section required the branch selector to render
+> unconditionally with a `"Branch"` placeholder, and
+> [WebUI-Test-Scenarios.md](WebUI-Test-Scenarios.md) asserted the same. Those
+> requirements predate the repository-free default and were **stale**, not
+> violated: the implementation in
+> `webui/shared/src/components/task-feed/draft/DraftTaskCardView.tsx`
+> (`<Show when={props.selectedRepository?.mode !== 'none'}>`) is correct, and
+> this spec has been corrected to match it rather than the reverse.
 
 ##### Agent Multi-Selector Details
 

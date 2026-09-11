@@ -728,9 +728,28 @@ pub trait Backstore: Send + Sync {
 
     /// Materialize overlay files using clonefile for snapshot persistence
     /// This creates a persistent copy of upper layer files using filesystem-native CoW
+    ///
+    /// The on-disk location is keyed by `snapshot_id`, **not** by the snapshot's
+    /// human-readable name. Per
+    /// `specs/Public/AgentFS/AgentFS-Snapshots-and-Branching.md`, snapshots
+    /// "have unique identifiers ... and can be given human-readable names for
+    /// convenience" — the name is caller-supplied display metadata and is never
+    /// a durable identifier. Deriving the directory from the name instead let
+    /// arbitrary callers inject path syntax:
+    ///
+    /// * A name carrying an ISO-8601 timestamp (`...T10:00:01.000Z...`) made
+    ///   `create_dir_all` fail with `ERROR_INVALID_NAME` (os error 123) on
+    ///   Windows, where `:` is the NTFS alternate-data-stream separator (the
+    ///   same spec, "Filename Rules", lists `:` among the characters Windows
+    ///   forbids). That surfaced as a hard 500 from `POST /snapshots`.
+    /// * A name containing `..` or a separator escaped the backstore entirely.
+    ///
+    /// Taking `SnapshotId` (16 bytes rendered as 32 lowercase hex characters)
+    /// makes both classes unrepresentable *by construction* rather than by
+    /// validation, so no future caller can reintroduce them.
     fn snapshot_clonefile_materialize(
         &self,
-        snapshot_name: &str,
+        snapshot_id: SnapshotId,
         upper_files: &[(std::path::PathBuf, std::path::PathBuf)],
     ) -> crate::error::FsResult<()>;
 
