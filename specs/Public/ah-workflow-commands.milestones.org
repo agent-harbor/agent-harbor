@@ -6751,7 +6751,7 @@ closed: a check that appears to hold and does not apply to the thing that runs.
 - [X] Each re-homed test is shown to FAIL against a deliberately broken TypeScript engine, so it guards the shipped path rather than merely passing beside it. This is what produced the milestone's headline finding — see *Mutation testing, and what it overturned*
 - [X] The durable-ledger properties still have a test after the move. Enumerated in *The seven properties and where each one lives* below. NOTE: M36's own text was wrong about one of them. M25's malformed-block rule never came through =run_rigid_round_with_query=; it is a direct unit test on =parse_triaged_findings=, which is production-live via =--review-only=. It stays in Rust, untouched
 - [X] =grep= for the six retired symbols returns nothing outside a changelog. Zero CODE references to =run_native=, =run_consolidation_pass=, =run_consolidate_with_query=, =render_status_dashboard=, =render_refinement_status= or =bundle_matches= anywhere in the tree. Surviving matches are milestone prose, one historical =.status.md=, and past-tense tombstone comments. The grep is NOT sufficient on its own — see *What the grep does not catch*, which was found by group 1
-- [ ] The loop-mode matrix and =unified-e2e= still pass. **NOT MET, and not M36's doing** — see *The end-to-end matrix does not pass, and did not before either*. BOTH were run to completion and NEITHER passes. =just test-loop-modes=: 113 tests, 4 stable failures, exit 100 (a 5th, =loop_mode_spec_refine_smart_gemini=, failed once and passed on re-run). =cargo nextest run -p unified-e2e --test spec_writing_from_scratch_e2e=: 2 run, 0 passed, 2 failed, exit 100 — it RUNS here rather than skipping. Every one of those six failures reproduces IDENTICALLY at =c3b9bb614= in a separate =git worktree=, at the same assertion with the same message, so none is M36's. Left unticked because the box says "still pass" and neither suite passes. The unit suites ARE green: =spec::= 66, =plan::= 28, =research_cmd::= 10, =lint::= 22, =milestone::= 17, =test-ah-lib= 199, =test-workflow-sdk= 178, and =cargo clippy -p ah-cli --all-targets --locked -- -D warnings= exits 0
+- [ ] The loop-mode matrix and =unified-e2e= still pass. **The six failures that held this box open are RESOLVED; it stays unticked for a different and pre-existing population** — see *The six failures, re-measured and resolved*, which supersedes the original triage. Re-measured on =1eb07609a=: =just test-loop-modes= is **117 tests run, 113 passed, 4 timed out, 0 skipped, exit 100** (1332 s), and all four originally-failing cases (=loop_mode_design_fanout_claude=, =loop_mode_design_rigid_claude=, =loop_mode_spec_refine_rigid_claude=, =loop_mode_spec_refine_smart_claude=) now PASS — each also run twice in isolation, eight runs, eight passes, no flake. =cargo nextest run -p unified-e2e --test spec_writing_from_scratch_e2e= is **4 run, 4 passed** (514 s), up from 2 run / 0 passed. The cause was never "the =claude= apply session no longer edits the document": it was fixed by =032f54c81=, =9cc97d37e= and =4a660a238=, all verified ancestors of HEAD. The sixth failure was a stale FIXTURE predating the clause-5 inertness floor, corrected here and now guarded by =passed_gate_fixtures_satisfy_every_convergence_floor=. What remains is four =*_amp= cases (=design_rigid_amp=, =implement_rigid_amp=, =implement_smart_amp=, =spec_refine_smart_amp=) that hit the 480 s wall-clock TIMEOUT with no assertion failure — a different agent and a different failure mode from anything M36 touched, and =implement_rigid_amp= / =implement_smart_amp= are already recorded as failing at HEAD under M20. Still unticked only because the box says "still pass" and 113/117 is not that; M24's rule against restating an unobserved green is what keeps the =[ ]=. The unit suites ARE green: =spec::= 70, =test-ah-lib= 228, =test-workflow-sdk= 185, =cargo clippy -p unified-e2e --tests -- -D warnings= exits 0
 - [X] Scenario-driven only — no real provider (campaign test policy, M14). Every re-homed test drives the engine with a scripted =ask= double; no test in the migration reaches a provider
 
 **** Sequencing and the failure mode to avoid
@@ -6913,6 +6913,14 @@ The other =#[cfg(test)]= items in =spec.rs= are test accessors on live types
 None is a gated production body.
 
 **** The end-to-end matrix does not pass, and did not before either
+#+begin_quote
+**SUPERSEDED.** This triage was accurate when it was recorded and is kept
+intact rather than deleted — a corrected record beats an erased one. Its
+headline conclusion, "the =claude= apply session no longer edits the document",
+described a real symptom whose cause has since been fixed. Read *The six
+failures, re-measured and resolved* below for what is true now.
+#+end_quote
+
 =just test-loop-modes= was run to completion: **113 tests, 109 passed, 4
 failed, exit 100** (691 s). The four:
 
@@ -6986,6 +6994,157 @@ worse guide than leaving it open. Six failures across the two suites need their
 own triage; none of them is on the campaign's known-pre-existing list, and the
 spec-refine four share one cause worth chasing first: **the =claude= apply
 session no longer edits the document.**
+
+**** The six failures, re-measured and resolved
+The triage above is superseded. Its closing sentence — "the =claude= apply
+session no longer edits the document" — named a real symptom, but the cause was
+not in the =claude= session, and it was fixed on this branch by three commits
+that are all ancestors of =1eb07609a=:
+
+| commit | date | subject |
+|--------+------+---------|
+| =032f54c81= | 2026-09-01 | =fix(proxy): preserve causal tool boundaries= |
+| =9cc97d37e= | 2026-09-03 | =fix(loops): wait for durable session completion= |
+| =4a660a238= | 2026-09-08 | =fix(deps): restore the detours-rs cc edge, and wait for the durable session row= |
+
+Ancestry was checked per commit with =git merge-base --is-ancestor=, not
+assumed from the log order.
+
+***** Five of the six pass; the sixth had moved to a different cause
+Re-measured on =1eb07609a=, macOS, with the real =claude= CLI and only the LLM
+provider mocked. Each loop-mode case was run TWICE, because the triage above
+identified this population's flake signature ("event stream ended before the
+session completed") and one green does not refute it. Eight runs, eight passes:
+
+| test | run 1 | run 2 |
+|------+-------+-------|
+| =loop_mode_design_fanout_claude= | PASS 134 s | PASS 141 s |
+| =loop_mode_design_rigid_claude= | PASS 56 s | PASS 54 s |
+| =loop_mode_spec_refine_rigid_claude= | PASS 118 s | PASS 116 s |
+| =loop_mode_spec_refine_smart_claude= | PASS 141 s | PASS 137 s |
+
+No flake was observed in any of the eight. The two design cases are notable:
+the triage above could not attribute them at all ("no path to anything M36
+changed"), and they were fixed by the same three commits as the spec-refine
+pair.
+
+The full matrix was then re-run to confirm the isolated greens hold in the
+crowd: =just test-loop-modes= is **117 tests run, 113 passed, 4 timed out, 0
+skipped, exit 100** (1332 s). All four cases above pass inside it. The four
+remaining are =loop_mode_design_rigid_amp=, =loop_mode_implement_rigid_amp=,
+=loop_mode_implement_smart_amp= and =loop_mode_spec_refine_smart_amp=, and they
+are a different failure ENTIRELY: each hits the 480 s wall-clock timeout with no
+assertion ever reached, on a different agent. Two of them are already on record
+in this file as failing at =HEAD= (M20). =loop_mode_spec_refine_smart_gemini=,
+the flake the triage above caught, passed.
+
+On the =unified-e2e= side,
+=e2e_plan_refine_drives_the_shared_engine_to_its_coherence_gate= passes (115 s).
+=e2e_from_scratch_chains_discover_refine_new_refine_plan= did NOT — but it no
+longer failed where the triage above recorded it. It never reached
+=spec_writing_from_scratch_e2e.rs:745= ("the two dirty
+rounds must each carry a real git checkpoint commit"): the apply step now
+performs the edit and the checkpoint lands. It failed in the FIXTURE phase
+instead, at the phase-2 assertion "the completeness gate is satisfied in phase 2
+and must NOT be reported as unmet".
+
+***** The sixth failure was a stale fixture, and the gate was right to refuse it
+=tests/unified-e2e/fixtures/spec-writing-gate/features-complete.milestones.org=
+(and its sibling =spec-converged.milestones.org=) date from 2026-07-18 and
+record =:new_must_fix_count: 0= on EVERY round while claiming
+=:latest_convergence_verdict: converged=. Clause 5 of =Spec-Writing.md=
+§"Convergence, defined" — the INERTNESS floor, =MIN_ROUNDS_WITH_FINDINGS= —
+was added to the gate after those files were written, and it refuses exactly
+that history: a campaign whose every round found nothing has never shown its
+reviewers can find anything, so its silence is uninterpreted. The real =ah plan=
+therefore reported the COMPLETENESS gate unmet on a ledger the test had
+installed as PASSED, and the assertion above was right to fail.
+
+Reproduced rather than argued: with the two fixtures reverted to their
+pre-fix content and nothing else changed, that test fails at the phase-2
+assertion in 150 s; with them corrected, the whole binary is **4 tests run, 4
+passed** (514 s).
+
+The FIXTURE was corrected, not the gate, and the alternative was weighed before
+that was decided. Each fixture gained a finding-bearing Round 1
+(=new_must_fix_count: 2=, verdict =needs_changes=) ahead of its two clean
+rounds, renumbered 2 and 3, with =:latest_round:= bumped. Three things make
+this the honest repair and not a fixture bent to satisfy a gate:
+
+- It makes the fixture match what the shipping writer produces. The real
+  campaigns in this same binary are held to per-round new-gap counts of exactly
+  =(1,1,0,0)= by =assert_ledger_at_gate= — two dirty rounds, then two clean
+  re-sweeps. A converged ledger with no finding anywhere in it is a shape the
+  pipeline cannot write; the fixture was asserting a state that does not occur.
+- The clean tail is untouched, so the fixture still stands for what the test
+  uses it for. Its final two rounds still carry zero new must-fix findings, two
+  distinct reviewers, zero contradictions introduced and an empty
+  frame-challenge lens, so clauses 1-4 read exactly as they did, and phase 2
+  still pins the per-gate refusal wording it was written to pin.
+- Narrowing clause 5 was the alternative, and clause 5 forecloses it in
+  writing. It carries an explicit no-waiver paragraph: a genuinely finding-free
+  subsystem is possible in principle and under this gate never converges, being
+  stopped by =--rounds N= instead, because "stopping at a round cap claims
+  nothing, whereas a waiver would let the one party holding no evidence certify
+  the evidence." Relaxing the gate to admit two hand-written files would have
+  re-opened the inert-campaign hole the clause exists to close.
+
+***** The regression test that keeps the fixtures honest
+=passed_gate_fixtures_satisfy_every_convergence_floor=, in the same binary,
+re-derives all five clauses over every fixture in =PASSED_GATE_FIXTURES=. It
+imports =meets_findings_history_floor=, =meets_reviewer_floor=,
+=meets_survived_re_review_floor=, =round_recorded_a_finding= and
+=round_counts_as_survived_re_review= from =ah-domain-types::convergence= rather
+than restating the numbers, so the next clause added to the gate fails HERE,
+naming the fixture, instead of surfacing as a 150-second mystery refusal.
+
+Verified by MUTATION, not by reading — this campaign has been wrong about
+"already covered" too often to accept the weaker evidence:
+
+| mutation | result |
+|----------+--------|
+| both fixtures reverted to pre-fix | FAILS: "=features-complete...= records 0 round(s) with a must-fix finding, below the inertness floor of 1"; repair that one and it names =spec-converged...= next |
+| final round's =:reviewers:= collapsed to one identity | FAILS on the reviewer floor |
+| round 2 made dirty | FAILS: "ends on a streak of 1 survived re-review(s), below the floor of 2" |
+| final round given =:contradictions_introduced: 1= | FAILS on clause 2 |
+| final round given =:frame_challenge_open_count: 4= | FAILS on clause 3 |
+| =MIN_ROUNDS_WITH_FINDINGS= bumped 1 → 2 in the Rust home | the CORRECTED fixtures FAIL, "below the inertness floor of 2" |
+
+The last row is the one that matters: the test tracks the constant rather than
+restating it, which is the failure mode this campaign has already caught once.
+
+Note that =spec-converged.milestones.org= had NO reference anywhere in the tree
+before this test (=git grep= at =1eb07609a= returns nothing). It was dead weight
+left behind when the fixture-based "proceed" sub-phase was replaced by the
+real-ledger one; the floor test is now its only reader.
+
+***** =ah-lib/dist= staleness, and where that dependency belongs
+Found while chasing the above, and worth recording because it can fake a green.
+=ah-lib/dist= is git-ignored =tsc= output, and =ExecArgs::run= resolves the
+workflow every fixed loop mode executes to
+=<root>/ah-lib/dist/workflows/<name>.js= on the development checkout. Unlike
+=crates/ah-cli/tests/workflow_engine.rs=, which probes for the artifact and
+records a CI SKIP when it is absent, =loop-modes-e2e= does not probe: a stale
+=dist= there is not a skip, it is the matrix executing weeks-old JavaScript and
+reporting PASS on it.
+
+The fix belongs in =.config/nextest.toml=, not the =Justfile=:
+=package(loop-modes-e2e)= joins the =build-loop-driver= setup script's filter,
+beside =unified-e2e= and =binary(workflow_engine)=. That file already carries
+this exact migration as its stated convention ("further runtime-artifact
+prerequisites can move here the same way"), and the reason is the deciding
+one. A =Justfile= prerequisite would cover =just test-loop-modes= and leave
+every narrowed invocation — =just test-rust-single <mode>=,
+=just test-rust-package-focused loop-modes-e2e <mode>=, bare =cargo nextest= —
+still running the stale bundle, and a narrowed invocation is exactly how a
+single loop mode gets iterated on. A nextest setup script covers all of them
+and still costs nothing when no matching test is selected, because nextest only
+runs a setup when at least one test matching its filter is selected.
+
+Measured on both sides of the change, with the same command: before,
+=just test-rust-package-focused loop-modes-e2e loop_mode_spec_refine_rigid_claude=
+ran =SETUP resource-guard= alone; after, =SETUP PASS build-loop-driver= appears
+in that same invocation, 4.6-5.4 s.
 
 **** Residual gaps, found and not closed
 - **=--delivery= passthrough: =notes= is unguarded.** The round forwards
