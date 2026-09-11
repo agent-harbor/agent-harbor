@@ -16,9 +16,9 @@
 //! Revocation is a soft delete (`revoked_at`), so a revoked key stays listed
 //! with `is_active: false` for audit purposes.
 
-use crate::tenants::{AdminApiError, AdminApiState};
+use crate::tenants::{AdminApiError, AdminApiState, org_exists_on};
 use crate::{
-    audit::record_admin_audit_event,
+    audit::record_admin_audit_event_on,
     auth::AdminActor,
     models::{ApiKeyListResponse, ApiKeyResponse, CreateApiKeyRequest, CreateApiKeyResponse},
 };
@@ -132,17 +132,13 @@ pub async fn list_api_keys(
 
     info!("Listing API keys for tenant: {}", id);
 
-    // Check if tenant exists
-    let sql = state
-        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?")
-        .await?;
-    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
-
-    if tenant.is_none() {
+    let mut tx = state.begin_tenant_operation(&id).await?;
+    if !org_exists_on(&state, tx.as_mut(), &id).await? {
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
     }
 
-    let keys = load_api_keys_for_org(&state, &id).await?;
+    let keys = load_api_keys_for_org_on(&state, tx.as_mut(), &id).await?;
+    tx.commit().await?;
     let total = keys.len() as u64;
 
     Ok(Json(ApiKeyListResponse { keys, total }))
@@ -164,8 +160,18 @@ pub(crate) async fn load_api_keys_for_org(
     org_id: &str,
 ) -> Result<Vec<ApiKeyResponse>, AdminApiError> {
     let mut tx = state.begin_tenant_operation(org_id).await?;
+    let keys = load_api_keys_for_org_on(state, tx.as_mut(), org_id).await?;
+    tx.commit().await?;
+    Ok(keys)
+}
+
+pub(crate) async fn load_api_keys_for_org_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+) -> Result<Vec<ApiKeyResponse>, AdminApiError> {
     let sql = state.portable_sql_conn(
-        tx.as_mut(),
+        conn,
         "SELECT id, CAST(org_id AS TEXT) AS org_id, description,
                 key_prefix, expires_at, last_used_at,
                 revoked_at, created_at
@@ -173,10 +179,9 @@ pub(crate) async fn load_api_keys_for_org(
          WHERE CAST(org_id AS TEXT) = ?
          ORDER BY created_at DESC, id DESC",
     );
-    let rows = sqlx::query(&sql).bind(org_id).fetch_all(tx.as_mut()).await?;
+    let rows = sqlx::query(&sql).bind(org_id).fetch_all(&mut *conn).await?;
 
     let keys = rows.iter().map(api_key_response_from_row).collect();
-    tx.commit().await?;
     Ok(keys)
 }
 
@@ -244,23 +249,19 @@ pub async fn create_api_key(
 
     info!("Creating API key for tenant: {}", id);
 
-    // Check if tenant exists
-    let sql = state
-        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?")
-        .await?;
-    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
-
-    if tenant.is_none() {
+    let mut tx = state.begin_tenant_operation(&id).await?;
+    if !org_exists_on(&state, tx.as_mut(), &id).await? {
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
     }
 
-    let response = insert_api_key(&state, &id, request).await?;
+    let response = insert_api_key_on(&state, tx.as_mut(), &id, request).await?;
     let key_id = response.id.clone();
 
     info!("Created API key {} for tenant {}", key_id, id);
 
-    record_admin_audit_event(
+    record_admin_audit_event_on(
         &state,
+        tx.as_mut(),
         &id,
         &actor,
         "create_api_key",
@@ -268,22 +269,18 @@ pub async fn create_api_key(
         serde_json::json!({ "api_key_id": key_id }),
     )
     .await?;
+    tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-/// Mint and persist a new API key owned by `org_id`.
+/// Mint and persist a new API key on the caller-owned signed transaction.
 ///
-/// Shared by the admin dashboard and the tenant portal so there is exactly one
-/// place that decides what gets written: the Argon2id hash and the display-only
-/// prefix. The plaintext is moved into the returned response and never touches
-/// the database.
-///
-/// The caller supplies `org_id`; both callers derive it from a trusted source
-/// (an admin path parameter that has already been checked to exist, or the
-/// portal's authenticated identity), never from an untrusted request body.
-pub(crate) async fn insert_api_key(
-    state: &Arc<AdminApiState>,
+/// Shared by the admin dashboard and tenant portal so the key row and its
+/// mandatory audit event commit atomically under one organization context.
+pub(crate) async fn insert_api_key_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
     org_id: &str,
     request: CreateApiKeyRequest,
 ) -> Result<CreateApiKeyResponse, AdminApiError> {
@@ -294,9 +291,8 @@ pub(crate) async fn insert_api_key(
     let key_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-    let mut tx = state.begin_tenant_operation(org_id).await?;
     let sql = state.portable_sql_conn(
-        tx.as_mut(),
+        conn,
         "INSERT INTO api_keys
              (id, org_id, description, key_prefix, key_hash, created_at,
               expires_at, last_used_at, revoked_at)
@@ -310,9 +306,8 @@ pub(crate) async fn insert_api_key(
         .bind(&key_hash)
         .bind(&now)
         .bind(&request.expires_at)
-        .execute(tx.as_mut())
+        .execute(&mut *conn)
         .await?;
-    tx.commit().await?;
 
     // Return the plaintext key (ONLY time it's shown!)
     Ok(CreateApiKeyResponse {
@@ -361,7 +356,8 @@ pub async fn revoke_api_key(
 
     info!("Revoking API key {} for tenant {}", key_id, id);
 
-    revoke_api_key_scoped(&state, &id, &key_id)
+    let mut tx = state.begin_tenant_operation(&id).await?;
+    revoke_api_key_scoped_on(&state, tx.as_mut(), &id, &key_id)
         .await?
         .then_some(())
         .ok_or_else(|| {
@@ -370,8 +366,9 @@ pub async fn revoke_api_key(
 
     info!("Revoked API key {} for tenant {}", key_id, id);
 
-    record_admin_audit_event(
+    record_admin_audit_event_on(
         &state,
+        tx.as_mut(),
         &id,
         &actor,
         "revoke_api_key",
@@ -379,11 +376,12 @@ pub async fn revoke_api_key(
         serde_json::json!({ "api_key_id": key_id }),
     )
     .await?;
+    tx.commit().await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Soft-delete an API key, scoped to its owning org.
+/// Soft-delete an API key on the caller-owned signed organization transaction.
 ///
 /// Returns `Ok(false)` when no key with that id belongs to `org_id` — the
 /// caller turns that into a 404. Scoping the lookup by org is what makes a
@@ -392,21 +390,20 @@ pub async fn revoke_api_key(
 ///
 /// Revocation is idempotent: re-revoking an already-revoked key succeeds and
 /// preserves the original `revoked_at` timestamp.
-pub(crate) async fn revoke_api_key_scoped(
-    state: &Arc<AdminApiState>,
+pub(crate) async fn revoke_api_key_scoped_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
     org_id: &str,
     key_id: &str,
 ) -> Result<bool, AdminApiError> {
-    let mut tx = state.begin_tenant_operation(org_id).await?;
     let sql = state.portable_sql_conn(
-        tx.as_mut(),
+        conn,
         "SELECT revoked_at FROM api_keys \
              WHERE id = ? AND CAST(org_id AS TEXT) = ?",
     );
-    let row = sqlx::query(&sql).bind(key_id).bind(org_id).fetch_optional(tx.as_mut()).await?;
+    let row = sqlx::query(&sql).bind(key_id).bind(org_id).fetch_optional(&mut *conn).await?;
 
     let Some(row) = row else {
-        tx.commit().await?;
         return Ok(false);
     };
 
@@ -415,7 +412,7 @@ pub(crate) async fn revoke_api_key_scoped(
     if already_revoked.is_none() {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let sql = state.portable_sql_conn(
-            tx.as_mut(),
+            conn,
             "UPDATE api_keys SET revoked_at = ?
              WHERE id = ? AND CAST(org_id AS TEXT) = ? AND revoked_at IS NULL",
         );
@@ -423,11 +420,10 @@ pub(crate) async fn revoke_api_key_scoped(
             .bind(&now)
             .bind(key_id)
             .bind(org_id)
-            .execute(tx.as_mut())
+            .execute(&mut *conn)
             .await?;
     }
 
-    tx.commit().await?;
     Ok(true)
 }
 

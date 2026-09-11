@@ -8,9 +8,9 @@
 //! is where the org comes from — an admin passes it in the path, a portal
 //! caller cannot pass it at all.
 
-use crate::api_keys::{insert_api_key, load_api_keys_for_org, revoke_api_key_scoped};
+use crate::api_keys::{insert_api_key_on, load_api_keys_for_org, revoke_api_key_scoped_on};
 use crate::models::{CreateApiKeyRequest, CreateApiKeyResponse};
-use crate::portal::audit::record_portal_audit_event;
+use crate::portal::audit::record_portal_audit_event_on;
 use crate::portal::auth::PortalActor;
 use crate::portal::models::{PortalApiKey, PortalApiKeyListResponse};
 use crate::tenants::{AdminApiError, AdminApiState};
@@ -90,18 +90,22 @@ pub async fn create_api_key(
 ) -> Result<impl IntoResponse, AdminApiError> {
     request.validate()?;
 
-    let response: CreateApiKeyResponse = insert_api_key(&state, actor.org_id(), request).await?;
+    let mut tx = state.begin_tenant_operation(actor.org_id()).await?;
+    let response: CreateApiKeyResponse =
+        insert_api_key_on(&state, tx.as_mut(), actor.org_id(), request).await?;
 
     info!("Portal: created API key {}", response.id);
 
-    record_portal_audit_event(
+    record_portal_audit_event_on(
         &state,
+        tx.as_mut(),
         &actor,
         "create_api_key",
         format!("portal:api_key:{}", response.id),
         serde_json::json!({ "api_key_id": response.id.clone() }),
     )
     .await?;
+    tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(response)))
 }
@@ -140,21 +144,24 @@ pub async fn revoke_api_key(
 ) -> Result<StatusCode, AdminApiError> {
     debug!("Portal: revoking own API key");
 
-    let revoked = revoke_api_key_scoped(&state, actor.org_id(), &key_id).await?;
+    let mut tx = state.begin_tenant_operation(actor.org_id()).await?;
+    let revoked = revoke_api_key_scoped_on(&state, tx.as_mut(), actor.org_id(), &key_id).await?;
     if !revoked {
         return Err(AdminApiError::NotFound("API key not found".to_string()));
     }
 
     info!("Portal: revoked API key {}", key_id);
 
-    record_portal_audit_event(
+    record_portal_audit_event_on(
         &state,
+        tx.as_mut(),
         &actor,
         "revoke_api_key",
         format!("portal:api_key:{}", key_id),
         serde_json::json!({ "api_key_id": key_id }),
     )
     .await?;
+    tx.commit().await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
