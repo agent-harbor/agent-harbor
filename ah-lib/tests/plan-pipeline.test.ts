@@ -338,20 +338,38 @@ describe('--fix-format', () => {
 describe('the build-from-scratch phase gate', () => {
   /** A ledger whose single subsystem has or has not converged. */
   function writeLedger(dir: string, project: string, converged: boolean): void {
+    // A converged history is a PRODUCTIVE round followed by clean re-reviews,
+    // never clean rounds alone: `Spec-Writing.md` clause 5 refuses a campaign
+    // that never found anything, so a fixture of clean-only rounds would be a
+    // fixture the gate rejects — and this helper's `converged: true` leg would
+    // silently start meaning "unconverged".
     const rounds = converged
-      ? [1, 2].map(
-          n => `**** Round ${n}
+      ? [
+          `**** Round 1
+     :PROPERTIES:
+     :reviewers: chatgpt:security, gemini:sre
+     :new_must_fix_count: 3
+     :contradictions_introduced: 0
+     :frame_challenge_open_count: 0
+     :rounds_since_new_must_fix: 0
+     :consolidation_passes: 0
+     :convergence_verdict: pending
+     :END:
+`,
+          ...[2, 3].map(
+            n => `**** Round ${n}
      :PROPERTIES:
      :reviewers: chatgpt:security, gemini:sre
      :new_must_fix_count: 0
      :contradictions_introduced: 0
      :frame_challenge_open_count: 0
-     :rounds_since_new_must_fix: ${n}
+     :rounds_since_new_must_fix: ${n - 1}
      :consolidation_passes: 1
      :convergence_verdict: pending
      :END:
 `,
-        )
+          ),
+        ]
       : [
           `**** Round 1
      :PROPERTIES:

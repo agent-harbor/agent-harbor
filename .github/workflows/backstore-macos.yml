@@ -5,9 +5,9 @@ name: macOS Backstore CI
 
 on:
   push:
-    branches: [main, agentfs-mac]
+    branches: [dev, agentfs-mac]
   pull_request:
-    branches: [main, agentfs-mac]
+    branches: [dev, agentfs-mac]
 
 jobs:
   test-backstore-macos:

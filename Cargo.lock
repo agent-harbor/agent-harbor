@@ -14926,6 +14926,7 @@ dependencies = [
  "ah-credentials",
  "anyhow",
  "ci-skip-tracker",
+ "loop-modes-e2e",
  "serde_json",
  "tempfile",
  "tokio",

@@ -385,34 +385,72 @@ fn check_no_prohibited_sections(file: &StatusFile, result: &mut LintResult) {
     }
 }
 
-/// Determine if a test name looks like a shell command rather than a unit test name.
+/// The closed vocabulary of runner commands that may open a **command
+/// pointer**, per `specs/Public/Milestones-Files.md` §"Verification Pointer
+/// Forms" form 1. This list is normative: it is the *only* thing that makes a
+/// `test_name` a command. In particular, whitespace anywhere in a `test_name`
+/// carries no meaning — a TypeScript pointer is an `it()` title and titles are
+/// prose.
 ///
-/// Command-style tests (like `cargo build -p foo` or `just test-agentfs-fuse`) don't require
-/// a `file` property since they're invoked directly. Unit test names (like `test_something`)
-/// require a `file` property to locate the test.
+/// The vocabulary is "commands a milestone may legitimately ask you to run",
+/// not "test runners": `bash`, `sh`, `prek`, `nix` and `git` are all in it
+/// because a milestone verifies things with them. `git diff --check` in
+/// particular is a real check that legitimately verifies several milestones,
+/// which is exactly what the per-milestone (rather than document-wide)
+/// uniqueness rule for command pointers exists to allow.
+const RUNNER_COMMANDS: &[&str] = &[
+    "just",
+    "cargo",
+    "npm",
+    "npx",
+    "yarn",
+    "pnpm",
+    "make",
+    "cmake",
+    "gradle",
+    "mvn",
+    "go",
+    "python",
+    "python3",
+    "pytest",
+    "node",
+    "deno",
+    "bun",
+    "bash",
+    "sh",
+    "prek",
+    "nix",
+    "nix-instantiate",
+    "git",
+];
+
+/// File extensions whose test pointers are vitest/jest block titles rather
+/// than function names (spec form 3).
+const JS_TEST_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs"];
+
+/// Determine whether a `test_name` is a **command pointer** (spec form 1):
+/// its first whitespace-delimited token is one of [`RUNNER_COMMANDS`] and is
+/// followed by at least one argument.
 ///
-/// Commands are detected by:
-/// - Containing spaces (e.g., "cargo build -p agentfs")
-/// - Starting with common command prefixes (cargo, just, npm, yarn, make, etc.)
-fn is_command_style_test(test_name: &str) -> bool {
-    // Commands with arguments contain spaces
-    if test_name.contains(' ') {
-        return true;
+/// A command pointer is the only form for which `file` is optional, because
+/// the pointer itself says how to run the check. Everything else is a *test
+/// pointer* and must name a location the linter can look inside.
+///
+/// This deliberately does NOT classify by "contains a space": that older
+/// heuristic waived the spec-mandatory `file` property for any prose-shaped
+/// name, which silently disabled both the file requirement and the existence
+/// check for every TypeScript `it()` title in the repository.
+fn is_command_pointer(test_name: &str) -> bool {
+    let mut tokens = test_name.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    // A bare runner with no argument (`just`, `cargo`) is not a runnable check;
+    // it is far more likely to be a malformed pointer, so do not exempt it.
+    if tokens.next().is_none() {
+        return false;
     }
-
-    // Common command prefixes (without spaces, like single-word commands)
-    let command_prefixes = [
-        "cargo", "just", "npm", "yarn", "make", "cmake", "gradle", "mvn", "go", "python", "pytest",
-        "node", "deno", "bun", "pnpm",
-    ];
-
-    for prefix in command_prefixes {
-        if test_name == prefix || test_name.starts_with(&format!("{}-", prefix)) {
-            return true;
-        }
-    }
-
-    false
+    RUNNER_COMMANDS.contains(&first)
 }
 
 /// Extract the significant leading token from a verification `status:`
@@ -489,11 +527,11 @@ fn check_verification_entry(
         }
     };
 
-    let is_command = is_command_style_test(test_name);
+    let is_command = is_command_pointer(test_name);
 
     // Check for duplicate test names
-    // - Unit test names must be globally unique (they represent actual test functions)
-    // - Command-style tests must be unique within a milestone (same command can verify
+    // - Test-pointer names must be globally unique (they represent actual test functions)
+    // - Command pointers must be unique within a milestone (same command can verify
     //   different milestones)
     if is_command {
         if !seen_commands_this_milestone.insert(test_name.clone()) {
@@ -544,12 +582,11 @@ fn check_verification_entry(
         );
     }
 
-    // For non-pending tests with unit test names, a `file` is required so the
-    // test can be located. This is only enforced when test existence is being
-    // checked (`ah lint` without --skip-test-check); the fast pre-commit hook
-    // runs with --skip-test-check and validates structure/vocabulary only.
-    // Command-style tests don't need a file property since they're invoked
-    // directly.
+    // For test pointers (spec forms 2-4) a `file` is required so the test can
+    // be located. This is only enforced when test existence is being checked
+    // (`ah lint --check-tests`); the fast pre-commit hook runs plain `ah lint`
+    // and validates structure/vocabulary only. Only a command pointer (form 1)
+    // is exempt, because the pointer itself says how to run the check.
     let is_pending = status_token == "pending";
     if check_tests
         && !is_pending
@@ -559,7 +596,7 @@ fn check_verification_entry(
     {
         result.error(
             format!(
-                "Test '{}' has status '{}' but no 'file' property - file is required for non-pending unit tests",
+                "Test '{}' has status '{}' but no 'file' property - file is required for non-pending test pointers",
                 test_name, status_token
             ),
             Some(entry.start_line),
@@ -568,6 +605,24 @@ fn check_verification_entry(
 
     // If check_tests is enabled and file is provided, verify test exists
     if check_tests {
+        // `file` names exactly one path. A comma-separated list is not a valid
+        // value: `root.join(<whole string>)` would produce a nonsensical path,
+        // and the pointer would not identify one test. This is a property of
+        // the value itself, so it is checked whether or not a repo root is
+        // available to resolve the path against.
+        if let Some(file_path) = &entry.file {
+            if file_path.contains(',') {
+                result.error(
+                    format!(
+                        "Test '{}' has a 'file' property naming multiple paths ('{}'); \
+                         'file' must name exactly one path - split the entry instead",
+                        test_name, file_path
+                    ),
+                    Some(entry.start_line),
+                );
+                return;
+            }
+        }
         if let (Some(file_path), Some(root)) = (&entry.file, repo_root) {
             let full_path = root.join(file_path);
             if !full_path.exists() {
@@ -586,13 +641,23 @@ fn check_verification_entry(
     }
 }
 
-/// Verify that a test function exists in a file.
+/// Verify that the test a verification pointer names really exists in `file`.
+///
+/// Dispatches on the pointer form defined in
+/// `specs/Public/Milestones-Files.md` §"Verification Pointer Forms": Justfile
+/// target, TypeScript/JavaScript block title, or Rust function name.
 fn verify_test_exists(file_path: &Path, test_name: &str) -> Result<(), String> {
     let content = std::fs::read_to_string(file_path)
         .map_err(|e| format!("Cannot read '{}': {}", file_path.display(), e))?;
 
-    // Handle Justfile targets specially
-    if file_path.file_name().is_some_and(|n| n == "Justfile") {
+    let file_name = file_path.file_name().unwrap_or_default().to_string_lossy();
+    let extension =
+        file_path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+
+    // Form 2: Justfile target. Match the filename case-insensitively — `just`
+    // itself accepts `Justfile`, `justfile` and `.justfile`, and gating on the
+    // exact string "Justfile" silently routed the others into the Rust arm.
+    if file_name.eq_ignore_ascii_case("justfile") || file_name.eq_ignore_ascii_case(".justfile") {
         // Look for target definition like "test-name:" at start of line
         let target_name = test_name.strip_prefix("just ").unwrap_or(test_name);
         let pattern = format!("{}:", target_name);
@@ -606,12 +671,27 @@ fn verify_test_exists(file_path: &Path, test_name: &str) -> Result<(), String> {
         ));
     }
 
-    // For Rust files, look for fn test_name or async fn test_name
+    // Form 3: TypeScript/JavaScript — the pointer is a vitest/jest block title.
+    if JS_TEST_EXTENSIONS.contains(&extension.as_str()) {
+        if js_test_titles(&content).iter().any(|t| t == test_name) {
+            return Ok(());
+        }
+        return Err(format!(
+            "No it()/test()/describe() title '{}' in '{}' - a TypeScript verification \
+             pointer must be the block title verbatim",
+            test_name,
+            file_path.display()
+        ));
+    }
+
+    // Form 4: Rust function name. A `::`-qualified path (`spec::tests::foo`)
+    // names the same function; only the final segment is a `fn` definition.
+    let fn_name = test_name.rsplit("::").next().unwrap_or(test_name).trim();
     let patterns = [
-        format!("fn {}(", test_name),
-        format!("fn {} (", test_name),
-        format!("async fn {}(", test_name),
-        format!("async fn {} (", test_name),
+        format!("fn {}(", fn_name),
+        format!("fn {} (", fn_name),
+        format!("async fn {}(", fn_name),
+        format!("async fn {} (", fn_name),
     ];
 
     for pattern in &patterns {
@@ -625,6 +705,194 @@ fn verify_test_exists(file_path: &Path, test_name: &str) -> Result<(), String> {
         test_name,
         file_path.display()
     ))
+}
+
+/// Extract every `it(…)` / `test(…)` / `describe(…)` title literal from a
+/// vitest/jest source file, with JavaScript string escapes decoded so that the
+/// result compares equal to the title a human reads.
+///
+/// Recognises the three JS quotings and the vitest/jest modifier suffixes
+/// (`.only`, `.skip`, `.each`, `.concurrent`, `.todo`, `.fails`, `.sequential`,
+/// `.for`). A template literal containing `${…}` interpolation is skipped: its
+/// runtime title is not knowable from the source, so it cannot be pointed at
+/// verbatim and must not be allowed to match by accident.
+///
+/// KNOWN LIMITATION — this is a lexical scan, not a JavaScript parse. It has no
+/// notion of comments or of nesting inside another string, so an `it('…')` that
+/// appears only inside a line comment, a block comment, or another string
+/// literal IS collected as a title and will satisfy a pointer. The practical
+/// consequence is that commenting a test out does not make its milestone
+/// pointer go red. That is a deliberate trade: a parse-free scan cannot be
+/// wrong about a title that is really there, and the alternative in place
+/// before this function existed was to verify TypeScript pointers not at all.
+/// Tighten this by parsing (e.g. with a real JS/TS grammar) if the
+/// commented-out-test case ever bites.
+///
+/// See the vitest API reference for the block forms:
+/// <https://vitest.dev/api/>
+fn js_test_titles(content: &str) -> Vec<String> {
+    const BLOCKS: &[&str] = &["it", "test", "describe", "suite", "bench"];
+    const MODIFIERS: &[&str] = &[
+        "only",
+        "skip",
+        "skipIf",
+        "runIf",
+        "each",
+        "for",
+        "concurrent",
+        "sequential",
+        "todo",
+        "fails",
+        "extend",
+        "scoped",
+    ];
+
+    let bytes = content.as_bytes();
+    let mut titles = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        // Find the next identifier start that could open a block call.
+        let Some(block) = BLOCKS.iter().find(|b| {
+            content[idx..].starts_with(**b) && !is_js_ident_char(prev_char(content, idx)) && {
+                // The identifier must end here (next char is not an ident char).
+                let after = idx + b.len();
+                !content[after..].chars().next().is_some_and(is_js_ident_char)
+            }
+        }) else {
+            idx += next_char_len(content, idx);
+            continue;
+        };
+
+        let mut cursor = idx + block.len();
+        // Consume any chain of `.modifier` segments.
+        let mut saw_modifier = false;
+        loop {
+            let rest = &content[cursor..];
+            let Some(after_dot) = rest.strip_prefix('.') else {
+                break;
+            };
+            let modifier = MODIFIERS.iter().find(|m| {
+                after_dot.starts_with(**m) && !after_dot[m.len()..].starts_with(is_js_ident_char)
+            });
+            match modifier {
+                Some(m) => {
+                    cursor += 1 + m.len();
+                    saw_modifier = true;
+                }
+                None => break,
+            }
+        }
+        // `it.each(table)(title, fn)` puts the table call between the modifier
+        // chain and the title, so step over it — but only when a modifier was
+        // actually present, to avoid scanning every plain `it(...)` body.
+        if saw_modifier && content[cursor..].starts_with('(') {
+            if let Some(end) = matching_paren(content, cursor) {
+                let after = &content[end + 1..];
+                let trimmed = after.trim_start();
+                if trimmed.starts_with('(') {
+                    cursor = end + 1 + (after.len() - trimmed.len());
+                }
+            }
+        }
+        let rest = content[cursor..].trim_start();
+        if let Some(inner) = rest.strip_prefix('(') {
+            if let Some(title) = read_js_string_literal(inner.trim_start()) {
+                titles.push(title);
+            }
+        }
+
+        idx += block.len();
+    }
+
+    titles
+}
+
+fn is_js_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+fn prev_char(content: &str, idx: usize) -> char {
+    content[..idx].chars().next_back().unwrap_or(' ')
+}
+
+fn next_char_len(content: &str, idx: usize) -> usize {
+    content[idx..].chars().next().map_or(1, |c| c.len_utf8())
+}
+
+/// Index of the `)` matching the `(` at `open`, ignoring parentheses inside
+/// string literals. Returns `None` if unbalanced.
+fn matching_paren(content: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut chars = content[open..].char_indices();
+    while let Some((offset, c)) = chars.next() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            '\'' | '"' | '`' => {
+                // Skip the literal wholesale so its parens do not count.
+                let quote = c;
+                while let Some((_, inner)) = chars.next() {
+                    if inner == '\\' {
+                        chars.next();
+                        continue;
+                    }
+                    if inner == quote {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Read a single JavaScript string literal from the start of `s`, decoding the
+/// standard escapes. Returns `None` if `s` does not start with a quote, or if
+/// the literal is a template containing `${…}` interpolation (whose runtime
+/// value is not knowable from the source).
+fn read_js_string_literal(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let quote = chars.next()?;
+    if quote != '\'' && quote != '"' && quote != '`' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let escaped = chars.next()?;
+                out.push(match escaped {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    '0' => '\0',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    'v' => '\u{b}',
+                    // \', \", \`, \\, \/ and any other escape stand for the
+                    // character itself.
+                    other => other,
+                });
+            }
+            '$' if quote == '`' => {
+                // Interpolation makes the title unknowable at lint time.
+                if chars.clone().next() == Some('{') {
+                    return None;
+                }
+                out.push('$');
+            }
+            c if c == quote => return Some(out),
+            c => out.push(c),
+        }
+    }
+    None
 }
 
 fn check_file_paths(file: &StatusFile, result: &mut LintResult, repo_root: Option<&Path>) {
@@ -963,7 +1231,7 @@ mod tests {
             result
                 .errors
                 .iter()
-                .any(|e| e.message.contains("file is required for non-pending unit tests"))
+                .any(|e| e.message.contains("file is required for non-pending test pointers"))
         );
     }
 
@@ -1006,22 +1274,306 @@ mod tests {
         assert!(!result.errors.iter().any(|e| e.message.contains("file is required")));
     }
 
-    /// Verifies that is_command_style_test distinguishes commands from tests.
+    /// A command pointer is decided by the spec's closed runner vocabulary
+    /// (form 1), never by "the name contains a space".
     #[test]
-    fn test_command_style_detection() {
-        // Commands with spaces
-        assert!(is_command_style_test("cargo build -p foo"));
-        assert!(is_command_style_test("just test-agentfs-fuse"));
-        assert!(is_command_style_test("npm run test"));
+    fn test_command_pointer_detection() {
+        // Runner command plus at least one argument.
+        assert!(is_command_pointer("cargo build -p foo"));
+        assert!(is_command_pointer("just test-agentfs-fuse"));
+        assert!(is_command_pointer("npm run test"));
+        assert!(is_command_pointer("prek run --all-files"));
 
-        // Commands without spaces but with known prefixes
-        assert!(is_command_style_test("cargo-fmt"));
-        assert!(is_command_style_test("just-something"));
+        // Rust / TypeScript pointers are not commands.
+        assert!(!is_command_pointer("test_something"));
+        assert!(!is_command_pointer("m0_test_foo_bar"));
+        assert!(!is_command_pointer("my_test_function"));
 
-        // Unit test names (should not be detected as commands)
-        assert!(!is_command_style_test("test_something"));
-        assert!(!is_command_style_test("m0_test_foo_bar"));
-        assert!(!is_command_style_test("my_test_function"));
+        // THE REGRESSION THIS RULE EXISTS FOR: a vitest it() title contains
+        // spaces but is a test pointer, and must NOT be waived out of the
+        // `file` requirement and the existence check.
+        assert!(!is_command_pointer(
+            "refuses a roster that cannot reach the two-perspective floor at all"
+        ));
+        assert!(!is_command_pointer("renders the ledger status table"));
+
+        // A hyphenated word that merely starts with a runner name is not a
+        // command either - the old heuristic accepted these.
+        assert!(!is_command_pointer("cargo-fmt"));
+        assert!(!is_command_pointer("just-something"));
+
+        // A bare runner with no argument is not a runnable check.
+        assert!(!is_command_pointer("cargo"));
+        assert!(!is_command_pointer("just"));
+
+        // The vocabulary is "commands a milestone may ask you to run", not
+        // "test runners" - it already contains shells (`bash`, `sh`) and
+        // `prek`/`nix`. `git diff --check` is such a command, and treating it
+        // as a test pointer wrongly subjected it to document-wide uniqueness.
+        assert!(is_command_pointer("git diff --check"));
+        assert!(is_command_pointer(
+            "nix-instantiate --parse nix/home-manager-module.nix"
+        ));
+        assert!(!is_command_pointer("git"));
+    }
+
+    /// One command legitimately verifies several milestones - that is precisely
+    /// why command pointers are unique per-milestone rather than document-wide.
+    /// `git diff --check` appearing under two milestones must NOT be a
+    /// duplicate; the same string appearing twice under ONE milestone must be.
+    #[test]
+    fn test_one_command_may_verify_two_milestones() {
+        fn doc(second_milestone_entry: &str) -> String {
+            format!(
+                r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: First
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+    - test_name: git diff --check
+      description: The M0 diff has no whitespace errors
+      status: passing
+
+** M1: Second
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+*** Verification
+{second_milestone_entry}"#
+            )
+        }
+
+        let across = lint_content_with_tests(&doc("    - test_name: git diff --check\n\
+             \x20     description: The M1 diff has no whitespace errors\n\
+             \x20     status: passing\n"));
+        assert!(
+            !across.errors.iter().any(|e| e.message.contains("Duplicate")),
+            "the same command verifying two milestones is not a duplicate; got {:?}",
+            across.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+
+        let within = lint_content_with_tests(&doc("    - test_name: git diff --check\n\
+             \x20     description: The M1 diff has no whitespace errors\n\
+             \x20     status: passing\n\
+             \x20   - test_name: git diff --check\n\
+             \x20     description: Repeated inside the SAME milestone\n\
+             \x20     status: passing\n"));
+        assert!(
+            within
+                .errors
+                .iter()
+                .any(|e| e.message.contains("Duplicate command 'git diff --check'")),
+            "repeating a command inside one milestone IS a duplicate; got {:?}",
+            within.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    /// The TypeScript arm must find a title that exists...
+    #[test]
+    fn test_js_title_extraction_covers_the_real_shapes() {
+        let source = r#"
+import { describe, it, test } from 'vitest';
+
+describe('the reviewer roster', () => {
+  it('counts two models as two providers', () => {});
+  it("warns loudly when the \"independent\" perspectives share one model", () => {});
+  it(`is deliberately NOT the default ${'ah ask'} resolves`, () => {});
+  it.skip('a skipped case still has a title', () => {});
+  it.each([1, 2])('a table-driven case', (n) => {});
+  test('a plain test() block', () => {});
+  it('an apostrophe\'s title', () => {});
+});
+"#;
+        let titles = js_test_titles(source);
+        assert!(titles.contains(&"the reviewer roster".to_string()));
+        assert!(titles.contains(&"counts two models as two providers".to_string()));
+        assert!(titles.contains(
+            &"warns loudly when the \"independent\" perspectives share one model".to_string()
+        ));
+        assert!(titles.contains(&"a skipped case still has a title".to_string()));
+        assert!(titles.contains(&"a table-driven case".to_string()));
+        assert!(titles.contains(&"a plain test() block".to_string()));
+        assert!(titles.contains(&"an apostrophe's title".to_string()));
+
+        // An interpolated template literal has no verbatim title, so it must
+        // not be offered as matchable.
+        assert!(
+            !titles.iter().any(|t| t.contains("deliberately NOT")),
+            "interpolated titles must be skipped, got {titles:?}"
+        );
+    }
+
+    /// ...and must REJECT a title that does not. A matcher that cannot fail is
+    /// worse than no matcher, so both directions are asserted against the same
+    /// file.
+    #[test]
+    fn test_typescript_pointer_discriminates_present_from_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ts = dir.path().join("refinement.test.ts");
+        std::fs::write(
+            &ts,
+            "describe('the gate', () => {\n  it('refuses a single reviewer', () => {});\n});\n",
+        )
+        .expect("write");
+
+        assert!(
+            verify_test_exists(&ts, "refuses a single reviewer").is_ok(),
+            "a title that IS in the file must verify"
+        );
+        assert!(
+            verify_test_exists(&ts, "the gate").is_ok(),
+            "a describe() title must verify"
+        );
+
+        let err = verify_test_exists(&ts, "refuses a single reviewr")
+            .expect_err("a title that is NOT in the file must ERROR");
+        assert!(err.contains("refuses a single reviewr"), "{err}");
+        assert!(err.contains("verbatim"), "{err}");
+
+        // A snake_case slug of the title - the pre-fix convention - must also
+        // fail, or the pointer is not actually verified.
+        assert!(
+            verify_test_exists(&ts, "refuses_a_single_reviewer").is_err(),
+            "a slug is not the title and must not match"
+        );
+    }
+
+    /// A `.tsx` pointer takes the TypeScript arm, not the Rust `fn name(` arm.
+    #[test]
+    fn test_tsx_pointer_uses_the_typescript_arm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tsx = dir.path().join("Card.test.tsx");
+        std::fs::write(&tsx, "it('renders the approval card', () => {});\n").expect("write");
+        assert!(verify_test_exists(&tsx, "renders the approval card").is_ok());
+        assert!(verify_test_exists(&tsx, "renders the denial card").is_err());
+    }
+
+    /// A lowercase `justfile` must still take the Justfile arm; gating on the
+    /// exact string "Justfile" routed it into the Rust arm, where every target
+    /// failed.
+    #[test]
+    fn test_lowercase_justfile_takes_the_justfile_arm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jf = dir.path().join("justfile");
+        std::fs::write(&jf, "test-fuse-basic-ops:\n    echo hi\n").expect("write");
+        assert!(verify_test_exists(&jf, "just test-fuse-basic-ops").is_ok());
+        assert!(verify_test_exists(&jf, "just test-fuse-missing").is_err());
+    }
+
+    /// A `::`-qualified Rust pointer names the same function.
+    #[test]
+    fn test_rust_pointer_accepts_a_module_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rs = dir.path().join("spec.rs");
+        std::fs::write(&rs, "#[test]\nfn test_refine_apply(){}\n").expect("write");
+        assert!(verify_test_exists(&rs, "spec::tests::test_refine_apply").is_ok());
+        assert!(verify_test_exists(&rs, "spec::tests::test_refine_absent").is_err());
+    }
+
+    /// End-to-end through the linter: a spaced TypeScript title no longer buys
+    /// an exemption from the spec-mandatory `file` property.
+    #[test]
+    fn test_spaced_title_without_file_is_now_an_error() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Test
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+    - test_name: refuses a single reviewer
+      description: The gate refuses a single-reviewer convergence claim
+      status: passing
+"#;
+        let result = lint_content_with_tests(content);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("file is required for non-pending test pointers")),
+            "got {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    /// A `file:` naming several comma-separated paths is rejected explicitly,
+    /// rather than being joined into one nonsense path.
+    #[test]
+    fn test_comma_joined_file_list_is_rejected() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Test
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+    - test_name: test_two_homes
+      file: crates/a/src/lib.rs, crates/b/src/lib.rs
+      description: Lives in two places
+      status: passing
+"#;
+        let result = lint_content_with_tests(content);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("must name exactly one path")),
+            "got {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
     }
 
     /// Verifies that linter reports error for prohibited sections like Timeline.

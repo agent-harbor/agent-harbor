@@ -2373,37 +2373,75 @@ impl TaskCreateArgs {
 
         // The local task manager is the production owner of isolated task
         // workspaces and invokes `ah branch create` during prepare_session.
-        // Do not allocate a preliminary ZFS closure here merely for telemetry:
-        // that would create a second session resource outside the manager's
-        // lifecycle. Preserve the selected provider/mode as a plan marker; the
-        // manager performs the sole durable allocation before agent launch.
-        let plans_zfs = fs_snapshots == crate::tui::FsSnapshotsType::Zfs
-            || (fs_snapshots == crate::tui::FsSnapshotsType::Auto
-                && ah_fs_snapshots::provider_for(repo_root).ok().is_some_and(|provider| {
-                    provider.kind() == ah_fs_snapshots::SnapshotProviderKind::Zfs
-                }));
-        if plans_zfs {
-            return Ok(PreparedWorkspace {
-                exec_path: repo_root.to_path_buf(),
-                working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
-                provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
-                cleanup_token: String::new(),
-            });
-        }
-
-        let prepared_workspace =
-            prepare_workspace_with_fallback(repo_root, fs_snapshots, None, None)
-                .await
-                .context("Failed to prepare writable workspace with any provider")?;
+        // Planning must therefore stay side-effect free for EVERY provider,
+        // not just ZFS: allocating here creates a second session resource
+        // outside the manager's lifecycle, and nothing ever releases it.
+        // Concretely, the Git provider leaked one detached-HEAD worktree under
+        // `~/.cache/ah/git-worktrees` per `ah task create`, and the AgentFS
+        // path can start a daemon and mutate this process's environment as a
+        // side effect of "planning". Resolve the provider by capability
+        // detection only and keep the selection as a plan marker; the manager
+        // performs the sole durable allocation before agent launch.
+        let prepared_workspace = PreparedWorkspace {
+            exec_path: repo_root.to_path_buf(),
+            working_copy: Self::planned_working_copy_mode(fs_snapshots),
+            provider: Self::planned_provider_kind(repo_root, fs_snapshots),
+            cleanup_token: String::new(),
+        };
 
         tracing::info!(
             provider = ?prepared_workspace.provider,
             working_copy = ?prepared_workspace.working_copy,
             exec_path = %prepared_workspace.exec_path.display(),
-            "Prepared task workspace"
+            "Planned task workspace"
         );
 
         Ok(prepared_workspace)
+    }
+
+    /// The working-copy mode a task plan records for `fs_snapshots`.
+    ///
+    /// `--fs-snapshots disable` is the only selection that keeps the agent in
+    /// the caller's own working copy; every other selection resolves to an
+    /// isolated workspace, which the local task manager allocates.
+    fn planned_working_copy_mode(
+        fs_snapshots: crate::tui::FsSnapshotsType,
+    ) -> ah_fs_snapshots::WorkingCopyMode {
+        match fs_snapshots {
+            crate::tui::FsSnapshotsType::Disable => ah_fs_snapshots::WorkingCopyMode::InPlace,
+            _ => ah_fs_snapshots::WorkingCopyMode::Isolated,
+        }
+    }
+
+    /// The snapshot provider a task plan records for `fs_snapshots`.
+    ///
+    /// Detection only: `provider_for` scores the available providers for the
+    /// path without preparing anything, so this cannot allocate a workspace.
+    /// An explicit `--fs-snapshots` selection is recorded verbatim, because the
+    /// manager passes the same flag through to `ah branch create`.
+    fn planned_provider_kind(
+        repo_root: &Path,
+        fs_snapshots: crate::tui::FsSnapshotsType,
+    ) -> ah_fs_snapshots::SnapshotProviderKind {
+        use ah_fs_snapshots::SnapshotProviderKind;
+        match fs_snapshots {
+            crate::tui::FsSnapshotsType::Auto => ah_fs_snapshots::provider_for(repo_root)
+                .map(|provider| provider.kind())
+                // Detection failing is not fatal here: the manager's own
+                // allocation is authoritative and reports its own error. Record
+                // `Auto` so the telemetry does not claim a provider we never
+                // resolved, and so nothing downstream reads this as `Disable`
+                // (which would mean "run in the user's working copy").
+                .unwrap_or(SnapshotProviderKind::Auto),
+            crate::tui::FsSnapshotsType::Zfs => SnapshotProviderKind::Zfs,
+            crate::tui::FsSnapshotsType::Btrfs => SnapshotProviderKind::Btrfs,
+            crate::tui::FsSnapshotsType::Agentfs
+            | crate::tui::FsSnapshotsType::AgentfsFuse
+            | crate::tui::FsSnapshotsType::AgentfsInterpose
+            | crate::tui::FsSnapshotsType::AgentfsFskit => SnapshotProviderKind::AgentFs,
+            crate::tui::FsSnapshotsType::Git => SnapshotProviderKind::Git,
+            crate::tui::FsSnapshotsType::Disable => SnapshotProviderKind::Disable,
+        }
     }
 
     /// Map fs-snapshot flag to TaskManager parameter string.
@@ -4364,6 +4402,84 @@ kind = "fixture"
             .plan_workspace(repo_dir.path(), crate::tui::FsSnapshotsType::Auto)
             .await
             .expect("in-place workspace planning should succeed");
+
+        assert_eq!(prepared.exec_path, repo_dir.path());
+        assert_eq!(
+            prepared.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::InPlace
+        );
+        assert_eq!(
+            prepared.provider,
+            ah_fs_snapshots::SnapshotProviderKind::Disable
+        );
+    }
+
+    /// Regression: planning a task workspace must not allocate one.
+    ///
+    /// `plan_workspace` used to call `prepare_workspace_with_fallback` for every
+    /// provider except ZFS. With the Git provider that prepared a real worktree
+    /// which nothing ever used — the local task manager allocates the
+    /// authoritative workspace itself during `prepare_session` — so every
+    /// `ah task create` leaked one detached-HEAD worktree under
+    /// `~/.cache/ah/git-worktrees`, and the repo accumulated them permanently.
+    #[tokio::test]
+    async fn plan_workspace_does_not_allocate_a_git_worktree() {
+        use std::process::Command;
+
+        let repo_dir = TempDir::new().expect("temp repo dir");
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(repo_dir.path())
+                .output()
+                .expect("git invocation")
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "tester@example.com"]);
+        git(&["config", "user.name", "Tester"]);
+        std::fs::write(repo_dir.path().join("README.md"), "initial").expect("write README");
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "initial"]);
+
+        let worktrees_before =
+            String::from_utf8_lossy(&git(&["worktree", "list"]).stdout).lines().count();
+
+        let args = base_task_args();
+        let prepared = args
+            .plan_workspace(repo_dir.path(), crate::tui::FsSnapshotsType::Git)
+            .await
+            .expect("workspace planning should succeed");
+
+        let worktrees_after =
+            String::from_utf8_lossy(&git(&["worktree", "list"]).stdout).lines().count();
+
+        assert_eq!(
+            worktrees_before, worktrees_after,
+            "planning must not create a worktree (before={worktrees_before}, after={worktrees_after})"
+        );
+        assert_eq!(prepared.exec_path, repo_dir.path());
+        assert_eq!(
+            prepared.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::Isolated,
+            "a snapshot-backed plan must not degrade to the caller's working copy"
+        );
+        assert_eq!(
+            prepared.provider,
+            ah_fs_snapshots::SnapshotProviderKind::Git
+        );
+    }
+
+    /// `--fs-snapshots disable` is the only selection that keeps the agent in
+    /// the caller's own working copy, so the plan must still say `InPlace` for
+    /// it after planning was made allocation-free.
+    #[tokio::test]
+    async fn plan_workspace_disable_keeps_the_callers_working_copy() {
+        let repo_dir = TempDir::new().expect("temp repo dir");
+
+        let prepared = base_task_args()
+            .plan_workspace(repo_dir.path(), crate::tui::FsSnapshotsType::Disable)
+            .await
+            .expect("workspace planning should succeed");
 
         assert_eq!(prepared.exec_path, repo_dir.path());
         assert_eq!(
@@ -6937,18 +7053,45 @@ exit {}
         // absent. Record it instead of reporting "program not found" as a
         // product failure.
         //
-        // Gated on the PLATFORM, not on whether `zfs` happens to be on PATH:
-        // on unix a missing dataset/delegation must stay a hard error, since
-        // that is the case where a stale environment could otherwise
-        // masquerade as a passing run. Contrast the ledger-only
+        // Contrast the ledger-only
         // `production_zfs_intent_precedes_substrate_allocation`, which carries
         // no substrate dependency and therefore runs on every platform.
+        //
+        // The two skips below are the complete set of UNPROVISIONABLE hosts,
+        // and nothing else skips: everything after them is a hard error, so a
+        // host that could have the dataset but does not still fails loudly.
         if cfg!(windows) {
             ci_skip_tracker::skip!(
                 "ZFS has no Windows implementation (the provider and its \
                  privileged snapshot daemon are unix-gated), so the ZFS \
                  substrate integration test cannot run on this platform. Runs \
                  unskipped on unix hosts with the test dataset provisioned."
+            );
+        }
+        // The second unprovisionable case, and the ONLY other one: a unix host
+        // with no ZFS userland at all. `scripts/create-test-filesystems.sh`
+        // gates its whole ZFS section on `command -v zfs`/`zpool` and prints
+        // "ZFS not available, skipping ZFS setup" otherwise, so on such a host
+        // `just create-test-filesystems` cannot produce the dataset no matter
+        // how often it is run — stock macOS ships no ZFS, and the Nix dev shell
+        // adds none. Reporting "program not found" as a product failure there
+        // makes a red run on a developer laptop indistinguishable from a real
+        // regression.
+        //
+        // Deliberately NARROW: only the absence of the `zfs` program skips.
+        // Once `zfs` exists the host is one where the dataset CAN be
+        // provisioned, so a missing/unmounted dataset or an incomplete
+        // delegation stays a hard error below — that is the stale-environment
+        // case, and letting it skip is exactly how a broken setup would start
+        // masquerading as a passing run.
+        if which::which("zfs").is_err() {
+            ci_skip_tracker::skip!(
+                "no ZFS userland on this host (`zfs` is not on PATH), so the \
+                 test dataset cannot be provisioned here at all — \
+                 `just create-test-filesystems` skips its ZFS section on the \
+                 same condition. Runs unskipped on any unix host with OpenZFS \
+                 installed and the test dataset provisioned; a host that HAS \
+                 `zfs` but lacks the dataset or the delegation still fails."
             );
         }
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test

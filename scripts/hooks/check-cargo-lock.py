@@ -7,19 +7,51 @@
 #
 # Why this exists
 # ---------------
-# `Cargo.lock` has repeatedly acquired a `detours-rs -> cc` edge even though
-# the immutable manifest at the pinned d2551ceb revision declares only
-# `windows 0.48`. The first edge was hand-written and later copies arrived via
-# merges or another hand edit. It is not a Windows dependency: both the Windows
-# Cargo pin and the Nix Cargo pin reject it, including when metadata is filtered
-# for a Windows target. While it is present, `cargo metadata --locked` exits 101
-# and NOTHING in the workspace builds `--locked`.
+# The `detours-rs -> cc` edge in `Cargo.lock` has flip-flopped for months. It is
+# spurious, and it must NOT be in the lock. The pinned d2551ceb manifest is the
+# authority, and it declares exactly one dependency:
 #
-# Historically nothing caught it because the relevant hosts did not run the
-# same check. This gate makes the contract identical everywhere. Its regression
-# tests compare the pinned package's manifest and resolved dependency node from
-# Cargo metadata with the lock entry, rather than assigning dependencies based
-# on assumptions about what a build script does.
+#     [dependencies.windows]
+#     version = "0.48"
+#
+# There is no `[build-dependencies]` section at all. The crate does ship a
+# `build.rs`, but it shells out to `nmake` to build Detours and then emits
+# `cargo:rustc-link-*`; it never calls `cc::Build::new()`. So `cc` is not a
+# dependency of this package by any route.
+#
+# An earlier revision of this header asserted the opposite -- that `cc` was a
+# real build dependency and that cargo would "put it straight back" if removed.
+# That was checked and is false. With the edge deleted, `cargo metadata` over
+# the complete unfiltered graph re-resolves and *keeps* it deleted, and this
+# hook then passes for the complete graph and for all nine production targets,
+# including both `*-pc-windows-msvc` targets -- the ones the edge was supposed
+# to be required for. The regression tests in `scripts/test_check_cargo_lock.py`
+# derive the expected edge set from Cargo metadata rather than from assumptions,
+# and they pass with the edge absent.
+#
+# So: if `cc` reappears under `detours-rs`, it was reintroduced by a merge, a
+# stale lock, or a MODIFIED CARGO CHECKOUT -- not by cargo resolving the pinned
+# revision. Remove it and re-run this hook.
+#
+# That third cause is worth naming because it is the convincing one. Cargo reads
+# `CARGO_HOME/git/checkouts/detours-rs-*/<short-rev>/` as a working tree, so if
+# anything edits a file there, `cargo metadata` faithfully reports a manifest
+# that does not exist at the pinned revision and `--locked` then insists the lock
+# match it. That happened on a Windows dev box: the checkout had gained a
+# hand-added `[build-dependencies] cc = "1"`, which made every tool agree the
+# edge was required and produced a very convincing wrong answer. Check the
+# checkout before believing the tool:
+#
+#     git -C <checkout> status --porcelain          # must be empty
+#     git -C <checkout> show <rev>:Cargo.toml       # object store, not worktree
+#
+# and restore it with `git -C <checkout> checkout -- .` if it is dirty.
+#
+# Historically nothing caught the drift because the relevant hosts did not run
+# the same check. This gate makes the contract identical everywhere. Its
+# regression tests compare the pinned package's manifest and resolved
+# dependency node from Cargo metadata with the lock entry, rather than
+# assigning dependencies based on assumptions about what a build script does.
 #
 # Cargo's own diagnostic is:
 #

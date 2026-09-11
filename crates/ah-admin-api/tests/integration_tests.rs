@@ -60,7 +60,7 @@ impl Drop for TestLog {
 /// Helper to create a test app with in-memory database.
 async fn create_test_app() -> (Router, Database) {
     let db = Database::open_in_memory().await.unwrap();
-    let state = Arc::new(AdminApiState::new(db.clone()));
+    let state = Arc::new(AdminApiState::new(db.clone()).expect("SQLite local Admin API state"));
     let auth_config = AdminAuthConfig::new([TEST_ADMIN_TOKEN]).unwrap();
     let app = create_admin_router_with_auth(state, auth_config);
     (app, db)

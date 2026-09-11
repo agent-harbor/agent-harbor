@@ -193,6 +193,15 @@ export class LoopStateMachine {
   private state: LoopState | null = null;
   private readonly config: StateMachineConfig;
   private transitionHandlers: Array<(transition: PhaseTransition) => void> = [];
+  /**
+   * Tail of the durable-state operation queue.
+   *
+   * State mutations are synchronous, but their atomic file writes are not. A
+   * single queue preserves invocation order for the immutable snapshots taken
+   * by persistState(), preventing a slower older write from replacing a newer
+   * snapshot on disk.
+   */
+  private persistenceQueue: Promise<void> = Promise.resolve();
 
   /**
    * Creates a new loop state machine.
@@ -485,31 +494,44 @@ export class LoopStateMachine {
   /**
    * Persists the current state to disk.
    */
-  private async persistState(): Promise<void> {
+  private persistState(): Promise<void> {
     if (!this.config.stateFilePath || !this.state) {
-      return;
+      return Promise.resolve();
     }
 
     const serializable = this.serializeState(this.state);
     const content = JSON.stringify(serializable, null, 2);
+    const stateFilePath = this.config.stateFilePath;
 
+    return this.enqueuePersistence(() => this.writeStateAtomically(stateFilePath, content));
+  }
+
+  /**
+   * Enqueues one durable-state operation without poisoning later operations if
+   * this caller's write fails. The original promise is returned so the caller
+   * still observes its own persistence error.
+   */
+  private enqueuePersistence(operation: () => Promise<void>): Promise<void> {
+    const queued = this.persistenceQueue.then(operation);
+    this.persistenceQueue = queued.catch(() => undefined);
+    return queued;
+  }
+
+  /** Writes one already-snapshotted state value to disk atomically. */
+  private async writeStateAtomically(stateFilePath: string, content: string): Promise<void> {
     // Ensure directory exists
-    const dir = path.dirname(this.config.stateFilePath);
+    const dir = path.dirname(stateFilePath);
     await fs.mkdir(dir, { recursive: true });
 
-    // Write atomically by writing to a UNIQUE temp file first, then rename.
-    // The unique suffix avoids ENOENT races when persistState() is called
-    // concurrently — without it, two writers race to write the same .tmp
-    // and the second one's rename can hit "no such file" after the first
-    // already consumed it.
+    // Write atomically by writing to a unique temp file first, then rename.
+    // Unique temp paths also make cleanup safe after an individual failure.
     const unique = `${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e9)}`;
-    const tempPath = `${this.config.stateFilePath}.${unique}.tmp`;
+    const tempPath = `${stateFilePath}.${unique}.tmp`;
     await fs.writeFile(tempPath, content, 'utf-8');
     try {
-      await fs.rename(tempPath, this.config.stateFilePath);
+      await fs.rename(tempPath, stateFilePath);
     } catch (err) {
-      // Best-effort cleanup if the rename failed for any reason — leaves
-      // no orphaned .tmp files even when the destination is contended.
+      // Best-effort cleanup if the rename failed for any reason.
       await fs.rm(tempPath, { force: true }).catch(() => undefined);
       throw err;
     }
@@ -601,11 +623,14 @@ export class LoopStateMachine {
       return;
     }
 
-    try {
-      await fs.unlink(this.config.stateFilePath);
-    } catch {
-      // Ignore if file doesn't exist
-    }
+    const stateFilePath = this.config.stateFilePath;
+    await this.enqueuePersistence(async () => {
+      try {
+        await fs.unlink(stateFilePath);
+      } catch {
+        // Ignore if file doesn't exist
+      }
+    });
   }
 }
 

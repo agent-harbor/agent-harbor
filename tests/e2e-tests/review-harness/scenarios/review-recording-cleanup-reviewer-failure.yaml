@@ -1,0 +1,73 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The mocked PROVIDER for `review_failure_still_removes_projected_credentials_
+# and_keeps_postmortem_state`. Same seam as the success scenario: the real
+# `claude` binary runs, only the upstream LLM is simulated.
+#
+# HOW THE FAILURE IS PRODUCED, and why this shape.
+#
+# The reviewer must fail in a way that leaves NO report file, because the test
+# asserts both `!status.success()` and `!report_file.exists()`. Three candidate
+# shapes, and only one satisfies both:
+#
+#   * Make `claude` exit non-zero -> `review.rs:812` bails immediately. But a
+#     mocked provider cannot make a healthy CLI exit non-zero without faking
+#     transport errors, which would test the mock rather than the review flow.
+#   * Write a MALFORMED report -> the schema gate rejects it, but the file now
+#     exists and `!report_file.exists()` fails.
+#   * Write NOTHING and answer in prose -> `claude` exits 0, the schema gate
+#     finds no file, nudges, and finally bails with an infrastructure failure
+#     (`review.rs:840-848`). Non-zero exit, no report file. This is that shape.
+#
+# The gate allows an initial attempt plus `REVIEWER_NUDGE_BUDGET` (3) retries —
+# "Initial check + REVIEWER_NUDGE_BUDGET retries = 1 + 3 = 4 attempts max"
+# (`review.rs:7648`). Each retry RELAUNCHES the reviewer with the original
+# prompt plus a `System Error` follow-up, so this role must answer four separate
+# conversations. A role whose turns run out answers empty, which would still
+# fail the run but for a reason this test did not choose — hence all four are
+# scripted explicitly.
+
+name: review-recording-cleanup-reviewer-failure
+description: A security reviewer that never writes its report, exhausting the schema-gate nudge budget
+
+server:
+  mode: mock
+  roles:
+    # Matches the initial prompt AND all three nudge relaunches: the nudge is
+    # appended to the original prompt body
+    # (`LocalReviewerGateDriver`, `crates/ah-cli/src/review.rs:7674`), so both
+    # anchors are still present on every attempt.
+    security_reviewer:
+      promptContains:
+        - 'TOPIC: SECURITY REVIEW (blocking by default)'
+        - '# REVIEW INVOCATION CONTEXT'
+
+timeline:
+  # Attempt 1 — the initial launch.
+  - role: security_reviewer
+    userInputs:
+      - relativeTime: 0
+        input: 'TOPIC: SECURITY REVIEW (blocking by default)'
+  - role: security_reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'I was unable to complete the security review.'
+
+  # Attempts 2-4 — the three schema-gate nudges.
+  - role: security_reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'I was unable to complete the security review.'
+  - role: security_reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'I was unable to complete the security review.'
+  - role: security_reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'I was unable to complete the security review.'

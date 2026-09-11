@@ -7,7 +7,7 @@
 //! multi-tenant system. All operations require admin role authentication.
 
 use crate::{
-    audit::record_admin_audit_event,
+    audit::record_admin_audit_event_on,
     auth::AdminActor,
     models::{
         CreateTenantRequest, ErrorResponse, PaginationQuery, TenantListResponse, TenantResponse,
@@ -15,10 +15,17 @@ use crate::{
     },
 };
 use ah_local_db::{
-    Database, TenantId,
-    db_time::{backend_is_postgres, conn_is_postgres},
-    dialect::{portable, portable_conn},
+    Database, DatabaseBackend, TenantId, TenantTransactionContext, db_time::conn_is_postgres,
+    dialect::portable_conn,
 };
+use ah_platform_api::{
+    schema::PgNames,
+    security::{
+        OrgContextSigner, assert_connected_principal_safe_in, assert_hosted_db_safe_in,
+        verify_org_context_signer,
+    },
+};
+use async_trait::async_trait;
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -42,23 +49,107 @@ pub struct AdminApiState {
     request_scoped: bool,
 }
 
+#[derive(Debug)]
+struct PlatformTenantTransactionContext {
+    signer: OrgContextSigner,
+}
+
+#[async_trait]
+impl TenantTransactionContext for PlatformTenantTransactionContext {
+    async fn establish(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        org_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        ah_platform_api::security::set_org_context(tx, &self.signer, org_id).await
+    }
+}
+
 impl AdminApiState {
-    /// Create a new AdminApiState.
-    pub fn new(db: Database) -> Self {
-        Self {
+    /// Construct explicit local compatibility state.
+    ///
+    /// This path intentionally supports SQLite only. PostgreSQL serving must
+    /// use [`Self::for_database`] so a caller cannot accidentally turn an
+    /// owner or migration pool into unrestricted request state.
+    pub fn new(db: Database) -> Result<Self, AdminApiError> {
+        if db.backend() != DatabaseBackend::Sqlite {
+            return Err(AdminApiError::Configuration(
+                "local Admin API compatibility state requires a SQLite database; PostgreSQL must use the validated production constructor"
+                    .to_string(),
+            ));
+        }
+        Ok(Self {
             db,
             request_scoped: false,
-        }
+        })
     }
 
-    /// Construct production request state. Tenant-owned product relations must
-    /// use [`Self::begin_tenant_operation`] so PostgreSQL fails closed unless
-    /// the caller injected the platform org-context signer into `db`.
-    pub fn for_database(db: Database) -> Self {
-        Self {
-            db,
-            request_scoped: true,
+    /// Construct production request state from an explicit platform signer.
+    ///
+    /// The signer is a required typed argument rather than optional state
+    /// inferred from the environment or previously attached to `db`. This
+    /// constructor owns attaching it to the request-role pool; every tenant
+    /// operation therefore reaches PostgreSQL through the same authenticated
+    /// transaction path. SQLite callers must use [`Self::new`] explicitly.
+    pub async fn for_database(
+        db: Database,
+        signer: OrgContextSigner,
+        names: PgNames,
+    ) -> Result<Self, AdminApiError> {
+        if db.backend() != DatabaseBackend::Postgres {
+            return Err(AdminApiError::Configuration(
+                "hosted Admin API state requires a PostgreSQL request-role database".to_string(),
+            ));
         }
+
+        // A PostgreSQL URL is not, by itself, request authority. Reuse the
+        // platform's canonical connected-principal assertion so an owner,
+        // migrator, SET ROLE surrogate, cross-plane role, or privileged login
+        // is rejected before a router can retain the pool.
+        let principal = assert_connected_principal_safe_in(db.pool(), &names, &names.request)
+            .await
+            .map_err(|error| {
+                AdminApiError::Configuration(format!(
+                    "could not validate hosted Admin API database principal: {error}"
+                ))
+            })?;
+        if !principal.is_safe() {
+            return Err(AdminApiError::Configuration(principal.describe()));
+        }
+
+        // Validate the complete prepared RLS/security posture independently
+        // of the migration that was expected to create it. This is read-only
+        // and catches drift such as a disabled policy or an unsafe owner.
+        let catalog = assert_hosted_db_safe_in(db.pool(), &names).await.map_err(|error| {
+            AdminApiError::Configuration(format!(
+                "could not validate hosted Admin API security catalog: {error}"
+            ))
+        })?;
+        if !catalog.is_safe() {
+            return Err(AdminApiError::Configuration(catalog.describe()));
+        }
+
+        match verify_org_context_signer(db.pool(), &signer).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(AdminApiError::Configuration(
+                    "organization-context signer does not match the prepared database verifier"
+                        .to_string(),
+                ));
+            }
+            Err(error) => {
+                return Err(AdminApiError::Configuration(format!(
+                    "could not verify hosted Admin API organization-context signer: {error}"
+                )));
+            }
+        }
+
+        Ok(Self {
+            db: db.with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext {
+                signer,
+            })),
+            request_scoped: true,
+        })
     }
 
     pub(crate) async fn begin_tenant_operation(
@@ -72,28 +163,28 @@ impl AdminApiState {
         }
     }
 
-    /// Adapt shared admin/portal SQL to the active `sqlx::Any` backend.
+    /// Open an operation that is allowed to span organizations.
     ///
-    /// Every production query in this crate goes through this method: AnyPool
-    /// forwards placeholders verbatim, while SQLite requires `?` and
-    /// PostgreSQL requires `$n`. The explicit typed placeholder markers cover
-    /// PostgreSQL's native UUID/JSONB/TIMESTAMPTZ columns while remaining plain
-    /// SQLite bind placeholders on the local schema.
-    pub(crate) async fn portable_sql(&self, sql: &str) -> Result<String, sqlx::Error> {
-        let sql = if sql.contains("@UUID@")
-            || sql.contains("@JSON@")
-            || sql.contains("@TIMESTAMP@")
-            || sql.contains("@BIGINT@")
-        {
-            let postgres = backend_is_postgres(self.db.pool()).await?;
-            sql.replace("@UUID@", if postgres { "?::uuid" } else { "?" })
-                .replace("@JSON@", if postgres { "?::jsonb" } else { "?" })
-                .replace("@TIMESTAMP@", if postgres { "?::timestamptz" } else { "?" })
-                .replace("@BIGINT@", if postgres { "?::bigint" } else { "?" })
-        } else {
-            sql.to_string()
-        };
-        portable(self.db.pool(), &sql).await
+    /// The hosted binary deliberately carries only the request-role database.
+    /// Cross-org reads require a separately provisioned, typed maintenance/JIT
+    /// authority, and creating an organization requires a separately reviewed
+    /// global write path. Until either is wired, hosted global operations fail
+    /// closed instead of falling back to the request or migration identity.
+    pub(crate) async fn begin_global_operation(
+        &self,
+        operation: &'static str,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Any>, AdminApiError> {
+        if self.request_scoped {
+            return Err(AdminApiError::Unavailable(format!(
+                "hosted {operation} requires a separately authorized global admin path"
+            )));
+        }
+        Ok(self.db.pool().begin().await?)
+    }
+
+    /// Whether this state is the explicit local/SQLite compatibility path.
+    pub(crate) fn is_local_compatibility(&self) -> bool {
+        !self.request_scoped
     }
 
     /// Adapt SQL on the same caller-owned tenant transaction that will execute
@@ -115,6 +206,19 @@ impl AdminApiState {
         };
         portable_conn(conn, &sql)
     }
+}
+
+/// Check one organization on the caller-owned organization transaction.
+pub(crate) async fn org_exists_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+) -> Result<bool, AdminApiError> {
+    let sql = state.portable_sql_conn(
+        conn,
+        "SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?",
+    );
+    Ok(sqlx::query(&sql).bind(org_id).fetch_optional(conn).await?.is_some())
 }
 
 // =============================================================================
@@ -164,10 +268,11 @@ pub async fn list_tenants(
     // The limit and offset values are validated by the Validate trait before reaching here.
     let limit_with_extra = (pagination.limit + 1) as i64;
     let offset_val = offset as i64;
+    let mut tx = state.begin_global_operation("tenant listing").await?;
 
-    let sql = state
-        .portable_sql(
-            "SELECT CAST(id AS TEXT) AS id, name, slug, status,
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT CAST(id AS TEXT) AS id, name, slug, status,
                     CAST(settings AS TEXT) AS settings,
                     CAST(created_at AS TEXT) AS created_at,
                     CAST(updated_at AS TEXT) AS updated_at
@@ -175,12 +280,11 @@ pub async fn list_tenants(
          WHERE status != 'deleted'
          ORDER BY created_at DESC
          LIMIT ? OFFSET ?",
-        )
-        .await?;
+    );
     let rows = sqlx::query(&sql)
         .bind(limit_with_extra)
         .bind(offset_val)
-        .fetch_all(state.db.pool())
+        .fetch_all(tx.as_mut())
         .await?;
 
     // Check if there are more results
@@ -207,10 +311,11 @@ pub async fn list_tenants(
         .collect();
 
     // Get total count
-    let sql = state
-        .portable_sql("SELECT COUNT(*) as count FROM orgs WHERE status != 'deleted'")
-        .await?;
-    let total_row = sqlx::query(&sql).fetch_one(state.db.pool()).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT COUNT(*) as count FROM orgs WHERE status != 'deleted'",
+    );
+    let total_row = sqlx::query(&sql).fetch_one(tx.as_mut()).await?;
     let total: i64 = total_row.get("count");
 
     let next_cursor = if has_more {
@@ -219,11 +324,13 @@ pub async fn list_tenants(
         None
     };
 
-    Ok(Json(TenantListResponse {
+    let response = TenantListResponse {
         tenants,
         total: total as u64,
         next_cursor,
-    }))
+    };
+    tx.commit().await?;
+    Ok(Json(response))
 }
 
 /// Get a specific tenant by ID.
@@ -253,16 +360,16 @@ pub async fn get_tenant(
 
     info!("Getting tenant: {}", id);
 
-    let sql = state
-        .portable_sql(
-            "SELECT CAST(id AS TEXT) AS id, name, slug, status,
+    let mut tx = state.begin_tenant_operation(&id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT CAST(id AS TEXT) AS id, name, slug, status,
                     CAST(settings AS TEXT) AS settings,
                     CAST(created_at AS TEXT) AS created_at,
                     CAST(updated_at AS TEXT) AS updated_at
          FROM orgs WHERE CAST(id AS TEXT) = ?",
-        )
-        .await?;
-    let row = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
+    );
+    let row = sqlx::query(&sql).bind(&id).fetch_optional(tx.as_mut()).await?;
 
     let row = row.ok_or(AdminApiError::NotFound(format!("Tenant {} not found", id)))?;
 
@@ -281,6 +388,7 @@ pub async fn get_tenant(
         updated_at: row.get("updated_at"),
     };
 
+    tx.commit().await?;
     Ok(Json(tenant))
 }
 
@@ -319,11 +427,14 @@ pub async fn create_tenant(
         request.name, request.slug
     );
 
+    let mut tx = state.begin_global_operation("tenant creation").await?;
+
     // Check if slug already exists
-    let sql = state
-        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE slug = ?")
-        .await?;
-    let existing = sqlx::query(&sql).bind(&request.slug).fetch_optional(state.db.pool()).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT CAST(id AS TEXT) AS id FROM orgs WHERE slug = ?",
+    );
+    let existing = sqlx::query(&sql).bind(&request.slug).fetch_optional(tx.as_mut()).await?;
 
     if existing.is_some() {
         return Err(AdminApiError::Conflict(format!(
@@ -339,12 +450,11 @@ pub async fn create_tenant(
     let settings_json = request.settings.as_ref().map(serde_json::to_string).transpose()?;
 
     // Insert tenant
-    let sql = state
-        .portable_sql(
-            "INSERT INTO orgs (id, name, slug, status, settings, created_at, updated_at)
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "INSERT INTO orgs (id, name, slug, status, settings, created_at, updated_at)
          VALUES (@UUID@, ?, ?, 'active', @JSON@, @TIMESTAMP@, @TIMESTAMP@)",
-        )
-        .await?;
+    );
     sqlx::query(&sql)
         .bind(&org_id)
         .bind(&request.name)
@@ -352,13 +462,14 @@ pub async fn create_tenant(
         .bind(&settings_json)
         .bind(&now)
         .bind(&now)
-        .execute(state.db.pool())
+        .execute(tx.as_mut())
         .await?;
 
     info!("Created tenant {} ({})", org_id, request.slug);
 
-    record_admin_audit_event(
+    record_admin_audit_event_on(
         &state,
+        tx.as_mut(),
         &org_id,
         &actor,
         "create_tenant",
@@ -366,6 +477,7 @@ pub async fn create_tenant(
         serde_json::json!({}),
     )
     .await?;
+    tx.commit().await?;
 
     // Return created tenant
     let tenant = TenantResponse {
@@ -419,11 +531,14 @@ pub async fn update_tenant(
 
     info!("Updating tenant: {}", id);
 
+    let mut tx = state.begin_tenant_operation(&id).await?;
+
     // Check if tenant exists
-    let sql = state
-        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?")
-        .await?;
-    let existing = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?",
+    );
+    let existing = sqlx::query(&sql).bind(&id).fetch_optional(tx.as_mut()).await?;
 
     if existing.is_none() {
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
@@ -464,7 +579,7 @@ pub async fn update_tenant(
         "UPDATE orgs SET {} WHERE CAST(id AS TEXT) = ?",
         updates.join(", ")
     );
-    let update_query = state.portable_sql(&update_query).await?;
+    let update_query = state.portable_sql_conn(tx.as_mut(), &update_query);
 
     let mut query = sqlx::query(&update_query);
     for param in &query_params {
@@ -472,12 +587,13 @@ pub async fn update_tenant(
     }
     query = query.bind(&id);
 
-    query.execute(state.db.pool()).await?;
+    query.execute(tx.as_mut()).await?;
 
     info!("Updated tenant {}", id);
 
-    record_admin_audit_event(
+    record_admin_audit_event_on(
         &state,
+        tx.as_mut(),
         &id,
         &actor,
         "update_tenant",
@@ -487,16 +603,15 @@ pub async fn update_tenant(
     .await?;
 
     // Fetch and return updated tenant
-    let sql = state
-        .portable_sql(
-            "SELECT CAST(id AS TEXT) AS id, name, slug, status,
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT CAST(id AS TEXT) AS id, name, slug, status,
                     CAST(settings AS TEXT) AS settings,
                     CAST(created_at AS TEXT) AS created_at,
                     CAST(updated_at AS TEXT) AS updated_at
          FROM orgs WHERE CAST(id AS TEXT) = ?",
-        )
-        .await?;
-    let row = sqlx::query(&sql).bind(&id).fetch_one(state.db.pool()).await?;
+    );
+    let row = sqlx::query(&sql).bind(&id).fetch_one(tx.as_mut()).await?;
 
     let status_str: String = row.get("status");
     let tenant = TenantResponse {
@@ -513,6 +628,7 @@ pub async fn update_tenant(
         updated_at: row.get("updated_at"),
     };
 
+    tx.commit().await?;
     Ok(Json(tenant))
 }
 
@@ -549,11 +665,14 @@ pub async fn delete_tenant(
 
     info!("Soft-deleting tenant: {}", id);
 
+    let mut tx = state.begin_tenant_operation(&id).await?;
+
     // Check if tenant exists
-    let sql = state
-        .portable_sql("SELECT CAST(id AS TEXT) AS id, status FROM orgs WHERE CAST(id AS TEXT) = ?")
-        .await?;
-    let existing = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT CAST(id AS TEXT) AS id, status FROM orgs WHERE CAST(id AS TEXT) = ?",
+    );
+    let existing = sqlx::query(&sql).bind(&id).fetch_optional(tx.as_mut()).await?;
 
     let row = existing.ok_or(AdminApiError::NotFound(format!("Tenant {} not found", id)))?;
 
@@ -567,18 +686,18 @@ pub async fn delete_tenant(
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     // Soft delete by updating status
-    let sql = state
-        .portable_sql(
-            "UPDATE orgs SET status = 'deleted', updated_at = @TIMESTAMP@ \
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "UPDATE orgs SET status = 'deleted', updated_at = @TIMESTAMP@ \
              WHERE CAST(id AS TEXT) = ?",
-        )
-        .await?;
-    sqlx::query(&sql).bind(&now).bind(&id).execute(state.db.pool()).await?;
+    );
+    sqlx::query(&sql).bind(&now).bind(&id).execute(tx.as_mut()).await?;
 
     info!("Soft-deleted tenant {}", id);
 
-    record_admin_audit_event(
+    record_admin_audit_event_on(
         &state,
+        tx.as_mut(),
         &id,
         &actor,
         "delete_tenant",
@@ -586,6 +705,7 @@ pub async fn delete_tenant(
         serde_json::json!({}),
     )
     .await?;
+    tx.commit().await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -606,6 +726,12 @@ pub enum AdminApiError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Service unavailable: {0}")]
+    Unavailable(String),
+
+    #[error("Configuration error: {0}")]
+    Configuration(String),
+
     #[error("Database error: {0}")]
     Database(#[from] ah_local_db::Error),
 
@@ -625,6 +751,19 @@ impl IntoResponse for AdminApiError {
             AdminApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
             AdminApiError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
             AdminApiError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
+            AdminApiError::Unavailable(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "operation_unavailable",
+                msg,
+            ),
+            AdminApiError::Configuration(msg) => {
+                error!("Admin API configuration error: {}", msg);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "configuration_error",
+                    "Internal server error".to_string(),
+                )
+            }
             AdminApiError::Validation(err) => (
                 StatusCode::BAD_REQUEST,
                 "validation_error",

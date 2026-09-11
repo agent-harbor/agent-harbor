@@ -147,7 +147,7 @@ pub struct ApiDoc;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let db = Database::open_in_memory().await?;
-/// let state = Arc::new(AdminApiState::new(db));
+/// let state = Arc::new(AdminApiState::new(db)?);
 /// let auth = AdminAuthConfig::new(["test-admin-token"])?;
 /// let router = create_admin_router_with_auth(state, auth);
 /// # Ok(())
@@ -205,7 +205,7 @@ mod tests {
     async fn test_create_router() {
         // Test that the router can be created without panicking
         let db = Database::open_in_memory().await.unwrap();
-        let state = Arc::new(AdminApiState::new(db));
+        let state = Arc::new(AdminApiState::new(db).expect("SQLite local Admin API state"));
         let auth_config = AdminAuthConfig::new(["test-admin-token"]).unwrap();
         let _router = create_admin_router_with_auth(state, auth_config);
     }

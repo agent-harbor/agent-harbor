@@ -120,7 +120,13 @@ describe('spawned-session completion', () => {
         { type: 'status', status: 'completed' },
       ];
       await waitForSession('session-1');
-      expect(readCount).toBe(0);
+      // The final turn is still not the boundary -- the wait runs on past it to
+      // the terminal status frame. That frame is no longer the boundary either:
+      // `durableTerminalStatus` confirms it against the session ROW, because an
+      // agent-sourced terminal frame is broadcast without the row being written.
+      // The row here already says `completed`, so exactly one read settles it
+      // and the poll loop never runs a second time.
+      expect(readCount).toBe(1);
       expect(trace.some(entry => entry.includes('turn_complete'))).toBe(true);
       expect(trace.some(entry => entry.includes('status'))).toBe(true);
     });

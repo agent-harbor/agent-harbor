@@ -505,7 +505,13 @@ ah_starting_point_materialize_vcs_baseline() {
   ah_starting_point_apply_submodule_bundles
   ah_starting_point_reset_submodules_to_gitlinks
   git submodule foreach --recursive 'git reset --hard && git clean -fdx' 2>&1 | tail -10 || true
-  git clean -fdx -e target/ -e node_modules/ -e .direnv/ -e .ah-layer3-dependencies-primed 2>&1 | tail -3 || true
+  git clean -fdx \
+    -e target/ \
+    -e node_modules/ \
+    -e .direnv/ \
+    -e .ah-layer3-dependencies-primed \
+    -e .ah-layer3-checkout-materialized \
+    2>&1 | tail -3 || true
   ah_starting_point_force_refresh_tracked_checkouts
 }
 

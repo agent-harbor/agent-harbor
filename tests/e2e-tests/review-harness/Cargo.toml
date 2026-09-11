@@ -37,6 +37,11 @@ serde_json = { workspace = true }
 ah-credentials = { workspace = true }
 anyhow = { workspace = true }
 ci-skip-tracker = { workspace = true }
+# The mocked-LLM-provider harness (`LlmProxy`, `read_request_log`,
+# `unavailable_for`). Reused rather than re-derived: see the module docs on
+# `review_recording_cleanup.rs` for why this suite mocks the PROVIDER and not
+# the agent.
+loop-modes-e2e = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

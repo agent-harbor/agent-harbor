@@ -10,12 +10,12 @@ on:
   # Run on PRs that target `main`:
   pull_request:
     branches:
-      - main
+      - dev
 
   # Run on pushes to main and headless-gui-tests branch
   push:
     branches:
-      - main
+      - dev
       - headless-gui-tests
 
   # Run the pipeline for each PR part of merge queues as well

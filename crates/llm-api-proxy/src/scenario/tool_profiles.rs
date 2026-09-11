@@ -1630,6 +1630,18 @@ if not path.exists():
         // in `reconcile_tool_name` picks the one the agent actually declared.
         codex_tools.insert("shell_command".to_string());
         codex_tools.insert("send_input".to_string());
+        // codex 0.144+ moved the shell/file tools behind a JavaScript host tool
+        // named `exec` and added the turn-control tools alongside it. These are
+        // the names such a build declares on the wire; the nested tools it
+        // advertises inside `exec` are recognised via `NestedToolDeclaration`.
+        codex_tools.insert("exec".to_string());
+        codex_tools.insert("wait".to_string());
+        codex_tools.insert("sleep".to_string());
+        codex_tools.insert("request_user_input".to_string());
+        codex_tools.insert("request_user_input_async".to_string());
+        codex_tools.insert("followup_task".to_string());
+        codex_tools.insert("list_agents".to_string());
+        codex_tools.insert("send_message".to_string());
         codex_tools.insert("spawn_agent".to_string());
         codex_tools.insert("wait_agent".to_string());
         codex_tools.insert("interrupt_agent".to_string());
@@ -3386,6 +3398,44 @@ if not path.exists():
 pub struct DeclaredTools {
     names: std::collections::HashSet<String>,
     argument_names: HashMap<String, std::collections::HashSet<String>>,
+    /// Tools advertised *inside* a `type: "custom"` host tool, keyed by the
+    /// nested tool's name. See [`NestedToolDeclaration`].
+    nested_tools: HashMap<String, NestedToolDeclaration>,
+}
+
+/// A tool the agent advertised *inside* a `type: "custom"` host tool rather
+/// than as a structured entry of its own.
+///
+/// Codex 0.144 moved its shell and file tools behind a JavaScript-orchestration
+/// host tool named `exec`: the wire `tools` array declares only
+/// `{"type": "custom", "name": "exec", …}`, and the tools that used to be
+/// callable directly (`exec_command`, `apply_patch`, `write_stdin`, `view_image`,
+/// …) are reachable only from JavaScript passed as that host tool's freeform
+/// input — "All nested tools are available on the global `tools` object, for
+/// example `await tools.exec_command(...)`", as its own description puts it.
+///
+/// Those nested tools ARE declared: codex spells each one out in the host
+/// tool's description as a ``### `name` `` section carrying a TypeScript
+/// `declare const tools: { name(args: { … }): … };` block, which names every
+/// argument and its type. The declaration is prose only because the Responses
+/// `tools` schema has no structured slot for a tool nested inside a tool.
+///
+/// Parsing those blocks is what keeps declared-tool reconciliation honest
+/// across the rolling codex window (see the "Rolling-window policy" section of
+/// `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`): codex
+/// 0.137–0.143 declare `exec_command` flat, 0.144+ declare it nested, and the
+/// proxy has to emit whichever shape the connected build actually advertised
+/// rather than switching on a version number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NestedToolDeclaration {
+    /// Name of the `type: "custom"` tool this nested tool is reached through.
+    pub host: String,
+    /// Argument names the nested tool's TypeScript declaration lists. Empty
+    /// when it takes no arguments, or when `freeform` is set.
+    pub argument_names: std::collections::HashSet<String>,
+    /// Whether the nested tool takes one raw string
+    /// (`apply_patch(input: string)`) instead of an object literal.
+    pub freeform: bool,
 }
 
 impl DeclaredTools {
@@ -3398,6 +3448,7 @@ impl DeclaredTools {
         Self {
             names: names.into_iter().map(Into::into).collect(),
             argument_names: HashMap::new(),
+            nested_tools: HashMap::new(),
         }
     }
 
@@ -3410,20 +3461,30 @@ impl DeclaredTools {
     /// - Codex 0.144+ Responses WebSocket: tools nested under a developer
     ///   `additional_tools` input item, and further nested inside `namespace`
     ///   entries (e.g. `functions.exec.shell_command`).
+    /// - Codex 0.144+ `type: "custom"` JavaScript hosts: tools advertised in a
+    ///   host tool's description rather than as entries of their own (see
+    ///   [`NestedToolDeclaration`]).
     ///
     /// Returns an empty set (a no-op for reconciliation) when no tools are
     /// present, so callers can always thread the result through unconditionally.
     pub fn from_request_payload(payload: &serde_json::Value) -> Self {
         let mut names = std::collections::HashSet::new();
         let mut argument_names = HashMap::new();
+        let mut nested_tools = HashMap::new();
         if let Some(tools) = super::declared_tool_definitions(payload) {
             for entry in tools {
-                Self::collect_tool_entry(entry, &mut names, &mut argument_names);
+                Self::collect_tool_entry(
+                    entry,
+                    &mut names,
+                    &mut argument_names,
+                    &mut nested_tools,
+                );
             }
         }
         Self {
             names,
             argument_names,
+            nested_tools,
         }
     }
 
@@ -3440,11 +3501,12 @@ impl DeclaredTools {
         entry: &serde_json::Value,
         names: &mut std::collections::HashSet<String>,
         argument_names: &mut HashMap<String, std::collections::HashSet<String>>,
+        nested_tools: &mut HashMap<String, NestedToolDeclaration>,
     ) {
         if entry.get("type").and_then(|v| v.as_str()) == Some("namespace") {
             if let Some(children) = entry.get("tools").and_then(|v| v.as_array()) {
                 for child in children {
-                    Self::collect_tool_entry(child, names, argument_names);
+                    Self::collect_tool_entry(child, names, argument_names, nested_tools);
                 }
             }
             return;
@@ -3452,12 +3514,125 @@ impl DeclaredTools {
 
         if let Some(name) = Self::tool_entry_name(entry) {
             let name = name.to_string();
+
+            // A `type: "custom"` tool may be a JavaScript host that advertises
+            // further tools in its description. Record those too: they are the
+            // only declaration the agent makes of capabilities that used to be
+            // flat tools, so reconciliation has to be able to see them.
+            if entry.get("type").and_then(|v| v.as_str()) == Some("custom") {
+                if let Some(description) = entry.get("description").and_then(|v| v.as_str()) {
+                    for (nested, declaration) in
+                        Self::parse_nested_tool_declarations(&name, description)
+                    {
+                        // First host to advertise a name wins, so a later host
+                        // cannot silently re-point an established capability.
+                        nested_tools.entry(nested).or_insert(declaration);
+                    }
+                }
+            }
+
             let arguments = Self::tool_entry_argument_names(entry);
             if !arguments.is_empty() {
                 argument_names.insert(name.clone(), arguments);
             }
             names.insert(name);
         }
+    }
+
+    /// Marker that opens a nested tool's TypeScript declaration inside a
+    /// JavaScript host tool's description.
+    ///
+    /// Codex emits one of these per nested tool, inside a fenced TypeScript
+    /// block. The layout is significant — see
+    /// [`Self::parse_nested_argument_names`]:
+    ///
+    /// ```text
+    /// declare const tools: { exec_command(args: {
+    ///   // Shell command to execute.
+    ///   cmd: string;
+    /// }): Promise<{ ... }>; };
+    /// ```
+    const NESTED_TOOL_DECL_MARKER: &str = "declare const tools: {";
+
+    /// Parse the nested tool declarations out of a JavaScript host tool's
+    /// description. See [`NestedToolDeclaration`] for why they live there.
+    ///
+    /// Deliberately tolerant: an unrecognised or reshaped block is skipped
+    /// rather than guessed at, which degrades to today's flat-only behaviour
+    /// instead of emitting a call the agent cannot route.
+    fn parse_nested_tool_declarations(
+        host: &str,
+        description: &str,
+    ) -> Vec<(String, NestedToolDeclaration)> {
+        let mut declarations = Vec::new();
+        for block in description.split(Self::NESTED_TOOL_DECL_MARKER).skip(1) {
+            let block = block.trim_start();
+            // The tool name runs up to the opening paren of its parameter list.
+            let Some(paren) = block.find('(') else {
+                continue;
+            };
+            let name = block[..paren].trim();
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+
+            // "Nested tool methods take either a string or an object as their
+            // input argument" — `apply_patch(input: string)` is the former,
+            // `exec_command(args: { … })` the latter.
+            let parameters = &block[paren + 1..];
+            let Some(colon) = parameters.find(':') else {
+                continue;
+            };
+            let parameter_type = parameters[colon + 1..].trim_start();
+            let freeform = !parameter_type.starts_with('{');
+            let argument_names = if freeform {
+                std::collections::HashSet::new()
+            } else {
+                Self::parse_nested_argument_names(parameter_type)
+            };
+
+            declarations.push((
+                name.to_string(),
+                NestedToolDeclaration {
+                    host: host.to_string(),
+                    argument_names,
+                    freeform,
+                },
+            ));
+        }
+        declarations
+    }
+
+    /// Argument names of a nested tool's object parameter type.
+    ///
+    /// The declaration is pretty-printed with one property per line at a fixed
+    /// two-space indent, and the object literal is closed by a `}` in column
+    /// zero (`}): Promise<…>; };`). Nested object and union types are indented
+    /// deeper, so the exact-indent check keeps only the tool's own top-level
+    /// arguments and never descends into a property's own shape.
+    fn parse_nested_argument_names(object_type: &str) -> std::collections::HashSet<String> {
+        let mut names = std::collections::HashSet::new();
+        for line in object_type.lines().skip(1) {
+            if line.starts_with('}') {
+                break;
+            }
+            let Some(property) = line.strip_prefix("  ") else {
+                continue;
+            };
+            // Deeper indentation is a nested type; `//` is a doc comment.
+            if property.starts_with(' ') || property.starts_with("//") {
+                continue;
+            }
+            let Some(colon) = property.find(':') else {
+                continue;
+            };
+            // `token_budget?: number` — the `?` marks the argument optional.
+            let name = property[..colon].trim_end().trim_end_matches('?');
+            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                names.insert(name.to_string());
+            }
+        }
+        names
     }
     /// Extract the declared name of a single tool entry.
     ///
@@ -3502,6 +3677,24 @@ impl DeclaredTools {
     /// Whether the agent declared a tool with exactly this name.
     pub fn contains(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+
+    /// Every tool name the agent declared as a callable entry of its own.
+    ///
+    /// Namespace wrappers are already flattened away, so this is the set that
+    /// incoming-request validation should be judged against.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(String::as_str)
+    }
+
+    /// How `name` is reached when the agent advertised it inside a
+    /// `type: "custom"` JavaScript host tool instead of as a tool of its own.
+    ///
+    /// Returns `None` for a tool the agent declared flat (or did not declare at
+    /// all), which is what keeps the flat path in charge on the codex builds
+    /// that still offer it.
+    pub fn nested_tool(&self, name: &str) -> Option<&NestedToolDeclaration> {
+        self.nested_tools.get(name)
     }
 
     fn declared_argument_names(
@@ -3673,6 +3866,165 @@ impl ToolProfiles {
         }
     }
 
+    /// Redirect a mapped call onto the `type: "custom"` JavaScript host tool
+    /// the agent advertised it inside, rewriting the arguments into the host's
+    /// freeform JavaScript input.
+    ///
+    /// Codex 0.144 stopped declaring `exec_command` / `apply_patch` /
+    /// `write_stdin` as callable tools and made them reachable only from the
+    /// JavaScript body of a custom tool named `exec` (see
+    /// [`NestedToolDeclaration`]). Flat-name reconciliation cannot repair that
+    /// on its own: no member of the shell alias group is declared any more, so
+    /// [`Self::reconcile_tool_name`] falls through to its "profile is stale"
+    /// branch and emits the static name unchanged.
+    ///
+    /// What that costs is worth spelling out, because it is why this is not a
+    /// cosmetic mismatch. Codex 0.153.4's tool router answers the undeclared
+    /// call with `error=unsupported call: shell_command` — and then *reports
+    /// the turn as successful anyway*, emitting the scripted "Created test.txt
+    /// successfully." agent message while having written nothing. The failure
+    /// therefore surfaces at whatever later step reads the file, arbitrarily
+    /// far from the tool call that never ran.
+    ///
+    /// Returns `false` — leaving flat reconciliation in charge — whenever the
+    /// agent declared nothing at all (a unit test, or a request with no tools),
+    /// declared this capability flat under any of its alias spellings (codex
+    /// ≤ 0.143 and every other agent family), or advertised no nested tool for
+    /// it. That is what satisfies the rolling-window rule in
+    /// `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`: both
+    /// shapes stay supported, and which one is emitted is decided purely by
+    /// what the connected build declared.
+    fn redirect_call_to_nested_host(
+        call: &mut super::ToolCall,
+        declared: &DeclaredTools,
+    ) -> bool {
+        if declared.is_empty() {
+            return false;
+        }
+
+        // Every spelling of this capability: the mapped name first, then its
+        // aliases. A flat declaration of ANY of them means the build still
+        // routes a direct call, and flat reconciliation is the right answer.
+        let aliases = Self::alias_group_for(&call.name).unwrap_or(&[]);
+        // Owned, because the candidate may be borrowed from `call.name` and the
+        // rewrite below needs `call` mutably.
+        let mut nested_match: Option<(String, &NestedToolDeclaration)> = None;
+        for candidate in std::iter::once(call.name.as_str())
+            .chain(aliases.iter().copied().filter(|alias| *alias != call.name))
+        {
+            if declared.contains(candidate) {
+                return false;
+            }
+            if nested_match.is_none() {
+                if let Some(declaration) = declared.nested_tool(candidate) {
+                    nested_match = Some((candidate.to_string(), declaration));
+                }
+            }
+        }
+        let Some((nested, declaration)) = nested_match else {
+            return false;
+        };
+
+        // Aliases spell their arguments differently, and it is the NESTED
+        // tool's schema the JavaScript call has to satisfy: the static Codex
+        // profile emits `shell_command`'s `command`, while the nested
+        // `exec_command` declares `cmd`.
+        if let (Some(from_key), Some(to_key)) =
+            (Self::shell_command_arg_key(&call.name), Self::shell_command_arg_key(&nested))
+        {
+            if from_key != to_key {
+                if let Some(value) = call.args.remove(from_key) {
+                    call.args.insert(to_key.to_string(), value);
+                }
+            }
+        }
+
+        // Drop arguments the nested declaration does not list. The JavaScript
+        // bridge hands the object to the same `additionalProperties: false`
+        // deserializer the flat tool used, so one stale key fails the call as a
+        // whole. Only done when the declaration actually parsed some arguments,
+        // so an unrecognised block degrades to passing them all through.
+        if !declaration.argument_names.is_empty() {
+            call.args.retain(|key, _| {
+                let kept = declaration.argument_names.contains(key);
+                if !kept {
+                    tracing::info!(
+                        "tool reconciliation: nested tool '{nested}' does not declare \
+                         argument '{key}'; dropping it",
+                    );
+                }
+                kept
+            });
+        }
+
+        let input = Self::nested_tool_js_input(&nested, declaration, &call.args);
+        tracing::info!(
+            "tool reconciliation: profile tool '{}' is not declared; the agent advertises \
+             '{nested}' inside custom tool '{}', emitting it as JavaScript",
+            call.name,
+            declaration.host,
+        );
+        call.name = declaration.host.clone();
+        call.args = HashMap::from([("input".to_string(), serde_yaml::Value::String(input))]);
+        true
+    }
+
+    /// Build the JavaScript body that invokes `nested` through its custom host
+    /// tool.
+    ///
+    /// The shape comes from the host tool's own description: "All nested tools
+    /// are available on the global `tools` object, for example
+    /// `await tools.exec_command(...)`", and "Nested tool methods take either a
+    /// string or an object as their input argument."
+    ///
+    /// The result is forwarded through the host's `text()` helper so the tool's
+    /// output still reaches the transcript — `text` "Appends a text item.
+    /// Non-string values are stringified with `JSON.stringify(...)` when
+    /// possible" — keeping the recorded session comparable to what the flat
+    /// tool produced on older builds.
+    fn nested_tool_js_input(
+        nested: &str,
+        declaration: &NestedToolDeclaration,
+        args: &HashMap<String, serde_yaml::Value>,
+    ) -> String {
+        let argument = if declaration.freeform {
+            // A freeform nested tool takes the raw text its flat counterpart
+            // carried. JSON string escaping is valid JavaScript escaping.
+            serde_json::to_string(&Self::freeform_argument_text(args))
+                .unwrap_or_else(|_| "\"\"".to_string())
+        } else {
+            // A BTreeMap, not the call's HashMap: this JavaScript is recorded
+            // into session fixtures and asserted on, so key order must be
+            // stable across runs.
+            let ordered: std::collections::BTreeMap<&String, &serde_yaml::Value> =
+                args.iter().collect();
+            serde_json::to_string(&ordered).unwrap_or_else(|_| "{}".to_string())
+        };
+        format!("const result = await tools.{nested}({argument});\ntext(result);\n")
+    }
+
+    /// The single text payload a freeform tool carries.
+    ///
+    /// Mirrors the precedence the Responses `custom_tool_call` serializer uses:
+    /// the conventional key first, then the sole string argument — iterated in
+    /// sorted order so a multi-argument call is at least deterministic.
+    fn freeform_argument_text(args: &HashMap<String, serde_yaml::Value>) -> String {
+        for key in ["patch", "input"] {
+            if let Some(serde_yaml::Value::String(text)) = args.get(key) {
+                return text.clone();
+            }
+        }
+        let ordered: std::collections::BTreeMap<&String, &serde_yaml::Value> =
+            args.iter().collect();
+        ordered
+            .values()
+            .find_map(|value| match value {
+                serde_yaml::Value::String(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
     /// Reconcile a fully-built [`super::ToolCall`] in place against the agent's
     /// declared tool set, rewriting `name` to the declared alias when needed.
     ///
@@ -3685,6 +4037,13 @@ impl ToolProfiles {
     /// schema (which is `additionalProperties: false`, so a stale key name is
     /// rejected with `missing field 'command'`).
     fn reconcile_tool_call(call: &mut super::ToolCall, declared: &DeclaredTools) {
+        // A capability the agent only advertised *inside* a JavaScript host
+        // tool cannot be reached by any flat name, so that redirection has to
+        // be tried before flat-name reconciliation gets to keep a stale one.
+        if Self::redirect_call_to_nested_host(call, declared) {
+            return;
+        }
+
         let reconciled = Self::reconcile_tool_name(&call.name, declared);
         if reconciled != call.name {
             if let (Some(from_key), Some(to_key)) = (
@@ -5498,6 +5857,388 @@ mod tests {
             .expect("runCmd should map for Codex");
 
         assert_eq!(call.name, "exec_command");
+    }
+
+    /// The tool catalog codex 0.153.4 declares, trimmed to the entries that
+    /// matter here but structurally verbatim.
+    ///
+    /// Reproduced from a captured `/v1/responses` request
+    /// (`mock-llm-requests.jsonl`, top-level `tools`): three `type: "namespace"`
+    /// wrappers, no flat shell tool of any spelling, and the real shell/patch
+    /// tools declared only as TypeScript blocks inside the `exec` custom tool's
+    /// description.
+    fn codex_0_153_tool_catalog() -> serde_json::Value {
+        serde_json::json!({
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "tools": [
+                        {
+                            "type": "custom",
+                            "name": "exec",
+                            "description": concat!(
+                                "Run JavaScript code to orchestrate/compose tool calls\n",
+                                "- All nested tools are available on the global `tools` object, ",
+                                "for example `await tools.exec_command(...)`.\n",
+                                "\n### `apply_patch`\n",
+                                "The `apply_patch` tool can be used to edit files. This is a ",
+                                "FREEFORM tool, so do not wrap the patch in JSON.\n",
+                                "\nexec tool declaration:\n```ts\n",
+                                "declare const tools: { apply_patch(input: string): ",
+                                "Promise<unknown>; };\n```\n",
+                                "\n### `exec_command`\n",
+                                "Runs a command in a PTY, returning output or a session ID.\n",
+                                "\nexec tool declaration:\n```ts\n",
+                                "declare const tools: { exec_command(args: {\n",
+                                "  // Shell command to execute.\n",
+                                "  cmd: string;\n",
+                                "  // True runs the shell with -l/-i semantics.\n",
+                                "  login?: boolean;\n",
+                                "  // Working directory for the command.\n",
+                                "  workdir?: string;\n",
+                                "  // Maximum time to wait before returning a session ID.\n",
+                                "  yield_time_ms?: number;\n",
+                                "}): Promise<{\n",
+                                "  // Command output text, possibly truncated.\n",
+                                "  output: string;\n",
+                                "}>; };\n```\n",
+                                "\n### `get_goal`\n",
+                                "Read the active goal.\n",
+                                "\nexec tool declaration:\n```ts\n",
+                                "declare const tools: { get_goal(args: {}): Promise<unknown>; };\n",
+                                "```\n",
+                            ),
+                            "format": {
+                                "type": "grammar",
+                                "syntax": "lark",
+                                "definition": "start: SOURCE\nSOURCE: /[\\s\\S]+/\n"
+                            }
+                        },
+                        { "type": "function", "name": "wait" },
+                        { "type": "function", "name": "request_user_input" }
+                    ]
+                },
+                {
+                    "type": "namespace",
+                    "name": "clock",
+                    "tools": [{ "type": "function", "name": "sleep" }]
+                },
+                {
+                    "type": "namespace",
+                    "name": "collaboration",
+                    "tools": [
+                        { "type": "function", "name": "spawn_agent" },
+                        { "type": "function", "name": "wait_agent" }
+                    ]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn declared_tools_parses_codex_nested_javascript_tool_declarations() {
+        // codex 0.144+ declares its shell and patch tools ONLY as TypeScript
+        // blocks inside the `exec` custom tool's description. Reading just the
+        // structured entries sees `exec` and concludes the shell capability is
+        // gone, which is what made reconciliation fall back to a stale name.
+        let declared = DeclaredTools::from_request_payload(&codex_0_153_tool_catalog());
+
+        // Namespace wrappers are flattened, and their own names are not tools.
+        assert!(declared.contains("exec"));
+        assert!(declared.contains("spawn_agent"));
+        assert!(declared.contains("sleep"));
+        assert!(
+            !declared.contains("functions") && !declared.contains("collaboration"),
+            "namespace wrappers are not callable tools"
+        );
+
+        // The shell tool is genuinely NOT a flat declaration on this build...
+        assert!(
+            !declared.contains("exec_command") && !declared.contains("shell_command"),
+            "codex 0.153 declares no flat shell tool under any spelling"
+        );
+
+        // ...it is declared inside `exec`, with its own argument schema.
+        let nested = declared
+            .nested_tool("exec_command")
+            .expect("exec_command is advertised inside the `exec` custom tool");
+        assert_eq!(nested.host, "exec");
+        assert!(
+            !nested.freeform,
+            "exec_command takes an object, not a raw string"
+        );
+        let mut arguments: Vec<&str> =
+            nested.argument_names.iter().map(String::as_str).collect();
+        arguments.sort_unstable();
+        assert_eq!(arguments, ["cmd", "login", "workdir", "yield_time_ms"]);
+
+        // A freeform nested tool is distinguished from an object one, because
+        // the two need different JavaScript.
+        let patch = declared
+            .nested_tool("apply_patch")
+            .expect("apply_patch is advertised inside the `exec` custom tool");
+        assert!(patch.freeform, "apply_patch(input: string) is freeform");
+        assert!(patch.argument_names.is_empty());
+
+        // An argument-less declaration parses without inventing arguments.
+        let goal = declared.nested_tool("get_goal").expect("get_goal is advertised");
+        assert!(!goal.freeform);
+        assert!(goal.argument_names.is_empty());
+
+        // Return-type properties must not leak in as arguments.
+        assert!(
+            !nested.argument_names.contains("output"),
+            "`output` belongs to exec_command's Promise result, not its arguments"
+        );
+    }
+
+    #[test]
+    fn map_tool_call_for_declared_routes_codex_write_through_nested_exec() {
+        // End-to-end regression for the codex 0.153.4 drift: a `writeFile` step
+        // must reach the shell through the `exec` custom tool's JavaScript,
+        // because a direct `shell_command` call is answered with
+        // `error=unsupported call: shell_command` — after which codex still
+        // reports the turn successful while having written nothing.
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_request_payload(&codex_0_153_tool_catalog());
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg("test.txt"));
+        args.insert("text".to_string(), string_arg("Test content"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Codex,
+                "writeFile",
+                &args,
+                Some("codex-write-test-file"),
+                &declared,
+            )
+            .expect("writeFile should map for Codex");
+
+        assert_eq!(
+            call.name, "exec",
+            "the call must target the declared JavaScript host tool"
+        );
+        assert_eq!(
+            call.args.len(),
+            1,
+            "a freeform custom tool carries exactly one text payload, so the \
+             Responses serializer's choice of it is unambiguous"
+        );
+        let input = match call.args.get("input") {
+            Some(serde_yaml::Value::String(text)) => text.clone(),
+            other => panic!("expected a freeform JavaScript input, got {other:?}"),
+        };
+
+        assert!(
+            input.contains("await tools.exec_command("),
+            "nested tools are invoked off the global `tools` object: {input}"
+        );
+        assert!(
+            !input.contains("shell_command"),
+            "`shell_command` is not routable on this build: {input}"
+        );
+        // The nested declaration names the command argument `cmd`, not the
+        // `command` the static profile builds for `shell_command`.
+        assert!(
+            input.contains("\"cmd\":") && !input.contains("\"command\":"),
+            "the JavaScript object must match exec_command's declared schema: {input}"
+        );
+        assert!(
+            input.contains("\"login\":false"),
+            "declared optional arguments are preserved: {input}"
+        );
+        // The output has to come back to the transcript.
+        assert!(input.contains("text(result)"), "{input}");
+    }
+
+    #[test]
+    fn map_tool_call_for_declared_keeps_flat_codex_shell_when_still_declared() {
+        // The other half of the rolling window (see the "Rolling-window policy"
+        // section of Multi-Version-Agent-Compatibility.milestones.org): codex
+        // 0.137-0.143 declare `exec_command` flat AND ship an `apply_patch`
+        // custom tool. Nothing may be redirected into a JavaScript host on
+        // those builds — the shape is chosen by observation, not by version.
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": [
+                { "type": "function", "name": "exec_command" },
+                { "type": "custom", "name": "apply_patch", "description": "Edit files." },
+                { "type": "function", "name": "write_stdin" }
+            ]
+        }));
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg("test.txt"));
+        args.insert("text".to_string(), string_arg("Test content"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Codex,
+                "writeFile",
+                &args,
+                Some("codex-write-flat"),
+                &declared,
+            )
+            .expect("writeFile should map for Codex");
+
+        assert_eq!(call.name, "exec_command");
+        assert!(
+            call.args.contains_key("cmd") && !call.args.contains_key("command"),
+            "exec_command's schema names the command argument `cmd`"
+        );
+        assert!(
+            !call.args.contains_key("input"),
+            "a flat declaration must not be wrapped in JavaScript: {:?}",
+            call.args
+        );
+    }
+
+    #[test]
+    fn nested_redirect_follows_the_nested_name_and_schema_codex_0_144_1_declares() {
+        // The nested name is NOT stable across the rolling window, which is the
+        // sharpest argument against switching on a version number. Taken from
+        // the recorded archives:
+        //
+        //   codex 0.144.0  ->  exec_command(args: { cmd: string, … })
+        //   codex 0.144.1  ->  shell_command(args: { command: string, … })
+        //   codex 0.153.4  ->  exec_command(args: { cmd: string, … })
+        //
+        // So the emitted JavaScript has to name whichever spelling THIS build
+        // advertised, with that spelling's own argument key.
+        let declared = DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": [{
+                "type": "custom",
+                "name": "exec",
+                "description": concat!(
+                    "Run JavaScript code to orchestrate/compose tool calls\n",
+                    "\n### `shell_command`\n",
+                    "Runs a shell script.\n",
+                    "\nexec tool declaration:\n```ts\n",
+                    "declare const tools: { shell_command(args: {\n",
+                    "  // Shell script to run in the user's default shell.\n",
+                    "  command: string;\n",
+                    "  // True runs with login shell semantics.\n",
+                    "  login?: boolean;\n",
+                    "  // Maximum command runtime. Defaults to 10000 ms.\n",
+                    "  timeout_ms?: number;\n",
+                    "}): Promise<unknown>; };\n```\n",
+                ),
+            }]
+        }));
+
+        let nested = declared
+            .nested_tool("shell_command")
+            .expect("0.144.1 advertises shell_command inside exec");
+        assert_eq!(nested.host, "exec");
+        let mut arguments: Vec<&str> = nested.argument_names.iter().map(String::as_str).collect();
+        arguments.sort_unstable();
+        assert_eq!(arguments, ["command", "login", "timeout_ms"]);
+        assert!(
+            declared.nested_tool("exec_command").is_none(),
+            "this build advertises no exec_command under any host"
+        );
+
+        let profiles = ToolProfiles::new();
+        let mut args = HashMap::new();
+        args.insert("command".to_string(), string_arg("ls -la"));
+        // `workdir` is in 0.153.4's exec_command schema but NOT in 0.144.1's
+        // shell_command schema, so it has to be dropped rather than sent.
+        args.insert("workdir".to_string(), string_arg("/tmp"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Codex,
+                "runCmd",
+                &args,
+                Some("codex-run-0-144-1"),
+                &declared,
+            )
+            .expect("runCmd should map for Codex");
+
+        assert_eq!(call.name, "exec");
+        let input = match call.args.get("input") {
+            Some(serde_yaml::Value::String(text)) => text.clone(),
+            other => panic!("expected a freeform JavaScript input, got {other:?}"),
+        };
+        assert!(
+            input.contains("await tools.shell_command("),
+            "must call the spelling this build advertises: {input}"
+        );
+        assert!(
+            !input.contains("exec_command"),
+            "0.153.4's spelling must not leak onto a 0.144.1 build: {input}"
+        );
+        assert!(
+            input.contains("\"command\":\"ls -la\"") && !input.contains("\"cmd\":"),
+            "shell_command declares `command`, not `cmd`: {input}"
+        );
+        assert!(
+            !input.contains("workdir"),
+            "an argument the nested schema does not declare must be dropped: {input}"
+        );
+    }
+
+    #[test]
+    fn nested_redirect_emits_a_raw_string_for_a_freeform_nested_tool() {
+        // `apply_patch(input: string)` is declared FREEFORM — "do not wrap the
+        // patch in JSON" — so its JavaScript argument is the patch text itself,
+        // not an object literal.
+        let declared = DeclaredTools::from_request_payload(&codex_0_153_tool_catalog());
+
+        let mut call = crate::scenario::ToolCall {
+            id: "codex-patch".to_string(),
+            name: "apply_patch".to_string(),
+            args: HashMap::from([(
+                "patch".to_string(),
+                string_arg("*** Begin Patch\n*** End Patch\n"),
+            )]),
+        };
+        ToolProfiles::reconcile_tool_call(&mut call, &declared);
+
+        assert_eq!(call.name, "exec");
+        let input = match call.args.get("input") {
+            Some(serde_yaml::Value::String(text)) => text.clone(),
+            other => panic!("expected a freeform JavaScript input, got {other:?}"),
+        };
+        assert!(
+            input.contains(r#"await tools.apply_patch("*** Begin Patch\n*** End Patch\n")"#),
+            "the patch text is passed as a JavaScript string literal: {input}"
+        );
+    }
+
+    #[test]
+    fn nested_redirect_is_a_no_op_without_an_observed_request() {
+        // An empty declared set means "no live request observed" — the static
+        // profile must be emitted verbatim, exactly as before.
+        let declared = DeclaredTools::default();
+        let mut call = crate::scenario::ToolCall {
+            id: "codex-static".to_string(),
+            name: "shell_command".to_string(),
+            args: HashMap::from([("command".to_string(), string_arg("ls"))]),
+        };
+        ToolProfiles::reconcile_tool_call(&mut call, &declared);
+
+        assert_eq!(call.name, "shell_command");
+        assert_eq!(call.args.get("command"), Some(&string_arg("ls")));
+    }
+
+    #[test]
+    fn nested_redirect_leaves_declared_flat_tools_alone() {
+        // `spawn_agent` IS declared flat on codex 0.153, so it must be called
+        // directly even though a JavaScript host tool is present.
+        let declared = DeclaredTools::from_request_payload(&codex_0_153_tool_catalog());
+        let mut call = crate::scenario::ToolCall {
+            id: "codex-spawn".to_string(),
+            name: "spawn_agent".to_string(),
+            args: HashMap::from([("message".to_string(), string_arg("go"))]),
+        };
+        ToolProfiles::reconcile_tool_call(&mut call, &declared);
+
+        assert_eq!(call.name, "spawn_agent");
+        assert_eq!(call.args.get("message"), Some(&string_arg("go")));
     }
 
     #[test]

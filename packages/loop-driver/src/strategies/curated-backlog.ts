@@ -378,7 +378,7 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       }
 
       completedIterations++;
-      context.incrementIteration();
+      await context.incrementIteration();
       lastDecision = 'CONTINUE_DEVELOPMENT';
 
       emit({

@@ -15178,7 +15178,19 @@ mod tests {
         .await
         .expect("selected account credentials should be written");
 
-        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        // The tail of this test asserts on the VM starting-point failure, which
+        // is only reachable through a runtime the legacy image resolver
+        // supports. Hard-coding QEMU made the assertion unreachable on macOS
+        // (see `legacy_starting_point_vm_orchestrator`).
+        let Some((vm_orchestrator, vm_guest_os)) = legacy_starting_point_vm_orchestrator() else {
+            ci_skip_tracker::skip_void!(
+                "no VM runtime on this platform supports legacy image-backed \
+                 starting points, so the post-proxy-capture starting-point \
+                 lookup this test asserts on is unreachable here. Runs \
+                 unskipped on Linux (QEMU) and macOS (Tart with a Linux guest)."
+            );
+        };
+        let mut args = vm_orch_test_args("vm", vm_orchestrator, vm_guest_os);
         args.non_interactive = true;
         args.llm_api_proxy_url = Some("http://managed-proxy.invalid".to_string());
         args.llm_api_key = Some("proxy-session-key".to_string());
@@ -19514,6 +19526,72 @@ trust_level = "trusted"
     // ---------------------------------------------------------------------------
     // VM orchestrator selection (Dev-VM-Sessions.md M1)
     // ---------------------------------------------------------------------------
+
+    /// The `(vm_orchestrator, vm_guest_os)` pair whose legacy image-backed
+    /// starting-point resolver is wired up on THIS host, or `None` where no
+    /// pair is.
+    ///
+    /// [`supports_legacy_linux_vm_starting_points`] accepts only QEMU/auto on
+    /// Linux and *explicit* Tart with a Linux guest on macOS. A test that
+    /// hard-codes `("qemu", "linux")` and then asserts on a starting-point
+    /// failure therefore does not merely lose coverage off Linux — it takes the
+    /// unsupported-runtime early return and fails with "the selected VM runtime
+    /// does not support legacy image-backed starting points" instead of the
+    /// error it was written to assert. Choosing the locally supported pair keeps
+    /// the SAME production path under test on every host, which is strictly
+    /// better than trading a red run for a skipped one.
+    ///
+    /// `None` is the genuine no-runtime case (currently Windows, where the
+    /// resolver supports nothing at all); callers record that through the CI
+    /// skip tracker so it stays visible rather than silent.
+    fn legacy_starting_point_vm_orchestrator() -> Option<(&'static str, &'static str)> {
+        if cfg!(target_os = "linux") {
+            Some(("qemu", "linux"))
+        } else if cfg!(target_os = "macos") {
+            Some(("tart", "linux"))
+        } else {
+            None
+        }
+    }
+
+    /// Regression: [`legacy_starting_point_vm_orchestrator`] must name a pair
+    /// the production predicate actually accepts.
+    ///
+    /// Without this, a change to `supports_legacy_linux_vm_starting_points`
+    /// would silently push every test that uses the helper back onto the
+    /// unsupported-runtime early return — the exact failure mode the helper
+    /// exists to remove, and one that only shows up as a confusing assertion
+    /// message far away from the cause.
+    #[test]
+    fn locally_supported_vm_orchestrator_reaches_the_legacy_starting_point_resolver() {
+        match legacy_starting_point_vm_orchestrator() {
+            Some((orchestrator, guest_os)) => {
+                assert!(
+                    supports_legacy_linux_vm_starting_points(orchestrator, guest_os),
+                    "({orchestrator}, {guest_os}) must reach the legacy starting-point \
+                     resolver on this platform"
+                );
+                assert!(
+                    !legacy_linux_vm_starting_point_providers(orchestrator).is_empty(),
+                    "({orchestrator}, {guest_os}) must have configured starting-point providers"
+                );
+            }
+            // Reporting `None` is only honest if the predicate really rejects
+            // every runtime here; otherwise the helper would be skipping tests
+            // on a platform that can in fact run them.
+            None => {
+                for (orchestrator, guest_os) in
+                    [("qemu", "linux"), ("auto", "linux"), ("tart", "linux")]
+                {
+                    assert!(
+                        !supports_legacy_linux_vm_starting_points(orchestrator, guest_os),
+                        "this platform was reported as having no legacy \
+                         starting-point runtime, yet ({orchestrator}, {guest_os}) is accepted"
+                    );
+                }
+            }
+        }
+    }
 
     /// Build a minimal `AgentStartArgs` for orchestrator-selection tests.
     ///

@@ -10,7 +10,7 @@ on:
   # Run on PRs that target `main` it:
   pull_request:
     branches:
-      - main
+      - dev
 
   # Run the pipeline for each PR part of merge queues as well
   merge_group:

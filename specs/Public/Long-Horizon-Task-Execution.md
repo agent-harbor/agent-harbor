@@ -216,8 +216,16 @@ rigid tools for each mechanical step:
 **Completeness gate** (mirrors the refinement convergence gate): the catalog is
 complete only when ≥2 independent angles surface **no genuinely-new feature or
 coverage gap**, the last round introduced **zero new contradictions**, the
-completeness critic is **empty**, and the catalog has **survived ≥2 independent
-re-sweeps**. This replaces the former "repeat until coherent, 3-5 iterations."
+completeness critic is **empty**, the catalog has **survived ≥2 independent
+re-sweeps**, and **≥1 round in the catalog's history added a genuinely-new
+feature**. This replaces the former "repeat until coherent, 3-5 iterations."
+
+That last condition is the one that separates a complete catalog from an inert
+sweep. A campaign whose every round added nothing looks identical to a converged
+one on the first four signals, and the likelier explanation for a catalog that
+never grew is a sweep, triage or apply step that is not working. It is the same
+clause as [Spec-Writing](Spec-Writing.md#convergence-defined) clause 5, because
+it is the same gate reading a differently-labelled ledger.
 
 #### Phase 4: User Review & Prioritization
 

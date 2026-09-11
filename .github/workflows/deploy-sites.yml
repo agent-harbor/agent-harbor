@@ -6,7 +6,7 @@ name: Deploy sites
 on:
   # Run on PRs to show pending status immediately
   pull_request:
-    branches: [main]
+    branches: [dev]
 
   # Enable option to manually run the action:
   workflow_dispatch:
@@ -31,7 +31,7 @@ on:
   workflow_run:
     workflows: ['CI']
     types: [completed]
-    branches: [main, '**']
+    branches: [dev, '**']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}

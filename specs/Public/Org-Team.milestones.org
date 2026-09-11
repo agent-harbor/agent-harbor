@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OT1–OT7 are complete. OT8's product-owned one-shot migrator, hosted parity catalog, reviewed platform security layer, and explicit signed transaction propagation for the exact audited 21 request / 19 cross-org worker / three direct worker product relations are integrated. AHPR-M01 also adds a separately authorized =legacy-signed-context= phase for the exact legacy product =61d73a7ae69438890930731ffc0bfa55bd196d15= and platform =3536c2efdbb97a6530ec2e6a2b127303c17a6bd3= catalogs: the binary itself pins that pair, validates a canonical two-document four-process rollout ledger before opening PostgreSQL, exact-seals the complete shared catalog with injective quote-preserving normalization, and installs the platform signed-context slice atomically without advancing product migration metadata. The canonical unfiltered real-PostgreSQL =ah-migrate= suite passes 22/22 with zero skipped (run =efbc805c-3007-4ef2-a2b0-e8621a732182=). The full =ah-rest-server= corpus also passes in four fresh count partitions (512 + 436 + 366 + 330 = 1644 runnable tests; runs =133f6c5f-6bd4-4472-bbdd-7efd52268396=, =ee9cad1d-0cc3-4dd9-bf69-423ca51d2ccd=, =bfe80fd4-1816-4a28-8f90-532e0df3c614=, and =c4390967-70e5-439b-b764-96bff5fa8ca1=). The saved JUnit identities are internally unique, all six partition intersections are empty, and their union is exactly 1644; the independent nextest JSON inventory is exactly 1653 tests with the same nine tests explicitly ignored. The previously recorded Admin API (59/59), hosted REST (8/8), durable-HA PostgreSQL (45/45), full ah-local-db (329/329, run =ef112eaa-111a-41d2-ae61-821fa6228c0e=), and full ah-bot-manager (154/154) runs pass, as do the two newly added focused normalizer units (run =50a48659-acea-419a-9329-dcd8bad082fa=). The reproducible exact-legacy fleet/access-point plus gateway artifact and rollout-identity contract is now implemented and build-gated, but no release artifact is published or deployed. This remains implementation/test evidence, not production rollout evidence, and the system is still not deployable end-to-end. Next complete the Admin/WebUI catalog and authority contract (=audit_events= plus portal tenant/quota/usage and global admin operations), then the remaining WebUI/delegated-agent/chat-install catalog and supervisors. After the exact bridge output is published and deployed through the private infrastructure workflow, independently authorize and observe all two access-point and two executor-gateway processes, run the actual =legacy-signed-context= cutover, then =schema-only-expansion=; execute the distinct old/current binary rollout exercise before =full-current=, and retain the dual schema until rollback is retired. Private-infrastructure rollout, production executor/WebUI smoke evidence, and the irreversible production lifecycle launch remain separate open gates.
-  :last_updated: 2026-08-10
+  :next_steps: OT1–OT7 are complete. OT8's product-owned migrator, hosted parity catalog, current reviewed platform security layer, and explicit signed transaction propagation for the exact audited 22 request / 19 cross-org worker / three direct worker product relations are integrated. Tenant-bound Admin/WebUI authority parity now covers tenant detail/update/delete, quota read/update, usage, API-key lifecycle, portal tenant/quota/usage/support, and organization-filtered audit history/events through the validated production constructor and real routers on the restricted request role. The constructor verifies the exact serving principal, complete hosted security catalog, and signer before retaining the pool; the distinct fallible local constructor accepts only SQLite. Support-ticket collision retry and its audit append remain in the same signed transaction. The canonical final-source Admin API package passes 59/59 with zero skipped (wrapper run =9a1fef19661e7396a781a82f9b4043eb=; nextest run =c0737a1e-6d2e-48c1-b2f6-061d548ac445=); its mandatory selector passes 1/1 with zero ignored (wrapper run =c6ba64e0fc1a606e892593e8fdae88af=; nextest run =45767bf0-a05a-4c8d-bf9b-91373d3d6159=). Hosted global tenant list/create and unfiltered audit history remain fail-closed pending separately typed maintenance/JIT and global-write authority; hosted pre-org API-key authentication remains fail-closed pending a narrow credential resolver. Initial default-org enrollment/session/WebUI operation can use an org-bound portal session, but secure multi-org WebUI provisioning is still a critical blocker. Delegated-agent/chat-install relations and global supervisors remain unported. AHPR-M01 exact-legacy artifact publication, private-infrastructure deployment, independently authorized four-process observation, production cutover/expansion/current rollout, executor/WebUI smoke evidence, and the irreversible lifecycle launch remain separate open gates; this implementation/test evidence is not a deploy-ready claim.
+  :last_updated: 2026-09-11
   :current_milestone: OT8 (in progress)
   :executive_summary: Make teams a first-class intra-org owner of workspaces/dashboards/sessions via a nullable team_id sub-scope (org stays the RLS boundary); TeamContext plumbing, active-team dashboards, org/team executors, team membership+roles, config org/team tier split, and commercial team-management WebUI. OT1–OT7 required no data migration; OT8 adds deployed-schema compatibility for the earlier tenant-to-org rename.
   :END:
@@ -529,13 +529,17 @@
       such as RepositoryCatalog remain part of the next hosted-portability
       milestone.
     - [X] Integrate the platform security-catalog foundation from reviewed
-      revision =dea67a128b95cb5b891a6b27c7d654e1d66c33b6=. Both disjoint
+      foundation first reviewed at
+      =dea67a128b95cb5b891a6b27c7d654e1d66c33b6= and now pinned through
+      reviewed platform merge =a3d408e487fafab6c25f17fa5dd0fe309d277408=.
+      Both disjoint
       migration and serving environment files require the same exact 32-byte
       =AH_ORG_CONTEXT_HMAC_KEY=; migration installs the matching database
       verifier and prepared serving refuses a different key. The authoritative
       platform migration, not a product test fixture, applies and attests
       catalog-guarded ENABLE/FORCE RLS, request DML/owned-sequence grants, and
-      exactly 21 optional tenant relations; explicit permissive ALL worker
+      exactly 22 optional tenant relations, including product =audit_events=;
+      explicit permissive ALL worker
       policies on the audited 19 tenant-global RLS relations; and direct worker
       grants on the three justified non-RLS relations =session_events=,
       =recordings_index=, and =start_token_uses=. Shared registries replace the
@@ -548,7 +552,7 @@
       establisher over a caller-opened =sqlx::Any= transaction; production REST
       and Admin adapters implement it with the typed platform signer, and
       =Database::begin_tenant_tx= opens once and establishes context on that
-      transaction. The 21 registered request relations use authenticated or
+      transaction. The 22 registered request relations use authenticated or
       resource-parent organization authority and one transaction per logical
       operation. The 19 registered supervisor relations and three direct
       relations use explicitly separate background stores; request stores
@@ -557,8 +561,11 @@
       rediscovers authority from process globals, payload tenant identifiers,
       raw request/worker =SET LOCAL=, or unsigned custom GUCs. Mandatory
       restricted-role tests prove same-org success and cross-org invisibility,
-      including the registered Admin API relations =api_keys= and
-      =support_tickets= under the prepared non-owner request login.
+      including the registered Admin API relations =api_keys=,
+      =support_tickets=, and =audit_events= under the prepared non-owner
+      request login. The production Admin/WebUI constructor takes the typed
+      signer explicitly and attaches it to the request-role database itself;
+      no ambient or optional pre-attached context is accepted.
     - [X] Add the AHPR-M01 policy-only =legacy-signed-context= phase ahead of
       schema expansion. Before any database connection it requires distinct
       safe root/effective-UID-owned canonical authorization and evidence files,
@@ -624,15 +631,47 @@
       production authorization/evidence, deployment, the external
       restricted-role post-cutover =signed-org-context= policy observation,
       and WebUI availability remain open.
-    - [ ] Complete remaining real-hosted catalog/runtime parity. PostgreSQL
-      still lacks the Admin/WebUI authority contract for =audit_events= and the
-      raw-pool portal tenant/quota/usage plus global admin operations. The
-      owner-backed =hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed=
-      test proves SQL portability and functional owner behavior, not the
-      production =AdminApiState::for_database= constructor; only the registered
-      =api_keys=/=support_tickets= persistence test currently proves the
-      restricted request role, and it deliberately stops before the required
-      unported audit write. Delegated-agent audit tables and
+    - [X] Add a mandatory real-PostgreSQL regression for the exact O18 hosted-BYO
+      failure boundary. An authenticated production-shaped =POST /api/v1/tasks=
+      now crosses the real server/socket, request-role task/session/assignment
+      transactions, detached =background_db= durable router, restricted gateway
+      claim/delivery/result path, and request-visible terminal task/session state.
+      The test first reproduces the unsigned request-role =commands= INSERT RLS
+      error, then revokes request-role command INSERT after prepared-server boot
+      as an identity tripwire. A database-side AFTER INSERT probe records the
+      successful command's =session_user= as the exact restricted worker, directly
+      excluding request, maintenance, owner, and migration-capable fallbacks. It
+      asserts exact org/team/task/session/
+      executor binding, non-idempotent launch payload and fencing, one command
+      row, one claim attempt, rejection of a duplicate terminal delivery, one
+      accepted output event, and persisted result. This is current-source
+      regression evidence only; it is not proof that the production artifact was
+      promoted or that an executor completed this path in production.
+    - [ ] Complete remaining real-hosted catalog/runtime parity. Tenant-bound
+      Admin/WebUI authority parity is complete for tenant detail/update/delete,
+      quota read/update, usage, API-key lifecycle, portal tenant/quota/usage,
+      support tickets, and organization-filtered audit history/events. Those
+      handlers and their audit writers now use one typed signed organization
+      transaction over the production request-role pool, and mandatory real
+      PostgreSQL drives the production constructor and real routers under the
+      exact non-owner/non-superuser/non-BYPASSRLS principal. Unsigned writes,
+      raw GUCs, an owner/migrator pool, unsafe catalog drift, a wrong signer,
+      and cross-org portal/audit access fail closed. The local constructor is
+      fallible and SQLite-only, so it cannot turn a PostgreSQL pool into global
+      compatibility authority. Because the root =orgs= table is intentionally
+      non-RLS, every tenant-known handler retains its exact organization
+      predicate in addition to the signed transaction. Support-ticket handle
+      allocation uses a bounded same-statement conflict retry, including when
+      another org's globally unique handle is hidden by request RLS; the ticket
+      and its required audit event still commit atomically.
+      Hosted global tenant list/create and unfiltered audit history remain
+      explicitly unavailable (HTTP 503), because the process has no separately
+      typed maintenance/JIT or global-write authority; initial default-org
+      enrollment/session/WebUI operation can use an org-bound portal session,
+      but secure multi-org WebUI provisioning remains a critical follow-up.
+      Hosted pre-org API-key credential lookup likewise remains unavailable
+      until a narrow credential resolver is designed; it is never run through
+      the request pool. Delegated-agent audit tables and
       chat-install/project/webhook relations used by global GitHub, WhatsApp,
       auto-approval, and optional-install supervisors also remain unported.
       Real-hosted keeps those loops disabled and owns/aborts every product task
@@ -746,20 +785,24 @@
       status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
       file: crates/ah-migrate/tests/migration_pg.rs
     - test_name: hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed
-      description: Mandatory PostgreSQL (absence is a failure) exercises the complete owner-backed admin/WebUI AnyPool lifecycle: tenant list/detail/dynamic update, quotas, usage, audit, API-key mint/auth/list/revoke, portal tenant/usage/quotas, support persistence, and cross-org denial. This is SQL-portability and owner-behavior evidence only; it constructs =AdminApiState::new= and must not be cited as proof of the production request-role constructor.
-      status: passing (full Admin API real-PostgreSQL package rerun; 59/59, zero skipped)
+      description: Mandatory PostgreSQL (absence is a failure) prepares the full product/platform catalog, connects directly as the restricted request login, proves the local compatibility constructor rejects PostgreSQL, and exercises the validated production constructor plus real Admin/WebUI routers for tenant detail/dynamic update, quotas, usage, organization-filtered audit, API-key mint/list/revoke, portal session tenant/usage/quotas, support persistence, and cross-org denial. Global tenant list/create and pre-org API-key auth fail closed with 503, and the rejected global create has no database mutation.
+      status: passing (final-source full Admin API real-PostgreSQL package rerun; 59/59, zero skipped; wrapper run =9a1fef19661e7396a781a82f9b4043eb=; nextest run =c0737a1e-6d2e-48c1-b2f6-061d548ac445=)
       file: crates/ah-admin-api/tests/hosted_portal_pg.rs
     - test_name: registered_admin_tables_use_signed_request_role_transactions
-      description: Mandatory PostgreSQL prepares the authoritative platform security layer, connects as its non-owner request login, injects the exact typed signer, and proves same-org success plus cross-org invisibility for =api_keys= insert/list/revoke and =support_tickets= insert. The test deliberately stops before the required =audit_events= write so it cannot mask the next catalog/authority blocker.
-      status: passing (full Admin API real-PostgreSQL package rerun; 59/59, zero skipped)
+      description: Mandatory PostgreSQL prepares the authoritative 22-relation platform security layer and direct restricted request login, proves =session_user=current_user= is exactly the non-owner/non-superuser/non-BYPASSRLS request role, and rejects SQLite, an owner/migrator principal, disabled audit RLS, and a wrong signer before the production constructor can retain state. It drives the real Admin/WebUI routers for tenant detail/update/delete, quotas, usage, API keys, portal tenant/key/quota/usage/support, and non-vacuous organization-filtered audit history/events. Same-org behavior succeeds; forced audit failure rolls back a root-org mutation; a deterministic RLS-hidden cross-org ticket-number collision retries atomically and commits the ticket with its audit; unsigned and raw-GUC audit writes, cross-org portal mutation/listing, and cross-org audit visibility fail closed. Hosted global tenant list/create, unfiltered audit history, and pre-org API-key authentication return 503 without mutation or privileged fallback.
+      status: passing (final-source focused mandatory rerun 1/1, zero ignored; wrapper run =c6ba64e0fc1a606e892593e8fdae88af=; nextest run =45767bf0-a05a-4c8d-bf9b-91373d3d6159=. Final-source full Admin API real-PostgreSQL package rerun 59/59, zero skipped; wrapper run =9a1fef19661e7396a781a82f9b4043eb=; nextest run =c0737a1e-6d2e-48c1-b2f6-061d548ac445=.)
       file: crates/ah-admin-api/src/request_role_pg_tests.rs
     - test_name: real_hosted_background_worker_is_distinct_fail_closed_and_cross_org
-      description: Mandatory PostgreSQL proves the authoritative migration's exact 21/19/3 product security registries, rejects a wrong organization-context signer, missing worker URL, request-principal alias, missing explicit worker policy, and missing direct non-RLS grant before tasks start; the exact direct restricted worker then performs cross-org channel and due-schedule scans.
-      status: passing (canonical real-PostgreSQL hosted-serving-split rerun; 8/8 REST tests, zero skipped)
+      description: Mandatory PostgreSQL proves the authoritative migration's exact 22/19/3 product security registries, rejects a wrong organization-context signer, missing worker URL, request-principal alias, missing explicit worker policy, and missing direct non-RLS grant before tasks start; the exact direct restricted worker then performs cross-org channel and due-schedule scans.
+      status: passing (canonical latest-tree real-PostgreSQL hosted-serving-split rerun; nextest run c9e776a1-7efb-4612-9aca-3b20ab62a535; 9/9 REST tests, zero skipped)
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: real_hosted_byo_task_command_roundtrip_uses_restricted_roles
+      description: Mandatory PostgreSQL drives an authenticated hosted-BYO task through the real server/socket and distinct restricted request, maintenance, and worker database identities, proves exact durable command org/team/task/session/executor binding and delivery payload, then uses a synthetic in-process gateway consumer to observe one fenced claim, one persisted result/output event, and terminal task/session/assignment state; the exact unsigned request-role RLS failure, request-INSERT revocation tripwire, and database-side =session_user= insert probe prove the successful enqueue used only the restricted worker rather than a request, maintenance, owner, or migration-capable fallback. This does not exercise real QUIC transport or a separately deployed gateway/executor process.
+      status: passing (canonical latest-tree real-PostgreSQL hosted-serving-split rerun; nextest run c9e776a1-7efb-4612-9aca-3b20ab62a535; 9/9 REST tests passed, zero skipped)
       file: crates/ah-rest-server/tests/hosted_boot_pg.rs
     - test_name: real_hosted_bind_failure_structurally_shuts_down_owned_cell
       description: Mandatory PostgreSQL deliberately occupies the configured REST address after full real-hosted composition, proves bind fails with its primary IO error, and immediately observes zero request, worker, or maintenance backends after the production cleanup path returns.
-      status: passing (canonical real-PostgreSQL hosted-serving-split rerun; 8/8 REST tests, zero skipped)
+      status: passing (canonical latest-tree real-PostgreSQL hosted-serving-split rerun; nextest run c9e776a1-7efb-4612-9aca-3b20ab62a535; 9/9 REST tests, zero skipped)
       file: crates/ah-rest-server/tests/hosted_boot_pg.rs
     - test_name: org_context_secret_is_exact_and_redacted_from_platform_debug
       description: Configuration accepts only a hex/base64 exact 32-byte organization-context key and its Debug surface includes only the signer's redacted representation, never the key material.

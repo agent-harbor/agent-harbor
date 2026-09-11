@@ -1666,42 +1666,47 @@ impl ScenarioPlayer {
             )?;
         }
 
-        for tool_def in tool_definitions {
-            if let Some(tool_name) = tool_def.get("name").and_then(|n| n.as_str()) {
-                // Force validation failure if FORCE_TOOLS_VALIDATION_FAILURE is set
-                let is_invalid = !valid_tools.contains(tool_name) || force_failure_enabled;
+        // Judge the CALLABLE tools, which is not the same list as the top-level
+        // entries. Codex 0.144+ groups its tools under `type: "namespace"`
+        // wrappers whose own `name` (`functions`, `clock`, `collaboration`) is
+        // not a tool at all, so reading the top level directly reported three
+        // phantom unknown tools per request and missed every real one.
+        let declared = tool_profiles::DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": tool_definitions,
+        }));
+        // Sorted so the warnings and any strict-mode failure are deterministic.
+        let mut declared_names: Vec<&str> = declared.names().collect();
+        declared_names.sort_unstable();
 
-                if is_invalid {
-                    let error_msg = if force_failure_enabled {
-                        format!(
-                            "Tool validation forced to fail by FORCE_TOOLS_VALIDATION_FAILURE for '{}'",
-                            tool_name
-                        )
-                    } else {
-                        format!(
-                            "Tool '{}' is not in the valid tools profile for {}",
-                            tool_name, agent_type
-                        )
-                    };
+        for tool_name in declared_names {
+            // Force validation failure if FORCE_TOOLS_VALIDATION_FAILURE is set
+            let is_invalid = !valid_tools.contains(tool_name) || force_failure_enabled;
+            if !is_invalid {
+                continue;
+            }
 
-                    tracing::warn!("TOOLS VALIDATION ERROR: {}", error_msg);
+            let error_msg = if force_failure_enabled {
+                format!(
+                    "Tool validation forced to fail by FORCE_TOOLS_VALIDATION_FAILURE for '{}'",
+                    tool_name
+                )
+            } else {
+                format!(
+                    "Tool '{}' is not in the valid tools profile for {}",
+                    tool_name, agent_type
+                )
+            };
 
-                    // Save the request for tracking tool definition changes
-                    self.save_agent_request(
-                        request_body,
-                        tool_name,
-                        &error_msg,
-                        agent_version,
-                        headers,
-                    )?;
+            tracing::warn!("TOOLS VALIDATION ERROR: {}", error_msg);
 
-                    // Check if strict validation is enabled
-                    if strict {
-                        return Err(Error::Scenario {
-                            message: format!("Strict tools validation failed: {}", error_msg),
-                        });
-                    }
-                }
+            // Save the request for tracking tool definition changes
+            self.save_agent_request(request_body, tool_name, &error_msg, agent_version, headers)?;
+
+            // Check if strict validation is enabled
+            if strict {
+                return Err(Error::Scenario {
+                    message: format!("Strict tools validation failed: {}", error_msg),
+                });
             }
         }
 

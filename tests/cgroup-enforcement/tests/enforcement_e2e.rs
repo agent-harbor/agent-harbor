@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Owning test entry point for the strict cgroup enforcement E2E.
+//!
+//! Cgroup v2 delegation exists only on Linux, so the whole target -- imports
+//! included -- is gated rather than just the two items. Gating the items alone
+//! left the `use` statements live and made this test target fail the repo-wide
+//! clippy hook (`-D unused-imports`) on every non-Linux host.
+
+#![cfg(target_os = "linux")]
 
 use cgroup_enforcement_tests::{TestLog, isolate_irrelevant_instrumentation};
 use std::path::Path;
@@ -9,7 +16,6 @@ use std::process::{Command, Stdio};
 
 /// Runs the purpose-built orchestrator after its bounded safety regressions.
 /// Missing binaries or unavailable delegation are infrastructure failures.
-#[cfg(target_os = "linux")]
 #[test]
 fn ah_child_cgroup_enforcement_e2e() {
     let mut log = TestLog::create("ah-child-cgroup-enforcement-e2e")
@@ -21,7 +27,6 @@ fn ah_child_cgroup_enforcement_e2e() {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn run(log: &mut TestLog) -> Result<(), String> {
     let orchestrator = Path::new(env!("CARGO_BIN_EXE_test_orchestrator"));
     let metadata = orchestrator.metadata().map_err(|error| {

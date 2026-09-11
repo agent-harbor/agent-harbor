@@ -11,7 +11,7 @@ name: WebUI Tests
 # it. `platform/**` covers in-tree edits when the submodule is checked out.
 on:
   push:
-    branches: [main, develop, webui]
+    branches: [dev, develop, webui]
     paths:
       - 'webui/**'
       - 'platform'

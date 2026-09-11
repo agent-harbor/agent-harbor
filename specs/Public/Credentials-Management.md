@@ -1,4 +1,4 @@
-<!-- cspell:ignore claudeai -->
+<!-- cspell:ignore claudeai gpgsign signingkey -->
 
 # Credentials Management
 
@@ -514,6 +514,55 @@ Credential authority rules:
 This design means AH does not need to trust a stale registry snapshot when the third-party agent has
 already refreshed its own subscription tokens. It also avoids relying on host-home symlinks or
 custom provider configuration, both of which can bypass normal subscription-handling paths.
+
+### Git Identity In An AH-Managed Home
+
+The managed home is scoped at _credentials_ — it exists so third-party agents refresh their own
+subscription tokens without writing into the user's real HOME. But `HOME` is not a
+credential-only switch: it also relocates every path git resolves its configuration from
+(`$HOME/.gitconfig` and `$HOME/.config/git/config`, absent `GIT_CONFIG_GLOBAL`/`XDG_CONFIG_HOME`).
+An AH-managed home contains neither, so an agent launched into one has **no git identity at all**,
+even though the caller has a perfectly good one.
+
+The agent is nonetheless expected to commit: `ah task create` hands it a prepared worktree and the
+task prompt routinely ends in "commit your work". So the first `git commit` fails with
+`Author identity unknown` / `unable to auto-detect email address`, and what happens next is decided
+by the agent rather than by Agent Harbor. Both observed outcomes are bad:
+
+- The agent invents an identity and persists it, e.g.
+  `git config --global user.email "<user>@agent-harbor.dev"`. Because the managed home is
+  **persistent** (that is the whole point of the section above), the fabricated identity is written
+  to `$AH_HOME/agents/<agent>/.gitconfig` and silently authors every later commit by that agent
+  family — an attribution error that outlives the session that created it.
+- The agent goes looking for the caller's real identity and passes it via `git -c user.email=…`.
+  Attribution is then correct but incidental, it depends on the agent being resourceful enough to
+  find it, and any `commit.gpgsign` the user configured is silently dropped.
+
+Neither is a decision Agent Harbor made; both are an agent papering over a missing input.
+
+The in-VM launch path already answers this question, and answers it differently: it seeds
+`GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` as
+`Agent Harbor Agent <agent@agent-harbor.local>` before launching the agent. The local isolated-home
+path has no counterpart.
+
+> **Status — unspecified and unimplemented.** As of 2026-09 nothing supplies a git identity to an
+> agent launched into an AH-managed home on the local path, and the two candidate answers differ in
+> what a resulting commit _means_:
+>
+> 1. **Inherit the caller's identity.** Home isolation is aimed at credentials, so severing git
+>    identity is collateral damage; restoring it returns the behaviour the user would have had
+>    without isolation. Commits are attributed to the human who asked for them. This must resolve
+>    the identity from the caller's real home _before_ `HOME` is overridden, and should carry
+>    `commit.gpgsign` and `user.signingkey` with it or deliberately disable signing rather than
+>    fail on it.
+> 2. **Use a distinct agent identity**, matching the in-VM path. Commits are honestly marked as
+>    machine-authored and are greppable after the fact, at the cost of no longer identifying the
+>    responsible human in `git log` without consulting AH's own session records.
+>
+> The choice is a product decision about attribution of pushed commits, not an implementation
+> detail, and it should be settled for the local and in-VM paths together — they disagree today.
+> Until it is settled, agents will keep inventing identities, and any commit authored by an agent
+> in an AH-managed home should be treated as having unreliable authorship.
 
 ## Multi-Account Selection Policy
 

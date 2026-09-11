@@ -137,6 +137,20 @@ fn cargo_lock_matches_windows_dependency_resolution() {
             )
         })
         .collect();
+    // The pinned d2551ceb manifest declares exactly ONE dependency, `windows`.
+    // It has no `[build-dependencies]` section, and its `build.rs` shells out to
+    // `nmake` rather than calling `cc::Build::new()`, so there is no `cc` edge by
+    // any route.
+    //
+    // A previous revision of this expectation listed `cc` as a build dependency.
+    // That was wrong, and worth recording because of HOW it looked right: a local
+    // `cargo` git checkout under `CARGO_HOME/git/checkouts/detours-rs-*` had been
+    // modified in place to add `[build-dependencies] cc = "1"`. Cargo reads the
+    // checkout, so `cargo metadata` faithfully reported a dependency that does not
+    // exist at the pinned revision, and `--locked` then demanded the lock carry it.
+    // `git -C <checkout> show <rev>:Cargo.toml` reads the object store instead of
+    // the working copy and settles it. If this expectation ever seems wrong again,
+    // check `git -C <checkout> status --porcelain` before believing the tool.
     if detours_metadata_packages.len() != 1
         || declared_dependencies
             != vec![(
@@ -219,6 +233,9 @@ fn cargo_lock_matches_windows_dependency_resolution() {
             )
         })
         .collect();
+    // One resolved edge, matching the one declared dependency: see the note above
+    // the declared-dependency expectation for why a `cc` entry briefly appeared
+    // here and why it was never real.
     let expected_resolved_dependencies = vec![(
         Some("windows"),
         "windows",
