@@ -75,18 +75,20 @@ use crate::decision::{
 /// originating feedback request's lifecycle to `Answered`.
 ///
 /// `ah-manager-agent` stays free of any storage dependency; the REST / daemon
-/// layer supplies a concrete implementation (backed by the feedback-request
-/// store's `respond`, which sets the row to `FeedbackStatus::Answered`). Tests
-/// supply a recording double.
+/// layer supplies a concrete implementation backed by the same durable delivery
+/// operation that transports the answer. It finalizes the feedback request and
+/// acknowledged history atomically, while ambiguous outcomes remain unresolved
+/// for reconciliation. Tests supply a recording double.
 ///
 /// Only the *parked* path calls this. The turn-end continue/steer path never
 /// does — a continuation is not a feedback answer (deliverable 4).
 #[async_trait]
 pub trait FeedbackAnswerSink: Send + Sync {
     /// Record `answer` against the feedback request `request_id` on `session_id`,
-    /// advancing its lifecycle to `Answered`. Called exactly once, before the
-    /// answer text is delivered into the session, so the request is resolved
-    /// even if the delivery later has to resume a dormant process.
+    /// advancing its lifecycle to `Answered` as part of the answer's durable
+    /// operation. Implementations may observe a queued operation and defer
+    /// finalization to its materializer. An unavailable or ambiguous transport
+    /// must not leave a false resolved request.
     async fn mark_answered(
         &self,
         session_id: &str,
@@ -252,9 +254,9 @@ impl ManagerDelivery {
         }
     }
 
-    /// Answer-a-blocking-question path: advance the originating feedback request
-    /// to `Answered`, then deliver the answer text via `Session::deliver` as the
-    /// Manager.
+    /// Answer-a-blocking-question path: deliver the answer text via
+    /// `Session::deliver` as the Manager, then advance the originating feedback
+    /// request to `Answered` only after the route accepts it.
     async fn deliver_answer(
         &self,
         session: &mut Session,
@@ -266,10 +268,6 @@ impl ManagerDelivery {
             field: "answer",
         })?;
 
-        // Resolve the originating request first, so it reaches `Answered` even
-        // if the delivery below has to resume a dormant process.
-        self.feedback.mark_answered(session.session_id(), request_id, answer).await?;
-
         // Multi-Participant M2 (deliverable 1): the Manager continuation is
         // delivered as a `Manager`-kind participant, so the agent receives a
         // `[from: Manager]` header (M1 rendering) and can distinguish a
@@ -277,6 +275,11 @@ impl ManagerDelivery {
         // `SessionDeliverer::Manager` projection (which the Prevented-Halts
         // metric reads) is preserved via `Participant::deliverer()`.
         let outcome = session.deliver_as(answer, manager_participant()).await?;
+
+        // Do not publish a resolved feedback request until the answer has been
+        // accepted by an actual delivery route. In particular, a live session
+        // without a structured-prompt consumer must remain retryable.
+        self.feedback.mark_answered(session.session_id(), request_id, answer).await?;
 
         Ok(DeliveredDecision {
             kind: DecisionKind::Answer,
@@ -393,9 +396,15 @@ mod tests {
         messages: Mutex<Vec<String>>,
     }
 
+    #[async_trait]
     impl SessionInbox for RecordingInbox {
-        fn enqueue(&self, _session_id: &str, message: &str) {
+        async fn enqueue(
+            &self,
+            _session_id: &str,
+            message: &str,
+        ) -> RunningAgentResult<Option<ah_running_agent::SessionLiveness>> {
             self.messages.lock().unwrap().push(message.to_string());
+            Ok(None)
         }
     }
 

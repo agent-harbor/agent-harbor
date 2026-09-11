@@ -24,8 +24,8 @@ use ah_rest_api_contract::{ParticipantKind, ParticipantTrust, SessionEvent, Sess
 use ah_running_agent::mock::MockRunningAgent;
 use ah_running_agent::{
     AgentInput, CrossAgentReply, ReplyOutcome, RunningAgent, RunningAgentResult, Session,
-    SessionInbox, SessionLifecycleSink, SessionResumer, SharedRunningAgent, deliver_to_agent,
-    park_and_await_reply,
+    SessionInbox, SessionLifecycleSink, SessionLiveness, SessionResumer, SharedRunningAgent,
+    deliver_to_agent, park_and_await_reply,
 };
 use async_trait::async_trait;
 use tokio::sync::oneshot;
@@ -65,12 +65,18 @@ impl RecordingInbox {
     }
 }
 
+#[async_trait]
 impl SessionInbox for RecordingInbox {
-    fn enqueue(&self, session_id: &str, message: &str) {
+    async fn enqueue(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> RunningAgentResult<Option<SessionLiveness>> {
         self.messages
             .lock()
             .unwrap()
             .push((session_id.to_string(), message.to_string()));
+        Ok(None)
     }
 }
 

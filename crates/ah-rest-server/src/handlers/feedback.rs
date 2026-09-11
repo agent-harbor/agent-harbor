@@ -17,10 +17,12 @@
 
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::file_content::raw_file_response;
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::state::AppState;
 use ah_local_db::{
     CreateFeedbackRequestParams, FeedbackRequestFilter, FeedbackRequestId, FeedbackRequestRecord,
-    FeedbackRequestStore, TaskId, TaskStore, TenantContext,
+    FeedbackRequestStore, SessionDeliveryCompletion, SessionDeliveryState, TaskId, TaskStore,
+    TenantContext,
 };
 use ah_rest_api_contract::{
     CreateFeedbackRequest, CreateFeedbackResponse, FeedbackAttachment, FeedbackContentFile,
@@ -44,7 +46,6 @@ use std::{
     path::{Component, Path as FsPath, PathBuf},
     time::UNIX_EPOCH,
 };
-use tracing::warn;
 
 const FEEDBACK_CONTENT_FILE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
 const FEEDBACK_CONTENT_TOTAL_LIMIT_BYTES: u64 = 500 * 1024 * 1024;
@@ -205,6 +206,8 @@ fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResponse {
         context: record.context.clone(),
         content_dir: record.content_dir.clone(),
         status: db_to_contract_status(&record.status),
+        delivery_operation_id: record.delivery_operation_id.clone(),
+        delivery_operation_state: record.delivery_operation_state.clone(),
         response: record.response.clone(),
         comment: record.response_comment.clone(),
         timeout: record.timeout.clone(),
@@ -384,7 +387,7 @@ async fn feedback_content_root(
     feedback_id: &str,
 ) -> ServerResult<(FeedbackRequestRecord, PathBuf)> {
     let fid = parse_feedback_id(feedback_id)?;
-    let feedback_store = FeedbackRequestStore::new(state.db.pool(), tenant_ctx);
+    let feedback_store = FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx);
     let record = feedback_store
         .get(fid)
         .await?
@@ -543,15 +546,11 @@ fn content_file_path(root: &FsPath, raw_path: &str) -> ServerResult<(PathBuf, Pa
     Ok((relative_path, absolute_path))
 }
 
-async fn record_feedback_response_event(
-    state: &AppState,
+fn feedback_response_event(
     record: &FeedbackRequestRecord,
     response: &serde_json::Value,
     comment: Option<&str>,
-) {
-    let Some(session_id) = &record.session_id else {
-        return;
-    };
+) -> SessionEvent {
     let payload = serde_json::json!({
         "event": "feedback_responded",
         "taskId": record.task_id,
@@ -560,83 +559,24 @@ async fn record_feedback_response_event(
         "response": response,
         "comment": comment,
     });
-    let event = SessionEvent::log(
+    SessionEvent::log(
         SessionLogLevel::Info,
         payload.to_string(),
         None,
         Utc::now().timestamp_millis() as u64,
-    );
-    if let Err(err) = state.session_store.add_session_event(session_id, event).await {
-        warn!(
-            session_id = %session_id,
-            feedback_id = %record.id.0,
-            error = %err,
-            "failed to record feedback response session event"
-        );
-    }
+    )
 }
 
-/// Compose the human's feedback reply into a single text message and deliver it
-/// into the bound session through the unified [`Session::deliver`] entry point.
-///
-/// Best-effort: feedback with no bound session, or a delivery that cannot reach
-/// a backend, is logged and ignored (the DB row and the recorded
-/// `feedback_responded` event are still authoritative). This is the
-/// Session-Lifecycle M1 replacement for the prior "write DB, rely on polling"
-/// behavior.
-///
-/// [`Session::deliver`]: ah_running_agent::Session::deliver
-async fn deliver_feedback_response_to_session(
-    state: &AppState,
-    record: &FeedbackRequestRecord,
-    response: &serde_json::Value,
-    comment: Option<&str>,
-) {
-    let Some(session_id) = record.session_id.clone() else {
-        return;
-    };
-
+fn compose_feedback_message(response: &serde_json::Value, comment: Option<&str>) -> String {
     // Compose a plain-text reply: the answer (string answers verbatim, richer
     // payloads as compact JSON) plus any free-text comment.
     let answer = match response {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    let message = match comment {
+    match comment {
         Some(c) if !c.trim().is_empty() => format!("{answer}\n\n{c}"),
         _ => answer,
-    };
-
-    // Resolve the session's authoritative persisted status to route push-vs-resume.
-    let status = match state.session_store.get_session(&session_id).await {
-        Ok(Some(internal)) => internal.session.status,
-        Ok(None) => {
-            warn!(session_id = %session_id, "feedback session not found; skipping delivery");
-            return;
-        }
-        Err(err) => {
-            warn!(session_id = %session_id, error = %err, "failed to load feedback session for delivery");
-            return;
-        }
-    };
-
-    if let Err(err) = crate::session_delivery::deliver_to_session(
-        state.session_store.clone(),
-        state.task_controller.clone(),
-        None,
-        &session_id,
-        status,
-        &message,
-        ah_running_agent::SessionDeliverer::Human,
-    )
-    .await
-    {
-        warn!(
-            session_id = %session_id,
-            feedback_id = %record.id.0,
-            error = %err,
-            "failed to deliver feedback response through Session::deliver"
-        );
     }
 }
 
@@ -672,7 +612,7 @@ pub async fn create_feedback_for_task(
         expires_at: request.expires_at.clone(),
     };
 
-    let store = FeedbackRequestStore::new(state.db.pool(), &tenant_ctx);
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
     let record = store.create(&params).await?;
 
     let id_str = record.id.0.to_string();
@@ -702,7 +642,7 @@ pub async fn list_feedback_for_task(
     Path(task_id): Path<String>,
     Query(filters): Query<FeedbackFilterQuery>,
 ) -> ServerResult<Json<FeedbackListResponse>> {
-    let store = FeedbackRequestStore::new(state.db.pool(), &tenant_ctx);
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
 
     // Parse filter status and feedback_type strings into db enum types
     let status_filter = filters
@@ -744,7 +684,7 @@ pub async fn get_feedback(
     Path((task_id, feedback_id)): Path<(String, String)>,
 ) -> ServerResult<Json<FeedbackResponse>> {
     let fid = parse_feedback_id(&feedback_id)?;
-    let store = FeedbackRequestStore::new(state.db.pool(), &tenant_ctx);
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
 
     let record = store
         .get(fid)
@@ -764,12 +704,14 @@ pub async fn get_feedback(
 /// POST /api/v1/tasks/{id}/feedback/{fid}/respond
 pub async fn respond_to_feedback(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(authenticated): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Path((task_id, feedback_id)): Path<(String, String)>,
     Json(request): Json<RespondToFeedbackRequest>,
 ) -> ServerResult<Json<RespondToFeedbackResponse>> {
     let fid = parse_feedback_id(&feedback_id)?;
-    let store = FeedbackRequestStore::new(state.db.pool(), &tenant_ctx);
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
 
     // Verify the feedback exists and belongs to this task
     let existing = store
@@ -781,13 +723,6 @@ pub async fn respond_to_feedback(
         return Err(ServerError::FeedbackNotFound(feedback_id));
     }
 
-    if !existing.is_pending() {
-        return Err(ServerError::BadRequest(format!(
-            "Cannot respond to feedback request in '{}' status",
-            existing.status
-        )));
-    }
-
     let feedback_type = db_to_contract_feedback_type(&existing.feedback_type);
     let options = parse_record_options(&existing);
     request
@@ -796,25 +731,156 @@ pub async fn respond_to_feedback(
 
     let response_payload = request.response.clone();
     let comment = request.comment.clone();
-    // No authenticated per-user identity in this OSS handler (tenant-scoped
-    // only); the commercial platform stamps the responder for PM0 attribution.
-    let record = store.respond(fid, response_payload.clone(), comment.clone(), None).await?;
-    record_feedback_response_event(&state, &record, &response_payload, comment.as_deref()).await;
+    let responder_user_id = authenticated
+        .user_id
+        .clone()
+        .or_else(|| principal.0.as_ref().map(|claims| claims.sub.clone()));
 
-    // Session-Lifecycle M1: route the human's reply through the unified
-    // `Session::deliver` entry point instead of only writing the DB row and
-    // relying on external polling. When the feedback is bound to a session, the
-    // reply is pushed to the live agent if it is running, or resumes the
-    // session and is consumed by the resumed process if it is dormant — and is
-    // persisted to the durable inbox either way.
-    deliver_feedback_response_to_session(&state, &record, &response_payload, comment.as_deref())
-        .await;
+    // A lost success response is safe to retry, but only with the exact
+    // source decision that was atomically finalized. A different answer,
+    // comment, or authenticated responder is a real conflict.
+    if !existing.is_pending() {
+        if existing.status == ah_local_db::FeedbackStatus::Answered
+            && existing.response.as_ref() == Some(&response_payload)
+            && existing.response_comment == comment
+            && existing.responder_user_id == responder_user_id
+        {
+            return Ok(Json(RespondToFeedbackResponse {
+                id: existing.id.0.to_string(),
+                task_id: existing.task_id,
+                status: db_to_contract_status(&existing.status),
+                delivery_operation_id: existing.delivery_operation_id,
+                delivery_operation_state: Some("delivered".to_string()),
+                message: Some("Feedback response was already delivered".to_string()),
+                response: response_payload,
+                comment,
+            }));
+        }
+        return Err(ServerError::Conflict(format!(
+            "Cannot respond to feedback request in '{}' status with different input",
+            existing.status
+        )));
+    }
+
+    let Some(session_id) = existing.session_id.as_deref() else {
+        let record = store
+            .respond(
+                fid,
+                response_payload.clone(),
+                comment.clone(),
+                responder_user_id,
+            )
+            .await?;
+        return Ok(Json(RespondToFeedbackResponse {
+            id: record.id.0.to_string(),
+            task_id: record.task_id,
+            status: db_to_contract_status(&record.status),
+            delivery_operation_id: None,
+            delivery_operation_state: None,
+            message: Some("Feedback response recorded successfully".to_string()),
+            response: response_payload,
+            comment,
+        }));
+    };
+
+    // Authorize the bound session independently of the feedback row. This
+    // prevents a malformed or legacy cross-tenant session reference from
+    // turning the response endpoint into a delivery confused deputy.
+    let session =
+        crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, session_id).await?;
+    let response_json = serde_json::to_string(&response_payload)
+        .map_err(|error| ServerError::Internal(format!("failed to serialize response: {error}")))?;
+    let message = compose_feedback_message(&response_payload, comment.as_deref());
+    let response_event = feedback_response_event(&existing, &response_payload, comment.as_deref());
+    let delivery = crate::session_delivery::deliver_feedback_response(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        crate::session_delivery::FeedbackResponseRequest {
+            session_id,
+            liveness_status: session.session.status,
+            message: &message,
+            response_event,
+            feedback_id: existing.id.0,
+            response_json: response_json.clone(),
+            response_comment: comment.clone(),
+            responder_user_id: responder_user_id.clone(),
+        },
+    )
+    .await;
+    let operation_id = ah_local_db::stable_session_delivery_operation_id(
+        tenant_ctx.org_id().as_str(),
+        session_id,
+        "feedback",
+        &existing.id.0.to_string(),
+    );
+    let operation = state
+        .session_store
+        .session_delivery_store(tenant_ctx.org_id().as_str())
+        .ok_or_else(|| {
+            ServerError::NotImplemented(
+                "session feedback delivery requires the durable inbox".to_string(),
+            )
+        })?
+        .get_for_session(&operation_id, session_id, tenant_ctx.org_id().as_str())
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?
+        .ok_or_else(|| ServerError::Internal("feedback delivery operation disappeared".into()))?;
+    let exact_operation = operation.message == message
+        && matches!(
+            &operation.completion,
+            SessionDeliveryCompletion::Feedback {
+                feedback_id,
+                response_json: durable_response,
+                response_comment,
+                responder_user_id: durable_responder,
+            } if *feedback_id == existing.id.0
+                && durable_response == &response_json
+                && response_comment == &comment
+                && durable_responder == &responder_user_id
+        );
+    match delivery {
+        Ok(_outcome) => {}
+        Err(_error)
+            if exact_operation
+                && matches!(
+                    operation.state,
+                    SessionDeliveryState::Claimed
+                        | SessionDeliveryState::InFlight
+                        | SessionDeliveryState::Acknowledged
+                        | SessionDeliveryState::Delivered
+                ) =>
+        {
+            // A concurrent exact responder owns the live claim. Its immutable
+            // operation is accepted; report the durable state instead of a
+            // spurious conflict while it may still finish successfully.
+        }
+        Err(error) => return Err(error),
+    }
+    // A queued materializer may win the race and finalize between `deliver`
+    // and this read. Report the committed durable state, never a stale routing
+    // observation which says Pending beside a Delivered operation.
+    let finalized = operation.state == SessionDeliveryState::Delivered;
 
     Ok(Json(RespondToFeedbackResponse {
-        id: record.id.0.to_string(),
-        task_id: record.task_id,
-        status: db_to_contract_status(&record.status),
-        message: Some("Feedback response recorded successfully".to_string()),
+        id: existing.id.0.to_string(),
+        task_id: existing.task_id,
+        status: if finalized {
+            ah_rest_api_contract::FeedbackStatus::Answered
+        } else {
+            ah_rest_api_contract::FeedbackStatus::Pending
+        },
+        delivery_operation_id: Some(operation_id),
+        delivery_operation_state: Some(operation.state.as_str().to_string()),
+        message: Some(if finalized {
+            "Feedback response delivered and recorded successfully".to_string()
+        } else if operation.state == SessionDeliveryState::Pending {
+            "Feedback response queued for the active session materializer".to_string()
+        } else {
+            format!(
+                "Feedback response accepted; durable delivery is {}",
+                operation.state.as_str()
+            )
+        }),
         response: response_payload,
         comment,
     }))
@@ -829,7 +895,7 @@ pub async fn withdraw_feedback(
     Path((task_id, feedback_id)): Path<(String, String)>,
 ) -> ServerResult<Json<WithdrawFeedbackResponse>> {
     let fid = parse_feedback_id(&feedback_id)?;
-    let store = FeedbackRequestStore::new(state.db.pool(), &tenant_ctx);
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
 
     // Verify the feedback exists and belongs to this task
     let existing = store

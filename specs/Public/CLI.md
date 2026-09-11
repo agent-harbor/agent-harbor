@@ -585,14 +585,19 @@ remote commands.
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message <TEXT> [--as <PARTICIPANT>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message-file <FILE> [--as <PARTICIPANT>] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
 `show` has alias `get`, and `logs` has alias `tail`. If neither prompt input
 flag is supplied, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
+
+`--operation-id <ID>` supplies the stable durable operation identifier returned
+by the prompt API. Reusing it with the exact same prompt and attribution safely
+reports the existing delivery state; reusing it with any changed payload is a
+conflict.
 
 `--as <PARTICIPANT>` (alias `--on-behalf-of <USER>`) attributes the delivered
 message to a specific [participant](Multi-Participant-Sessions.md) — e.g. a bridge

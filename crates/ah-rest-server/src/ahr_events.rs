@@ -27,10 +27,15 @@ use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::{AhrWriter, WriterConfig, now_ns};
 use ah_rest_api_contract::SessionEvent;
 use anyhow::{Context, Result};
+use fs2::FileExt;
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, trace, warn};
+
+const DELIVERY_OPERATION_ID_FIELD: &str = "_ah_delivery_operation_id";
+const DELIVERY_EVENT_INDEX_FIELD: &str = "_ah_delivery_event_index";
 
 /// Manages per-session AHR event writers.
 ///
@@ -112,6 +117,36 @@ impl AhrEventWriterRegistry {
         Ok(writer)
     }
 
+    /// Serialize AHR block writes and idempotence scans across registry and
+    /// process boundaries. Multiple REST workers may share a recordings
+    /// directory, while the writer registry mutex protects only one process.
+    fn lock_session_events(&self, session_id: &str) -> Result<File> {
+        anyhow::ensure!(
+            is_safe_session_id_component(session_id),
+            "refusing to lock AHR events for unsafe session_id"
+        );
+        let session_dir = self.recordings_dir.join(session_id);
+        std::fs::create_dir_all(&session_dir).with_context(|| {
+            format!(
+                "creating AHR session directory at {}",
+                session_dir.display()
+            )
+        })?;
+        let lock_path = session_dir.join("events.ahr.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            // The inode carries only the advisory lock. Preserve it across
+            // open calls instead of implying that opening may truncate it.
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("opening AHR event lock at {}", lock_path.display()))?;
+        FileExt::lock_exclusive(&lock)
+            .with_context(|| format!("locking AHR events at {}", lock_path.display()))?;
+        Ok(lock)
+    }
+
     /// Write a session event to the AHR file if the policy says to.
     ///
     /// Returns Ok(()) even if writing is skipped (policy disabled, etc.)
@@ -125,6 +160,18 @@ impl AhrEventWriterRegistry {
         if !self.policy.writes_to_ahr() {
             return Ok(());
         }
+
+        let _file_lock = match self.lock_session_events(session_id) {
+            Ok(lock) => lock,
+            Err(error) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %error,
+                    "Failed to lock AHR events, skipping AHR write"
+                );
+                return Ok(());
+            }
+        };
 
         let writer = match self.get_or_create_writer(session_id) {
             Ok(w) => w,
@@ -166,6 +213,194 @@ impl AhrEventWriterRegistry {
         Ok(())
     }
 
+    /// Durably append one event index at most once.
+    ///
+    /// Delivery finalization can commit in SQL immediately before a process
+    /// crash. Recovery therefore replays this projection. The AHR event index
+    /// is the SQL session cursor minus one; an existing matching record is an
+    /// idempotent success, while a different payload at that index is a hard
+    /// integrity error. The block flush is part of success for this strict
+    /// path, so callers never checkpoint an unflushed mirror.
+    pub fn write_event_once(
+        &self,
+        session_id: &str,
+        event: &SessionEvent,
+        event_idx: u32,
+    ) -> Result<bool> {
+        if !self.policy.writes_to_ahr() {
+            return Ok(false);
+        }
+
+        let _file_lock = self.lock_session_events(session_id)?;
+        let writer = self.get_or_create_writer(session_id)?;
+        let mut writer_guard = writer.lock().map_err(|error| {
+            anyhow::anyhow!("AHR writer lock poisoned for session {session_id}: {error}")
+        })?;
+        writer_guard
+            .flush_current_block()
+            .with_context(|| format!("flushing AHR before idempotence scan for {session_id}"))?;
+
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        let expected_payload = serde_json::to_vec(event)?;
+        let expected_tag = session_event_kind_tag(event);
+        let mut existing: Option<(u8, Vec<u8>)> = None;
+        let mut matching_index_count = 0_usize;
+        if events_path.exists() {
+            let mut reader = AhrReader::new(&events_path).with_context(|| {
+                format!("opening AHR idempotence scan at {}", events_path.display())
+            })?;
+            reader
+                .visit_agent_event_records(|_timestamp, candidate_idx, tag, payload| {
+                    if candidate_idx == event_idx {
+                        matching_index_count += 1;
+                        existing = Some((tag, payload.to_vec()));
+                    }
+                    Ok(())
+                })
+                .with_context(|| {
+                    format!(
+                        "scanning AHR idempotence index at {}",
+                        events_path.display()
+                    )
+                })?;
+        }
+        if let Some((tag, payload)) = existing {
+            anyhow::ensure!(
+                matching_index_count == 1,
+                "AHR event index {event_idx} for session {session_id} occurs \
+                 {matching_index_count} times"
+            );
+            anyhow::ensure!(
+                tag == expected_tag && payload == expected_payload,
+                "AHR event index {event_idx} for session {session_id} contains different data"
+            );
+            return Ok(false);
+        }
+
+        writer_guard
+            .append_record(session_event_to_record(event, event_idx))
+            .with_context(|| {
+                format!("appending event {event_idx} to AHR for session {session_id}")
+            })?;
+        writer_guard
+            .flush_current_block()
+            .with_context(|| format!("flushing event {event_idx} for session {session_id}"))?;
+        Ok(true)
+    }
+
+    /// Durably append one delivery projection with its stable journal identity.
+    ///
+    /// Under `AhrOnly`, ordinary events do not occupy `session_events` rows, so
+    /// the SQL sequence of a finalized delivery can already exist as an AHR
+    /// event index. The reserved JSON fields let recovery find the exact
+    /// operation/event pair after a crash while remaining transparent to
+    /// `SessionEvent` readers. Indexed policies retain the stricter SQL/AHR
+    /// cursor equality; AHR-only projection selects the next free index.
+    pub fn write_delivery_event_once(
+        &self,
+        session_id: &str,
+        event: &SessionEvent,
+        operation_id: &str,
+        operation_event_index: usize,
+        preferred_event_idx: u32,
+    ) -> Result<(bool, u32)> {
+        if !self.policy.writes_to_ahr() {
+            return Ok((false, preferred_event_idx));
+        }
+
+        let _file_lock = self.lock_session_events(session_id)?;
+        let operation_event_index = u64::try_from(operation_event_index)
+            .context("delivery operation event index exceeds AHR metadata")?;
+        let expected_payload = delivery_event_payload(event, operation_id, operation_event_index)?;
+        let expected_tag = session_event_kind_tag(event);
+        let writer = self.get_or_create_writer(session_id)?;
+        let mut writer_guard = writer.lock().map_err(|error| {
+            anyhow::anyhow!("AHR writer lock poisoned for session {session_id}: {error}")
+        })?;
+        writer_guard
+            .flush_current_block()
+            .with_context(|| format!("flushing AHR before delivery scan for {session_id}"))?;
+
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        let mut identity_matches = Vec::new();
+        let mut preferred_occupied = false;
+        let mut maximum_event_idx = None::<u32>;
+        if events_path.exists() {
+            let mut reader = AhrReader::new(&events_path).with_context(|| {
+                format!("opening AHR delivery scan at {}", events_path.display())
+            })?;
+            reader
+                .visit_agent_event_records(|_timestamp, candidate_idx, tag, payload| {
+                    maximum_event_idx = Some(
+                        maximum_event_idx
+                            .map_or(candidate_idx, |current| current.max(candidate_idx)),
+                    );
+                    preferred_occupied |= candidate_idx == preferred_event_idx;
+                    if delivery_event_identity(payload).is_some_and(
+                        |(candidate_id, candidate_index)| {
+                            candidate_id == operation_id && candidate_index == operation_event_index
+                        },
+                    ) {
+                        identity_matches.push((candidate_idx, tag, payload.to_vec()));
+                    }
+                    Ok(())
+                })
+                .with_context(|| {
+                    format!(
+                        "scanning AHR delivery identities at {}",
+                        events_path.display()
+                    )
+                })?;
+        }
+
+        anyhow::ensure!(
+            identity_matches.len() <= 1,
+            "AHR delivery identity {operation_id}/{operation_event_index} for session \
+             {session_id} occurs {} times",
+            identity_matches.len()
+        );
+        if let Some((event_idx, tag, payload)) = identity_matches.pop() {
+            anyhow::ensure!(
+                tag == expected_tag && payload == expected_payload,
+                "AHR delivery identity {operation_id}/{operation_event_index} for session \
+                 {session_id} contains different data"
+            );
+            return Ok((false, event_idx));
+        }
+
+        let event_idx = if preferred_occupied {
+            anyhow::ensure!(
+                !self.policy.writes_to_sqlite(),
+                "AHR event index {preferred_event_idx} for session {session_id} contains \
+                 data outside delivery identity {operation_id}/{operation_event_index}"
+            );
+            maximum_event_idx.and_then(|index| index.checked_add(1)).ok_or_else(|| {
+                anyhow::anyhow!("AHR event index space exhausted for {session_id}")
+            })?
+        } else {
+            preferred_event_idx
+        };
+        writer_guard
+            .append_record(Record::AgentEvent(RecAgentEvent::new(
+                now_ns(),
+                event_idx,
+                expected_tag,
+                expected_payload,
+            )))
+            .with_context(|| {
+                format!(
+                    "appending delivery {operation_id}/{operation_event_index} to AHR for \
+                     session {session_id}"
+                )
+            })?;
+        writer_guard.flush_current_block().with_context(|| {
+            format!(
+                "flushing delivery {operation_id}/{operation_event_index} for session {session_id}"
+            )
+        })?;
+        Ok((true, event_idx))
+    }
+
     /// Append an already-decoded AHR `Record` to the session's events file.
     ///
     /// Used by the M10 upstream-append REST endpoint, which receives raw
@@ -174,6 +409,7 @@ impl AhrEventWriterRegistry {
     /// uses. Bypasses `policy.writes_to_ahr()` because upstream callers
     /// already filtered.
     pub fn write_raw_record(&self, session_id: &str, record: Record) -> Result<()> {
+        let _file_lock = self.lock_session_events(session_id)?;
         let writer = self.get_or_create_writer(session_id)?;
         let mut writer_guard = writer.lock().map_err(|e| {
             anyhow::anyhow!("AHR writer lock poisoned for session {}: {}", session_id, e)
@@ -189,6 +425,13 @@ impl AhrEventWriterRegistry {
     /// This ensures all buffered events are written to disk while allowing
     /// further events to be written (e.g., post-completion status transitions).
     pub fn flush_session(&self, session_id: &str) {
+        if !self.policy.writes_to_ahr() {
+            return;
+        }
+        let Ok(_file_lock) = self.lock_session_events(session_id) else {
+            warn!(session_id = %session_id, "Failed to lock AHR events for flush");
+            return;
+        };
         if let Ok(writers) = self.writers.lock() {
             if let Some(writer) = writers.get(session_id) {
                 if let Ok(mut w) = writer.lock() {
@@ -204,6 +447,13 @@ impl AhrEventWriterRegistry {
 
     /// Remove and finalize the writer for a session (e.g., when session completes).
     pub fn finalize_session(&self, session_id: &str) {
+        if !self.policy.writes_to_ahr() {
+            return;
+        }
+        let Ok(_file_lock) = self.lock_session_events(session_id) else {
+            warn!(session_id = %session_id, "Failed to lock AHR events for finalization");
+            return;
+        };
         if let Ok(mut writers) = self.writers.lock() {
             if let Some(writer) = writers.remove(session_id) {
                 // Drop the Arc<Mutex<AhrWriter>>. If this is the last reference,
@@ -263,6 +513,35 @@ fn session_event_to_record(event: &SessionEvent, event_idx: u32) -> Record {
     let payload = serde_json::to_vec(event).unwrap_or_else(|_| b"{}".to_vec());
 
     Record::AgentEvent(RecAgentEvent::new(now_ns(), event_idx, tag, payload))
+}
+
+fn delivery_event_payload(
+    event: &SessionEvent,
+    operation_id: &str,
+    operation_event_index: u64,
+) -> Result<Vec<u8>> {
+    let mut value = serde_json::to_value(event)?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("serialized SessionEvent is not a JSON object"))?;
+    object.insert(
+        DELIVERY_OPERATION_ID_FIELD.to_string(),
+        serde_json::Value::String(operation_id.to_string()),
+    );
+    object.insert(
+        DELIVERY_EVENT_INDEX_FIELD.to_string(),
+        serde_json::Value::Number(operation_event_index.into()),
+    );
+    Ok(serde_json::to_vec(&value)?)
+}
+
+fn delivery_event_identity(payload: &[u8]) -> Option<(String, u64)> {
+    let value = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
+    let object = value.as_object()?;
+    Some((
+        object.get(DELIVERY_OPERATION_ID_FIELD)?.as_str()?.to_string(),
+        object.get(DELIVERY_EVENT_INDEX_FIELD)?.as_u64()?,
+    ))
 }
 
 /// Reconstruct session events from an AHR events file.
@@ -503,9 +782,221 @@ pub fn is_safe_session_id_component(session_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
     use ah_rest_api_contract::{SessionEvent, SessionStatus};
     use tempfile::TempDir;
+
+    struct FailureLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl FailureLog {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ah-rest-ahr-events-{name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let file = std::fs::File::create(&path).expect("create AHR event test log");
+            Self { path, file }
+        }
+    }
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_delivery_projection_is_idempotent_and_rejects_index_conflicts() {
+        let mut log = FailureLog::new("strict-delivery-idempotence");
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let registry = AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::SqliteIndexed,
+        );
+        let original = SessionEvent::status(SessionStatus::Running, 10);
+        let first = registry.write_event_once("strict-session", &original, 7);
+        let replay = registry.write_event_once("strict-session", &original, 7);
+        let conflict = registry.write_event_once(
+            "strict-session",
+            &SessionEvent::status(SessionStatus::Failed, 11),
+            7,
+        );
+        let path = events_ahr_path(tmp.path(), "strict-session");
+        let count = count_agent_events(&path);
+        let _ = writeln!(
+            log.file,
+            "first={first:?} replay={replay:?} conflict={conflict:?} count={count:?}"
+        );
+
+        assert!(first.expect("first strict append"));
+        assert!(!replay.expect("idempotent strict replay"));
+        assert!(
+            conflict
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("different data")),
+            "same index with a different event must fail: {conflict:?}"
+        );
+        assert_eq!(count.expect("count strict AHR events"), 1);
+    }
+
+    #[test]
+    fn strict_delivery_projection_serializes_independent_registries() {
+        let mut log = FailureLog::new("strict-delivery-cross-registry-lock");
+        let tmp = TempDir::new().expect("create cross-registry AHR tempdir");
+        let first_registry = AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::SqliteIndexed,
+        );
+        let held_lock = first_registry
+            .lock_session_events("shared-session")
+            .expect("hold first registry's session lock");
+        let second_registry = AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::SqliteIndexed,
+        );
+        let event = SessionEvent::status(SessionStatus::Running, 10);
+        let thread_event = event.clone();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let result = second_registry.write_delivery_event_once(
+                "shared-session",
+                &thread_event,
+                "shared-operation",
+                0,
+                0,
+            );
+            result_tx.send(result).expect("report blocked writer result");
+        });
+
+        let blocked = matches!(
+            result_rx.recv_timeout(std::time::Duration::from_millis(150)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(held_lock);
+        let first = result_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("independent registry should resume after lock release");
+        writer.join().expect("join independent registry writer");
+        let replay = first_registry.write_delivery_event_once(
+            "shared-session",
+            &event,
+            "shared-operation",
+            0,
+            0,
+        );
+        let path = events_ahr_path(tmp.path(), "shared-session");
+        let count = count_agent_events(&path);
+        let _ = writeln!(
+            log.file,
+            "blocked={blocked} first={first:?} replay={replay:?} count={count:?}"
+        );
+
+        assert!(
+            blocked,
+            "independent AHR registries must share the file lock"
+        );
+        assert_eq!(first.expect("first cross-registry projection"), (true, 0));
+        assert_eq!(
+            replay.expect("cross-registry idempotent replay"),
+            (false, 0)
+        );
+        assert_eq!(count.expect("count cross-registry AHR events"), 1);
+    }
+
+    #[test]
+    fn strict_delivery_projection_rejects_preexisting_duplicate_index() {
+        let mut log = FailureLog::new("strict-delivery-duplicate-index");
+        let tmp = TempDir::new().expect("create duplicate-index tempdir");
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        let event = SessionEvent::status(SessionStatus::Running, 10);
+        registry
+            .write_event("duplicate-session", &event, 4)
+            .expect("append first duplicate fixture");
+        registry
+            .write_event("duplicate-session", &event, 4)
+            .expect("append second duplicate fixture");
+        let result = registry.write_event_once("duplicate-session", &event, 4);
+        let path = events_ahr_path(tmp.path(), "duplicate-session");
+        let count = count_agent_events(&path);
+        let _ = writeln!(log.file, "result={result:?} count={count:?}");
+
+        assert!(
+            result.as_ref().is_err_and(|error| error.to_string().contains("occurs 2 times")),
+            "strict recovery must quarantine an already-duplicated cursor: {result:?}"
+        );
+        assert_eq!(count.expect("count duplicate fixture records"), 2);
+    }
+
+    #[test]
+    fn ahr_only_delivery_projection_uses_stable_identity_after_index_collision() {
+        let mut log = FailureLog::new("ahr-only-delivery-index-collision");
+        let tmp = TempDir::new().expect("create AHR-only projection tempdir");
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        let ordinary = SessionEvent::status(SessionStatus::Running, 10);
+        let delivered = SessionEvent::user_input("continue".to_string(), "text", None, None, 11);
+        registry
+            .write_event("ahr-only-delivery", &ordinary, 0)
+            .expect("append ordinary AHR-only event");
+
+        let first = registry.write_delivery_event_once(
+            "ahr-only-delivery",
+            &delivered,
+            "stable-delivery-operation",
+            0,
+            0,
+        );
+        let replay = registry.write_delivery_event_once(
+            "ahr-only-delivery",
+            &delivered,
+            "stable-delivery-operation",
+            0,
+            0,
+        );
+        let conflict = registry.write_delivery_event_once(
+            "ahr-only-delivery",
+            &SessionEvent::user_input("changed".to_string(), "text", None, None, 12),
+            "stable-delivery-operation",
+            0,
+            0,
+        );
+        registry.flush_session("ahr-only-delivery");
+        let reconstructed =
+            reconstruct_session_events(&events_ahr_path(tmp.path(), "ahr-only-delivery"));
+        let _ = writeln!(
+            log.file,
+            "first={first:?} replay={replay:?} conflict={conflict:?} reconstructed={reconstructed:?}"
+        );
+
+        assert_eq!(first.expect("first delivery projection"), (true, 1));
+        assert_eq!(replay.expect("stable delivery replay"), (false, 1));
+        assert!(
+            conflict
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("contains different data")),
+            "the stable projection identity must reject changed payload: {conflict:?}"
+        );
+        assert_eq!(
+            reconstructed.expect("reconstruct enriched delivery event"),
+            vec![ordinary, delivered],
+            "reserved projection metadata must be transparent to AHR history readers"
+        );
+    }
 
     #[test]
     fn test_roundtrip_status_event() {

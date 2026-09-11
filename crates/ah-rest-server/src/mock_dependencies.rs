@@ -561,6 +561,23 @@ impl TaskController for MockTaskController {
         Ok(())
     }
 
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        let mut guard = self.injected_messages.lock().await;
+        guard
+            .entry(session_id.to_string())
+            .or_default()
+            .push(message.as_bytes().to_vec());
+        Ok(())
+    }
+
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         {
             let mut guard = self.injected_messages.lock().await;

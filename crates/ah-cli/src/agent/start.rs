@@ -85,6 +85,17 @@ const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const REMOTE_STARTING_POINT_TOOL_ID: &str = "ah-remote-starting-point";
+const TASK_MANAGER_SOCKET_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const TASK_MANAGER_SOCKET_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const ACP_PROMPT_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ACP_PROMPT_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ACP_PROMPT_QUEUE_CAPACITY: usize = 8;
+
+struct DirectSocketPrompt {
+    operation_id: String,
+    text: String,
+    completed: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
 const CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
 // Keep this aligned with ah-agents' CLAUDE_OAUTH_REFRESH_BUFFER_SECS. The CLI
 // decides whether the stricter typed refresh path is needed before calling it.
@@ -133,6 +144,28 @@ struct RecorderLifecycleSink {
     enabled: bool,
     task_manager_socket: Option<PathBuf>,
     session_id: Option<String>,
+}
+
+/// Bound task-manager writes so a disconnected or non-reading peer cannot
+/// strand an ACP launcher during startup, event forwarding, or shutdown.
+async fn write_task_manager_message_bounded<W>(
+    writer: &mut W,
+    message: &ah_core::task_manager_wire::TaskManagerMessage,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(TASK_MANAGER_SOCKET_WRITE_TIMEOUT, message.write_to(writer))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "task-manager socket write timed out after {} seconds",
+                    TASK_MANAGER_SOCKET_WRITE_TIMEOUT.as_secs()
+                ),
+            )
+        })?
 }
 
 impl RecorderLifecycleSink {
@@ -191,12 +224,14 @@ async fn emit_session_log_to_task_manager_socket(
             socket_path.display()
         )
     })?;
-    TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
-        session_id: session_id.as_bytes().to_vec(),
-        runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
-        last_event_seq: 0,
-    })
-    .write_to(&mut stream)
+    write_task_manager_message_bounded(
+        &mut stream,
+        &TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        }),
+    )
     .await
     .context("sending task manager RegisterRunner frame")?;
 
@@ -207,11 +242,73 @@ async fn emit_session_log_to_task_manager_socket(
         tool_execution_id.map(str::to_string),
         timestamp,
     );
-    TaskManagerMessage::SessionEvent(event)
-        .write_to(&mut stream)
+    write_task_manager_message_bounded(&mut stream, &TaskManagerMessage::SessionEvent(event))
         .await
         .context("sending task manager lifecycle log event")?;
     Ok(())
+}
+
+/// Identify one socket as a structured-prompt consumer without registering it
+/// as the session's event recorder. The dedicated typed opener prevents an
+/// ordinary recorder session id from being mistaken for this reverse channel.
+async fn write_prompt_subscriber_registration<W>(
+    writer: &mut W,
+    session_id: &str,
+) -> anyhow::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    write_task_manager_message_bounded(
+        writer,
+        &ah_core::task_manager_wire::TaskManagerMessage::RegisterPromptSubscriber(
+            session_id.as_bytes().to_vec(),
+        ),
+    )
+    .await
+    .context("writing structured-prompt registration")?;
+    Ok(())
+}
+
+/// A one-turn direct ACP launch has no follow-up phase after its terminal
+/// status. Only interactive launches may advertise the reverse prompt channel
+/// that the dispatch loop below consumes.
+fn direct_acp_structured_prompt_enabled(non_interactive: bool) -> bool {
+    !non_interactive
+}
+
+/// Bound the launcher's second-stage write into ACP stdio. The task manager's
+/// acknowledgement covers the reverse socket frame; if the agent process then
+/// stops reading stdin, the launcher must revoke readiness instead of hanging
+/// forever while continuing to look like a live consumer.
+async fn await_acp_prompt_dispatch<F>(dispatch: F) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    tokio::time::timeout(ACP_PROMPT_DISPATCH_TIMEOUT, dispatch).await.map_err(|_| {
+        anyhow::anyhow!(
+            "ACP prompt dispatch timed out after {} seconds",
+            ACP_PROMPT_DISPATCH_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+async fn dispatch_direct_socket_prompt(
+    session: &mut ah_agents::AcpAgentSession,
+    prompt: DirectSocketPrompt,
+) -> anyhow::Result<()> {
+    tracing::debug!(
+        operation_id = %prompt.operation_id,
+        "Dispatching durable structured-prompt operation into ACP"
+    );
+    let result = await_acp_prompt_dispatch(session.send_prompt(&prompt.text))
+        .await
+        .map_err(|error| error.to_string());
+    let failure = result.as_ref().err().cloned();
+    let _ = prompt.completed.send(result);
+    match failure {
+        Some(error) => Err(anyhow::anyhow!(error)).context("dispatch structured follow-up prompt"),
+        None => Ok(()),
+    }
 }
 
 fn clean_guest_cwd(value: Option<&str>) -> Option<String> {
@@ -8454,16 +8551,18 @@ impl AgentStartArgs {
         // Register this ACP runner before sending events. Consumers still accept
         // the legacy raw session-id opener, but the versioned frame is the
         // durable daemon/runner protocol and preserves resume metadata.
-        TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
-            session_id: session_id.as_bytes().to_vec(),
-            runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
-            last_event_seq: 0,
-        })
-        .write_to(&mut socket)
+        write_task_manager_message_bounded(
+            &mut socket,
+            &TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+                last_event_seq: 0,
+            }),
+        )
         .await
         .context("Failed to write task-manager runner registration")?;
 
-        let (mut socket_reader, writer) = tokio::io::split(socket);
+        let (primary_socket_reader, writer) = tokio::io::split(socket);
 
         // Get the ACP agent command from config
         let acp_command = config
@@ -8514,6 +8613,12 @@ impl AgentStartArgs {
             .context("Failed to create ACP session")?;
         info!("AcpAgentSession created successfully");
 
+        // ACP EndTurn is repromptable by default. A direct non-interactive
+        // launch has deliberately disabled the reverse prompt subscriber, so
+        // make its first completed turn terminal; interactive launches retain
+        // the process for durable follow-up delivery.
+        session.set_terminate_after_turn(self.non_interactive);
+
         // Drive the session's terminal/fs routing via the single `CommandRedirect`
         // DECISION rather than only the ambient env. The parent (`ah ssh` /
         // `ah task`) built one `CommandRedirect::Remote` and serialized its
@@ -8546,7 +8651,7 @@ impl AgentStartArgs {
             while let Some((sid, event)) = event_rx.recv().await {
                 if let Some(session_event) = task_event_to_session_event(&sid, &event) {
                     let msg = TaskManagerMessage::SessionEvent(session_event);
-                    if let Err(e) = msg.write_to(&mut writer).await {
+                    if let Err(e) = write_task_manager_message_bounded(&mut writer, &msg).await {
                         tracing::error!("Failed to forward event to task manager socket: {}", e);
                         break;
                     }
@@ -8555,8 +8660,13 @@ impl AgentStartArgs {
 
             // Explicitly flush the socket to ensure all events are sent before we exit.
             // Without this, buffered writes might be discarded when the writer is dropped.
-            if let Err(e) = writer.flush().await {
-                tracing::warn!("Failed to flush task manager socket: {}", e);
+            match tokio::time::timeout(TASK_MANAGER_SOCKET_WRITE_TIMEOUT, writer.flush()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("Failed to flush task manager socket: {}", e),
+                Err(_) => tracing::warn!(
+                    timeout_seconds = TASK_MANAGER_SOCKET_WRITE_TIMEOUT.as_secs(),
+                    "Timed out flushing task manager socket"
+                ),
             }
         });
 
@@ -8606,94 +8716,280 @@ impl AgentStartArgs {
 
         // Start the session
         info!("Starting ACP session...");
-        session.start().await.context("Failed to start ACP session")?;
+        if let Err(error) = session.start().await {
+            session.detach_sinks();
+            drop(session);
+            drop(primary_socket_reader);
+            let _ = socket_writer_task.await;
+            return Err(error).context("Failed to start ACP session");
+        }
         info!("ACP session started, waiting for completion or follow-up prompts...");
 
-        // Spawn a task that reads control frames from the task-manager socket
-        // and forwards SendPrompt requests into a channel. The launcher's main
-        // task drains the channel and dispatches into `session.send_prompt`.
-        // This is the back half of `LocalTaskManager::send_prompt` (which writes
-        // SendPrompt frames into recorder_senders) and unblocks the test harness's
-        // mid-session prompt injection path.
-        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let session_id_for_socket_reader = session_id.clone();
-        let socket_reader_task = tokio::spawn(async move {
-            loop {
-                match TaskManagerMessage::read_from(&mut socket_reader).await {
-                    Ok(TaskManagerMessage::SendPrompt(bytes)) => match String::from_utf8(bytes) {
-                        Ok(text) => {
-                            tracing::info!(
-                                session_id = %session_id_for_socket_reader,
-                                prompt_len = text.len(),
-                                "Received SendPrompt from task manager socket"
-                            );
-                            if prompt_tx.send(text).is_err() {
-                                tracing::debug!("Prompt receiver dropped; exiting socket reader");
-                                break;
+        let (prompt_tx, mut prompt_rx) =
+            tokio::sync::mpsc::channel::<DirectSocketPrompt>(ACP_PROMPT_QUEUE_CAPACITY);
+        let socket_reader_task = if direct_acp_structured_prompt_enabled(self.non_interactive) {
+            // Structured follow-up prompts travel on a dedicated reverse channel.
+            // Register only after the ACP session has started: registration is the
+            // readiness signal observed by the task manager, so it must not be
+            // visible while there is not yet a consumer capable of dispatching a
+            // frame through `session.send_prompt`.
+            let prompt_socket = async {
+                let mut prompt_socket = ipc_connect(socket_path)
+                    .await
+                    .context("connect structured-prompt subscriber socket")?;
+                write_prompt_subscriber_registration(&mut prompt_socket, &session_id)
+                    .await
+                    .context("write structured-prompt registration")?;
+                match tokio::time::timeout(
+                    TASK_MANAGER_SOCKET_READ_TIMEOUT,
+                    TaskManagerMessage::read_from(&mut prompt_socket),
+                )
+                .await
+                {
+                    Ok(Ok(TaskManagerMessage::PromptSubscriberReady(1))) => {}
+                    Ok(Ok(other)) => {
+                        anyhow::bail!("unexpected structured-prompt readiness frame: {other:?}")
+                    }
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(_) => anyhow::bail!("structured-prompt readiness timed out"),
+                }
+                anyhow::Ok(prompt_socket)
+            }
+            .await;
+            match prompt_socket {
+                Err(error) => {
+                    // This launcher has no viewer, so the reverse socket is
+                    // its only possible follow-up source. Continuing after a
+                    // failed registration would leave a headless ACP process
+                    // alive after EndTurn with no way to prompt it again.
+                    tracing::error!(
+                        session_id = %session_id,
+                        %error,
+                        "Structured-prompt reverse channel unavailable"
+                    );
+                    drop(prompt_tx);
+                    let stop_result = session.stop().await;
+                    session.detach_sinks();
+                    drop(session);
+                    drop(primary_socket_reader);
+                    if let Err(writer_error) = socket_writer_task.await {
+                        tracing::warn!(%writer_error, "Socket writer task failed during prompt setup cleanup");
+                    }
+                    return match stop_result {
+                        Ok(()) => Err(error).context("establish structured-prompt reverse channel"),
+                        Err(stop_error) => Err(error).context(format!(
+                            "establish structured-prompt reverse channel; stopping the started ACP session also failed: {stop_error}"
+                        )),
+                    };
+                }
+                Ok(mut prompt_socket) => {
+                    // Spawn a task that reads control frames from the dedicated prompt socket
+                    // and forwards SendPrompt requests into a channel. The launcher's main
+                    // task drains the channel and dispatches into `session.send_prompt`.
+                    // This is the back half of `TaskManager::send_prompt`: successful reads
+                    // are dispatched through the ACP session's structured prompt API.
+                    let session_id_for_socket_reader = session_id.clone();
+                    let replay_cache =
+                        ah_core::structured_prompt::PromptOperationReplayCache::default();
+                    let socket_reader_task = tokio::spawn(async move {
+                        loop {
+                            let frame = tokio::time::timeout(
+                                TASK_MANAGER_SOCKET_READ_TIMEOUT,
+                                TaskManagerMessage::read_from(&mut prompt_socket),
+                            )
+                            .await;
+                            match frame {
+                                Ok(Ok(TaskManagerMessage::SendPromptOperation(operation))) => {
+                                    let operation_id =
+                                        match String::from_utf8(operation.operation_id) {
+                                            Ok(id) if !id.is_empty() => id,
+                                            _ => break,
+                                        };
+                                    let prompt = operation.prompt;
+                                    let outcome = match replay_cache
+                                        .classify(&operation_id, &prompt)
+                                    {
+                                        ah_core::structured_prompt::PromptOperationReplay::Completed(
+                                            outcome,
+                                        ) => outcome,
+                                        ah_core::structured_prompt::PromptOperationReplay::PayloadConflict => {
+                                            ah_core::structured_prompt::PromptWriteOutcome::Ambiguous(
+                                                format!(
+                                                    "stable operation {operation_id} was replayed with a different prompt"
+                                                ),
+                                            )
+                                        }
+                                        ah_core::structured_prompt::PromptOperationReplay::Fresh => {
+                                            let text = match std::str::from_utf8(&prompt) {
+                                                Ok(text) => text.to_string(),
+                                                Err(_) => break,
+                                            };
+                                            let (completed, completion) =
+                                                tokio::sync::oneshot::channel();
+                                            let queued = tokio::time::timeout(
+                                                ACP_PROMPT_QUEUE_TIMEOUT,
+                                                prompt_tx.send(DirectSocketPrompt {
+                                                    operation_id: operation_id.clone(),
+                                                    text,
+                                                    completed,
+                                                }),
+                                            )
+                                            .await;
+                                            let outcome = match queued {
+                                                Ok(Ok(())) => match tokio::time::timeout(
+                                                    ACP_PROMPT_DISPATCH_TIMEOUT
+                                                        + std::time::Duration::from_secs(1),
+                                                    completion,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(Ok(()))) => ah_core::structured_prompt::PromptWriteOutcome::Accepted,
+                                                    Ok(Ok(Err(error))) => ah_core::structured_prompt::PromptWriteOutcome::Ambiguous(error),
+                                                    Ok(Err(_)) => ah_core::structured_prompt::PromptWriteOutcome::Ambiguous(
+                                                        "ACP dispatch loop closed".to_string(),
+                                                    ),
+                                                    Err(_) => ah_core::structured_prompt::PromptWriteOutcome::Ambiguous(
+                                                        "ACP dispatch completion timed out".to_string(),
+                                                    ),
+                                                },
+                                                Ok(Err(_)) => ah_core::structured_prompt::PromptWriteOutcome::ExplicitlyRejected(
+                                                    "ACP dispatch queue closed before enqueue".to_string(),
+                                                ),
+                                                Err(_) => ah_core::structured_prompt::PromptWriteOutcome::ExplicitlyRejected(
+                                                    "ACP dispatch queue timed out before enqueue".to_string(),
+                                                ),
+                                            };
+                                            replay_cache.record(
+                                                &operation_id,
+                                                &prompt,
+                                                &outcome,
+                                            );
+                                            outcome
+                                        }
+                                    };
+                                    let (ack_status, ack_detail) = outcome.acknowledgement_fields();
+                                    let ack = TaskManagerMessage::PromptDeliveryAck(
+                                        ah_core::task_manager_wire::PromptDeliveryAckPayload {
+                                            operation_id: operation_id.into_bytes(),
+                                            accepted: ack_status,
+                                            detail: ack_detail,
+                                        },
+                                    );
+                                    if write_task_manager_message_bounded(&mut prompt_socket, &ack)
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(Ok(other)) => {
+                                    tracing::trace!(
+                                        session_id = %session_id_for_socket_reader,
+                                        ?other,
+                                        "Ignoring non-SendPrompt frame on launcher socket reader"
+                                    );
+                                }
+                                Ok(Err(e)) => {
+                                    if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                                        tracing::debug!(
+                                            session_id = %session_id_for_socket_reader,
+                                            error = %e,
+                                            "Task-manager socket reader exited"
+                                        );
+                                    }
+                                    break;
+                                }
+                                Err(_) => {
+                                    tracing::debug!(
+                                        session_id = %session_id_for_socket_reader,
+                                        "Task-manager prompt socket read timed out"
+                                    );
+                                    break;
+                                }
                             }
                         }
-                        Err(e) => {
-                            tracing::warn!(
-                                session_id = %session_id_for_socket_reader,
-                                error = %e,
-                                "Discarding SendPrompt with non-UTF-8 bytes"
-                            );
-                        }
-                    },
-                    Ok(other) => {
-                        tracing::trace!(
-                            session_id = %session_id_for_socket_reader,
-                            ?other,
-                            "Ignoring non-SendPrompt frame on launcher socket reader"
-                        );
-                    }
-                    Err(e) => {
-                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                            tracing::debug!(
-                                session_id = %session_id_for_socket_reader,
-                                error = %e,
-                                "Task-manager socket reader exited"
-                            );
-                        }
-                        break;
-                    }
+                    });
+                    Some(socket_reader_task)
                 }
             }
-        });
+        } else {
+            // REST-created direct sessions are one-turn noninteractive
+            // launches. Leaving this sender alive would not advertise a
+            // socket, but dropping it also makes the disabled state explicit.
+            drop(prompt_tx);
+            None
+        };
 
         // Drive the session until it ends, while concurrently dispatching any
         // SendPrompt frames that arrive from the task manager.
-        loop {
+        let prompt_channel_open = socket_reader_task.is_some();
+        let session_result = loop {
             tokio::select! {
                 biased;
-                prompt = prompt_rx.recv() => {
+                prompt = prompt_rx.recv(), if prompt_channel_open => {
                     match prompt {
-                        Some(text) => {
-                            if let Err(e) = session.send_prompt(&text).await {
+                        Some(prompt) => {
+                            if let Err(error) = dispatch_direct_socket_prompt(&mut session, prompt).await {
                                 tracing::error!(
                                     session_id = %session_id,
-                                    error = %e,
-                                    "Failed to dispatch SendPrompt into ACP session"
+                                    %error,
+                                    "Failed to dispatch SendPrompt into ACP session; revoking subscriber"
                                 );
+                                break Err(error);
                             }
                         }
                         None => {
-                            // Sender dropped (socket reader exited). Fall through
-                            // to wait for the session to end.
+                            // This direct launcher has no viewer. Once its only
+                            // follow-up source disappears it must revoke the
+                            // lease and stop the ACP child instead of becoming
+                            // a headless process that can never be prompted.
+                            // Give a simultaneously exiting child a short
+                            // chance to publish its authoritative status so a
+                            // normal two-socket teardown is not mislabeled.
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(250),
+                                session.run_until_ended(),
+                            )
+                            .await
+                            {
+                                Ok(result) => break result.context("ACP session failed"),
+                                Err(_) => break Err(anyhow::anyhow!(
+                                    "structured-prompt source closed while ACP session was running"
+                                )),
+                            }
                         }
                     }
                 }
                 res = session.run_until_ended() => {
-                    res.context("ACP session failed")?;
-                    break;
+                    // `run_until_ended` observes process termination, not an
+                    // ACP turn boundary. A live process remains pending here
+                    // and continues to accept prompts through the other select
+                    // branch. Once this future resolves, keeping the socket
+                    // registered would advertise a dead consumer.
+                    break res.context("ACP session failed");
+                }
+            }
+        };
+
+        // Revoke readiness before any fallible session-result propagation.
+        // Dropping the write half closes the connection after the reader is
+        // cancelled, and awaiting the task guarantees it cannot remain as a
+        // detached stale subscriber.
+        if let Some(socket_reader_task) = socket_reader_task {
+            socket_reader_task.abort();
+            if let Err(error) = socket_reader_task.await {
+                if !error.is_cancelled() {
+                    tracing::warn!(%error, "Structured-prompt socket reader task failed");
                 }
             }
         }
-        info!("ACP session completed");
+        drop(primary_socket_reader);
 
-        // Stop the socket reader task — it will also exit on its own when the
-        // socket closes, but aborting ensures we don't block on it.
-        socket_reader_task.abort();
+        if session_result.is_ok() {
+            info!("ACP session completed");
+        } else if let Err(error) = session.stop().await {
+            tracing::warn!(%error, "Failed to stop ACP session after run failure");
+        }
 
         // Explicitly detach sinks to close the channel sender.
         // The sinks field is Arc<Mutex<Vec<...>>> so dropping the session alone
@@ -8708,6 +9004,8 @@ impl AgentStartArgs {
         if let Err(e) = socket_writer_task.await {
             tracing::warn!("Socket writer task panicked: {:?}", e);
         }
+
+        session_result?;
 
         info!(session_id = %session_id, "ACP session completed, all events flushed");
 
@@ -12805,6 +13103,87 @@ mod tests {
             }
             other => panic!("expected unsequenced SessionEvent::Log frame, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn direct_acp_launcher_registers_a_dedicated_prompt_subscriber() {
+        let log = create_test_log("direct-acp-prompt-subscriber-registration");
+        let _failure_log = FailureLog(log.clone());
+        let (mut client, mut server) = tokio::io::duplex(256);
+
+        let writer = tokio::spawn(async move {
+            write_prompt_subscriber_registration(&mut client, "acp-session-123").await
+        });
+        let registration = ah_core::task_manager_wire::TaskManagerMessage::read_from(&mut server)
+            .await
+            .expect("read prompt registration");
+        writer.await.expect("writer task").expect("write registration");
+        append_test_log(&log, &format!("registration={registration:?}"));
+
+        assert_eq!(
+            registration,
+            ah_core::task_manager_wire::TaskManagerMessage::RegisterPromptSubscriber(
+                b"acp-session-123".to_vec()
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_acp_task_manager_write_is_bounded_when_peer_stalls() {
+        let log = create_test_log("direct-acp-task-manager-write-timeout");
+        let _failure_log = FailureLog(log.clone());
+        let (mut writer, _non_reading_peer) = tokio::io::duplex(16);
+        let message = ah_core::task_manager_wire::TaskManagerMessage::SendPrompt(vec![0; 1024]);
+        let task =
+            tokio::spawn(
+                async move { write_task_manager_message_bounded(&mut writer, &message).await },
+            );
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(TASK_MANAGER_SOCKET_WRITE_TIMEOUT).await;
+        let result = task.await.expect("bounded writer task");
+        append_test_log(&log, &format!("result={result:?}"));
+
+        assert_eq!(
+            result.expect_err("stalled write must time out").kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_acp_prompt_dispatch_is_bounded_when_agent_stalls() {
+        let log = create_test_log("direct-acp-prompt-dispatch-timeout");
+        let _failure_log = FailureLog(log.clone());
+        let task = tokio::spawn(async {
+            await_acp_prompt_dispatch(std::future::pending::<anyhow::Result<()>>()).await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(ACP_PROMPT_DISPATCH_TIMEOUT).await;
+        let result = task.await.expect("bounded ACP dispatch task");
+        append_test_log(&log, &format!("result={result:?}"));
+
+        assert!(
+            result
+                .expect_err("stalled ACP dispatch must time out")
+                .to_string()
+                .contains("ACP prompt dispatch timed out")
+        );
+    }
+
+    #[test]
+    fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
+        let log = create_test_log("direct-noninteractive-acp-no-prompt-subscriber");
+        let _failure_log = FailureLog(log.clone());
+        let noninteractive = direct_acp_structured_prompt_enabled(true);
+        let interactive = direct_acp_structured_prompt_enabled(false);
+        append_test_log(
+            &log,
+            &format!("noninteractive={noninteractive} interactive={interactive}"),
+        );
+
+        assert!(!noninteractive);
+        assert!(interactive);
     }
 
     /// Tests parse_bool handles yes/no, true/false, 1/0, y/n values.

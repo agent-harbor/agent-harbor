@@ -42,11 +42,51 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
-use ah_platform_api::{schema::PgNames, test_support};
+use ah_platform_api::{hosted_boot::quote_ident, schema::PgNames, test_support};
 use ah_rest_server::{DeploymentMode, Server, ServerConfig, config::PlatformConfig};
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
 use sqlx::{AnyPool, Row};
 use std::sync::Once;
+
+struct FailureLog {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl FailureLog {
+    fn new(name: &str) -> Self {
+        use std::io::Write as _;
+
+        let directory = std::path::PathBuf::from("target/test-logs/ah-rest-server/hosted-rls");
+        std::fs::create_dir_all(&directory).expect("create hosted RLS test log directory");
+        let path = directory.join(format!("{name}-{}-{}.log", std::process::id(), uniq()));
+        let mut file = std::fs::File::create(&path).expect("create unique hosted RLS test log");
+        writeln!(file, "test={name}").expect("initialize hosted RLS test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl std::fmt::Display) {
+        use std::io::Write as _;
+
+        writeln!(self.file, "{message}").expect("append hosted RLS test log");
+    }
+}
+
+impl Drop for FailureLog {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
 
 const TEST_JWT_SECRET: &str = "hosted-rls-boot-test-secret-long-enough-for-hmac";
 const TEST_WORKER_PASSWORD: &str = "hosted_rls_worker_test_pw";
@@ -163,6 +203,12 @@ async fn drop_test_database(admin_url: &str, dbname: &str, names: &PgNames) {
         .execute(&admin)
         .await
         .unwrap_or_else(|error| panic!("DROP DATABASE {dbname} failed: {error}"));
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {delivery_worker}"))
+        .execute(&admin)
+        .await
+        .expect("drop product delivery worker role");
     test_support::cleanup_isolated_pg_names(&admin, names)
         .await
         .unwrap_or_else(|error| panic!("clean isolated PostgreSQL fixture failed: {error}"));
@@ -182,6 +228,8 @@ async fn prepare_hosted_database(db_url: &str, names: &PgNames) -> (String, Stri
     .await
     .expect("one-shot product + platform migration");
     let admin = admin_pool(db_url).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
     let serving = test_support::prepare_request_login(&admin, db_url, names).await;
     // Product tables live in public while the unique platform catalog lives in
     // the test schema. Production uses public for both; this two-entry test
@@ -196,7 +244,7 @@ async fn prepare_hosted_database(db_url: &str, names: &PgNames) -> (String, Stri
     sqlx::raw_sql(&format!(
         "ALTER ROLE {worker} LOGIN PASSWORD '{password}'; \
          ALTER ROLE {worker} SET search_path = {schema}, public;",
-        worker = names.worker,
+        worker = delivery_worker,
         password = TEST_WORKER_PASSWORD,
         schema = names.schema,
     ))
@@ -209,6 +257,10 @@ async fn prepare_hosted_database(db_url: &str, names: &PgNames) -> (String, Stri
              DROP POLICY IF EXISTS ah_product_worker_global ON public.{table}; \
              CREATE POLICY ah_product_worker_global ON public.{table} \
                AS PERMISSIVE FOR ALL TO {worker} USING (true) WITH CHECK (true);",
+            // The dedicated delivery login inherits these established global
+            // worker privileges. Keeping the policies on the platform worker
+            // is important: startup audits both the inherited background
+            // contract and the delivery role's narrower direct grants.
             worker = names.worker,
         ))
         .execute(&admin)
@@ -224,14 +276,43 @@ async fn prepare_hosted_database(db_url: &str, names: &PgNames) -> (String, Stri
         .await
         .unwrap_or_else(|error| panic!("install direct worker grant for {table}: {error}"));
     }
-    sqlx::raw_sql(&format!(
-        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
-        names.worker
-    ))
-    .execute(&admin)
-    .await
-    .expect("grant worker access to product sequences");
-    let worker = url_with_login(db_url, &names.worker, TEST_WORKER_PASSWORD);
+    // Mirror the platform registry's exact sequence authority. Granting every
+    // public sequence would include audit_events_id_seq; the delivery login
+    // inherits this role, so that would silently widen its direct write-only
+    // audit grant into readable sequence authority.
+    for table in WORKER_RLS_TABLES {
+        let sequences: Vec<String> = sqlx::query_scalar(
+            "SELECT CAST(sequence_class.relname AS TEXT) \
+             FROM pg_class table_class \
+             JOIN pg_namespace table_namespace \
+               ON table_namespace.oid = table_class.relnamespace \
+             JOIN pg_attrdef column_default ON column_default.adrelid = table_class.oid \
+             JOIN pg_depend dependency ON dependency.classid = 'pg_attrdef'::regclass \
+               AND dependency.objid = column_default.oid \
+               AND dependency.refclassid = 'pg_class'::regclass \
+             JOIN pg_class sequence_class ON sequence_class.oid = dependency.refobjid \
+               AND sequence_class.relkind = 'S' \
+             WHERE table_namespace.nspname = 'public' AND table_class.relname = $1",
+        )
+        .bind(*table)
+        .fetch_all(&admin)
+        .await
+        .unwrap_or_else(|error| panic!("inspect worker sequences for {table}: {error}"));
+        for sequence in sequences {
+            let sequence = quote_ident(&sequence)
+                .unwrap_or_else(|error| panic!("quote worker sequence for {table}: {error}"));
+            sqlx::raw_sql(&format!(
+                "GRANT USAGE, SELECT ON SEQUENCE public.{sequence} TO {}",
+                names.worker
+            ))
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("grant worker access to sequence public.{sequence}: {error}")
+            });
+        }
+    }
+    let worker = url_with_login(db_url, &delivery_worker, TEST_WORKER_PASSWORD);
     let maintenance = test_support::prepare_maintenance_login(&admin, db_url, names).await;
     admin.close().await;
     (serving, worker, maintenance)
@@ -285,6 +366,7 @@ fn hosted_config(
 
 #[tokio::test]
 async fn hosted_server_boots_against_forced_rls_postgres() {
+    let mut log = FailureLog::new("hosted-clean-boot-exact-delivery-authority");
     let admin_url = admin_postgres_url().expect(
         "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
          test-hosted-serving-split-pg`; refusing a vacuous pass",
@@ -308,6 +390,7 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
     let server = match server {
         Ok(s) => s,
         Err(e) => {
+            log.record(format!("server_boot_error={e:?}"));
             drop_test_database(&admin_url, &dbname, &names).await;
             panic!("hosted server must boot against a clean forced-RLS PostgreSQL, got: {e}");
         }
@@ -340,6 +423,7 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
     }
 
     handle.abort();
+    log.record(format!("served_healthz={served}"));
     drop_test_database(&admin_url, &dbname, &names).await;
 
     assert!(
@@ -366,6 +450,7 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
 
 #[tokio::test]
 async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
+    let mut log = FailureLog::new("hosted-coexist-exact-delivery-authority");
     let admin_url = admin_postgres_url().expect(
         "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
          test-hosted-serving-split-pg`; refusing a vacuous pass",
@@ -389,6 +474,7 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
     let server = match server {
         Ok(s) => s,
         Err(e) => {
+            log.record(format!("server_boot_error={e:?}"));
             drop_test_database(&admin_url, &dbname, &names).await;
             panic!(
                 "hosted server must boot with both ah-local-db task sessions and platform \
@@ -446,6 +532,12 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
         "task_id",
     )
     .await;
+    log.record(format!(
+        "task_sessions_task_id={task_sessions_task_id} \
+         task_sessions_user_id={task_sessions_user_id} \
+         auth_sessions_task_id={auth_sessions_task_id} \
+         auth_sessions_user_id={auth_sessions_user_id}"
+    ));
     probe.close().await;
     drop(server);
 
@@ -535,5 +627,43 @@ async fn hosted_server_refuses_unsafe_postgres() {
             || err_text.to_lowercase().contains("isolation")
             || err_text.to_lowercase().contains("refusing"),
         "the refusal must be the hosted-boot safety failure (fail closed); got: {err_text}",
+    );
+}
+
+#[tokio::test]
+async fn hosted_server_refuses_durable_delivery_table_without_tenant_policy() {
+    let mut log = FailureLog::new("durable-delivery-policy-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_delivery_unsafe_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let admin = admin_pool(&db_url).await;
+    sqlx::raw_sql("DROP POLICY ah_tenant_isolation ON public.session_delivery_operations")
+        .execute(&admin)
+        .await
+        .expect("remove durable-delivery tenant policy");
+    admin.close().await;
+
+    let result = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let error = result.as_ref().err().map(ToString::to_string);
+    log.record(format!("boot_result={error:?}"));
+    drop(result);
+    drop_test_database(&admin_url, &dbname, &names).await;
+
+    let error = error.expect("unsafe durable-delivery table must refuse hosted startup");
+    assert!(
+        error.contains("durable session-delivery posture is unsafe"),
+        "refusal must identify the product-owned durable inbox posture: {error}"
     );
 }

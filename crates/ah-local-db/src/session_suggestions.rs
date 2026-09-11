@@ -19,9 +19,10 @@
 //! List / get / resolve are tenant-scoped and never cross tenants. Submit
 //! records the owning tenant explicitly.
 
-use sqlx::{AnyPool, Row};
+use sqlx::{Any, AnyPool, Row, Transaction};
 
-use crate::dialect::portable;
+use crate::dialect::portable_conn;
+use crate::session_delivery_operations::SessionDeliveryStore;
 use crate::{Error, Result};
 
 /// A persisted proposal row.
@@ -48,7 +49,13 @@ pub struct SessionSuggestionRecord {
     /// The proposed message body.
     pub body: String,
     /// Lifecycle status: `pending` | `approved` | `dismissed` | `expired`.
+    /// Delivery progress is represented by the durable operation referenced by
+    /// `delivery_operation_id`; it never overloads this decision field.
     pub status: String,
+    /// Durable approval-delivery operation, while one exists.
+    pub delivery_operation_id: Option<String>,
+    /// Current durable delivery state (`pending`, `in_flight`, `uncertain`, etc.).
+    pub delivery_operation_state: Option<String>,
     /// Why the proposal was held (advisory / under_granted / …).
     pub hold_reason: Option<String>,
     /// The edited body an edit-and-approve delivered instead of `body`.
@@ -109,16 +116,81 @@ pub struct NewSessionSuggestion {
 #[derive(Clone)]
 pub struct SessionSuggestionStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
+    org_id: Option<String>,
 }
 
 const SELECT_COLS: &str = "id, session_id, org_id, grant_id, suggester_id, suggester_kind, \
      suggester_display, suggester_trust, category, body, status, hold_reason, edited_body, \
-     decided_by, decided_at, reason, correlated_notification_id, created_at";
+     decided_by, decided_at, reason, correlated_notification_id, created_at, \
+     delivery_operation_id, \
+     (SELECT state FROM session_delivery_operations delivery \
+       WHERE delivery.operation_id = session_suggestions.delivery_operation_id) \
+       AS delivery_operation_state";
 
 impl<'a> SessionSuggestionStore<'a> {
     /// Create a new store over the given pool.
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            database: None,
+            org_id: None,
+        }
+    }
+
+    /// Construct a request-scoped store which installs the signed
+    /// transaction-local organization context required by PostgreSQL FORCE
+    /// RLS. Background workers use [`Self::new`] with their validated worker
+    /// connection instead.
+    pub fn for_database(database: &'a crate::Database, org_id: &str) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+            org_id: Some(org_id.to_string()),
+        }
+    }
+
+    fn require_org_scope(&self, org_id: &str) -> Result<()> {
+        if self.org_id.as_deref().is_some_and(|scope| scope != org_id) {
+            return Err(Error::generic(
+                "session suggestion store organization scope mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn begin_operation(&self) -> Result<Transaction<'a, Any>> {
+        match (self.database, self.org_id.as_deref()) {
+            (Some(database), Some(org_id)) => database.begin_tenant_tx(org_id).await,
+            (None, None) => Ok(self.pool.begin().await?),
+            _ => Err(Error::generic(
+                "incomplete session suggestion store organization scope",
+            )),
+        }
+    }
+
+    /// Project delivery state only after applying expired lease transitions.
+    ///
+    /// Recovery cannot depend solely on a delivery worker running: after a
+    /// server crash, API polling may be the first interaction with the durable
+    /// state.  In that case a pre-send claim is retryable and an in-flight
+    /// claim is quarantined as uncertain rather than appearing permanently
+    /// stuck in a transient state.
+    async fn recover_expired_delivery_leases(&self) -> Result<()> {
+        let store = match (self.database, self.org_id.as_deref()) {
+            (Some(database), Some(org_id)) => SessionDeliveryStore::for_database(database, org_id),
+            (None, None) => SessionDeliveryStore::new(self.pool),
+            _ => {
+                return Err(Error::generic(
+                    "incomplete session suggestion delivery recovery scope",
+                ));
+            }
+        };
+        store.recover_stale_claims().await.map(|_| ()).map_err(|error| {
+            Error::generic(format!(
+                "failed to recover expired suggestion delivery leases: {error}"
+            ))
+        })
     }
 
     fn row_to_record(row: &sqlx::any::AnyRow) -> Result<SessionSuggestionRecord> {
@@ -134,6 +206,8 @@ impl<'a> SessionSuggestionStore<'a> {
             category: row.try_get("category")?,
             body: row.try_get("body")?,
             status: row.try_get("status")?,
+            delivery_operation_id: row.try_get("delivery_operation_id")?,
+            delivery_operation_state: row.try_get("delivery_operation_state")?,
             hold_reason: row.try_get("hold_reason")?,
             edited_body: row.try_get("edited_body")?,
             decided_by: row.try_get("decided_by")?,
@@ -146,16 +220,17 @@ impl<'a> SessionSuggestionStore<'a> {
 
     /// Submit a new proposal (always persisted as `pending`).
     pub async fn create(&self, s: &NewSessionSuggestion) -> Result<SessionSuggestionRecord> {
-        let sql = portable(
-            self.pool,
+        self.require_org_scope(&s.org_id)?;
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             "INSERT INTO session_suggestions \
                 (id, session_id, org_id, grant_id, suggester_id, suggester_kind, \
                  suggester_display, suggester_trust, category, body, status, hold_reason, \
                  edited_body, decided_by, decided_at, reason, correlated_notification_id, \
                  created_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL, ?, ?)",
-        )
-        .await?;
+        );
         sqlx::query(&sql)
             .bind(&s.id)
             .bind(&s.session_id)
@@ -170,8 +245,9 @@ impl<'a> SessionSuggestionStore<'a> {
             .bind(&s.hold_reason)
             .bind(&s.correlated_notification_id)
             .bind(s.created_at)
-            .execute(self.pool)
+            .execute(tx.as_mut())
             .await?;
+        tx.commit().await?;
         self.get(&s.id, &s.org_id)
             .await?
             .ok_or_else(|| Error::generic("session suggestion missing right after insert"))
@@ -180,16 +256,20 @@ impl<'a> SessionSuggestionStore<'a> {
     /// Fetch a proposal by id, scoped to a tenant. Returns `None` when the row
     /// does not exist or belongs to a different tenant.
     pub async fn get(&self, id: &str, org_id: &str) -> Result<Option<SessionSuggestionRecord>> {
-        let sql = portable(
-            self.pool,
+        self.require_org_scope(org_id)?;
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             &format!(
                 "SELECT {SELECT_COLS} FROM session_suggestions \
                  WHERE id = ? AND org_id = ? LIMIT 1"
             ),
-        )
-        .await?;
-        let row = sqlx::query(&sql).bind(id).bind(org_id).fetch_optional(self.pool).await?;
-        row.map(|r| Self::row_to_record(&r)).transpose()
+        );
+        let row = sqlx::query(&sql).bind(id).bind(org_id).fetch_optional(tx.as_mut()).await?;
+        let record = row.map(|row| Self::row_to_record(&row)).transpose()?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// List a session's proposals within a tenant, most recent first. When
@@ -200,6 +280,9 @@ impl<'a> SessionSuggestionStore<'a> {
         org_id: &str,
         status: Option<&str>,
     ) -> Result<Vec<SessionSuggestionRecord>> {
+        self.require_org_scope(org_id)?;
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
         let base = match status {
             Some(_) => format!(
                 "SELECT {SELECT_COLS} FROM session_suggestions \
@@ -212,13 +295,15 @@ impl<'a> SessionSuggestionStore<'a> {
                  ORDER BY created_at ASC, id ASC"
             ),
         };
-        let sql = portable(self.pool, &base).await?;
+        let sql = portable_conn(tx.as_mut(), &base);
         let mut q = sqlx::query(&sql).bind(session_id).bind(org_id);
         if let Some(st) = status {
             q = q.bind(st);
         }
-        let rows = q.fetch_all(self.pool).await?;
-        rows.iter().map(Self::row_to_record).collect()
+        let rows = q.fetch_all(tx.as_mut()).await?;
+        let records = rows.iter().map(Self::row_to_record).collect::<Result<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(records)
     }
 
     /// Resolve a **pending** proposal to a terminal decision. `status` must be
@@ -236,6 +321,7 @@ impl<'a> SessionSuggestionStore<'a> {
         reason: Option<&str>,
         decided_at: i64,
     ) -> Result<SessionSuggestionRecord> {
+        self.require_org_scope(org_id)?;
         // Tenant + existence + pending guard.
         let existing = self.get(id, org_id).await?.ok_or_else(|| {
             Error::generic(format!("session suggestion {id} not found in tenant"))
@@ -247,13 +333,14 @@ impl<'a> SessionSuggestionStore<'a> {
             )));
         }
 
-        let sql = portable(
-            self.pool,
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             "UPDATE session_suggestions \
              SET status = ?, decided_by = ?, edited_body = ?, reason = ?, decided_at = ? \
-             WHERE id = ? AND org_id = ? AND status = 'pending'",
-        )
-        .await?;
+             WHERE id = ? AND org_id = ? AND status = 'pending' \
+               AND delivery_operation_id IS NULL",
+        );
         let result = sqlx::query(&sql)
             .bind(status)
             .bind(decided_by)
@@ -262,13 +349,15 @@ impl<'a> SessionSuggestionStore<'a> {
             .bind(decided_at)
             .bind(id)
             .bind(org_id)
-            .execute(self.pool)
+            .execute(tx.as_mut())
             .await?;
         if result.rows_affected() == 0 {
+            let _ = tx.rollback().await;
             return Err(Error::generic(format!(
                 "session suggestion {id} concurrent decision lost the race"
             )));
         }
+        tx.commit().await?;
         self.get(id, org_id)
             .await?
             .ok_or_else(|| Error::generic("session suggestion disappeared mid-decision"))
@@ -289,30 +378,36 @@ impl<'a> SessionSuggestionStore<'a> {
         &self,
         cutoff: i64,
     ) -> Result<Vec<SessionSuggestionRecord>> {
-        let sql = portable(
-            self.pool,
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             &format!(
                 "SELECT {SELECT_COLS} FROM session_suggestions \
                  WHERE status = 'pending' AND hold_reason = 'auto_after_delay' \
                  AND created_at <= ? \
                  ORDER BY created_at ASC, id ASC"
             ),
-        )
-        .await?;
-        let rows = sqlx::query(&sql).bind(cutoff).fetch_all(self.pool).await?;
-        rows.iter().map(Self::row_to_record).collect()
+        );
+        let rows = sqlx::query(&sql).bind(cutoff).fetch_all(tx.as_mut()).await?;
+        let records = rows.iter().map(Self::row_to_record).collect::<Result<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(records)
     }
 
     /// Count a session's pending proposals (the approver presence-strip badge).
     pub async fn count_pending(&self, session_id: &str, org_id: &str) -> Result<i64> {
-        let sql = portable(
-            self.pool,
+        self.require_org_scope(org_id)?;
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             "SELECT COUNT(*) AS n FROM session_suggestions \
              WHERE session_id = ? AND org_id = ? AND status = 'pending'",
-        )
-        .await?;
-        let row = sqlx::query(&sql).bind(session_id).bind(org_id).fetch_one(self.pool).await?;
-        Ok(row.try_get::<i64, _>("n")?)
+        );
+        let row = sqlx::query(&sql).bind(session_id).bind(org_id).fetch_one(tx.as_mut()).await?;
+        let count = row.try_get::<i64, _>("n")?;
+        tx.commit().await?;
+        Ok(count)
     }
 }
 

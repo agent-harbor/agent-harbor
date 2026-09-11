@@ -66,6 +66,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -387,6 +388,10 @@ pub struct RestTaskHarness {
     /// Retained `AppState` (multi-participant mode only) so the runner can read
     /// the REAL audit records written by the handlers via `AuditEventStore`.
     app_state: Option<AppState>,
+
+    /// Explicit test-only structured-delivery backend. Production-path tests
+    /// leave this unset and use the executor's real subscriber registry.
+    task_controller_override: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
 
     /// The session's provisioned workspace mount path, captured from
     /// `get_session` after task creation (the resolver's org.toml root).
@@ -865,6 +870,7 @@ impl RestTaskHarness {
             owner_participant_id: None,
             participants: HashMap::new(),
             app_state: None,
+            task_controller_override: None,
             mount_path: None,
         }
     }
@@ -912,6 +918,7 @@ impl RestTaskHarness {
             owner_participant_id: None,
             participants: HashMap::new(),
             app_state: None,
+            task_controller_override: None,
             mount_path: None,
         }
     }
@@ -1063,7 +1070,10 @@ impl RestTaskHarness {
             .context("Failed to create server dependencies")?;
 
         // Get state + abort handles so we can cancel background tasks during cleanup
-        let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
+        let (mut state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
+        if let Some(controller) = &self.task_controller_override {
+            state.task_controller = Some(controller.clone());
+        }
 
         // Retain a handle to the REAL AppState in multi-participant mode so the
         // runner can read the audit records the handlers actually wrote (via
@@ -2189,6 +2199,9 @@ pub struct RestTaskHarnessBuilder {
 
     /// The REAL (non-default) tenant UUID the session runs in (multi-participant).
     org_id: Option<String>,
+
+    /// Explicit test-only override for the live structured-delivery backend.
+    task_controller_override: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -2211,6 +2224,7 @@ impl RestTaskHarnessBuilder {
             llm_provider: None,
             jwt_secret: None,
             org_id: None,
+            task_controller_override: None,
         }
     }
 
@@ -2249,6 +2263,7 @@ impl RestTaskHarnessBuilder {
             llm_provider: None,
             jwt_secret: None,
             org_id: None,
+            task_controller_override: None,
         }
     }
 
@@ -2269,7 +2284,19 @@ impl RestTaskHarnessBuilder {
             llm_provider: None,
             jwt_secret: None,
             org_id: None,
+            task_controller_override: None,
         }
+    }
+
+    /// Replace only the live structured-prompt transport with an explicit test
+    /// backend. Authorization, suggestion routing, persistence, and REST
+    /// handlers still use the production server stack.
+    pub fn task_controller(
+        mut self,
+        controller: Arc<dyn ah_rest_server::dependencies::TaskController>,
+    ) -> Self {
+        self.task_controller_override = Some(controller);
+        self
     }
 
     /// Set the working directory.
@@ -2539,6 +2566,7 @@ impl RestTaskHarnessBuilder {
                     owner_participant_id: None,
                     participants: HashMap::new(),
                     app_state: None,
+                    task_controller_override: self.task_controller_override,
                     mount_path: None,
                 })
             }
@@ -2584,6 +2612,7 @@ impl RestTaskHarnessBuilder {
                     owner_participant_id: None,
                     participants: HashMap::new(),
                     app_state: None,
+                    task_controller_override: self.task_controller_override,
                     mount_path: None,
                 })
             }

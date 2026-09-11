@@ -150,9 +150,10 @@ pub struct PlatformConfig {
     /// There is no owner/migration fallback on the real-hosted branch.
     pub serving_database_url: Option<String>,
 
-    /// Required direct background-worker PostgreSQL DSN (`ah_worker`). This
-    /// identity is used only by tenant-global schedulers, channel supervisors,
-    /// and executor/session workers; request handlers never receive its pool.
+    /// Required direct product-worker PostgreSQL DSN
+    /// (`ah_session_delivery_worker`). This login inherits the audited
+    /// `ah_worker` capabilities and adds only product-owned durable-delivery
+    /// grants; request handlers never receive its pool.
     pub worker_database_url: Option<String>,
 
     /// The required dedicated non-owner maintenance/JIT PostgreSQL DSN. It must

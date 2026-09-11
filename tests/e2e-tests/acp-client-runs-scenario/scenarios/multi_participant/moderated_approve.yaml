@@ -8,8 +8,9 @@ description: >-
   task and mints a suggest-scope share. A collaborator (org role WITHOUT
   task.steer, so capped to suggest) joins and proposes an instruction; because
   her role lacks task.steer the auto-within-boundary policy holds the proposal
-  for a human. A founder approves it and the REAL agent receives the approved
-  instruction framed `[from: cora (suggested), approved by rita]`.
+  for a human. A founder approves it and the real ACP consumer receives the
+  instruction framed
+  `[from: cora (suggested), approved by rita]`.
 tags: [e2e, multi-participant, session-sharing, moderated-driving, rbac]
 participants:
   - id: owner
@@ -71,8 +72,8 @@ timeline:
       decision: approve
 
   # After approval: the proposal is approved, the collaborator is on the roster,
-  # the audit trail records submit + approve, and the REAL agent received the
-  # framed approved instruction.
+  # the audit trail records submit + approve, and the real ACP follow-up turn
+  # received the framed approved instruction.
   - assert:
       suggestions:
         - proposal: p1

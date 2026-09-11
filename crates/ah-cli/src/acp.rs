@@ -899,6 +899,8 @@ mod tests {
             Ok(SessionPromptResponse {
                 session_id: session_id.to_string(),
                 accepted: true,
+                operation_id: request.operation_id.clone(),
+                delivery_state: Some("delivered".to_string()),
                 stop_reason: None,
                 limit_chars: None,
                 used_chars: None,
@@ -1842,7 +1844,11 @@ fn prompt_from_params(params: &Value) -> Result<SessionPromptRequest, String> {
         .ok_or_else(|| "prompt/message is required".to_string())?
         .to_string();
 
-    Ok(SessionPromptRequest { prompt, from: None })
+    Ok(SessionPromptRequest {
+        prompt,
+        from: None,
+        operation_id: None,
+    })
 }
 
 async fn send_json_lines<W>(writer: &Arc<AsyncMutex<W>>, payload: Value) -> Result<(), ()>

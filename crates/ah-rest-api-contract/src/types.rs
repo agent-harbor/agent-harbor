@@ -2562,6 +2562,15 @@ pub struct SessionPromptRequest {
     /// (back-compatible). Server-authorized against the caller's credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<PromptFrom>,
+    /// Optional stable operation identifier for durable delivery. Reusing it
+    /// is permitted only with the exact same prompt and attribution payload.
+    #[serde(
+        rename = "operationId",
+        alias = "operation_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub operation_id: Option<String>,
 }
 
 /// Response payload for session prompt injection.
@@ -2571,6 +2580,21 @@ pub struct SessionPromptResponse {
     #[serde(rename = "sessionId")]
     pub session_id: String,
     pub accepted: bool,
+    /// Stable journal identity for an attempted delivery. Absent when no
+    /// operation was created (for example, context-limit rejection).
+    #[serde(
+        rename = "operationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub operation_id: Option<String>,
+    /// Current durable journal state (`pending`, `delivered`, `uncertain`, ...).
+    #[serde(
+        rename = "deliveryState",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delivery_state: Option<String>,
     #[serde(rename = "stopReason", skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     #[serde(rename = "limitChars", skip_serializing_if = "Option::is_none")]
@@ -2583,6 +2607,40 @@ pub struct SessionPromptResponse {
     pub over_limit_by: Option<usize>,
     #[serde(rename = "remainingChars", skip_serializing_if = "Option::is_none")]
     pub remaining_chars: Option<usize>,
+}
+
+/// Evidence-backed operator decision for an ambiguous durable prompt send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionDeliveryReconciliationOutcome {
+    /// External evidence proves the stable operation reached the ACP consumer.
+    Delivered,
+    /// External evidence proves the operation did not reach the ACP consumer.
+    NotDelivered,
+}
+
+/// Request for explicitly reconciling an `uncertain` session delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeliveryReconciliationRequest {
+    pub outcome: SessionDeliveryReconciliationOutcome,
+    /// Human-readable evidence or incident reference supporting the decision.
+    pub evidence: String,
+}
+
+/// Result of an explicit durable delivery reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeliveryReconciliationResponse {
+    pub session_id: String,
+    pub operation_id: String,
+    pub state: String,
+    pub outcome: SessionDeliveryReconciliationOutcome,
+    /// True when delivered history/source finalization is now durable.
+    pub finalized: bool,
 }
 
 /// Task creation response
@@ -7555,6 +7613,12 @@ pub struct FeedbackResponse {
     pub content_dir: Option<String>,
     /// Current status of this feedback request
     pub status: FeedbackStatus,
+    /// Stable durable operation used when a Manager answers this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_operation_id: Option<String>,
+    /// Honest delivery progress (`pending`, `in_flight`, `uncertain`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_operation_state: Option<String>,
     /// User's response (if answered)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response: Option<serde_json::Value>,
@@ -7698,6 +7762,13 @@ pub struct RespondToFeedbackResponse {
     pub task_id: String,
     /// New status (should be "answered")
     pub status: FeedbackStatus,
+    /// Stable durable delivery operation for session-bound feedback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_operation_id: Option<String>,
+    /// Honest current delivery state. `pending` means accepted for the active
+    /// materializer; `delivered` means feedback and history were finalized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_operation_state: Option<String>,
     /// Human-readable message about the operation result
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,

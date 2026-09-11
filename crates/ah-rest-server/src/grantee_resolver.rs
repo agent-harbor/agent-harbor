@@ -186,12 +186,19 @@ impl DefaultGranteeResolver {
 /// **no** `[org]` sections (org context is absent but the principal is still
 /// authenticated).
 ///
-/// - a role containing `task.steer` or the `*` wildcard ⇒ Operator, holds
+/// - the exact `task.steer` / `workspace.task.steer` role or exact `*` wildcard
+///   => Operator, holds
 ///   `task.steer`, authenticated + bound;
 /// - any (non-empty) role present ⇒ Viewer, authenticated + bound;
 /// - otherwise ⇒ Viewer, authenticated but unbound.
 fn authority_from_roles(roles: &[String]) -> OrgContextAuthority2 {
-    let holds_steer = roles.iter().any(|r| r.contains("task.steer") || r.contains('*'));
+    // JWT role strings are authorization inputs, not free-text labels. Prefix,
+    // suffix, and embedded-wildcard matches would let an unrelated claim such
+    // as `workspace.task.steer.readonly` or `not-task.steer` acquire steering
+    // authority. Preserve the two established exact spellings only.
+    let holds_steer = roles
+        .iter()
+        .any(|role| matches!(role.as_str(), "task.steer" | "workspace.task.steer" | "*"));
     if holds_steer {
         OrgContextAuthority2 {
             workspace_role: WorkspaceRole::Operator,
@@ -687,6 +694,53 @@ mod tests {
         assert_eq!(role, WorkspaceRole::Operator);
         assert!(auth.holds(RequestCategory::TaskSteer));
         assert!(auth.bound_identity);
+    }
+
+    #[tokio::test]
+    async fn no_org_config_requires_an_exact_task_steer_role() {
+        let mut log = TestLog::new("grantee-exact-task-steer-role");
+        let r = resolver().await;
+        for lookalike in [
+            "workspace.task.steer.readonly",
+            "workspace.not-task.steer",
+            "workspace.task.steering",
+            "workspace.*.viewer",
+        ] {
+            let (role, auth) = r
+                .resolve(
+                    Some(&claims("acct-anyone", &[lookalike])),
+                    &tenant("55555555-5555-5555-5555-555555555555"),
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(role, WorkspaceRole::Viewer, "lookalike role: {lookalike}");
+            assert!(auth.bound_identity, "lookalike role: {lookalike}");
+            assert!(
+                !auth.holds(RequestCategory::TaskSteer),
+                "lookalike role must not grant task.steer: {lookalike}"
+            );
+            log.record(&format!(
+                "lookalike={lookalike} role={role:?} holds_steer=false"
+            ));
+        }
+
+        for exact in ["task.steer", "workspace.task.steer", "*"] {
+            let (role, auth) = r
+                .resolve(
+                    Some(&claims("acct-anyone", &[exact])),
+                    &tenant("55555555-5555-5555-5555-555555555555"),
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(role, WorkspaceRole::Operator, "exact role: {exact}");
+            assert!(
+                auth.holds(RequestCategory::TaskSteer),
+                "exact role: {exact}"
+            );
+            log.record(&format!("exact={exact} role={role:?} holds_steer=true"));
+        }
     }
 
     // CFG4 verification: the grantee resolver derives authority from the merged

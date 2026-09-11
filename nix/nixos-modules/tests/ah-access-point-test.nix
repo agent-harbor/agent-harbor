@@ -70,6 +70,10 @@ let
         CREATE ROLE ah_worker
           LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
       END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ah_session_delivery_worker') THEN
+        CREATE ROLE ah_session_delivery_worker
+          LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+      END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ah_maintenance') THEN
         CREATE ROLE ah_maintenance
           NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
@@ -84,6 +88,7 @@ let
     ALTER ROLE "agent-harbor" PASSWORD '${testMigrationPassword}';
     ALTER ROLE ah_request PASSWORD '${testRequestPassword}';
     ALTER ROLE ah_worker PASSWORD '${testWorkerPassword}';
+    ALTER ROLE ah_session_delivery_worker PASSWORD '${testWorkerPassword}';
     ALTER ROLE ah_maintenance_login PASSWORD '${testMaintenancePassword}';
 
     GRANT ah_schema_owner TO "agent-harbor"
@@ -104,7 +109,7 @@ let
       WITH ADMIN FALSE, SET TRUE, INHERIT TRUE;
 
     GRANT CONNECT, TEMPORARY ON DATABASE "agent-harbor"
-      TO ah_request, ah_worker, ah_maintenance_login;
+      TO ah_request, ah_worker, ah_session_delivery_worker, ah_maintenance_login;
 
     CREATE SCHEMA IF NOT EXISTS ah_crypto;
     CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA ah_crypto;
@@ -123,7 +128,7 @@ let
 
   testServingSecrets = pkgs.writeText "test-serving.env" ''
     AH_SERVING_DATABASE_URL=postgresql://ah_request:${testRequestPassword}@127.0.0.1/agent-harbor?sslmode=disable
-    AH_WORKER_DATABASE_URL=postgresql://ah_worker:${testWorkerPassword}@127.0.0.1/agent-harbor?sslmode=disable
+    AH_WORKER_DATABASE_URL=postgresql://ah_session_delivery_worker:${testWorkerPassword}@127.0.0.1/agent-harbor?sslmode=disable
     AH_MAINTENANCE_DATABASE_URL=postgresql://ah_maintenance_login:${testMaintenancePassword}@127.0.0.1/agent-harbor?sslmode=disable
     AH_ORG_CONTEXT_HMAC_KEY=${testOrgContextHmacKey}
     AH_JWT_SECRET=${testJwtSecret}
@@ -389,7 +394,7 @@ makeTest {
     withPostgres.succeed(
         "main_pid=$(systemctl show --property=MainPID --value agent-harbor-access-point.service); "
         "grep -zFxq 'AH_SERVING_DATABASE_URL=postgresql://ah_request:${testRequestPassword}@127.0.0.1/agent-harbor?sslmode=disable' /proc/$main_pid/environ; "
-        "grep -zFxq 'AH_WORKER_DATABASE_URL=postgresql://ah_worker:${testWorkerPassword}@127.0.0.1/agent-harbor?sslmode=disable' /proc/$main_pid/environ; "
+        "grep -zFxq 'AH_WORKER_DATABASE_URL=postgresql://ah_session_delivery_worker:${testWorkerPassword}@127.0.0.1/agent-harbor?sslmode=disable' /proc/$main_pid/environ; "
         "grep -zFxq 'AH_MAINTENANCE_DATABASE_URL=postgresql://ah_maintenance_login:${testMaintenancePassword}@127.0.0.1/agent-harbor?sslmode=disable' /proc/$main_pid/environ; "
         "grep -zFxq 'AH_ORG_CONTEXT_HMAC_KEY=${testOrgContextHmacKey}' /proc/$main_pid/environ; "
         "! grep -zq '^AH_MIGRATION_DATABASE_URL=' /proc/$main_pid/environ"
@@ -469,13 +474,13 @@ makeTest {
         "PGPASSWORD=${testRequestPassword} psql -h 127.0.0.1 -U ah_request -XAtqc \"SELECT concat_ws('|', session_user, current_user)\" agent-harbor"
     )
     worker_identity = withPostgres.succeed(
-        "PGPASSWORD=${testWorkerPassword} psql -h 127.0.0.1 -U ah_worker -XAtqc \"SELECT concat_ws('|', session_user, current_user)\" agent-harbor"
+        "PGPASSWORD=${testWorkerPassword} psql -h 127.0.0.1 -U ah_session_delivery_worker -XAtqc \"SELECT concat_ws('|', session_user, current_user)\" agent-harbor"
     )
     maintenance_identity = withPostgres.succeed(
         "PGPASSWORD=${testMaintenancePassword} psql -h 127.0.0.1 -U ah_maintenance_login -XAtqc \"SELECT concat_ws('|', session_user, current_user); SET ROLE ah_maintenance; SELECT concat_ws('|', session_user, current_user)\" agent-harbor"
     )
     assert request_identity.strip() == "ah_request|ah_request"
-    assert worker_identity.strip() == "ah_worker|ah_worker"
+    assert worker_identity.strip() == "ah_session_delivery_worker|ah_session_delivery_worker"
     assert maintenance_identity.splitlines() == [
         "ah_maintenance_login|ah_maintenance_login",
         "ah_maintenance_login|ah_maintenance",

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use ah_rest_server::{
     Server, ServerConfig,
     config::AcpConfig,
+    dependencies::TaskController,
     mock_dependencies::{MockServerDependencies, ScenarioPlaybackOptions},
+    models::DatabaseSessionStore,
 };
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -47,6 +49,7 @@ pub async fn spawn_acp_server(
 ) -> (String, JoinHandle<()>) {
     let mut config = base_config();
     configure(&mut config);
+    let uses_scenario_store = scenario.is_some();
 
     let deps = match scenario {
         Some(options) => MockServerDependencies::with_options(config.clone(), options)
@@ -55,7 +58,18 @@ pub async fn spawn_acp_server(
         None => MockServerDependencies::new(config.clone()).await.expect("deps"),
     };
 
-    let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let mut state = deps.into_state();
+    if !uses_scenario_store {
+        // ACP prompt requests exercise the production durable-delivery
+        // boundary. The mock-control session store intentionally has no SQL
+        // delivery-operation store, so using it here would test an impossible
+        // production configuration and make every prompt fail before send.
+        let durable_session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        state.session_store = durable_session_store.clone();
+        state.background_session_store = durable_session_store;
+    }
+
+    let server = Server::with_state(config, state).await.expect("server");
     let acp_addr = server.acp_bind_addr().expect("ACP gateway should be bound");
     let handle = tokio::spawn(async move {
         server.run().await.expect("server run");
@@ -67,6 +81,52 @@ pub async fn spawn_acp_server(
 /// Convenience: spawn with defaults.
 pub async fn spawn_acp_server_basic() -> (String, JoinHandle<()>) {
     spawn_acp_server(|_| {}, None).await
+}
+
+/// Spawn an ACP-enabled server with an explicit task controller.
+pub async fn spawn_acp_server_with_controller(
+    controller: Arc<dyn TaskController>,
+) -> (
+    String,
+    JoinHandle<()>,
+    Arc<dyn ah_rest_server::models::SessionStore>,
+) {
+    spawn_acp_server_with_controller_config(controller, |_| {}).await
+}
+
+/// Spawn an ACP-enabled server with an explicit task controller and config mutation.
+pub async fn spawn_acp_server_with_controller_config(
+    controller: Arc<dyn TaskController>,
+    configure: impl FnOnce(&mut ServerConfig),
+) -> (
+    String,
+    JoinHandle<()>,
+    Arc<dyn ah_rest_server::models::SessionStore>,
+) {
+    let mut config = base_config();
+    configure(&mut config);
+    let deps = MockServerDependencies::new(config.clone()).await.expect("deps");
+    let mut state = deps.into_state();
+    // Prompt-delivery tests exercise the production durable inbox contract,
+    // which an intentionally ephemeral MockControlSessionStore cannot provide.
+    // Keep the mock server's surrounding dependencies but use its real local DB
+    // for authoritative session rows and delivery operations.
+    let durable_session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+    state.session_store = durable_session_store.clone();
+    state.background_session_store = durable_session_store;
+    state.task_controller = Some(controller);
+    let session_store = Arc::clone(&state.session_store);
+
+    let server = Server::with_state(config, state).await.expect("server");
+    let acp_addr = server.acp_bind_addr().expect("ACP gateway should be bound");
+    let handle = tokio::spawn(async move {
+        server.run().await.expect("server run");
+    });
+    (
+        format!("ws://{acp_addr}/acp/v1/connect"),
+        handle,
+        session_store,
+    )
 }
 
 /// Convenience: spawn with connection limit.

@@ -53,6 +53,9 @@ pub enum ServerError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Structured prompt unavailable: {0}")]
+    StructuredPromptUnavailable(String),
+
     #[error("Gone: {0}")]
     Gone(String),
 
@@ -226,6 +229,14 @@ impl ServerError {
             ServerError::Conflict(msg) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/conflict".to_string(),
                 title: "Conflict".to_string(),
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::StructuredPromptUnavailable(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/structured-prompt-unavailable"
+                    .to_string(),
+                title: "Structured Prompt Unavailable".to_string(),
                 status: Some(StatusCode::CONFLICT.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),

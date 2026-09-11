@@ -184,7 +184,7 @@ async fn spawn_manager_proxy(scenario_file: &str) -> ProxyHandle {
     proxy
 }
 
-/// A `TaskController` double that records messages pushed to a live session and
+/// A `TaskController` double that records structured prompts pushed to a live session and
 /// resume requests. Only the runtime backend is mocked; the Manager decision +
 /// delivery path is entirely real.
 #[derive(Default)]
@@ -202,7 +202,14 @@ impl TaskController for RecordingController {
         self.resumed.lock().await.push(session_id.to_string());
         Ok(())
     }
-    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
         self.injected.lock().await.push((session_id.to_string(), message.to_string()));
         Ok(())
     }
@@ -420,6 +427,15 @@ async fn run_manager_leg(liveness: SessionStatus) -> Result<()> {
         anyhow::ensure!(
             resumed.contains(&session_id),
             "the dormant session was asked to resume: {resumed:?}"
+        );
+        let injected = controller.injected().await;
+        anyhow::ensure!(
+            injected.iter().any(|(sid, message)| {
+                sid == &session_id
+                    && message
+                        == "[from: Manager]\nYes, delete temp/scratch.tmp \u{2014} it is scratch data and safe to remove."
+            }),
+            "the resumed controller consumed the queued Manager answer: {injected:?}"
         );
     } else {
         anyhow::ensure!(

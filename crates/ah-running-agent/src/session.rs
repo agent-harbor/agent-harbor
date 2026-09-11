@@ -74,24 +74,30 @@ pub trait SessionLifecycleSink: Send + Sync {
     fn persist_status(&self, session_id: &str, status: SessionStatus);
 }
 
-/// The append-only **durable inbox** seam (`specs/Public/Session-Lifecycle.md`
+/// The durable per-session inbox seam (`specs/Public/Session-Lifecycle.md`
 /// §Unified Delivery).
 ///
-/// Every message handed to [`Session::deliver`] is persisted here **before** it
-/// is routed, so it is never lost if the process dies before consuming it. This
-/// is the single seam unifying the two delivery paths that exist today — the
-/// live recorder-socket push and the append-only instructions inbox: the live
-/// path persists *in addition* to pushing, and the dormant path persists and
-/// then resumes a process that drains the inbox on startup.
+/// Every message handed to [`Session::deliver`] is committed here before
+/// routing. A live push therefore survives server death, a dormant resumer
+/// consumes the committed input while materializing, and an already-running
+/// materializer observes inputs appended during `Resuming`.
 ///
 /// `ah-running-agent` stays free of any storage dependency; the daemon / REST
-/// layer supplies a concrete inbox (the `.ah/instructions.md` inbox / the
-/// recorded session history) behind this trait.
+/// layer supplies the concrete durable journal. Inbox durability does not mean
+/// transport success: adapters expose delivered history only after a structured
+/// consumer acknowledges the operation, preserving honest history on rejection.
+#[async_trait]
 pub trait SessionInbox: Send + Sync {
-    /// Append `message` to the session's durable inbox. Implementations must be
-    /// append-only and durable; a message that is enqueued survives process
-    /// death and is observable by a resumed process draining the inbox.
-    fn enqueue(&self, session_id: &str, message: &str);
+    /// Commit `message` durably before the selected live/resume delivery.
+    ///
+    /// Implementations must preserve per-session order and return only after the
+    /// write is durable. They must not expose an unacknowledged attempt as
+    /// delivered user history.
+    async fn enqueue(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> RunningAgentResult<Option<SessionLiveness>>;
 }
 
 /// The **resume recipe** seam (`specs/Public/Session-Lifecycle.md` §Resume /
@@ -176,9 +182,9 @@ pub struct Session {
     /// events are recorded). The daemon / REST layer attaches a sink via
     /// [`Session::set_lifecycle_sink`].
     lifecycle: Option<Arc<dyn SessionLifecycleSink>>,
-    /// Optional durable inbox. When attached, every message handed to
-    /// [`Session::deliver`] is persisted here before being routed, so it is
-    /// never lost if the process dies before consuming it.
+    /// Optional durable delivery inbox. When attached, every message handed to
+    /// [`Session::deliver`] is enqueued here before being routed so the same
+    /// payload is available to a dormant resumer.
     inbox: Option<Arc<dyn SessionInbox>>,
     /// Optional resume recipe. When attached, delivering to a `Dormant` session
     /// materializes a fresh live handle (which drains the inbox) and adopts it.
@@ -316,8 +322,8 @@ impl Session {
         self.lifecycle.is_some()
     }
 
-    /// Attach the durable [`SessionInbox`] this session persists delivered
-    /// messages to. Replaces any previously attached inbox.
+    /// Attach the durable [`SessionInbox`] this session commits inputs to.
+    /// Replaces any previously attached inbox.
     pub fn set_inbox(&mut self, inbox: Arc<dyn SessionInbox>) {
         self.inbox = Some(inbox);
     }
@@ -342,13 +348,29 @@ impl Session {
         self.awaiting_input = awaiting;
     }
 
+    /// Restore participant-framing state from the durable session history.
+    ///
+    /// REST delivery constructs a short-lived [`Session`] for each request.
+    /// Supplying the currently present participant ids prevents repeat senders
+    /// from being re-announced as new joins, while `preamble_injected` prevents
+    /// the multi-participant preamble from being injected again after resume.
+    /// Callers must derive both values from trusted recorded events, never from
+    /// sender-controlled request fields.
+    pub fn restore_participant_context<I>(&mut self, participant_ids: I, preamble_injected: bool)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.roster_seen.extend(participant_ids);
+        self.preamble_injected = preamble_injected;
+    }
+
     /// `true` while the session is awaiting user action to continue (parked on a
     /// feedback request or having ended its turn awaiting direction).
     pub fn is_awaiting_input(&self) -> bool {
         self.awaiting_input
     }
 
-    /// `true` if a durable inbox is attached.
+    /// `true` if a durable delivery inbox is attached.
     pub fn has_inbox(&self) -> bool {
         self.inbox.is_some()
     }
@@ -358,10 +380,11 @@ impl Session {
         self.resumer.is_some()
     }
 
-    fn persist_to_inbox(&self, message: &str) {
+    async fn stage_in_inbox(&self, message: &str) -> RunningAgentResult<Option<SessionLiveness>> {
         if let Some(inbox) = self.inbox.as_ref() {
-            inbox.enqueue(self.session_id(), message);
+            return inbox.enqueue(self.session_id(), message).await;
         }
+        Ok(None)
     }
 
     fn emit(&self, event: SessionEvent) {
@@ -596,14 +619,13 @@ impl Session {
     /// WebUI/TUI, the Manager Agent, a channel adapter) uses to send a message
     /// into a session, **liveness-agnostic to the caller**.
     ///
-    /// The message is first persisted to the durable inbox (when one is
-    /// attached) so it survives process death, then routed on the authoritative
-    /// [`Session::liveness`]:
+    /// The message is first committed to the attached durable inbox, then routed on the
+    /// authoritative [`Session::liveness`]. The surrounding adapter commits
+    /// durable user history only after this method reports success:
     ///
     /// - **`Live`** — pushed to the running agent via
     ///   [`RunningAgent::send_input`](crate::RunningAgent::send_input)
-    ///   (`AgentInput::Prompt`), *and* the message stays persisted in the inbox
-    ///   so it is not lost if the process dies before consuming it. If the live
+    ///   (`AgentInput::Prompt`). If the live
     ///   session was **awaiting user action to continue** (parked on a feedback
     ///   request or having ended its turn awaiting direction — see
     ///   [`Session::set_awaiting_input`]), a `SessionResumed{deliverer}` event is
@@ -616,8 +638,7 @@ impl Session {
     ///   live handle that drains the inbox on startup, and that handle is
     ///   adopted (transitioning back to `Live`). Returns
     ///   [`RunningAgentError::NotSupported`] when no resumer is attached (the
-    ///   message is durably queued regardless, so it is delivered once a process
-    ///   is materialized).
+    ///   durable input remains available to the caller for retry policy).
     /// - **`Resuming`** — queued only; the in-flight materializing process
     ///   consumes it from the inbox on startup.
     ///
@@ -724,11 +745,15 @@ impl Session {
         deliverer: SessionDeliverer,
         participant: Option<&Participant>,
     ) -> RunningAgentResult<SessionDeliveryOutcome> {
-        // Persist first so the message is never lost, even on the live path
-        // (if the process dies before consuming it) — per the spec.
-        self.persist_to_inbox(message);
+        // Commit before selecting the route. The durable row survives process
+        // death and is shared with whichever materializer owns this session.
+        // Delivered history remains a post-acknowledgement projection.
+        let durable_liveness = self.stage_in_inbox(message).await?;
 
-        match self.liveness().await {
+        match match durable_liveness {
+            Some(liveness) => liveness,
+            None => self.liveness().await,
+        } {
             SessionLiveness::Live => {
                 // A live session that ended its turn awaiting direction (a
                 // turn-end steer target) or that parked-then-was-kept-live is
@@ -758,7 +783,7 @@ impl Session {
             SessionLiveness::Dormant => {
                 let resumer = self.resumer.clone().ok_or_else(|| {
                     RunningAgentError::not_supported(
-                        "deliver to Dormant session without a resumer (message durably queued)",
+                        "deliver to Dormant session without a resumer (message committed to inbox)",
                     )
                 })?;
                 // Transition Dormant -> Resuming and emit SessionResumed.
@@ -781,7 +806,7 @@ impl Session {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionDeliveryOutcome {
     /// The session was `Live`: the message was pushed to the running agent
-    /// (and persisted to the inbox).
+    /// (after committing it to the durable inbox).
     PushedToLive,
     /// The session was `Dormant`: it was resumed into a fresh live handle that
     /// consumed the queued message on startup.
