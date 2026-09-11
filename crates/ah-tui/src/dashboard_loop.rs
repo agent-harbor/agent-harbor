@@ -162,9 +162,19 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // latency, not a hang: the first frame is painted from the tick arm while
     // `start_background_loading` is still probing the local agent catalog, and
     // `select_biased!` below prefers `rx_ui` over `rx_ev`, so a key event queued
-    // during that window is not drained until the loading traffic stops — ~30 s on
-    // a loaded host. The events are never lost, only late, which is why the tests
-    // pass with a startup-sized budget (`DASHBOARD_INPUT_ECHO_TIMEOUT`).
+    // during that window is not drained until the loading traffic stops. The
+    // events are never lost, only late.
+    //
+    // MEASURED (three runs, `AH_TUI_TRACE_LOG`, host at load average 10-16): the
+    // gap between "Starting background agent loading" and the first "Key event
+    // received in dashboard" is 3.46-3.73 s, and the end-to-end echo is 4.0-4.4 s
+    // for a keystroke and ~6.1 s for a mouse click. An earlier note here put this
+    // at "~30 s on a loaded host"; that did not reproduce in any run, and the
+    // corrected figures are recorded in
+    // `dashboard_integration_tests::DASHBOARD_INPUT_ECHO_BUDGET`, which now
+    // asserts them so a regression is named rather than absorbed. The starvation
+    // is real but second-scale — a latency worth fixing (the `rx_ui` preference
+    // is unconditional), not a hang.
     //
     // Separately, crossterm 0.28's Unix source can genuinely wedge, but only on a
     // *blocking* tty it did not open itself: `try_read`
