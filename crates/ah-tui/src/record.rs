@@ -9087,6 +9087,30 @@ mod recorder_ipc_socket_tests {
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Shortest SYMLINK-FREE directory these socket-budget fixtures can root
+    /// themselves in.
+    ///
+    /// The tests below exercise the portable `sockaddr_un::sun_path` budget
+    /// (108 bytes on Linux, 104 on macOS/BSD — see `man 7 unix` and
+    /// `/usr/include/sys/un.h`), so every byte the ROOT consumes is a byte the
+    /// fixture cannot spend on the path shape it is trying to prove. That is
+    /// why they root in `/tmp` rather than `tempfile::tempdir()`, whose macOS
+    /// default (`$TMPDIR` = `/var/folders/<xx>/<hash>/T/`) is ~50 bytes on its
+    /// own.
+    ///
+    /// `/tmp` itself cannot be used verbatim: on macOS it is a symlink to
+    /// `/private/tmp`, and
+    /// `ah_core::task_manager_wire::validate_scoped_socket_directory`
+    /// deliberately rejects symlinked path components — it stats with
+    /// `symlink_metadata`, so a symlink fails the `is_dir` check by design
+    /// (that check is what stops a scoped socket directory from being
+    /// redirected by a hostile symlink). Canonicalizing resolves that to
+    /// `/private/tmp` on macOS while leaving `/tmp` untouched on Linux, so the
+    /// fixture stays correct on both without hardcoding either spelling.
+    fn short_socket_test_root() -> std::path::PathBuf {
+        std::fs::canonicalize("/tmp").expect("canonicalize /tmp as the socket-budget test root")
+    }
+
     struct EnvGuard {
         key: &'static str,
         old_value: Option<std::ffi::OsString>,
@@ -9242,11 +9266,11 @@ mod recorder_ipc_socket_tests {
         let mut log = TestLog::new("recorder_generated_socket_consumers_use_scoped_allocator");
         let tmp = tempfile::Builder::new()
             .prefix("ah-tui-generated-sockets-")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_socket_test_root())
             .expect("create generated-socket test root");
         let component_len = (PORTABLE_SOCKET_LIMIT - 1)
             .checked_sub(tmp.path().as_os_str().as_bytes().len() + "recorder.sock".len() + 2)
-            .expect("short /tmp test root leaves room for a path component");
+            .expect("short canonical temp root leaves room for a path component");
         let socket_base = tmp.path().join("g".repeat(component_len));
         std::fs::create_dir(&socket_base).expect("create generated-socket base");
         log.write_line(format!("socket_base={}", socket_base.display()));
@@ -9329,7 +9353,7 @@ mod recorder_ipc_socket_tests {
         let mut log = TestLog::new("recorder_ipc_socket_setup_preserves_short_socket_dir");
         let tmp = tempfile::Builder::new()
             .prefix("ah-tui-rec-short-")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_socket_test_root())
             .expect("create short test root");
         let socket_base = tmp.path().join("sockets");
 
@@ -9350,11 +9374,11 @@ mod recorder_ipc_socket_tests {
         let mut log = TestLog::new("recorder_ipc_socket_setup_relocates_near_limit_socket_dir");
         let tmp = tempfile::Builder::new()
             .prefix("ah-tui-rec-near-")
-            .tempdir_in("/tmp")
+            .tempdir_in(short_socket_test_root())
             .expect("create near-limit test root");
         let component_len = (PORTABLE_SOCKET_LIMIT - 1)
             .checked_sub(tmp.path().as_os_str().as_bytes().len() + "recorder.sock".len() + 2)
-            .expect("short /tmp test root leaves room for a path component");
+            .expect("short canonical temp root leaves room for a path component");
         let socket_base = tmp.path().join("x".repeat(component_len));
         let direct_candidate = socket_base.join("recorder.sock");
         log.write_line(format!("direct_candidate={}", direct_candidate.display()));
