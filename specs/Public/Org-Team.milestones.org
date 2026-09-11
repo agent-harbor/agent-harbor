@@ -547,6 +547,20 @@
       bind failures close both product pools, invoke structured platform-cell
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
+    - [X] Align the current product Nix release source with the same reviewed
+      platform merge =a3d408e487fafab6c25f17fa5dd0fe309d277408= recorded by
+      the superproject gitlink, including its exact locked NAR identity. The
+      release-source gate reads the committed gitlink independently of the
+      local submodule checkout and rejects a stale self-consistent lock plus
+      manually moved checkout, a moved gitlink, reviewed-identity drift, and
+      NAR drift. The already accepted AHPR-M01 exact-legacy bridge remains
+      separately frozen at platform
+      =3536c2efdbb97a6530ec2e6a2b127303c17a6bd3= and its existing NAR identity;
+      hostile coverage rejects moving either legacy source declaration. This
+      is source-only reproducibility evidence. It neither publishes nor deploys
+      an artifact, authorizes the private-infrastructure rollout/cutover, proves
+      executor/WebUI production smoke, completes OT8 runtime parity, nor crosses
+      the irreversible public-launch boundary.
     - [X] Complete explicit signer propagation for the exact audited product
       security registry. =ah-local-db= exposes only a narrow context
       establisher over a caller-opened =sqlx::Any= transaction; production REST
@@ -701,6 +715,14 @@
       checksum.
 
 *** Verification
+    - test_name: bash tests/ah-migrate-reproducibility-contract-test
+      description: The release-source contract binds the current platform lock's exact revision and NAR metadata to both the committed superproject gitlink and OT8's reviewed platform identity, still requires an exact clean local checkout for the authenticated private-source override, preserves the independent exact-legacy platform lock/source/bridge identity, and rejects stale lock plus moved checkout, moved gitlink, reviewed identity, current NAR, or legacy source mutations. It also preserves the complete rebuild, NAR comparison, unique-log, and release-workflow contract.
+      status: passing (final-tree wrapper rerun; 38 hostile mutations rejected by the complete contract suite)
+      file: tests/ah_migrate_reproducibility_contract.py
+    - test_name: nix build current ah-migrate, platform access-point, and exact-legacy bridge checks
+      description: A credential-free Linux Nix build overrides only the current private platform input with the authenticated exact local Git source at the locked revision, then realizes the current ah-migrate package check, current commercial access-point package check, and separately frozen exact-legacy bridge contract check together.
+      status: passing (current platform =a3d408e487fafab6c25f17fa5dd0fe309d277408=; all three named checks realized together; unique final-tree log =test-logs/platform-lock-alignment/review-final.iPX2vL.log=)
+      file: flake.lock
     - test_name: rollout_ledger_accepts_exact_authorized_production_topology_and_systemd_modes
       description: Unit coverage accepts the independently authorized exact two-access-point/two-executor-gateway production topology through each safe systemd/operator file mode.
       status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
