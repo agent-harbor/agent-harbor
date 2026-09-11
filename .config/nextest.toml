@@ -360,6 +360,54 @@ test-group = 'loop-modes-e2e'
 slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The `amp` column of the matrix, for the same reason as `design_fanout` above
+# and under the same ordering rule (narrow first, package-wide last).
+#
+# amp is the one agent in this matrix that pays a full executor BOOTSTRAP per
+# session — `executor_connect`, environment/guidance/skill snapshots,
+# `executor_tools_register`, `executor_tools_bootstrap_complete` — and SOME of
+# those sessions pay it twice, because its transport re-handshakes mid-run (see
+# `AmpSession` in crates/amp-poc-backend/src/amp_proto.rs). It is a MINORITY of
+# sessions, not all of them: an `implement_rigid_amp` frame log shows 7
+# `executor_connect` frames across 6 sessions (five handshake once; the sixth
+# re-handshakes with the same `clientId` and `handshakeSeq: 2`), and a
+# `spec_refine_smart_amp` one shows 36 across 26 — about 1.4 bootstraps per
+# session either way, at ~18s of wall clock per session. Its LLM-dialect
+# siblings send one HTTP request per session and finish the same mode in a
+# third of the time.
+#
+# The package-wide 480s budget below was sized while amp's sessions were NOT
+# completing at all: the amp cases hung — no `tool_lease` was ever served — so
+# the numbers its comment cites (`spec_refine_rigid_amp` at 224s,
+# `spec_refine_smart_amp` at 251s) are the cost of a run that did no work.
+#
+# With the turn actually driven, the measured spread for the slowest case,
+# `spec_refine_smart_amp` (the rigid refinement campaign PLUS a Manager
+# heartbeat per round), is 232s / 427s / >480s across three runs: warm and
+# uncontended, alone on a cold target dir, and inside a full 18-case amp run at
+# the group's six threads. The spread — not the median — is what a cap has to
+# cover, and the top of it is over 480s. Its siblings sit in the same band
+# under contention (`design_fanout_amp` 469s, `spec_refine_rigid_amp` 378s in
+# that same contended run), so this is the whole amp column being a hair under
+# a cap rather than one outlier. An independent re-measurement on macOS, running
+# the case ALONE and serially with nothing else on the host, put it at 469.83s —
+# 98% of the old 480s cap in the most favourable conditions this suite ever
+# gets, which is what settles that the old budget was too small rather than this
+# one being too generous.
+#
+# The over-budget run was NOT a wedge, which is what makes this a budget fix
+# rather than a bug to chase: its frame log ends with 26 user messages, 26
+# closed turns, 8 tool leases and 8 results, still progressing at the instant
+# nextest killed it.
+#
+# 900s matches `design_fanout` and still fails a genuinely stuck loop — roughly
+# 2x the worst healthy observation, not an open-ended wait. Scoped to `_amp` so
+# no other agent's column is weakened.
+filter = 'package(loop-modes-e2e) & test(/_amp$/)'
+test-group = 'loop-modes-e2e'
+slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # See the `loop-modes-e2e` group above: a cold daemon plus a full loop is
 # comfortably a 30s test on a debug build, so the default "slow at 30s, dead at
 # 60s" would kill healthy cases. The cap still fails a genuinely wedged loop.

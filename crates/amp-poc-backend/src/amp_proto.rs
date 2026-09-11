@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 use crate::bare_engine as bare;
@@ -214,6 +214,120 @@ pub struct AmpProtoConfig {
     pub workspace_root: Option<PathBuf>,
 }
 
+/// The turn state of ONE `amp` executor client, INDEPENDENT of the websocket
+/// that happens to be carrying it.
+///
+/// amp treats the thread actor as SERVER-side state, and its executor transport
+/// re-handshakes over the life of a single `amp --execute` run: the captured
+/// wire trace of the very first session shows `executor_connect` with
+/// `handshakeSeq: 1`, then `client_append_user_msg`, then a second
+/// `executor_connect` with `handshakeSeq: 2` and the SAME `clientId`, and only
+/// after that the `executor_tools_register` / `executor_tools_bootstrap_complete`
+/// pair. (amp's own `connectAsExecutor` passes `executorClientID:
+/// this.options.clientID` on every attempt, so the id is stable by construction
+/// and `handshakeSeq` is what advances.)
+///
+/// When this state lived on the per-connection [`Driver`], those two halves
+/// landed on two different objects: connection 1 held `user_msg_pending`,
+/// connection 2 held `tools_seen`, neither ever satisfied both preconditions of
+/// [`Driver::maybe_begin_scenario_turn`], no `tool_lease` was ever served, and
+/// amp — which has no client-side turn timeout — sat pinging the socket until
+/// the test's own 480s budget expired.
+///
+/// Keying on `clientId` (rather than on the thread id, which this server mints
+/// ONCE per process and therefore shares across every `amp` run in a test) is
+/// what makes this per-SESSION rather than per-server: each `amp --execute`
+/// process brings its own `amp-x-<uuid>`, so successive phases of a loop get
+/// independent state and the reviewer fan-out's two concurrent `amp`s do not
+/// collide on the one thread id they share.
+#[derive(Default)]
+struct AmpSession {
+    /// Index into the session's script of the tool currently leased to amp.
+    served: usize,
+    /// Whether the lease at [`Self::served`] is still awaiting its
+    /// `executor_tool_result`. Set when a lease is written to a socket, cleared
+    /// when its result arrives — so a reconnect can tell "amp still owes me a
+    /// result" from "the turn is between tools".
+    lease_outstanding: bool,
+    /// Set once the scripted turn has been finished so a duplicate
+    /// `executor_tool_result` (amp may emit bootstrap + real results) does not
+    /// re-drive the turn.
+    turn_finished: bool,
+    /// Guards begin_turn so a single user message drives exactly one turn.
+    turn_started: bool,
+    /// Set once amp's `client_append_user_msg` has arrived.
+    user_msg_pending: bool,
+    /// Set once amp's executor has finished registering its tools
+    /// (`executor_tools_register` / `executor_tools_bootstrap_complete`). The
+    /// scripted turn is deferred until this is true so amp's real tool schema is
+    /// mirrored to the archive request log BEFORE the (fast) turn completes and
+    /// amp exits — otherwise `--execute` amp can exit before bootstrapping.
+    tools_seen: bool,
+    /// Stable assistant messageId for the current turn. amp registers this id in
+    /// `currentTurnAssistantIds` when it sees a *busy* `agent_state` carrying it,
+    /// and the final `message_added` MUST reuse it or amp's execute-mode
+    /// completion check (`nXT`) rejects the frame and never exits. Reconstructed
+    /// first-hand from the amp binary.
+    turn_msg_id: Option<String>,
+    /// The scenario turn this session is playing, chosen from the user message
+    /// by [`AmpState::take_turn_for`]. `None` on the flat-tool and
+    /// standalone-POC paths, which have no roles.
+    ///
+    /// It lives here and not on the connection because taking it CONSUMED a
+    /// role cursor: a reconnect that had to re-take it would be handed the
+    /// NEXT turn, or none at all once the role ran out.
+    selected_turn: Option<AmpScenarioTurn>,
+    /// [`Driver::connection_id`] of the gateway socket that last drove this
+    /// turn, so a re-drive happens once per NEW connection rather than on every
+    /// bootstrap frame (amp re-sends `executor_tools_register` within a single
+    /// connection).
+    driving_connection: u64,
+}
+
+impl AmpSession {
+    /// Fold whatever a pre-handshake connection accumulated into the session it
+    /// turns out to belong to.
+    ///
+    /// `executor_connect` is the first frame amp sends in every trace captured
+    /// so far, so in practice there is nothing to fold. It is done anyway
+    /// because the alternative — silently dropping a `client_append_user_msg`
+    /// that arrived before the handshake — is the exact class of bug this whole
+    /// type exists to remove, and it would present as the same silent hang.
+    fn absorb(&mut self, other: AmpSession) {
+        self.user_msg_pending |= other.user_msg_pending;
+        self.tools_seen |= other.tools_seen;
+        self.turn_started |= other.turn_started;
+        self.turn_finished |= other.turn_finished;
+        self.lease_outstanding |= other.lease_outstanding;
+        self.served = self.served.max(other.served);
+        if self.selected_turn.is_none() {
+            self.selected_turn = other.selected_turn;
+        }
+        if self.turn_msg_id.is_none() {
+            self.turn_msg_id = other.turn_msg_id;
+        }
+    }
+
+    /// Arm this session to play `turn`, discarding every trace of the previous
+    /// one.
+    ///
+    /// Reset as a UNIT rather than field by field: a turn that inherited a
+    /// stale `served`, a stale `turn_finished`, or the previous turn's
+    /// assistant `messageId` would either be skipped outright or closed with an
+    /// id amp does not have in `currentTurnAssistantIds`, and both present as
+    /// the same silent hang.
+    fn begin_new_turn(&mut self, turn: AmpScenarioTurn) {
+        self.selected_turn = Some(turn);
+        self.served = 0;
+        self.lease_outstanding = false;
+        self.turn_started = false;
+        self.turn_finished = false;
+        self.turn_msg_id = None;
+        self.driving_connection = 0;
+        self.user_msg_pending = true;
+    }
+}
+
 /// Shared server state for the amp protocol endpoints.
 ///
 /// Cheaply cloneable (all interior state is `Arc`-shared) so it can be mounted
@@ -238,6 +352,9 @@ pub struct AmpState {
     /// of siblings, and two siblings sharing a cursor would hand the second one
     /// the first's exhausted position.
     role_cursors: Arc<Mutex<HashMap<(usize, String), usize>>>,
+    /// One [`AmpSession`] per executor `clientId`, so a turn survives the
+    /// executor re-handshake amp performs mid-run. See [`AmpSession`].
+    sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AmpSession>>>>>,
     /// Optional broadcast hook fired when each scenario tool is served.
     tool_event_hook: Option<ToolEventHook>,
     /// Optional hook fired once with amp's registered tool schema so the host
@@ -277,6 +394,7 @@ impl AmpState {
             scenario_tools,
             scenario_roles,
             role_cursors,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             tool_event_hook: None,
             tools_register_hook: None,
             tools_logged: Arc::new(AtomicBool::new(false)),
@@ -398,6 +516,17 @@ impl AmpState {
             .get(cursor)
             .cloned()
             .map(|turn| (turn, captures))
+    }
+
+    /// The [`AmpSession`] belonging to `client_id`, creating it on first sight.
+    ///
+    /// One entry per `amp` process for the life of the server. That is bounded
+    /// by how many agent sessions a test drives (a handful), and it is
+    /// deliberately NOT evicted on disconnect: a disconnect is precisely when
+    /// the state has to survive.
+    fn session_for(&self, client_id: &str) -> Arc<Mutex<AmpSession>> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(sessions.entry(client_id.to_string()).or_default())
     }
 
     /// Whether `role` claims `prompt`, and with what captures.
@@ -904,38 +1033,30 @@ async fn handle_gateway_socket(state: AmpState, socket: WebSocket, thread_id: St
     tracing::info!(%thread_id, "gateway ws closed");
 }
 
+/// Monotonic id per gateway websocket, so [`AmpSession`] can tell a re-drive
+/// after a reconnect from a repeated bootstrap frame on the SAME socket (amp
+/// sends `executor_tools_register` more than once per connection).
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Drives the amp thread-actor conversation state machine.
+///
+/// The Driver owns only what is genuinely per-CONNECTION — the socket's send
+/// channel and its identity. Everything about the TURN lives in the
+/// [`AmpSession`] this driver binds to at `executor_connect`, because amp
+/// re-handshakes its executor mid-run and a turn stranded on the previous
+/// connection is a turn that never completes.
 pub struct Driver {
     state: AmpState,
     tx: mpsc::UnboundedSender<Message>,
     thread_id: String,
-    /// Index of the scenario tool currently leased to amp (see
-    /// [`AmpState::scenario_tools`]); advanced on each `executor_tool_result`.
-    served: AtomicUsize,
-    /// Set once the scripted turn has been finished so a duplicate
-    /// `executor_tool_result` (amp may emit bootstrap + real results) does not
-    /// re-drive the turn.
-    turn_finished: AtomicBool,
-    /// Guards begin_turn so a single user message drives exactly one turn.
-    turn_started: AtomicBool,
-    /// Set once amp's `client_append_user_msg` has arrived.
-    user_msg_pending: AtomicBool,
-    /// Set once amp's executor has finished registering its tools
-    /// (`executor_tools_register` / `executor_tools_bootstrap_complete`). The
-    /// scripted turn is deferred until this is true so amp's real tool schema is
-    /// mirrored to the archive request log BEFORE the (fast) turn completes and
-    /// amp exits — otherwise `--execute` amp can exit before bootstrapping.
-    tools_seen: AtomicBool,
-    /// Stable assistant messageId for the current turn. amp registers this id in
-    /// `currentTurnAssistantIds` when it sees a *busy* `agent_state` carrying it,
-    /// and the final `message_added` MUST reuse it or amp's execute-mode
-    /// completion check (`nXT`) rejects the frame and never exits. Reconstructed
-    /// first-hand from the amp binary.
-    turn_msg_id: std::sync::OnceLock<String>,
-    /// The scenario turn this connection is playing, chosen from the user
-    /// message by [`AmpState::take_turn_for`]. `None` on the flat-tool and
-    /// standalone-POC paths, which have no roles.
-    selected_turn: Mutex<Option<AmpScenarioTurn>>,
+    /// This websocket's identity (see [`NEXT_CONNECTION_ID`]).
+    connection_id: u64,
+    /// The executor session this connection is serving.
+    ///
+    /// Starts as a private, unshared session because `clientId` is only known
+    /// once `executor_connect` arrives; [`Driver::bind_session`] then swaps in
+    /// the shared one and folds anything the private one accumulated.
+    session: Mutex<Arc<Mutex<AmpSession>>>,
 }
 
 impl Driver {
@@ -944,19 +1065,47 @@ impl Driver {
             state,
             tx,
             thread_id,
-            served: AtomicUsize::new(0),
-            turn_finished: AtomicBool::new(false),
-            turn_started: AtomicBool::new(false),
-            user_msg_pending: AtomicBool::new(false),
-            tools_seen: AtomicBool::new(false),
-            turn_msg_id: std::sync::OnceLock::new(),
-            selected_turn: Mutex::new(None),
+            connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::SeqCst),
+            session: Mutex::new(Arc::new(Mutex::new(AmpSession::default()))),
+        }
+    }
+
+    /// The session handle this connection is currently serving.
+    fn session(&self) -> Arc<Mutex<AmpSession>> {
+        Arc::clone(&self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Run `f` against this connection's session state.
+    fn with_session<R>(&self, f: impl FnOnce(&mut AmpSession) -> R) -> R {
+        let session = self.session();
+        let mut guard = session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+
+    /// Adopt the shared session for `client_id`, carrying over anything this
+    /// connection recorded before the handshake named it.
+    fn bind_session(&self, client_id: &str) {
+        let shared = self.state.session_for(client_id);
+        let mut slot = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::ptr_eq(&slot, &shared) {
+            return;
+        }
+        let previous = std::mem::replace(&mut *slot, Arc::clone(&shared));
+        drop(slot);
+        // Only fold a session this connection had entirely to itself. Anything
+        // else is another connection's state and must not be merged in.
+        if let Ok(previous) = Arc::try_unwrap(previous) {
+            let previous = previous.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .absorb(previous);
         }
     }
 
     /// The tools this connection must drive amp through, in order.
     fn scripted_tools(&self) -> Vec<AmpScenarioTool> {
-        if let Some(turn) = self.selected_turn.lock().ok().and_then(|t| t.clone()) {
+        if let Some(turn) = self.with_session(|session| session.selected_turn.clone()) {
             return turn.tools;
         }
         self.state.scenario_tools.as_ref().clone()
@@ -964,23 +1113,30 @@ impl Driver {
 
     /// The assistant text this connection's turn ends with.
     fn scripted_text(&self) -> String {
-        self.selected_turn
-            .lock()
-            .ok()
-            .and_then(|turn| turn.as_ref().map(|turn| turn.text.clone()))
+        self.with_session(|session| session.selected_turn.as_ref().map(|turn| turn.text.clone()))
             .filter(|text| !text.trim().is_empty())
             .unwrap_or_else(|| "Done.".to_string())
     }
 
     /// Whether this connection has a scripted turn at all.
     fn has_script(&self) -> bool {
-        self.selected_turn.lock().is_ok_and(|turn| turn.is_some())
+        self.with_session(|session| session.selected_turn.is_some())
             || !self.state.scenario_tools.is_empty()
     }
 
     /// The stable assistant messageId for this turn (created on first use).
-    fn turn_message_id(&self) -> &str {
-        self.turn_msg_id.get_or_init(|| format!("M-{}", amp_alnum_22()))
+    ///
+    /// Returns an owned `String` rather than a borrow because the id belongs to
+    /// the SESSION, which outlives this connection: a turn re-driven after a
+    /// reconnect must reuse the id amp already registered in
+    /// `currentTurnAssistantIds`, or the closing `message_added` is rejected.
+    fn turn_message_id(&self) -> String {
+        self.with_session(|session| {
+            session
+                .turn_msg_id
+                .get_or_insert_with(|| format!("M-{}", amp_alnum_22()))
+                .clone()
+        })
     }
 
     /// Send a server→client EVENT as a JSON-RPC *notification*.
@@ -1033,6 +1189,12 @@ impl Driver {
                     .and_then(|s| s.as_str())
                     .unwrap_or("poc-exec")
                     .to_string();
+                // Adopt this executor's session BEFORE anything else on this
+                // connection touches turn state. amp re-handshakes with the
+                // same `clientId` and an incremented `handshakeSeq`, and the
+                // halves of a turn's preconditions can land on either side of
+                // that boundary — see [`AmpSession`].
+                self.bind_session(&client_id);
                 // The RESPONSE to executor_connect IS the executor_connected
                 // payload — amp reads C.guidanceInventory / C.resumeBootstrap off
                 // the RPC result and resolves identity.role from it. Sending it as
@@ -1088,24 +1250,42 @@ impl Driver {
                 // matched to a role by its text.
                 if !self.state.scenario_roles.is_empty() {
                     let prompt = collect_user_text(v);
+                    // A user message arriving while this SESSION still has an
+                    // unfinished turn is amp replaying the message it already
+                    // sent — its transport re-delivers client-originated thread
+                    // messages across a reconnect. Taking a turn again would
+                    // advance the role's cursor and answer the replay with the
+                    // NEXT turn, or with "SCENARIO EXHAUSTED" once the role ran
+                    // out. Keep the script, re-arm the precondition, and let
+                    // `maybe_begin_scenario_turn` decide whether this
+                    // connection still owes amp a lease.
+                    if self.with_session(|session| {
+                        let replay = session.selected_turn.is_some() && !session.turn_finished;
+                        session.user_msg_pending = true;
+                        replay
+                    }) {
+                        tracing::info!(
+                            "amp: user message re-delivered for a turn already in flight; \
+                             keeping this session's script"
+                        );
+                        self.maybe_begin_scenario_turn();
+                        return;
+                    }
                     // Mirror it into the host's request log BEFORE answering, so
                     // a turn that then fails to match still leaves the prompt
                     // that failed to match in the evidence.
                     if let Some(hook) = &self.state.prompt_hook {
                         hook(&prompt);
                     }
-                    match self.state.take_turn_for(&prompt) {
-                        Some(turn) => {
-                            let (turn, captures) = turn;
+                    let turn = match self.state.take_turn_for(&prompt) {
+                        Some((turn, captures)) => {
                             let turn = self.state.resolve_turn(turn, &prompt, &captures);
                             tracing::info!(
                                 tools = turn.tools.len(),
                                 text_len = turn.text.len(),
                                 "amp: matched a scenario role for this prompt"
                             );
-                            if let Ok(mut slot) = self.selected_turn.lock() {
-                                *slot = Some(turn);
-                            }
+                            turn
                         }
                         None => {
                             // Say so rather than answering anyway. An amp run
@@ -1117,16 +1297,14 @@ impl Driver {
                                 prompt_prefix = %prompt.chars().take(200).collect::<String>(),
                                 "amp: no scenario role answers this prompt (or its turns are exhausted)"
                             );
-                            if let Ok(mut slot) = self.selected_turn.lock() {
-                                *slot = Some(AmpScenarioTurn {
-                                    tools: Vec::new(),
-                                    text: "SCENARIO EXHAUSTED: no amp role answers this prompt."
-                                        .to_string(),
-                                });
+                            AmpScenarioTurn {
+                                tools: Vec::new(),
+                                text: "SCENARIO EXHAUSTED: no amp role answers this prompt."
+                                    .to_string(),
                             }
                         }
-                    }
-                    self.user_msg_pending.store(true, Ordering::SeqCst);
+                    };
+                    self.with_session(|session| session.begin_new_turn(turn));
                     self.maybe_begin_scenario_turn();
                     return;
                 }
@@ -1134,13 +1312,15 @@ impl Driver {
                     // Fallback (standalone POC): emit the marker lease immediately
                     // — the interactive approval flow does not depend on the
                     // executor tool-registration bootstrap.
-                    if !self.turn_started.swap(true, Ordering::SeqCst) {
+                    if !self
+                        .with_session(|session| std::mem::replace(&mut session.turn_started, true))
+                    {
                         self.begin_turn_fallback_marker();
                     }
                 } else {
                     // Scenario mode: defer until amp's tools are registered so the
                     // archive mirror runs before the (fast) turn ends amp.
-                    self.user_msg_pending.store(true, Ordering::SeqCst);
+                    self.with_session(|session| session.user_msg_pending = true);
                     self.maybe_begin_scenario_turn();
                 }
             }
@@ -1156,7 +1336,7 @@ impl Driver {
                 // OpenAI/Anthropic `tools` request the proxy could log), so this
                 // frame is the only place amp's tool schema appears.
                 self.record_registered_tools(v);
-                self.tools_seen.store(true, Ordering::SeqCst);
+                self.with_session(|session| session.tools_seen = true);
                 self.maybe_begin_scenario_turn();
             }
             "executor_tools_bootstrap_complete" => {
@@ -1165,7 +1345,7 @@ impl Driver {
                 }
                 // Secondary trigger: the executor is fully ready even if the
                 // tools_register frame carried no tools.
-                self.tools_seen.store(true, Ordering::SeqCst);
+                self.with_session(|session| session.tools_seen = true);
                 self.maybe_begin_scenario_turn();
             }
             "executor_tool_result" => {
@@ -1212,23 +1392,67 @@ impl Driver {
         if !self.has_script() {
             return;
         }
-        if !self.user_msg_pending.load(Ordering::SeqCst) || !self.tools_seen.load(Ordering::SeqCst)
-        {
-            return;
+        // Decide under ONE lock what this connection owes amp, so two bootstrap
+        // frames racing on the same session cannot both claim the turn.
+        enum Action {
+            /// Preconditions unmet, or the turn already belongs to this
+            /// connection and is running.
+            Nothing,
+            /// Start the turn at tool 0.
+            Begin,
+            /// The executor reconnected mid-turn: the lease we wrote went to a
+            /// socket that no longer exists, so re-drive it here.
+            Redrive(usize),
         }
-        if self.turn_started.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        let action = self.with_session(|session| {
+            if !session.user_msg_pending || !session.tools_seen || session.turn_finished {
+                return Action::Nothing;
+            }
+            if !session.turn_started {
+                session.turn_started = true;
+                session.driving_connection = self.connection_id;
+                return Action::Begin;
+            }
+            // Already driving on THIS socket (amp repeats
+            // `executor_tools_register` within one connection) — nothing to do.
+            if session.driving_connection == self.connection_id {
+                return Action::Nothing;
+            }
+            // A different socket started this turn. Only a lease that is still
+            // unanswered needs re-sending; a turn caught between tools will be
+            // advanced by the result that is already on its way.
+            if !session.lease_outstanding {
+                return Action::Nothing;
+            }
+            session.driving_connection = self.connection_id;
+            Action::Redrive(session.served)
+        });
+        let index = match action {
+            Action::Nothing => return,
+            Action::Begin => 0,
+            Action::Redrive(index) => {
+                tracing::info!(
+                    index,
+                    connection = self.connection_id,
+                    "amp executor reconnected mid-turn; re-serving its outstanding tool lease"
+                );
+                index
+            }
+        };
         // Announce a BUSY assistant turn carrying the stable turn messageId: amp
         // adds it to `currentTurnAssistantIds` (state ∈
         // {working,streaming,tool_use,running_tools}) so the closing
-        // `message_added` is accepted. Then serve the first scripted tool.
+        // `message_added` is accepted. Then serve the scripted tool.
+        //
+        // Re-sent on a re-drive as well: the reconnect handshake put this
+        // connection back at `agent_state: idle`, and amp's post-reconnect
+        // state no longer carries the id either.
         self.send(json!({
             "type": "agent_state",
             "state": "streaming",
             "messageId": self.turn_message_id()
         }));
-        self.serve_scenario_tool(0);
+        self.serve_scenario_tool(index);
     }
 
     /// Serve scenario tool `index` to amp as a `tool_lease` and fire the
@@ -1242,7 +1466,13 @@ impl Driver {
             self.finish_turn();
             return;
         };
-        self.served.store(index, Ordering::SeqCst);
+        self.with_session(|session| {
+            session.served = index;
+            // amp now owes us a result for this lease. A reconnect before it
+            // arrives is what `maybe_begin_scenario_turn` re-drives.
+            session.lease_outstanding = true;
+            session.driving_connection = self.connection_id;
+        });
 
         // Fire the broadcast hook (proxy → AHR tool-event bridge) as the tool is
         // served, mirroring cursor's broadcast_cursor_expected_event.
@@ -1268,10 +1498,20 @@ impl Driver {
     /// On an `executor_tool_result`, advance to the next scripted tool or, when
     /// the scenario is exhausted, finish the turn so amp exits (`--execute`).
     fn advance_scenario_after_result(&self) {
-        if self.turn_finished.load(Ordering::SeqCst) {
+        let Some(next) = self.with_session(|session| {
+            if session.turn_finished {
+                return None;
+            }
+            // The lease is answered; only a lease still in flight is re-driven
+            // after a reconnect.
+            session.lease_outstanding = false;
+            // Whichever connection delivered the result now drives the turn, so
+            // the next lease goes to a socket amp is actually listening on.
+            session.driving_connection = self.connection_id;
+            Some(session.served + 1)
+        }) else {
             return;
-        }
-        let next = self.served.load(Ordering::SeqCst) + 1;
+        };
         if next < self.scripted_tools().len() {
             self.serve_scenario_tool(next);
         } else {
@@ -1288,7 +1528,10 @@ impl Driver {
     /// `currentTurnAssistantIds`; `agentIdle` is set by a following non-busy
     /// `agent_state`. All shapes reconstructed first-hand from the amp binary.
     fn finish_turn(&self) {
-        if self.turn_finished.swap(true, Ordering::SeqCst) {
+        if self.with_session(|session| {
+            session.lease_outstanding = false;
+            std::mem::replace(&mut session.turn_finished, true)
+        }) {
             return;
         }
         self.send(json!({
@@ -1497,9 +1740,11 @@ mod tests {
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let driver = Driver::new(state.clone(), tx, state.thread_id().to_string());
-        *driver.selected_turn.lock().unwrap() = state
-            .take_turn_for("Implement milestone M0 from the plan")
-            .map(|(turn, _captures)| turn);
+        driver.with_session(|session| {
+            session.selected_turn = state
+                .take_turn_for("Implement milestone M0 from the plan")
+                .map(|(turn, _captures)| turn);
+        });
 
         assert!(
             driver.has_script(),
@@ -1510,6 +1755,262 @@ mod tests {
             driver.scripted_tools().len(),
             1,
             "the role's own tool is the one this connection drives"
+        );
+    }
+
+    /// The scenario every reconnect test below drives: one role, one turn, one
+    /// tool.
+    fn implement_role_state() -> AmpState {
+        AmpState::new(AmpProtoConfig {
+            scenario_roles: vec![AmpScenarioRole {
+                name: "implement".to_string(),
+                prompt_contains: vec!["Implement milestone".to_string()],
+                prompt_excludes: Vec::new(),
+                turns: vec![AmpScenarioTurn {
+                    tools: vec![tool("report.json")],
+                    text: "Implemented.".to_string(),
+                }],
+            }],
+            ..Default::default()
+        })
+    }
+
+    /// A gateway connection under test, with the frames it wrote.
+    struct Connection {
+        driver: Driver,
+        rx: mpsc::UnboundedReceiver<Message>,
+    }
+
+    impl Connection {
+        fn open(state: &AmpState) -> Self {
+            let (tx, rx) = mpsc::unbounded_channel();
+            Self {
+                driver: Driver::new(state.clone(), tx, state.thread_id().to_string()),
+                rx,
+            }
+        }
+
+        /// amp's executor handshake, verbatim in the fields this server reads.
+        fn executor_connect(&self, client_id: &str, handshake_seq: u64) {
+            self.driver.on_client_message(&json!({
+                "method": "executor_connect",
+                "params": {"clientId": client_id, "handshakeSeq": handshake_seq}
+            }));
+        }
+
+        fn append_user_msg(&self, text: &str) {
+            self.driver.on_client_message(&json!({
+                "method": "client_append_user_msg",
+                "params": {"message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+            }));
+        }
+
+        fn tools_register(&self) {
+            self.driver.on_client_message(&json!({
+                "method": "executor_tools_register",
+                "params": {"tools": [{"name": "create_file", "description": "d"}]}
+            }));
+        }
+
+        fn tool_result(&self) {
+            self.driver.on_client_message(&json!({
+                "method": "executor_tool_result",
+                "params": {"toolCallId": "TU-whatever", "run": {"status": "success"}}
+            }));
+        }
+
+        /// Every server→client frame of `frame_type` this connection was sent.
+        fn frames(&mut self, frame_type: &str) -> Vec<Value> {
+            let mut out = Vec::new();
+            while let Ok(message) = self.rx.try_recv() {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if frame.get("method").and_then(Value::as_str) == Some(frame_type) {
+                    out.push(frame);
+                }
+            }
+            out
+        }
+    }
+
+    /// The captured hang, replayed: amp's executor RE-HANDSHAKES mid-run, and
+    /// the two halves of a turn's preconditions arrive on opposite sides of it.
+    ///
+    /// Frame-for-frame from the wire trace of a real `loop_mode_implement_rigid_amp`
+    /// run (`AMP_POC_FRAMELOG`), which showed, in order:
+    ///
+    ///   1. `executor_connect  clientId=amp-x-c706e47d-…  handshakeSeq=1`
+    ///   2. `client_append_user_msg`                         ← socket #1
+    ///   3. `executor_connect  clientId=amp-x-c706e47d-…  handshakeSeq=2`
+    ///   4. `executor_tools_register` / `..._bootstrap_complete`  ← socket #2
+    ///   5. `ping` … `ping` … (61 of them, then the 480s budget expired)
+    ///
+    /// With the turn state on the connection, socket #1 held `user_msg_pending`
+    /// and socket #2 held `tools_seen`, `maybe_begin_scenario_turn` never saw
+    /// both, and NO `tool_lease` was ever written. amp has no client-side turn
+    /// timeout, so the run could only end by being killed.
+    #[test]
+    fn a_turn_survives_the_executor_re_handshake_that_splits_its_preconditions() {
+        let state = implement_role_state();
+        const CLIENT: &str = "amp-x-c706e47d-432c-42ea-ab2c-3b1bd6b524a0";
+
+        let first = Connection::open(&state);
+        first.executor_connect(CLIENT, 1);
+        first.append_user_msg("Implement milestone M0 from the plan");
+
+        let mut second = Connection::open(&state);
+        second.executor_connect(CLIENT, 2);
+        second.tools_register();
+
+        let leases = second.frames("tool_lease");
+        assert_eq!(
+            leases.len(),
+            1,
+            "the reconnected executor must be handed the turn's tool; without it amp waits \
+             forever and the case dies on its timeout"
+        );
+        assert_eq!(
+            leases[0].pointer("/params/toolName").and_then(Value::as_str),
+            Some("create_file"),
+            "the lease must carry the ROLE's scripted tool, not a placeholder: {leases:?}"
+        );
+
+        // …and the turn then completes on that same connection, which is what
+        // lets `amp --execute` exit.
+        second.tool_result();
+        assert_eq!(
+            second.frames("message_added").len(),
+            1,
+            "the turn must be closed with the assistant message amp's completion check reads"
+        );
+    }
+
+    /// A SECOND `amp` process against the same server gets its own turn.
+    ///
+    /// This is the failure mode of the abandoned fix that keyed turn state on
+    /// the THREAD id: this server mints one thread id per process, so
+    /// "per-thread" was really per-server, and the second phase of a loop was
+    /// refused because the first had already set `turn_started`. `clientId` is
+    /// per `amp` process, which is the granularity the state actually has.
+    #[test]
+    fn a_second_amp_process_is_not_refused_by_the_first_ones_finished_turn() {
+        let state = implement_role_state();
+
+        let mut first = Connection::open(&state);
+        first.executor_connect("amp-x-session-one", 1);
+        first.append_user_msg("Implement milestone M0 from the plan");
+        first.tools_register();
+        assert_eq!(
+            first.frames("tool_lease").len(),
+            1,
+            "the first session must run its turn"
+        );
+        first.tool_result();
+
+        let mut second = Connection::open(&state);
+        second.executor_connect("amp-x-session-two", 1);
+        second.append_user_msg("Implement milestone M0 from the plan");
+        second.tools_register();
+        // The role has ONE turn, so this prompt is legitimately exhausted — but
+        // the session must still be driven to completion rather than stranded,
+        // which is the difference between "the loop reports a scenario gap" and
+        // "the loop hangs".
+        assert_eq!(
+            second.frames("message_added").len(),
+            1,
+            "a second amp process must get its own turn state, not the first session's"
+        );
+    }
+
+    /// A lease that was in flight when the socket died is re-served, ONCE, on
+    /// the connection that replaced it.
+    #[test]
+    fn an_outstanding_lease_is_re_served_on_the_replacement_connection() {
+        let state = implement_role_state();
+        const CLIENT: &str = "amp-x-mid-turn";
+
+        let mut first = Connection::open(&state);
+        first.executor_connect(CLIENT, 1);
+        first.append_user_msg("Implement milestone M0 from the plan");
+        first.tools_register();
+        assert_eq!(
+            first.frames("tool_lease").len(),
+            1,
+            "the turn starts on the first socket"
+        );
+
+        // The socket dies with the lease unanswered; amp re-handshakes.
+        let mut second = Connection::open(&state);
+        second.executor_connect(CLIENT, 2);
+        second.tools_register();
+        assert_eq!(
+            second.frames("tool_lease").len(),
+            1,
+            "an unanswered lease must be re-served to the executor that can still run it"
+        );
+        // amp repeats `executor_tools_register` within one connection; that must
+        // not duplicate the lease.
+        second.tools_register();
+        assert!(
+            second.frames("tool_lease").is_empty(),
+            "a repeated bootstrap frame on the SAME connection must not re-serve the lease"
+        );
+    }
+
+    /// A user message re-delivered across a reconnect must not consume the
+    /// role's NEXT turn.
+    ///
+    /// amp's transport re-sends client-originated thread messages after a
+    /// reconnect. Because `take_turn_for` advances a role cursor, answering the
+    /// replay as if it were new would hand it turn #2 — and, once the role ran
+    /// out, `SCENARIO EXHAUSTED` for a prompt the scenario answers perfectly
+    /// well.
+    #[test]
+    fn a_re_delivered_user_message_does_not_consume_the_roles_next_turn() {
+        let state = AmpState::new(AmpProtoConfig {
+            scenario_roles: vec![AmpScenarioRole {
+                name: "implement".to_string(),
+                prompt_contains: vec!["Implement milestone".to_string()],
+                prompt_excludes: Vec::new(),
+                turns: vec![
+                    AmpScenarioTurn {
+                        tools: vec![tool("first.json")],
+                        text: "First.".to_string(),
+                    },
+                    AmpScenarioTurn {
+                        tools: vec![tool("second.json")],
+                        text: "Second.".to_string(),
+                    },
+                ],
+            }],
+            ..Default::default()
+        });
+        const CLIENT: &str = "amp-x-replay";
+        const PROMPT: &str = "Implement milestone M0 from the plan";
+
+        let first = Connection::open(&state);
+        first.executor_connect(CLIENT, 1);
+        first.append_user_msg(PROMPT);
+
+        let mut second = Connection::open(&state);
+        second.executor_connect(CLIENT, 2);
+        second.append_user_msg(PROMPT);
+        second.tools_register();
+
+        let leases = second.frames("tool_lease");
+        assert_eq!(
+            leases.len(),
+            1,
+            "the replay must still produce exactly one lease"
+        );
+        assert_eq!(
+            leases[0].pointer("/params/args/path").and_then(Value::as_str),
+            Some("first.json"),
+            "the replay must replay the FIRST turn, not advance the role's cursor: {leases:?}"
         );
     }
 
