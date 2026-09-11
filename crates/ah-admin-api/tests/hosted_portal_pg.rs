@@ -4,8 +4,8 @@
 //! Mandatory real-PostgreSQL proof for the hosted admin and tenant portal.
 
 use ah_admin_api::{
-    AdminApiState, AdminAuthConfig, PortalAuthConfig, create_admin_router_with_auth,
-    create_portal_router_with_auth,
+    AdminApiState, AdminAuthConfig, HostedApiKeyCredentialResolver, PortalAuthConfig,
+    create_admin_router_with_auth, create_portal_router_with_auth,
 };
 use ah_local_db::{Database, PoolConfig};
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
@@ -152,6 +152,8 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
 
     let request_url =
         ah_platform_api::test_support::prepare_request_login(&owner, &url, &names).await;
+    let maintenance_url =
+        ah_platform_api::test_support::prepare_maintenance_login(&owner, &url, &names).await;
     let db = Database::connect_existing_postgres(&request_url, &PoolConfig::default())
         .await
         .expect("connect directly as the restricted request login");
@@ -161,10 +163,16 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
     };
     assert!(local_error.to_string().contains("requires a SQLite database"));
     let signer = ah_platform_api::test_support::org_context_signer_for_names(&names);
+    let resolver = HostedApiKeyCredentialResolver::connect(&maintenance_url, names.clone())
+        .await
+        .expect("validate dedicated hosted credential resolver");
     let state = Arc::new(
         AdminApiState::for_database(db.clone(), signer, names.clone())
             .await
-            .expect("validate restricted hosted Admin API state"),
+            .expect("validate restricted hosted Admin API state")
+            .with_api_key_credential_resolver(resolver, &names)
+            .await
+            .expect("bind disjoint maintenance resolver to request state"),
     );
     let admin_router = create_admin_router_with_auth(
         state.clone(),
@@ -269,8 +277,16 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
     .await;
     assert_eq!(usage["org_id"], org_a);
 
-    let (key_a_id, _key_a) = mint_key(&admin_router, &org_a, "org A portal key").await;
+    let (key_a_id, key_a) = mint_key(&admin_router, &org_a, "org A portal key").await;
     let (key_b_id, key_b) = mint_key(&admin_router, &org_b, "org B portal key").await;
+    let (expired_key_id, expired_key) = mint_key(&admin_router, &org_a, "expired portal key").await;
+    sqlx::query(
+        "UPDATE api_keys SET expires_at = CURRENT_TIMESTAMP - interval '1 minute' WHERE id = $1",
+    )
+    .bind(&expired_key_id)
+    .execute(&owner)
+    .await
+    .expect("expire one hosted API key");
 
     let portal_auth = PortalAuthConfig::new([
         (SESSION_A.to_string(), org_a.clone()),
@@ -321,7 +337,7 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (api_key_status, api_key_body) = response(
+    let key_tenant = json_success(
         &app,
         portal_request(&key_b)
             .method("GET")
@@ -330,14 +346,47 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
             .expect("org B key request"),
     )
     .await;
-    assert_eq!(
-        api_key_status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{api_key_body}"
-    );
-    let api_key_error: Value =
-        serde_json::from_str(&api_key_body).expect("pre-org API-key JSON error");
-    assert_eq!(api_key_error["error"], "operation_unavailable");
+    assert_eq!(key_tenant["id"], org_b);
+    let key_b_stamped: bool = sqlx::query_scalar(
+        "SELECT last_used_at IS NOT NULL FROM api_keys WHERE id = $1 AND org_id = $2::uuid",
+    )
+    .bind(&key_b_id)
+    .bind(&org_b)
+    .fetch_one(&owner)
+    .await
+    .expect("inspect request-role API-key stamp");
+    assert!(key_b_stamped);
+
+    let mut wrong_key = key_a.clone();
+    let replacement = if wrong_key.ends_with('0') { "1" } else { "0" };
+    wrong_key.replace_range(wrong_key.len() - 1.., replacement);
+    for rejected in [&wrong_key, &expired_key] {
+        let (status, _) = response(
+            &app,
+            portal_request(rejected)
+                .method("GET")
+                .uri("/portal/tenant")
+                .body(Body::empty())
+                .expect("rejected API-key request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    sqlx::query("UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE id = $1")
+        .bind(&key_b_id)
+        .execute(&owner)
+        .await
+        .expect("revoke hosted API key");
+    let (revoked_status, _) = response(
+        &app,
+        portal_request(&key_b)
+            .method("GET")
+            .uri("/portal/tenant")
+            .body(Body::empty())
+            .expect("revoked API-key request"),
+    )
+    .await;
+    assert_eq!(revoked_status, StatusCode::UNAUTHORIZED);
 
     let portal_quotas = json_success(
         &app,
@@ -401,6 +450,7 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
     assert!(audit["entries"].as_array().is_some_and(|entries| !entries.is_empty()));
 
     drop(app);
+    state.close().await;
     drop(state);
     db.pool().close().await;
     owner.close().await;
@@ -417,8 +467,12 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
         .await
         .expect("drop isolated hosted-admin database");
     sqlx::raw_sql(&format!(
-        "DROP ROLE IF EXISTS {}, {}, {}, {}",
-        names.request, names.worker, names.maintenance, names.owner
+        "DROP ROLE IF EXISTS {}, {}, {}, {}, {}",
+        ah_platform_api::test_support::maintenance_login_name(&names),
+        names.request,
+        names.worker,
+        names.maintenance,
+        names.owner
     ))
     .execute(&admin)
     .await

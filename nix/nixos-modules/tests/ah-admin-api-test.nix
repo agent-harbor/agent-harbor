@@ -9,6 +9,7 @@
 # 3. Responds to health check endpoints
 # 4. Enforces admin role authentication
 # 5. Properly integrates with the main access point
+# 6. Passes the maintenance DSN only through the runtime EnvironmentFile
 #
 # Run this test with:
 #   nix build .#checks.x86_64-linux.ah-admin-api-test
@@ -161,6 +162,36 @@ makeTest {
 
     # Verify service is running
     adminApi.succeed("systemctl status agent-harbor-admin-api.service")
+
+    # Populate the runtime-only EnvironmentFile after the VM has booted, then
+    # prove the maintenance DSN reaches the service process without entering a
+    # Nix derivation, generated unit, or command line.  The random value is a
+    # test sentinel, not a usable database credential.
+    maintenance_sentinel = adminApi.succeed(
+        "cat /proc/sys/kernel/random/uuid"
+    ).strip()
+    maintenance_url = (
+        f"postgresql://maintenance:{maintenance_sentinel}@database/agent_harbor"
+    )
+    adminApi.succeed(
+        f"printf '%s\\n' 'AH_MAINTENANCE_DATABASE_URL={maintenance_url}' "
+        "> ${testSecretsFile} && "
+        "chown agent-harbor-admin:agent-harbor-admin ${testSecretsFile} && "
+        "chmod 0400 ${testSecretsFile} && "
+        "systemctl restart agent-harbor-admin-api.service"
+    )
+    adminApi.wait_for_open_port(3001)
+    admin_pid = adminApi.succeed(
+        "systemctl show agent-harbor-admin-api.service --property=MainPID --value"
+    ).strip()
+    adminApi.succeed(
+        f"grep -zFxq 'AH_MAINTENANCE_DATABASE_URL={maintenance_url}' "
+        f"/proc/{admin_pid}/environ"
+    )
+    exec_start = adminApi.succeed(
+        "systemctl show agent-harbor-admin-api.service --property=ExecStart"
+    )
+    assert maintenance_sentinel not in exec_start
 
     # Verify state directory was created with correct permissions
     adminApi.succeed("test -d /var/lib/agent-harbor-admin")

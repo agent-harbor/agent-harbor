@@ -31,6 +31,7 @@
 pub mod api_keys;
 pub mod audit;
 pub mod auth;
+mod credential_resolver;
 pub mod models;
 pub mod portal;
 pub mod quotas;
@@ -41,6 +42,7 @@ pub mod usage;
 mod request_role_pg_tests;
 
 pub use auth::{ADMIN_BEARER_TOKENS_ENV, AdminAuthConfig, AdminAuthConfigError};
+pub use credential_resolver::HostedApiKeyCredentialResolver;
 
 /// Prefix used when the standalone server announces its listening port.
 ///
