@@ -85,23 +85,23 @@
       description: The `add-host <fqdn>` control line encodes/decodes round-trip and fails closed (None) on empty or unrecognized control lines.
       status: passing
     - test_name: pending_registry_request_resolve_grants
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: Focused broker + approval-bus + grant-application proof — a request parks on the PendingRegistry; resolving it Allow drives the grant sink with the requested host.
       status: passing
     - test_name: approved_request_applies_grant
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: An approved request applies the grant with the NORMALIZED host; the grant sink records exactly that host.
       status: passing
     - test_name: unverified_peer_denied
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: A request from a peer whose credentials cannot be verified is denied with no grant applied (fail-closed).
       status: passing
     - test_name: failing_decider_fails_closed
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: A decider error denies the request and applies no grant.
       status: passing
     - test_name: grant_failure_fails_closed
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: An approved request whose grant application fails is reported as not-granted rather than falsely claiming egress is open.
       status: passing
     - test_name: control_socket_sink_writes_add_host_line

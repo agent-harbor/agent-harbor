@@ -31,17 +31,17 @@
     - [X] Maximum 3 restart attempts before showing persistent error
 
 *** Verification
-    - test_name: should not restart if crash occurs within stability threshold
+    - test_name: Early crash behavior (within stability threshold)
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies early crash (within 10s) does not trigger auto-restart
       status: passing
 
-    - test_name: should restart with backoff if crash occurs after stability threshold
+    - test_name: Stable operation crash behavior (after stability threshold)
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies stable crash (after 10s) triggers restart with backoff
       status: passing
 
-    - test_name: should stop restarting after max attempts
+    - test_name: should stop restarting after 3 attempts
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies restart stops after 3 attempts
       status: passing
@@ -65,12 +65,12 @@
     - [X] Renderer to Main: webui-status-request handler
 
 *** Verification
-    - test_name: should return ready status when process running with port
+    - test_name: should return ready when process is running with port
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies getWebuiStatus returns correct status
       status: passing
 
-    - test_name: should return restarting status when restart is scheduled
+    - test_name: should return restarting when restart is scheduled
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies restart state is reflected in status
       status: passing
@@ -98,7 +98,7 @@
     - [X] webui.maxRestartAttempts (number, default: 3)
 
 *** Verification
-    - test_name: should return default config when store is empty
+    - test_name: Default values
       file: electron-app/src/main/__tests__/config.test.ts
       description: Verifies default values match spec
       status: passing
@@ -128,12 +128,12 @@
     - [X] Route URLs to appropriate WebUI pages via navigation
 
 *** Verification
-    - test_name: should parse valid task URL
+    - test_name: parseAgentHarborUrl - valid URLs
       file: electron-app/src/main/__tests__/protocol-handler.test.ts
       description: Verifies agent-harbor://task/id URLs are parsed correctly
       status: passing
 
-    - test_name: should reject invalid task IDs
+    - test_name: invalid task IDs
       file: electron-app/src/main/__tests__/protocol-handler.test.ts
       description: Verifies task ID validation (6-128 chars, alphanumeric/dash/underscore)
       status: passing
@@ -164,12 +164,12 @@
     - [X] Click to show/focus main window
 
 *** Verification
-    - test_name: should create tray with default ready status
+    - test_name: should create tray with default status (stopped)
       file: electron-app/src/main/__tests__/tray.test.ts
       description: Verifies tray creation and initial state
       status: passing
 
-    - test_name: should update icon when status changes
+    - test_name: Status Updates
       file: electron-app/src/main/__tests__/tray.test.ts
       description: Verifies status icon updates
       status: passing
@@ -194,12 +194,12 @@
     - [X] Notify on task completion via IPC from WebUI
 
 *** Verification
-    - test_name: should create notification with correct options
+    - test_name: Basic Notification Creation
       file: electron-app/src/main/__tests__/notifications.test.ts
       description: Verifies notification creation
       status: passing
 
-    - test_name: should show crash notification with restart info
+    - test_name: WebUI Crash Notification
       file: electron-app/src/main/__tests__/notifications.test.ts
       description: Verifies crash notification content
       status: passing
@@ -224,12 +224,12 @@
     - [X] Handle conflicts gracefully (warn if shortcut already registered)
 
 *** Verification
-    - test_name: should register shortcuts with default config
+    - test_name: should register all shortcuts successfully with default config
       file: electron-app/src/main/__tests__/shortcuts.test.ts
       description: Verifies shortcut registration
       status: passing
 
-    - test_name: should handle registration conflicts gracefully
+    - test_name: Conflict Handling
       file: electron-app/src/main/__tests__/shortcuts.test.ts
       description: Verifies conflict handling logs warning
       status: passing

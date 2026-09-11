@@ -85,7 +85,7 @@
     - [x] Add viewmodel unit tests
 
 *** Verification
-    - test_name: test_executor_summary_vm_counts
+    - test_name: Count Text
       description: Verifies viewmodel correctly formats total/available counts and per-OS breakdown
       status: passing
       file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
@@ -95,7 +95,7 @@
       status: passing
       file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
 
-    - test_name: test_executor_summary_vm_mixed_availability
+    - test_name: Availability Status
       description: Verifies viewmodel correctly distinguishes available vs unavailable counts
       status: passing
       file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
@@ -134,22 +134,22 @@
     - [x] Add viewmodel unit tests
 
 *** Verification
-    - test_name: test_milestone_progress_vm_percent
+    - test_name: test_milestone_progress_vm_percent: returns percent from primary file summary
       description: Verifies progress percentage calculation from completed/total milestones
       status: passing
       file: webui/app/src/viewmodel/__tests__/milestone-progress-vm.test.ts
 
-    - test_name: test_milestone_progress_vm_status_icons
+    - test_name: test_milestone_progress_vm_status_icons: returns correct icons for all statuses
       description: Verifies correct status icon mapping for completed, in_progress, planned, blocked
       status: passing
       file: webui/app/src/viewmodel/__tests__/milestone-progress-vm.test.ts
 
-    - test_name: test_milestone_progress_vm_current_label
+    - test_name: test_milestone_progress_vm_current_label: formats label with deliverable counts
       description: Verifies current milestone label formatting with deliverable counts
       status: passing
       file: webui/app/src/viewmodel/__tests__/milestone-progress-vm.test.ts
 
-    - test_name: test_milestone_progress_vm_empty_files
+    - test_name: test_milestone_progress_vm_empty_files: handles null data
       description: Verifies graceful handling when no milestone files exist
       status: passing
       file: webui/app/src/viewmodel/__tests__/milestone-progress-vm.test.ts
@@ -248,12 +248,12 @@
     - [x] Add viewmodel unit tests
 
 *** Verification
-    - test_name: test_task_diff_summary_vm_formatting
+    - test_name: with sample data
       description: Verifies diff summary formats file count and line changes correctly
       status: passing
       file: webui/app/src/viewmodel/__tests__/task-diff-summary-vm.test.ts
 
-    - test_name: test_task_diff_summary_vm_empty
+    - test_name: with null data
       description: Verifies graceful handling when no diff data is available
       status: passing
       file: webui/app/src/viewmodel/__tests__/task-diff-summary-vm.test.ts
@@ -304,12 +304,12 @@
     - [x] Add viewmodel unit tests
 
 *** Verification
-    - test_name: test_semantic_search_vm_query_state
+    - test_name: State Transitions
       description: Verifies search state transitions (idle, searching, results, error)
       status: passing
       file: webui/app/src/viewmodel/__tests__/semantic-search-vm.test.ts
 
-    - test_name: test_semantic_search_vm_result_formatting
+    - test_name: formattedResults
       description: Verifies search result formatting with file paths and relevance scores
       status: passing
       file: webui/app/src/viewmodel/__tests__/semantic-search-vm.test.ts

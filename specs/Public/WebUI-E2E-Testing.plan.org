@@ -313,92 +313,92 @@
     - [X] Test network failure handling
 
 *** Verification
-    - test_name: test_draft_autosave_debounce_500ms
+    - test_name: test_draft_autosave_debounce_500ms: verifies save request sent after 500ms of inactivity
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies save request sent after 500ms of inactivity
       status: passing
 
-    - test_name: test_draft_autosave_multiple_edits_single_save
+    - test_name: test_draft_autosave_multiple_edits_single_save: verifies multiple rapid edits result in single save after debounce
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies multiple rapid edits result in single save after debounce
       status: passing
 
-    - test_name: test_draft_autosave_request_invalidation_on_new_edit
+    - test_name: test_draft_autosave_request_invalidation_on_new_edit: verifies in-flight request invalidated when user types during save
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies in-flight request invalidated when user types during save
       status: passing
 
-    - test_name: test_draft_autosave_state_unsaved_on_edit
+    - test_name: test_draft_autosave_state_unsaved_on_edit: verifies state transitions to "unsaved" on local edit
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies state transitions to "unsaved" on local edit
       status: passing
 
-    - test_name: test_draft_autosave_state_saving_on_flush
+    - test_name: test_draft_autosave_state_saving_on_flush: verifies state transitions to "saving" when request sent
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies state transitions to "saving" when request sent
       status: passing
 
-    - test_name: test_draft_autosave_state_saved_on_success
+    - test_name: test_draft_autosave_state_saved_on_success: verifies state transitions to "saved" on successful response
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies state transitions to "saved" on successful response
       status: passing
 
-    - test_name: test_draft_autosave_state_error_on_failure
+    - test_name: test_draft_autosave_state_error_on_failure: verifies state transitions to "error" on failed response
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies state transitions to "error" on failed response
       status: passing
 
-    - test_name: test_draft_autosave_ignore_invalidated_response
+    - test_name: test_draft_autosave_ignore_invalidated_response: verifies invalidated request responses are ignored
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies invalidated request responses are ignored
       status: passing
 
-    - test_name: test_draft_autosave_concurrent_typing_no_truncation
+    - test_name: test_draft_autosave_concurrent_typing_no_truncation: verifies user typing during save does not truncate text
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies user typing during save does not truncate text
       status: passing
 
-    - test_name: test_draft_autosave_network_error_retry
+    - test_name: test_draft_autosave_network_error_retry: verifies network errors can be retried by editing again
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies network errors can be retried by editing again
       status: passing
 
-    - test_name: test_draft_autosave_optimistic_ui_indicator
+    - test_name: test_draft_autosave_optimistic_ui_indicator: verifies UI indicator shows correct state during save
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies UI indicator shows correct state during save
       status: passing
 
-    - test_name: test_draft_autosave_debounce_custom_timing
+    - test_name: test_draft_autosave_debounce_custom_timing: verifies custom debounce timing via options
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies custom debounce timing via options
       status: passing
 
-    - test_name: test_draft_autosave_multiple_drafts_independent
+    - test_name: test_draft_autosave_multiple_drafts_independent: verifies multiple drafts save independently
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies multiple drafts save independently
       status: passing
 
-    - test_name: test_draft_autosave_clear_timer_on_save
+    - test_name: test_draft_autosave_clear_timer_on_save: verifies debounce timer cleared after save triggered
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies debounce timer cleared after save triggered
       status: passing
 
-    - test_name: test_draft_autosave_updated_at_timestamp
+    - test_name: test_draft_autosave_updated_at_timestamp: verifies updatedAt timestamp updated on local edit
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies updatedAt timestamp updated on local edit
       status: passing
 
-    - test_name: test_draft_autosave_server_merge_on_success
+    - test_name: test_draft_autosave_server_merge_on_success: verifies server response merged into local draft
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies server response merged into local draft
       status: passing
 
-    - test_name: test_draft_autosave_last_error_on_failure
+    - test_name: test_draft_autosave_last_error_on_failure: verifies lastError field populated on save failure
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies lastError field populated on save failure
       status: passing
 
-    - test_name: test_draft_autosave_indicator_position_overlay
+    - test_name: test_draft_autosave_indicator_position_overlay: verifies save indicator overlays textarea corner without affecting layout
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies save indicator overlays textarea corner without affecting layout
       status: passing
@@ -896,12 +896,12 @@
       description: Verifies Pause button visible when session running (preparatory test)
       status: passing
 
-    - test_name: test_session_card_keyboard_selected_blue_border
+    - test_name: test_session_card_keyboard_selected_cyan_border
       file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
       description: Verifies blue border when keyboard-selected
       status: passing
 
-    - test_name: test_session_card_keyboard_selected_blue_background
+    - test_name: test_session_card_keyboard_selected_cyan_background
       file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
       description: Verifies blue background when keyboard-selected
       status: passing
@@ -1119,52 +1119,52 @@
     - [X] Position (top-right) and styling
 
 *** Verification
-    - test_name: test_toast_error_red_background
+    - test_name: test_toast_error_red_background - Verifies error toasts show red background
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies error toasts show red background
       status: passing
 
-    - test_name: test_toast_success_green_background
+    - test_name: test_toast_success_green_background - Verifies success toasts show green background
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies success toasts show green background
       status: passing
 
-    - test_name: test_toast_info_blue_background
+    - test_name: test_toast_info_blue_background - Verifies info toasts show blue background
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies info toasts show blue background
       status: passing
 
-    - test_name: test_toast_auto_dismiss_5s
+    - test_name: test_toast_auto_dismiss_5s - Verifies toasts auto-dismiss after 5 seconds
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies toasts auto-dismiss after 5 seconds
       status: passing
 
-    - test_name: test_toast_position_top_right
+    - test_name: test_toast_position_top_right - Verifies toasts positioned in top-right corner
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies toasts positioned in top-right corner
       status: passing
 
-    - test_name: test_toast_aria_live_region
+    - test_name: test_toast_aria_live_region - Verifies toasts use ARIA live region for announcements
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies toasts use ARIA live region for announcements
       status: passing
 
-    - test_name: test_toast_queue_multiple_toasts
+    - test_name: test_toast_queue_multiple_toasts - Verifies multiple toasts stack vertically
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies multiple toasts stack in queue
       status: passing
 
-    - test_name: test_toast_user_friendly_messages
+    - test_name: test_toast_user_friendly_messages - Verifies error messages user-friendly and actionable
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies error messages user-friendly and actionable
       status: passing
 
-    - test_name: test_toast_dismiss_on_click
+    - test_name: test_toast_dismiss_on_click - Verifies clicking X button dismisses toast immediately
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies clicking toast dismisses it immediately
       status: passing
 
-    - test_name: test_toast_non_intrusive_no_modal_block
+    - test_name: test_toast_non_intrusive_no_modal_block - Verifies toasts don't block workflow
       file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies toasts don't block workflow (no modal overlay)
       status: passing
@@ -1223,92 +1223,92 @@
     - [X] Test JavaScript-free functionality
 
 *** Verification
-    - test_name: test_ssr_renders_all_sessions
+    - test_name: test_ssr_renders_all_sessions - Verifies SSR includes all session cards in HTML
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies SSR includes all session cards in HTML
       status: passing
 
-    - test_name: test_ssr_renders_all_drafts
+    - test_name: test_ssr_renders_all_drafts - Verifies SSR includes all draft cards in HTML
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies SSR includes all draft cards in HTML
       status: passing
 
-    - test_name: test_ssr_no_javascript_content_visible
+    - test_name: test_ssr_no_javascript_content_visible - Verifies content fully visible without JavaScript enabled
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies content fully visible without JavaScript enabled
       status: passing
 
-    - test_name: test_ssr_session_cards_fully_populated
+    - test_name: test_ssr_session_cards_fully_populated - Verifies session card metadata complete in SSR HTML
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies session card metadata complete in SSR HTML
       status: passing
 
-    - test_name: test_ssr_active_sessions_three_rows_prepopulated
+    - test_name: test_ssr_active_sessions_three_rows_prepopulated - Verifies active sessions show 3 activity rows in SSR HTML
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies active sessions show 3 activity rows in SSR HTML
       status: passing
 
-    - test_name: test_ssr_metadata_complete_in_html
+    - test_name: test_ssr_metadata_complete_in_html - Verifies repo, branch, agent, timestamp in SSR HTML
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies repo, branch, agent, timestamp in SSR HTML
       status: passing
 
-    - test_name: test_ssr_route_loader_fetches_data
+    - test_name: test_ssr_route_loader_fetches_data - Verifies route loader fetches data during SSR
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies route loader fetches data during SSR
       status: passing
 
-    - test_name: test_ssr_create_async_provides_props
+    - test_name: test_ssr_create_async_provides_props - Verifies createAsync provides data as props
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies createAsync provides data as props
       status: passing
 
-    - test_name: test_ssr_no_client_side_data_fetching_on_mount
+    - test_name: test_ssr_no_client_side_data_fetching_on_mount - Verifies no data fetching on component mount (SSR provides all data)
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies no data fetching on component mount (SSR provides all data)
       status: passing
 
-    - test_name: test_hydration_preserves_ssr_content
+    - test_name: test_hydration_preserves_ssr_content - Verifies hydration preserves SSR-rendered content
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies hydration preserves SSR-rendered content
       status: passing
 
-    - test_name: test_hydration_adds_interactivity
+    - test_name: test_hydration_adds_interactivity - Verifies hydration adds event listeners and interactivity
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies hydration adds event listeners and interactivity
       status: passing
 
-    - test_name: test_spa_navigation_after_hydration
+    - test_name: test_spa_navigation_after_hydration - Verifies SPA navigation works after hydration
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies SPA navigation works after hydration
       status: passing
 
-    - test_name: test_spa_navigation_fetch_json_update_dom
+    - test_name: test_spa_navigation_fetch_json_update_dom - Verifies SPA nav fetches JSON and updates DOM
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies SPA nav fetches JSON and updates DOM
       status: passing
 
-    - test_name: test_no_js_all_content_visible
+    - test_name: test_no_js_all_content_visible - Verifies all content visible without JavaScript
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies all content visible without JavaScript
       status: passing
 
-    - test_name: test_no_js_links_work_with_full_page_reload
+    - test_name: test_no_js_links_work_with_full_page_reload - Verifies links work with full page reload (no JS)
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies links work with full page reload (no JS)
       status: passing
 
-    - test_name: test_no_js_forms_work_with_post
+    - test_name: test_no_js_forms_work_with_post - Verifies forms work with POST (no JS)
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies forms work with POST (no JS)
       status: passing
 
-    - test_name: test_ssr_proxy_api_calls
+    - test_name: test_ssr_proxy_api_calls - Verifies SSR server proxies /api/v1/* to access point
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies SSR server proxies /api/v1/* to access point
       status: passing
 
-    - test_name: test_ssr_same_api_base_as_client
+    - test_name: test_ssr_same_api_base_as_client - Verifies SSR uses same API base URL as client
       file: webui/app/src/routes/__tests__/ssr-progressive-enhancement.test.tsx
       description: Verifies SSR uses same API base URL as client
       status: passing
@@ -1643,77 +1643,77 @@
     - [X] Test high contrast mode
 
 *** Verification
-    - test_name: test_a11y_keyboard_only_task_creation
+    - test_name: test_a11y_keyboard_only_task_creation - Verifies task creation works keyboard-only
       description: Verifies task creation works keyboard-only
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_keyboard_only_navigation
+    - test_name: test_a11y_keyboard_only_navigation - Verifies full keyboard navigation throughout app
       description: Verifies full keyboard navigation throughout app
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_keyboard_only_session_details
+    - test_name: test_a11y_keyboard_only_session_details - Verifies session details accessible keyboard-only
       description: Verifies session details accessible keyboard-only
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_screen_reader_session_updates
+    - test_name: test_a11y_screen_reader_session_updates - Verifies screen reader announces SSE session updates
       description: Verifies screen reader announces SSE session updates
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_screen_reader_toast_announcements
+    - test_name: test_a11y_screen_reader_toast_announcements - Verifies screen reader announces toast notifications
       description: Verifies screen reader announces toast notifications
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_aria_labels_all_buttons
+    - test_name: test_a11y_aria_labels_all_buttons - Verifies all buttons have ARIA labels
       description: Verifies all buttons have ARIA labels
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_aria_live_regions_sse_updates
+    - test_name: test_a11y_aria_live_regions_sse_updates - Verifies ARIA live regions for SSE activity updates
       description: Verifies ARIA live regions for SSE activity updates
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_focus_visible_indicators
+    - test_name: test_a11y_focus_visible_indicators - Verifies focus indicators visible for keyboard navigation
       description: Verifies focus indicators visible for keyboard navigation
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_focus_trap_in_modals
+    - test_name: test_a11y_focus_trap_in_modals - Verifies focus trapped in modal dialogs
       description: Verifies focus trapped in modal dialogs
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_tab_order_logical
+    - test_name: test_a11y_tab_order_logical - Verifies tab order follows logical flow
       description: Verifies tab order follows logical flow
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_skip_to_content_link
+    - test_name: test_a11y_skip_to_content_link - Verifies skip-to-content link for screen readers
       description: Verifies skip-to-content link for screen readers
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_high_contrast_mode
+    - test_name: test_a11y_high_contrast_mode - Verifies UI usable in high contrast mode
       description: Verifies UI usable in high contrast mode
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_color_contrast_ratios
+    - test_name: test_a11y_color_contrast_ratios - Verifies color contrast ratios meet WCAG AA
       description: Verifies color contrast ratios meet WCAG AA
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_semantic_html
+    - test_name: test_a11y_semantic_html - Verifies semantic HTML structure
       description: Verifies semantic HTML structure throughout app
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing
 
-    - test_name: test_a11y_draft_textarea_auto_focus
+    - test_name: test_a11y_draft_textarea_auto_focus - Verifies draft textarea auto-focus on keyboard selection
       description: Verifies draft textarea auto-focus on keyboard selection
       file: webui/app/src/test/__tests__/accessibility.test.tsx
       status: passing

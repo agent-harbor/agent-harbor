@@ -445,17 +445,17 @@
     - [X] Theming via VS Code CSS variables.
 
 *** Verification
-    - test_name: e2e_vscode_sidebar_renders_single_task
+    - test_name: renders the active task, activity timeline, modified files, and terminal state from daemon REST/SSE/history
       file: ide-plugins/vscode/test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts
       description: With the single-task scenario loaded, the sidebar task id, selected session id, timeline cards, modified-file list, and running/completed states match daemon REST plus SSE/history within 15 s
       status: passed 2026-05-15
       note: Verified with WDIO against cached VS Code Insiders 1.121.0 and a harness-started real =ah daemon serve=. The spec uses production REST/SSE/history through the extension-host postMessage bridge and asserts task id, selected session id, timeline cards, modified files, status transitions, daemon event counts, and duplicate-card absence.
-    - test_name: e2e_vscode_webview_retains_context_when_hidden
+    - test_name: retains focus and scroll while hidden without missing or duplicating task events
       file: ide-plugins/vscode/test/wdio/specs/ui/webview-retention.e2e.ts
       description: Switch away from the sidebar, force additional SSE events while hidden, return, and verify scroll/focused task survive and no SSE events were missed or duplicated
       status: passed 2026-05-15
       note: Verified with WDIO against cached VS Code Insiders 1.121.0 and a harness-started real =ah daemon serve=. The spec hides the WebviewView, waits for additional daemon history while hidden, restores the sidebar, and compares retained focus, scroll, exact daemon event count, modified files, and duplicate-card absence.
-    - test_name: vitest_active_tasks_accordion_vm
+    - test_name: orders blocked, running, queued, then completed and exposes accurate task counts
       file: webui/shared/src/viewmodel/active-tasks-accordion-vm.test.ts
       description: Given a stream of session events, the VM exposes the expected ordered list (blocked > running > queued > completed) and accurate counts
       status: passed 2026-05-15
@@ -486,12 +486,12 @@
       with the new task focused.
 
 *** Verification
-    - test_name: e2e_vscode_new_task_flow
+    - test_name: e2e_vscode_new_task_flow: submits through the real REST bridge and streams the returned task
       file: ide-plugins/vscode/test/wdio/specs/ui/new-task.e2e.ts
       description: Click New Task, fill prompt, submit through the real daemon, verify POST /tasks payload, returned task/session ids, accordion entry, first SSE card, and workspace branch metadata all agree
       status: passed 2026-05-15
       note: Verified with WDIO against cached VS Code Insiders 1.121.0 and a harness-started real =ah daemon serve=. The spec opens a real git workspace, records the production =POST /api/v1/tasks= through a local HTTP recording proxy, verifies the submitted payload, returned task/session ids, focused accordion row, first SSE-backed timeline card, modified files, and daemon session workspace/branch metadata.
-    - test_name: vitest_draft_card_vm_submission
+    - test_name: vitest_draft_card_vm_submission: builds the exact POST /api/v1/tasks payload from valid fields
       file: webui/shared/src/viewmodel/draft-card-vm.test.ts
       description: Given valid form fields, submission produces the expected REST payload; invalid fields disable the submit button
       status: passed 2026-05-15
@@ -522,15 +522,15 @@
     - [X] =POST /api/v1/tasks/<id>/feedback/<fid>/respond= on submit.
 
 *** Verification
-    - test_name: e2e_vscode_feedback_immediate_response
+    - test_name: surfaces a pending feedback request and submits the reply through the VS Code REST bridge
       file: ide-plugins/vscode/test/wdio/specs/scenarios/feedback-request-immediate-response.e2e.ts
       description: Drives feedback-request-immediate-response.yaml; sidebar surfaces the REST feedback request, quick approve responds through the real webview path, the supervisor runCmd gate observes the answered REST item before scenario completion, SSE/history records feedback_responded, and the task advances to completed only after the gate sees the answer.
       status: passed 2026-05-15
-    - test_name: e2e_vscode_feedback_delayed_response
+    - test_name: keeps feedback pending before reply and completes only after the editor response
       file: ide-plugins/vscode/test/wdio/specs/scenarios/feedback-request-delayed-response.e2e.ts
       description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist for more than 5 s before the sidebar reply, focusedStatus remains non-completed while feedback is pending, the supervisor runCmd gate observes the answered REST item after sidebar submission, SSE/history records feedback_responded, and the task completes after the response.
       status: passed 2026-05-15
-    - test_name: vitest_reply_input_vm
+    - test_name: vitest_reply_input_vm: disables replies without a selected task or pending feedback
       file: webui/shared/src/viewmodel/reply-input-vm.test.ts
       description: VM correctly maps task state to reply enabled/disabled/feedback-required
       status: passed 2026-05-15
@@ -2653,7 +2653,7 @@
       file: ide-plugins/vscode
       description: Typechecks VS Code extension and WDIO test project after the webview contract addition.
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension typecheck=.
-    - test_name: vscode_wdio_single_task_runtime
+    - test_name: Agent Harbor sidebar single-task scenario
       file: ide-plugins/vscode/test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts
       description: Strongest available VS Code runtime scenario from existing package scripts; no all-11 WDIO saturation adapter exists in this repo patch.
       status: passed 2026-05-17 with =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh yarn workspace agent-harbor-vscode-extension test:wdio:single-task-impl-then-review=. The runtime proof drives real VS Code, a real daemon/scenario harness, SSE updates, sidebar webview DOM state, modified files, and the selected session history. The assertion now compares the sidebar's selected stream to =GET /api/v1/sessions/<selectedSessionId>/history= instead of over-counting sibling sub-agent histories.
@@ -2740,7 +2740,7 @@
       repo-local temp env and artifact upload.
 
 *** Verification
-    - test_name: bench_vscode_cold_start
+    - test_name: bench_vscode_cold_start records load-to-first-sidebar-paint distribution as warning-only
       file: ide-plugins/vscode/test/wdio/bench/cold-start.bench.ts
       description: VS Code cold-start benchmark records median and p95 over 30 CI runs; hard threshold is warning-only until baseline stabilizes
       status: degraded 2026-05-16; =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension run typecheck= passed with the new WDIO bench included. Runtime attempt with =AH_IDE_BENCH_RUNS=1= failed at generic Linux Chromedriver startup on Nix. Runtime retry with =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh AH_IDE_BENCH_RUNS=1 just ide-bench-vscode-cold-start= passed and recorded one sidebar-open to first-webview-paint sample, median/p95 277.913657 ms, warning budget unconfigured. This does not satisfy the requested package-load cold-start baseline. Artifact: =ide-plugins/vscode/test-results/wdio/ah-vscode-activation-rkBNFv/bench_vscode_cold_start-1611645-1778930837743.json=.
@@ -3198,7 +3198,7 @@
       file: crates/ah-rest-server/tests/complete_editor_support_m53_ahr_materialization.rs
       description: The E2E uses the Rust REST client =download_agentfs_branch_ahr= and =download_agentfs_snapshot_ahr= helpers against real daemon endpoints.
       status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t just test-rust-package ah-rest-server --test complete_editor_support_m53_ahr_materialization=.
-    - test_name: vitest_agentfs_ahr_export_downloads
+    - test_name: downloads branch and snapshot AHR payloads with export metadata headers
       file: js-libs/rest-client/tests/agentfs-ahr-export.test.ts
       description: TypeScript REST client encodes branch/snapshot AHR download URLs and preserves response metadata headers against a local HTTP server.
       status: passed 2026-05-19 with =yarn --cwd js-libs/rest-client test:run tests/agentfs-ahr-export.test.ts=; 1 file and 1 test passed.
@@ -3261,7 +3261,7 @@
       file: crates/ah-rest-server/src/agentfs_snapshots.rs
       description: Focused regression proving the shared import fetch request builder applies bearer auth, source-host, and proxy-mode headers to AHR fetch request builders as well as lazy manifest/blob fetches.
       status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single import_fetch_request_applies_auth_and_proxy_headers_for_ahr_fetches=; one nextest test passed.
-    - test_name: vitest_agentfs_import_request_mode
+    - test_name: sends the optional full-AHR materialization mode
       file: js-libs/rest-client/tests/agentfs-import.test.ts
       description: TypeScript REST client sends =materializationMode: "full-ahr"= in =createAgentFsImport= JSON.
       status: passed 2026-05-19 with =yarn --cwd js-libs/rest-client test:run tests/agentfs-import.test.ts tests/agentfs-ahr-export.test.ts=; two Vitest files and two tests passed.

@@ -85,32 +85,32 @@
     - [ ] Archive old draft-save-status.spec.ts - DEFERRED (still useful for integration validation)
 
 *** Verification
-    - test_name: test_draft_status_transitions
+    - test_name: test_draft_status_transitions: verifies complete state machine cycle (Saved → Unsaved → Saving → Saved)
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests all save status state transitions (Saved → Unsaved → Saving → Saved)
       status: passing
 
-    - test_name: test_draft_status_error_recovery_cycle
+    - test_name: test_draft_status_error_recovery_cycle: verifies error state and successful retry cycle
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests error state and successful retry cycle (Error → Unsaved → Saved)
       status: passing
 
-    - test_name: test_draft_autosave_debounce_500ms
+    - test_name: test_draft_autosave_debounce_500ms: verifies save request sent after 500ms of inactivity
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests 500ms debounce timer using TestClock
       status: passing
 
-    - test_name: test_draft_autosave_request_invalidation_on_new_edit
+    - test_name: test_draft_autosave_request_invalidation_on_new_edit: verifies in-flight request invalidated when user types during save
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests that typing during save invalidates old request
       status: passing
 
-    - test_name: test_draft_autosave_ignore_invalidated_response
+    - test_name: test_draft_autosave_ignore_invalidated_response: verifies invalidated request responses are ignored
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests that concurrent saves are prevented via request IDs
       status: passing
 
-    - test_name: test_draft_autosave_concurrent_typing_no_truncation
+    - test_name: test_draft_autosave_concurrent_typing_no_truncation: verifies user typing during save does not truncate text
       file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests that text is never truncated during rapid typing
       status: passing

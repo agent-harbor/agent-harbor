@@ -1441,11 +1441,11 @@
       description: Part A trigger proof — AgentFsSnapshotTrigger::on_file_written emits a correlated terminal snapshot-moment to the recorder channel with the AgentFS snapshot id encoded in the label.
       status: passing
       file: crates/ah-cli/src/server/in_vm_local_services.rs
-    - test_name: test_webui_recording_moments_map_to_scrubber_timeline
+    - test_name: maps the M13 moment index onto the scrubber timeline incl. fsSnapshotId
       description: WebUI parity (Option B bindings) — the hand-written recording-RPC bindings fetch the M13 moment index and map it onto the generic SessionTimelineScrubber timeline model carrying the fsSnapshotId correlation; moment→AgentFS-snapshot resolution mirrors the native viewer (exact PTY anchor first, else nearest by anchor/timestamp), and folding a seek response yields the seeked grid plus the resolved FS snapshot (and its diff base) to browse.
       status: passing
       file: webui/shared/src/viewmodel/recording-seek-vm.test.ts
-    - test_name: test_webui_follower_scrubs_and_browses_fs_moment
+    - test_name: scrubs to a moment and exposes the FS browse/diff affordance for the right snapshot
       description: WebUI read-only follower interaction — scrubbing the SharedSessionTimeline to a moment issues the seek RPC (mocked at the boundary) and renders the returned terminal grid; for a moment correlated with an AgentFS filesystem snapshot the viewer exposes a browse/diff affordance targeting the correct snapshot id and diffs it (against the previous correlation) through the shared DiffViewer.
       status: passing
       file: webui/app/src/components/task-details/__tests__/SharedSessionTimeline.test.tsx
