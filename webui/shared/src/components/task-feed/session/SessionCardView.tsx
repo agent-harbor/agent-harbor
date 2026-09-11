@@ -249,13 +249,22 @@ export const SessionCardView = (props: SessionCardViewProps) => {
         shrink as the first events arrive over SSE — exactly the "dancing" the PRD
         forbids. `min-h-4` (16px) reserves the row box for a blank line; it is a floor
         rather than a fixed `h-4` so that a row can never clip its own 10px text.
+
+        `leading-4` pins the row's line-height to exactly 16px so a POPULATED row is the
+        same height as a blank one. Without it the row inherits the card root's
+        `leading-relaxed` (unitless 1.625) and a 10px row resolves to 10 × 1.625 =
+        16.25px against the blank row's 16px floor — a sub-pixel mismatch, but one that
+        makes the PRD's "fixed height rows" only approximately true. 16px still contains
+        both children: the icon is `size="xs"` (`w-3 h-3`, 12px) and the text is 10px,
+        and the row is a flex container, so its content height is max(12px, 16px line
+        box) = 16px, exactly the `min-h-4` floor. Nothing clips.
       */}
       <Show when={props.showActivity}>
         <div class="space-y-1.5 pl-1">
           <For each={props.activityLines}>
             {(activity, index) => (
               <div
-                class="flex min-h-4 items-center gap-2 text-[10px]"
+                class="flex min-h-4 items-center gap-2 text-[10px] leading-4"
                 classList={{
                   'text-brand': index() === 0,
                   'text-secondary': index() !== 0,

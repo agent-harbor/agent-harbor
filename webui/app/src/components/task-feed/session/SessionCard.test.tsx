@@ -370,8 +370,98 @@ describe('M7: Session Card Component Tests', () => {
       expect(fiveEvents[2]).toContain('Epsilon');
     });
 
-    it('test_session_card_fixed_height_never_changes', () => {
-      // Verifies card maintains fixed height regardless of content
+    it('test_session_card_activity_row_classes_invariant', () => {
+      // Verifies the activity section's height-determining CLASSES are invariant across
+      // event counts — the structural half of the PRD's "fixed height rows" requirement
+      // (WebUI-PRD.md §"Activity Row Requirements": "Fixed height rows: Each of the 3
+      // rows has fixed height (prevents UI 'dancing')" / "Height never changes").
+      //
+      // jsdom performs no layout, so getBoundingClientRect() is uniformly 0 here and a
+      // literal height assertion is impossible. What IS checkable, and what actually
+      // determines the height in a real browser, is that every row — blank padding row
+      // or populated row — carries the SAME class set, and that the set contains the
+      // two classes that fix the box: `min-h-4` (16px floor) and `leading-4` (16px line
+      // box, overriding the card root's `leading-relaxed`). A regression that gives
+      // populated rows different geometry than blank ones — the shape of the original
+      // dancing-rows bug — changes one of these sets and fails here.
+      //
+      // The row COUNT is pinned separately by test_session_card_active_always_three_rows;
+      // this test deliberately asserts classes only, and does not duplicate that.
+      const activityClassesFor = (recentEvents: NonNullable<Session['recent_events']>) => {
+        const session = createSession({ status: 'running', recent_events: recentEvents });
+        setupMocks({ sessions: [session] });
+        render(() => <SessionCard session={session} />);
+
+        const card = screen.getByTestId('task-card');
+        const container = card.querySelector('.space-y-1\\.5');
+        expect(container).toBeTruthy();
+
+        // Sort so the comparison is over the SET of classes, not their authoring order.
+        const classSet = (el: Element) => Array.from(el.classList).sort().join(' ');
+        const rows = Array.from(card.querySelectorAll('[data-testid="session-activity-row"]'));
+        const result = {
+          container: classSet(container!),
+          rows: rows.map(classSet),
+        };
+        cleanup();
+        return result;
+      };
+
+      const none = activityClassesFor([]);
+      const one = activityClassesFor([{ type: 'thinking', thought: 'Starting task' }]);
+      const three = activityClassesFor([
+        { type: 'thinking', thought: 'First' },
+        { type: 'thinking', thought: 'Second' },
+        { type: 'thinking', thought: 'Third' },
+      ]);
+      const five = activityClassesFor([
+        { type: 'thinking', thought: 'Alpha' },
+        { type: 'thinking', thought: 'Beta' },
+        { type: 'thinking', thought: 'Gamma' },
+        { type: 'thinking', thought: 'Delta' },
+        { type: 'thinking', thought: 'Epsilon' },
+      ]);
+
+      // The row container's own classes never vary with content.
+      expect(one.container).toBe(none.container);
+      expect(three.container).toBe(none.container);
+      expect(five.container).toBe(none.container);
+
+      // Within a single render, a blank padding row and a populated row are
+      // geometrically identical: `one` has two blank rows and one populated row, and all
+      // three must agree. (`index() === 0` only selects a text COLOUR, which is part of
+      // the set and therefore also pinned — the first row legitimately differs from the
+      // other two in colour, so compare like-for-like across renders instead.)
+      for (const sample of [none, one, three, five]) {
+        expect(sample.rows).toHaveLength(3);
+      }
+      // Row i has the same classes no matter how many events exist.
+      for (let i = 0; i < 3; i++) {
+        expect(one.rows[i]).toBe(none.rows[i]);
+        expect(three.rows[i]).toBe(none.rows[i]);
+        expect(five.rows[i]).toBe(none.rows[i]);
+      }
+
+      // And the class set genuinely fixes the box. Without these two the rows are only
+      // *consistently* unconstrained, which is not what the PRD asks for.
+      for (const rowClasses of none.rows) {
+        expect(rowClasses.split(' ')).toContain('min-h-4');
+        expect(rowClasses.split(' ')).toContain('leading-4');
+      }
+    });
+
+    it('test_session_card_layout_classes_per_status', () => {
+      // Verifies the card root's layout classes for each status: the shared shell
+      // (rounded-xl, border, bg-surface-card) is identical for active and completed
+      // cards, and the padding differs by design — active cards use the full layout's
+      // p-4, completed cards the compact layout's p-3.
+      //
+      // NOTE: this test does NOT measure height. It was previously named
+      // test_session_card_fixed_height_never_changes, which its assertions never
+      // supported: it compares two DIFFERENT cards across two renders and asserts they
+      // have DIFFERENT padding. The height-invariance property that name claimed is
+      // guarded by test_session_card_activity_row_classes_invariant and
+      // test_session_card_active_always_three_rows instead.
       const activeSession = createSession({ status: 'running', recent_events: [] });
       const completedSession = createSession({ status: 'completed', id: 'session-2' });
 
@@ -397,15 +487,17 @@ describe('M7: Session Card Component Tests', () => {
       const completedCard = screen.getByTestId('task-card');
       expect(completedCard).toBeTruthy();
 
-      // Both should have the same core layout classes (rounded-xl, border, bg)
-      // Note: completed cards use p-3 (compact) vs active cards' p-4
+      // Same shared shell (rounded-xl, border, bg-surface-card); compact padding p-3
+      // instead of the active card's p-4.
       expect(completedCard.classList.contains('rounded-xl')).toBe(true);
       expect(completedCard.classList.contains('border')).toBe(true);
       expect(completedCard.classList.contains('bg-surface-card')).toBe(true);
       expect(completedCard.classList.contains('p-3')).toBe(true);
 
-      // Both cards use consistent padding and structure even though active shows activity rows
-      // This ensures predictable layout and prevents content jumping
+      // The two paddings are mutually exclusive: an active card is never compact and a
+      // completed card never carries the full layout's padding.
+      expect(activeCard.classList.contains('p-3')).toBe(false);
+      expect(completedCard.classList.contains('p-4')).toBe(false);
     });
   });
 

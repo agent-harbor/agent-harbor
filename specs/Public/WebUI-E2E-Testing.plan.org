@@ -916,9 +916,14 @@
       description: Verifies clicking title navigates to session details
       status: passing
 
-    - test_name: test_session_card_fixed_height_never_changes
+    - test_name: test_session_card_layout_classes_per_status
       file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
-      description: Verifies card height fixed, never changes with content
+      description: Verifies card root layout classes per status (shared shell, p-4 active vs p-3 compact)
+      status: passing
+
+    - test_name: test_session_card_activity_row_classes_invariant
+      file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
+      description: Verifies activity row height-fixing classes (min-h-4, leading-4) are identical across 0/1/3/5 events
       status: passing
 
     - test_name: test_session_card_aria_attributes
