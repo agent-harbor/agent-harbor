@@ -374,7 +374,15 @@ gethostname = { workspace = true }
 glob = { workspace = true }
 nucleo-matcher = "0.3"
 # `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
-orgize = "0.10.0-alpha.10"
+# Pinned EXACTLY, not caret. OQ0 measured this crate as the campaign's org
+# implementation and its go/no-go rests on a property of this build: `to_org()`
+# is `self.green.to_string()`, so byte-identical round-trip falls out of rowan's
+# green tree rather than from serializer code anyone maintains. A caret
+# requirement (`"0.10.0-alpha.10"`) admits any later `0.10.x`, and the upstream
+# is dormant and permanently pre-release — so a version bump is exactly where
+# that property would silently change. `specs/Public/orgq.milestones.org` names
+# pinning as the mitigation for that risk; this is the pin.
+orgize = "=0.10.0-alpha.10"
 quinn = { workspace = true }
 # PKCE (RFC 7636) verifier entropy for `ah login --browser`. Pinned to match
 # `ah-vault`'s existing dependency so no new lockfile entry is introduced.
