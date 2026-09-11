@@ -453,6 +453,49 @@ fn is_command_pointer(test_name: &str) -> bool {
     RUNNER_COMMANDS.contains(&first)
 }
 
+/// Strip ONE matched pair of surrounding ASCII quotes from a `test_name` value.
+///
+/// A `test_name` is parsed raw to end-of-line (the property name is split off at
+/// the first `": "`, everything after it is the value, trimmed). That is
+/// deliberate — it is what lets a TypeScript `it()` title containing a colon be
+/// pointed at verbatim, per `specs/Public/Milestones-Files.md` §"Verification
+/// Pointer Forms" form 3.
+///
+/// The trap is the reverse of the one authors expect: seeing a colon inside the
+/// title, an author reflexively quotes the whole value as they would in YAML.
+/// The quotes are not YAML here, so they survive into the value and are compared
+/// literally, producing the baffling doubled-quote diagnostic
+/// `No it()/test()/describe() title ''EG1: WebUI domain approval dialog''`.
+/// Accepting and stripping one surrounding pair turns that into a pass.
+///
+/// Only a MATCHED leading+trailing pair of the SAME quote character is removed,
+/// and only one pair, so quoting stays a formatting convenience and never
+/// rewrites a title:
+/// - internal apostrophes are untouched (`the agent can't stop` is unchanged);
+/// - a value that merely ENDS in a quote is untouched, because the leading
+///   character is not one (`renders 'dancing'` keeps its trailing quote);
+/// - a one-character value (`'`) is untouched: one character cannot be a pair;
+/// - mismatched quotes (`'title"`) are untouched.
+///
+/// The residual ambiguity — a title that both starts and ends with the same
+/// quote character and means it literally — is accepted as vanishingly unlikely
+/// and, unlike the doubled-quote error, trivially diagnosable from the message.
+fn strip_surrounding_quotes(value: &str) -> &str {
+    let mut chars = value.chars();
+    // `next` then `next_back` on the SAME iterator: for a one-character value
+    // the first call consumes it and `next_back` yields None, so a lone quote
+    // can never be treated as a pair with itself.
+    let (Some(first), Some(last)) = (chars.next(), chars.next_back()) else {
+        return value;
+    };
+    if (first == '\'' || first == '"') && first == last {
+        // Both quote characters are single-byte ASCII, so these indices are
+        // guaranteed to be char boundaries even for a multi-byte title.
+        return &value[1..value.len() - 1];
+    }
+    value
+}
+
 /// Extract the significant leading token from a verification `status:`
 /// value, stripping a trailing annotation (e.g. `passed 2026-05-23; 13397
 /// passed, 0 failed` → `passed`).
@@ -516,7 +559,7 @@ fn check_verification_entry(
     seen_commands_this_milestone: &mut HashSet<String>,
 ) {
     // Must have test_name
-    let test_name = match &entry.test_name {
+    let raw_test_name = match &entry.test_name {
         Some(name) => name,
         None => {
             result.error(
@@ -527,6 +570,12 @@ fn check_verification_entry(
         }
     };
 
+    // Accept an author-supplied quoting of the value. Done once, here, so that
+    // classification, uniqueness, the existence check AND the diagnostics all
+    // see the same unquoted title — stripping later would leave the error
+    // messages still printing the quotes that confused the author.
+    let test_name = strip_surrounding_quotes(raw_test_name);
+
     let is_command = is_command_pointer(test_name);
 
     // Check for duplicate test names
@@ -534,13 +583,13 @@ fn check_verification_entry(
     // - Command pointers must be unique within a milestone (same command can verify
     //   different milestones)
     if is_command {
-        if !seen_commands_this_milestone.insert(test_name.clone()) {
+        if !seen_commands_this_milestone.insert(test_name.to_string()) {
             result.error(
                 format!("Duplicate command '{}' within same milestone", test_name),
                 Some(entry.start_line),
             );
         }
-    } else if !seen_unit_test_names.insert(test_name.clone()) {
+    } else if !seen_unit_test_names.insert(test_name.to_string()) {
         result.error(
             format!("Duplicate test name: {}", test_name),
             Some(entry.start_line),
@@ -1705,6 +1754,151 @@ describe('the reviewer roster', () => {
             bad.errors.iter().any(|e| e.message.contains("does not exist")),
             "a command pointer's file path is still validated: {:?}",
             bad.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    /// Unit-level contract of [`strip_surrounding_quotes`]: exactly one matched
+    /// pair comes off, and nothing else about the value is disturbed.
+    #[test]
+    fn test_strip_surrounding_quotes_removes_one_matched_pair_only() {
+        // The case this exists for: a title containing a colon that the author
+        // quoted out of YAML reflex.
+        assert_eq!(
+            strip_surrounding_quotes("'EG1: WebUI domain approval dialog'"),
+            "EG1: WebUI domain approval dialog"
+        );
+        assert_eq!(
+            strip_surrounding_quotes("\"EG1: WebUI domain approval dialog\""),
+            "EG1: WebUI domain approval dialog"
+        );
+
+        // Unquoted values are returned byte-identical.
+        assert_eq!(strip_surrounding_quotes("test_something"), "test_something");
+        assert_eq!(
+            strip_surrounding_quotes("EG1: WebUI domain approval dialog"),
+            "EG1: WebUI domain approval dialog"
+        );
+        assert_eq!(
+            strip_surrounding_quotes("cargo build -p foo"),
+            "cargo build -p foo"
+        );
+
+        // An apostrophe INSIDE a title must survive - this is the common case
+        // that a naive `trim_matches('\'')` would corrupt.
+        assert_eq!(
+            strip_surrounding_quotes("the agent can't stop mid-run"),
+            "the agent can't stop mid-run"
+        );
+        assert_eq!(
+            strip_surrounding_quotes("'the agent can't stop mid-run'"),
+            "the agent can't stop mid-run"
+        );
+
+        // Only ONE pair: a doubly quoted value keeps its inner pair, which is
+        // what the author literally wrote.
+        assert_eq!(strip_surrounding_quotes("''inner''"), "'inner'");
+
+        // Unbalanced or mismatched quoting is left exactly as written rather
+        // than guessed at.
+        assert_eq!(strip_surrounding_quotes("'only leading"), "'only leading");
+        assert_eq!(strip_surrounding_quotes("only trailing'"), "only trailing'");
+        assert_eq!(strip_surrounding_quotes("'mismatched\""), "'mismatched\"");
+        assert_eq!(
+            strip_surrounding_quotes("prevents UI 'dancing'"),
+            "prevents UI 'dancing'"
+        );
+
+        // Degenerate inputs: one character cannot be a surrounding pair.
+        assert_eq!(strip_surrounding_quotes("'"), "'");
+        assert_eq!(strip_surrounding_quotes("\""), "\"");
+        assert_eq!(strip_surrounding_quotes(""), "");
+        // ...but two quote characters are an empty quoted value.
+        assert_eq!(strip_surrounding_quotes("''"), "");
+
+        // Multi-byte content: slicing must stay on char boundaries.
+        assert_eq!(strip_surrounding_quotes("'héllo → wörld'"), "héllo → wörld");
+    }
+
+    /// End-to-end through the linter: a quoted TypeScript `it()` title resolves
+    /// against the real title. The `test_name` value is parsed raw to
+    /// end-of-line, so before quote stripping the quotes reached the comparison
+    /// and produced the doubled-quote diagnostic
+    /// `No it()/test()/describe() title ''EG1: ...''`.
+    #[test]
+    fn test_quoted_test_name_resolves_against_the_unquoted_title() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(repo.path().join(".git")).expect("git marker");
+        std::fs::create_dir_all(repo.path().join("webui/tests")).expect("mkdir");
+        std::fs::write(
+            repo.path().join("webui/tests/egress.test.ts"),
+            "it('EG1: WebUI domain approval dialog', () => {});\n",
+        )
+        .expect("write");
+
+        let doc = |test_name: &str| {
+            format!(
+                r#"#+TITLE: Test Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Test
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+    - test_name: {test_name}
+      file: webui/tests/egress.test.ts
+      description: Approves a domain from the WebUI.
+      status: passing
+"#
+            )
+        };
+
+        let lint_in_repo = |content: &str| {
+            let path = repo.path().join("test.milestones.org");
+            let file = StatusFile::parse(content, &path).unwrap();
+            lint(&file, &path, true, false)
+        };
+
+        for pointer in [
+            "EG1: WebUI domain approval dialog",
+            "'EG1: WebUI domain approval dialog'",
+            "\"EG1: WebUI domain approval dialog\"",
+        ] {
+            let result = lint_in_repo(&doc(pointer));
+            assert!(
+                result.errors.is_empty(),
+                "pointer {pointer} must resolve: {:?}",
+                result.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+            );
+        }
+
+        // Stripping must not make every quoted value pass: a quoted title that
+        // is genuinely absent still fails, and the diagnostic now shows the
+        // unquoted title rather than a doubled-quote string.
+        let missing = lint_in_repo(&doc("'EG9: no such dialog'"));
+        assert!(
+            missing.errors.iter().any(|e| {
+                e.message.contains("No it()/test()/describe() title 'EG9: no such dialog'")
+                    && !e.message.contains("''")
+            }),
+            "an absent quoted title must still error, unquoted in the message: {:?}",
+            missing.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
         );
     }
 
