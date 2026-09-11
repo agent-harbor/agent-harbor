@@ -295,8 +295,9 @@ describe('M7: Session Card Component Tests', () => {
       const activityContainer = card.querySelector('.space-y-1\\.5');
       expect(activityContainer).toBeTruthy();
 
-      // The view only renders non-empty activity lines (empty strings are filtered by <Show>)
-      // useSessionLiveActivity returns 3 lines (padded with ''), but the view skips empty ones
+      // useSessionLiveActivity returns 3 lines (left-padded with ''), and the view renders
+      // a row element for every one of them — see test_session_card_active_always_three_rows
+      // for the exact count. Here we only care that the section carries the live content.
       const activityRows = activityContainer!.querySelectorAll(':scope > div');
       expect(activityRows.length).toBeGreaterThanOrEqual(1);
 
@@ -304,6 +305,69 @@ describe('M7: Session Card Component Tests', () => {
       const rows = Array.from(activityRows);
       const hasContent = rows.some(row => row.textContent?.includes('Thoughts: Starting task'));
       expect(hasContent).toBe(true);
+    });
+
+    it('test_session_card_active_always_three_rows', () => {
+      // Verifies active cards always show exactly 3 activity rows, regardless of how many
+      // events the session actually has.
+      //
+      // WebUI-PRD.md §"Active Task Card Layout (Full - 5 lines)": "Lines 3-5: ALWAYS 3
+      // fixed-height activity rows (never empty, never more, never less)", and
+      // §"Task Card Live Activity Display": "Always 3 rows visible: Shows the 3 most
+      // recent activity items at all times" / "Fixed height rows ... to prevent UI
+      // 'dancing'". The row count must therefore be invariant across event counts: rows
+      // beyond the newest three are dropped, and missing ones are rendered blank.
+      const rowCountFor = (recentEvents: NonNullable<Session['recent_events']>) => {
+        const session = createSession({
+          status: 'running',
+          recent_events: recentEvents,
+        });
+        setupMocks({ sessions: [session] });
+        render(() => <SessionCard session={session} />);
+
+        const card = screen.getByTestId('task-card');
+        const activityContainer = card.querySelector('.space-y-1\\.5');
+        expect(activityContainer).toBeTruthy();
+
+        const rows = card.querySelectorAll('[data-testid="session-activity-row"]');
+        const texts = Array.from(rows).map(row => row.textContent ?? '');
+        cleanup();
+        return texts;
+      };
+
+      // No events at all: three blank rows still hold the card's height open.
+      const noEvents = rowCountFor([]);
+      expect(noEvents).toHaveLength(3);
+      expect(noEvents.every(text => text.trim() === '')).toBe(true);
+
+      // A single event: still three rows, with the event in the last (newest) one.
+      const oneEvent = rowCountFor([{ type: 'thinking', thought: 'Starting task' }]);
+      expect(oneEvent).toHaveLength(3);
+      expect(oneEvent[0]!.trim()).toBe('');
+      expect(oneEvent[1]!.trim()).toBe('');
+      expect(oneEvent[2]).toContain('Thoughts: Starting task');
+
+      // Exactly three events: three rows, all populated.
+      const threeEvents = rowCountFor([
+        { type: 'thinking', thought: 'First' },
+        { type: 'thinking', thought: 'Second' },
+        { type: 'thinking', thought: 'Third' },
+      ]);
+      expect(threeEvents).toHaveLength(3);
+      expect(threeEvents.every(text => text.trim() !== '')).toBe(true);
+
+      // More than three events: never more than three rows; the oldest are dropped.
+      const fiveEvents = rowCountFor([
+        { type: 'thinking', thought: 'Alpha' },
+        { type: 'thinking', thought: 'Beta' },
+        { type: 'thinking', thought: 'Gamma' },
+        { type: 'thinking', thought: 'Delta' },
+        { type: 'thinking', thought: 'Epsilon' },
+      ]);
+      expect(fiveEvents).toHaveLength(3);
+      expect(fiveEvents.join('\n')).not.toContain('Alpha');
+      expect(fiveEvents.join('\n')).not.toContain('Beta');
+      expect(fiveEvents[2]).toContain('Epsilon');
     });
 
     it('test_session_card_fixed_height_never_changes', () => {
