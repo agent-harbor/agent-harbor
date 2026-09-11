@@ -289,13 +289,42 @@ slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 # expression and renders every downstream production recipe. Under the full
 # workspace schedule, unrelated Nix, Cargo, and host-heavy tests can starve that
 # work until the default timeout expires. Reserve the complete runner for this
-# exact test and bound its measured 100-160 second production evaluation with a
-# five-minute termination threshold plus a 10-second shutdown grace. This remains
-# far below the 30-minute Layer-2 archive build budget while allowing the real
-# production inputs to be checked without a mock.
+# exact test.
+#
+# Budget basis — three measurements, all macOS/aarch64, spanning 4.5x. That
+# spread is itself the reason the threshold is generous rather than snug: the
+# test is `nix eval --impure` over the whole flake plus thousands of
+# `git cat-file` spawns, so its wall time is dominated by whether that
+# evaluation and the git object store are warm, and by what else the schedule
+# is running beside it.
+#   * 247.42s — `just test-rust-package-focused ah-cli <this test>`
+#     (`--profile single`, one test thread), warm Nix eval cache, quiet host,
+#     2026-09-11.
+#   * 320.69s — the same recipe, warm cache, 2026-09-11.
+#   * 1105.76s — `cargo test -- --exact` outside nextest on a loaded host
+#     (1-minute load average 8.99 falling to 5.95).
+# All three supersede the "100-160 second" figure this comment used to quote,
+# which had stopped matching the test. Any re-measurement must state its host
+# conditions the way these three do, or the next reader cannot tell a
+# measurement from a guess. The previous 60s x 5 = 300s threshold left even the
+# FASTEST of the three only a 21% margin, which is a flake waiting to happen;
+# 600s x 3 = 1800s clears the SLOWEST by ~60% while still terminating a
+# genuinely stalled Nix evaluation well inside the 30-minute Layer-2 archive
+# build budget.
+#
+# This entry deliberately has no `[[profile.single.overrides]]` twin. nextest
+# resolves the selected profile's overrides first and then falls through to the
+# default profile's, so a default-profile override still applies under
+# `--profile single` (which is what `just test-rust-single`,
+# `just test-rust-package` and `just test-rust-package-focused` pass; plain
+# `just test-rust` uses the default profile). Verified by mutation on
+# 2026-09-11: with this entry set to `period = "7s"` and no single-profile
+# entry anywhere in this file, `just test-rust-package-focused ah-cli <this
+# test>` reported `TIMEOUT [7.006s]`. Mirroring it would only create a second
+# copy to drift.
 filter = 'package(=ah-cli) & binary(=ah_cli) & test(=vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget)'
 threads-required = "num-test-threads"
-slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+slow-timeout = { period = "600s", terminate-after = 3, grace-period = "30s" }
 
 [[profile.default.overrides]]
 # `design_fanout` runs the SAME campaign twice, at two different widths, because
