@@ -79,6 +79,21 @@ pub enum ContainmentTier {
     /// - cgroups are not available (e.g., on macOS)
     /// - Running without sufficient privileges
     /// - As a fallback for graceful degradation
+    ///
+    /// # macOS
+    ///
+    /// This is the tier the spec assigns to macOS, but it names the containment
+    /// *primitive* the platform offers — not the mechanism the shipped macOS
+    /// termination path uses. No code reports it today: there is no
+    /// [`ContainedProcess`](crate::ContainedProcess) implementation for macOS
+    /// anywhere, so nothing exists to report a tier from. Termination there is
+    /// instead provided by
+    /// `ah_mux_ah::AhPane::kill`, which snapshots the root's PPID tree before
+    /// signalling and escalates SIGTERM → SIGKILL over that snapshot. It
+    /// deliberately does **not** call `killpg`, since a process group is exactly
+    /// what a `setsid()` descendant escapes. See
+    /// `specs/Public/Agent-Anti-Halting.md`, "macOS: Process-Tree Snapshot
+    /// Termination".
     ProcessGroupOnly,
 }
 

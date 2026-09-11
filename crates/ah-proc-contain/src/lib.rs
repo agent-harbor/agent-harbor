@@ -35,11 +35,40 @@
 //! - **Process Group Only**: Processes can escape via `setsid()`. Used as
 //!   a fallback when cgroups/Job Objects are unavailable.
 //!
-//! # Usage
+//! # Platform Implementations
 //!
-//! This crate defines traits and types only. Platform-specific implementations
-//! will be provided in separate modules or crates that implement the
-//! [`ProcessContainer`] trait.
+//! This crate defines traits and types; the implementations live with the
+//! platform primitive they wrap:
+//!
+//! - **Linux**: `linux::CgroupContainer`, in this crate (cgroup v2). The module
+//!   is compiled only under `#[cfg(target_os = "linux")]`, so it is absent from
+//!   this documentation unless you are reading a Linux build.
+//! - **Windows**: `ah_sandbox_windows::job_object::JobObjectContainer`, in the
+//!   `ah-sandbox-windows` crate (Job Objects).
+//! - **macOS**: **none**. There is no [`ContainedProcess`] implementation for
+//!   macOS in this crate or any other. macOS has no cgroup equivalent and no
+//!   freeze capability, so there is no containment boundary for the trait to
+//!   describe.
+//!
+//! Termination on macOS is instead provided by `ah_mux_ah::AhPane::kill`, which
+//! does not go through these traits at all. It snapshots the root's PPID tree
+//! (deepest-first, each entry identified by PID *and* start time) **before**
+//! signalling anything, then escalates SIGTERM → SIGKILL over that snapshot and
+//! reports any survivors. The snapshot must precede the signal because once the
+//! root exits its daemonized helpers are reparented and can no longer be reached
+//! by walking the root's tree.
+//!
+//! Consequently [`ContainmentTier::ProcessGroupOnly`], the tier the spec assigns
+//! to macOS (no code reports it today — with no macOS implementation there is
+//! nothing to report a tier from), names the containment *primitive* the platform
+//! makes available. It is not a description of the mechanism the shipped macOS
+//! kill path uses. That path
+//! deliberately avoids `killpg`, precisely because a descendant that calls
+//! `setsid()` escapes a process group while remaining reachable through the PPID
+//! snapshot. See `specs/Public/Agent-Anti-Halting.md`, "macOS: Process-Tree
+//! Snapshot Termination".
+//!
+//! # Usage
 //!
 //! ```
 //! use ah_proc_contain::{ContainmentTier, ContainerId, Deadline};
