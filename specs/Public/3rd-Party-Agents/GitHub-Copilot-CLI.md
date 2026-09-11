@@ -223,6 +223,12 @@ The credentials are stored in the `$HOME/.config/gh` directory. Within this dire
 
 - GitHub Copilot CLI installed and authenticated
 
+**Subscription-backed headless credential (AH).** A **user-owned fine-grained PAT** with the
+**`Copilot Requests`** permission (`COPILOT_GITHUB_TOKEN`) authenticates the CLI against the user's
+**Copilot plan** and can be issued for **up to a year or non-expiring** — a shareable long-lived
+credential. Inside GitHub Actions the built-in `GITHUB_TOKEN` works directly (since 2026-07). See the
+cross-agent comparison in [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
+
 ### Agent Harbor Output Options Mapping
 
 GitHub Copilot CLI has limited output format support.

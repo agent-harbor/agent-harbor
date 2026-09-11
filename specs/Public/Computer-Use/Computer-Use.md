@@ -307,7 +307,7 @@ Desktop sessions are integrated with Agent Harbor's agent lifecycle and task sys
 
 The desktop automation skill file teaches agents best practices for using the accessibility-first desktop tools (prefer tree queries over screenshots, use semantic actions before coordinate clicks, etc.). The canonical skill file lives in the specs directory at [`Skills/Desktop-Automation.md`](Skills/Desktop-Automation.md) and is embedded into the `ah` binary at compile time via `include_str!`.
 
-When `--use-desktop-skill` is set, Agent Harbor writes the skill file to the agent's skill directory during `prepare_launch()`. The `AgentExecutor` trait provides a `supports_skills()` method — agents that return `true` get the skill file installed to their agent-specific skills directory; agents that return `false` rely on MCP tool descriptions alone. Per-agent skill support details are documented in the Third-Party-Agents specs.
+When `--use-desktop-skill` is set, Agent Harbor writes the skill file to the agent's skill directory during `prepare_launch()`. The `AgentExecutor` trait provides a `supports_skills()` method — agents that return `true` get the skill file installed to their agent-specific skills directory; agents that return `false` rely on MCP tool descriptions alone. Per-agent skill support details are documented in the 3rd-Party-Agents specs.
 
 The skill file is passed through the `AgentLaunchConfig.skill_files` abstraction, following the same pattern as MCP servers (`AgentLaunchConfig.mcp_servers`): the caller adds a `SkillConfig` to the config, and each agent's `prepare_launch()` writes it to the correct agent-specific directory.
 

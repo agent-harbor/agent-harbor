@@ -981,15 +981,29 @@ impl Multiplexer for TmuxMultiplexer {
         self.ensure_session()?;
         let can_focus = opts.focus && is_session_attached(&self.socket, &self.session_name);
 
-        // Use -a to insert after the target window rather than at its index.
-        // Without -a, some tmux versions resolve `-t session_name` to the
-        // session's current window and attempt to create the new window at the
-        // *same* index, which fails with "index N in use" when the session was
-        // just created by ensure_session() (since new-session already occupies
-        // index 0).  The -a flag guarantees the window is placed at the next
-        // available index after the target, which works across all tmux
-        // versions.  See: https://man.openbsd.org/tmux.1#new-window
-        let mut args = vec!["new-window".to_string(), "-a".to_string(), "-P".to_string()];
+        // Deliberately NOT `-a`.
+        //
+        // `-a` inserts the new window *immediately after the target* and pushes
+        // every window already sitting at or beyond that index one slot up. The
+        // target here is the session (`ah:`), which tmux resolves to the
+        // session's *current* window — and because task panes are created
+        // detached (`-d`), the current window stays at index 0 forever. So with
+        // `-a` every launch lands at index 1 and renumbers all previously
+        // created windows: three launches produce `ah:1` three times, with the
+        // first session silently displaced to `ah:3`.
+        //
+        // That breaks the window/pane refs callers persist (e.g. the task
+        // manager's `register_external_session`): after a second concurrent task
+        // starts, the first task's stored ref addresses the *second* task's
+        // pane, so attach / capture / kill hit the wrong agent.
+        //
+        // `-a` was originally added to dodge an "index N in use" failure that
+        // came from targeting a *window* (`-t session_name` resolving to the
+        // session's current window). That cause is already handled by targeting
+        // the session with a trailing colon below, and a session target makes
+        // tmux pick the lowest free index — monotonic, no renumbering.
+        // See: https://man.openbsd.org/tmux.1#new-window
+        let mut args = vec!["new-window".to_string(), "-P".to_string()];
         if !can_focus {
             args.push("-d".to_string());
         }
@@ -2466,6 +2480,68 @@ esac
             // Clean up
             let _ = tmux.run_tmux_command(&["kill-session", "-t", &session_name]);
         }
+    }
+
+    /// Regression: concurrent task launches must get *stable*, distinct window
+    /// refs.
+    ///
+    /// `open_window` used to pass `new-window -a`, which inserts after the
+    /// session's current window and renumbers everything at or past that index.
+    /// Task panes are created detached, so the current window never advances
+    /// past 0 and every launch landed on index 1 — each new window displacing
+    /// the previous one. `open_window` therefore returned `<session>:1` for
+    /// every call, and the refs callers had already persisted for earlier
+    /// sessions (`register_external_session`'s `window_ref` / `pane_ref`) went
+    /// on pointing at index 1, which now belonged to a *different* agent.
+    #[test]
+    fn open_window_ids_are_distinct_and_stable_across_launches() {
+        skip_tmux_runtime_tests_on_windows!();
+        skip_in_ci!("tmux not available in CI environment");
+
+        let _server_guard = TmuxServerGuard::new();
+        let session_name = unique_session_name("test-win-stable-ids");
+        let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
+        if !tmux.is_available() {
+            return;
+        }
+        let _ = tmux.run_tmux_command(&["kill-session", "-t", &session_name]);
+
+        let titles = ["stable-ids-a", "stable-ids-b", "stable-ids-c"];
+        let mut ids = Vec::new();
+        for title in titles {
+            let opts = WindowOptions {
+                env: None,
+                title: Some(title),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                // Detached, exactly as task launches are created: this is what
+                // kept tmux's "current window" pinned at index 0.
+                focus: false,
+                init_command: None,
+            };
+            ids.push(tmux.open_window(&opts).expect("open_window must succeed"));
+        }
+
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "each launch must get its own window ref; got {ids:?}"
+        );
+
+        // And the refs must still resolve to the window they were handed out
+        // for — the earlier ones must not have been renumbered out from under
+        // their owners.
+        for (title, id) in titles.iter().zip(&ids) {
+            let windows = tmux.list_windows(Some(title)).expect("list_windows must succeed");
+            assert_eq!(
+                windows,
+                vec![id.clone()],
+                "window {title} must still live at the ref open_window returned ({id}); all ids: {ids:?}"
+            );
+        }
+
+        let _ = tmux.run_tmux_command(&["kill-session", "-t", &session_name]);
     }
 
     /// Verifies window can be opened with focus enabled.

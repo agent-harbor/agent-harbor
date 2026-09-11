@@ -45,7 +45,7 @@
 use crate::api_keys::extract_key_prefix;
 use crate::auth::constant_time_compare;
 use crate::models::ErrorResponse;
-use crate::tenants::AdminApiState;
+use crate::tenants::{AdminApiError, AdminApiState};
 use ah_local_db::TenantId;
 use argon2::{
     Argon2,
@@ -308,7 +308,12 @@ pub async fn require_portal_auth(
             Ok(Some(credential)) => {
                 return match org_is_active(&layer.state, &credential.org_id).await {
                     Ok(true) => {
-                        stamp_api_key_last_used(&layer.state, &credential.key_id).await;
+                        stamp_api_key_last_used(
+                            &layer.state,
+                            &credential.org_id,
+                            &credential.key_id,
+                        )
+                        .await;
                         req.extensions_mut().insert(PortalActor {
                             org_id: credential.org_id,
                             credential_id: format!("portal-api-key:{}", credential.key_id),
@@ -354,7 +359,7 @@ fn bearer_token(value: Option<&HeaderValue>) -> Option<&str> {
 async fn resolve_api_key_credential(
     state: &Arc<AdminApiState>,
     presented: &str,
-) -> Result<Option<ApiKeyCredential>, sqlx::Error> {
+) -> Result<Option<ApiKeyCredential>, AdminApiError> {
     // Every issued key carries this prefix; anything else cannot be one, and
     // skipping the query avoids a database round trip per bogus Authorization
     // header.
@@ -362,16 +367,23 @@ async fn resolve_api_key_credential(
         return Ok(None);
     }
 
+    if !state.is_local_compatibility() {
+        return Err(AdminApiError::Unavailable(
+            "hosted API-key portal authentication requires a narrow pre-org credential resolver"
+                .to_string(),
+        ));
+    }
+
     let prefix = extract_key_prefix(presented);
 
-    let sql = state
-        .portable_sql(
-            "SELECT id, CAST(org_id AS TEXT) AS org_id, key_hash, expires_at
+    let mut tx = state.begin_global_operation("API-key credential resolution").await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT id, CAST(org_id AS TEXT) AS org_id, key_hash, expires_at
          FROM api_keys
          WHERE key_prefix = ? AND revoked_at IS NULL",
-        )
-        .await?;
-    let rows = sqlx::query(&sql).bind(&prefix).fetch_all(state.db.pool()).await?;
+    );
+    let rows = sqlx::query(&sql).bind(&prefix).fetch_all(tx.as_mut()).await?;
 
     let now = chrono::Utc::now();
 
@@ -397,12 +409,15 @@ async fn resolve_api_key_credential(
             }
         }
 
-        return Ok(Some(ApiKeyCredential {
+        let credential = ApiKeyCredential {
             org_id: row.get("org_id"),
             key_id: row.get("id"),
-        }));
+        };
+        tx.commit().await?;
+        return Ok(Some(credential));
     }
 
+    tx.commit().await?;
     Ok(None)
 }
 
@@ -411,10 +426,15 @@ async fn resolve_api_key_credential(
 /// Suspended and soft-deleted orgs must not be able to read usage, mint keys,
 /// or open tickets, so this is checked on every request rather than only at
 /// credential-issuing time.
-async fn org_is_active(state: &Arc<AdminApiState>, org_id: &str) -> Result<bool, sqlx::Error> {
-    let sql = state.portable_sql("SELECT status FROM orgs WHERE CAST(id AS TEXT) = ?").await?;
+async fn org_is_active(state: &Arc<AdminApiState>, org_id: &str) -> Result<bool, AdminApiError> {
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT status FROM orgs WHERE CAST(id AS TEXT) = ?",
+    );
     let status: Option<String> =
-        sqlx::query_scalar(&sql).bind(org_id).fetch_optional(state.db.pool()).await?;
+        sqlx::query_scalar(&sql).bind(org_id).fetch_optional(tx.as_mut()).await?;
+    tx.commit().await?;
 
     Ok(status.as_deref() == Some("active"))
 }
@@ -424,17 +444,31 @@ async fn org_is_active(state: &Arc<AdminApiState>, org_id: &str) -> Result<bool,
 /// Best-effort: the portal request has already authenticated, so a failure to
 /// update this display-only column must not turn into a failed request. It is
 /// logged instead.
-async fn stamp_api_key_last_used(state: &Arc<AdminApiState>, key_id: &str) {
+async fn stamp_api_key_last_used(state: &Arc<AdminApiState>, org_id: &str, key_id: &str) {
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    let sql = match state.portable_sql("UPDATE api_keys SET last_used_at = ? WHERE id = ?").await {
-        Ok(sql) => sql,
+    let mut tx = match state.begin_tenant_operation(org_id).await {
+        Ok(tx) => tx,
         Err(err) => {
-            warn!(error = %err, key_id = %key_id, "failed to adapt API-key last-used SQL");
+            warn!(error = %err, key_id = %key_id, "failed to begin API-key last-used transaction");
             return;
         }
     };
-    if let Err(err) = sqlx::query(&sql).bind(&now).bind(key_id).execute(state.db.pool()).await {
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "UPDATE api_keys SET last_used_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+    );
+    if let Err(err) = sqlx::query(&sql)
+        .bind(&now)
+        .bind(key_id)
+        .bind(org_id)
+        .execute(tx.as_mut())
+        .await
+    {
         warn!("failed to record API key last_used_at: {err}");
+        return;
+    }
+    if let Err(err) = tx.commit().await {
+        warn!("failed to commit API key last_used_at: {err}");
     }
 }
 
@@ -453,16 +487,9 @@ fn unauthorized_response() -> Response {
     (StatusCode::UNAUTHORIZED, body).into_response()
 }
 
-fn internal_error_response(err: sqlx::Error) -> Response {
+fn internal_error_response(err: AdminApiError) -> Response {
     error!("portal authentication failed: {err}");
-
-    let body = axum::Json(ErrorResponse {
-        error: "database_error".to_string(),
-        message: "Internal server error".to_string(),
-        details: None,
-    });
-
-    (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+    err.into_response()
 }
 
 /// Stable non-secret identifier for a configured portal session token.

@@ -7,7 +7,7 @@
 //! including request counts, storage usage, active sessions, and executor counts.
 
 use crate::models::UsageStatsResponse;
-use crate::tenants::{AdminApiError, AdminApiState};
+use crate::tenants::{AdminApiError, AdminApiState, org_exists_on};
 use ah_local_db::TenantId;
 use axum::{
     Json,
@@ -49,17 +49,14 @@ pub async fn get_usage_stats(
 
     info!("Getting usage statistics for tenant: {}", id);
 
-    // Check if tenant exists
-    let sql = state
-        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?")
-        .await?;
-    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
-
-    if tenant.is_none() {
+    let mut tx = state.begin_tenant_operation(&id).await?;
+    if !org_exists_on(&state, tx.as_mut(), &id).await? {
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
     }
 
-    Ok(Json(compute_usage_stats(&state, &id).await?))
+    let stats = compute_usage_stats_on(&state, tx.as_mut(), &id).await?;
+    tx.commit().await?;
+    Ok(Json(stats))
 }
 
 /// Compute every usage counter for one org.
@@ -72,18 +69,29 @@ pub(crate) async fn compute_usage_stats(
     state: &Arc<AdminApiState>,
     org_id: &str,
 ) -> Result<UsageStatsResponse, AdminApiError> {
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let stats = compute_usage_stats_on(state, tx.as_mut(), org_id).await?;
+    tx.commit().await?;
+    Ok(stats)
+}
+
+pub(crate) async fn compute_usage_stats_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+) -> Result<UsageStatsResponse, AdminApiError> {
     // Count today's API requests recorded for this tenant
-    let requests_today = calculate_requests_today(state, org_id).await?;
+    let requests_today = calculate_requests_today(state, &mut *conn, org_id).await?;
 
     // Calculate storage usage
     // This would sum up sizes of all tenant data (tasks, sessions, events, etc.)
-    let storage_bytes_used = calculate_storage_usage(state, org_id).await?;
+    let storage_bytes_used = calculate_storage_usage(state, &mut *conn, org_id).await?;
 
     // Count active sessions
-    let active_sessions = count_active_sessions(state, org_id).await?;
+    let active_sessions = count_active_sessions(state, &mut *conn, org_id).await?;
 
     // Count executors enrolled for this tenant
-    let executor_count = count_executors(state, org_id).await?;
+    let executor_count = count_executors(state, &mut *conn, org_id).await?;
 
     let computed_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
@@ -113,7 +121,8 @@ pub(crate) async fn compute_usage_stats(
 /// The window is the current UTC day, matching the `requests_today` /
 /// `max_requests_per_day` contract.
 async fn calculate_requests_today(
-    state: &Arc<AdminApiState>,
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
     org_id: &str,
 ) -> Result<u64, AdminApiError> {
     let start_of_day = chrono::Utc::now()
@@ -123,19 +132,18 @@ async fn calculate_requests_today(
         .and_utc()
         .timestamp();
 
-    let sql = state
-        .portable_sql(
-            "SELECT COUNT(*) FROM audit_events
+    let sql = state.portable_sql_conn(
+        conn,
+        "SELECT COUNT(*) FROM audit_events
          WHERE CAST(org_id AS TEXT) = ?
            AND event_type = 'api_access'
            AND timestamp >= ?
            AND path NOT LIKE 'admin:%'",
-        )
-        .await?;
+    );
     let count: i64 = sqlx::query_scalar(&sql)
         .bind(org_id)
         .bind(start_of_day)
-        .fetch_one(state.db.pool())
+        .fetch_one(&mut *conn)
         .await?;
 
     Ok(count.max(0) as u64)
@@ -146,7 +154,8 @@ async fn calculate_requests_today(
 /// This estimates storage by counting records in various tables.
 /// A more accurate implementation would sum actual data sizes.
 async fn calculate_storage_usage(
-    state: &Arc<AdminApiState>,
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
     org_id: &str,
 ) -> Result<u64, AdminApiError> {
     // Estimate storage by counting records and applying average sizes
@@ -156,32 +165,35 @@ async fn calculate_storage_usage(
     let mut total_bytes = 0u64;
 
     // Count tasks (estimate 1KB per task)
-    let sql = state
-        .portable_sql("SELECT COUNT(*) FROM tasks WHERE CAST(org_id AS TEXT) = ?")
-        .await?;
-    let task_count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(state.db.pool()).await?;
+    let sql = state.portable_sql_conn(
+        conn,
+        "SELECT COUNT(*) FROM tasks WHERE CAST(org_id AS TEXT) = ?",
+    );
+    let task_count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(&mut *conn).await?;
     total_bytes += (task_count as u64) * 1024;
 
     // Count sessions (estimate 2KB per session)
-    let sql = state
-        .portable_sql("SELECT COUNT(*) FROM sessions WHERE CAST(org_id AS TEXT) = ?")
-        .await?;
-    let session_count: i64 =
-        sqlx::query_scalar(&sql).bind(org_id).fetch_one(state.db.pool()).await?;
+    let sql = state.portable_sql_conn(
+        conn,
+        "SELECT COUNT(*) FROM sessions WHERE CAST(org_id AS TEXT) = ?",
+    );
+    let session_count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(&mut *conn).await?;
     total_bytes += (session_count as u64) * 2048;
 
     // Count events (estimate 512 bytes per event)
-    let sql = state
-        .portable_sql("SELECT COUNT(*) FROM events WHERE CAST(org_id AS TEXT) = ?")
-        .await?;
-    let event_count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(state.db.pool()).await?;
+    let sql = state.portable_sql_conn(
+        conn,
+        "SELECT COUNT(*) FROM events WHERE CAST(org_id AS TEXT) = ?",
+    );
+    let event_count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(&mut *conn).await?;
     total_bytes += (event_count as u64) * 512;
 
     // Count audit events (estimate 512 bytes per event)
-    let sql = state
-        .portable_sql("SELECT COUNT(*) FROM audit_events WHERE CAST(org_id AS TEXT) = ?")
-        .await?;
-    let audit_count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(state.db.pool()).await?;
+    let sql = state.portable_sql_conn(
+        conn,
+        "SELECT COUNT(*) FROM audit_events WHERE CAST(org_id AS TEXT) = ?",
+    );
+    let audit_count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(&mut *conn).await?;
     total_bytes += (audit_count as u64) * 512;
 
     Ok(total_bytes)
@@ -191,16 +203,16 @@ async fn calculate_storage_usage(
 ///
 /// Active sessions are those with status 'running' or 'paused'.
 async fn count_active_sessions(
-    state: &Arc<AdminApiState>,
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
     org_id: &str,
 ) -> Result<u32, AdminApiError> {
-    let sql = state
-        .portable_sql(
-            "SELECT COUNT(*) FROM sessions
+    let sql = state.portable_sql_conn(
+        conn,
+        "SELECT COUNT(*) FROM sessions
          WHERE CAST(org_id AS TEXT) = ? AND status IN ('running', 'paused')",
-        )
-        .await?;
-    let count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(state.db.pool()).await?;
+    );
+    let count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(&mut *conn).await?;
 
     Ok(count as u32)
 }
@@ -217,14 +229,17 @@ async fn count_active_sessions(
 /// `issued_svids` records one row per issuance, and an executor is re-issued
 /// on certificate rotation, so the count is over DISTINCT `vm_id` (the logical
 /// executor id) rather than over rows.
-async fn count_executors(state: &Arc<AdminApiState>, org_id: &str) -> Result<u32, AdminApiError> {
-    let sql = state
-        .portable_sql(
-            "SELECT COUNT(DISTINCT vm_id) FROM issued_svids
+async fn count_executors(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+) -> Result<u32, AdminApiError> {
+    let sql = state.portable_sql_conn(
+        conn,
+        "SELECT COUNT(DISTINCT vm_id) FROM issued_svids
          WHERE CAST(tenant AS TEXT) = ? AND revoked_at IS NULL",
-        )
-        .await?;
-    let count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(state.db.pool()).await?;
+    );
+    let count: i64 = sqlx::query_scalar(&sql).bind(org_id).fetch_one(&mut *conn).await?;
 
     Ok(count.max(0) as u32)
 }

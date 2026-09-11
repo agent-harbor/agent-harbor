@@ -12,7 +12,7 @@
 //! on this one anyway — and duplicated key-minting/revocation code is precisely
 //! the kind of drift that produces a security hole (one copy gets an org scope
 //! fix, the other does not). Keeping both here means
-//! [`crate::api_keys::insert_api_key`], [`crate::api_keys::revoke_api_key_scoped`],
+//! [`crate::api_keys::insert_api_key_on`], [`crate::api_keys::revoke_api_key_scoped_on`],
 //! [`crate::usage::compute_usage_stats`], and [`crate::quotas::read_quotas`]
 //! have exactly one implementation each, shared by both surfaces.
 //!
@@ -141,7 +141,7 @@ pub fn create_portal_router(state: Arc<AdminApiState>) -> Router {
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let db = Database::open_in_memory().await?;
-/// let state = Arc::new(AdminApiState::new(db));
+/// let state = Arc::new(AdminApiState::new(db)?);
 /// // Accept tenant API keys as the portal credential.
 /// let router = create_portal_router_with_auth(state, PortalAuthConfig::api_keys_only());
 /// # Ok(())
@@ -192,7 +192,7 @@ mod tests {
     #[tokio::test]
     async fn test_create_portal_router() {
         let db = Database::open_in_memory().await.unwrap();
-        let state = Arc::new(AdminApiState::new(db));
+        let state = Arc::new(AdminApiState::new(db).expect("SQLite local portal state"));
         let _router = create_portal_router_with_auth(state, PortalAuthConfig::api_keys_only());
     }
 

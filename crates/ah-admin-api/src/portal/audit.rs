@@ -19,11 +19,10 @@
 //! tick up merely from opening the dashboard, which polls, and would drown the
 //! security-relevant events.
 
+use crate::audit::insert_audit_event_on;
 use crate::portal::auth::PortalActor;
 use crate::tenants::{AdminApiError, AdminApiState};
-use ah_local_db::{
-    AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, TenantContext, TenantId,
-};
+use ah_local_db::{AuditEventType, CreateAuditEventParams, FsOperation, TenantId};
 
 /// Persist a redacted audit event for a portal mutation.
 ///
@@ -37,8 +36,30 @@ pub async fn record_portal_audit_event(
     resource_path: String,
     extra_details: serde_json::Value,
 ) -> Result<(), AdminApiError> {
-    let tenant_ctx = TenantContext::new(TenantId::new(actor.org_id())?);
-    let store = AuditEventStore::new(state.db.pool(), &tenant_ctx);
+    let mut tx = state.begin_tenant_operation(actor.org_id()).await?;
+    record_portal_audit_event_on(
+        state,
+        tx.as_mut(),
+        actor,
+        operation,
+        resource_path,
+        extra_details,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Transaction-aware portal audit writer used by mutation handlers.
+pub(crate) async fn record_portal_audit_event_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    actor: &PortalActor,
+    operation: &str,
+    resource_path: String,
+    extra_details: serde_json::Value,
+) -> Result<(), AdminApiError> {
+    TenantId::new(actor.org_id())?;
 
     let mut details = serde_json::Map::new();
     details.insert(
@@ -58,8 +79,11 @@ pub async fn record_portal_audit_event(
         details.extend(extra);
     }
 
-    store
-        .create(&CreateAuditEventParams {
+    insert_audit_event_on(
+        state,
+        conn,
+        actor.org_id(),
+        &CreateAuditEventParams {
             session_id: None,
             timestamp: chrono::Utc::now().timestamp(),
             event_type: AuditEventType::ApiAccess,
@@ -69,8 +93,9 @@ pub async fn record_portal_audit_event(
             allowed: true,
             reason: None,
             details: Some(serde_json::Value::Object(details)),
-        })
-        .await?;
+        },
+    )
+    .await?;
 
     Ok(())
 }

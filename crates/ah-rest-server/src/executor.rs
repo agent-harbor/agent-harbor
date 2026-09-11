@@ -3168,7 +3168,7 @@ impl TaskExecutor {
         // origin (not in the connect-redirect host set), bypassing the MITM.
         // Cursor is such an agent: `--llm-api` sets `CURSOR_API_ENDPOINT` to the
         // mock and cursor-agent fails its native auth / hosted validation (exit 1)
-        // — see specs/Public/Third-Party-Agents/Cursor.md and
+        // — see specs/Public/3rd-Party-Agents/Cursor-Recording-Notes.md and
         // crates/ah-cli/tests/remote_agent_matrix.rs.
         let request_capture_active = env_vars.iter().any(|(key, value)| {
             key == "AH_REQUEST_CAPTURE"
