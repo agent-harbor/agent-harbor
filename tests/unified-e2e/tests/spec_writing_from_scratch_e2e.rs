@@ -83,6 +83,13 @@
 //! reuses this suite's scenario file unchanged — which is the point rather than
 //! a convenience.
 
+// The convergence floors are read from their ONE home rather than restated, so
+// a fixture that stops satisfying the gate fails when the gate changes.
+use ah_domain_types::{
+    MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_ROUNDS_WITH_FINDINGS, MIN_SURVIVED_RE_REVIEWS,
+    meets_findings_history_floor, meets_reviewer_floor, meets_survived_re_review_floor,
+    round_counts_as_survived_re_review, round_recorded_a_finding,
+};
 use loop_modes_e2e::proxy::LlmProxy;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -225,6 +232,148 @@ fn gate_ledger_path(input_dir: &Path, ledger_dir: &str) -> PathBuf {
     let parent = input_dir.parent().unwrap();
     let name = input_dir.file_name().unwrap().to_str().unwrap();
     parent.join(ledger_dir).join(format!("{name}.milestones.org"))
+}
+
+/// The `spec-writing-gate` fixtures that stand for a ledger whose gate has been
+/// PASSED, and are installed by tests that then require `ah plan` to admit them.
+///
+/// A fixture in this list is a claim about the production gate, so it has to
+/// keep satisfying the gate as the gate grows conditions — see
+/// [`passed_gate_fixtures_satisfy_every_convergence_floor`].
+const PASSED_GATE_FIXTURES: &[&str] = &[
+    "features-complete.milestones.org",
+    "spec-converged.milestones.org",
+];
+
+/// One recorded round of a fixture ledger, in the fields the gate reads.
+struct FixtureRound {
+    new_must_fix_count: usize,
+    contradictions_introduced: usize,
+    frame_challenge_open_count: usize,
+    /// The DISTINCT reviewers the round recorded, from `:reviewers:`.
+    distinct_reviewers: usize,
+}
+
+/// Parse the `**** Round N` blocks of a fixture ledger.
+///
+/// Deliberately independent of `ledger_round_signals`: that one reads a ledger a
+/// REAL campaign wrote and reports the four signals those tests assert on, while
+/// this one reads a hand-written fixture and needs `:reviewers:` too, which is
+/// what the reviewer floor counts.
+fn fixture_rounds(fixture: &str) -> Vec<FixtureRound> {
+    let body = std::fs::read_to_string(fixtures_dir().join(fixture))
+        .unwrap_or_else(|err| panic!("read gate fixture {fixture}: {err}"));
+    let mut rounds: Vec<FixtureRound> = Vec::new();
+    let number = |line: &str, key: &str| -> Option<usize> {
+        line.trim()
+            .strip_prefix(key)
+            .and_then(|value| value.trim().parse::<usize>().ok())
+    };
+    for line in body.lines() {
+        if line.trim_start().starts_with("**** Round ") {
+            rounds.push(FixtureRound {
+                new_must_fix_count: 0,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                distinct_reviewers: 0,
+            });
+            continue;
+        }
+        let Some(round) = rounds.last_mut() else {
+            continue;
+        };
+        if let Some(value) = number(line, ":new_must_fix_count:") {
+            round.new_must_fix_count = value;
+        } else if let Some(value) = number(line, ":contradictions_introduced:") {
+            round.contradictions_introduced = value;
+        } else if let Some(value) = number(line, ":frame_challenge_open_count:") {
+            round.frame_challenge_open_count = value;
+        } else if let Some(reviewers) = line.trim().strip_prefix(":reviewers:") {
+            round.distinct_reviewers = reviewers
+                .split(',')
+                .map(str::trim)
+                .filter(|reviewer| !reviewer.is_empty())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+        }
+    }
+    rounds
+}
+
+/// Every seeded "gate passed" fixture must actually satisfy the production gate.
+///
+/// The gate is `ah_cli::spec::subsystem_has_converged`, and it is normative
+/// rather than incidental: `specs/Public/Spec-Writing.md` §"Convergence,
+/// defined" states its clauses, and `ah-domain-types::convergence` is the one
+/// home all four callers read them from. A fixture asserting "this ledger is
+/// admitted" is therefore a claim about that rule, and it silently stops being
+/// one when the rule gains a clause the fixture does not meet.
+///
+/// That is exactly what happened. Clause 5 — the INERTNESS floor
+/// (`MIN_ROUNDS_WITH_FINDINGS`) — landed with M21 and refuses a history in which
+/// no round ever recorded a must-fix finding. Both fixtures here were written
+/// before it, with `:new_must_fix_count: 0` on every round, so the real `ah
+/// plan` correctly refused the ledger the test had installed as PASSED and
+/// `e2e_from_scratch_chains_discover_refine_new_refine_plan` failed in its
+/// phase-2 assertion — a fixture defect wearing a product defect's clothes,
+/// found only by a 140-second real-agent end-to-end run.
+///
+/// This test is that run's cheap, deterministic replacement: it re-derives every
+/// floor from the shared constants, so the next clause added to the gate fails
+/// HERE, naming the fixture, instead of surfacing as a mysterious refusal.
+#[test]
+fn passed_gate_fixtures_satisfy_every_convergence_floor() {
+    for fixture in PASSED_GATE_FIXTURES {
+        let rounds = fixture_rounds(fixture);
+        assert!(
+            !rounds.is_empty(),
+            "{fixture} records no rounds at all, so it cannot stand for a passed gate"
+        );
+
+        // Clause 5 — the inertness floor, over the WHOLE history.
+        let rounds_with_findings = rounds
+            .iter()
+            .filter(|round| round_recorded_a_finding(round.new_must_fix_count))
+            .count();
+        assert!(
+            meets_findings_history_floor(rounds_with_findings),
+            "{fixture} records {rounds_with_findings} round(s) with a must-fix finding, below the \
+             inertness floor of {MIN_ROUNDS_WITH_FINDINGS}: a ledger whose reviewers never found \
+             anything does not converge, so this fixture cannot stand for a passed gate"
+        );
+
+        // Clauses 1-4 — read off the tail, exactly as `convergence_signals` does.
+        let latest = rounds.last().expect("checked non-empty above");
+        assert_eq!(
+            latest.contradictions_introduced, 0,
+            "{fixture}'s final round introduced a contradiction"
+        );
+        assert_eq!(
+            latest.frame_challenge_open_count, 0,
+            "{fixture}'s final round left a frame challenge open"
+        );
+        assert!(
+            meets_reviewer_floor(latest.distinct_reviewers),
+            "{fixture}'s final round recorded {} distinct reviewer(s), below the floor of \
+             {MIN_CLEAN_INDEPENDENT_REVIEWERS}",
+            latest.distinct_reviewers
+        );
+        let survived = rounds
+            .iter()
+            .rev()
+            .take_while(|round| {
+                round_counts_as_survived_re_review(
+                    round.new_must_fix_count,
+                    round.distinct_reviewers,
+                )
+            })
+            .count();
+        assert!(
+            meets_survived_re_review_floor(survived),
+            "{fixture} ends on a streak of {survived} survived re-review(s), below the floor of \
+             {MIN_SURVIVED_RE_REVIEWS}"
+        );
+    }
 }
 
 /// The scenario TEMPLATE the mocked provider serves — the upstream responses
