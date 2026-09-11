@@ -134,6 +134,48 @@ impl PtyEventHarness {
         // The slave OwnedFd can be dropped now; stdin holds a dup via dup2.
         drop(slave);
 
+        // 4b. Make the redirected stdin NON-BLOCKING. This is what keeps
+        //     teardown from deadlocking on Darwin, and it is not optional.
+        //
+        //     crossterm 0.28's `tty_fd()` uses `STDIN_FILENO` as-is — it never
+        //     sets `O_NONBLOCK` — and `UnixInternalEventSource::try_read`
+        //     (`event/source/unix/mio.rs`) loops `read()` until it either
+        //     completes an event or gets `WouldBlock`. On a BLOCKING tty that
+        //     second exit never happens: once a partial escape sequence is in
+        //     the parser (which sub-case 15 deliberately arranges, and which
+        //     any idle reader reaches anyway), the reader thread parks inside
+        //     `read(STDIN_FILENO)` rather than inside `poll()`.
+        //
+        //     `Drop` then calls `dup2(saved_stdin, STDIN_FILENO)`, which has to
+        //     CLOSE the descriptor it replaces. Darwin's close waits for the
+        //     in-flight read on that descriptor to drain
+        //     (`fileproc::fp_iocount`); the read only drains when the PTY hangs
+        //     up; the PTY only hangs up when the master closes; and `master` is
+        //     a field of this struct, so it closes only AFTER `Drop::drop`
+        //     returns. Each side waits for the other — a permanent deadlock,
+        //     measured as a flat 240s nextest TIMEOUT with every sub-case
+        //     already passed and the process wedged in `dup2`. Linux does not
+        //     wait for readers on close, which is why this is Darwin-only.
+        //
+        //     With `O_NONBLOCK` the inner `read()` returns `EWOULDBLOCK`,
+        //     crossterm breaks out to `poll()`/kqueue, and the reader parks on
+        //     a kevent instead. A kqueue registration does not hold the
+        //     descriptor against close (`knote_fdclose` detaches it), so the
+        //     restoring `dup2` returns immediately.
+        let flags = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL) };
+        assert!(
+            flags >= 0,
+            "fcntl(F_GETFL) on redirected stdin failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let ret =
+            unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        assert!(
+            ret >= 0,
+            "fcntl(F_SETFL, O_NONBLOCK) on redirected stdin failed: {}",
+            std::io::Error::last_os_error()
+        );
+
         // 5. Spawn crossterm reader thread (mirrors record.rs pattern)
         let (tx, rx) = mpsc::channel::<Event>();
         thread::spawn(move || {
@@ -568,4 +610,37 @@ fn pty_input_integration_crossterm_event_reader() {
     }
     // No drain() needed — this is the last sub-case and the parser is
     // permanently corrupted anyway.
+
+    // ── Sub-case 16: teardown must not deadlock ─────────────────────────
+    // This is a REGRESSION assertion, not hygiene. Every sub-case above used
+    // to pass and the test still failed, because `PtyEventHarness::drop`
+    // restores stdin with `dup2` while the crossterm reader thread is parked
+    // in `read(STDIN_FILENO)`, and on Darwin that close waits for the reader
+    // forever (see the `O_NONBLOCK` note in `new`). The symptom was a 240s
+    // nextest TIMEOUT with no assertion failure and no diagnostic — the single
+    // least actionable shape a failure can take.
+    //
+    // The drop therefore runs on its own thread with a bounded wait, so a
+    // reintroduced deadlock FAILS, in seconds, saying what deadlocked. A plain
+    // `drop(h)` here could not do that: it would simply never return.
+    //
+    // 10s is two orders of magnitude above a healthy teardown (microseconds)
+    // and two orders below the 240s ceiling, so it cannot fire on load.
+    let (teardown_tx, teardown_rx) = mpsc::channel::<()>();
+    let teardown_start = std::time::Instant::now();
+    thread::spawn(move || {
+        drop(h);
+        let _ = teardown_tx.send(());
+    });
+    teardown_rx.recv_timeout(Duration::from_secs(10)).expect(
+        "restoring stdin deadlocked: `dup2(saved_stdin, STDIN_FILENO)` is waiting on the \
+         crossterm reader thread's in-flight `read()` of the PTY slave, and that read can only \
+         end when the PTY master closes — which happens after this drop. Stdin must be \
+         O_NONBLOCK so the reader parks in poll() instead of read().",
+    );
+    let teardown = teardown_start.elapsed();
+    assert!(
+        teardown < Duration::from_secs(10),
+        "stdin restore took {teardown:?}; teardown must not wait on the reader thread"
+    );
 }
