@@ -678,10 +678,15 @@ narrow sub-tool the loop calls.
    of routing them through the ask endpoint. The templates changed with
    it: the reviewer, frame-challenge and triage prompts now return their
    answer instead of writing a file. Triage additionally no longer
-   self-reports a count — the loop counts the =ACCEPT= entries with
-   =parseTriagedFindings=, which is strictly stronger, because a
-   self-reported number that disagreed with the entries corrupted the
-   gate silently.
+   self-reports a count — the loop counts the =ACCEPT= entries itself,
+   which is strictly stronger, because a self-reported number that
+   disagreed with the entries corrupted the gate silently. The counting
+   now runs off =askStructured= + =TRIAGE_SCHEMA= in
+   =ah-lib/loops/refinement.ts=: a schema-validated triage document
+   distinguishes "the reviewer found nothing" from "nobody could read the
+   reviewer", which a text parse of =- STATUS:= blocks could not. The
+   remaining reader of the TEXTUAL block form is the native
+   =parse_triaged_findings= in =crates/ah-cli/src/spec.rs=.
 6. *Delivery* — SPLIT, deliberately. Creating or switching to the
    dedicated refinement branch (=prepare_delivery=) and preparing the
    pull request (=finalize_delivery=) are campaign-level WORKING-COPY
