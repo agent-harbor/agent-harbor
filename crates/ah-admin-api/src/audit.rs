@@ -10,9 +10,7 @@
 use crate::auth::AdminActor;
 use crate::models::{AuditLogEntry, AuditLogQuery, AuditLogResponse};
 use crate::tenants::{AdminApiError, AdminApiState};
-use ah_local_db::{
-    AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, TenantContext, TenantId,
-};
+use ah_local_db::{AuditEventType, CreateAuditEventParams, FsOperation, TenantId};
 use axum::{
     Json,
     extract::{Query, State},
@@ -36,9 +34,32 @@ pub async fn record_admin_audit_event(
     resource_path: String,
     extra_details: serde_json::Value,
 ) -> Result<(), AdminApiError> {
-    let tenant_ctx = TenantContext::new(TenantId::new(org_id)?);
-    let store = AuditEventStore::new(state.db.pool(), &tenant_ctx);
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    record_admin_audit_event_on(
+        state,
+        tx.as_mut(),
+        org_id,
+        actor,
+        operation,
+        resource_path,
+        extra_details,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
 
+/// Transaction-aware form used when the audited mutation and its audit record
+/// must commit atomically under one signed organization context.
+pub(crate) async fn record_admin_audit_event_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    actor: &AdminActor,
+    operation: &str,
+    resource_path: String,
+    extra_details: serde_json::Value,
+) -> Result<(), AdminApiError> {
     let mut details = serde_json::Map::new();
     details.insert(
         "actor_token_id".to_string(),
@@ -57,8 +78,11 @@ pub async fn record_admin_audit_event(
         details.extend(extra);
     }
 
-    store
-        .create(&CreateAuditEventParams {
+    insert_audit_event_on(
+        state,
+        conn,
+        org_id,
+        &CreateAuditEventParams {
             session_id: None,
             timestamp: chrono::Utc::now().timestamp(),
             event_type: AuditEventType::ApiAccess,
@@ -68,9 +92,45 @@ pub async fn record_admin_audit_event(
             allowed: true,
             reason: None,
             details: Some(serde_json::Value::Object(details)),
-        })
-        .await?;
+        },
+    )
+    .await?;
 
+    Ok(())
+}
+
+/// Insert an audit row on a caller-owned signed transaction.
+///
+/// Keeping this primitive in the Admin API avoids opening a second pool-backed
+/// transaction through `AuditEventStore`: a portal mutation and the event that
+/// explains it either both commit or both roll back.
+pub(crate) async fn insert_audit_event_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    event: &CreateAuditEventParams,
+) -> Result<(), AdminApiError> {
+    let details = event.details.as_ref().map(serde_json::to_string).transpose()?;
+    let sql = state.portable_sql_conn(
+        conn,
+        "INSERT INTO audit_events (
+             org_id, session_id, timestamp, event_type, path, operation, pid,
+             allowed, reason, details
+         ) VALUES (@UUID@, ?, ?, ?, ?, ?, ?, ?, ?, @JSON@)",
+    );
+    sqlx::query(&sql)
+        .bind(org_id)
+        .bind(&event.session_id)
+        .bind(event.timestamp)
+        .bind(event.event_type.to_string())
+        .bind(&event.path)
+        .bind(event.operation.to_string())
+        .bind(event.pid)
+        .bind(event.allowed)
+        .bind(&event.reason)
+        .bind(&details)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -112,6 +172,18 @@ pub async fn query_audit_logs(
     query.validate()?;
 
     info!("Querying audit logs with filters: {:?}", query);
+
+    // Hosted audit history is either one explicitly named organization under
+    // its signed context, or a separately authorized maintenance read. The
+    // standalone hosted binary does not carry maintenance authority yet, so an
+    // unfiltered cross-org query fails closed. SQLite keeps the local operator
+    // behavior through `begin_global_operation`.
+    let mut tx = if let Some(org_id) = query.org_id.as_deref() {
+        TenantId::new(org_id)?;
+        state.begin_tenant_operation(org_id).await?
+    } else {
+        state.begin_global_operation("audit history query").await?
+    };
 
     // Build WHERE clause based on filters
     let mut conditions = Vec::new();
@@ -165,12 +237,12 @@ pub async fn query_audit_logs(
         where_clause
     );
 
-    let count_query = state.portable_sql(&count_query).await?;
+    let count_query = state.portable_sql_conn(tx.as_mut(), &count_query);
     let mut count_q = sqlx::query(&count_query);
     for param in &params {
         count_q = count_q.bind(param);
     }
-    let total_row = count_q.fetch_one(state.db.pool()).await?;
+    let total_row = count_q.fetch_one(tx.as_mut()).await?;
     let total: i64 = total_row.get("count");
 
     // Query audit events
@@ -189,7 +261,7 @@ pub async fn query_audit_logs(
         where_clause
     );
 
-    let select_query = state.portable_sql(&select_query).await?;
+    let select_query = state.portable_sql_conn(tx.as_mut(), &select_query);
     let mut select_q = sqlx::query(&select_query);
     for param in &params {
         select_q = select_q.bind(param);
@@ -198,7 +270,8 @@ pub async fn query_audit_logs(
     select_q = select_q.bind(query.limit as i64);
     select_q = select_q.bind(query.offset as i64);
 
-    let rows = select_q.fetch_all(state.db.pool()).await?;
+    let rows = select_q.fetch_all(tx.as_mut()).await?;
+    tx.commit().await?;
 
     let entries: Vec<AuditLogEntry> = rows
         .iter()

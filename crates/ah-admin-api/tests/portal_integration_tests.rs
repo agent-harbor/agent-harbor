@@ -84,7 +84,7 @@ const SESSION_B: &str = "portal-session-token-b";
 impl PortalFixture {
     async fn new() -> Self {
         let db = Database::open_in_memory().await.unwrap();
-        let state = Arc::new(AdminApiState::new(db.clone()));
+        let state = Arc::new(AdminApiState::new(db.clone()).expect("SQLite local portal state"));
 
         let org_a = seed_org(&db, "portal-org-a").await;
         let org_b = seed_org(&db, "portal-org-b").await;
@@ -321,7 +321,7 @@ async fn test_portal_routes_require_valid_credentials() {
 #[tokio::test]
 async fn test_portal_deny_all_config_rejects_every_credential() {
     let db = Database::open_in_memory().await.unwrap();
-    let state = Arc::new(AdminApiState::new(db.clone()));
+    let state = Arc::new(AdminApiState::new(db.clone()).expect("SQLite local portal state"));
     let org_id = seed_org(&db, "deny-all-org").await;
     let app = create_portal_router_with_auth(state, PortalAuthConfig::deny_all());
 

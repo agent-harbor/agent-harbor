@@ -46,29 +46,13 @@ use ah_admin_api::{
     AdminApiState, AdminAuthConfig, PORT_ANNOUNCEMENT_PREFIX, PortalAuthConfig,
     create_admin_router_with_auth, create_portal_router_with_auth,
 };
-use ah_local_db::{Database, PoolConfig, TenantTransactionContext};
+use ah_local_db::{Database, PoolConfig};
+use ah_platform_api::schema::PgNames;
 use ah_platform_api::security::OrgContextSigner;
-use async_trait::async_trait;
 use base64::Engine as _;
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
-
-#[derive(Debug)]
-struct PlatformTenantTransactionContext {
-    signer: OrgContextSigner,
-}
-
-#[async_trait]
-impl TenantTransactionContext for PlatformTenantTransactionContext {
-    async fn establish(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-        org_id: &str,
-    ) -> Result<(), sqlx::Error> {
-        ah_platform_api::security::set_org_context(tx, &self.signer, org_id).await
-    }
-}
 
 fn decode_org_context_signer(raw: &str) -> anyhow::Result<OrgContextSigner> {
     let raw = raw.trim();
@@ -180,26 +164,26 @@ async fn main() -> anyhow::Result<()> {
     let postgres =
         args.database_url.starts_with("postgres:") || args.database_url.starts_with("postgresql:");
     let state = if postgres {
+        let mut names = PgNames::production();
+        names.sec_schema = args.security_schema.clone();
         let signer = args.org_context_hmac_key.as_deref().ok_or_else(|| {
             anyhow::anyhow!("PostgreSQL admin serving requires AH_ORG_CONTEXT_HMAC_KEY")
         })?;
         let signer = decode_org_context_signer(signer)?
-            .with_security_schema(&args.security_schema)
+            .with_security_schema(&names.sec_schema)
             .map_err(|error| anyhow::anyhow!("invalid AH_SECURITY_SCHEMA: {error}"))?;
         if args.portal_accept_api_keys {
             anyhow::bail!(
                 "PORTAL_API_ACCEPT_API_KEYS is unavailable on the restricted request role; use authenticated portal sessions"
             );
         }
-        let db = Database::connect_existing_postgres(&args.database_url, &pool_config)
-            .await?
-            .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext { signer }));
+        let db = Database::connect_existing_postgres(&args.database_url, &pool_config).await?;
         info!("Connected to prepared PostgreSQL catalog without running migrations");
-        Arc::new(AdminApiState::for_database(db))
+        Arc::new(AdminApiState::for_database(db, signer, names).await?)
     } else {
         let db = Database::open(&args.database_url, &pool_config).await?;
         info!("Database connection established for explicit local compatibility mode");
-        Arc::new(AdminApiState::new(db))
+        Arc::new(AdminApiState::new(db)?)
     };
     let auth_config = AdminAuthConfig::new(args.admin_bearer_tokens.clone())?;
 
