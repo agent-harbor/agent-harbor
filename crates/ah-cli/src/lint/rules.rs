@@ -630,7 +630,7 @@ fn check_verification_entry(
                     format!("File '{}' does not exist", file_path),
                     Some(entry.start_line),
                 );
-            } else if !is_pending {
+            } else if !is_pending && resolves_inside_file(test_name, is_command, &full_path) {
                 // Only check test existence for non-pending tests
                 // For pending tests, the test may not exist yet
                 if let Err(e) = verify_test_exists(&full_path, test_name) {
@@ -641,27 +641,102 @@ fn check_verification_entry(
     }
 }
 
+/// Whether a `test_name` names something the linter should look for INSIDE
+/// `full_path`.
+///
+/// Test pointers (`specs/Public/Milestones-Files.md` §"Verification Pointer
+/// Forms", forms 2-4) always do: the pointer's whole purpose is to locate one
+/// test in one file. A COMMAND pointer (form 1) does NOT — it names a command
+/// to run, and its `file` is a human-useful association, not the command's
+/// home. Searching a file for the literal string `just test-rust-single
+/// some_test` can only ever fail, so running that search turned every command
+/// pointer that carried a `file` into a permanent `--check-tests` error.
+///
+/// The one exception the spec carves out is its own sentence: "a `just
+/// <target>` pointer whose `file` is a Justfile must name a target that
+/// Justfile defines". That check is meaningful, so it is kept.
+fn resolves_inside_file(test_name: &str, is_command: bool, full_path: &Path) -> bool {
+    if !is_command {
+        return true;
+    }
+    test_name.split_whitespace().next() == Some("just") && is_justfile(full_path)
+}
+
+/// Whether `path` is a Justfile under any spelling `just` itself accepts.
+///
+/// See <https://just.systems/man/en/justfile-search.html> — `just` looks for
+/// `justfile`, `Justfile`, `.justfile` and `.Justfile`, so gating on the exact
+/// string `Justfile` silently routes the others into the Rust arm.
+fn is_justfile(path: &Path) -> bool {
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    file_name.eq_ignore_ascii_case("justfile") || file_name.eq_ignore_ascii_case(".justfile")
+}
+
+/// The Justfile TARGET a pointer names.
+///
+/// Strips the optional leading `just` word, then truncates at the first
+/// argument: `just test-rust-single some_test` targets `test-rust-single`, and
+/// `some_test` is an argument to that target rather than part of its name.
+/// Without the truncation the whole string was searched for as a target and no
+/// parameterised `just` recipe could ever be pointed at.
+fn justfile_target_name(test_name: &str) -> &str {
+    let without_runner = test_name.strip_prefix("just ").unwrap_or(test_name).trim_start();
+    without_runner.split_whitespace().next().unwrap_or(without_runner)
+}
+
+/// Whether `content` (a Justfile) defines a recipe called `target`.
+///
+/// A recipe line is `<name>[ <parameters>]:[ <dependencies>]`, so matching
+/// `"<name>:"` at the start of a line — the previous rule — saw only the
+/// parameterless recipes and reported every parameterised one (`test-rust-single
+/// *args:`) as missing. The name must therefore end at the recipe colon OR at
+/// whitespace, which also keeps `test-rust-single-extra:` from matching
+/// `test-rust-single`.
+///
+/// A `name := value` variable assignment is deliberately excluded: it is not a
+/// recipe and `just name` cannot run it. See
+/// <https://just.systems/man/en/recipes.html> for the grammar.
+fn justfile_defines_target(content: &str, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    content.lines().any(|line| {
+        let Some(rest) = line.strip_prefix(target) else {
+            return false;
+        };
+        match rest.chars().next() {
+            // `target:` / `target: dep` — but not the `:=` of an assignment.
+            Some(':') => !rest.starts_with(":="),
+            // `target *args:` / `target OUT="x":` — parameters, then the colon.
+            Some(c) if c.is_whitespace() => {
+                !rest.trim_start().starts_with(":=") && rest.contains(':')
+            }
+            _ => false,
+        }
+    })
+}
+
 /// Verify that the test a verification pointer names really exists in `file`.
 ///
 /// Dispatches on the pointer form defined in
 /// `specs/Public/Milestones-Files.md` §"Verification Pointer Forms": Justfile
 /// target, TypeScript/JavaScript block title, or Rust function name.
+///
+/// Call this only when [`resolves_inside_file`] agrees: a command pointer's
+/// `file` is validated for existence, not searched for the command string.
 fn verify_test_exists(file_path: &Path, test_name: &str) -> Result<(), String> {
     let content = std::fs::read_to_string(file_path)
         .map_err(|e| format!("Cannot read '{}': {}", file_path.display(), e))?;
 
-    let file_name = file_path.file_name().unwrap_or_default().to_string_lossy();
     let extension =
         file_path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
 
-    // Form 2: Justfile target. Match the filename case-insensitively — `just`
-    // itself accepts `Justfile`, `justfile` and `.justfile`, and gating on the
-    // exact string "Justfile" silently routed the others into the Rust arm.
-    if file_name.eq_ignore_ascii_case("justfile") || file_name.eq_ignore_ascii_case(".justfile") {
-        // Look for target definition like "test-name:" at start of line
-        let target_name = test_name.strip_prefix("just ").unwrap_or(test_name);
-        let pattern = format!("{}:", target_name);
-        if content.lines().any(|line| line.starts_with(&pattern)) {
+    // Form 2: Justfile target (and the `just <target>` command pointers that
+    // form 1 routes here). Match the filename case-insensitively — see
+    // `is_justfile`.
+    if is_justfile(file_path) {
+        let target_name = justfile_target_name(test_name);
+        if justfile_defines_target(&content, target_name) {
             return Ok(());
         }
         return Err(format!(
@@ -1480,6 +1555,157 @@ describe('the reviewer roster', () => {
         std::fs::write(&jf, "test-fuse-basic-ops:\n    echo hi\n").expect("write");
         assert!(verify_test_exists(&jf, "just test-fuse-basic-ops").is_ok());
         assert!(verify_test_exists(&jf, "just test-fuse-missing").is_err());
+    }
+
+    /// A `just` target that takes an argument is still pointed at by its TARGET
+    /// name. Searching the Justfile for `test-rust-single some_test:` can never
+    /// match, so without truncation no parameterised recipe was pointable.
+    #[test]
+    fn test_justfile_pointer_ignores_target_arguments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jf = dir.path().join("Justfile");
+        std::fs::write(&jf, "test-rust-single *args:\n    echo hi\n").expect("write");
+        assert!(verify_test_exists(&jf, "just test-rust-single some_test").is_ok());
+        assert!(verify_test_exists(&jf, "just test-rust-absent some_test").is_err());
+        assert_eq!(
+            justfile_target_name("just test-rust-single some_test"),
+            "test-rust-single"
+        );
+        assert_eq!(
+            justfile_target_name("test-fuse-basic-ops"),
+            "test-fuse-basic-ops"
+        );
+    }
+
+    /// The recipe matcher must see a parameterised recipe, must not accept a
+    /// longer name that merely starts with the target, and must not accept a
+    /// variable assignment (which `just <name>` cannot run).
+    #[test]
+    fn test_justfile_target_matcher_boundaries() {
+        let content = concat!(
+            "CARGO_FLAGS := \"-p ah-cli\"\n",
+            "test-plain:\n    echo hi\n",
+            "test-params *args: test-plain\n    echo {{args}}\n",
+            "generate-install-script OUTPUT_DIR=\"apps/docs\":\n    echo hi\n",
+        );
+        assert!(justfile_defines_target(content, "test-plain"));
+        assert!(justfile_defines_target(content, "test-params"));
+        assert!(justfile_defines_target(content, "generate-install-script"));
+        // A prefix of a real recipe name is not that recipe.
+        assert!(!justfile_defines_target(content, "test-para"));
+        assert!(!justfile_defines_target(content, "test"));
+        // A variable is not a recipe.
+        assert!(!justfile_defines_target(content, "CARGO_FLAGS"));
+        assert!(!justfile_defines_target(content, ""));
+    }
+
+    /// A COMMAND pointer's `file` is a file association, not the command's
+    /// home, so the command string must never be searched for inside it. The
+    /// one exception is the spec's own: a `just <target>` pointer aimed at a
+    /// Justfile still has its target verified.
+    #[test]
+    fn test_command_pointer_does_not_resolve_its_command_inside_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rs = dir.path().join("egress_allowlist_e2e.rs");
+        std::fs::write(
+            &rs,
+            "#[test]\nfn verify_agent_domain_request_grants_egress() {}\n",
+        )
+        .expect("write");
+        let jf = dir.path().join("Justfile");
+        std::fs::write(&jf, "test-rust-single *args:\n    echo hi\n").expect("write");
+
+        // A command pointer aimed at a Rust file: existence only, no search.
+        assert!(!resolves_inside_file(
+            "just test-rust-single verify_agent_domain_request_grants_egress",
+            true,
+            &rs
+        ));
+        // ...and the same value aimed at a Justfile IS resolved, as a target.
+        assert!(resolves_inside_file(
+            "just test-rust-single verify_agent_domain_request_grants_egress",
+            true,
+            &jf
+        ));
+        // A non-`just` command pointer names no target, so nothing to resolve.
+        assert!(!resolves_inside_file("cargo test -p ah-cli", true, &jf));
+        // Test pointers (forms 2-4) are always resolved.
+        assert!(resolves_inside_file(
+            "verify_agent_domain_request_grants_egress",
+            false,
+            &rs
+        ));
+    }
+
+    /// End-to-end through the linter: a command pointer that carries a valid
+    /// `file:` passes `--check-tests`, and the same pointer with a nonexistent
+    /// path still fails. Before the `is_command` gate the first case errored
+    /// with "Test '...' not found", which made `file:` unusable on the one
+    /// pointer form the spec says may repeat across milestones.
+    #[test]
+    fn test_command_pointer_with_file_passes_but_a_bad_path_still_fails() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(repo.path().join(".git")).expect("git marker");
+        std::fs::create_dir_all(repo.path().join("crates/sandbox-core/tests")).expect("mkdir");
+        std::fs::write(
+            repo.path().join("crates/sandbox-core/tests/egress_allowlist_e2e.rs"),
+            "#[test]\nfn verify_agent_domain_request_grants_egress() {}\n",
+        )
+        .expect("write");
+
+        let doc = |file_value: &str| {
+            format!(
+                r#"#+TITLE: Test Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Test
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+    - test_name: just test-rust-single verify_agent_domain_request_grants_egress
+      file: {file_value}
+      description: Re-runs EG0's end-to-end proof.
+      status: passing
+"#
+            )
+        };
+
+        let lint_in_repo = |content: &str| {
+            let path = repo.path().join("test.milestones.org");
+            let file = StatusFile::parse(content, &path).unwrap();
+            lint(&file, &path, true, false)
+        };
+
+        let good = lint_in_repo(&doc("crates/sandbox-core/tests/egress_allowlist_e2e.rs"));
+        assert!(
+            good.errors.is_empty(),
+            "a command pointer with a valid file must not be searched for the command string: {:?}",
+            good.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+
+        let bad = lint_in_repo(&doc("crates/sandbox-core/tests/does_not_exist.rs"));
+        assert!(
+            bad.errors.iter().any(|e| e.message.contains("does not exist")),
+            "a command pointer's file path is still validated: {:?}",
+            bad.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
     }
 
     /// A `::`-qualified Rust pointer names the same function.

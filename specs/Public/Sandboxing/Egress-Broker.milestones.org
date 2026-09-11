@@ -230,9 +230,9 @@
       file: webui/shared/src/viewmodel/domain-approval-vm.test.ts, webui/app/src/components/task-details/cards/__tests__/DomainApprovalCard.test.tsx, webui/app/src/hooks/__tests__/useDomainApprovals.test.tsx, js-libs/rest-client/tests/domain-approvals.test.ts
       description: The pure DomainApprovalVM, the SolidJS card (approve/approve-session/deny post the right decision with no credential), the auto-mount host hook, and the rest-client wrappers (fetch-mock URL/method/body) all pass.
       status: passing
-    - test_name: verify_agent_domain_request_grants_egress (EG0, still green)
+    - test_name: just test-rust-single verify_agent_domain_request_grants_egress
       file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
-      description: The EG0 end-to-end deny→approve→grant→live-egress proof (and the EX8/EX8b tests in the same file) remain green under the EG1 resolver-control changes.
+      description: Re-runs EG0's end-to-end deny→approve→grant→live-egress proof to confirm it — and the EX8/EX8b tests in the same file — remain green under the EG1 resolver-control changes. EG0 owns the test pointer for this test (see its Verification section); EG1 only re-runs it, so this is a command pointer, the one form specs/Public/Milestones-Files.md §"Verification Pointer Forms" lets several milestones repeat.
       status: passing
 
 *** Implementation Details
@@ -439,9 +439,9 @@
       file: crates/ah-cli/src/agent/sudo.rs
       description: The gated auto-approver resolves a pending `DomainApprovalRequest` via the real `PendingRegistry::resolve` seam (not a bypass), and the gate is off by default (fail-closed).
       status: passing
-    - test_name: verify_agent_domain_request_grants_egress (EG0, still green)
+    - test_name: just test-rust-single verify_agent_domain_request_grants_egress
       file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
-      description: The lowest-layer deny→approve→grant→live-egress proof remains green as the crate-integration companion to the EG2b real-agent layer.
+      description: Re-runs EG0's lowest-layer deny→approve→grant→live-egress proof, which stays green as the crate-integration companion to the EG2b real-agent layer. EG0 owns the test pointer for this test; EG2b only re-runs it, so this is a command pointer, the one form specs/Public/Milestones-Files.md §"Verification Pointer Forms" lets several milestones repeat.
       status: passing
 
 *** Implementation Details
