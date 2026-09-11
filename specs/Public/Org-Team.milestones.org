@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OT1–OT7 are complete. OT8's product-owned migrator, hosted parity catalog, current reviewed platform security layer, and explicit signed transaction propagation for the exact audited 22 request / 19 cross-org worker / three direct worker product relations are integrated. Tenant-bound Admin/WebUI authority parity now covers tenant detail/update/delete, quota read/update, usage, API-key lifecycle, portal tenant/quota/usage/support, and organization-filtered audit history/events through the validated production constructor and real routers on the restricted request role. The constructor verifies the exact serving principal, complete hosted security catalog, and signer before retaining the pool; the distinct fallible local constructor accepts only SQLite. Support-ticket collision retry and its audit append remain in the same signed transaction. The canonical final-source Admin API package passes 59/59 with zero skipped (wrapper run =9a1fef19661e7396a781a82f9b4043eb=; nextest run =c0737a1e-6d2e-48c1-b2f6-061d548ac445=); its mandatory selector passes 1/1 with zero ignored (wrapper run =c6ba64e0fc1a606e892593e8fdae88af=; nextest run =45767bf0-a05a-4c8d-bf9b-91373d3d6159=). Hosted global tenant list/create and unfiltered audit history remain fail-closed pending separately typed maintenance/JIT and global-write authority; hosted pre-org API-key authentication remains fail-closed pending a narrow credential resolver. Initial default-org enrollment/session/WebUI operation can use an org-bound portal session, but secure multi-org WebUI provisioning is still a critical blocker. Delegated-agent/chat-install relations and global supervisors remain unported. AHPR-M01 exact-legacy artifact publication, private-infrastructure deployment, independently authorized four-process observation, production cutover/expansion/current rollout, executor/WebUI smoke evidence, and the irreversible lifecycle launch remain separate open gates; this implementation/test evidence is not a deploy-ready claim.
-  :last_updated: 2026-09-11
+  :next_steps: OT1–OT7 are complete. OT8's product-owned migrator, hosted parity catalog, current reviewed platform security layer, and explicit signed transaction propagation for the exact audited 22 request / 19 cross-org worker / three direct worker product relations are integrated. The newer product-owned =session_delivery_operations= relation remains separately converged onto its dedicated delivery role rather than being added to the pinned platform registries. Tenant-bound Admin/WebUI authority parity now covers tenant detail/update/delete, quota read/update, usage, API-key lifecycle, portal tenant/quota/usage/support, organization-filtered audit history/events, and hosted pre-org API-key authentication through the validated production constructor and real routers. API-key authentication rejects anything other than the exact =ah_= plus 64-hex wire shape before resolver/database/Argon2 work, then uses a distinct typed maintenance/JIT resolver for only the read-only candidate SELECT, full Argon2 verification, and an exact key/org/hash/lifecycle re-read plus =last_used_at= stamp in one locked signed request-role tenant transaction. The constructors validate the exact request and maintenance principals, safe distinct JIT login, complete hosted security catalog, signer, and catalog identity before retaining either pool; rejected construction/attachment and shutdown close both owned pools. Test cleanup requires server-observed zero backends through a bounded catalog poll, including the SQLx =after_connect=/PostgreSQL retirement race, without a fixed-delay acceptance path. The distinct fallible local constructor accepts only SQLite. Support-ticket collision retry and its audit append remain in the same signed transaction. The canonical final-source Admin API package passes 62/62 with zero skipped (wrapper run =d7f589ff85b96429e8b07bb08771ffcf=; nextest run =cbafbbcc-66dc-4961-94bd-c4741b906b4e=); the mandatory resolver selector passes its selected test 1/1 with zero ignored and 61 selector-excluded (wrapper run =7cdb7ca146c08b8d1fcfbee9dbdfd135=; nextest run =822613c7-9e2b-4296-950a-a9bcc18d5568=). Hosted global tenant list/create and unfiltered audit history remain fail-closed pending separately typed global-read/write authorities; possessing the credential resolver does not enable them. Initial default-org enrollment/session/WebUI operation can use either an org-bound portal session or a verified API key, but secure multi-org WebUI provisioning is still a critical blocker. Delegated-agent/chat-install relations and global supervisors remain unported. AHPR-M01 exact-legacy artifact publication, private-infrastructure deployment, independently authorized four-process observation, production cutover/expansion/current rollout, executor/WebUI smoke evidence, and the irreversible lifecycle launch remain separate open gates; this implementation/test evidence is not a deploy-ready claim.
+  :last_updated: 2026-09-12
   :current_milestone: OT8 (in progress)
   :executive_summary: Make teams a first-class intra-org owner of workspaces/dashboards/sessions via a nullable team_id sub-scope (org stays the RLS boundary); TeamContext plumbing, active-team dashboards, org/team executors, team membership+roles, config org/team tier split, and commercial team-management WebUI. OT1–OT7 required no data migration; OT8 adds deployed-schema compatibility for the earlier tenant-to-org rename.
   :END:
@@ -678,14 +678,34 @@
       allocation uses a bounded same-statement conflict retry, including when
       another org's globally unique handle is hidden by request RLS; the ticket
       and its required audit event still commit atomically.
+      Hosted pre-org API-key authentication now has a dedicated typed
+      =HostedApiKeyCredentialResolver=. Its production constructor opens
+      =AH_MAINTENANCE_DATABASE_URL= through the reviewed prepared-serving role
+      boundary, records the database-observed safe JIT =session_user= and exact
+      maintenance =current_user=, and validates both the principal and complete
+      forced-RLS catalog without migrations. The type exposes neither its pool
+      nor a generic maintenance transaction: its only database operation is a
+      schema-qualified candidate SELECT in an explicitly read-only transaction
+      under =set_maintenance_context=. The candidate prefix conveys no
+      authority; the complete presented secret must match Argon2, and multiple
+      matching rows are rejected as ambiguous. The derived key id, org id, and
+      exact verified hash are then re-read with the key and org lifecycle rows
+      locked in the existing signed request-role tenant transaction; that same
+      transaction rechecks revocation, expiry, active-org status, and hash
+      identity before stamping =last_used_at=. Deterministic rotate/revoke
+      races fail closed. Missing resolver configuration returns HTTP 503 with
+      no request-pool fallback. Migration/owner, request/reused, worker,
+      privileged, and cross-plane-reachable resolver logins, catalog drift,
+      and catalog-identity mismatches fail before state is retained; credential
+      text is redacted and rejected/closed states retain no PostgreSQL backend.
+      SQLite keeps its explicit local compatibility path, and org-bound portal
+      sessions remain functional without the resolver.
       Hosted global tenant list/create and unfiltered audit history remain
-      explicitly unavailable (HTTP 503), because the process has no separately
-      typed maintenance/JIT or global-write authority; initial default-org
-      enrollment/session/WebUI operation can use an org-bound portal session,
-      but secure multi-org WebUI provisioning remains a critical follow-up.
-      Hosted pre-org API-key credential lookup likewise remains unavailable
-      until a narrow credential resolver is designed; it is never run through
-      the request pool. Delegated-agent audit tables and
+      explicitly unavailable (HTTP 503), because the narrow credential
+      resolver is not a global admin/read/write authority; initial default-org
+      enrollment/session/WebUI operation can use an org-bound portal session or
+      a verified API key, but secure multi-org WebUI provisioning remains a
+      critical follow-up. Delegated-agent audit tables and
       chat-install/project/webhook relations used by global GitHub, WhatsApp,
       auto-approval, and optional-install supervisors also remain unported.
       Real-hosted keeps those loops disabled and owns/aborts every product task
@@ -718,11 +738,9 @@
     - test_name: bash tests/ah-migrate-reproducibility-contract-test
       description: The release-source contract binds the current platform lock's exact revision and NAR metadata to both the committed superproject gitlink and OT8's reviewed platform identity, still requires an exact clean local checkout for the authenticated private-source override, preserves the independent exact-legacy platform lock/source/bridge identity, and rejects stale lock plus moved checkout, moved gitlink, reviewed identity, current NAR, or legacy source mutations. It also preserves the complete rebuild, NAR comparison, unique-log, and release-workflow contract.
       status: passing (final-tree wrapper rerun; 38 hostile mutations rejected by the complete contract suite)
-      file: tests/ah_migrate_reproducibility_contract.py
-    - test_name: nix build current ah-migrate, platform access-point, and exact-legacy bridge checks
+    - test_name: nix build --no-link --override-input platform "git+file:$PWD/platform?rev=a3d408e487fafab6c25f17fa5dd0fe309d277408&shallow=1" .#checks.x86_64-linux.ah-migrate-package .#checks.x86_64-linux.ah-platform-access-point-package .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge
       description: A credential-free Linux Nix build overrides only the current private platform input with the authenticated exact local Git source at the locked revision, then realizes the current ah-migrate package check, current commercial access-point package check, and separately frozen exact-legacy bridge contract check together.
       status: passing (current platform =a3d408e487fafab6c25f17fa5dd0fe309d277408=; all three named checks realized together; unique final-tree log =test-logs/platform-lock-alignment/review-final.iPX2vL.log=)
-      file: flake.lock
     - test_name: rollout_ledger_accepts_exact_authorized_production_topology_and_systemd_modes
       description: Unit coverage accepts the independently authorized exact two-access-point/two-executor-gateway production topology through each safe systemd/operator file mode.
       status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
@@ -807,12 +825,12 @@
       status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
       file: crates/ah-migrate/tests/migration_pg.rs
     - test_name: hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed
-      description: Mandatory PostgreSQL (absence is a failure) prepares the full product/platform catalog, connects directly as the restricted request login, proves the local compatibility constructor rejects PostgreSQL, and exercises the validated production constructor plus real Admin/WebUI routers for tenant detail/dynamic update, quotas, usage, organization-filtered audit, API-key mint/list/revoke, portal session tenant/usage/quotas, support persistence, and cross-org denial. Global tenant list/create and pre-org API-key auth fail closed with 503, and the rejected global create has no database mutation.
-      status: passing (final-source full Admin API real-PostgreSQL package rerun; 59/59, zero skipped; wrapper run =9a1fef19661e7396a781a82f9b4043eb=; nextest run =c0737a1e-6d2e-48c1-b2f6-061d548ac445=)
+      description: Mandatory PostgreSQL (absence is a failure) prepares the full product/platform catalog plus the safe maintenance/JIT login, connects directly as the restricted request login, proves the local compatibility constructor rejects PostgreSQL, and exercises the validated production constructors plus real Admin/WebUI routers for tenant detail/dynamic update, quotas, usage, organization-filtered audit, API-key mint/list/revoke, portal session tenant/usage/quotas, support persistence, and cross-org denial. A valid hosted API key derives its own organization and stamps =last_used_at=; wrong, expired, and revoked keys fail closed. Global tenant list/create remain 503 and the rejected create has no database mutation.
+      status: passing (final-source full Admin API real-PostgreSQL package rerun; 62/62, zero skipped; wrapper run =d7f589ff85b96429e8b07bb08771ffcf=; nextest run =cbafbbcc-66dc-4961-94bd-c4741b906b4e=. Final-source focused hosted-router rerun selected test 1/1, zero ignored and 61 selector-excluded; wrapper run =1fc0587f40a9925b2faeab5e0a849c3a=; nextest run =ea86cfa8-8b52-434b-85e5-bb934c85b38e=.)
       file: crates/ah-admin-api/tests/hosted_portal_pg.rs
     - test_name: registered_admin_tables_use_signed_request_role_transactions
-      description: Mandatory PostgreSQL prepares the authoritative 22-relation platform security layer and direct restricted request login, proves =session_user=current_user= is exactly the non-owner/non-superuser/non-BYPASSRLS request role, and rejects SQLite, an owner/migrator principal, disabled audit RLS, and a wrong signer before the production constructor can retain state. It drives the real Admin/WebUI routers for tenant detail/update/delete, quotas, usage, API keys, portal tenant/key/quota/usage/support, and non-vacuous organization-filtered audit history/events. Same-org behavior succeeds; forced audit failure rolls back a root-org mutation; a deterministic RLS-hidden cross-org ticket-number collision retries atomically and commits the ticket with its audit; unsigned and raw-GUC audit writes, cross-org portal mutation/listing, and cross-org audit visibility fail closed. Hosted global tenant list/create, unfiltered audit history, and pre-org API-key authentication return 503 without mutation or privileged fallback.
-      status: passing (final-source focused mandatory rerun 1/1, zero ignored; wrapper run =c6ba64e0fc1a606e892593e8fdae88af=; nextest run =45767bf0-a05a-4c8d-bf9b-91373d3d6159=. Final-source full Admin API real-PostgreSQL package rerun 59/59, zero skipped; wrapper run =9a1fef19661e7396a781a82f9b4043eb=; nextest run =c0737a1e-6d2e-48c1-b2f6-061d548ac445=.)
+      description: Mandatory PostgreSQL prepares the authoritative 22-relation platform security layer, direct restricted request login, and distinct safe maintenance/JIT login. It proves the request =session_user=current_user= is exact and restricted while the resolver's database-observed =session_user= is the dedicated JIT login and =current_user= is the exact NOLOGIN maintenance role. Resolver construction rejects migration, owner, request/reused, worker, CREATEROLE, cross-plane-reachable, catalog-drifted, and cross-catalog inputs without credential leakage or retained backends; failed attachment and explicit state shutdown close both owned pools, and each rejected login must reach exact zero in =pg_stat_activity= through a bounded poll. The real portal router rejects malformed and noncanonical key wire shapes before an unavailable resolver can be reached, derives the active org only from a full Argon2 match across a same-prefix cross-org collision, accepts a real future PostgreSQL =timestamptz= expiration, stamps only through the signed request identity, rejects wrong/revoked/expired/suspended/ambiguous credentials, and deterministically rejects rotation and revocation between candidate verification and the locked tenant re-read. Missing resolver configuration returns 503 without a request-pool fallback. Possessing the resolver does not enable global tenant list/create or unfiltered audit. All prior tenant-bound Admin/WebUI, atomic support/audit, unsigned/raw-GUC, and cross-org denial proofs remain covered.
+      status: passing (final-source focused mandatory rerun selected test 1/1, zero ignored and 61 selector-excluded; wrapper run =7cdb7ca146c08b8d1fcfbee9dbdfd135=; nextest run =822613c7-9e2b-4296-950a-a9bcc18d5568=. Final-source full Admin API real-PostgreSQL package rerun 62/62, zero skipped; wrapper run =d7f589ff85b96429e8b07bb08771ffcf=; nextest run =cbafbbcc-66dc-4961-94bd-c4741b906b4e=.)
       file: crates/ah-admin-api/src/request_role_pg_tests.rs
     - test_name: real_hosted_background_worker_is_distinct_fail_closed_and_cross_org
       description: Mandatory PostgreSQL proves the authoritative migration's exact 22/19/3 product security registries, rejects a wrong organization-context signer, missing worker URL, request-principal alias, missing explicit worker policy, and missing direct non-RLS grant before tasks start; the exact direct restricted worker then performs cross-org channel and due-schedule scans.
@@ -859,8 +877,11 @@
       status: passing (7/7 focused lifecycle tests; zero failed/ignored among selected tests)
       file: crates/ah-rest-server/src/branch_maintenance_command_builder.rs
     - test_name: just test-hosted-credential-split-nix
-      description: Pure Nix evaluation proves disjoint migration and serving EnvironmentFiles, required preflight ordering, three restricted REST serving DSNs, Admin API runtime-only =servingSecretsFile=, exact host/port arguments, rejection of store/relative credential paths, and absence of DSNs, HMAC keys, or tokens from rendered units and derivations.
+      description: Pure Nix evaluation proves disjoint migration and serving EnvironmentFiles, required preflight ordering, three restricted REST serving DSNs, Admin API runtime-only =servingSecretsFile= (including the maintenance resolver DSN), exact host/port arguments, rejection of store/relative credential paths, and absence of DSNs, HMAC keys, or tokens from rendered units and derivations.
       status: passing (both pure Nix guards returned =ok=)
+    - test_name: nix build --no-link .#checks.x86_64-linux.ah-admin-api-test
+      description: The flake-registered NixOS VM test creates a runtime-generated non-secret maintenance-DSN sentinel after boot, restarts the generic Admin API service through its external =EnvironmentFile=, proves the exact value reaches the service environment but not =ExecStart=, and retains the existing hardened service/full-stack assertions.
+      status: passing (final-source flake check realized successfully; no credential or cloud access)
     - test_name: nix build .#ah-migrate --no-link --print-out-paths
       description: The actual flake package realizes the offline release ah-migrate binary from the tracked workspace source and locked dependencies.
       status: passing (=nix build .#ah-migrate --no-link --print-out-paths= produced =/nix/store/ixj6iraqgs2270qza9dxwjcq5rz07vxw-ah-migrate-0.1.0=)

@@ -93,12 +93,10 @@ pub(crate) fn hash_api_key(key: &str) -> Result<String, AdminApiError> {
 /// This allows users to identify keys without exposing the full secret.
 /// Example: "ah_a1b2c3d4..." becomes "ah_a1b2c"
 pub(crate) fn extract_key_prefix(key: &str) -> String {
-    if key.len() >= 11 {
-        // "ah_" (3 chars) + 8 chars = 11
-        format!("{}...", &key[..11])
-    } else {
-        key.to_string()
-    }
+    // `key` is normally generated ASCII, but authentication invokes this
+    // helper on an untrusted HTTP header. `str::get` keeps a malformed Unicode
+    // value from turning byte offset 11 into a process panic.
+    key.get(..11).map_or_else(|| key.to_string(), |prefix| format!("{prefix}..."))
 }
 
 /// List API keys for a tenant.
@@ -496,6 +494,13 @@ mod tests {
         let short = "ah_abc";
         let prefix = extract_key_prefix(short);
         assert_eq!(prefix, "ah_abc");
+    }
+
+    #[test]
+    fn extract_key_prefix_never_slices_an_untrusted_unicode_boundary() {
+        // Byte offset 11 bisects the fourth `é` in this string.
+        let malformed = "ah_aééééé";
+        assert_eq!(extract_key_prefix(malformed), malformed);
     }
 
     #[test]
