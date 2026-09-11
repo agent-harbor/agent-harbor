@@ -35,13 +35,15 @@
 //! This runs the REAL `run_dashboard` loop end-to-end under a PTY with a LIVE
 //! supervised host feed, and asserts the plugin panel/slot render as real
 //! composited cells. The Analytics screen is opened via a gated startup seam
-//! (`AH_TUI_OPEN_ANALYTICS_ON_START`) rather than by a `Ctrl+G` keystroke, because
-//! keystroke delivery through the basic test PTY is a documented crossterm
-//! limitation (`crossterm::event::read()` does not deliver keys under the harness
-//! — every input-driven `dashboard_integration_tests` case is `#[ignore]`d for
-//! exactly this reason). Everything after that — the loop, the tick pump, the VT
-//! compositing, and the render to the real terminal — is the unmodified
-//! production path.
+//! (`AH_TUI_OPEN_ANALYTICS_ON_START`) rather than by a `Ctrl+G` keystroke, to keep
+//! this test off the dashboard's startup timing. Keystrokes themselves do arrive
+//! through the basic test PTY — `dashboard_integration_tests::
+//! e2e_tui_analytics_screen_from_dashboard` opens this same screen with a real
+//! `Ctrl+G` — but the first key event can wait tens of seconds behind
+//! `start_background_loading` before the `select_biased!` loop drains `rx_ev`, and
+//! that latency is not what this test is about. Everything after the seam — the
+//! loop, the tick pump, the VT compositing, and the render to the real terminal —
+//! is the unmodified production path.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -2851,8 +2851,8 @@ async fn verify_tui_team_tab_lists_and_edits() {
 /// the seam, (2) a keybinding-produced `TeamIntent` is drained and performed by
 /// the loop (the fake receives the call) and the model refreshes, and (3) with
 /// no live team context the loop degrades to the gated notice instead of
-/// crashing. `run_dashboard` itself is only PTY-testable (crossterm does not
-/// deliver keys under the test PTY, so those tests are `#[ignore]`d); this is the
+/// crashing. Driving the same path through `run_dashboard` needs a PTY (see
+/// `dashboard_integration_tests`, which does deliver real keystrokes); this is the
 /// smallest real assertion that the intent reaches the seam through the loop.
 #[tokio::test]
 async fn verify_dashboard_drives_team_intent() {

@@ -34,6 +34,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// dashboard is still healthy.
 const DASHBOARD_INITIAL_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Budget for a keystroke sent right after the first frame to show up on screen.
+///
+/// Much larger than the interactive steady state, and deliberately so. The first
+/// frame is painted from the tick arm long before `start_background_loading`
+/// finishes: the local agent catalog is probed by *executing* every candidate
+/// agent binary on `PATH`, and the model list is only populated when that
+/// returns. Until then the loop is busy servicing the `rx_ui` arm, which
+/// `select_biased!` prefers over `rx_ev`, so a queued key event is not drained.
+/// Nothing is lost — the key sits in the crossbeam channel — but it can be tens
+/// of seconds before it is applied and re-rendered. Measured on a loaded macOS
+/// host: first frame at ~6 s, the key event for a character typed at ~7 s
+/// processed at ~36 s, in the same millisecond as
+/// "Populated agent picker with 59 models".
+const DASHBOARD_INPUT_ECHO_TIMEOUT: Duration = Duration::from_secs(90);
+
 fn dashboard_trace_log_path(width: u16, height: u16) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -165,8 +180,12 @@ async fn ds005_arrow_navigation_on_empty_dashboard() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// DS-011: Typing into the draft textarea shows the typed text on screen.
+///
+/// The draft card's task description holds focus from the first frame
+/// (`DashboardFocusState::DraftTask(0)` / `CardFocusElement::TaskDescription`),
+/// so the characters go straight into the textarea with no prior navigation.
+/// See [`DASHBOARD_INPUT_ECHO_TIMEOUT`] for why the echo budget is so generous.
 #[tokio::test]
-#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn ds011_draft_card_text_entry() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
@@ -180,7 +199,7 @@ async fn ds011_draft_card_text_entry() {
 
     // Wait for the text to appear
     runner
-        .wait_for_text("Hello integration test", Duration::from_secs(3))
+        .wait_for_text("Hello integration test", DASHBOARD_INPUT_ECHO_TIMEOUT)
         .await
         .expect("Typed text should appear on screen");
 
@@ -227,13 +246,9 @@ async fn ds109_double_escape_exits_dashboard() {
 /// tab strip (Session / Project / Global) and section headers appear, and Esc
 /// returns to the dashboard.
 ///
-/// Input-dependent, like `ds011`: `crossterm::event::read()` hangs in the basic
-/// expectrl PTY, so this test is environment-blocked in the sandbox and its
-/// verification is tracked `pending` in the Session-Analytics milestone file.
-/// It is written against the real wiring (`dashboard_loop` Ctrl+G handler +
-/// `render_analytics_screen`) so it passes once run under the full PTY harness.
+/// Exercises the real wiring end-to-end: the `dashboard_loop` Ctrl+G handler and
+/// `render_analytics_screen`, driven by a real keystroke through the PTY.
 #[tokio::test]
-#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn e2e_tui_analytics_screen_from_dashboard() {
     let mut runner = dashboard_builder(120, 40).spawn().await.expect("spawn");
 
@@ -495,7 +510,6 @@ async fn ds109_escape_then_key_disarms_exit() {
 /// On a 120-column terminal it appears around column 112, row 8 (0-based).
 /// The hit test area is generous, so approximate coordinates are sufficient.
 #[tokio::test]
-#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn settings_dialog_via_options_click() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
@@ -506,7 +520,16 @@ async fn settings_dialog_via_options_click() {
 
     // Find the OPTIONS button by searching the screen text for its row.
     // The header bar contains "OPTIONS" near the right edge.
-    runner.read_and_parse().await.ok();
+    //
+    // Wait for "OPTIONS" itself rather than scraping straight after "New Task":
+    // `wait_for_text` returns on the first 8 KiB chunk that completes its needle,
+    // and the draft-card title lands several chunks before the button row. A bare
+    // `read_and_parse()` here reads one more chunk, which is not enough to have
+    // the whole first frame in the vt100 parser.
+    runner
+        .wait_for_text("OPTIONS", DASHBOARD_INITIAL_RENDER_TIMEOUT)
+        .await
+        .expect("header OPTIONS button should render");
     let screen = runner.screen_text();
 
     // Locate the row containing "OPTIONS" — click there
@@ -520,8 +543,10 @@ async fn settings_dialog_via_options_click() {
         // Click on the OPTIONS text area (approximate column near the right edge)
         runner.send_mouse_click(113, row).await.expect("click OPTIONS");
 
-        // Wait for the settings dialog to appear
-        let result = runner.wait_for_text("Settings", Duration::from_secs(5)).await;
+        // Wait for the settings dialog to appear. Same budget as a keystroke
+        // echo — a mouse event queues behind the same startup work; see
+        // `DASHBOARD_INPUT_ECHO_TIMEOUT`.
+        let result = runner.wait_for_text("Settings", DASHBOARD_INPUT_ECHO_TIMEOUT).await;
         assert!(
             result.is_ok(),
             "Settings dialog should appear after clicking OPTIONS"
@@ -583,7 +608,6 @@ async fn rapid_navigation_no_artifacts() {
 /// Shift+Enter is sent as ESC followed by Enter (\\x1b\\r) in some terminals,
 /// or as \\x1b[13;2u in kitty protocol. The mock dashboard should handle this.
 #[tokio::test]
-#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn shift_enter_multiline_pty() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
@@ -598,7 +622,7 @@ async fn shift_enter_multiline_pty() {
 
     // Verify first line appears
     runner
-        .wait_for_text("First line", Duration::from_secs(3))
+        .wait_for_text("First line", DASHBOARD_INPUT_ECHO_TIMEOUT)
         .await
         .expect("first line should appear");
 
