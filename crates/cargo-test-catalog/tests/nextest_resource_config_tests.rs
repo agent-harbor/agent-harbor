@@ -5634,6 +5634,638 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     );
 }
 
+/// Builds a `run-test-suite.sh` invocation over a throwaway git checkout that
+/// does nothing but print its environment, so the wrapper's pre-flight
+/// behaviour can be observed without compiling or running any test.
+///
+/// Returns the command plus the tempdir, whose lifetime the caller must keep:
+/// dropping it removes the fake worktree the wrapper is standing in.
+#[cfg(unix)]
+fn run_test_suite_env_probe(root: &Path) -> (Command, tempfile::TempDir) {
+    let temp = tempfile::tempdir().expect("create disk pre-flight fixture root");
+    let fake_repo = temp.path().join("fake-worktree");
+    let temp_base = temp.path().join("tmp-base");
+    fs::create_dir_all(&fake_repo).expect("create fake worktree");
+    fs::create_dir_all(&temp_base).expect("create temp base");
+
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .expect("run git init");
+    assert!(
+        git_init.status.success(),
+        "git init failed: status={} stdout={} stderr={}",
+        git_init.status,
+        String::from_utf8_lossy(&git_init.stdout),
+        String::from_utf8_lossy(&git_init.stderr)
+    );
+
+    let mut command = Command::new(root.join("scripts/run-test-suite.sh"));
+    command
+        .arg("env")
+        .current_dir(&fake_repo)
+        .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+        .env("AH_TEST_TMPDIR_BASE", &temp_base)
+        .env_remove("AH_TEST_TMPDIR")
+        .env_remove("AH_HOME");
+    (command, temp)
+}
+
+/// The disk-space pre-flight must refuse to start the suite, and say WHY.
+///
+/// The threshold is driven from the environment rather than by filling a
+/// volume, so the check is exercised on any host: an unreachable requirement
+/// puts the wrapper in exactly the state a full disk would.
+///
+/// What is asserted is the diagnostic, not just the exit status. The whole
+/// point of this guard is that ENOSPC does not announce itself — it surfaced
+/// once as `LLVM ERROR: IO failure on output stream` and downstream as a bogus
+/// `Permission denied`. A guard that exits quietly would have saved nobody.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_refuses_to_start_when_free_disk_is_below_threshold() {
+    let root = workspace_root();
+    let (mut command, _temp) = run_test_suite_env_probe(&root);
+    // Larger than any volume this will ever run on, so the branch is taken
+    // deterministically without touching the host's actual free space.
+    let output = command
+        .env("AH_TEST_MIN_FREE_DISK_GB", "99999999")
+        .output()
+        .expect("run test suite wrapper under an unreachable disk requirement");
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-disk-preflight-blocks",
+        format!(
+            "status={}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        output.status.code(),
+        Some(78),
+        "the disk pre-flight must exit 78 (EX_CONFIG), the status this repo already uses for \
+         'the host cannot supply a resource this run needs'; {context}"
+    );
+    // The command must not have run: a wrapper that prints a warning and then
+    // starts the suite anyway reproduces the failure it was added to prevent.
+    assert!(
+        !stdout.contains("AH_TEST_RESOURCE_GUARD="),
+        "the wrapper must not exec its command after refusing on disk space; {context}"
+    );
+    for expected in [
+        "not enough free disk space",
+        "AH_TEST_MIN_FREE_DISK_GB",
+        "just sweep-cargo-target",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "the disk pre-flight refusal must mention {expected:?} so the reader can act on it \
+             without reading this script; {context}"
+        );
+    }
+    // Without the measured numbers the message cannot be distinguished from a
+    // misconfigured threshold, which is the other reason this branch is taken.
+    assert!(
+        stderr.contains("free:") && stderr.contains("required:"),
+        "the disk pre-flight refusal must report both the observed free space and the \
+         requirement; {context}"
+    );
+}
+
+/// The complement: the guard must be driven by the threshold, not by anything
+/// incidental. Without this, the test above would still pass if the pre-flight
+/// refused unconditionally.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_reports_free_disk_and_proceeds_when_threshold_is_met() {
+    let root = workspace_root();
+
+    let (mut command, _temp) = run_test_suite_env_probe(&root);
+    let output = command
+        .env("AH_TEST_MIN_FREE_DISK_GB", "1")
+        .output()
+        .expect("run test suite wrapper under a satisfiable disk requirement");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    let (mut disabled_command, _disabled_temp) = run_test_suite_env_probe(&root);
+    let disabled = disabled_command
+        .env("AH_TEST_MIN_FREE_DISK_GB", "none")
+        .output()
+        .expect("run test suite wrapper with the disk pre-flight disabled");
+    let disabled_stdout = String::from_utf8_lossy(&disabled.stdout).into_owned();
+
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-disk-preflight-allows",
+        format!(
+            "satisfiable: status={}\nstdout:\n{stdout}\nstderr:\n{stderr}\n\
+             disabled: status={}\nstdout:\n{disabled_stdout}\n",
+            output.status, disabled.status
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert!(
+        output.status.success(),
+        "a 1 GiB requirement must not block the suite; {context}"
+    );
+    // Reported unconditionally, so a run that later dies on ENOSPC still has
+    // its starting free space in the log rather than requiring a re-run.
+    assert!(
+        stdout.contains("disk-preflight:") && stdout.contains("free="),
+        "the wrapper must record the observed free space on every run; {context}"
+    );
+    assert!(
+        stdout.contains("AH_TEST_RESOURCE_GUARD=1"),
+        "the wrapper must still exec its command when the threshold is met; {context}"
+    );
+
+    assert!(
+        disabled.status.success(),
+        "AH_TEST_MIN_FREE_DISK_GB=none must disable the check, not fail the run; {context}"
+    );
+    assert!(
+        disabled_stdout.contains("disk-preflight: disabled"),
+        "an opted-out run must say so, so a later ENOSPC is not a mystery; {context}"
+    );
+}
+
+/// A threshold that is neither a number nor an explicit opt-out is a typo, and
+/// silently treating it as "no limit" would restore the exact failure mode this
+/// guard exists to prevent — quietly.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_rejects_a_malformed_disk_threshold() {
+    let root = workspace_root();
+    let (mut command, _temp) = run_test_suite_env_probe(&root);
+    let output = command
+        .env("AH_TEST_MIN_FREE_DISK_GB", "20G")
+        .output()
+        .expect("run test suite wrapper with a malformed disk requirement");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-disk-preflight-malformed",
+        format!(
+            "status={}\nstdout:\n{}\nstderr:\n{stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        ),
+    );
+    let context = test_log_context(&log);
+    assert_eq!(
+        output.status.code(),
+        Some(78),
+        "a malformed AH_TEST_MIN_FREE_DISK_GB must fail loudly rather than disable the check; \
+         {context}"
+    );
+    assert!(
+        stderr.contains("AH_TEST_MIN_FREE_DISK_GB") && stderr.contains("20G"),
+        "the rejection must quote the offending value; {context}"
+    );
+}
+
+/// Backdates `path`'s mtime far past any cutoff the sweep could be given.
+/// `touch -t` is used rather than a crate dependency because these tests are
+/// already Unix-only and the subject is a shell script.
+#[cfg(unix)]
+fn backdate(path: &Path) {
+    let touch = Command::new("touch")
+        .arg("-t")
+        .arg("202001010000")
+        .arg(path)
+        .output()
+        .expect("run touch to backdate a fixture path");
+    assert!(
+        touch.status.success(),
+        "touch failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&touch.stderr)
+    );
+}
+
+/// Paths of interest inside a synthetic Cargo target root laid out exactly the
+/// way Cargo lays out a real one.
+#[cfg(unix)]
+struct SweepFixture {
+    _temp: tempfile::TempDir,
+    target_root: PathBuf,
+    /// Crate dir holding an in-progress session. BACKDATED, so only the
+    /// `-working` check can save it.
+    live_crate: PathBuf,
+    live_session: PathBuf,
+    live_lock: PathBuf,
+    /// Crate dir whose last compilation is long past.
+    stale_crate: PathBuf,
+    /// Recently compiled crate dir holding one old and one new session.
+    recent_crate: PathBuf,
+    recent_old_session: PathBuf,
+    recent_new_session: PathBuf,
+    artifact: PathBuf,
+}
+
+/// Builds a target root in Cargo's REAL incremental layout.
+///
+/// Getting this shape right is the whole point of the fixture. Cargo's
+/// incremental cache is two levels deep:
+///
+/// ```text
+/// debug/incremental/<crate>-<hash>/          <- crate directory
+///     s-<time>-<rand>-working/               <- session rustc is writing NOW
+///     s-<time>-<rand>-<svh>/                 <- finalized session
+///     s-<time>-<rand>.lock
+/// ```
+///
+/// An earlier version of this fixture put `s-*` directories directly under
+/// `incremental/`, a shape Cargo never produces. Against that flat fixture the
+/// sweep's `-working` guard appeared to work while in reality it was testing
+/// crate-directory names — which are always `<crate>-<hash>` and can never end
+/// in `-working` — so it could not fire, and the sweep deleted live sessions.
+#[cfg(unix)]
+fn sweep_fixture() -> SweepFixture {
+    let temp = tempfile::tempdir().expect("create sweep fixture root");
+    let target_root = temp.path().join("cargo-target");
+    let workspace = target_root.join("0123456789abcdef");
+    let incremental = workspace.join("debug/incremental");
+    let deps = workspace.join("debug/deps");
+    fs::create_dir_all(&deps).expect("create fixture deps dir");
+
+    let live_crate = incremental.join("livecrate-1a2b3c4d5e6f7g8h");
+    let live_session = live_crate.join("s-hm8ijof8t0-0ndoweu-working");
+    let live_lock = live_crate.join("s-hm8ijof8t0-0ndoweu.lock");
+    let stale_crate = incremental.join("stalecrate-9i8h7g6f5e4d3c2b");
+    let stale_session = stale_crate.join("s-hm77say5fj-0w9nllv-52e5ht1877951yivqhvhyk9gr");
+    let recent_crate = incremental.join("recentcrate-abcdef0123456789");
+    let recent_old_session = recent_crate.join("s-hm8hetrgn3-1ug61fq-9w5sybv4h4h4ab0i1oyy1fiz4");
+    let recent_new_session = recent_crate.join("s-hm8ihq96cn-11kr5b1-dccojrik9lxcj5pmixlwibzxv");
+    let artifact = deps.join("libfixture.rlib");
+
+    for dir in [
+        &live_session,
+        &stale_session,
+        &recent_old_session,
+        &recent_new_session,
+    ] {
+        fs::create_dir_all(dir).expect("create fixture session dir");
+        fs::write(dir.join("dep-graph.bin"), b"fixture").expect("write fixture session payload");
+    }
+    fs::write(&live_lock, b"fixture").expect("write fixture session lock");
+    fs::write(&artifact, b"fixture").expect("write fixture build artifact");
+
+    // Backdate AFTER creating children: adding an entry to a directory bumps
+    // that directory's mtime, so the stamps have to be applied last.
+    //
+    // `live_crate` is backdated deliberately. It makes the in-progress session
+    // the ONLY thing standing between a live build and deletion, which is what
+    // the assertions below need in order to mean anything.
+    backdate(&live_crate);
+    backdate(&stale_crate);
+    backdate(&recent_old_session);
+
+    SweepFixture {
+        _temp: temp,
+        target_root,
+        live_crate,
+        live_session,
+        live_lock,
+        stale_crate,
+        recent_crate,
+        recent_old_session,
+        recent_new_session,
+        artifact,
+    }
+}
+
+/// `scripts/sweep-cargo-target.sh` exists so that reclaiming the relocated
+/// Cargo target root is a bounded operation instead of an improvised
+/// `rm -rf`. What makes it safe to run at all — including while other builds
+/// are in flight — are invariants that are all SILENT when broken: the sweep
+/// simply deletes more than it said it would, and the damage surfaces later as
+/// a corrupt build rather than as a sweep failure.
+///
+/// This case pins the default 24h cutoff:
+///
+///   * a crate dir not compiled since the cutoff IS removed;
+///   * a recently compiled crate dir is NOT, but its superseded sessions are;
+///   * an in-progress `-working` session survives even though its crate dir is
+///     backdated past the cutoff;
+///   * build outputs under `deps/` are never touched.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_prunes_stale_sessions_and_spares_live_artifacts() {
+    let root = workspace_root();
+    let fixture = sweep_fixture();
+    let script = root.join("scripts/sweep-cargo-target.sh");
+    let root_arg = format!("--root={}", fixture.target_root.display());
+
+    let dry_run = Command::new(&script)
+        .arg(&root_arg)
+        .arg("--dry-run")
+        .output()
+        .expect("run sweep-cargo-target.sh --dry-run");
+    // Sampled BEFORE the destructive run, because that is the only moment at
+    // which "--dry-run deleted something" is still observable. A dry run that
+    // deletes is worse than no dry run at all: it is the step a reader takes
+    // specifically to avoid committing to the deletion.
+    let survived_dry_run = [
+        &fixture.live_session,
+        &fixture.stale_crate,
+        &fixture.recent_crate,
+        &fixture.recent_old_session,
+        &fixture.recent_new_session,
+        &fixture.artifact,
+    ]
+    .iter()
+    .all(|path| path.exists());
+
+    let sweep = Command::new(&script)
+        .arg(&root_arg)
+        .output()
+        .expect("run sweep-cargo-target.sh");
+
+    let dry_stdout = String::from_utf8_lossy(&dry_run.stdout).into_owned();
+    let stdout = String::from_utf8_lossy(&sweep.stdout).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-invariants",
+        format!(
+            "dry-run: status={}\nstdout:\n{dry_stdout}\nstderr:\n{}\n\
+             sweep: status={}\nstdout:\n{stdout}\nstderr:\n{}\n",
+            dry_run.status,
+            String::from_utf8_lossy(&dry_run.stderr),
+            sweep.status,
+            String::from_utf8_lossy(&sweep.stderr)
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert!(
+        dry_run.status.success(),
+        "--dry-run must succeed; {context}"
+    );
+    assert!(sweep.status.success(), "the sweep must succeed; {context}");
+    assert!(
+        dry_stdout.contains("would remove"),
+        "--dry-run must report what it would reclaim; {context}"
+    );
+    assert!(
+        survived_dry_run,
+        "--dry-run must not delete anything; {context}"
+    );
+
+    assert!(
+        !fixture.stale_crate.exists(),
+        "a crate directory not compiled since the cutoff must be pruned, otherwise the sweep \
+         reclaims nothing and callers go back to `rm -rf`; {context}"
+    );
+    assert!(
+        fixture.recent_crate.exists(),
+        "a crate directory compiled inside the cutoff must survive: pruning it would cold-start \
+         a build that is about to reuse it; {context}"
+    );
+    assert!(
+        !fixture.recent_old_session.exists(),
+        "a superseded session inside a recently compiled crate directory must still be pruned — \
+         these accumulate one per distinct compilation and are the bulk of the reclaimable \
+         space; {context}"
+    );
+    assert!(
+        fixture.recent_new_session.exists(),
+        "the current session of a recently compiled crate must survive; {context}"
+    );
+    assert!(
+        fixture.live_session.exists(),
+        "an in-progress `-working` session must survive even though its crate directory is \
+         backdated far past the cutoff — rustc is writing into it right now, and removing it \
+         corrupts a running build, which is the failure this script exists to prevent; {context}"
+    );
+    assert!(
+        fixture.live_crate.exists() && fixture.live_lock.exists(),
+        "the crate directory and lock file around a live session must survive with it; rustc \
+         holds that lock; {context}"
+    );
+    assert!(
+        fixture.artifact.exists(),
+        "the sweep must never touch build outputs under `deps/`; discarding those is what \
+         `cargo clean` is for and costs a full rebuild; {context}"
+    );
+}
+
+/// `--max-age-hours=0` is the setting this repo's own disk pre-flight message
+/// tells a blocked developer to run, so it is the setting most likely to be
+/// typed while a build is in flight — and the one under which a level-confused
+/// `-working` guard did real damage. Everything finalized goes; the live
+/// session still must not.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_spares_in_progress_sessions_at_a_zero_cutoff() {
+    let root = workspace_root();
+    let fixture = sweep_fixture();
+    let sweep = Command::new(root.join("scripts/sweep-cargo-target.sh"))
+        .arg(format!("--root={}", fixture.target_root.display()))
+        .arg("--max-age-hours=0")
+        .output()
+        .expect("run sweep-cargo-target.sh --max-age-hours=0");
+
+    let stdout = String::from_utf8_lossy(&sweep.stdout).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-zero-cutoff",
+        format!(
+            "status={}\nstdout:\n{stdout}\nstderr:\n{}\n",
+            sweep.status,
+            String::from_utf8_lossy(&sweep.stderr)
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert!(sweep.status.success(), "the sweep must succeed; {context}");
+    assert!(
+        fixture.live_session.exists(),
+        "`--max-age-hours=0` must still spare an in-progress `-working` session. This is the \
+         exact case that regressed: the guard tested crate-directory names, where `-working` can \
+         never appear, so a zero cutoff removed the crate directory and the live session with \
+         it; {context}"
+    );
+    assert!(
+        !fixture.stale_crate.exists() && !fixture.recent_crate.exists(),
+        "`--max-age-hours=0` must prune every finalized session, as documented; {context}"
+    );
+    assert!(
+        fixture.artifact.exists(),
+        "no cutoff may reach build outputs under `deps/`; {context}"
+    );
+}
+
+/// The `--orphans` safety story rests on two legs, and BOTH were load-bearing
+/// fictions when first written:
+///
+///   * ownership — `git worktree list` only sees the current repository, so an
+///     unrelated checkout is invisible and looks unowned;
+///   * idle age — which was measured against the target dir's OWN mtime.
+///
+/// That mtime does not track builds. A directory's mtime only moves when an
+/// entry is added or removed directly inside it, and a target dir's top-level
+/// entries stop changing after the first few builds. Measured on the host this
+/// was written for: an actively built target dir whose `debug/deps` had been
+/// written eight minutes earlier carried a two-day-old mtime of its own. Left
+/// as it was, `--orphans` would eventually delete every target dir on the host
+/// that belongs to a sibling clone, however heavily it is used.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_orphan_age_is_measured_from_real_build_activity() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create orphan fixture root");
+    let target_root = temp.path().join("cargo-target");
+    let active = target_root.join("aaaaaaaaaaaaaaaa");
+    let abandoned = target_root.join("bbbbbbbbbbbbbbbb");
+    for workspace in [&active, &abandoned] {
+        fs::create_dir_all(workspace.join("debug/deps")).expect("create fixture deps dir");
+        fs::write(workspace.join("debug/deps/lib.rlib"), b"fixture").expect("write fixture rlib");
+    }
+    // Both target dirs have a frozen top-level mtime — the normal steady state
+    // of any target dir more than a few builds old.
+    backdate(&active);
+    backdate(&abandoned);
+    // ...but only one of them has recent activity underneath.
+    backdate(&abandoned.join("debug"));
+    backdate(&abandoned.join("debug/deps"));
+    backdate(&abandoned.join("debug/deps/lib.rlib"));
+
+    let sweep = Command::new(root.join("scripts/sweep-cargo-target.sh"))
+        .arg(format!("--root={}", target_root.display()))
+        .arg("--orphans")
+        .arg("--orphan-age-days=14")
+        // Run inside the real checkout so worktree enumeration succeeds; neither
+        // fixture id can match a real workspace id, so both are unowned and only
+        // the age test separates them.
+        .current_dir(&root)
+        .output()
+        .expect("run sweep-cargo-target.sh --orphans");
+
+    let stdout = String::from_utf8_lossy(&sweep.stdout).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-orphan-age",
+        format!(
+            "status={}\nstdout:\n{stdout}\nstderr:\n{}\n",
+            sweep.status,
+            String::from_utf8_lossy(&sweep.stderr)
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert!(sweep.status.success(), "the sweep must succeed; {context}");
+    assert!(
+        active.exists(),
+        "a target dir with a frozen top-level mtime but recent build activity underneath must \
+         NOT be treated as an orphan — that shape is what every actively used target dir looks \
+         like, and deleting it costs a full rebuild of a checkout someone is working in; \
+         {context}"
+    );
+    assert!(
+        !abandoned.exists(),
+        "a target dir with no activity anywhere near it must still be reclaimable, or --orphans \
+         reclaims nothing; {context}"
+    );
+}
+
+/// Enumerating zero owning checkouts means the ownership test did not run —
+/// not that every target dir on the host is an orphan. Before this was
+/// guarded, invoking the sweep from outside a checkout proposed deleting the
+/// live 300 GiB target root of the machine it was run on.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_refuses_orphan_pruning_without_an_ownership_set() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create orphan refusal fixture root");
+    let target_root = temp.path().join("cargo-target");
+    fs::create_dir_all(target_root.join("aaaaaaaaaaaaaaaa/debug/deps"))
+        .expect("create fixture deps dir");
+
+    let sweep = Command::new(root.join("scripts/sweep-cargo-target.sh"))
+        .arg(format!("--root={}", target_root.display()))
+        .arg("--orphans")
+        .arg("--dry-run")
+        // A temp dir is not inside any git repository, so `git worktree list`
+        // yields nothing — the same state as running the script from `/`.
+        .current_dir(temp.path())
+        .output()
+        .expect("run sweep-cargo-target.sh --orphans outside a checkout");
+
+    let stderr = String::from_utf8_lossy(&sweep.stderr).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-orphan-refusal",
+        format!(
+            "status={}\nstdout:\n{}\nstderr:\n{stderr}\n",
+            sweep.status,
+            String::from_utf8_lossy(&sweep.stdout)
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        sweep.status.code(),
+        Some(2),
+        "--orphans with no enumerable owning checkout must refuse rather than treat every \
+         target dir as unowned; {context}"
+    );
+    assert!(
+        stderr.contains("--orphans refused"),
+        "the refusal must say which option it refused and why; {context}"
+    );
+}
+
+/// `--root` exists so tests can aim the sweep at a fixture. It must not double
+/// as a way to aim a recursive delete at an arbitrary directory: a fixture can
+/// be named `cargo-target` just as easily as anything else, so the shape check
+/// costs nothing and removes a one-typo catastrophe.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_refuses_a_root_that_is_not_a_cargo_target_root() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create shape-check fixture root");
+    let not_a_target_root = temp.path().join("home");
+    fs::create_dir_all(not_a_target_root.join("Documents")).expect("create fixture dir");
+
+    let sweep = Command::new(root.join("scripts/sweep-cargo-target.sh"))
+        .arg(format!("--root={}", not_a_target_root.display()))
+        .arg("--dry-run")
+        .current_dir(&root)
+        .output()
+        .expect("run sweep-cargo-target.sh against a non-target root");
+
+    let stderr = String::from_utf8_lossy(&sweep.stderr).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-root-shape",
+        format!("status={}\nstderr:\n{stderr}\n", sweep.status),
+    );
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        sweep.status.code(),
+        Some(2),
+        "--root pointing outside a cargo-target root must be refused; {context}"
+    );
+    assert!(
+        stderr.contains("not a cargo-target root"),
+        "the refusal must name the reason; {context}"
+    );
+    assert!(
+        not_a_target_root.join("Documents").exists(),
+        "the refused root must be left untouched; {context}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {

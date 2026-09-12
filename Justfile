@@ -260,7 +260,28 @@ NEXTEST_BUILD_JOBS := if os_family() == "windows" { "--build-jobs 1" } else { ""
 # Full debug info (level 2) makes large test binaries several GiB larger and
 # exhausts disk on full-suite runs. Tests do not depend on DWARF debug info, so
 # default to level 0 while allowing developers to override it when debugging.
-CARGO_DEBUG_ENV := env('AH_CARGO_DEBUG_ENV', 'CARGO_PROFILE_DEV_DEBUG=0')
+#
+# CARGO_INCREMENTAL=0 is here for the same reason, and applies only to cargo
+# invocations made through these recipes — a bare `cargo build`/`cargo check`
+# in the dev shell still gets incremental compilation. A suite run is a
+# one-shot build whose incremental cache is written and then never read again,
+# so the cache is pure cost. Measured on the relocated target root when this was
+# written (2026-09-13, macOS/aarch64): `debug/incremental` held 64 GB across
+# 2937 crate directories and 3785 session directories, inside a 301 GB target
+# root. `debug/deps` is larger still at 230 GB, but those are the actual build
+# outputs; incremental is the largest category that buys nothing for the
+# workload that writes it.
+#
+# Toggling this does NOT invalidate existing artifacts — Cargo excludes
+# `-C incremental` from its fingerprints — so it costs no rebuild either way.
+# Verified rather than assumed: eight consecutive `cargo build -p
+# cargo-test-catalog` runs alternating CARGO_INCREMENTAL=0 and =1 recompiled
+# nothing in either direction.
+#
+# Both are overridden together, because AH_CARGO_DEBUG_ENV replaces the whole
+# string rather than appending to it:
+#   AH_CARGO_DEBUG_ENV='CARGO_PROFILE_DEV_DEBUG=2 CARGO_INCREMENTAL=1' just test-rust-single foo
+CARGO_DEBUG_ENV := env('AH_CARGO_DEBUG_ENV', 'CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0')
 
 CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
 RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { RUST_TEST_EXCLUDES_WINDOWS } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { RUST_TEST_EXCLUDES_LINUX }
@@ -6913,9 +6934,31 @@ bench-ah-self-host-full *args:
       --detailed-output agent-harbor-full-bench-detailed.json \
       {{args}}
 
-# Free disk space by cleaning build artifacts
+# Free disk space by cleaning build artifacts.
+# This is the nuclear option: `cargo clean` deletes THIS checkout's entire
+# target directory and costs a full rebuild. Reach for `sweep-cargo-target`
+# first — it reclaims the accumulated caches without discarding the artifacts
+# you are about to need.
 free-disk-space:
     cargo clean
+
+# Reclaim disk space in the relocated Cargo target root.
+#
+# The dev shell moves Cargo's output to
+# `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<workspace-id>`, which
+# `just clean` (git clean, inside the worktree) cannot see and `cargo clean`
+# only ever prunes one checkout's worth of. Left alone it grows until the host
+# hits ENOSPC, and ENOSPC does not present as a disk error — it presents as a
+# truncated object file or an opaque linker failure. Run this instead of
+# improvising `rm -rf`.
+#
+# Defaults are safe to run while other builds are in flight: only finalized
+# incremental sessions older than 24h are pruned. `--dry-run` reports first;
+# `--orphans` additionally removes target dirs belonging to checkouts that no
+# longer exist. See scripts/sweep-cargo-target.sh --help.
+[doc('Reclaim disk space in the relocated Cargo target root (see --help)')]
+sweep-cargo-target *args:
+    "{{root-dir}}/scripts/sweep-cargo-target.sh" {{args}}
 
 # Print per-profile cookie status for every Agent Browser Profile.
 # Cross-reference the output against docs/contributors/Browser-Profile-Baseline.md
