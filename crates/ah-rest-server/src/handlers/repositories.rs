@@ -4,9 +4,10 @@
 //! Repository-related handlers
 
 use crate::error::ServerResult;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::services::RepositoryService;
 use crate::state::AppState;
-use ah_local_db::TenantContext;
+use ah_local_db::TeamContext;
 use ah_rest_api_contract::{
     AutocompleteQuery, AutocompleteResponse, BranchInfo, RepositoryBranchesResponse,
     RepositoryFile, RepositoryFilesResponse,
@@ -28,12 +29,19 @@ use axum::{Extension, Json, extract::Path, extract::Query, extract::State};
 )]
 pub async fn get_repository_branches(
     State(state): State<AppState>,
-    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     Path(repository_id): Path<String>,
 ) -> ServerResult<Json<RepositoryBranchesResponse>> {
     let repository_service = RepositoryService::new(state.db.clone());
 
-    let branches = repository_service.get_repository_branches(&tenant_ctx, &repository_id).await?;
+    let branches = repository_service
+        .get_repository_branches(
+            &team_ctx,
+            principal.can_access_org_level_resources(),
+            &repository_id,
+        )
+        .await?;
 
     let response = RepositoryBranchesResponse {
         repository_id: repository_id.clone(),
@@ -65,12 +73,19 @@ pub async fn get_repository_branches(
 )]
 pub async fn get_repository_files(
     State(state): State<AppState>,
-    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     Path(repository_id): Path<String>,
 ) -> ServerResult<Json<RepositoryFilesResponse>> {
     let repository_service = RepositoryService::new(state.db.clone());
 
-    let files = repository_service.get_repository_files(&tenant_ctx, &repository_id).await?;
+    let files = repository_service
+        .get_repository_files(
+            &team_ctx,
+            principal.can_access_org_level_resources(),
+            &repository_id,
+        )
+        .await?;
 
     let response = RepositoryFilesResponse {
         repository_id: repository_id.clone(),
@@ -108,7 +123,8 @@ pub async fn get_repository_files(
 )]
 pub async fn autocomplete(
     State(state): State<AppState>,
-    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     Path(repository_id): Path<String>,
     Query(query): Query<AutocompleteQuery>,
 ) -> ServerResult<Json<AutocompleteResponse>> {
@@ -127,7 +143,8 @@ pub async fn autocomplete(
 
     let response = repository_service
         .autocomplete(
-            &tenant_ctx,
+            &team_ctx,
+            principal.can_access_org_level_resources(),
             &repository_id,
             query_str,
             include_files,

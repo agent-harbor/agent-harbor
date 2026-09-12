@@ -28,9 +28,9 @@ OT8_MILESTONE = ROOT / "specs" / "Public" / "Org-Team.milestones.org"
 PLATFORM = ROOT / "platform"
 
 INSTALLABLE = ".#packages.x86_64-linux.ah-migrate"
-PLATFORM_REV = "a3d408e487fafab6c25f17fa5dd0fe309d277408"
-PLATFORM_NAR = "sha256-Qc2jiw2YuUUrNJ862pkYC/WWWQH26eNbn+wOxF9SDO8="
-PLATFORM_LAST_MODIFIED = 1789081955
+PLATFORM_REV = "c8047b227676ffea298a701820c44a46f47fbd02"
+PLATFORM_NAR = "sha256-H5l7uXEbUAwzUxk+Fi/cAkQkY/CoFZ/ztO/cyoEE93k="
+PLATFORM_LAST_MODIFIED = 1789207732
 LEGACY_PLATFORM_REV = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3"
 LEGACY_PLATFORM_NAR = "sha256-cMs5n0svhlkUqsGtDAm3tE7HjgKtTetQ7bjVQ7UQK6s="
 LEGACY_PLATFORM_LAST_MODIFIED = 1784621798
@@ -635,11 +635,11 @@ def validate_source_identity_mutations() -> int:
             checkout_status="",
         )
 
-    stale_rev = "247581cffba58a6caa63d2aa75968595972a34d5"
+    stale_rev = "a3d408e487fafab6c25f17fa5dd0fe309d277408"
     stale_lock = json.loads(lock_text)
     stale_lock["nodes"]["platform"]["locked"] = {
-        "lastModified": 1788757560,
-        "narHash": "sha256-YMOYrCcMMAUB6x5xRBeBzkiY4J9lJK5oNbCA3X9cvwE=",
+        "lastModified": 1789081955,
+        "narHash": "sha256-Qc2jiw2YuUUrNJ862pkYC/WWWQH26eNbn+wOxF9SDO8=",
         "owner": "agent-harbor",
         "repo": "platform",
         "rev": stale_rev,

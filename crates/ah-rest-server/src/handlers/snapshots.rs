@@ -12,9 +12,10 @@ use crate::{
         require_agentfs_snapshot_access, tenant_id_string,
     },
     handlers::tasks::validate_workspace_path,
+    middleware::tenant::{AuthenticatedTenantPrincipal, request_can_access_team_scope},
     state::AppState,
 };
-use ah_local_db::{RepoStore, SessionStore as DbSessionStore, TenantContext};
+use ah_local_db::{RepoStore, SessionStore as DbSessionStore, TeamContext, TenantContext};
 use ah_rest_api_contract::redaction::RedactionPolicy;
 use ah_rest_api_contract::{
     CreateSnapshotRequest, DeleteSnapshotResponse, FilterQuery, ListSnapshotsQuery,
@@ -79,10 +80,23 @@ async fn list_snapshots_scoped(
 
 pub async fn create_snapshot(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    axum::Extension(team_ctx): axum::Extension<TeamContext>,
+    axum::Extension(principal): axum::Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Json(request): Json<CreateSnapshotRequest>,
 ) -> ServerResult<(StatusCode, Json<SnapshotMetadata>)> {
-    let workspace_path = resolve_snapshot_workspace(&state, &tenant_ctx, &request).await?;
+    if team_ctx.tenant() != &tenant_ctx {
+        return Err(ServerError::Internal(
+            "TenantContext and TeamContext disagree during snapshot authorization".to_string(),
+        ));
+    }
+    let workspace_path = resolve_snapshot_workspace(
+        &state,
+        &team_ctx,
+        principal.can_access_org_level_resources(),
+        &request,
+    )
+    .await?;
     if let Some(branch_id) = request.branch_id.as_deref() {
         require_agentfs_branch_reference_access(&state, &tenant_ctx, branch_id)?;
     }
@@ -195,13 +209,32 @@ pub async fn reject_snapshot_mutation(
 
 async fn resolve_snapshot_workspace(
     state: &AppState,
-    tenant_ctx: &TenantContext,
+    team_ctx: &TeamContext,
+    include_org_level: bool,
     request: &CreateSnapshotRequest,
 ) -> ServerResult<String> {
+    let tenant_ctx = team_ctx.tenant();
     let (workspace_path, raw_workspace_path) =
         if let Some(workspace_path) = request.workspace_path.clone() {
             (workspace_path, true)
         } else if let Some(session_id) = request.session_id.as_deref() {
+            let scope = state
+                .session_store
+                .session_team_scope_for_tenant(
+                    session_id,
+                    &tenant_id_string(tenant_ctx),
+                    allow_unscoped_agentfs(state),
+                )
+                .await
+                .map_err(|error| {
+                    ServerError::Internal(format!(
+                        "Failed to authorize snapshot session workspace: {error}"
+                    ))
+                })?
+                .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+            if !request_can_access_team_scope(team_ctx, include_org_level, scope.as_deref()) {
+                return Err(ServerError::SessionNotFound(session_id.to_string()));
+            }
             let Some(session) = state
                 .session_store
                 .get_session_for_tenant(
@@ -223,7 +256,8 @@ async fn resolve_snapshot_workspace(
     validate_workspace_path(&workspace_path, &state.config.execution)
         .map_err(|err| ServerError::BadRequest(format!("Invalid workspace path: {}", err)))?;
     if raw_workspace_path {
-        require_tenant_snapshot_workspace(state, tenant_ctx, &workspace_path).await?;
+        require_tenant_snapshot_workspace(state, team_ctx, include_org_level, &workspace_path)
+            .await?;
     }
     Ok(workspace_path)
 }
@@ -243,17 +277,19 @@ fn paths_match(left: &str, right: &str) -> bool {
 
 async fn tenant_owns_snapshot_workspace(
     state: &AppState,
-    tenant_ctx: &TenantContext,
+    team_ctx: &TeamContext,
+    include_org_level: bool,
     workspace_path: &str,
 ) -> ServerResult<bool> {
     if matches!(state.config.deployment_mode, DeploymentMode::SingleUser) {
         return Ok(true);
     }
 
+    let tenant_ctx = team_ctx.tenant();
     let org_id = tenant_id_string(tenant_ctx);
     let sessions = state
         .session_store
-        .list_sessions_for_tenant(
+        .list_sessions_for_team(
             &FilterQuery {
                 status: None,
                 agent: None,
@@ -263,31 +299,58 @@ async fn tenant_owns_snapshot_workspace(
                 ..FilterQuery::default()
             },
             &org_id,
+            team_ctx.team().map(|team| team.as_str()),
             false,
         )
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list tenant sessions: {e}")))?;
-    if sessions
+    for session in sessions
         .iter()
-        .any(|session| paths_match(&session.workspace.mount_path, workspace_path))
+        .filter(|session| paths_match(&session.workspace.mount_path, workspace_path))
     {
-        return Ok(true);
+        let scope = state
+            .session_store
+            .session_team_scope_for_tenant(&session.id, &org_id, false)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "Failed to authorize tenant session workspace: {error}"
+                ))
+            })?;
+        if scope.as_ref().is_some_and(|owning_team| {
+            request_can_access_team_scope(team_ctx, include_org_level, owning_team.as_deref())
+        }) {
+            return Ok(true);
+        }
     }
 
-    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx);
+    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx)
+        .with_team(team_ctx.team().cloned());
     let db_sessions = db_session_store
         .list()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list tenant session rows: {e}")))?;
-    if db_sessions
-        .iter()
-        .filter_map(|session| session.workspace_path.as_deref())
-        .any(|session_workspace_path| paths_match(session_workspace_path, workspace_path))
-    {
-        return Ok(true);
+    for session in db_sessions.iter().filter(|session| {
+        session
+            .workspace_path
+            .as_deref()
+            .is_some_and(|path| paths_match(path, workspace_path))
+    }) {
+        let scope = db_session_store.team_scope(&session.id).await.map_err(|error| {
+            ServerError::Internal(format!(
+                "Failed to authorize persisted tenant session workspace: {error}"
+            ))
+        })?;
+        if scope.as_ref().is_some_and(|owning_team| {
+            request_can_access_team_scope(team_ctx, include_org_level, owning_team.as_deref())
+        }) {
+            return Ok(true);
+        }
     }
 
-    let repo_store = RepoStore::new(state.db.pool(), tenant_ctx);
+    let repo_store = RepoStore::for_database(state.db.as_ref(), tenant_ctx)
+        .with_team(team_ctx.team().cloned())
+        .with_org_level_access(include_org_level);
     let repos = repo_store
         .list()
         .await
@@ -300,10 +363,11 @@ async fn tenant_owns_snapshot_workspace(
 
 async fn require_tenant_snapshot_workspace(
     state: &AppState,
-    tenant_ctx: &TenantContext,
+    team_ctx: &TeamContext,
+    include_org_level: bool,
     workspace_path: &str,
 ) -> ServerResult<()> {
-    if tenant_owns_snapshot_workspace(state, tenant_ctx, workspace_path).await? {
+    if tenant_owns_snapshot_workspace(state, team_ctx, include_org_level, workspace_path).await? {
         Ok(())
     } else {
         Err(ServerError::NotFound("Workspace not found".to_string()))

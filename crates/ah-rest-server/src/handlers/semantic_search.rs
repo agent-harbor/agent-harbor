@@ -13,8 +13,9 @@
 
 use crate::config::DeploymentMode;
 use crate::error::{ServerError, ServerResult};
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, request_can_access_team_scope};
 use crate::state::AppState;
-use ah_local_db::{RepoStore, SessionStore as DbSessionStore, TenantContext};
+use ah_local_db::{RepoStore, SessionStore as DbSessionStore, TeamContext};
 use ah_rest_api_contract::FilterQuery;
 use ah_semantic_index::{DocType, QueryOptions, RankedResult, SemanticIndex, SqliteSemanticIndex};
 use axum::{
@@ -93,17 +94,19 @@ fn paths_match(left: &str, right: &str) -> bool {
 
 async fn tenant_owns_workspace_path(
     state: &AppState,
-    tenant_ctx: &TenantContext,
+    team_ctx: &TeamContext,
+    include_org_level: bool,
     workspace_path: &str,
 ) -> ServerResult<bool> {
     if matches!(state.config.deployment_mode, DeploymentMode::SingleUser) {
         return Ok(true);
     }
 
+    let tenant_ctx = team_ctx.tenant();
     let org_id = tenant_ctx.org_id().as_ref();
     let sessions = state
         .session_store
-        .list_sessions_for_tenant(
+        .list_sessions_for_team(
             &FilterQuery {
                 status: None,
                 agent: None,
@@ -113,31 +116,58 @@ async fn tenant_owns_workspace_path(
                 ..FilterQuery::default()
             },
             org_id,
+            team_ctx.team().map(|team| team.as_str()),
             false,
         )
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list tenant sessions: {e}")))?;
-    if sessions
+    for session in sessions
         .iter()
-        .any(|session| paths_match(&session.workspace.mount_path, workspace_path))
+        .filter(|session| paths_match(&session.workspace.mount_path, workspace_path))
     {
-        return Ok(true);
+        let scope = state
+            .session_store
+            .session_team_scope_for_tenant(&session.id, org_id, false)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "Failed to authorize tenant session workspace: {error}"
+                ))
+            })?;
+        if scope.as_ref().is_some_and(|owning_team| {
+            request_can_access_team_scope(team_ctx, include_org_level, owning_team.as_deref())
+        }) {
+            return Ok(true);
+        }
     }
 
-    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx);
+    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx)
+        .with_team(team_ctx.team().cloned());
     let db_sessions = db_session_store
         .list()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list tenant session rows: {e}")))?;
-    if db_sessions
-        .iter()
-        .filter_map(|session| session.workspace_path.as_deref())
-        .any(|session_workspace_path| paths_match(session_workspace_path, workspace_path))
-    {
-        return Ok(true);
+    for session in db_sessions.iter().filter(|session| {
+        session
+            .workspace_path
+            .as_deref()
+            .is_some_and(|path| paths_match(path, workspace_path))
+    }) {
+        let scope = db_session_store.team_scope(&session.id).await.map_err(|error| {
+            ServerError::Internal(format!(
+                "Failed to authorize persisted tenant session workspace: {error}"
+            ))
+        })?;
+        if scope.as_ref().is_some_and(|owning_team| {
+            request_can_access_team_scope(team_ctx, include_org_level, owning_team.as_deref())
+        }) {
+            return Ok(true);
+        }
     }
 
-    let repo_store = RepoStore::new(state.db.pool(), tenant_ctx);
+    let repo_store = RepoStore::for_database(state.db.as_ref(), tenant_ctx)
+        .with_team(team_ctx.team().cloned())
+        .with_org_level_access(include_org_level);
     let repos = repo_store
         .list()
         .await
@@ -150,10 +180,11 @@ async fn tenant_owns_workspace_path(
 
 async fn require_tenant_workspace_path(
     state: &AppState,
-    tenant_ctx: &TenantContext,
+    team_ctx: &TeamContext,
+    include_org_level: bool,
     workspace_path: &str,
 ) -> ServerResult<()> {
-    if tenant_owns_workspace_path(state, tenant_ctx, workspace_path).await? {
+    if tenant_owns_workspace_path(state, team_ctx, include_org_level, workspace_path).await? {
         Ok(())
     } else {
         Err(ServerError::NotFound("Workspace not found".to_string()))
@@ -171,11 +202,18 @@ async fn require_tenant_workspace_path(
 /// Opens `{workspace_path}/.ah/semantic-index.db` and runs a hybrid search.
 /// If the index does not exist, returns an empty result set (not an error).
 pub async fn search(
-    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Json(request): Json<SemanticSearchRequest>,
 ) -> ServerResult<Json<SemanticSearchResponse>> {
-    require_tenant_workspace_path(&state, &tenant_ctx, &request.workspace_path).await?;
+    require_tenant_workspace_path(
+        &state,
+        &team_ctx,
+        principal.can_access_org_level_resources(),
+        &request.workspace_path,
+    )
+    .await?;
 
     let path = db_path(&request.workspace_path);
 
@@ -231,11 +269,18 @@ pub async fn search(
 ///
 /// GET /api/v1/semantic-search/status?workspace_path=...
 pub async fn status(
-    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Query(query): Query<SemanticSearchStatusQuery>,
 ) -> ServerResult<Json<SemanticSearchStatusResponse>> {
-    require_tenant_workspace_path(&state, &tenant_ctx, &query.workspace_path).await?;
+    require_tenant_workspace_path(
+        &state,
+        &team_ctx,
+        principal.can_access_org_level_resources(),
+        &query.workspace_path,
+    )
+    .await?;
 
     let path = db_path(&query.workspace_path);
     let exists = path.exists();
