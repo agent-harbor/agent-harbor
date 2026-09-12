@@ -2161,37 +2161,6 @@ fn session_ids_from_event_maps(
     left.keys().chain(right.keys()).cloned().collect()
 }
 
-/// Record a participant roster transition for an attributed delivery
-/// (Multi-Participant-Sessions M0). Reconstructs the current roster from the
-/// recorded stream to decide whether this is the participant's first appearance
-/// (`Joined`) or a subsequent one (`Active`), then appends the roster event so
-/// `GET /participants` reflects the sender. No-op semantics for a re-appearance
-/// keep the transition accurate across resume.
-pub(crate) async fn record_participant_roster(
-    state: &AppState,
-    session_id: &str,
-    participant: &Participant,
-) -> ServerResult<()> {
-    let events = load_session_events(state, session_id).await;
-    let roster = SessionRoster::from_events(&events);
-    let transition = match roster.get(&participant.participant_id) {
-        Some(entry) if entry.state != ParticipantState::Left => ParticipantTransition::Active,
-        _ => ParticipantTransition::Joined,
-    };
-    state
-        .session_store
-        .add_session_event(
-            session_id,
-            SessionEvent::participant(
-                participant,
-                transition,
-                chrono::Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await?;
-    Ok(())
-}
-
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
     let sql_events = state.session_store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(state, session_id);
@@ -7123,6 +7092,86 @@ pub async fn resume_session(
     Ok(())
 }
 
+fn validate_delivery_operation_id(operation_id: &str) -> ServerResult<()> {
+    if operation_id.is_empty()
+        || operation_id.len() > 128
+        || !operation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(ServerError::BadRequest(
+            "delivery operation id must contain 1-128 ASCII identifier characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn session_prompt_delivery_response(
+    session_id: String,
+    operation_id: String,
+    state: ah_local_db::SessionDeliveryState,
+    structured_prompt_unavailable: bool,
+) -> SessionPromptResponse {
+    use ah_local_db::SessionDeliveryState;
+
+    let (accepted, stop_reason) = match state {
+        SessionDeliveryState::Pending => (true, None),
+        SessionDeliveryState::Acknowledged | SessionDeliveryState::Delivered => (true, None),
+        SessionDeliveryState::Reconciled => (false, Some("delivery_reconciled".to_string())),
+        SessionDeliveryState::InFlight | SessionDeliveryState::Uncertain => {
+            (false, Some("delivery_uncertain".to_string()))
+        }
+        SessionDeliveryState::Rejected if structured_prompt_unavailable => {
+            (false, Some("structured_prompt_unavailable".to_string()))
+        }
+        SessionDeliveryState::Rejected => (false, Some("delivery_rejected".to_string())),
+        // The exact payload is durably reserved and may still be completed by
+        // the request which owns this live pre-transport claim. A stable retry
+        // must report that accepted reservation instead of returning an HTTP
+        // error while the original request can later deliver it.
+        SessionDeliveryState::Claimed => (true, None),
+    };
+
+    SessionPromptResponse {
+        session_id,
+        accepted,
+        operation_id: Some(operation_id),
+        delivery_state: Some(state.as_str().to_string()),
+        stop_reason,
+        limit_chars: None,
+        used_chars: None,
+        current_chars: None,
+        over_limit_by: None,
+        remaining_chars: None,
+    }
+}
+
+fn prompt_delivery_error_has_reportable_operation(
+    error: &ServerError,
+    state: ah_local_db::SessionDeliveryState,
+) -> bool {
+    use ah_local_db::SessionDeliveryState;
+
+    matches!(
+        state,
+        SessionDeliveryState::Acknowledged
+            | SessionDeliveryState::Delivered
+            | SessionDeliveryState::InFlight
+            | SessionDeliveryState::Uncertain
+    ) || (state == SessionDeliveryState::Rejected
+        // A losing concurrent caller can observe the winner's terminal
+        // rejection after its own immutable-payload reservation failed. The
+        // stored state belongs to the winner and must never turn that caller's
+        // payload conflict into a successful replay response.
+        && !matches!(error, ServerError::Conflict(_)))
+        || (state == SessionDeliveryState::Claimed
+            && matches!(
+                error,
+                ServerError::Conflict(detail)
+                    if detail.contains("owned by another worker")
+            ))
+}
+
 /// Inject a prompt/message into a running session.
 pub async fn prompt_session(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -7135,21 +7184,10 @@ pub async fn prompt_session(
     if message.is_empty() {
         return Err(ServerError::BadRequest("prompt cannot be empty".into()));
     }
-    let message_chars = message.chars().count();
-    if message_chars > MAX_CONTEXT_CHARS {
-        return Ok(Json(SessionPromptResponse {
-            session_id,
-            accepted: false,
-            stop_reason: Some("context_limit".into()),
-            limit_chars: Some(MAX_CONTEXT_CHARS),
-            used_chars: Some(message_chars),
-            current_chars: Some(0),
-            over_limit_by: Some(message_chars.saturating_sub(MAX_CONTEXT_CHARS)),
-            remaining_chars: Some(0),
-        }));
+    if let Some(operation_id) = payload.operation_id.as_deref() {
+        validate_delivery_operation_id(operation_id)?;
     }
-
-    let mut session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
     // Multi-Participant-Sessions M0: authorize the additive `from` sender
     // against the caller's credential. Omitting `from` attributes the delivery
@@ -7169,119 +7207,223 @@ pub async fn prompt_session(
         None => None,
     };
 
-    // Session-Lifecycle M0: a paused session is *Dormant*, not un-addressable.
-    // Liveness is authoritative state (see `specs/Public/Session-Lifecycle.md`).
-    // Rather than erroring on a paused session (the previous behavior), record
-    // the message into the session's durable history and persist the
-    // authoritative restore-state as `Resuming` so the unified-delivery path
-    // (Session-Lifecycle M1) materializes a process and consumes it. The
-    // session remains addressable while dormant.
-    if matches!(
-        session.session.status.liveness(),
-        ah_rest_api_contract::SessionLiveness::Dormant
-    ) && matches!(
-        session.session.status,
-        SessionStatus::Paused | SessionStatus::Pausing
-    ) {
-        session.session.status = SessionStatus::Resuming;
-        state.session_store.update_session(&session_id, &session).await?;
-        if let Some(participant) = participant.as_ref() {
-            record_participant_roster(&state, &session_id, participant).await?;
-        }
-        state
-            .session_store
-            .add_session_event(
-                &session_id,
-                SessionEvent::log(
-                    SessionLogLevel::Info,
-                    format!("user: {}", message),
-                    None,
-                    chrono::Utc::now().timestamp_millis() as u64,
-                ),
-            )
-            .await?;
-        return Ok(Json(SessionPromptResponse {
-            session_id,
-            accepted: true,
-            stop_reason: None,
-            limit_chars: None,
-            used_chars: None,
-            current_chars: None,
-            over_limit_by: None,
-            remaining_chars: None,
-        }));
+    // Session-Lifecycle M1/M2 is the single prompt-delivery boundary. It
+    // selects a dedicated structured live subscriber or the durable dormant
+    // resume recipe, and records history only after that route succeeds.
+    let operation_id =
+        payload.operation_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let idempotency_key = serde_json::to_string(&serde_json::json!({
+        "version": 1,
+        "prompt": &payload.prompt,
+        "from": &payload.from,
+    }))
+    .map_err(|error| ServerError::Internal(format!("serialize prompt identity: {error}")))?;
+    let delivery_store = state
+        .session_store
+        .session_delivery_store(tenant_ctx.org_id().as_str())
+        .ok_or_else(|| {
+        ServerError::NotImplemented("session delivery requires the durable inbox".to_string())
+    })?;
+    // Once a stable operation exists, its original admission decision is part
+    // of that operation. Rechecking the now-larger session context would make
+    // an exact replay lie that an already accepted/delivered request was never
+    // attempted. A mismatched replay still reaches the journal and conflicts
+    // against its immutable full-payload key below.
+    let existing_stable_operation = if payload.operation_id.is_some() {
+        delivery_store
+            .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
+            .await
+            .map_err(|error| ServerError::Internal(error.to_string()))?
+    } else {
+        None
+    };
+    if existing_stable_operation.as_ref().is_some_and(|existing| {
+        existing.message != message
+            || existing.idempotency_key != idempotency_key
+            || !existing
+                .completion
+                .retry_compatible(&ah_local_db::SessionDeliveryCompletion::Direct)
+    }) {
+        return Err(ServerError::Conflict(format!(
+            "stable operation id {operation_id} was reused with different input"
+        )));
     }
-
-    let current_context = current_context_chars(&state, &session_id, &session.session).await?;
-    if current_context + message_chars > MAX_CONTEXT_CHARS {
-        let over_by = current_context + message_chars - MAX_CONTEXT_CHARS;
-        let remaining = MAX_CONTEXT_CHARS.saturating_sub(current_context);
+    let is_stable_retry = existing_stable_operation.is_some();
+    let message_chars = message.chars().count();
+    if !is_stable_retry && message_chars > MAX_CONTEXT_CHARS {
         return Ok(Json(SessionPromptResponse {
             session_id,
             accepted: false,
+            operation_id: None,
+            delivery_state: None,
             stop_reason: Some("context_limit".into()),
             limit_chars: Some(MAX_CONTEXT_CHARS),
-            used_chars: Some(current_context + message_chars),
-            current_chars: Some(current_context),
-            over_limit_by: Some(over_by),
-            remaining_chars: Some(remaining),
+            used_chars: Some(message_chars),
+            current_chars: Some(0),
+            over_limit_by: Some(message_chars.saturating_sub(MAX_CONTEXT_CHARS)),
+            remaining_chars: Some(0),
         }));
     }
-
-    // Ensure session is marked running and event stream is primed.
-    if matches!(
-        session.session.status,
-        SessionStatus::Queued | SessionStatus::Provisioning
-    ) {
-        session.session.status = SessionStatus::Running;
-        state.session_store.update_session(&session_id, &session).await?;
-        state
-            .session_store
-            .add_session_event(
-                &session_id,
-                SessionEvent::status(
-                    SessionStatus::Running,
-                    chrono::Utc::now().timestamp_millis() as u64,
-                ),
-            )
-            .await?;
+    if !is_stable_retry {
+        let current_context = current_context_chars(&state, &session_id, &session.session).await?;
+        if current_context + message_chars > MAX_CONTEXT_CHARS {
+            let over_by = current_context + message_chars - MAX_CONTEXT_CHARS;
+            let remaining = MAX_CONTEXT_CHARS.saturating_sub(current_context);
+            return Ok(Json(SessionPromptResponse {
+                session_id,
+                accepted: false,
+                operation_id: None,
+                delivery_state: None,
+                stop_reason: Some("context_limit".into()),
+                limit_chars: Some(MAX_CONTEXT_CHARS),
+                used_chars: Some(current_context + message_chars),
+                current_chars: Some(current_context),
+                over_limit_by: Some(over_by),
+                remaining_chars: Some(remaining),
+            }));
+        }
     }
-
-    if let Some(participant) = participant.as_ref() {
-        record_participant_roster(&state, &session_id, participant).await?;
-    }
-
-    state
-        .session_store
-        .add_session_event(
-            &session_id,
-            SessionEvent::log(
-                SessionLogLevel::Info,
-                format!("user: {}", message),
-                None,
-                chrono::Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await?;
-
-    let controller = state
-        .task_controller
-        .as_ref()
-        .ok_or_else(|| ServerError::NotImplemented("live prompt delivery unavailable".into()))?;
-    controller
-        .inject_message(&session_id, message)
+    let delivery = crate::session_delivery::deliver_prompt_operation(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        crate::session_delivery::PromptDeliveryRequest {
+            session_id: &session_id,
+            liveness_status: session.session.status,
+            message,
+            deliverer: ah_rest_api_contract::SessionDeliverer::Human,
+            from: participant,
+            operation_id: operation_id.clone(),
+            idempotency_key,
+        },
+    )
+    .await;
+    let operation = delivery_store
+        .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
         .await
-        .map_err(|e| ServerError::Internal(format!("failed to deliver prompt: {e}")))?;
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
 
-    Ok(Json(SessionPromptResponse {
+    match (delivery, operation) {
+        (Ok(_), Some(operation)) => Ok(Json(session_prompt_delivery_response(
+            session_id,
+            operation_id,
+            operation.state,
+            false,
+        ))),
+        (Err(error), Some(operation))
+            if prompt_delivery_error_has_reportable_operation(&error, operation.state) =>
+        {
+            Ok(Json(session_prompt_delivery_response(
+                session_id,
+                operation_id,
+                operation.state,
+                matches!(&error, ServerError::StructuredPromptUnavailable(_)),
+            )))
+        }
+        (Err(error), Some(_)) => Err(error),
+        (Ok(_), None) => Err(ServerError::Internal(
+            "session delivery operation disappeared".to_string(),
+        )),
+        (Err(error), None) => Err(error),
+    }
+}
+
+/// Reconcile an ambiguous durable prompt operation from external evidence.
+///
+/// In hosted mode this is restricted to an authenticated, bound `task.steer`
+/// holder for the addressed session. Single-user mode treats the local user as
+/// the operator. The state decision and audit record commit atomically; a
+/// proven-delivered operation is finalized without repeating transport.
+pub async fn reconcile_session_delivery(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    State(state): State<AppState>,
+    Path((session_id, operation_id)): Path<(String, String)>,
+    Json(payload): Json<SessionDeliveryReconciliationRequest>,
+) -> ServerResult<Json<SessionDeliveryReconciliationResponse>> {
+    validate_delivery_operation_id(&operation_id)?;
+    let evidence = payload.evidence.trim();
+    if evidence.is_empty() || evidence.len() > 4_096 {
+        return Err(ServerError::BadRequest(
+            "reconciliation evidence must contain 1-4096 UTF-8 bytes".to_string(),
+        ));
+    }
+    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    let authority = crate::handlers::running_agent::request_caller_authority(
+        &state,
+        &principal,
+        &tenant_ctx,
+        &session,
+    )
+    .await;
+    if state.config.deployment_mode == DeploymentMode::MultiTenant && !authority.may_impersonate {
+        return Err(ServerError::Forbidden(
+            "delivery reconciliation requires an authenticated task.steer grant".to_string(),
+        ));
+    }
+
+    let store = state
+        .session_store
+        .session_delivery_store(tenant_ctx.org_id().as_str())
+        .ok_or_else(|| {
+            ServerError::NotImplemented(
+                "session delivery reconciliation requires the durable inbox".to_string(),
+            )
+        })?;
+    let existing = store
+        .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?
+        .ok_or_else(|| ServerError::NotFound("session delivery operation not found".to_string()))?;
+    if existing.state != ah_local_db::SessionDeliveryState::Uncertain {
+        return Err(ServerError::Conflict(format!(
+            "session delivery operation is {}, not uncertain",
+            existing.state.as_str()
+        )));
+    }
+
+    let delivered = payload.outcome == SessionDeliveryReconciliationOutcome::Delivered;
+    let actor = principal
+        .0
+        .as_ref()
+        .map(|claims| claims.sub.as_str())
+        .unwrap_or_else(|| tenant_ctx.org_id().as_str());
+    let operation = crate::session_delivery::reconcile_session_delivery_operation(
+        &state.session_store,
+        &operation_id,
+        &session_id,
+        tenant_ctx.org_id().as_str(),
+        delivered,
+        evidence,
+        actor,
+    )
+    .await
+    .map_err(|error| ServerError::Internal(error.to_string()))?;
+
+    if !delivered {
+        // The current launcher may retain process-local knowledge that this
+        // operation was accepted or ambiguous. The evidence-backed decision
+        // is now authoritative, so close that readiness lease before allowing
+        // the same stable id to be retried against a fresh materializer.
+        let revoked = if let Some(task_controller) = state.task_controller.as_ref() {
+            task_controller.revoke_structured_prompt(&session_id).await
+        } else {
+            false
+        };
+        tracing::info!(
+            session_id = %session_id,
+            operation_id = %operation_id,
+            revoked,
+            "Revoked structured-prompt lease after not-delivered reconciliation"
+        );
+    }
+
+    Ok(Json(SessionDeliveryReconciliationResponse {
         session_id,
-        accepted: true,
-        stop_reason: None,
-        limit_chars: None,
-        used_chars: None,
-        current_chars: None,
-        over_limit_by: None,
-        remaining_chars: None,
+        operation_id,
+        state: operation.state.as_str().to_string(),
+        outcome: payload.outcome,
+        finalized: operation.state == ah_local_db::SessionDeliveryState::Delivered,
     }))
 }
 
@@ -9953,6 +10095,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejected_delivery_state_does_not_mask_an_immutable_payload_conflict() {
+        let log_path = create_test_log("rejected-delivery-payload-conflict");
+        let _failure_log = FailureLog(log_path.clone());
+        let conflict = ServerError::Conflict(
+            "stable operation id was reused with different input".to_string(),
+        );
+
+        assert!(!prompt_delivery_error_has_reportable_operation(
+            &conflict,
+            ah_local_db::SessionDeliveryState::Rejected,
+        ));
+        assert!(prompt_delivery_error_has_reportable_operation(
+            &ServerError::StructuredPromptUnavailable("consumer absent".to_string()),
+            ah_local_db::SessionDeliveryState::Rejected,
+        ));
+        std::fs::write(
+            &log_path,
+            "rejected terminal state preserved delivery errors but not payload conflicts\n",
+        )
+        .expect("write successful payload-conflict test log");
     }
 
     /// The task projection's batched AHR read is isolated per recording: one

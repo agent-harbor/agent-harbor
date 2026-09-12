@@ -13,10 +13,12 @@
 //! maintenance/write authority is provisioned.
 
 use crate::{
-    AdminApiError, AdminApiState, AdminAuthConfig, PortalAuthConfig,
+    AdminApiError, AdminApiState, AdminAuthConfig, HostedApiKeyCredentialResolver,
+    PortalAuthConfig,
     audit::insert_audit_event_on,
     create_admin_router_with_auth, create_portal_router_with_auth,
     portal::{
+        auth::{resolve_api_key_credential, validate_and_stamp_api_key},
         models::{CreateSupportTicketRequest, SupportTicketCategory, SupportTicketPriority},
         support::persist_support_ticket_on_with_candidates,
     },
@@ -100,6 +102,13 @@ fn database_url(admin_url: &str, database: &str) -> String {
     url.to_string()
 }
 
+fn role_url(database_url: &str, role: &str, password: &str) -> String {
+    let mut url = url::Url::parse(database_url).expect("valid PostgreSQL database URL");
+    url.set_username(role).expect("set PostgreSQL test role");
+    url.set_password(Some(password)).expect("set PostgreSQL test password");
+    url.to_string()
+}
+
 fn shared_public_names(suffix: &str) -> PgNames {
     PgNames {
         schema: "public".to_string(),
@@ -124,6 +133,73 @@ async fn seed_org(pool: &AnyPool, org_id: &str, slug: &str) {
     .execute(pool)
     .await
     .expect("seed organization through migration identity");
+}
+
+async fn seed_exact_api_key(
+    pool: &AnyPool,
+    key_id: &str,
+    org_id: &str,
+    secret: &str,
+    expires_at: Option<&str>,
+) {
+    let key_hash = crate::api_keys::hash_api_key(secret).expect("hash exact test API key");
+    let key_prefix = crate::api_keys::extract_key_prefix(secret);
+    sqlx::query(
+        "INSERT INTO api_keys \
+         (id, org_id, description, key_prefix, key_hash, created_at, expires_at) \
+         VALUES ($1, $2::uuid, 'resolver security fixture', $3, $4, \
+                 '2026-09-11T00:00:00.000Z', $5)",
+    )
+    .bind(key_id)
+    .bind(org_id)
+    .bind(key_prefix)
+    .bind(key_hash)
+    .bind(expires_at)
+    .execute(pool)
+    .await
+    .expect("seed exact API key through migration identity");
+}
+
+async fn assert_login_backends_closed(owner: &AnyPool, login: &str, context: &str) {
+    // SQLx has already completed `Pool::close` before callers reach this
+    // helper. PostgreSQL can nevertheless need a few scheduler turns to retire
+    // the corresponding server process, especially after a failed
+    // `after_connect` hook or while the single shared test server is busy.
+    // Keep this as an exact catalog-observed zero requirement, with a bounded
+    // deadline generous enough to measure server-side retirement rather than
+    // host load.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let retained: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND usename = $1",
+        )
+        .bind(login)
+        .fetch_one(owner)
+        .await
+        .expect("count resolver PostgreSQL backends");
+        if retained == 0 {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let backends: Vec<(i32, String, String, String, String)> = sqlx::query_as(
+                "SELECT pid, state, coalesce(wait_event_type, ''), \
+                        coalesce(wait_event, ''), query \
+                 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND usename = $1 \
+                 ORDER BY pid",
+            )
+            .bind(login)
+            .fetch_all(owner)
+            .await
+            .expect("describe retained resolver PostgreSQL backends");
+            panic!(
+                "{context}: closed resolver pool retained {retained} PostgreSQL backend(s): \
+                 {backends:?}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 fn admin_request() -> axum::http::request::Builder {
@@ -219,6 +295,8 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
 
     let request_url =
         ah_platform_api::test_support::prepare_request_login(&owner, &url, &names).await;
+    let maintenance_url =
+        ah_platform_api::test_support::prepare_maintenance_login(&owner, &url, &names).await;
     let signer = ah_platform_api::test_support::org_context_signer_for_names(&names);
     let request_db = Database::connect_existing_postgres(&request_url, &PoolConfig::default())
         .await
@@ -247,20 +325,183 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
         "session_user and current_user are the non-owner, non-superuser, non-bypass, non-createrole request role",
     );
 
+    // The narrow resolver must reject every tempting privilege/cross-plane
+    // substitute before its pool can be retained. Error text is checked against
+    // sentinel passwords so constructor diagnostics cannot disclose DSNs.
+    for (label, candidate_url) in [
+        ("migration", url.clone()),
+        ("request/reused", request_url.clone()),
+    ] {
+        let error = HostedApiKeyCredentialResolver::connect(&candidate_url, names.clone())
+            .await
+            .expect_err(&format!(
+                "{label} principal must not become resolver authority"
+            ));
+        assert!(
+            matches!(error, AdminApiError::Configuration(_)),
+            "{label} resolver rejection was not a configuration error"
+        );
+    }
+
+    let directly_loginable_maintenance_password = "resolver-maintenance-password-SENTINEL";
+    sqlx::raw_sql(&format!(
+        "ALTER ROLE {} LOGIN PASSWORD '{directly_loginable_maintenance_password}'",
+        names.maintenance
+    ))
+    .execute(&owner)
+    .await
+    .expect("make maintenance role directly loginable for negative proof");
+    for (label, candidate_url) in [
+        (
+            "JIT login with a drifted LOGIN maintenance target",
+            maintenance_url.clone(),
+        ),
+        (
+            "direct maintenance login",
+            role_url(
+                &url,
+                &names.maintenance,
+                directly_loginable_maintenance_password,
+            ),
+        ),
+    ] {
+        let error = HostedApiKeyCredentialResolver::connect(&candidate_url, names.clone())
+            .await
+            .expect_err(&format!("{label} must not become resolver authority"));
+        assert!(
+            matches!(&error, AdminApiError::Configuration(message)
+                if message.contains("distinct safe JIT LOGIN")
+                    && message.contains("NOLOGIN maintenance role")),
+            "wrong {label} resolver rejection: {error}"
+        );
+        assert!(
+            !error.to_string().contains(directly_loginable_maintenance_password),
+            "{label} resolver rejection leaked its credential sentinel"
+        );
+    }
+    sqlx::raw_sql(&format!("ALTER ROLE {} NOLOGIN", names.maintenance))
+        .execute(&owner)
+        .await
+        .expect("restore exact maintenance NOLOGIN posture after negative proof");
+    assert_login_backends_closed(
+        &owner,
+        &ah_platform_api::test_support::maintenance_login_name(&names),
+        "drifted maintenance-role rejection through JIT login",
+    )
+    .await;
+    assert_login_backends_closed(
+        &owner,
+        &names.maintenance,
+        "direct maintenance-login rejection",
+    )
+    .await;
+
+    let owner_password = "resolver-owner-password-SENTINEL";
+    sqlx::raw_sql(&format!(
+        "ALTER ROLE {} LOGIN PASSWORD '{owner_password}'",
+        names.owner
+    ))
+    .execute(&owner)
+    .await
+    .expect("make isolated owner directly connectable for negative proof");
+    let owner_error = HostedApiKeyCredentialResolver::connect(
+        &role_url(&url, &names.owner, owner_password),
+        names.clone(),
+    )
+    .await
+    .expect_err("table owner must not become resolver authority");
+    assert!(!owner_error.to_string().contains(owner_password));
+    sqlx::raw_sql(&format!("ALTER ROLE {} NOLOGIN", names.owner))
+        .execute(&owner)
+        .await
+        .expect("restore prepared owner NOLOGIN posture after negative proof");
+
+    let worker_password = "resolver-worker-password-SENTINEL";
+    sqlx::raw_sql(&format!(
+        "ALTER ROLE {} LOGIN PASSWORD '{worker_password}'",
+        names.worker
+    ))
+    .execute(&owner)
+    .await
+    .expect("make isolated worker directly connectable for negative proof");
+    let worker_error = HostedApiKeyCredentialResolver::connect(
+        &role_url(&url, &names.worker, worker_password),
+        names.clone(),
+    )
+    .await
+    .expect_err("worker must not become resolver authority");
+    assert!(!worker_error.to_string().contains(worker_password));
+
+    let unsafe_login = format!("{}_unsafe", names.maintenance);
+    let unsafe_password = "resolver-unsafe-password-SENTINEL";
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {unsafe_login} LOGIN CREATEROLE NOSUPERUSER NOBYPASSRLS \
+         PASSWORD '{unsafe_password}'; GRANT {} TO {unsafe_login}",
+        names.maintenance
+    ))
+    .execute(&owner)
+    .await
+    .expect("create unsafe maintenance-capable login");
+    let unsafe_error = HostedApiKeyCredentialResolver::connect(
+        &role_url(&url, &unsafe_login, unsafe_password),
+        names.clone(),
+    )
+    .await
+    .expect_err("CREATEROLE login must not become resolver authority");
+    assert!(unsafe_error.to_string().contains("CREATEROLE"));
+    assert!(!unsafe_error.to_string().contains(unsafe_password));
+
+    let cross_plane_login = format!("{}_cross_plane", names.maintenance);
+    let cross_plane_password = "resolver-cross-plane-password-SENTINEL";
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {cross_plane_login} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE \
+         PASSWORD '{cross_plane_password}'; \
+         GRANT {} TO {cross_plane_login}; \
+         GRANT {} TO {cross_plane_login}",
+        names.maintenance, names.worker
+    ))
+    .execute(&owner)
+    .await
+    .expect("create cross-plane maintenance-capable login");
+    let cross_plane_error = HostedApiKeyCredentialResolver::connect(
+        &role_url(&url, &cross_plane_login, cross_plane_password),
+        names.clone(),
+    )
+    .await
+    .expect_err("worker-reachable login must not become resolver authority");
+    assert!(cross_plane_error.to_string().contains(&names.worker));
+    assert!(!cross_plane_error.to_string().contains(cross_plane_password));
+    // A failed `after_connect` role switch can report its client-side error just
+    // before PostgreSQL retires that rejected backend. Synchronize against the
+    // exact server catalog for every rejected login instead of accepting a
+    // fixed delay or making this cleanup assertion timing-dependent.
+    for (login, context) in [
+        (&names.owner, "owner resolver rejection"),
+        (&names.worker, "worker resolver rejection"),
+        (&unsafe_login, "privileged resolver rejection"),
+        (&cross_plane_login, "cross-plane resolver rejection"),
+    ] {
+        assert_login_backends_closed(&owner, login, context).await;
+    }
+    log.record(
+        "resolver construction required a distinct safe JIT LOGIN over the exact NOLOGIN maintenance role and rejected migrator, owner, request/reused, direct-maintenance, worker, privileged, and cross-plane-reachable identities without leaking credential sentinels",
+    );
+
     let local = Database::open_in_memory().await.expect("open local compatibility database");
+    let local_probe = local.clone();
     assert!(matches!(
         AdminApiState::for_database(local, signer.clone(), names.clone()).await,
         Err(AdminApiError::Configuration(_))
     ));
+    assert!(local_probe.pool().is_closed());
     log.record("the production constructor refuses SQLite; local mode remains explicit");
 
     let privileged_db = Database::connect_existing_postgres(&url, &PoolConfig::default())
         .await
         .expect("connect a migration-capable identity for constructor rejection");
+    let privileged_probe = privileged_db.clone();
     let privileged_error =
-        match AdminApiState::for_database(privileged_db.clone(), signer.clone(), names.clone())
-            .await
-        {
+        match AdminApiState::for_database(privileged_db, signer.clone(), names.clone()).await {
             Ok(_) => panic!("production state accepted a migration-capable PostgreSQL identity"),
             Err(error) => error,
         };
@@ -269,28 +510,46 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
             if message.contains("expected") && message.contains(&names.request)),
         "wrong constructor rejection: {privileged_error}"
     );
-    privileged_db.pool().close().await;
+    assert!(privileged_probe.pool().is_closed());
 
     sqlx::query("ALTER TABLE audit_events DISABLE ROW LEVEL SECURITY")
         .execute(&owner)
         .await
         .expect("disable one hosted policy for negative startup proof");
-    let catalog_error = match AdminApiState::for_database(
-        request_db.clone(),
-        signer.clone(),
-        names.clone(),
-    )
-    .await
-    {
-        Ok(_) => panic!("production state accepted a catalog with audit RLS disabled"),
-        Err(error) => error,
-    };
+    let catalog_reject_db =
+        Database::connect_existing_postgres(&request_url, &PoolConfig::default())
+            .await
+            .expect("connect isolated request pool for catalog rejection");
+    let catalog_reject_probe = catalog_reject_db.clone();
+    let catalog_error =
+        match AdminApiState::for_database(catalog_reject_db, signer.clone(), names.clone()).await {
+            Ok(_) => panic!("production state accepted a catalog with audit RLS disabled"),
+            Err(error) => error,
+        };
     assert!(
         matches!(&catalog_error, AdminApiError::Configuration(message)
             if message.contains("audit_events")
                 && message.contains("ROW LEVEL SECURITY")),
         "wrong catalog rejection: {catalog_error}"
     );
+    assert!(catalog_reject_probe.pool().is_closed());
+
+    let resolver_catalog_error =
+        HostedApiKeyCredentialResolver::connect(&maintenance_url, names.clone())
+            .await
+            .expect_err("resolver accepted a catalog with audit RLS disabled");
+    assert!(
+        matches!(&resolver_catalog_error, AdminApiError::Configuration(message)
+            if message.contains("audit_events")
+                && message.contains("ROW LEVEL SECURITY")),
+        "wrong resolver catalog rejection: {resolver_catalog_error}"
+    );
+    assert_login_backends_closed(
+        &owner,
+        &ah_platform_api::test_support::maintenance_login_name(&names),
+        "rejected resolver constructor",
+    )
+    .await;
     sqlx::query("ALTER TABLE audit_events ENABLE ROW LEVEL SECURITY")
         .execute(&owner)
         .await
@@ -300,8 +559,12 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
         .expect("construct wrong signer")
         .with_security_schema(&names.sec_schema)
         .expect("configure correct security schema for wrong signer");
+    let wrong_signer_db = Database::connect_existing_postgres(&request_url, &PoolConfig::default())
+        .await
+        .expect("connect isolated request pool for signer rejection");
+    let wrong_signer_probe = wrong_signer_db.clone();
     let wrong_signer_error =
-        match AdminApiState::for_database(request_db.clone(), wrong_signer, names.clone()).await {
+        match AdminApiState::for_database(wrong_signer_db, wrong_signer, names.clone()).await {
             Ok(_) => panic!("production state accepted the wrong organization-context signer"),
             Err(error) => error,
         };
@@ -310,6 +573,82 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
             if message.contains("does not match the prepared database verifier")),
         "wrong signer rejection: {wrong_signer_error}"
     );
+    assert!(wrong_signer_probe.pool().is_closed());
+
+    // PgNames equality is necessary but not sufficient: independently prepared
+    // databases can carry the same schema/role names. Prove the attachment
+    // boundary rejects a resolver whose database-local catalog identity differs.
+    let other_database_name = format!("ahadmin_resolver_other_{suffix}");
+    let other_url = database_url(&admin_url, &other_database_name);
+    sqlx::raw_sql(&format!("CREATE DATABASE {other_database_name}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("create independently prepared resolver database");
+    run_migration(MigrationConfig {
+        migration_database_url: other_url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare a second catalog with the same role and schema names");
+    let other_owner = AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&other_url)
+        .await
+        .expect("connect second catalog migration identity");
+    // PostgreSQL roles are cluster-global. Reuse the already prepared safe JIT
+    // login while selecting this independently migrated database; preparing it
+    // again would only attempt to recreate the same LOGIN, not strengthen the
+    // cross-database proof.
+    let other_maintenance_url = database_url(&maintenance_url, &other_database_name);
+    let doomed_request_db =
+        Database::connect_existing_postgres(&request_url, &PoolConfig::default())
+            .await
+            .expect("connect request pool for failed resolver attachment");
+    let doomed_state =
+        AdminApiState::for_database(doomed_request_db.clone(), signer.clone(), names.clone())
+            .await
+            .expect("construct request state for failed resolver attachment");
+    let doomed_resolver =
+        HostedApiKeyCredentialResolver::connect(&other_maintenance_url, names.clone())
+            .await
+            .expect("construct resolver from independently prepared database");
+    let doomed_resolver_probe = doomed_resolver.clone();
+    let attach_error =
+        match doomed_state.with_api_key_credential_resolver(doomed_resolver, &names).await {
+            Ok(_) => panic!("resolver from another database identity was attached"),
+            Err(error) => error,
+        };
+    assert!(attach_error.to_string().contains("database identity"));
+    assert!(
+        doomed_request_db.pool().is_closed(),
+        "failed attachment did not close its consumed request pool"
+    );
+    assert!(
+        doomed_resolver_probe.is_closed(),
+        "failed attachment did not close its consumed resolver pool"
+    );
+    assert_login_backends_closed(
+        &other_owner,
+        &ah_platform_api::test_support::maintenance_login_name(&names),
+        "failed resolver attachment",
+    )
+    .await;
+    other_owner.close().await;
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(&other_database_name)
+    .execute(&cluster_admin)
+    .await
+    .expect("terminate independently prepared resolver database sessions");
+    sqlx::raw_sql(&format!("DROP DATABASE {other_database_name}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("drop independently prepared resolver database");
 
     let state = Arc::new(
         AdminApiState::for_database(request_db.clone(), signer.clone(), names.clone())
@@ -563,6 +902,7 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     .await;
     assert!(portal_key["key"].as_str().is_some_and(|key| key.starts_with("ah_")));
     let portal_key_id = portal_key["id"].as_str().expect("portal key id").to_string();
+    let portal_key_secret = portal_key["key"].as_str().expect("portal key secret").to_string();
     let own_keys = json_success(
         &app,
         portal_request(SESSION_A)
@@ -884,8 +1224,336 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
             .as_str()
             .is_some_and(|message| message.contains("pre-org credential resolver"))
     );
-    log.record("global admin and pre-org API-key authority gaps fail closed with HTTP 503");
+    for malformed in ["ah_not-hex".to_string(), format!("ah_{}", "a".repeat(63))] {
+        let (status, _) = response(
+            &app,
+            portal_request(&malformed)
+                .method("GET")
+                .uri("/portal/tenant")
+                .body(Body::empty())
+                .expect("malformed hosted API-key request"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "malformed API-key shape reached the unavailable resolver"
+        );
+    }
+    log.record("missing hosted pre-org API-key authority fails closed with HTTP 503");
 
+    let prefix_collision_a = format!("ah_{}{}", "a".repeat(8), "1".repeat(56));
+    let prefix_collision_b = format!("ah_{}{}", "a".repeat(8), "2".repeat(56));
+    let wrong_same_prefix = format!("ah_{}{}", "a".repeat(8), "3".repeat(56));
+    let cross_a_id = uuid::Uuid::new_v4().to_string();
+    let cross_b_id = uuid::Uuid::new_v4().to_string();
+    let expired_id = uuid::Uuid::new_v4().to_string();
+    let expired_secret = format!("ah_{}", "e".repeat(64));
+    let future_id = uuid::Uuid::new_v4().to_string();
+    let future_secret = format!("ah_{}", "f".repeat(64));
+    let rotate_id = uuid::Uuid::new_v4().to_string();
+    let rotate_secret = format!("ah_{}", "4".repeat(64));
+    let rotated_secret = format!("ah_{}", "5".repeat(64));
+    let revoke_race_id = uuid::Uuid::new_v4().to_string();
+    let revoke_race_secret = format!("ah_{}", "6".repeat(64));
+    let ambiguous_secret = format!("ah_{}", "7".repeat(64));
+    let ambiguous_a_id = uuid::Uuid::new_v4().to_string();
+    let ambiguous_b_id = uuid::Uuid::new_v4().to_string();
+    let revoked_ambiguous_secret = format!("ah_{}", "8".repeat(64));
+    let revoked_ambiguous_active_id = uuid::Uuid::new_v4().to_string();
+    let revoked_ambiguous_old_id = uuid::Uuid::new_v4().to_string();
+    seed_exact_api_key(&owner, &cross_a_id, &org_a, &prefix_collision_a, None).await;
+    seed_exact_api_key(&owner, &cross_b_id, &org_b, &prefix_collision_b, None).await;
+    seed_exact_api_key(
+        &owner,
+        &expired_id,
+        &org_a,
+        &expired_secret,
+        Some("2000-01-01T00:00:00.000Z"),
+    )
+    .await;
+    seed_exact_api_key(
+        &owner,
+        &future_id,
+        &org_a,
+        &future_secret,
+        Some("2099-01-01T00:00:00.000Z"),
+    )
+    .await;
+    seed_exact_api_key(&owner, &rotate_id, &org_a, &rotate_secret, None).await;
+    seed_exact_api_key(&owner, &revoke_race_id, &org_a, &revoke_race_secret, None).await;
+    seed_exact_api_key(&owner, &ambiguous_a_id, &org_a, &ambiguous_secret, None).await;
+    seed_exact_api_key(&owner, &ambiguous_b_id, &org_b, &ambiguous_secret, None).await;
+    seed_exact_api_key(
+        &owner,
+        &revoked_ambiguous_active_id,
+        &org_a,
+        &revoked_ambiguous_secret,
+        None,
+    )
+    .await;
+    seed_exact_api_key(
+        &owner,
+        &revoked_ambiguous_old_id,
+        &org_b,
+        &revoked_ambiguous_secret,
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE id = $1")
+        .bind(&revoked_ambiguous_old_id)
+        .execute(&owner)
+        .await
+        .expect("revoke one of two exact same-prefix matches");
+
+    let resolver = HostedApiKeyCredentialResolver::connect(&maintenance_url, names.clone())
+        .await
+        .expect("validate exact maintenance resolver principal and prepared catalog");
+    assert_eq!(
+        resolver.session_user(),
+        ah_platform_api::test_support::maintenance_login_name(&names)
+    );
+    assert_eq!(resolver.current_role(), names.maintenance);
+    let resolver_pool_probe = resolver.clone();
+    let resolver_debug = format!("{resolver:?}");
+    assert!(resolver_debug.contains("pre-org-api-key-select-only"));
+    assert!(!resolver_debug.contains("postgres://"));
+    assert!(!resolver_debug.contains("password"));
+    let resolver_state = Arc::new(
+        AdminApiState::for_database(request_db.clone(), signer.clone(), names.clone())
+            .await
+            .expect("revalidate restricted request state for resolver")
+            .with_api_key_credential_resolver(resolver, &names)
+            .await
+            .expect("bind distinct typed resolver to request state"),
+    );
+
+    // Record the PostgreSQL identities and verified organization context of the
+    // actual last_used_at write. The trigger is SECURITY DEFINER only so it can
+    // append to the owner-only probe table; session_user remains the direct
+    // request login, while current_org_id authenticates the signed GUC pair.
+    sqlx::raw_sql(&format!(
+        "CREATE TABLE api_key_stamp_probe ( \
+             key_id text NOT NULL, session_name text NOT NULL, resolved_org text \
+         ); \
+         CREATE FUNCTION record_api_key_stamp() RETURNS trigger \
+         LANGUAGE plpgsql SECURITY DEFINER \
+         SET search_path = pg_catalog, public, {security_schema} \
+         AS $probe$ \
+         BEGIN \
+             IF NEW.last_used_at IS DISTINCT FROM OLD.last_used_at THEN \
+                 INSERT INTO public.api_key_stamp_probe \
+                     (key_id, session_name, resolved_org) \
+                 VALUES (NEW.id, session_user::text, {security_schema}.current_org_id()); \
+             END IF; \
+             RETURN NEW; \
+         END \
+         $probe$; \
+         CREATE TRIGGER api_key_stamp_probe_trigger \
+         AFTER UPDATE ON api_keys FOR EACH ROW EXECUTE FUNCTION record_api_key_stamp()",
+        security_schema = names.sec_schema,
+    ))
+    .execute(&owner)
+    .await
+    .expect("install request-role stamp identity probe");
+
+    let resolver_auth = PortalAuthConfig::api_keys_only();
+    let resolver_app = create_admin_router_with_auth(
+        resolver_state.clone(),
+        AdminAuthConfig::new([ADMIN_TOKEN]).expect("resolver admin auth config"),
+    )
+    .merge(create_portal_router_with_auth(
+        resolver_state.clone(),
+        resolver_auth,
+    ));
+
+    let key_a_tenant = json_success(
+        &resolver_app,
+        portal_request(&key_a)
+            .method("GET")
+            .uri("/portal/tenant")
+            .body(Body::empty())
+            .expect("valid hosted API-key request"),
+    )
+    .await;
+    assert_eq!(key_a_tenant["id"], org_a);
+    let stamp =
+        sqlx::query("SELECT session_name, resolved_org FROM api_key_stamp_probe WHERE key_id = $1")
+            .bind(&key_a_id)
+            .fetch_one(&owner)
+            .await
+            .expect("read signed request-role stamp probe");
+    assert_eq!(stamp.get::<String, _>("session_name"), names.request);
+    assert_eq!(stamp.get::<String, _>("resolved_org"), org_a);
+
+    let cross_b_tenant = json_success(
+        &resolver_app,
+        portal_request(&prefix_collision_b)
+            .method("GET")
+            .uri("/portal/tenant")
+            .body(Body::empty())
+            .expect("same-prefix org B API-key request"),
+    )
+    .await;
+    assert_eq!(cross_b_tenant["id"], org_b);
+    let cross_a_stamped: bool =
+        sqlx::query_scalar("SELECT last_used_at IS NOT NULL FROM api_keys WHERE id = $1")
+            .bind(&cross_a_id)
+            .fetch_one(&owner)
+            .await
+            .expect("inspect same-prefix org A decoy");
+    assert!(
+        !cross_a_stamped,
+        "prefix-only trust stamped the other org's key"
+    );
+
+    let future_tenant = json_success(
+        &resolver_app,
+        portal_request(&future_secret)
+            .method("GET")
+            .uri("/portal/tenant")
+            .body(Body::empty())
+            .expect("future-expiring hosted API-key request"),
+    )
+    .await;
+    assert_eq!(future_tenant["id"], org_a);
+
+    for rejected in [
+        &wrong_same_prefix,
+        &portal_key_secret,
+        &expired_secret,
+        &ambiguous_secret,
+        &revoked_ambiguous_secret,
+    ] {
+        let (status, _) = response(
+            &resolver_app,
+            portal_request(rejected)
+                .method("GET")
+                .uri("/portal/tenant")
+                .body(Body::empty())
+                .expect("invalid hosted API-key request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    sqlx::query("UPDATE orgs SET status = 'suspended' WHERE id = $1::uuid")
+        .bind(&org_b)
+        .execute(&owner)
+        .await
+        .expect("suspend credential-derived org");
+    let (suspended_status, _) = response(
+        &resolver_app,
+        portal_request(&prefix_collision_b)
+            .method("GET")
+            .uri("/portal/tenant")
+            .body(Body::empty())
+            .expect("suspended-org API-key request"),
+    )
+    .await;
+    assert_eq!(suspended_status, StatusCode::UNAUTHORIZED);
+    sqlx::query("UPDATE orgs SET status = 'active' WHERE id = $1::uuid")
+        .bind(&org_b)
+        .execute(&owner)
+        .await
+        .expect("restore org after auth rejection proof");
+
+    // Deterministically cross the maintenance-read/Argon boundary, then mutate
+    // lifecycle state before the signed transaction. Both rotations and
+    // revocations must be observed by the exact re-read, with no stamp.
+    let rotated_candidate = resolve_api_key_credential(&resolver_state, &rotate_secret)
+        .await
+        .expect("resolve rotate-race credential")
+        .expect("Argon authenticates rotate-race credential");
+    let rotated_hash = crate::api_keys::hash_api_key(&rotated_secret).expect("hash rotation");
+    sqlx::query("UPDATE api_keys SET key_hash = $1 WHERE id = $2")
+        .bind(rotated_hash)
+        .bind(&rotate_id)
+        .execute(&owner)
+        .await
+        .expect("rotate key after maintenance lookup");
+    assert!(
+        !validate_and_stamp_api_key(&resolver_state, &rotated_candidate)
+            .await
+            .expect("signed rotate-race revalidation"),
+        "stale verified hash survived a deterministic rotation race"
+    );
+
+    let revoked_candidate = resolve_api_key_credential(&resolver_state, &revoke_race_secret)
+        .await
+        .expect("resolve revoke-race credential")
+        .expect("Argon authenticates revoke-race credential");
+    sqlx::query("UPDATE api_keys SET revoked_at = '2026-09-11T00:00:00.000Z' WHERE id = $1")
+        .bind(&revoke_race_id)
+        .execute(&owner)
+        .await
+        .expect("revoke key after maintenance lookup");
+    assert!(
+        !validate_and_stamp_api_key(&resolver_state, &revoked_candidate)
+            .await
+            .expect("signed revoke-race revalidation"),
+        "stale verified key survived a deterministic revocation race"
+    );
+    let raced_stamps: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM api_key_stamp_probe WHERE key_id IN ($1, $2)")
+            .bind(&rotate_id)
+            .bind(&revoke_race_id)
+            .fetch_one(&owner)
+            .await
+            .expect("count rejected race stamps");
+    assert_eq!(raced_stamps, 0);
+
+    // Possessing the resolver must not make any broad admin route available.
+    for request in [
+        admin_request()
+            .method("GET")
+            .uri("/admin/tenants?limit=20")
+            .body(Body::empty())
+            .expect("resolver global tenant-list request"),
+        admin_request()
+            .method("POST")
+            .uri("/admin/tenants")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "name": "Resolver forbidden org", "slug": "resolver-forbidden" })
+                    .to_string(),
+            ))
+            .expect("resolver global tenant-create request"),
+        admin_request()
+            .method("GET")
+            .uri("/admin/audit-logs?limit=100&offset=0")
+            .body(Body::empty())
+            .expect("resolver global audit request"),
+    ] {
+        let body = json_error(&resolver_app, request, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(body["error"], "operation_unavailable");
+    }
+    let resolver_forbidden_orgs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM orgs WHERE slug = 'resolver-forbidden'")
+            .fetch_one(&owner)
+            .await
+            .expect("verify resolver did not enable global writes");
+    assert_eq!(resolver_forbidden_orgs, 0);
+    log.record(
+        "validated resolver authenticated only full Argon matches, derived the correct org across a prefix collision, rejected wrong/revoked/expired/suspended/raced credentials, stamped under signed request identity, and did not enable global handlers",
+    );
+
+    drop(resolver_app);
+    resolver_state.close().await;
+    assert!(
+        request_db.pool().is_closed(),
+        "explicit state close did not close its request pool"
+    );
+    assert!(
+        resolver_pool_probe.is_closed(),
+        "explicit state close did not close its resolver pool"
+    );
+    assert_login_backends_closed(
+        &owner,
+        &ah_platform_api::test_support::maintenance_login_name(&names),
+        "explicit resolver state close",
+    )
+    .await;
+    drop(resolver_state);
     drop(app);
     drop(state);
     request_db.pool().close().await;
@@ -903,8 +1571,14 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
         .await
         .expect("drop isolated request-role database");
     sqlx::raw_sql(&format!(
-        "DROP ROLE IF EXISTS {}, {}, {}, {}",
-        names.request, names.worker, names.maintenance, names.owner
+        "DROP ROLE IF EXISTS {}, {}, {}, {}, {}, {}, {}",
+        unsafe_login,
+        cross_plane_login,
+        ah_platform_api::test_support::maintenance_login_name(&names),
+        names.request,
+        names.worker,
+        names.maintenance,
+        names.owner
     ))
     .execute(&cluster_admin)
     .await

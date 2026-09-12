@@ -76,16 +76,17 @@ use ah_domain_types::scheduled_task::{
 use ah_executor_control_proto::{AgentExitPayload, PullRpcRequest, PullRpcResponse};
 use ah_local_db::{
     CommandStore, DEFAULT_CELL_ID, Database, EnqueueCommand, ExecutorGatewayStore,
-    HostedExecutorAssignmentStore, IssuedSvidRow, IssuedSvidStore, PoolConfig, ScheduledTasksStore,
-    ServerNodeStore, TenantContext, TenantId, WakeupKind, shard_id_for,
+    HostedExecutorAssignmentStore, IssuedSvidRow, IssuedSvidStore, NewSessionDelivery, PoolConfig,
+    ScheduledTasksStore, ServerNodeStore, SessionDeliveryClaim, SessionDeliveryCompletion,
+    SessionDeliveryEvent, SessionDeliveryState, SessionDeliveryStore, TenantContext, TenantId,
+    WakeupKind, shard_id_for,
 };
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::front_door::{
     DEFAULT_CANONICAL_ORIGIN, FrontDoorConfig, derive_signing_key, front_door_layer,
 };
 use ah_platform_api::hosted_boot::{
-    HostedMigrationParams, PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
-    migrate_hosted_database,
+    PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
 };
 use ah_platform_api::hosted_cell::HostedCell;
 use ah_platform_api::schema::{
@@ -506,10 +507,12 @@ fn shared_public_names() -> PgNames {
 /// sequence grant, and default-ACL revocation; this helper must not repair or
 /// broaden that catalog contract.
 async fn prepare_product_worker_login(admin: &AnyPool, url: &str, names: &PgNames) -> String {
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
     sqlx::raw_sql(&format!(
         "ALTER ROLE {worker} LOGIN PASSWORD '{password}'; \
          ALTER ROLE {worker} SET search_path = {schema}, public;",
-        worker = names.worker,
+        worker = delivery_worker,
         password = TEST_WORKER_PASSWORD,
         schema = names.schema,
     ))
@@ -517,7 +520,7 @@ async fn prepare_product_worker_login(admin: &AnyPool, url: &str, names: &PgName
     .await
     .expect("make the exact worker role a direct restricted login");
 
-    url_with_login(url, &names.worker, TEST_WORKER_PASSWORD)
+    url_with_login(url, &delivery_worker, TEST_WORKER_PASSWORD)
 }
 
 /// Assert the platform migration interpreted the authentic product catalog via
@@ -525,7 +528,7 @@ async fn prepare_product_worker_login(admin: &AnyPool, url: &str, names: &PgName
 /// every registered relation must actually exist in the current product
 /// schema, rather than being an optional platform-only fixture.
 async fn assert_exact_product_rls_registry(admin: &AnyPool, names: &PgNames) {
-    assert_eq!(OPTIONAL_TENANT_SCOPED_TABLES.len(), 21);
+    assert_eq!(OPTIONAL_TENANT_SCOPED_TABLES.len(), 22);
     assert_eq!(OPTIONAL_WORKER_CROSS_ORG_RLS_TABLES.len(), 19);
     assert_eq!(OPTIONAL_WORKER_DIRECT_TABLES.len(), 3);
 
@@ -726,12 +729,14 @@ fn distinct_worker_config(
 }
 
 async fn restricted_backend_count(admin: &AnyPool, names: &PgNames, operation: &str) -> i64 {
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
     sqlx::query_scalar::<sqlx::Any, i64>(
         "SELECT COUNT(*) FROM pg_stat_activity \
          WHERE datname = current_database() AND usename IN ($1, $2, $3)",
     )
     .bind(&names.request)
-    .bind(&names.worker)
+    .bind(delivery_worker)
     .bind(test_support::maintenance_login_name(names))
     .fetch_one(admin)
     .await
@@ -802,7 +807,10 @@ async fn drop_test_database(admin_url: &str, dbname: &str) {
 async fn drop_test_roles(admin_url: &str, names: &PgNames) {
     let admin = admin_pool(admin_url).await;
     let maintenance_login = test_support::maintenance_login_name(names);
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
     for role in [
+        &delivery_worker,
         &maintenance_login,
         &names.request,
         &names.worker,
@@ -1288,13 +1296,15 @@ fn test_sso_kek() -> (Vec<u8>, String) {
 /// layer EXACTLY as `Server::build_app`'s real-hosted branch does, returning the
 /// served app + the cell (for the RLS-alone probe + state assertions).
 async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
-    migrate_hosted_database(HostedMigrationParams {
-        migration_url: url.to_string(),
-        org_context_hmac_key: test_support::TEST_ORG_CONTEXT_KEY.to_vec(),
-        names: Some(names.clone()),
+    run_migration(MigrationConfig {
+        migration_database_url: url.to_string(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
     })
     .await
-    .expect("platform migration-only preparation must succeed");
+    .expect("product/platform one-shot preparation must succeed");
 
     // Provision the request-role login, then boot the full production shape with a
     // dedicated request-role serving pool + the maintenance pool.
@@ -1370,6 +1380,7 @@ fn due_worker_task(
 // those remain a separate catalog and authority milestone.
 #[tokio::test(flavor = "multi_thread")]
 async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
+    let mut log = TestLog::new("background-worker-delivery-recovery");
     let admin_url = postgres_url().expect(
         "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
          test-hosted-serving-split-pg`; refusing a vacuous pass",
@@ -1518,6 +1529,244 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     .await
     .expect("authoritative migration repairs missing exact direct grant");
 
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let drift_role = format!("delivery_drift_{}", uniq());
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {drift_role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE \
+           INHERIT NOREPLICATION NOBYPASSRLS; \
+         GRANT {drift_role} TO {delivery_worker}"
+    ))
+    .execute(&admin)
+    .await
+    .expect("inject delivery worker membership drift");
+    let role_drift_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted delivery worker membership drift"),
+        Err(error) => error,
+    };
+    assert!(
+        role_drift_error.to_string().contains("unsafe attributes or memberships"),
+        "delivery role drift failure was not explicit: {role_drift_error:#}"
+    );
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs delivery worker membership drift");
+
+    sqlx::raw_sql(&format!(
+        "GRANT SELECT ON TABLE public.session_delivery_operations, \
+           public.feedback_requests TO {drift_role}"
+    ))
+    .execute(&admin)
+    .await
+    .expect("inject unexpected durable-delivery ACLs");
+    let acl_drift_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted unexpected delivery ACLs"),
+        Err(error) => error,
+    };
+    assert!(
+        acl_drift_error
+            .to_string()
+            .contains("durable session-delivery posture is unsafe"),
+        "delivery ACL drift failure was not explicit: {acl_drift_error:#}"
+    );
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs unexpected delivery ACLs");
+    sqlx::query(&format!("DROP ROLE {drift_role}"))
+        .execute(&admin)
+        .await
+        .expect("drop repaired delivery membership fixture role");
+
+    sqlx::query(&format!(
+        "CREATE POLICY ah_unexpected_delivery_bypass ON public.feedback_requests \
+         TO {delivery_worker} USING (true) WITH CHECK (true)"
+    ))
+    .execute(&admin)
+    .await
+    .expect("inject source-policy drift");
+    let source_drift_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted an extra source policy"),
+        Err(error) => error,
+    };
+    assert!(
+        source_drift_error
+            .to_string()
+            .contains("lacks exact forced-RLS policies/grants"),
+        "source policy drift failure was not explicit: {source_drift_error:#}"
+    );
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs source-policy drift");
+
+    sqlx::raw_sql(&format!(
+        "GRANT SELECT ON TABLE public.audit_events TO {}; \
+         GRANT UPDATE ON SEQUENCE public.audit_events_id_seq TO PUBLIC",
+        names.worker
+    ))
+    .execute(&admin)
+    .await
+    .expect("inject approval-audit table and sequence ACL drift");
+    let audit_drift_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted approval-audit ACL drift"),
+        Err(error) => error,
+    };
+    assert!(
+        audit_drift_error
+            .to_string()
+            .contains("lacks exact write-only worker authority"),
+        "approval-audit ACL drift failure was not explicit: {audit_drift_error:#}"
+    );
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs approval-audit ACL drift");
+
+    // Seed a consumer-acknowledged feedback operation before server startup.
+    // Startup recovery must complete its feedback row, SQL history, and
+    // projection checkpoint through the restricted delivery worker without a
+    // structured subscriber or an AHR writer registry.
+    let recovery_org = uuid::Uuid::new_v4().to_string();
+    let recovery_task = format!("delivery-recovery-task-{}", uniq());
+    let recovery_session = format!("delivery-recovery-session-{}", uniq());
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status) \
+         VALUES ($1::uuid, 'Delivery recovery', $2, 'active')",
+    )
+    .bind(&recovery_org)
+    .bind(format!("delivery-recovery-{}", uniq()))
+    .execute(&admin)
+    .await
+    .expect("seed recovery org");
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, prompt, status, created_at, updated_at) \
+         VALUES ($1, $2::uuid, 'recover acknowledged delivery', 'running', NOW(), NOW())",
+    )
+    .bind(&recovery_task)
+    .bind(&recovery_org)
+    .execute(&admin)
+    .await
+    .expect("seed recovery task");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, task_id, status, started_at) \
+         VALUES ($1, $2::uuid, $3, 'running', NOW())",
+    )
+    .bind(&recovery_session)
+    .bind(&recovery_org)
+    .bind(&recovery_task)
+    .execute(&admin)
+    .await
+    .expect("seed recovery session");
+    let recovery_feedback_id: i64 = sqlx::query_scalar(
+        "INSERT INTO feedback_requests \
+           (task_id, feedback_type, question, status, org_id, session_id) \
+         VALUES ($1, 'question', 'recover me?', 'pending', $2::uuid, $3) \
+         RETURNING id::bigint",
+    )
+    .bind(&recovery_task)
+    .bind(&recovery_org)
+    .bind(&recovery_session)
+    .fetch_one(&admin)
+    .await
+    .expect("seed recovery feedback request");
+    let startup_operation_id = format!("startup-recovery-{}", uniq());
+    let startup_event = ApiSessionEvent::log(
+        ah_rest_api_contract::SessionLogLevel::Info,
+        "user: acknowledged before restart".to_string(),
+        None,
+        77,
+    );
+    let startup_payload = serde_json::to_string(&startup_event).expect("serialize startup event");
+    let startup_kind = serde_json::from_str::<serde_json::Value>(&startup_payload)
+        .expect("decode startup event")
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .expect("startup event type")
+        .to_string();
+    let recovery_store = SessionDeliveryStore::new(&admin);
+    recovery_store
+        .enqueue(&NewSessionDelivery {
+            operation_id: startup_operation_id.clone(),
+            session_id: recovery_session.clone(),
+            org_id: recovery_org.clone(),
+            message: "acknowledged before restart".to_string(),
+            idempotency_key: "feedback:acknowledged before restart".to_string(),
+            events: vec![SessionDeliveryEvent {
+                kind: startup_kind,
+                payload: startup_payload,
+            }],
+            completion: SessionDeliveryCompletion::Feedback {
+                feedback_id: recovery_feedback_id,
+                response_json: serde_json::to_string("yes").expect("serialize feedback answer"),
+                response_comment: Some("durably acknowledged".to_string()),
+                responder_user_id: Some("recovery-user".to_string()),
+            },
+        })
+        .await
+        .expect("enqueue startup recovery operation");
+    assert!(matches!(
+        recovery_store.claim(&startup_operation_id, "crashed-startup-worker", 30).await,
+        Ok(SessionDeliveryClaim::Send(_))
+    ));
+    recovery_store
+        .mark_in_flight(&startup_operation_id, "crashed-startup-worker")
+        .await
+        .expect("mark startup recovery operation in flight");
+    recovery_store
+        .mark_acknowledged(&startup_operation_id, "crashed-startup-worker")
+        .await
+        .expect("acknowledge startup recovery operation");
+
     let dependencies = DefaultServerDependencies::new(distinct_worker_config(
         &names,
         &request_url,
@@ -1528,6 +1777,92 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     .expect("exact direct restricted worker must pass dependency boot");
     let (state, abort_handles) = dependencies.into_state_with_abort_handles();
 
+    let startup_operation = recovery_store
+        .get(&startup_operation_id)
+        .await
+        .expect("read startup-recovered operation")
+        .expect("startup-recovered operation exists");
+    let (feedback_status, feedback_response, feedback_comment, feedback_responder): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, response::text, response_comment, responder_user_id \
+         FROM feedback_requests WHERE id = $1",
+    )
+    .bind(recovery_feedback_id)
+    .fetch_one(&admin)
+    .await
+    .expect("read startup-recovered feedback");
+    let startup_history_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE delivery_operation_id = $1")
+            .bind(&startup_operation_id)
+            .fetch_one(&admin)
+            .await
+            .expect("count startup-recovered history");
+    log.record(format!(
+        "startup operation={startup_operation:?} feedback_status={feedback_status} \
+         feedback_response={feedback_response:?} feedback_comment={feedback_comment:?} \
+         feedback_responder={feedback_responder:?} history={startup_history_count}"
+    ));
+    assert_eq!(startup_operation.state, SessionDeliveryState::Delivered);
+    assert!(startup_operation.projection_completed_at.is_some());
+    assert_eq!(feedback_status, "answered");
+    assert_eq!(feedback_response.as_deref(), Some("\"yes\""));
+    assert_eq!(feedback_comment.as_deref(), Some("durably acknowledged"));
+    assert_eq!(feedback_responder.as_deref(), Some("recovery-user"));
+    assert_eq!(startup_history_count, 1);
+
+    // The same DB-only path runs periodically. Seed after startup and wait for
+    // the five-second production recovery cadence; no transport is registered,
+    // so a delivered result proves the worker did not resend.
+    let periodic_operation_id = format!("periodic-recovery-{}", uniq());
+    recovery_store
+        .enqueue(&NewSessionDelivery {
+            operation_id: periodic_operation_id.clone(),
+            session_id: recovery_session.clone(),
+            org_id: recovery_org.clone(),
+            message: "periodic acknowledged delivery".to_string(),
+            idempotency_key: "direct:periodic acknowledged delivery".to_string(),
+            events: Vec::new(),
+            completion: SessionDeliveryCompletion::Direct,
+        })
+        .await
+        .expect("enqueue periodic recovery operation");
+    assert!(matches!(
+        recovery_store
+            .claim(&periodic_operation_id, "crashed-periodic-worker", 30)
+            .await,
+        Ok(SessionDeliveryClaim::Send(_))
+    ));
+    recovery_store
+        .mark_in_flight(&periodic_operation_id, "crashed-periodic-worker")
+        .await
+        .expect("mark periodic recovery operation in flight");
+    recovery_store
+        .mark_acknowledged(&periodic_operation_id, "crashed-periodic-worker")
+        .await
+        .expect("acknowledge periodic recovery operation");
+    let periodic_operation = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let operation = recovery_store
+                .get(&periodic_operation_id)
+                .await
+                .expect("poll periodic recovery operation")
+                .expect("periodic recovery operation exists");
+            if operation.state == SessionDeliveryState::Delivered
+                && operation.projection_completed_at.is_some()
+            {
+                break operation;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("periodic delivery recovery deadline");
+    log.record(format!("periodic operation={periodic_operation:?}"));
+
     let request_identity: String = sqlx::query_scalar("SELECT session_user::text")
         .fetch_one(state.db.pool())
         .await
@@ -1537,7 +1872,11 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
         .await
         .expect("read worker identity");
     assert_eq!(request_identity, names.request);
-    assert_eq!(worker_identity, names.worker);
+    assert_eq!(
+        worker_identity,
+        ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+            .expect("derive product delivery worker role")
+    );
     assert_ne!(request_identity, worker_identity);
 
     let org_a = uuid::Uuid::new_v4().to_string();
@@ -1633,6 +1972,8 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
     let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
     let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
     let worker = admin_pool(&worker_url).await;
     let raw_request = admin_pool(&request_url).await;
     let request_identity: String = sqlx::query_scalar("SELECT session_user::text")
@@ -1644,7 +1985,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
         .await
         .expect("read restricted gateway identity");
     assert_eq!(request_identity, names.request);
-    assert_eq!(worker_identity, names.worker);
+    assert_eq!(worker_identity, delivery_worker);
     assert_ne!(request_identity, worker_identity);
 
     let seed = schema_pool(&url, &names).await;
@@ -2060,8 +2401,8 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     .expect("read database-side command insert identities");
     assert_eq!(
         insert_identities,
-        vec![(claimed.command_id.clone(), names.worker.clone())],
-        "the one durable launch must be inserted by the exact restricted worker login"
+        vec![(claimed.command_id.clone(), delivery_worker)],
+        "the one durable launch must be inserted by the exact dedicated delivery-worker login"
     );
     let output_event_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM session_events WHERE session_id = $1 AND payload LIKE $2",

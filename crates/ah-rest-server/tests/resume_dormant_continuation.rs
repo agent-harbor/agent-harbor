@@ -31,16 +31,17 @@ use ah_fs_snapshots::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, SnapshotInfo,
     SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
+use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
     SessionStatus,
 };
 use ah_rest_server::dependencies::TaskController;
-use ah_rest_server::models::{InMemorySessionStore, SessionStore};
+use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
 use ah_rest_server::resume_machinery::{
     ProductionResumeMachinery, ProviderFactory, ResumeContext, ResumeLauncher,
 };
-use ah_rest_server::session_delivery::{RestSessionInbox, RestSessionResumer};
+use ah_rest_server::session_delivery::RestSessionResumer;
 use ah_running_agent::mock::MockRunningAgent;
 use ah_running_agent::{RunningAgent, RunningAgentResult, SessionResumer, SharedRunningAgent};
 use async_trait::async_trait;
@@ -382,7 +383,8 @@ async fn rest_resume_persists_resuming_before_runtime_launch() {
     std::fs::create_dir_all(log.parent().expect("log parent")).expect("create log directory");
     let _failure_log = FailureLog(log.clone());
 
-    let store = Arc::new(InMemorySessionStore::new());
+    let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
+    let store = Arc::new(DatabaseSessionStore::new(db.clone()));
     let session_id = store
         .create_session(&task_request())
         .await
@@ -409,10 +411,10 @@ async fn rest_resume_persists_resuming_before_runtime_launch() {
     });
     let machinery = ProductionResumeMachinery::new(factory, launcher.clone())
         .with_executor_factory(Arc::new(|_| None));
-    let resumer = RestSessionResumer::new(
+    let resumer = RestSessionResumer::continuation(
         store_for_launcher,
         Arc::new(NoopController),
-        RestSessionInbox::new(),
+        TenantContext::default().org_id().as_str().to_string(),
     )
     .with_machinery(Arc::new(machinery));
 

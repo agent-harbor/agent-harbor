@@ -4,6 +4,7 @@
 use ah_rest_api_contract::{
     CreateFeedbackRequest, FeedbackAttachment, FeedbackAttachmentType, FeedbackOption,
     FeedbackResponse, FeedbackStatus, FeedbackType, RespondToFeedbackRequest,
+    RespondToFeedbackResponse,
 };
 use serde_json::json;
 
@@ -122,6 +123,8 @@ fn test_feedback_contract_round_trips_all_types() {
         context: Some(context.clone()),
         content_dir: Some("custom-form".to_string()),
         status: FeedbackStatus::Answered,
+        delivery_operation_id: None,
+        delivery_operation_state: None,
         response: Some(json!({ "environment": "staging", "risk": 3 })),
         comment: Some("Reviewed".to_string()),
         timeout: Some("PT45M".to_string()),
@@ -140,6 +143,26 @@ fn test_feedback_contract_round_trips_all_types() {
     let response_round_trip: FeedbackResponse =
         serde_json::from_value(response_json).expect("deserialize feedback response");
     assert_eq!(response_round_trip, response);
+
+    let queued_response = RespondToFeedbackResponse {
+        id: "fb-1".to_string(),
+        task_id: "task-1".to_string(),
+        status: FeedbackStatus::Pending,
+        delivery_operation_id: Some("delivery-1".to_string()),
+        delivery_operation_state: Some("pending".to_string()),
+        message: Some("queued".to_string()),
+        response: json!({ "text": "Please continue." }),
+        comment: Some("Looks good".to_string()),
+    };
+    let queued_json = serde_json::to_value(&queued_response).expect("serialize queued response");
+    assert_eq!(queued_json["status"], "pending");
+    assert_eq!(queued_json["delivery_operation_id"], "delivery-1");
+    assert_eq!(queued_json["delivery_operation_state"], "pending");
+    assert_eq!(
+        serde_json::from_value::<RespondToFeedbackResponse>(queued_json)
+            .expect("deserialize queued response"),
+        queued_response
+    );
 
     let structured_responses = [
         (

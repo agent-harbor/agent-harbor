@@ -687,15 +687,16 @@ pub async fn mock_expectation_middleware(
         }
     }
 
-    // Publish the caller's *requested* scope for the rest of this request so the
-    // mock session store can attribute writes to the E2E context that made them.
+    // Publish the caller's requested mock namespace for the rest of this
+    // request so SingleUser E2E fixtures can partition their cache writes.
     // The URL wins when present; otherwise fall back to the body, which is the
-    // only place `POST /api/v1/tasks` records it. See `MOCK_REQUEST_SCOPE`.
-    let requested_scope =
+    // only place `POST /api/v1/tasks` records it. See
+    // `REQUESTED_MOCK_NAMESPACE`.
+    let requested_namespace =
         explicit_scope_from_uri(&uri).or_else(|| explicit_scope_from_body(&body_bytes));
 
     let request = Request::from_parts(parts, Body::from(body_bytes));
-    MOCK_REQUEST_SCOPE.scope(requested_scope, next.run(request)).await
+    REQUESTED_MOCK_NAMESPACE.scope(requested_namespace, next.run(request)).await
 }
 
 /// Serve `GET /api/v1/drafts` from per-test seeded mock state.
@@ -906,11 +907,12 @@ fn uri_path_and_query(uri: &Uri) -> String {
 }
 
 tokio::task_local! {
-    /// Scope explicitly requested by the in-flight `/api/v1/` request, if any.
+    /// Mock namespace explicitly requested by the in-flight request, if any.
     ///
     /// Set by [`mock_expectation_middleware`] for the duration of each request
-    /// so [`crate::mock_control_store::MockControlSessionStore`] can attribute a
-    /// *write* to the E2E context that issued it.
+    /// so a SingleUser [`crate::mock_control_store::MockControlSessionStore`]
+    /// can partition cache writes and existing-ID reconciliation by the E2E
+    /// context that issued the request.
     ///
     /// Why this exists: in `DeploymentMode::SingleUser` the tenant middleware
     /// forces every unauthenticated request to tenant zero — a deliberate
@@ -923,19 +925,29 @@ tokio::task_local! {
     /// seeded sessions saw thirteen, the extra ten belonging to whichever
     /// `complete-rest-*` specs happened to be running beside it.
     ///
-    /// Capturing the scope here — before hardening, and from the request the
-    /// client actually sent — lets writes be attributed without touching any
-    /// shared or production tenant-resolution code.
-    static MOCK_REQUEST_SCOPE: Option<TenantKey>;
+    /// This value is client-controlled and is NOT tenant authority. A
+    /// MultiTenant mock store must ignore it for both reads and writes, using
+    /// the middleware-resolved org instead. It exists only to retain SingleUser
+    /// mock fixture partitioning.
+    static REQUESTED_MOCK_NAMESPACE: Option<TenantKey>;
 }
 
-/// Scope of the in-flight mock request, or `None` outside a mock request or
-/// when the caller did not name one.
-pub fn current_mock_request_scope() -> Option<TenantKey> {
-    MOCK_REQUEST_SCOPE.try_with(|scope| scope.clone()).ok().flatten()
+/// Client-requested mock namespace, or `None` outside a mock request or when the
+/// caller did not name one. This is never authentication or tenant authority.
+pub fn current_requested_mock_namespace() -> Option<TenantKey> {
+    REQUESTED_MOCK_NAMESPACE.try_with(|scope| scope.clone()).ok().flatten()
 }
 
-/// Extract an explicitly requested scope from a request's URL query.
+#[cfg(test)]
+/// Run a unit-test future with the same namespace context the middleware sets.
+pub(crate) async fn with_requested_mock_namespace<T>(
+    namespace: Option<TenantKey>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    REQUESTED_MOCK_NAMESPACE.scope(namespace, future).await
+}
+
+/// Extract an explicitly requested mock namespace from a request's URL query.
 ///
 /// Unlike [`tenant_key_candidates_from_uri`] this never falls back to a default
 /// tenant: absence of `org_id` means "caller named no scope", which the caller
@@ -955,13 +967,14 @@ fn explicit_scope_from_uri(uri: &Uri) -> Option<TenantKey> {
     org_id.map(|org_id| TenantKey::new(org_id, project_id))
 }
 
-/// Extract an explicitly requested scope from a JSON request body.
+/// Extract an explicitly requested mock namespace from a JSON request body.
 ///
 /// `POST /api/v1/tasks` carries no query string (neither `RestClient::create_task`
 /// nor the E2E `postApi` helpers add one), so for writes the body's `org_id` is
-/// the only surviving record of the caller's intent — the tenant middleware and
-/// `create_task` have both rewritten it to tenant zero by the time the store
-/// runs. Non-object or non-JSON bodies simply yield `None`.
+/// the only record of the caller's SingleUser fixture namespace before the
+/// tenant middleware and `create_task` rewrite ownership to tenant zero. A
+/// MultiTenant store never consumes this value. Non-object or non-JSON bodies
+/// simply yield `None`.
 fn explicit_scope_from_body(body: &[u8]) -> Option<TenantKey> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let object = value.as_object()?;

@@ -41,6 +41,9 @@ fn test_generated_openapi_output_validates_current_contract_types() {
         "StartingPointSelectionKind",
         "SessionPromptRequest",
         "SessionPromptResponse",
+        "SessionDeliveryReconciliationOutcome",
+        "SessionDeliveryReconciliationRequest",
+        "SessionDeliveryReconciliationResponse",
         "ConversationExportResponse",
         "TaskDiffResponse",
         "SessionDiffResponse",
@@ -58,6 +61,8 @@ fn test_generated_openapi_output_validates_current_contract_types() {
         "FeedbackListResponse",
         "RespondToFeedbackRequest",
         "RespondToFeedbackResponse",
+        "Suggestion",
+        "ResolveSuggestionResponse",
         "ListContextFilesResponse",
         "AppendContextFileRequest",
         "UserPreferences",
@@ -77,6 +82,26 @@ fn test_generated_openapi_output_validates_current_contract_types() {
         missing.is_empty(),
         "generated OpenAPI output is missing current REST contract schemas: {missing:#?}"
     );
+    for field in ["deliveryOperationId", "deliveryOperationState"] {
+        assert!(
+            schemas
+                .get("Suggestion")
+                .and_then(|schema| schema.pointer("/properties"))
+                .and_then(Value::as_object)
+                .is_some_and(|properties| properties.contains_key(field)),
+            "generated Suggestion schema must expose {field}"
+        );
+    }
+    for field in ["delivery_operation_id", "delivery_operation_state"] {
+        assert!(
+            schemas
+                .get("RespondToFeedbackResponse")
+                .and_then(|schema| schema.pointer("/properties"))
+                .and_then(Value::as_object)
+                .is_some_and(|properties| properties.contains_key(field)),
+            "generated feedback response schema must expose {field}"
+        );
+    }
 
     let published_path = repo_root().join("public-repo/api/openapi.json");
     let published: Value = serde_json::from_str(

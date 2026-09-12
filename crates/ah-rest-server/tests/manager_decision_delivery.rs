@@ -28,7 +28,8 @@ use std::sync::Arc;
 use ah_lib_loader::AhLib;
 use ah_local_db::{
     CreateFeedbackRequestParams, CreateTaskParams, Database, FeedbackRequestFilter,
-    FeedbackRequestStore, FeedbackStatus, FeedbackType, TaskId, TaskStore, TenantContext,
+    FeedbackRequestStore, FeedbackStatus, FeedbackType, SessionDeliveryState, SessionDeliveryStore,
+    TaskId, TaskStore, TenantContext,
 };
 use ah_manager_agent::decision::{
     ConsentBoundary, DecisionFramework, DecisionPoint, ManagerActionKind, ManagerSituation,
@@ -48,13 +49,24 @@ use ah_rest_server::{
 mod failure_log;
 use failure_log::FailureLog;
 
-/// A `TaskController` double that records injected (live-push) messages and
+/// A `TaskController` double that records structured (live-push) messages and
 /// succeeds on resume. The mocked boundary here is the *runtime backend*, not
 /// the Manager's decision-making.
 #[derive(Default)]
 struct RecordingController {
     injected: tokio::sync::Mutex<Vec<(String, String)>>,
     resumed: tokio::sync::Mutex<Vec<String>>,
+}
+
+/// Models a live recorder/one-turn runtime with no structured follow-up
+/// consumer. The trait's default readiness and send methods reject delivery.
+struct UnavailableStructuredPromptController;
+
+#[async_trait::async_trait]
+impl TaskController for UnavailableStructuredPromptController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -66,7 +78,14 @@ impl TaskController for RecordingController {
         self.resumed.lock().await.push(session_id.to_string());
         Ok(())
     }
-    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
         self.injected.lock().await.push((session_id.to_string(), message.to_string()));
         Ok(())
     }
@@ -254,7 +273,7 @@ async fn test_manager_answer_marks_feedback_answered() {
     );
     assert!(outcome.may_act(), "permissive boundary allows the answer");
 
-    let delivered = deliver_manager_decision(
+    let delivery = deliver_manager_decision(
         store.clone(),
         Some(controller.clone()),
         db.pool().clone(),
@@ -264,8 +283,21 @@ async fn test_manager_answer_marks_feedback_answered() {
         &dp,
         &outcome,
     )
-    .await
-    .expect("deliver manager decision");
+    .await;
+    let operation_id = ah_local_db::stable_session_delivery_operation_id(
+        TenantContext::default().org_id().as_str(),
+        &session_id,
+        "feedback",
+        &fid.to_string(),
+    );
+    let operation = SessionDeliveryStore::new(db.pool())
+        .get(&operation_id)
+        .await
+        .expect("read durable manager operation");
+    log.record(format_args!(
+        "delivery={delivery:?} operation={operation:?}"
+    ));
+    let delivered = delivery.expect("deliver manager decision");
     log.record(format_args!(
         "resumed_dormant={} answered_request_id={:?}",
         delivered.resumed_dormant(),
@@ -289,6 +321,11 @@ async fn test_manager_answer_marks_feedback_answered() {
         FeedbackStatus::Answered,
         "the blocking question is resolved"
     );
+    assert_eq!(
+        operation.expect("durable manager operation exists").state,
+        SessionDeliveryState::Delivered,
+        "feedback, history, and durable operation finalize together"
+    );
 
     // (2) A SessionResumed event with deliverer = Manager was recorded.
     let events = store.get_session_events(&session_id).await.unwrap();
@@ -301,9 +338,92 @@ async fn test_manager_answer_marks_feedback_answered() {
         })
         .expect("a SessionResumed event was recorded");
     assert_eq!(deliverer, SessionDeliverer::Manager);
+    let resume_index = events
+        .iter()
+        .position(|event| matches!(event, SessionEvent::SessionResumed(_)))
+        .expect("resume event position");
+    let manager_message_index = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                SessionEvent::Log(entry)
+                    if String::from_utf8_lossy(&entry.message)
+                        == "manager: [from: Manager]\nUse SQLite."
+            )
+        })
+        .expect("dormant Manager message uses Manager attribution");
+    assert!(
+        resume_index < manager_message_index,
+        "resume lifecycle must precede the delivered Manager message: {events:?}"
+    );
+    assert!(
+        events.iter().all(|event| !matches!(
+            event,
+            SessionEvent::Log(entry)
+                if String::from_utf8_lossy(&entry.message)
+                    == "user: [from: Manager]\nUse SQLite."
+        )),
+        "dormant Manager delivery must not be mislabeled as user input: {events:?}"
+    );
     let resumed = controller.resumed.lock().await.clone();
+    let injected = controller.injected().await;
     log.record(format_args!("controller_resumed={resumed:?}"));
-    assert_eq!(resumed, vec![session_id]);
+    assert_eq!(resumed, vec![session_id.clone()]);
+    assert_eq!(
+        injected,
+        vec![(
+            session_id.to_string(),
+            "[from: Manager]\nUse SQLite.".to_string()
+        )],
+        "the resumed controller must consume the queued Manager answer"
+    );
+}
+
+/// A Manager answer is not a resolved feedback request until its structured
+/// turn is accepted. Recorder-only liveness must leave both feedback and
+/// durable history unchanged so the question remains answerable.
+#[tokio::test]
+async fn rejected_manager_answer_keeps_feedback_pending_without_false_history() {
+    let mut log = FailureLog::new(
+        "manager-decision-delivery",
+        "rejected-answer-keeps-feedback-pending",
+    );
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_id = seed_session(&db, &store).await;
+    let fid = create_pending_feedback(&db, &session_id, &session_id, "Which database?").await;
+    set_status(&store, &session_id, SessionStatus::Running).await;
+    let before = store.get_session_events(&session_id).await.expect("read initial history");
+
+    let dp = DecisionPoint::parked(fid.to_string(), "Which database?", vec![]);
+    let outcome = decide_answer(&dp, "Use SQLite.").await;
+    let result = deliver_manager_decision(
+        store.clone(),
+        Some(Arc::new(UnavailableStructuredPromptController)),
+        db.pool().clone(),
+        TenantContext::default(),
+        &session_id,
+        SessionStatus::Running,
+        &dp,
+        &outcome,
+    )
+    .await;
+    let status = feedback_status(&db, fid).await;
+    let after = store.get_session_events(&session_id).await.expect("read rejected history");
+    log.record(format_args!(
+        "result={result:?}\nfeedback_status={status:?}\nevents_before={before:?}\nevents_after={after:?}"
+    ));
+
+    assert!(matches!(
+        result,
+        Err(ah_rest_server::error::ServerError::StructuredPromptUnavailable(_))
+    ));
+    assert_eq!(status, FeedbackStatus::Pending);
+    assert_eq!(
+        after, before,
+        "rejected answer must not create durable history"
+    );
 }
 
 /// A Manager decision is *pushed* to a Live session (no resume, no feedback

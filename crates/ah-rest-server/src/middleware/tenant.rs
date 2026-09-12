@@ -158,6 +158,7 @@ pub async fn tenant_middleware(
         req.extensions_mut().insert(TenantContext::default());
         req.extensions_mut().insert(TeamContext::default());
         req.extensions_mut().insert(RequestPrincipal::default());
+        req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
         return next.run(req).await;
     }
 
@@ -167,6 +168,9 @@ pub async fn tenant_middleware(
         // TeamContext extension from the upstream tenant (org-level) if absent.
         if req.extensions().get::<RequestPrincipal>().is_none() {
             req.extensions_mut().insert(RequestPrincipal::default());
+        }
+        if req.extensions().get::<AuthenticatedTenantPrincipal>().is_none() {
+            req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
         }
         if req.extensions().get::<TeamContext>().is_none() {
             let tenant = req.extensions().get::<TenantContext>().cloned().unwrap_or_default();
@@ -185,6 +189,7 @@ pub async fn tenant_middleware(
         req.extensions_mut().insert(TenantContext::default());
         req.extensions_mut().insert(TeamContext::default());
         req.extensions_mut().insert(RequestPrincipal::default());
+        req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
         return next.run(req).await;
     }
 

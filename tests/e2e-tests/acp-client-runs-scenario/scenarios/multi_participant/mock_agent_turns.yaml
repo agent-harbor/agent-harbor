@@ -3,12 +3,10 @@
 
 name: moderated-approve-agent
 description: >-
-  The mocked LLM turn for the moderated-approve E2E. The mock-agent acknowledges
-  each prompt it receives and keeps the ACP session live, so the server can
-  inject the approved suggestion as a follow-up prompt turn. This is the ONLY
-  faked component — the delivered prompt text it records (and we observe via
-  MOCK_AGENT_PROMPT_LOG) is produced entirely by the real moderated-driving
-  pipeline.
+  The only mocked boundary in the moderated-approve E2E. The mock ACP agent
+  acknowledges each real session/prompt turn while the production launcher,
+  subscriber registry, durable operation path, and HTTP moderation stack run
+  unchanged.
 tags: [e2e, mock-agent, moderated-driving]
 acp:
   capabilities:

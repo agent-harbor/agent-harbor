@@ -49,6 +49,7 @@ pub mod rest_task_manager;
 pub mod server_lifecycle;
 pub mod session;
 pub mod session_forker;
+pub mod structured_prompt;
 // M13 — the identity an agent session runs as, and the fail-closed guard
 // that keeps a service-hosted daemon from spawning one with its own token.
 pub mod session_identity;

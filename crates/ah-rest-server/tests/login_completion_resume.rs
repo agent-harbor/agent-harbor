@@ -46,8 +46,9 @@ use axum::{Extension, Json};
 mod failure_log;
 use failure_log::FailureLog;
 
-/// A recording live-delivery backend: captures every `inject_message` per
-/// session id so the test can distinguish resume-dormant from live-push.
+/// A recording structured-delivery backend: captures every accepted prompt per
+/// session id so the test can prove the resumed runtime consumed its
+/// continuation.
 #[derive(Default)]
 struct RecordingController {
     injected: Mutex<HashMap<String, Vec<String>>>,
@@ -73,7 +74,14 @@ impl TaskController for RecordingController {
         self.resumed.lock().unwrap().push(session_id.to_string());
         Ok(())
     }
-    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
         self.injected
             .lock()
             .unwrap()
@@ -239,10 +247,16 @@ async fn e2e_login_completion_resumes_parked_session() {
         "the resumed session must consume the synthetic authenticated message, got: {events:?}"
     );
 
-    // Dormant resume, not a live-push to a nonexistent process.
-    assert!(
-        controller.injected_for(&session_id).is_empty(),
-        "a login-parked (Dormant) session must be resumed, not live-pushed"
+    // The dormant route resumes first, then hands the continuation to the newly
+    // live structured consumer. The old request-local inbox must not be the
+    // only place this message exists.
+    assert_eq!(
+        controller.injected_for(&session_id),
+        vec![
+            "Login to gemini completed; the automation profile is authenticated. Retry the provider call."
+                .to_string()
+        ],
+        "the resumed runtime must consume the synthetic authenticated message"
     );
     let resumed = controller.resumed();
     log.record(format_args!("controller_resumed={resumed:?}"));

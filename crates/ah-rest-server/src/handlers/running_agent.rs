@@ -95,7 +95,8 @@ pub(crate) fn caller_authority(tenant_ctx: &TenantContext) -> CallerAuthority {
 ///   via [`crate::grantee_resolver::GranteeResolver`]. The caller is
 ///   **privileged** — allowed to assert a `channel`/`manager`/`agent`
 ///   attribution on behalf of another identity — iff the resolved authority is
-///   `authenticated` and `holds(RequestCategory::TaskSteer)` for that project.
+///   `authenticated`, identity-bound, and
+///   `holds(RequestCategory::TaskSteer)` for that project.
 ///   The attribution identity is the JWT subject `claims.sub`.
 ///
 /// Because the privilege bit and the identity both derive from `claims`, a
@@ -124,7 +125,10 @@ pub(crate) async fn request_caller_authority(
     // Privileged ⇔ an authenticated identity that holds `task.steer` for the
     // session's project (the Manager / channel-bridge authority under org
     // policy). The attribution identity is always the JWT subject.
-    if authority.authenticated && authority.holds(RequestCategory::TaskSteer) {
+    if authority.authenticated
+        && authority.bound_identity
+        && authority.holds(RequestCategory::TaskSteer)
+    {
         CallerAuthority::privileged(claims.sub.clone())
     } else {
         CallerAuthority::user(claims.sub.clone())

@@ -425,6 +425,9 @@ pub struct SessionPromptArgs {
     pub message: Option<String>,
     #[arg(long = "message-file", conflicts_with = "message")]
     pub message_file: Option<PathBuf>,
+    /// Stable delivery id for safely retrying the exact same prompt request.
+    #[arg(long = "operation-id")]
+    pub operation_id: Option<String>,
     /// Attribute this delivery to a participant kind
     /// (`owner | collaborator | manager | channel | agent`). Subject to
     /// server-side authorization against the caller's credential
@@ -671,16 +674,26 @@ pub async fn handle_session_command(
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
             let response = target
                 .rest_client()
-                .prompt_session(&args.session_id, &SessionPromptRequest { prompt, from })
+                .prompt_session(
+                    &args.session_id,
+                    &SessionPromptRequest {
+                        prompt,
+                        from,
+                        operation_id: args.operation_id,
+                    },
+                )
                 .await?;
             if json {
                 print_json(&response)
             } else {
-                write_stdout_line(if response.accepted {
-                    "accepted"
+                let summary = if response.accepted {
+                    "accepted".to_string()
+                } else if let Some(reason) = response.stop_reason.as_deref() {
+                    format!("rejected: {reason}")
                 } else {
-                    "rejected"
-                })
+                    "rejected".to_string()
+                };
+                write_stdout_line(summary)
             }
         }
         SessionCommands::Participants(args) => {
@@ -733,6 +746,7 @@ pub async fn handle_session_command(
                         &SessionPromptRequest {
                             prompt: message.clone(),
                             from: None,
+                            operation_id: None,
                         },
                     )
                     .await?;
@@ -2084,7 +2098,14 @@ async fn run_session_feature(
                     };
                     let response = target
                         .rest_client()
-                        .prompt_session(session_id, &SessionPromptRequest { prompt, from: None })
+                        .prompt_session(
+                            session_id,
+                            &SessionPromptRequest {
+                                prompt,
+                                from: None,
+                                operation_id: None,
+                            },
+                        )
                         .await?;
                     if json {
                         print_json(&response)

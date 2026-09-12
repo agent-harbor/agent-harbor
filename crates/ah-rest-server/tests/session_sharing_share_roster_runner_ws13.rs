@@ -78,7 +78,7 @@ use axum::{Extension, Json};
 
 // ── Recording live-delivery backend ──────────────────────────────────────────
 
-/// Captures every `inject_message` per session id so the runner can prove what
+/// Captures every structured prompt per session id so the runner can prove what
 /// reached (and did not reach) the agent-delivery path for `assert.delivered`.
 #[derive(Default)]
 struct RecordingController {
@@ -99,7 +99,14 @@ impl TaskController for RecordingController {
     async fn resume_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
         self.injected
             .lock()
             .unwrap()
@@ -897,12 +904,22 @@ async fn e2e_scenario_runner_executes_share_roster_viewer_events() {
     );
     runner.run().await;
 
-    // Post-conditions beyond the in-scenario asserts: exactly one attributed
-    // co-driver delivery reached the agent (Bob's), and the drive grant's token
-    // no longer resolves after revocation.
+    // Post-conditions beyond the in-scenario asserts: the owner's opening turn
+    // and exactly one attributed co-driver turn reached the agent. Match the
+    // actual frame prefix rather than the static preamble's illustrative Bob
+    // example, which is not a delivered Bob turn. The drive grant's token no
+    // longer resolves after revocation.
     let injected = controller.injected_for(&session_id);
     assert_eq!(
-        injected.iter().filter(|m| m.contains("[from: Bob (guest)]")).count(),
+        injected.len(),
+        2,
+        "exactly the owner and co-driver turns reached the agent; got {injected:?}"
+    );
+    assert_eq!(
+        injected
+            .iter()
+            .filter(|message| message.starts_with("[from: Bob (guest)]\n"))
+            .count(),
         1,
         "one attributed co-driver delivery reached the agent; got {injected:?}"
     );

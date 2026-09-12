@@ -39,6 +39,7 @@ pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
+pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
 pub mod session_suggestions;
@@ -176,6 +177,13 @@ pub use config_fragments::{
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
 pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
+pub use session_delivery_operations::{
+    NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
+    SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
+    SessionDeliveryProjectionEvent, SessionDeliveryState, SessionDeliveryStore,
+    SessionDeliveryStoreError, SessionDeliveryStoreResult, hosted_session_delivery_worker_role,
+    stable_session_delivery_operation_id,
+};
 pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };

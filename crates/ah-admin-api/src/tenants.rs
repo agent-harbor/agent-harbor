@@ -9,6 +9,9 @@
 use crate::{
     audit::record_admin_audit_event_on,
     auth::AdminActor,
+    credential_resolver::{
+        HostedApiKeyCredentialResolver, HostedDatabaseIdentity, hosted_database_identity,
+    },
     models::{
         CreateTenantRequest, ErrorResponse, PaginationQuery, TenantListResponse, TenantResponse,
         TenantStatus, UpdateTenantRequest,
@@ -47,6 +50,9 @@ pub struct AdminApiState {
     /// Database connection pool
     pub db: Database,
     request_scoped: bool,
+    hosted_names: Option<PgNames>,
+    hosted_database_identity: Option<HostedDatabaseIdentity>,
+    api_key_credential_resolver: Option<Arc<HostedApiKeyCredentialResolver>>,
 }
 
 #[derive(Debug)]
@@ -81,6 +87,9 @@ impl AdminApiState {
         Ok(Self {
             db,
             request_scoped: false,
+            hosted_names: None,
+            hosted_database_identity: None,
+            api_key_credential_resolver: None,
         })
     }
 
@@ -97,59 +106,155 @@ impl AdminApiState {
         names: PgNames,
     ) -> Result<Self, AdminApiError> {
         if db.backend() != DatabaseBackend::Postgres {
+            db.pool().close().await;
             return Err(AdminApiError::Configuration(
                 "hosted Admin API state requires a PostgreSQL request-role database".to_string(),
             ));
         }
 
-        // A PostgreSQL URL is not, by itself, request authority. Reuse the
-        // platform's canonical connected-principal assertion so an owner,
-        // migrator, SET ROLE surrogate, cross-plane role, or privileged login
-        // is rejected before a router can retain the pool.
-        let principal = assert_connected_principal_safe_in(db.pool(), &names, &names.request)
-            .await
-            .map_err(|error| {
+        let validation = async {
+            // A PostgreSQL URL is not, by itself, request authority. Reuse the
+            // platform's canonical connected-principal assertion so an owner,
+            // migrator, SET ROLE surrogate, cross-plane role, or privileged login
+            // is rejected before a router can retain the pool.
+            let principal = assert_connected_principal_safe_in(db.pool(), &names, &names.request)
+                .await
+                .map_err(|error| {
+                    AdminApiError::Configuration(format!(
+                        "could not validate hosted Admin API database principal: {error}"
+                    ))
+                })?;
+            if !principal.is_safe() {
+                return Err(AdminApiError::Configuration(principal.describe()));
+            }
+
+            // Validate the complete prepared RLS/security posture independently
+            // of the migration that was expected to create it. This is read-only
+            // and catches drift such as a disabled policy or an unsafe owner.
+            let catalog = assert_hosted_db_safe_in(db.pool(), &names).await.map_err(|error| {
                 AdminApiError::Configuration(format!(
-                    "could not validate hosted Admin API database principal: {error}"
+                    "could not validate hosted Admin API security catalog: {error}"
                 ))
             })?;
-        if !principal.is_safe() {
-            return Err(AdminApiError::Configuration(principal.describe()));
-        }
-
-        // Validate the complete prepared RLS/security posture independently
-        // of the migration that was expected to create it. This is read-only
-        // and catches drift such as a disabled policy or an unsafe owner.
-        let catalog = assert_hosted_db_safe_in(db.pool(), &names).await.map_err(|error| {
-            AdminApiError::Configuration(format!(
-                "could not validate hosted Admin API security catalog: {error}"
-            ))
-        })?;
-        if !catalog.is_safe() {
-            return Err(AdminApiError::Configuration(catalog.describe()));
-        }
-
-        match verify_org_context_signer(db.pool(), &signer).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(AdminApiError::Configuration(
-                    "organization-context signer does not match the prepared database verifier"
-                        .to_string(),
-                ));
+            if !catalog.is_safe() {
+                return Err(AdminApiError::Configuration(catalog.describe()));
             }
+
+            match verify_org_context_signer(db.pool(), &signer).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(AdminApiError::Configuration(
+                        "organization-context signer does not match the prepared database verifier"
+                            .to_string(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(AdminApiError::Configuration(format!(
+                        "could not verify hosted Admin API organization-context signer: {error}"
+                    )));
+                }
+            }
+
+            hosted_database_identity(db.pool()).await
+        }
+        .await;
+
+        let database_identity = match validation {
+            Ok(identity) => identity,
             Err(error) => {
-                return Err(AdminApiError::Configuration(format!(
-                    "could not verify hosted Admin API organization-context signer: {error}"
-                )));
+                db.pool().close().await;
+                return Err(error);
             }
-        }
+        };
 
         Ok(Self {
             db: db.with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext {
                 signer,
             })),
             request_scoped: true,
+            hosted_names: Some(names),
+            hosted_database_identity: Some(database_identity),
+            api_key_credential_resolver: None,
         })
+    }
+
+    /// Attach the only cross-org authority accepted by the tenant portal.
+    ///
+    /// The resolver is already catalog/principal validated by its constructor.
+    /// This second boundary binds it to the exact same [`PgNames`] as the request
+    /// state and proves the two URLs did not authenticate as the same login.
+    /// The resolver is closed before any attachment error is returned.
+    pub async fn with_api_key_credential_resolver(
+        mut self,
+        resolver: HostedApiKeyCredentialResolver,
+        expected_names: &PgNames,
+    ) -> Result<Self, AdminApiError> {
+        let validation = async {
+            let Some(bound_names) = self.hosted_names.as_ref() else {
+                return Err(AdminApiError::Configuration(
+                    "a hosted API-key credential resolver cannot be attached to SQLite local compatibility state"
+                        .to_string(),
+                ));
+            };
+            if bound_names != expected_names || resolver.names() != bound_names {
+                return Err(AdminApiError::Configuration(
+                    "API-key credential resolver catalog identity does not match the hosted request catalog"
+                        .to_string(),
+                ));
+            }
+            if self.hosted_database_identity.as_ref() != Some(resolver.database_identity()) {
+                return Err(AdminApiError::Configuration(
+                    "API-key credential resolver database identity does not match the hosted request database"
+                        .to_string(),
+                ));
+            }
+
+            let request = assert_connected_principal_safe_in(
+                self.db.pool(),
+                bound_names,
+                &bound_names.request,
+            )
+            .await
+            .map_err(|error| {
+                AdminApiError::Configuration(format!(
+                    "could not revalidate hosted Admin API request principal: {error}"
+                ))
+            })?;
+            if !request.is_safe() {
+                return Err(AdminApiError::Configuration(request.describe()));
+            }
+            if request.session_user == resolver.session_user() {
+                return Err(AdminApiError::Configuration(format!(
+                    "API-key credential resolver and request pools authenticate as the same login `{}`; AH_MAINTENANCE_DATABASE_URL must use a distinct dedicated login",
+                    request.session_user
+                )));
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = validation {
+            resolver.close().await;
+            self.db.pool().close().await;
+            return Err(error);
+        }
+        self.api_key_credential_resolver = Some(Arc::new(resolver));
+        Ok(self)
+    }
+
+    pub(crate) fn api_key_credential_resolver(&self) -> Option<&HostedApiKeyCredentialResolver> {
+        self.api_key_credential_resolver.as_deref()
+    }
+
+    /// Close both database authorities retained by production state.
+    ///
+    /// SQLx pool close is idempotent across clones. Closing the maintenance pool
+    /// first removes cross-org read authority before the request pool is drained.
+    pub async fn close(&self) {
+        if let Some(resolver) = &self.api_key_credential_resolver {
+            resolver.close().await;
+        }
+        self.db.pool().close().await;
     }
 
     pub(crate) async fn begin_tenant_operation(

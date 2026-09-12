@@ -1071,6 +1071,19 @@
           "auto_after_delay"
         ]
       },
+      "ApproveSuggestionRequest": {
+        "type": "object",
+        "description": "Request body for `POST /suggestions/{sid}/approve`. An `editedBody` turns the\napprove into **edit-and-approve** (deliver the edited text).",
+        "properties": {
+          "editedBody": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The edited message to deliver instead of the original proposal."
+          }
+        }
+      },
       "AssignmentType": {
         "type": "string",
         "description": "How a host was assigned to the fleet.\n\nUsed in `FleetAssignment` to explain why each host was selected.",
@@ -1352,6 +1365,70 @@
           "term": {
             "type": "string",
             "description": "Suggested term"
+          }
+        }
+      },
+      "BatchFailure": {
+        "type": "object",
+        "description": "One failed entry in a batch resolve.",
+        "required": [
+          "id",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The proposal id that failed."
+          },
+          "reason": {
+            "type": "string",
+            "description": "A short human-readable reason."
+          }
+        }
+      },
+      "BatchResolveRequest": {
+        "type": "object",
+        "description": "Request body for the batch approve / dismiss endpoints.",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The proposal ids to resolve."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A shared dismiss reason (dismiss batch only)."
+          }
+        }
+      },
+      "BatchResolveResponse": {
+        "type": "object",
+        "description": "Response body for a batch approve / dismiss.",
+        "required": [
+          "resolved"
+        ],
+        "properties": {
+          "failed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BatchFailure"
+            },
+            "description": "Ids that could not be resolved (unknown, already decided, or wrong\nsession), paired with a short reason."
+          },
+          "resolved": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Suggestion"
+            },
+            "description": "The proposals successfully resolved."
           }
         }
       },
@@ -2758,6 +2835,19 @@
           },
           "workspace_folder": {
             "type": "string"
+          }
+        }
+      },
+      "DismissSuggestionRequest": {
+        "type": "object",
+        "description": "Request body for `POST /suggestions/{sid}/dismiss`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional reason returned to the suggester."
           }
         }
       },
@@ -4182,6 +4272,20 @@
             "type": "string",
             "description": "Timestamp when this request was created (ISO 8601 format)"
           },
+          "delivery_operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable durable operation used when a Manager answers this request."
+          },
+          "delivery_operation_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Honest delivery progress (`pending`, `in_flight`, `uncertain`, etc.)."
+          },
           "expiresAt": {
             "type": [
               "string",
@@ -4997,6 +5101,22 @@
             "items": {
               "$ref": "#/components/schemas/SnapshotMetadata"
             }
+          }
+        }
+      },
+      "ListSuggestionsResponse": {
+        "type": "object",
+        "description": "Response body for `GET /api/v1/sessions/{id}/suggestions` (list pending).",
+        "required": [
+          "suggestions"
+        ],
+        "properties": {
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Suggestion"
+            },
+            "description": "The proposals matching the query (pending unless `?status=` overrides)."
           }
         }
       },
@@ -7143,6 +7263,31 @@
           }
         }
       },
+      "ResolveSuggestionResponse": {
+        "type": "object",
+        "description": "Response body for a resolved proposal (approve / edit-and-approve / dismiss).",
+        "required": [
+          "suggestion",
+          "delivered"
+        ],
+        "properties": {
+          "attribution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host-generated nested attribution the agent saw, when delivered."
+          },
+          "delivered": {
+            "type": "boolean",
+            "description": "`true` only when the operation has been acknowledged and finalized into\ndelivered history; `false` for a dismiss or a durably queued approval."
+          },
+          "suggestion": {
+            "$ref": "#/components/schemas/Suggestion",
+            "description": "The updated proposal."
+          }
+        }
+      },
       "ResourceLimits": {
         "type": "object",
         "description": "Resource limits for runtime execution",
@@ -7198,6 +7343,20 @@
               "null"
             ],
             "description": "Optional user comment submitted with the response."
+          },
+          "delivery_operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable durable delivery operation for session-bound feedback."
+          },
+          "delivery_operation_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Honest current delivery state. `pending` means accepted for the active\nmaterializer; `delivered` means feedback and history were finalized."
           },
           "id": {
             "type": "string",
@@ -8476,6 +8635,60 @@
           "manager",
           "system"
         ]
+      },
+      "SessionDeliveryReconciliationOutcome": {
+        "type": "string",
+        "description": "Evidence-backed operator decision for an ambiguous durable prompt send.",
+        "enum": [
+          "delivered",
+          "not_delivered"
+        ]
+      },
+      "SessionDeliveryReconciliationRequest": {
+        "type": "object",
+        "description": "Request for explicitly reconciling an `uncertain` session delivery.",
+        "required": [
+          "outcome",
+          "evidence"
+        ],
+        "properties": {
+          "evidence": {
+            "type": "string",
+            "description": "Human-readable evidence or incident reference supporting the decision."
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/SessionDeliveryReconciliationOutcome"
+          }
+        }
+      },
+      "SessionDeliveryReconciliationResponse": {
+        "type": "object",
+        "description": "Result of an explicit durable delivery reconciliation.",
+        "required": [
+          "sessionId",
+          "operationId",
+          "state",
+          "outcome",
+          "finalized"
+        ],
+        "properties": {
+          "finalized": {
+            "type": "boolean",
+            "description": "True when delivered history/source finalization is now durable."
+          },
+          "operationId": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/SessionDeliveryReconciliationOutcome"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
       },
       "SessionDiffEvent": {
         "type": "object",
@@ -10840,6 +11053,13 @@
               }
             ]
           },
+          "operationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional stable operation identifier for durable delivery. Reusing it\nis permitted only with the exact same prompt and attribution payload."
+          },
           "prompt": {
             "type": "string",
             "description": "Prompt content; `message` alias is accepted for compatibility."
@@ -10864,12 +11084,26 @@
             ],
             "minimum": 0
           },
+          "deliveryState": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Current durable journal state (`pending`, `delivered`, `uncertain`, ...)."
+          },
           "limitChars": {
             "type": [
               "integer",
               "null"
             ],
             "minimum": 0
+          },
+          "operationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable journal identity for an attempted delivery. Absent when no\noperation was created (for example, context-limit rejection)."
           },
           "overLimitBy": {
             "type": [
@@ -12321,6 +12555,58 @@
           }
         }
       },
+      "SubmitSuggestionRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/sessions/{id}/suggestions` (submit a\nproposal). The suggester identity is resolved server-side (from the share\ntoken or the caller credential); the body carries only the content.",
+        "required": [
+          "input"
+        ],
+        "properties": {
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional org-context request category the proposal is scoped to."
+          },
+          "displayName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional display-name override for the suggester's attribution header."
+          },
+          "input": {
+            "type": "string",
+            "description": "The proposed message (aliased `body` for callers that use that name)."
+          }
+        }
+      },
+      "SubmitSuggestionResponse": {
+        "type": "object",
+        "description": "Response body for a submitted proposal.",
+        "required": [
+          "suggestion",
+          "autoApproved"
+        ],
+        "properties": {
+          "attribution": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host-generated attribution the agent saw, when delivery is already\nacknowledged and finalized. Omitted while the operation is queued."
+          },
+          "autoApproved": {
+            "type": "boolean",
+            "description": "`true` when the approval policy automatically initiated approval on\nsubmit. The proposal and delivery-operation fields distinguish immediate\ndelivery from durable queuing during provisioning/resume."
+          },
+          "suggestion": {
+            "$ref": "#/components/schemas/Suggestion",
+            "description": "The persisted proposal."
+          }
+        }
+      },
       "SudoApproval": {
         "type": "object",
         "description": "A pending sudo approval surfaced to REST clients.\n\nMirrors the broker's `SudoApprovalRequest`. The `requester` is the verified\npeer identity captured by the broker transport, never anything the agent\nreports.",
@@ -12547,6 +12833,107 @@
             "minimum": 0
           }
         }
+      },
+      "Suggestion": {
+        "type": "object",
+        "description": "A proposal in the approval queue, as returned to approvers / suggesters.",
+        "required": [
+          "id",
+          "sessionId",
+          "suggesterId",
+          "suggesterKind",
+          "suggesterDisplay",
+          "body",
+          "status",
+          "createdAt"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "description": "The proposed message body."
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The org-context request category the proposal is scoped to, if named."
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Creation time (unix epoch seconds)."
+          },
+          "decidedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who resolved the proposal (approver / editor / dismisser), when decided."
+          },
+          "deliveryOperationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable durable delivery operation reserved for an approval."
+          },
+          "deliveryOperationState": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Honest delivery progress (`pending`, `in_flight`, `uncertain`, etc.)."
+          },
+          "editedBody": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The edited body an `edit_and_approve` delivered instead of `body`."
+          },
+          "id": {
+            "type": "string",
+            "description": "Unique proposal id."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Dismiss reason returned to the suggester, when dismissed."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session the proposal targets."
+          },
+          "status": {
+            "$ref": "#/components/schemas/SuggestionStatus",
+            "description": "Current lifecycle status."
+          },
+          "suggesterDisplay": {
+            "type": "string",
+            "description": "The suggester's display name (for the nested attribution header)."
+          },
+          "suggesterId": {
+            "type": "string",
+            "description": "The suggester's roster participant id."
+          },
+          "suggesterKind": {
+            "type": "string",
+            "description": "The suggester's participant kind wire tag (`collaborator` | `agent` | etc.)."
+          }
+        }
+      },
+      "SuggestionStatus": {
+        "type": "string",
+        "description": "Lifecycle status of a proposal in the approval queue.",
+        "enum": [
+          "pending",
+          "approved",
+          "dismissed",
+          "expired"
+        ]
       },
       "TaskBudget": {
         "type": "object",

@@ -81,6 +81,22 @@ impl TaskController for RecordingController {
             .push(message.to_string());
         Ok(())
     }
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        self.injected
+            .lock()
+            .unwrap()
+            .entry(session_id.to_string())
+            .or_default()
+            .push(message.to_string());
+        Ok(())
+    }
 }
 
 fn make_task_request() -> CreateTaskRequest {
@@ -256,8 +272,8 @@ async fn e2e_input_route_dispatches_through_session_dormant() {
         "delivering to a Dormant session must resume it"
     );
 
-    // The queued message was consumed into the resumed session's durable
-    // history (the resume path drains the inbox into canonical history).
+    // The queued message was consumed by the resumed session and then persisted
+    // after the lifecycle event that made the delivery possible.
     let events = store.get_session_events(&session_id).await.unwrap();
     log.record(format_args!("events={events:?}"));
     assert!(
@@ -265,12 +281,28 @@ async fn e2e_input_route_dispatches_through_session_dormant() {
             if String::from_utf8_lossy(&l.message).contains("resume me"))),
         "the resumed session must consume the queued message, got: {events:?}"
     );
-
-    // The dormant path resumes rather than pushing to a (nonexistent) live
-    // process: the live-delivery backend received nothing for this session.
+    let resumed_event = events
+        .iter()
+        .position(|event| matches!(event, SessionEvent::SessionResumed(_)))
+        .expect("dormant human delivery must persist SessionResumed");
+    let delivered_message = events
+        .iter()
+        .position(|event| {
+            matches!(event, SessionEvent::Log(log)
+            if String::from_utf8_lossy(&log.message).contains("resume me"))
+        })
+        .expect("dormant human delivery message");
     assert!(
-        controller.injected_for(&session_id).is_empty(),
-        "a Dormant session must be resumed, not live-pushed"
+        resumed_event < delivered_message,
+        "resume lifecycle must precede its delivered message: {events:?}"
+    );
+
+    // This controller owns materialization, so the lifecycle route resumes it
+    // first and then gives the new runtime the durable queued continuation.
+    assert_eq!(
+        controller.injected_for(&session_id),
+        vec!["resume me".to_string()],
+        "a controller-owned resume must consume the delivered continuation"
     );
     let resumed = controller.resumed();
     log.record(format_args!("controller_resumed={resumed:?}"));

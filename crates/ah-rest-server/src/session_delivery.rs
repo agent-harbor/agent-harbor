@@ -5,23 +5,26 @@
 //! [`Session::deliver`](ah_running_agent::Session::deliver) entry point.
 //!
 //! `Session::deliver` (in `ah-running-agent`) decides whether to push to a live
-//! process or to resume a dormant one, and persists every delivered message to
-//! a durable inbox first so it is never lost. This module supplies the three
-//! seams that abstraction needs, backed by the REST server's real components:
+//! process or to resume a dormant one. Every input is committed to the shared
+//! database inbox before either route begins; acknowledged delivery is projected
+//! into canonical history separately. It supplies the three seams that abstraction needs,
+//! backed by the REST server's real components:
 //!
 //! 1. [`LiveAgentBridge`] — a [`RunningAgent`] whose `send_input(Prompt)` is
 //!    forwarded to the existing live-delivery path
-//!    ([`TaskController::inject_message`], i.e. the recorder socket). Its
+//!    ([`TaskController::send_prompt`], i.e. a dedicated launcher socket). Its
 //!    `is_running()` reflects the session's authoritative persisted liveness so
 //!    `Session::deliver` routes correctly without probing a process directly.
-//! 2. [`RestSessionInbox`] — the durable inbox: it captures each delivered
-//!    message synchronously (so capture-before-route holds) and the dispatch
-//!    helper then flushes the captures to the session's durable recorded
-//!    history via [`SessionStore::add_session_event`]. This is what guarantees a
-//!    message survives process death even on the live path.
+//! 2. [`RestSessionInbox`] -- the database-backed durable ordered inbox. It
+//!    commits every input and its stable operation identity before transport.
+//!    The live launcher or resume materializer consumes the same rows in order;
+//!    acknowledged rows are then projected to canonical lifecycle/roster and
+//!    user history. Failed attempts therefore leave no false delivered-user
+//!    event, and attribution ordering is stable.
 //! 3. [`RestSessionResumer`] — the resume hook. It materializes and resumes the
-//!    runtime, then moves the session to `Running`, drains the durable inbox
-//!    into canonical history, and returns a live handle the `Session` adopts.
+//!    runtime, then moves the session to `Running` and returns a live handle the
+//!    `Session` adopts. The outer delivery boundary writes lifecycle events and
+//!    then the successfully delivered message into canonical history.
 //!    When a [`ProductionResumeMachinery`] is
 //!    attached (Session-Lifecycle **M2**) it *first* runs the production
 //!    continuation recipe (`SessionForker` + `AgentExecutor::import_session` +
@@ -30,7 +33,7 @@
 //!
 //! # M1 / M2 boundary
 //!
-//! M1 implemented deliver-routing + durable-inbox persistence + the trigger to
+//! M1 implemented delivery routing + acknowledged-history persistence + the trigger to
 //! leave `Dormant` (a minimal-but-real resume). **M2** fills the production
 //! continuation: [`RestSessionResumer`] now delegates handle materialization to
 //! [`ProductionResumeMachinery::resume`], which wires `SessionForker` +
@@ -40,20 +43,35 @@
 //! behavior remains available; production machinery failures are never hidden
 //! by that bridge.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
 
 use crate::resume_machinery::{ProductionResumeMachinery, ResumeContext};
 
-use ah_local_db::{FeedbackRequestId, FeedbackRequestStore, TenantContext};
-use ah_manager_agent::decision::{DecisionOutcome, DecisionPoint};
+use ah_local_db::{
+    NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
+    SessionDeliveryEvent as DurableDeliveryEvent, SessionDeliveryOperation, SessionDeliveryState,
+    SessionDeliveryStore, SessionDeliveryStoreError, TenantContext,
+    stable_session_delivery_operation_id,
+};
+use ah_manager_agent::decision::{
+    ConsentDecision, DecisionOutcome, DecisionPoint, ImplementerState, ManagerActionKind,
+};
 use ah_manager_agent::delivery::{
     DeliveredDecision, DeliveryError, FeedbackAnswerError, FeedbackAnswerSink, ManagerDelivery,
 };
-use ah_rest_api_contract::{Participant, SessionEvent, SessionLogLevel, SessionStatus};
+use ah_rest_api_contract::{
+    ContextInjectionTag, Participant, ParticipantState, SessionEvent, SessionLogLevel,
+    SessionRoster, SessionStatus,
+};
 use ah_running_agent::{
     AgentCapabilities, AgentInput, RunningAgent, RunningAgentError, RunningAgentResult, Session,
-    SessionDeliverer, SessionDeliveryOutcome, SessionInbox, SessionLifecycleSink, SessionResumer,
-    SharedRunningAgent,
+    SessionDeliverer, SessionDeliveryOutcome, SessionInbox, SessionLifecycleSink, SessionLiveness,
+    SessionResumer, SharedRunningAgent,
 };
 use async_trait::async_trait;
 use tokio::sync::broadcast;
@@ -64,6 +82,66 @@ use crate::models::SessionStore;
 
 const RESUME_ATTEMPT_STARTED: &str = "zfs_resume_attempt_started";
 const RESUME_ATTEMPT_LAUNCHED: &str = "zfs_resume_attempt_launched";
+const RESUME_PROMPT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
+const RESUME_PROMPT_REGISTRATION_POLL: Duration = Duration::from_millis(10);
+const LIVE_DELIVERY_CLAIM_TTL_SECS: i64 = 30;
+const LIVE_DELIVERY_ORDER_TIMEOUT: Duration = Duration::from_secs(35);
+const LIVE_DELIVERY_ORDER_POLL: Duration = Duration::from_millis(10);
+
+type DeliveryProjectionLockMap = tokio::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+
+static DELIVERY_PROJECTION_LOCKS: OnceLock<DeliveryProjectionLockMap> = OnceLock::new();
+
+async fn delivery_projection_lock(operation_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = DELIVERY_PROJECTION_LOCKS.get_or_init(Default::default);
+    let mut locks = locks.lock().await;
+    if let Some(lock) = locks.get(operation_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(operation_id.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+async fn remove_idle_delivery_projection_lock(
+    operation_id: &str,
+    lock: &Arc<tokio::sync::Mutex<()>>,
+) {
+    if Arc::strong_count(lock) != 1 {
+        return;
+    }
+    let candidate = Arc::downgrade(lock);
+    let locks = DELIVERY_PROJECTION_LOCKS.get_or_init(Default::default);
+    let mut locks = locks.lock().await;
+    if Arc::strong_count(lock) == 1
+        && locks
+            .get(operation_id)
+            .is_some_and(|registered| Weak::ptr_eq(registered, &candidate))
+    {
+        locks.remove(operation_id);
+    }
+}
+
+fn persisted_session_status(value: &str) -> RunningAgentResult<SessionStatus> {
+    Ok(match value {
+        "queued" => SessionStatus::Queued,
+        "provisioning" => SessionStatus::Provisioning,
+        "running" => SessionStatus::Running,
+        "pausing" => SessionStatus::Pausing,
+        "paused" => SessionStatus::Paused,
+        "resuming" => SessionStatus::Resuming,
+        "stopping" => SessionStatus::Stopping,
+        "stopped" => SessionStatus::Stopped,
+        "completed" => SessionStatus::Completed,
+        "failed" => SessionStatus::Failed,
+        "cancelled" => SessionStatus::Cancelled,
+        other => {
+            return Err(RunningAgentError::Transport(format!(
+                "durable delivery operation recorded unknown session status {other:?}"
+            )));
+        }
+    })
+}
 
 fn resume_attempt_marker(kind: &str, generation: &str) -> SessionEvent {
     SessionEvent::orchestration(
@@ -73,6 +151,26 @@ fn resume_attempt_marker(kind: &str, generation: &str) -> SessionEvent {
         None,
         chrono::Utc::now().timestamp_millis() as u64,
     )
+}
+
+fn map_structured_prompt_delivery_error(
+    error: ah_core::structured_prompt::StructuredPromptDeliveryError,
+) -> RunningAgentError {
+    let detail = error.to_string();
+    match error {
+        ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable { .. } => {
+            RunningAgentError::not_supported(detail)
+        }
+        ah_core::structured_prompt::StructuredPromptDeliveryError::DeliveryFailed { .. } => {
+            RunningAgentError::SendFailed(detail)
+        }
+        ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected { .. } => {
+            RunningAgentError::SendFailed(detail)
+        }
+        ah_core::structured_prompt::StructuredPromptDeliveryError::Ambiguous { .. } => {
+            RunningAgentError::Transport(detail)
+        }
+    }
 }
 
 fn open_resume_generation(events: &[SessionEvent]) -> RunningAgentResult<Option<String>> {
@@ -111,7 +209,7 @@ fn open_resume_generation(events: &[SessionEvent]) -> RunningAgentResult<Option<
 
 /// A [`RunningAgent`] that bridges `Session::deliver`'s live-push path to the
 /// REST server's existing live-delivery mechanism
-/// ([`TaskController::inject_message`] → recorder socket).
+/// ([`TaskController::send_prompt`] -> dedicated prompt subscriber).
 ///
 /// Only `send_input(Prompt)` is meaningful here; the other trait methods are
 /// not part of the M1 delivery contract and return `NotSupported` (or a
@@ -123,6 +221,8 @@ pub struct LiveAgentBridge {
     controller: Arc<dyn TaskController>,
     session_store: Option<Arc<dyn SessionStore>>,
     running: bool,
+    structured_prompt: bool,
+    durable_inbox: Option<RestSessionInbox>,
     events_tx: broadcast::Sender<ah_core::task_manager::SessionEvent>,
 }
 
@@ -134,6 +234,7 @@ impl LiveAgentBridge {
         session_id: impl Into<String>,
         controller: Arc<dyn TaskController>,
         running: bool,
+        structured_prompt: bool,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(16);
         Self {
@@ -141,6 +242,8 @@ impl LiveAgentBridge {
             controller,
             session_store: None,
             running,
+            structured_prompt,
+            durable_inbox: None,
             events_tx,
         }
     }
@@ -151,6 +254,11 @@ impl LiveAgentBridge {
     /// read failures in `is_running`; `send_input` reports those failures.
     pub fn with_session_store(mut self, session_store: Arc<dyn SessionStore>) -> Self {
         self.session_store = Some(session_store);
+        self
+    }
+
+    fn with_durable_inbox(mut self, inbox: RestSessionInbox) -> Self {
+        self.durable_inbox = Some(inbox);
         self
     }
 
@@ -198,19 +306,30 @@ impl RunningAgent for LiveAgentBridge {
 
     fn capabilities(&self) -> AgentCapabilities {
         AgentCapabilities {
-            structured_prompt: true,
+            structured_prompt: self.structured_prompt,
             ..AgentCapabilities::default()
         }
     }
 
     async fn send_input(&self, input: AgentInput) -> RunningAgentResult<()> {
-        self.require_live_transport().await?;
         match input {
-            AgentInput::Prompt(text) => self
-                .controller
-                .inject_message(&self.session_id, &text)
-                .await
-                .map_err(|e| RunningAgentError::SendFailed(e.to_string())),
+            AgentInput::Prompt(text) => {
+                // `structured_prompt` is only a capability snapshot. Always
+                // attempt the authoritative send so a subscriber that registers
+                // between bridge construction and this boundary is not rejected
+                // by stale readiness; `send_prompt` revalidates disconnects.
+                if let Some(inbox) = self.durable_inbox.as_ref() {
+                    inbox
+                        .send_via(self.controller.as_ref(), self.session_store.as_ref(), &text)
+                        .await
+                } else {
+                    self.require_live_transport().await?;
+                    self.controller
+                        .send_prompt(&self.session_id, &text)
+                        .await
+                        .map_err(map_structured_prompt_delivery_error)
+                }
+            }
             AgentInput::Keystrokes(bytes) => self
                 .controller
                 .inject_bytes(&self.session_id, &bytes)
@@ -260,7 +379,7 @@ impl RunningAgent for LiveAgentBridge {
 
 /// The production [`ResumeLauncher`](crate::resume_machinery::ResumeLauncher):
 /// materialize a fresh resumed process through [`TaskController`] and expose it
-/// as a [`LiveAgentBridge`] over the recorder-socket live-delivery path.
+/// as a [`LiveAgentBridge`] over the explicit structured-prompt delivery path.
 ///
 /// This is the single mocked/bridged boundary of the M2 resume machinery (the
 /// process-spawn / LLM boundary): the forker + `import_session` + resume-flag
@@ -298,58 +417,735 @@ impl crate::resume_machinery::ResumeLauncher for BridgeLauncher {
             .launch_resumed_task(session_id, launch_config)
             .await
             .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+        let structured_prompt = self.controller.structured_prompt_ready(session_id).await;
         Ok(Arc::new(LiveAgentBridge::new(
             session_id,
             self.controller.clone(),
             true,
+            structured_prompt,
         )) as SharedRunningAgent)
     }
 }
 
-/// Durable inbox backed by the session's recorded history.
-///
-/// `enqueue` is synchronous (the `SessionInbox` contract) so it only *captures*
-/// the message into an in-memory buffer; capturing happens before any routing,
-/// preserving the "persist before route" guarantee. The async dispatch helper
-/// then flushes the captured messages to the durable recorded history via
-/// [`SessionStore::add_session_event`]. The [`RestSessionResumer`] reads the
-/// same captured buffer to drain queued messages into the resumed history.
+/// Database-backed session inbox. This lightweight handle holds only the stable
+/// operation identity; the payload and ordered history projection live in the
+/// shared `session_delivery_operations` table and survive server death.
 #[derive(Clone)]
 pub struct RestSessionInbox {
-    captured: Arc<Mutex<Vec<String>>>,
+    session_store: Arc<dyn SessionStore>,
+    operation_id: String,
+    org_id: String,
+    recording: RecordingLifecycleSink,
+    context_events: Arc<Vec<SessionEvent>>,
+    history_actor: &'static str,
+    completion: SessionDeliveryCompletion,
+    idempotency_key: String,
+    claim_owner: String,
+    operation: Arc<Mutex<Option<SessionDeliveryOperation>>>,
+    /// Existing stable operations own an immutable event vector. A newly
+    /// inserted operation may still absorb lifecycle records emitted between
+    /// enqueue and the first transport attempt, but a retry must never replace
+    /// the first caller's durable payload with regenerated wall-clock data.
+    events_frozen: Arc<AtomicBool>,
 }
 
-impl Default for RestSessionInbox {
-    fn default() -> Self {
-        Self::new()
-    }
+struct RestSessionInboxConfig {
+    session_store: Arc<dyn SessionStore>,
+    operation_id: String,
+    org_id: String,
+    recording: RecordingLifecycleSink,
+    context_events: Vec<SessionEvent>,
+    history_actor: &'static str,
+    completion: SessionDeliveryCompletion,
+    idempotency_key: String,
 }
 
 impl RestSessionInbox {
-    /// Construct an empty capture buffer.
-    pub fn new() -> Self {
+    fn new(config: RestSessionInboxConfig) -> Self {
+        let RestSessionInboxConfig {
+            session_store,
+            operation_id,
+            org_id,
+            recording,
+            context_events,
+            history_actor,
+            completion,
+            idempotency_key,
+        } = config;
         Self {
-            captured: Arc::new(Mutex::new(Vec::new())),
+            session_store,
+            operation_id,
+            org_id,
+            recording,
+            context_events: Arc::new(context_events),
+            history_actor,
+            completion,
+            idempotency_key,
+            claim_owner: format!("rest-delivery-{}", uuid::Uuid::new_v4()),
+            operation: Arc::new(Mutex::new(None)),
+            events_frozen: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Snapshot of every message captured so far, in delivery order.
-    pub fn captured(&self) -> Vec<String> {
-        self.captured.lock().expect("inbox mutex poisoned").clone()
+    fn store(&self) -> RunningAgentResult<SessionDeliveryStore<'_>> {
+        self.session_store.session_delivery_store(&self.org_id).ok_or_else(|| {
+            RunningAgentError::not_supported(
+                "session delivery requires a database-backed durable inbox",
+            )
+        })
+    }
+
+    fn durable_events(&self, message: &str) -> RunningAgentResult<Vec<DurableDeliveryEvent>> {
+        let mut events = self.recording.captured();
+        events.extend(self.context_events.iter().cloned());
+        events.push(SessionEvent::log(
+            SessionLogLevel::Info,
+            format!("{}: {message}", self.history_actor),
+            None,
+            chrono::Utc::now().timestamp_millis().max(0) as u64,
+        ));
+        events
+            .into_iter()
+            .map(|event| {
+                let payload = serde_json::to_string(&event).map_err(|error| {
+                    RunningAgentError::Transport(format!(
+                        "failed to serialize durable delivery history: {error}"
+                    ))
+                })?;
+                let kind = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|value| {
+                        value.get("type").and_then(|kind| kind.as_str()).map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "session_delivery".to_string());
+                Ok(DurableDeliveryEvent { kind, payload })
+            })
+            .collect()
+    }
+
+    fn stored_operation(&self) -> RunningAgentResult<SessionDeliveryOperation> {
+        self.operation
+            .lock()
+            .map_err(|error| {
+                RunningAgentError::Transport(format!(
+                    "durable inbox state lock was poisoned: {error}"
+                ))
+            })?
+            .clone()
+            .ok_or_else(|| RunningAgentError::Transport("durable inbox was not enqueued".into()))
+    }
+
+    async fn reject_before_transport(
+        &self,
+        store: &SessionDeliveryStore<'_>,
+        operation_id: &str,
+        error: RunningAgentError,
+    ) -> RunningAgentError {
+        match store
+            .reject_claim_before_transport(operation_id, &self.claim_owner, &error.to_string())
+            .await
+        {
+            Ok(()) => error,
+            Err(rejection_error) => RunningAgentError::Transport(format!(
+                "{error}; failed to close the pre-transport claim: {rejection_error}"
+            )),
+        }
+    }
+
+    async fn send_via(
+        &self,
+        controller: &dyn TaskController,
+        session_store: Option<&Arc<dyn SessionStore>>,
+        message: &str,
+    ) -> RunningAgentResult<()> {
+        let operation = self.stored_operation()?;
+        if operation.message != message {
+            return Err(RunningAgentError::Transport(format!(
+                "durable operation {} payload changed before transport",
+                operation.operation_id
+            )));
+        }
+        let store = self.store()?;
+        // Lifecycle/roster records emitted after enqueue but before transport
+        // must already be durable when the operation becomes in-flight. If the
+        // server dies after consumer acknowledgement, a restart can then
+        // finalize complete honest history without another transport attempt.
+        if matches!(
+            operation.state,
+            SessionDeliveryState::Pending | SessionDeliveryState::Claimed
+        ) && !self.events_frozen.load(Ordering::Acquire)
+        {
+            let events = match self.durable_events(message) {
+                Ok(events) => events,
+                Err(error) => {
+                    return Err(self
+                        .reject_before_transport(&store, &operation.operation_id, error)
+                        .await);
+                }
+            };
+            if let Err(error) =
+                store.replace_events(&operation.operation_id, &self.claim_owner, &events).await
+            {
+                return Err(self
+                    .reject_before_transport(
+                        &store,
+                        &operation.operation_id,
+                        RunningAgentError::Transport(error.to_string()),
+                    )
+                    .await);
+            }
+            self.events_frozen.store(true, Ordering::Release);
+        }
+        let owner = self.claim_owner.as_str();
+        let owns_atomic_live_claim = operation.state == SessionDeliveryState::Claimed
+            && operation.claim_owner.as_deref() == Some(owner);
+        if !owns_atomic_live_claim {
+            match store
+                .claim(&operation.operation_id, owner, LIVE_DELIVERY_CLAIM_TTL_SECS)
+                .await
+                .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+            {
+                SessionDeliveryClaim::AlreadyDelivered(_) | SessionDeliveryClaim::Finalize(_) => {
+                    return Ok(());
+                }
+                SessionDeliveryClaim::Uncertain(operation) => {
+                    return Err(RunningAgentError::not_running(format!(
+                        "delivery operation {} has an uncertain outcome and requires reconciliation",
+                        operation.operation_id
+                    )));
+                }
+                SessionDeliveryClaim::Busy(operation) => {
+                    return Err(RunningAgentError::not_running(format!(
+                        "delivery operation {} is owned by another worker",
+                        operation.operation_id
+                    )));
+                }
+                SessionDeliveryClaim::BlockedByEarlierOperation(operation) => {
+                    return Err(RunningAgentError::not_running(format!(
+                        "delivery operation {} is waiting behind an earlier ordered input",
+                        operation.operation_id
+                    )));
+                }
+                SessionDeliveryClaim::Send(_) => {}
+            }
+        }
+
+        // The durable append and live claim preceded this final routing check.
+        // If the runtime stopped in that gap, close the caller-owned claim now;
+        // leaving it live until lease recovery would make an immediate exact
+        // retry report an owner which had already returned a definitive error.
+        let current_status =
+            self.session_store.get_session(&operation.session_id).await.map_err(|error| {
+                RunningAgentError::Transport(format!(
+                    "failed to refresh session {} at the live transport boundary: {error}",
+                    operation.session_id
+                ))
+            });
+        match current_status {
+            Ok(Some(session)) if session.session.status == SessionStatus::Running => {}
+            Ok(Some(session)) => {
+                let error = RunningAgentError::not_running(format!(
+                    "session {} changed to {} before live delivery",
+                    operation.session_id, session.session.status
+                ));
+                return Err(self
+                    .reject_before_transport(&store, &operation.operation_id, error)
+                    .await);
+            }
+            Ok(None) => {
+                let error = RunningAgentError::not_running(format!(
+                    "session {} disappeared before live delivery",
+                    operation.session_id
+                ));
+                return Err(self
+                    .reject_before_transport(&store, &operation.operation_id, error)
+                    .await);
+            }
+            Err(error) => {
+                return Err(self
+                    .reject_before_transport(&store, &operation.operation_id, error)
+                    .await);
+            }
+        }
+
+        // Running requests own a pre-send lease in the same transaction as
+        // enqueue. More than one request may therefore be reserved safely, but
+        // only the ordered head may cross the transport boundary. Renew while
+        // waiting so registration recovery cannot mistake a live request for
+        // a dead one and deliver it behind this caller's back.
+        let order_deadline = tokio::time::Instant::now() + LIVE_DELIVERY_ORDER_TIMEOUT;
+        loop {
+            if let Err(error) = store
+                .renew_claim(&operation.operation_id, owner, LIVE_DELIVERY_CLAIM_TTL_SECS)
+                .await
+            {
+                return Err(self
+                    .reject_before_transport(
+                        &store,
+                        &operation.operation_id,
+                        RunningAgentError::Transport(error.to_string()),
+                    )
+                    .await);
+            }
+            let entered_transport = match store
+                .mark_in_flight_if_ordered(
+                    &operation.operation_id,
+                    owner,
+                    LIVE_DELIVERY_CLAIM_TTL_SECS,
+                )
+                .await
+            {
+                Ok(entered) => entered,
+                Err(error) => {
+                    return Err(self
+                        .reject_before_transport(
+                            &store,
+                            &operation.operation_id,
+                            RunningAgentError::Transport(error.to_string()),
+                        )
+                        .await);
+                }
+            };
+            if entered_transport {
+                break;
+            }
+
+            let head = match store.next_unresolved_for_session(&operation.session_id).await {
+                Ok(head) => head,
+                Err(error) => {
+                    return Err(self
+                        .reject_before_transport(
+                            &store,
+                            &operation.operation_id,
+                            RunningAgentError::Transport(error.to_string()),
+                        )
+                        .await);
+                }
+            };
+            if let Some(head) = head {
+                if head.operation_id == operation.operation_id {
+                    let error = RunningAgentError::Transport(format!(
+                        "delivery operation {} retained its claim but could not enter transport",
+                        operation.operation_id
+                    ));
+                    return Err(self
+                        .reject_before_transport(&store, &operation.operation_id, error)
+                        .await);
+                }
+                let needs_finalization = head.state == SessionDeliveryState::Acknowledged
+                    || (head.state == SessionDeliveryState::Reconciled
+                        && head.reconciliation_outcome.as_deref() == Some("delivered"));
+                if needs_finalization {
+                    let Some(session_store) = session_store else {
+                        let error = RunningAgentError::Transport(format!(
+                            "earlier delivery operation {} requires DB-only finalization",
+                            head.operation_id
+                        ));
+                        return Err(self
+                            .reject_before_transport(&store, &operation.operation_id, error)
+                            .await);
+                    };
+                    if let Err(error) =
+                        finalize_stored_operation(&store, session_store, &head.operation_id).await
+                    {
+                        return Err(self
+                            .reject_before_transport(&store, &operation.operation_id, error)
+                            .await);
+                    }
+                    continue;
+                }
+                if head.state == SessionDeliveryState::Uncertain {
+                    let error = RunningAgentError::not_running(format!(
+                        "delivery operation {} is blocked by uncertain earlier operation {}",
+                        operation.operation_id, head.operation_id
+                    ));
+                    return Err(self
+                        .reject_before_transport(&store, &operation.operation_id, error)
+                        .await);
+                }
+            }
+
+            if tokio::time::Instant::now() >= order_deadline {
+                let error = RunningAgentError::not_running(format!(
+                    "delivery operation {} timed out waiting for the earlier ordered input",
+                    operation.operation_id
+                ));
+                return Err(self
+                    .reject_before_transport(&store, &operation.operation_id, error)
+                    .await);
+            }
+            tokio::time::sleep(LIVE_DELIVERY_ORDER_POLL).await;
+        }
+
+        match controller
+            .send_prompt_operation(&operation.session_id, &operation.operation_id, message)
+            .await
+        {
+            Ok(()) => store
+                .mark_acknowledged(&operation.operation_id, owner)
+                .await
+                .map_err(|error| {
+                    RunningAgentError::Transport(format!(
+                        "consumer acknowledged operation {}, but recording the acknowledgement failed: {error}",
+                        operation.operation_id
+                    ))
+                }),
+            Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable { .. })
+            | Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected { .. }) => {
+                store
+                    .mark_rejected(&operation.operation_id, owner, &error.to_string())
+                    .await
+                    .map_err(|db_error| {
+                        RunningAgentError::Transport(format!(
+                            "{error}; failed to record explicit rejection: {db_error}"
+                        ))
+                    })?;
+                Err(map_structured_prompt_delivery_error(error))
+            }
+            Err(error) => {
+                store
+                    .mark_uncertain(&operation.operation_id, owner, &error.to_string())
+                    .await
+                    .map_err(|db_error| {
+                        RunningAgentError::Transport(format!(
+                            "{error}; failed to quarantine ambiguous delivery: {db_error}"
+                        ))
+                    })?;
+                Err(map_structured_prompt_delivery_error(error))
+            }
+        }
+    }
+
+    async fn finalize(&self) -> RunningAgentResult<bool> {
+        let operation = self.stored_operation()?;
+        let store = self.store()?;
+        if store
+            .get(&operation.operation_id)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+            .is_some_and(|operation| operation.state == SessionDeliveryState::Delivered)
+        {
+            return Ok(false);
+        }
+        store
+            .finalize(&operation.operation_id)
+            .await
+            .map(|result| result.newly_finalized)
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))
     }
 }
 
+async fn enqueue_claimed_stable_retry(
+    store: &SessionDeliveryStore<'_>,
+    mut input: NewSessionDelivery,
+    owner: &str,
+) -> Result<SessionDeliveryOperation, SessionDeliveryStoreError> {
+    match store.enqueue_claimed(&input, owner, LIVE_DELIVERY_CLAIM_TTL_SECS).await {
+        Ok(operation) => Ok(operation),
+        Err(error @ SessionDeliveryStoreError::Invalid(_)) => {
+            // Two exact callers can both observe the operation as absent and
+            // generate different wall-clock history before either append
+            // commits. The journal correctly rejects that stale event vector;
+            // reload the winning immutable reservation and retry only when the
+            // complete caller-controlled identity is otherwise exact.
+            let existing = store.get(&input.operation_id).await?;
+            if let Some(existing) = existing {
+                if existing.session_id == input.session_id
+                    && existing.org_id == input.org_id
+                    && existing.message == input.message
+                    && existing.idempotency_key == input.idempotency_key
+                    && existing.completion.retry_compatible(&input.completion)
+                {
+                    input.events = existing.events;
+                    return store
+                        .enqueue_claimed(&input, owner, LIVE_DELIVERY_CLAIM_TTL_SECS)
+                        .await;
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn project_finalized_operation(
+    store: &SessionDeliveryStore<'_>,
+    session_store: &Arc<dyn SessionStore>,
+    operation: &SessionDeliveryOperation,
+) -> RunningAgentResult<()> {
+    let operation_id = operation.operation_id.clone();
+    let projection_lock = delivery_projection_lock(&operation_id).await;
+    let projection_guard = projection_lock.lock().await;
+    let result = project_finalized_operation_locked(store, session_store, &operation_id).await;
+    drop(projection_guard);
+    remove_idle_delivery_projection_lock(&operation_id, &projection_lock).await;
+    result
+}
+
+async fn project_finalized_operation_locked(
+    store: &SessionDeliveryStore<'_>,
+    session_store: &Arc<dyn SessionStore>,
+    operation_id: &str,
+) -> RunningAgentResult<()> {
+    // A caller may have waited behind another foreground/recovery projection.
+    // Reload under the process-wide operation gate so a stale snapshot cannot
+    // publish again after the first caller committed the durable checkpoint.
+    let operation = store
+        .get(operation_id)
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+        .ok_or_else(|| {
+            RunningAgentError::Transport(format!(
+                "delivery operation {operation_id} disappeared before projection"
+            ))
+        })?;
+    // The database checkpoint, not process-local cache membership, is the
+    // cross-restart exactly-once boundary. An exact stable-id retry can load a
+    // terminal operation after a different server process already completed
+    // its cache/AHR/broadcast projection; replaying it here would publish the
+    // same user turn again in the new process.
+    if operation.projection_completed_at.is_some() {
+        return Ok(());
+    }
+    let events = store
+        .projection_events(&operation.operation_id)
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    if events.len() != operation.events.len() {
+        return Err(RunningAgentError::Transport(format!(
+            "delivery operation {} committed {} of {} projection events",
+            operation.operation_id,
+            events.len(),
+            operation.events.len()
+        )));
+    }
+    for (index, projected) in events.into_iter().enumerate() {
+        if projected.event != operation.events[index] {
+            return Err(RunningAgentError::Transport(format!(
+                "delivery operation {} event {index} changed after finalization",
+                operation.operation_id
+            )));
+        }
+        let event =
+            serde_json::from_str::<SessionEvent>(&projected.event.payload).map_err(|error| {
+                RunningAgentError::Transport(format!(
+                    "failed to decode finalized delivery event for projection: {error}"
+                ))
+            })?;
+        session_store
+            .project_persisted_delivery_event(
+                &operation.session_id,
+                &operation.org_id,
+                projected.sequence,
+                &operation.operation_id,
+                index,
+                event,
+            )
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    }
+    store
+        .mark_projection_completed(&operation.operation_id)
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    session_store
+        .clear_persisted_delivery_publications(&operation.operation_id)
+        .await;
+    Ok(())
+}
+
+async fn finalize_stored_operation(
+    store: &SessionDeliveryStore<'_>,
+    session_store: &Arc<dyn SessionStore>,
+    operation_id: &str,
+) -> RunningAgentResult<()> {
+    let result = store
+        .finalize(operation_id)
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    project_finalized_operation(store, session_store, &result.operation).await?;
+    Ok(())
+}
+
+/// Apply an evidence-backed operator decision to an ambiguous delivery.
+///
+/// The store commits the decision together with its audit record. A delivered
+/// outcome then performs DB-only source/history finalization; a not-delivered
+/// outcome remains available for an explicit stable-ID retry by the original
+/// suggestion or feedback workflow.
+pub(crate) async fn reconcile_session_delivery_operation(
+    session_store: &Arc<dyn SessionStore>,
+    operation_id: &str,
+    session_id: &str,
+    org_id: &str,
+    delivered: bool,
+    evidence: &str,
+    actor: &str,
+) -> RunningAgentResult<SessionDeliveryOperation> {
+    let store = session_store.session_delivery_store(org_id).ok_or_else(|| {
+        RunningAgentError::not_supported(
+            "session delivery reconciliation requires the durable inbox",
+        )
+    })?;
+    let reconciled = store
+        .reconcile(operation_id, session_id, org_id, delivered, evidence, actor)
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    if delivered {
+        finalize_stored_operation(&store, session_store, operation_id).await?;
+        return store
+            .get_for_session(operation_id, session_id, org_id)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+            .ok_or_else(|| {
+                RunningAgentError::Transport(format!(
+                    "reconciled operation {operation_id} disappeared"
+                ))
+            });
+    }
+    Ok(reconciled)
+}
+
+/// Replay SQL-committed delivery history that did not reach its secondary
+/// projection checkpoint before a prior process stopped.
+pub(crate) async fn recover_unprojected_delivery_history(
+    session_store: &Arc<dyn SessionStore>,
+) -> RunningAgentResult<usize> {
+    let store = session_store.session_delivery_worker_store().ok_or_else(|| {
+        RunningAgentError::not_supported(
+            "session delivery recovery requires an explicit background-worker store",
+        )
+    })?;
+    // Run the lease state machine on the same startup/periodic cadence as
+    // projection replay. This turns abandoned request claims into terminal
+    // rejections and quarantines post-send crashes even when no foreground
+    // caller happens to poll or enqueue another operation.
+    store
+        .recover_stale_claims()
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    for operation in store
+        .list_ready_to_finalize()
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+    {
+        store
+            .finalize(&operation.operation_id)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    }
+    let operations = store
+        .list_unprojected_delivered()
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    let count = operations.len();
+    for operation in operations {
+        project_finalized_operation(&store, session_store, &operation).await?;
+    }
+    Ok(count)
+}
+
+/// Atomically publish `Running` at the durable inbox boundary and then append
+/// the matching canonical status event. The SQL transition happens inside
+/// [`SessionDeliveryStore`] under the same session-row lock as enqueue. It
+/// therefore has to precede event projection; trying to route the already
+/// updated row back through `SessionStore::update_session` suppresses the event
+/// as a no-op, leaving event-based REST reconciliation stuck at `Resuming`.
+async fn activate_session_and_project_status(
+    store: &SessionDeliveryStore<'_>,
+    session_store: &Arc<dyn SessionStore>,
+    session_id: &str,
+) -> RunningAgentResult<bool> {
+    let activated = store
+        .activate_session_if_queue_empty(session_id)
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    if activated {
+        session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::status(
+                    SessionStatus::Running,
+                    chrono::Utc::now().timestamp_millis().max(0) as u64,
+                ),
+            )
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    }
+    Ok(activated)
+}
+
+#[async_trait]
 impl SessionInbox for RestSessionInbox {
-    fn enqueue(&self, _session_id: &str, message: &str) {
-        self.captured.lock().expect("inbox mutex poisoned").push(message.to_string());
+    async fn enqueue(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> RunningAgentResult<Option<SessionLiveness>> {
+        let store = self.store()?;
+        let generated_events = self.durable_events(message)?;
+        // Retry callers regenerate wall-clock lifecycle metadata. Once a
+        // stable operation exists, keep its complete event payload byte-for-
+        // byte while the store independently rejects changes to session,
+        // tenant, message, or source decision fields.
+        let (events, events_frozen) = match store
+            .get(&self.operation_id)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+        {
+            Some(existing)
+                if existing.session_id == session_id
+                    && existing.org_id == self.org_id
+                    && existing.message == message
+                    && existing.completion.retry_compatible(&self.completion) =>
+            {
+                (existing.events, true)
+            }
+            _ => (generated_events, false),
+        };
+        let operation = enqueue_claimed_stable_retry(
+            &store,
+            NewSessionDelivery {
+                operation_id: self.operation_id.clone(),
+                session_id: session_id.to_string(),
+                org_id: self.org_id.clone(),
+                message: message.to_string(),
+                idempotency_key: self.idempotency_key.clone(),
+                events,
+                completion: self.completion.clone(),
+            },
+            &self.claim_owner,
+        )
+        .await
+        .map_err(|error| match error {
+            // This logical source is already reserved with immutable
+            // delivery input. No transport occurred for this caller, so a
+            // collision is a decision conflict rather than a database
+            // failure or an ambiguous delivery outcome.
+            SessionDeliveryStoreError::Invalid(detail) => RunningAgentError::not_running(format!(
+                "durable delivery reservation conflict: {detail}"
+            )),
+            error => RunningAgentError::Transport(error.to_string()),
+        })?;
+        let liveness = operation.enqueued_status.as_deref().map(|status| match status {
+            "running" => SessionLiveness::Live,
+            "resuming" | "provisioning" => SessionLiveness::Resuming,
+            _ => SessionLiveness::Dormant,
+        });
+        *self.operation.lock().map_err(|error| {
+            RunningAgentError::Transport(format!("durable inbox state lock was poisoned: {error}"))
+        })? = Some(operation);
+        self.events_frozen.store(events_frozen, Ordering::Release);
+        Ok(liveness)
     }
 }
 
 /// Resume hook for a dormant REST session.
 ///
 /// Persists the session as `Running` (so the executor/dispatcher resumes it),
-/// drains the durable inbox into the canonical recorded history, and returns
-/// the live handle the `Session` adopts.
+/// returns the live handle the `Session` adopts. The outer delivery boundary
+/// records the message after the route succeeds, preserving deliverer-specific
+/// attribution and lifecycle-before-message ordering.
 ///
 /// When a [`ProductionResumeMachinery`] is attached (Session-Lifecycle **M2**)
 /// the handle is materialized by the production continuation recipe
@@ -360,7 +1156,8 @@ impl SessionInbox for RestSessionInbox {
 pub struct RestSessionResumer {
     session_store: Arc<dyn SessionStore>,
     controller: Arc<dyn TaskController>,
-    inbox: RestSessionInbox,
+    org_id: String,
+    inbox: Option<RestSessionInbox>,
     machinery: Option<Arc<ProductionResumeMachinery>>,
 }
 
@@ -374,7 +1171,24 @@ impl RestSessionResumer {
         Self {
             session_store,
             controller,
-            inbox,
+            org_id: inbox.org_id.clone(),
+            inbox: Some(inbox),
+            machinery: None,
+        }
+    }
+
+    /// Build the no-new-input continuation form over the same durable queue.
+    /// Callers may attach custom production machinery with [`Self::with_machinery`].
+    pub fn continuation(
+        session_store: Arc<dyn SessionStore>,
+        controller: Arc<dyn TaskController>,
+        org_id: String,
+    ) -> Self {
+        Self {
+            session_store,
+            controller,
+            org_id,
+            inbox: None,
             machinery: None,
         }
     }
@@ -392,6 +1206,7 @@ impl RestSessionResumer {
         &self,
         session_id: &str,
         queued: &[String],
+        previous_status: SessionStatus,
     ) -> RunningAgentResult<SharedRunningAgent> {
         // `Session::liveness` and process materialization are separated by an
         // await boundary. Re-check before invoking either controller-owned or
@@ -411,26 +1226,38 @@ impl RestSessionResumer {
             })?
             .session
             .status;
-        if current_status.liveness() != ah_rest_api_contract::SessionLiveness::Dormant {
+        if current_status != SessionStatus::Resuming {
             return Err(RunningAgentError::not_running(format!(
-                "session {session_id} changed to {current_status} before dormant resume"
+                "session {session_id} changed to {current_status} after reserving dormant resume"
             )));
         }
 
         let Some(machinery) = self.machinery.as_ref() else {
-            self.controller
-                .resume_task(session_id)
+            let mut internal = self
+                .session_store
+                .get_session(session_id)
                 .await
-                .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+                .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+                .ok_or_else(|| RunningAgentError::not_running("session disappeared"))?;
+            if let Err(error) = self.controller.resume_task(session_id).await {
+                internal.session.status = previous_status;
+                let restore = self.session_store.update_session(session_id, &internal).await;
+                return Err(RunningAgentError::Transport(match restore {
+                    Ok(()) => error.to_string(),
+                    Err(restore) => format!("{error}; failed to restore status: {restore}"),
+                }));
+            }
+            let structured_prompt = self.controller.structured_prompt_ready(session_id).await;
             return Ok(Arc::new(LiveAgentBridge::new(
                 session_id,
                 self.controller.clone(),
                 true,
+                structured_prompt,
             )) as SharedRunningAgent);
         };
 
         // Resolve the durable state the production recipe reconstructs from.
-        let mut internal = self
+        let internal = self
             .session_store
             .get_session(session_id)
             .await
@@ -473,13 +1300,6 @@ impl RestSessionResumer {
         // treats Resuming as live, so an arbitrarily slow post-launch status
         // update cannot mistake a newly started runtime for a dead dormant
         // owner and delete its workspace.
-        let previous_status = internal.session.status.clone();
-        internal.session.status = SessionStatus::Resuming;
-        self.session_store
-            .update_session(session_id, &internal)
-            .await
-            .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
-
         match machinery.resume_reserved(ctx, reservation).await {
             Ok(handle) => {
                 if let Err(marker_error) = self
@@ -544,78 +1364,526 @@ fn rest_session_resumer(
     }
 }
 
-#[async_trait]
-impl SessionResumer for RestSessionResumer {
-    async fn resume(&self, session_id: &str) -> RunningAgentResult<SharedRunningAgent> {
-        let queued = self.inbox.captured();
-
-        // Materialize the fresh handle (M2 production recipe when attached).
-        // This runs the SessionForker + import_session + resume-flag continuation
-        // so the resumed process is continuous with the pre-dormant history.
-        let handle = self.materialize_handle(session_id, &queued).await?;
-
-        let activation = async {
-            if let Some(mut internal) = self
-                .session_store
-                .get_session(session_id)
-                .await
-                .map_err(|e| RunningAgentError::Transport(e.to_string()))?
-            {
-                internal.session.status = SessionStatus::Running;
-                self.session_store
-                    .update_session(session_id, &internal)
-                    .await
-                    .map_err(|e| RunningAgentError::Transport(e.to_string()))?;
-            }
-
-            for message in queued {
-                self.session_store
-                    .add_session_event(
-                        session_id,
-                        SessionEvent::log(
-                            SessionLogLevel::Info,
-                            format!("user: {message}"),
-                            None,
-                            chrono::Utc::now().timestamp_millis() as u64,
-                        ),
-                    )
-                    .await
-                    .map_err(|e| RunningAgentError::Transport(e.to_string()))?;
-            }
-            Ok::<(), RunningAgentError>(())
+/// Give a freshly launched ACP process a bounded opportunity to register its
+/// structured prompt consumer. The subsequent authoritative send still runs
+/// when the snapshot remains false: it closes the final registration race and
+/// records a stable explicit rejection if no consumer exists.
+async fn await_resume_prompt_registration(
+    controller: &dyn TaskController,
+    session_id: &str,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + RESUME_PROMPT_REGISTRATION_TIMEOUT;
+    loop {
+        if controller.structured_prompt_ready(session_id).await {
+            return true;
         }
-        .await;
-        if let Err(error) = activation {
-            let cleanup = handle.stop().await;
-            return match cleanup {
-                Ok(()) => Err(error),
-                Err(cleanup_error) => Err(RunningAgentError::Transport(format!(
-                    "resume activation failed: {error}; runtime/ZFS cleanup failed: {cleanup_error}"
-                ))),
-            };
+        if tokio::time::Instant::now() >= deadline {
+            return false;
         }
-
-        Ok(handle)
+        tokio::time::sleep(RESUME_PROMPT_REGISTRATION_POLL).await;
     }
 }
 
-async fn refresh_delivery_status(
-    session_store: &Arc<dyn SessionStore>,
-    session_id: &str,
-) -> ServerResult<SessionStatus> {
-    session_store
-        .get_session(session_id)
-        .await
-        .map_err(|error| {
-            ServerError::Internal(format!(
-                "failed to refresh session before message delivery: {error}"
-            ))
-        })?
-        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))
-        .map(|internal| internal.session.status)
+#[async_trait]
+impl SessionResumer for RestSessionResumer {
+    async fn resume(&self, session_id: &str) -> RunningAgentResult<SharedRunningAgent> {
+        let store = self.session_store.session_delivery_store(&self.org_id).ok_or_else(|| {
+            RunningAgentError::not_supported(
+                "session resume requires a database-backed durable inbox",
+            )
+        })?;
+        let previous_status = if let Some(inbox) = self.inbox.as_ref() {
+            inbox
+                .stored_operation()?
+                .enqueued_status
+                .as_deref()
+                .map(persisted_session_status)
+                .transpose()?
+                .unwrap_or(SessionStatus::Paused)
+        } else {
+            let mut current = self
+                .session_store
+                .get_session(session_id)
+                .await
+                .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+                .ok_or_else(|| RunningAgentError::not_running("session disappeared"))?;
+            let previous = current.session.status.clone();
+            if previous.liveness() != ah_rest_api_contract::SessionLiveness::Dormant {
+                return Err(RunningAgentError::not_running(format!(
+                    "session {session_id} changed to {previous} before explicit resume"
+                )));
+            }
+            current.session.status = SessionStatus::Resuming;
+            self.session_store
+                .update_session(session_id, &current)
+                .await
+                .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+            previous
+        };
+        // A request that initiated Dormant -> Resuming owns only its primary
+        // operation until that operation crosses the transport boundary. This
+        // keeps later, independently accepted queued inputs recoverable while a
+        // cancelled initiating request expires to `rejected` under the same
+        // `rest-delivery-*` rule as a live request. A no-input continuation is
+        // background work and may claim the complete pending batch.
+        let local_materializer_consumes_initial = self.machinery.is_some();
+        let (owner, initial) = if let Some(inbox) = self.inbox.as_ref() {
+            let primary = inbox.stored_operation()?;
+            let owner = inbox.claim_owner.clone();
+            let claim = store
+                .claim(&primary.operation_id, &owner, LIVE_DELIVERY_CLAIM_TTL_SECS)
+                .await
+                .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+            let operation = match claim {
+                SessionDeliveryClaim::Send(operation) => operation,
+                SessionDeliveryClaim::Finalize(operation) => {
+                    finalize_stored_operation(&store, &self.session_store, &operation.operation_id)
+                        .await?;
+                    return Ok(Arc::new(LiveAgentBridge::new(
+                        session_id,
+                        self.controller.clone(),
+                        false,
+                        false,
+                    )) as SharedRunningAgent);
+                }
+                SessionDeliveryClaim::AlreadyDelivered(_) => {
+                    return Ok(Arc::new(LiveAgentBridge::new(
+                        session_id,
+                        self.controller.clone(),
+                        false,
+                        false,
+                    )) as SharedRunningAgent);
+                }
+                SessionDeliveryClaim::Uncertain(operation) => {
+                    return Err(RunningAgentError::Transport(format!(
+                        "operation {} has an uncertain outcome and requires reconciliation",
+                        operation.operation_id
+                    )));
+                }
+                SessionDeliveryClaim::Busy(operation) => {
+                    return Err(RunningAgentError::not_running(format!(
+                        "delivery operation {} is owned by another worker",
+                        operation.operation_id
+                    )));
+                }
+                SessionDeliveryClaim::BlockedByEarlierOperation(operation) => {
+                    return Err(RunningAgentError::not_running(format!(
+                        "delivery operation {} is waiting behind an earlier ordered input",
+                        operation.operation_id
+                    )));
+                }
+            };
+            (owner, vec![operation])
+        } else {
+            let owner = format!("session-materializer-{}", uuid::Uuid::new_v4());
+            let initial = if local_materializer_consumes_initial {
+                store
+                    .claim_pending_batch(session_id, &owner, LIVE_DELIVERY_CLAIM_TTL_SECS)
+                    .await
+                    .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+            } else {
+                store
+                    .claim_next_pending_through(
+                        session_id,
+                        &owner,
+                        LIVE_DELIVERY_CLAIM_TTL_SECS,
+                        i64::MAX,
+                    )
+                    .await
+                    .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+                    .into_iter()
+                    .collect()
+            };
+            (owner, initial)
+        };
+
+        // `Session` emitted its Dormant -> Resuming lifecycle event immediately
+        // before invoking this hook. Persist that event in the first operation
+        // before any materialization side effect.
+        if let Some(inbox) = self.inbox.as_ref() {
+            let primary = inbox.stored_operation()?;
+            if matches!(
+                primary.state,
+                SessionDeliveryState::Pending | SessionDeliveryState::Claimed
+            ) {
+                let primary_events = match inbox.durable_events(&primary.message) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        return Err(inbox
+                            .reject_before_transport(&store, &primary.operation_id, error)
+                            .await);
+                    }
+                };
+                if let Err(error) =
+                    store.replace_events(&primary.operation_id, &owner, &primary_events).await
+                {
+                    return Err(inbox
+                        .reject_before_transport(
+                            &store,
+                            &primary.operation_id,
+                            RunningAgentError::Transport(error.to_string()),
+                        )
+                        .await);
+                }
+                inbox.events_frozen.store(true, Ordering::Release);
+            }
+        }
+
+        let queued = initial.iter().map(|operation| operation.message.clone()).collect::<Vec<_>>();
+        if local_materializer_consumes_initial {
+            for operation in &initial {
+                store
+                    .mark_in_flight(&operation.operation_id, &owner)
+                    .await
+                    .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+            }
+        }
+
+        // Materialize the fresh handle. Local fork/import injects this exact
+        // ordered batch at launch; controller-owned runtimes receive the same
+        // stable operations immediately after resume.
+        let handle =
+            match self.materialize_handle(session_id, &queued, previous_status.clone()).await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    if local_materializer_consumes_initial {
+                        for operation in &initial {
+                            let _ = store
+                                .mark_uncertain(&operation.operation_id, &owner, &error.to_string())
+                                .await;
+                        }
+                    } else if self.inbox.is_some() {
+                        for operation in &initial {
+                            let _ = store
+                                .reject_claim_before_transport(
+                                    &operation.operation_id,
+                                    &owner,
+                                    &error.to_string(),
+                                )
+                                .await;
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+
+        let drain_result: RunningAgentResult<()> = async {
+            if !local_materializer_consumes_initial && !initial.is_empty() {
+                let _ =
+                    await_resume_prompt_registration(self.controller.as_ref(), session_id).await;
+            }
+            for operation in &initial {
+                if local_materializer_consumes_initial {
+                    store
+                        .mark_acknowledged(&operation.operation_id, &owner)
+                        .await
+                        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+                } else {
+                    consume_claimed_operation(&store, self.controller.as_ref(), operation, &owner)
+                        .await?;
+                }
+                finalize_stored_operation(&store, &self.session_store, &operation.operation_id)
+                    .await?;
+            }
+
+            // Keep draining until activation and enqueue share an empty-queue
+            // cut. An input appended during Resuming either joins one of these
+            // batches or observes Running and takes the live route itself.
+            loop {
+                let owner = format!("session-materializer-{}", uuid::Uuid::new_v4());
+                let batch: Vec<_> = store
+                    .claim_next_pending_through(
+                        session_id,
+                        &owner,
+                        LIVE_DELIVERY_CLAIM_TTL_SECS,
+                        i64::MAX,
+                    )
+                    .await
+                    .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+                    .into_iter()
+                    .collect();
+                if !batch.is_empty() {
+                    let _ =
+                        await_resume_prompt_registration(self.controller.as_ref(), session_id).await;
+                }
+                for operation in &batch {
+                    consume_claimed_operation(&store, self.controller.as_ref(), operation, &owner)
+                        .await?;
+                    finalize_stored_operation(&store, &self.session_store, &operation.operation_id)
+                        .await?;
+                }
+                if !batch.is_empty() {
+                    continue;
+                }
+
+                let unresolved = store
+                    .next_unresolved_for_session(session_id)
+                    .await
+                    .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+                if let Some(operation) = unresolved {
+                    match operation.state {
+                        SessionDeliveryState::Acknowledged => {
+                            finalize_stored_operation(
+                                &store,
+                                &self.session_store,
+                                &operation.operation_id,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        SessionDeliveryState::Reconciled
+                            if operation.reconciliation_outcome.as_deref()
+                                == Some("delivered") =>
+                        {
+                            finalize_stored_operation(
+                                &store,
+                                &self.session_store,
+                                &operation.operation_id,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        SessionDeliveryState::Uncertain => {
+                            return Err(RunningAgentError::Transport(format!(
+                                "operation {} became uncertain while resuming; reconciliation required",
+                                operation.operation_id
+                            )));
+                        }
+                        _ => {
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                    }
+                }
+
+                if activate_session_and_project_status(
+                    &store,
+                    &self.session_store,
+                    session_id,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+                // Another actor may have published Running after this
+                // materializer's final empty-queue check (for example the
+                // runtime registration path). Treat that as the same completed
+                // activation. Spinning while the durable queue is empty would
+                // strand the request forever. Any other transition is a real
+                // ownership conflict and must fail before another send.
+                let current_status = self
+                    .session_store
+                    .get_session(session_id)
+                    .await
+                    .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+                    .ok_or_else(|| RunningAgentError::not_running("session disappeared"))?
+                    .session
+                    .status;
+                match current_status {
+                    SessionStatus::Running => return Ok(()),
+                    SessionStatus::Resuming => {}
+                    other => {
+                        return Err(RunningAgentError::not_running(format!(
+                            "session {session_id} changed to {other} while activating the durable inbox"
+                        )));
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        .await;
+
+        match drain_result {
+            Ok(()) => Ok(handle),
+            Err(error) => {
+                let stop_error = handle.stop().await.err();
+                let restore_error = async {
+                    let Some(mut current) = self.session_store.get_session(session_id).await?
+                    else {
+                        anyhow::bail!("session {session_id} disappeared during failed inbox drain");
+                    };
+                    if matches!(
+                        current.session.status,
+                        SessionStatus::Resuming | SessionStatus::Running
+                    ) {
+                        current.session.status = previous_status;
+                        self.session_store.update_session(session_id, &current).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+                .err();
+                Err(RunningAgentError::Transport(format!(
+                    "{error}{}{}",
+                    stop_error
+                        .map(|stop| format!("; resumed runtime stop failed: {stop}"))
+                        .unwrap_or_default(),
+                    restore_error
+                        .map(|restore| format!("; dormant status restore failed: {restore}"))
+                        .unwrap_or_default()
+                )))
+            }
+        }
+    }
 }
 
-fn rest_delivery_session(
+async fn consume_claimed_operation(
+    store: &SessionDeliveryStore<'_>,
+    controller: &dyn TaskController,
+    operation: &SessionDeliveryOperation,
+    owner: &str,
+) -> RunningAgentResult<()> {
+    store
+        .mark_in_flight(&operation.operation_id, owner)
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    match controller
+        .send_prompt_operation(
+            &operation.session_id,
+            &operation.operation_id,
+            &operation.message,
+        )
+        .await
+    {
+        Ok(()) => store
+            .mark_acknowledged(&operation.operation_id, owner)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string())),
+        Err(
+            error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable {
+                ..
+            },
+        )
+        | Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected { .. }) =>
+        {
+            store
+                .mark_rejected(&operation.operation_id, owner, &error.to_string())
+                .await
+                .map_err(|db_error| RunningAgentError::Transport(db_error.to_string()))?;
+            Err(map_structured_prompt_delivery_error(error))
+        }
+        Err(error) => {
+            store
+                .mark_uncertain(&operation.operation_id, owner, &error.to_string())
+                .await
+                .map_err(|db_error| RunningAgentError::Transport(db_error.to_string()))?;
+            Err(map_structured_prompt_delivery_error(error))
+        }
+    }
+}
+
+/// Drain durable inputs when a freshly started/restarted ACP launcher registers
+/// its structured consumer. This is the materializer pickup path for inputs
+/// queued while the session was `Provisioning` or while the REST process was
+/// down. It uses the same stable operation id and acknowledgement protocol as
+/// live delivery; ambiguous outcomes stop the drain and remain quarantined.
+pub(crate) async fn drain_registered_session_inbox(
+    session_store: Arc<dyn SessionStore>,
+    subscribers: ah_core::structured_prompt::PromptSubscriberRegistry,
+    session_id: String,
+    max_delivery_sequence: Option<i64>,
+) -> RunningAgentResult<()> {
+    let store = session_store.session_delivery_worker_store().ok_or_else(|| {
+        RunningAgentError::not_supported(
+            "registered session inbox drain requires an explicit background-worker store",
+        )
+    })?;
+    let max_delivery_sequence = max_delivery_sequence.unwrap_or(i64::MAX);
+    loop {
+        let owner = format!("registered-materializer-{}", uuid::Uuid::new_v4());
+        let batch: Vec<_> = store
+            .claim_next_pending_through(
+                &session_id,
+                &owner,
+                LIVE_DELIVERY_CLAIM_TTL_SECS,
+                max_delivery_sequence,
+            )
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+            .into_iter()
+            .collect();
+        for operation in &batch {
+            store
+                .mark_in_flight(&operation.operation_id, &owner)
+                .await
+                .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+            match subscribers
+                .send_prompt_operation(
+                    &session_id,
+                    &operation.operation_id,
+                    operation.message.as_bytes().to_vec(),
+                )
+                .await
+            {
+                Ok(()) => store
+                    .mark_acknowledged(&operation.operation_id, &owner)
+                    .await
+                    .map_err(|error| RunningAgentError::Transport(error.to_string()))?,
+                Err(
+                    error
+                    @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable {
+                        ..
+                    },
+                )
+                | Err(
+                    error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected {
+                        ..
+                    },
+                ) => {
+                    store
+                        .mark_rejected(&operation.operation_id, &owner, &error.to_string())
+                        .await
+                        .map_err(|db_error| RunningAgentError::Transport(db_error.to_string()))?;
+                    return Err(map_structured_prompt_delivery_error(error));
+                }
+                Err(error) => {
+                    store
+                        .mark_uncertain(&operation.operation_id, &owner, &error.to_string())
+                        .await
+                        .map_err(|db_error| RunningAgentError::Transport(db_error.to_string()))?;
+                    return Err(map_structured_prompt_delivery_error(error));
+                }
+            }
+            finalize_stored_operation(&store, &session_store, &operation.operation_id).await?;
+        }
+        if !batch.is_empty() {
+            continue;
+        }
+
+        let Some(operation) = store
+            .next_unresolved_for_session_through(&session_id, max_delivery_sequence)
+            .await
+            .map_err(|error| RunningAgentError::Transport(error.to_string()))?
+        else {
+            // Only a Dormant-delivery reservation uses Resuming. Provisioning
+            // and ordinary Running sessions retain their owner-controlled
+            // lifecycle status.
+            activate_session_and_project_status(&store, &session_store, &session_id).await?;
+            return Ok(());
+        };
+        match operation.state {
+            SessionDeliveryState::Acknowledged => {
+                finalize_stored_operation(&store, &session_store, &operation.operation_id).await?;
+            }
+            SessionDeliveryState::Reconciled
+                if operation.reconciliation_outcome.as_deref() == Some("delivered") =>
+            {
+                finalize_stored_operation(&store, &session_store, &operation.operation_id).await?;
+            }
+            SessionDeliveryState::Uncertain => {
+                return Err(RunningAgentError::Transport(format!(
+                    "operation {} has an uncertain outcome and requires reconciliation",
+                    operation.operation_id
+                )));
+            }
+            // Another live request/materializer owns this ordered head. It will
+            // finish the drain; do not compete or spin.
+            _ => return Ok(()),
+        }
+    }
+}
+
+async fn rest_delivery_session(
     session_store: Arc<dyn SessionStore>,
     controller: Arc<dyn TaskController>,
     session_id: &str,
@@ -623,18 +1891,19 @@ fn rest_delivery_session(
     inbox: &RestSessionInbox,
 ) -> Session {
     let liveness = status.liveness();
-    // Keep a late-bound bridge even for an observed dormant session. Its
-    // `is_running` probe re-reads persisted status at `Session::deliver`'s
-    // routing point, closing the authorization/attribution-to-route window
-    // without attempting both transports. A true Resuming observation remains
-    // explicit so the in-flight runtime owns consumption of the durable inbox.
+    // Keep a late-bound bridge even for an observed dormant session. The inbox
+    // returns the status observed atomically with enqueue, closing the
+    // enqueue-vs-activation race without attempting both transports.
+    let structured_prompt = controller.structured_prompt_ready(session_id).await;
     let bridge: SharedRunningAgent = Arc::new(
         LiveAgentBridge::new(
             session_id,
             controller.clone(),
             matches!(liveness, ah_rest_api_contract::SessionLiveness::Live),
+            structured_prompt,
         )
-        .with_session_store(session_store.clone()),
+        .with_session_store(session_store.clone())
+        .with_durable_inbox(inbox.clone()),
     );
     let mut session = Session::live(session_id, bridge);
     if matches!(liveness, ah_rest_api_contract::SessionLiveness::Resuming) {
@@ -658,6 +1927,7 @@ fn map_session_delivery_error(error: RunningAgentError) -> ServerError {
         RunningAgentError::NotRunning(reason) => ServerError::Conflict(format!(
             "session routing changed before message delivery: {reason}"
         )),
+        RunningAgentError::NotSupported(reason) => ServerError::StructuredPromptUnavailable(reason),
         error => ServerError::Internal(format!("failed to deliver message: {error}")),
     }
 }
@@ -670,9 +1940,8 @@ fn map_session_delivery_error(error: RunningAgentError) -> ServerError {
 /// `liveness_status` is the caller's latest observation. The delivery boundary
 /// refreshes the persisted status before deciding whether `Session::deliver`
 /// pushes to the live agent or resumes the dormant one. After routing, the
-/// captured messages are flushed to the durable recorded history (so a
-/// live-path message is not lost if the process dies before consuming it — the
-/// resume path already flushed them itself).
+/// captured messages are flushed to the durable recorded history after either
+/// successful route, following any lifecycle or roster events it emitted.
 pub async fn deliver_to_session(
     session_store: Arc<dyn SessionStore>,
     controller: Option<Arc<dyn TaskController>>,
@@ -706,6 +1975,113 @@ pub async fn deliver_to_session(
 /// caller must authorize `session_id` for its tenant or sharing grant before
 /// calling. The unscoped refresh below only re-reads that already-authorized
 /// session's routing state; it must never be used to discover a session id.
+fn session_delivery_idempotency_key(
+    message: &str,
+    deliverer: SessionDeliverer,
+    from: Option<&Participant>,
+    completion: &SessionDeliveryCompletion,
+    history_actor: &str,
+) -> ServerResult<String> {
+    // `decided_at` is intentionally absent: it is generated by the server on
+    // each retry and the first durable reservation owns that timestamp. Every
+    // caller-controlled source-decision field remains part of the identity.
+    let completion = match completion {
+        SessionDeliveryCompletion::Direct => serde_json::json!({"kind": "direct"}),
+        SessionDeliveryCompletion::Suggestion {
+            suggestion_id,
+            decided_by,
+            edited_body,
+            audit_events,
+            ..
+        } => serde_json::json!({
+            "kind": "suggestion",
+            "suggestionId": suggestion_id,
+            "decidedBy": decided_by,
+            "editedBody": edited_body,
+            "auditEvents": audit_events,
+        }),
+        SessionDeliveryCompletion::Feedback {
+            feedback_id,
+            response_json,
+            response_comment,
+            responder_user_id,
+        } => serde_json::json!({
+            "kind": "feedback",
+            "feedbackId": feedback_id,
+            "responseJson": response_json,
+            "responseComment": response_comment,
+            "responderUserId": responder_user_id,
+        }),
+    };
+    serde_json::to_string(&serde_json::json!({
+        "version": 1,
+        "message": message,
+        "deliverer": deliverer,
+        "from": from,
+        "historyActor": history_actor,
+        "completion": completion,
+    }))
+    .map_err(|error| ServerError::Internal(format!("serialize delivery identity: {error}")))
+}
+
+/// Caller-owned values that identify a durable REST prompt operation.
+///
+/// The session and message remain borrowed for the duration of delivery; the
+/// participant and stable operation identity move into the durable request.
+pub(crate) struct PromptDeliveryRequest<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) liveness_status: SessionStatus,
+    pub(crate) message: &'a str,
+    pub(crate) deliverer: SessionDeliverer,
+    pub(crate) from: Option<Participant>,
+    pub(crate) operation_id: String,
+    pub(crate) idempotency_key: String,
+}
+
+/// An approved suggestion plus the context and audit records that must commit
+/// atomically with its durable delivery.
+pub(crate) struct PreframedSuggestionRequest<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) liveness_status: SessionStatus,
+    pub(crate) message: &'a str,
+    pub(crate) context_events: Vec<SessionEvent>,
+    pub(crate) suggestion_id: String,
+    pub(crate) decided_by: String,
+    pub(crate) edited_body: Option<String>,
+    pub(crate) decided_at: i64,
+    pub(crate) audit_events: Vec<SessionDeliveryAuditEvent>,
+}
+
+/// A feedback answer and the canonical source/history values finalized after
+/// its durable delivery is acknowledged.
+pub(crate) struct FeedbackResponseRequest<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) liveness_status: SessionStatus,
+    pub(crate) message: &'a str,
+    pub(crate) response_event: SessionEvent,
+    pub(crate) feedback_id: i64,
+    pub(crate) response_json: String,
+    pub(crate) response_comment: Option<String>,
+    pub(crate) responder_user_id: Option<String>,
+}
+
+/// Complete request consumed by the common durable-delivery implementation.
+/// Wrapper-specific request types above constrain which combinations their
+/// callers can construct while this type keeps the shared routing path DRY.
+struct DurableDeliveryRequest<'a> {
+    lifecycle: Option<Arc<dyn ah_running_agent::SessionLifecycleSink>>,
+    session_id: &'a str,
+    liveness_status: SessionStatus,
+    message: &'a str,
+    deliverer: SessionDeliverer,
+    from: Option<Participant>,
+    context_events: Vec<SessionEvent>,
+    completion: SessionDeliveryCompletion,
+    operation_id_override: Option<String>,
+    idempotency_key_override: Option<String>,
+    history_actor: &'static str,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_to_session_as(
     session_store: Arc<dyn SessionStore>,
@@ -717,15 +2093,189 @@ pub async fn deliver_to_session_as(
     deliverer: SessionDeliverer,
     from: Option<Participant>,
 ) -> ServerResult<SessionDeliveryOutcome> {
+    deliver_to_session_as_inner(
+        session_store,
+        controller,
+        DurableDeliveryRequest {
+            lifecycle,
+            session_id,
+            liveness_status,
+            message,
+            deliverer,
+            from,
+            context_events: Vec::new(),
+            completion: SessionDeliveryCompletion::Direct,
+            operation_id_override: None,
+            idempotency_key_override: None,
+            history_actor: "user",
+        },
+    )
+    .await
+    .map(|(outcome, _newly_finalized)| outcome)
+}
+
+/// REST prompt variant with a caller-visible idempotency key. The key is
+/// reserved before transport and lets the HTTP surface report the exact
+/// durable state, including an ambiguous outcome that requires reconciliation.
+pub(crate) async fn deliver_prompt_operation(
+    session_store: Arc<dyn SessionStore>,
+    controller: Option<Arc<dyn TaskController>>,
+    request: PromptDeliveryRequest<'_>,
+) -> ServerResult<SessionDeliveryOutcome> {
+    let PromptDeliveryRequest {
+        session_id,
+        liveness_status,
+        message,
+        deliverer,
+        from,
+        operation_id,
+        idempotency_key,
+    } = request;
+    deliver_to_session_as_inner(
+        session_store,
+        controller,
+        DurableDeliveryRequest {
+            lifecycle: None,
+            session_id,
+            liveness_status,
+            message,
+            deliverer,
+            from,
+            context_events: Vec::new(),
+            completion: SessionDeliveryCompletion::Direct,
+            operation_id_override: Some(operation_id),
+            idempotency_key_override: Some(idempotency_key),
+            history_actor: "user",
+        },
+    )
+    .await
+    .map(|(outcome, _newly_finalized)| outcome)
+}
+
+/// Moderated approval variant whose source decision is completed in the same
+/// transaction as delivered history and the terminal operation state.
+pub(crate) async fn deliver_preframed_suggestion(
+    session_store: Arc<dyn SessionStore>,
+    controller: Option<Arc<dyn TaskController>>,
+    request: PreframedSuggestionRequest<'_>,
+) -> ServerResult<(SessionDeliveryOutcome, bool)> {
+    let PreframedSuggestionRequest {
+        session_id,
+        liveness_status,
+        message,
+        context_events,
+        suggestion_id,
+        decided_by,
+        edited_body,
+        decided_at,
+        audit_events,
+    } = request;
+    deliver_to_session_as_inner(
+        session_store,
+        controller,
+        DurableDeliveryRequest {
+            lifecycle: None,
+            session_id,
+            liveness_status,
+            message,
+            deliverer: SessionDeliverer::Human,
+            from: None,
+            context_events,
+            completion: SessionDeliveryCompletion::Suggestion {
+                suggestion_id,
+                decided_by,
+                edited_body,
+                decided_at,
+                audit_events,
+            },
+            operation_id_override: None,
+            idempotency_key_override: None,
+            history_actor: "user",
+        },
+    )
+    .await
+}
+
+/// Deliver a human feedback answer while deferring both the feedback terminal
+/// state and its canonical history to the journal's acknowledged finalization
+/// transaction. A queued result intentionally leaves the feedback pending;
+/// the materializer completes it after the structured consumer acknowledges.
+pub(crate) async fn deliver_feedback_response(
+    session_store: Arc<dyn SessionStore>,
+    controller: Option<Arc<dyn TaskController>>,
+    request: FeedbackResponseRequest<'_>,
+) -> ServerResult<SessionDeliveryOutcome> {
+    let FeedbackResponseRequest {
+        session_id,
+        liveness_status,
+        message,
+        response_event,
+        feedback_id,
+        response_json,
+        response_comment,
+        responder_user_id,
+    } = request;
+    deliver_to_session_as_inner(
+        session_store,
+        controller,
+        DurableDeliveryRequest {
+            lifecycle: None,
+            session_id,
+            liveness_status,
+            message,
+            deliverer: SessionDeliverer::Human,
+            from: None,
+            context_events: vec![response_event],
+            completion: SessionDeliveryCompletion::Feedback {
+                feedback_id,
+                response_json,
+                response_comment,
+                responder_user_id,
+            },
+            operation_id_override: None,
+            idempotency_key_override: None,
+            history_actor: "user",
+        },
+    )
+    .await
+    .map(|(outcome, _newly_finalized)| outcome)
+}
+
+async fn deliver_to_session_as_inner(
+    session_store: Arc<dyn SessionStore>,
+    controller: Option<Arc<dyn TaskController>>,
+    request: DurableDeliveryRequest<'_>,
+) -> ServerResult<(SessionDeliveryOutcome, bool)> {
+    let DurableDeliveryRequest {
+        lifecycle,
+        session_id,
+        liveness_status,
+        message,
+        deliverer,
+        from,
+        context_events,
+        completion,
+        operation_id_override,
+        idempotency_key_override,
+        history_actor,
+    } = request;
     let controller = controller
         .ok_or_else(|| ServerError::NotImplemented("session delivery unavailable".into()))?;
-    let inbox = RestSessionInbox::new();
     // Callers commonly authorize and resolve attribution before they reach this
     // boundary.  A queued task can become live during that work, so their
     // `InternalSession` is only an observation, not routing authority.  Refresh
     // at the single live/dormant decision point; otherwise a live runtime can be
     // sent through the resume recipe and rejected as a duplicate runtime.
-    let current_status = refresh_delivery_status(&session_store, session_id).await?;
+    let current = session_store
+        .get_session(session_id)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to refresh session before message delivery: {error}"
+            ))
+        })?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    let current_status = current.session.status.clone();
     if current_status != liveness_status {
         tracing::debug!(
             %session_id,
@@ -734,33 +2284,85 @@ pub async fn deliver_to_session_as(
             "session status changed before message delivery; routing on current state"
         );
     }
+    let recording = RecordingLifecycleSink::new();
+    let org_id = current
+        .session
+        .org_id
+        .clone()
+        .unwrap_or_else(|| TenantContext::default().org_id().as_str().to_string());
+    let operation_id = operation_id_override.unwrap_or_else(|| match &completion {
+        SessionDeliveryCompletion::Suggestion { suggestion_id, .. } => {
+            stable_session_delivery_operation_id(&org_id, session_id, "suggestion", suggestion_id)
+        }
+        SessionDeliveryCompletion::Feedback { feedback_id, .. } => {
+            stable_session_delivery_operation_id(
+                &org_id,
+                session_id,
+                "feedback",
+                &feedback_id.to_string(),
+            )
+        }
+        SessionDeliveryCompletion::Direct => uuid::Uuid::new_v4().to_string(),
+    });
+    let idempotency_key = match idempotency_key_override {
+        Some(key) => key,
+        None => session_delivery_idempotency_key(
+            message,
+            deliverer,
+            from.as_ref(),
+            &completion,
+            history_actor,
+        )?,
+    };
+    if session_store.session_delivery_store(&org_id).is_none() {
+        return Err(ServerError::NotImplemented(
+            "session delivery requires a database-backed durable inbox".into(),
+        ));
+    }
+    let inbox = RestSessionInbox::new(RestSessionInboxConfig {
+        session_store: session_store.clone(),
+        operation_id,
+        org_id,
+        recording: recording.clone(),
+        context_events,
+        history_actor,
+        completion,
+        idempotency_key,
+    });
     let mut session = rest_delivery_session(
         session_store.clone(),
         controller.clone(),
         session_id,
         &current_status,
         &inbox,
-    );
-    // For an attributed delivery, capture the emitted lifecycle events
-    // (participant roster transitions + `SessionResumed{participant_id}`) so
-    // they can be flushed to the durable recorded history — that is what makes
-    // the roster reconstructable via `GET /participants`. Any externally-passed
-    // sink is chained alongside the internal recorder.
-    let recording = RecordingLifecycleSink::new();
-    let attributed = from.is_some();
-    if attributed {
-        match lifecycle {
-            Some(external) => {
-                session.set_lifecycle_sink(Arc::new(CompositeLifecycleSink::new(vec![
-                    external,
-                    Arc::new(recording.clone()),
-                ])))
-            }
-            None => session.set_lifecycle_sink(Arc::new(recording.clone())),
-        }
-    } else if let Some(sink) = lifecycle {
-        session.set_lifecycle_sink(sink);
+    )
+    .await;
+    if from.is_some() {
+        let events = session_store.get_session_events(session_id).await.map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to restore participant context before delivery: {error}"
+            ))
+        })?;
+        let roster = SessionRoster::from_events(&events);
+        let active_participant_ids = roster
+            .participants
+            .into_iter()
+            .filter(|entry| entry.state != ParticipantState::Left)
+            .map(|entry| entry.participant.participant_id);
+        let preamble_injected = events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::ContextInjection(injection)
+                    if injection.tag == ContextInjectionTag::Preamble
+            )
+        });
+        session.restore_participant_context(active_participant_ids, preamble_injected);
     }
+    // Capture every emitted lifecycle event so a dormant human continuation is
+    // just as durable as a Manager/participant continuation. Participant roster
+    // transitions and attribution context also flow through this recorder. Any
+    // externally supplied observer is chained alongside it.
+    session.set_lifecycle_sink(Arc::new(recording.clone()));
 
     let outcome = match from {
         Some(participant) => session
@@ -770,39 +2372,32 @@ pub async fn deliver_to_session_as(
         None => session.deliver(message, deliverer).await.map_err(map_session_delivery_error)?,
     };
 
-    // Flush the captured roster / resume lifecycle events to the durable
-    // recorded history so `SessionRoster::from_events` reconstructs the roster.
-    if attributed {
-        for event in recording.captured() {
-            session_store.add_session_event(session_id, event).await.map_err(|e| {
-                ServerError::Internal(format!("failed to record participant event: {e}"))
-            })?;
-        }
+    let newly_finalized = if !matches!(outcome, SessionDeliveryOutcome::Queued) {
+        let newly_finalized = inbox.finalize().await.map_err(map_session_delivery_error)?;
+        let operation = inbox.stored_operation().map_err(map_session_delivery_error)?;
+        let store = inbox.store().map_err(map_session_delivery_error)?;
+        let operation = store
+            .get(&operation.operation_id)
+            .await
+            .map_err(|error| ServerError::Internal(error.to_string()))?
+            .ok_or_else(|| ServerError::Internal("finalized delivery disappeared".into()))?;
+        project_finalized_operation(&store, &session_store, &operation)
+            .await
+            .map_err(map_session_delivery_error)?;
+        newly_finalized
+    } else {
+        false
+    };
+
+    // Optional observers are notified only after the selected transport and
+    // durable lifecycle writes succeed. Sending to them from inside
+    // `Session::deliver` would leak false roster/resume events when the live
+    // structured-prompt write is rejected.
+    if let Some(external) = lifecycle {
+        recording.replay_to(session_id, external.as_ref());
     }
 
-    // On the Live / Resuming paths the inbox capture has not yet been flushed to
-    // the durable history (the resume path flushes itself). Flush now so the
-    // message survives process death even on the live path.
-    if !matches!(outcome, SessionDeliveryOutcome::ResumedAndConsumed) {
-        for captured in inbox.captured() {
-            session_store
-                .add_session_event(
-                    session_id,
-                    SessionEvent::log(
-                        SessionLogLevel::Info,
-                        format!("user: {captured}"),
-                        None,
-                        chrono::Utc::now().timestamp_millis() as u64,
-                    ),
-                )
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!("failed to persist delivered message: {e}"))
-                })?;
-        }
-    }
-
-    Ok(outcome)
+    Ok((outcome, newly_finalized))
 }
 
 /// Continue a `Dormant` session from its canonical history **without** a new
@@ -833,8 +2428,28 @@ pub async fn resume_session_continuation(
     let controller = controller
         .ok_or_else(|| ServerError::NotImplemented("session resume unavailable".into()))?;
 
-    let inbox = RestSessionInbox::new();
-    let resumer = rest_session_resumer(session_store, controller, inbox);
+    let current = session_store
+        .get_session(session_id)
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    let org_id = current
+        .session
+        .org_id
+        .unwrap_or_else(|| TenantContext::default().org_id().as_str().to_string());
+    if session_store.session_delivery_store(&org_id).is_none() {
+        return Err(ServerError::NotImplemented(
+            "session resume requires the database-backed durable inbox".into(),
+        ));
+    }
+    let resumer =
+        RestSessionResumer::continuation(session_store.clone(), controller.clone(), org_id);
+    let resumer = match controller.resume_materialization() {
+        ResumeMaterialization::ControllerOwned => resumer,
+        ResumeMaterialization::LocalFilesystemFork => resumer.with_machinery(Arc::new(
+            ProductionResumeMachinery::for_controller(controller, session_store),
+        )),
+    };
 
     // Drive the resume seam directly (no queued message): reconstruct history,
     // fork, import_session, launch, and adopt under the same session id.
@@ -845,16 +2460,23 @@ pub async fn resume_session_continuation(
     Ok(true)
 }
 
-/// A [`SessionLifecycleSink`] that captures every emitted lifecycle event into
-/// an in-memory buffer synchronously (the trait is sync), so the async dispatch
-/// helper can flush them to the durable recorded history afterwards.
+/// A [`SessionLifecycleSink`] that captures every emitted lifecycle event and
+/// status transition into an in-memory buffer synchronously (the trait is
+/// sync), so the async dispatch helper can flush durable events and notify any
+/// external observer only after delivery succeeds.
 ///
 /// This is what makes a Manager-driven `SessionResumed{deliverer=Manager}`
 /// observable in the recorded session-event stream — the signal the
 /// Prevented-Halts metric (`specs/Public/Prevented-Halts-Metric.md`) reads.
 #[derive(Clone, Default)]
 pub struct RecordingLifecycleSink {
-    events: Arc<Mutex<Vec<SessionEvent>>>,
+    actions: Arc<Mutex<Vec<RecordedLifecycleAction>>>,
+}
+
+#[derive(Clone)]
+enum RecordedLifecycleAction {
+    Event(Box<SessionEvent>),
+    Status(SessionStatus),
 }
 
 impl RecordingLifecycleSink {
@@ -865,65 +2487,63 @@ impl RecordingLifecycleSink {
 
     /// Snapshot of every lifecycle event captured so far, in emit order.
     pub fn captured(&self) -> Vec<SessionEvent> {
-        self.events.lock().expect("lifecycle sink mutex poisoned").clone()
+        self.actions
+            .lock()
+            .expect("lifecycle sink mutex poisoned")
+            .iter()
+            .filter_map(|action| match action {
+                RecordedLifecycleAction::Event(event) => Some(event.as_ref().clone()),
+                RecordedLifecycleAction::Status(_) => None,
+            })
+            .collect()
+    }
+
+    fn replay_to(&self, session_id: &str, sink: &dyn SessionLifecycleSink) {
+        let actions = self.actions.lock().expect("lifecycle sink mutex poisoned").clone();
+        for action in actions {
+            match action {
+                RecordedLifecycleAction::Event(event) => sink.record_event(session_id, *event),
+                RecordedLifecycleAction::Status(status) => sink.persist_status(session_id, status),
+            }
+        }
     }
 }
 
 impl SessionLifecycleSink for RecordingLifecycleSink {
     fn record_event(&self, _session_id: &str, event: SessionEvent) {
-        self.events.lock().expect("lifecycle sink mutex poisoned").push(event);
+        self.actions
+            .lock()
+            .expect("lifecycle sink mutex poisoned")
+            .push(RecordedLifecycleAction::Event(Box::new(event)));
     }
 
-    fn persist_status(&self, _session_id: &str, _status: SessionStatus) {
-        // The dispatch helper below owns status persistence via the resumer /
-        // the session store; the recording sink only mirrors events.
-    }
-}
-
-/// A [`SessionLifecycleSink`] that fans every emitted event / status out to a
-/// list of inner sinks, so an attributed delivery can both capture roster
-/// events (for durable flush) and forward them to an externally-supplied sink.
-pub struct CompositeLifecycleSink {
-    sinks: Vec<Arc<dyn SessionLifecycleSink>>,
-}
-
-impl CompositeLifecycleSink {
-    /// Build a composite over the given inner sinks.
-    pub fn new(sinks: Vec<Arc<dyn SessionLifecycleSink>>) -> Self {
-        Self { sinks }
+    fn persist_status(&self, _session_id: &str, status: SessionStatus) {
+        self.actions
+            .lock()
+            .expect("lifecycle sink mutex poisoned")
+            .push(RecordedLifecycleAction::Status(status));
     }
 }
 
-impl SessionLifecycleSink for CompositeLifecycleSink {
-    fn record_event(&self, session_id: &str, event: SessionEvent) {
-        for sink in &self.sinks {
-            sink.record_event(session_id, event.clone());
-        }
-    }
-
-    fn persist_status(&self, session_id: &str, status: SessionStatus) {
-        for sink in &self.sinks {
-            sink.persist_status(session_id, status.clone());
-        }
-    }
-}
-
-/// The REST-backed [`FeedbackAnswerSink`]: advances the originating feedback
-/// request's lifecycle to `Answered` via the feedback-request store's `respond`
-/// (which sets the row to [`ah_local_db::FeedbackStatus::Answered`]).
+/// The REST-backed [`FeedbackAnswerSink`] finalizes the feedback source,
+/// acknowledged history, and stable delivery operation in one transaction.
+/// Queued operations remain pending for the active materializer; ambiguous
+/// outcomes remain quarantined until explicit reconciliation.
 ///
 /// This is the concrete seam the Manager's answer-a-blocking-question path uses
 /// to resolve the request it is unblocking — the analogue of a human posting to
 /// `POST /feedback/{fid}/respond`, but attributed to the Manager.
 pub struct RestFeedbackAnswerSink {
-    db: sqlx::AnyPool,
-    tenant: TenantContext,
+    inbox: RestSessionInbox,
+    session_store: Arc<dyn SessionStore>,
 }
 
 impl RestFeedbackAnswerSink {
-    /// Build the sink over the shared pool and the acting tenant context.
-    pub fn new(db: sqlx::AnyPool, tenant: TenantContext) -> Self {
-        Self { db, tenant }
+    fn new(inbox: RestSessionInbox, session_store: Arc<dyn SessionStore>) -> Self {
+        Self {
+            inbox,
+            session_store,
+        }
     }
 }
 
@@ -932,25 +2552,46 @@ impl FeedbackAnswerSink for RestFeedbackAnswerSink {
     async fn mark_answered(
         &self,
         _session_id: &str,
-        request_id: &str,
-        answer: &str,
+        _request_id: &str,
+        _answer: &str,
     ) -> Result<(), FeedbackAnswerError> {
-        let fid = request_id.parse::<i64>().map(FeedbackRequestId).map_err(|e| {
-            FeedbackAnswerError::Store(format!("invalid feedback id {request_id:?}: {e}"))
-        })?;
-        let store = FeedbackRequestStore::new(&self.db, &self.tenant);
-        store
-            // No authenticated per-user identity in this OSS delivery path;
-            // the commercial platform layer stamps the responder for PM0.
-            .respond(
-                fid,
-                serde_json::Value::String(answer.to_string()),
-                None,
-                None,
-            )
+        let operation = self
+            .inbox
+            .stored_operation()
+            .map_err(|error| FeedbackAnswerError::Store(error.to_string()))?;
+        let store = self
+            .inbox
+            .store()
+            .map_err(|error| FeedbackAnswerError::Store(error.to_string()))?;
+        let state = store
+            .get(&operation.operation_id)
             .await
-            .map(|_| ())
-            .map_err(|e| FeedbackAnswerError::Store(e.to_string()))
+            .map_err(|error| FeedbackAnswerError::Store(error.to_string()))?
+            .ok_or_else(|| FeedbackAnswerError::Store("delivery operation disappeared".into()))?
+            .state;
+        if matches!(
+            state,
+            SessionDeliveryState::Pending
+                | SessionDeliveryState::Claimed
+                | SessionDeliveryState::InFlight
+                | SessionDeliveryState::Rejected
+        ) {
+            // Queued during Resuming: the running materializer owns completion.
+            return Ok(());
+        }
+        self.inbox
+            .finalize()
+            .await
+            .map_err(|error| FeedbackAnswerError::Store(error.to_string()))?;
+        let operation = store
+            .get(&operation.operation_id)
+            .await
+            .map_err(|error| FeedbackAnswerError::Store(error.to_string()))?
+            .ok_or_else(|| FeedbackAnswerError::Store("finalized operation disappeared".into()))?;
+        project_finalized_operation(&store, &self.session_store, &operation)
+            .await
+            .map_err(|error| FeedbackAnswerError::Store(error.to_string()))?;
+        Ok(())
     }
 }
 
@@ -962,19 +2603,19 @@ impl FeedbackAnswerSink for RestFeedbackAnswerSink {
 /// This is the production wiring of the manager harness `sendPrompt` seam and
 /// the Manager feedback-response path:
 ///
-/// - It builds the same transient [`Session`] (durable inbox + resume machinery
+/// - It builds the same request-scoped [`Session`] (durable inbox + resume machinery
 ///   plus a recording lifecycle sink) the human-delivery path
 ///   ([`deliver_to_session`]) builds, so routing (push-to-live vs. resume-dormant)
 ///   is identical.
 /// - It hands the decision to [`ManagerDelivery::carry_out`], which distinguishes
-///   the parked answer path (advance the originating feedback request to
-///   `Answered` via [`RestFeedbackAnswerSink`], then deliver the answer as the
-///   Manager) from the turn-end continue/steer path (deliver the continuation as
-///   the Manager, touching no feedback request).
-/// - It then flushes the captured lifecycle events (including
-///   `SessionResumed{deliverer=Manager}` on the dormant path) and the durable
-///   inbox to the recorded session-event stream so the prevented halt is
-///   observable.
+///   the parked answer path (deliver the answer as the Manager, then advance
+///   the originating feedback request to `Answered` via
+///   [`RestFeedbackAnswerSink`]) from the turn-end continue/steer path (deliver
+///   the continuation as the Manager, touching no feedback request).
+/// - Acknowledged operations atomically finalize captured lifecycle events
+///   (including `SessionResumed{deliverer=Manager}` on the dormant path), the
+///   delivered message, and any feedback answer. Rejected or uncertain delivery
+///   cannot create false terminal source state or delivered history.
 ///
 /// `liveness_status` is the caller's latest observation. This boundary refreshes
 /// it and uses the same late transport guards as human/participant delivery.
@@ -982,7 +2623,7 @@ impl FeedbackAnswerSink for RestFeedbackAnswerSink {
 pub async fn deliver_manager_decision(
     session_store: Arc<dyn SessionStore>,
     controller: Option<Arc<dyn TaskController>>,
-    db: sqlx::AnyPool,
+    _db: sqlx::AnyPool,
     tenant: TenantContext,
     session_id: &str,
     liveness_status: SessionStatus,
@@ -991,9 +2632,13 @@ pub async fn deliver_manager_decision(
 ) -> ServerResult<DeliveredDecision> {
     let controller = controller
         .ok_or_else(|| ServerError::NotImplemented("manager delivery unavailable".into()))?;
-    let inbox = RestSessionInbox::new();
     let lifecycle = RecordingLifecycleSink::new();
-    let current_status = refresh_delivery_status(&session_store, session_id).await?;
+    let current = session_store
+        .get_session(session_id)
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    let current_status = current.session.status.clone();
     if current_status != liveness_status {
         tracing::debug!(
             %session_id,
@@ -1002,54 +2647,92 @@ pub async fn deliver_manager_decision(
             "session status changed before manager delivery; routing on current state"
         );
     }
+    let completion = match (&decision_point.implementer_state, &outcome.consent) {
+        (ImplementerState::ParkedOnQuestion { request_id, .. }, ConsentDecision::Act(action))
+            if action.kind() == ManagerActionKind::AnswerBlockingQuestion =>
+        {
+            let feedback_id = request_id.parse::<i64>().map_err(|error| {
+                ServerError::BadRequest(format!(
+                    "invalid feedback request id {request_id:?}: {error}"
+                ))
+            })?;
+            let answer = action.answer.as_deref().ok_or_else(|| {
+                ServerError::BadRequest("manager answer action has no answer".into())
+            })?;
+            SessionDeliveryCompletion::Feedback {
+                feedback_id,
+                response_json: serde_json::to_string(&serde_json::Value::String(
+                    answer.to_string(),
+                ))
+                .map_err(|error| ServerError::Internal(error.to_string()))?,
+                response_comment: None,
+                responder_user_id: None,
+            }
+        }
+        _ => SessionDeliveryCompletion::Direct,
+    };
+    let org_id = current
+        .session
+        .org_id
+        .clone()
+        .unwrap_or_else(|| tenant.org_id().as_str().to_string());
+    let operation_id = match &completion {
+        SessionDeliveryCompletion::Feedback { feedback_id, .. } => {
+            stable_session_delivery_operation_id(
+                &org_id,
+                session_id,
+                "feedback",
+                &feedback_id.to_string(),
+            )
+        }
+        _ => uuid::Uuid::new_v4().to_string(),
+    };
+    let inbox = RestSessionInbox::new(RestSessionInboxConfig {
+        session_store: session_store.clone(),
+        operation_id,
+        org_id,
+        recording: lifecycle.clone(),
+        context_events: Vec::new(),
+        history_actor: "manager",
+        completion: completion.clone(),
+        idempotency_key: session_delivery_idempotency_key(
+            "",
+            SessionDeliverer::Manager,
+            None,
+            &completion,
+            "manager",
+        )?,
+    });
     let mut session = rest_delivery_session(
         session_store.clone(),
         controller.clone(),
         session_id,
         &current_status,
         &inbox,
-    );
+    )
+    .await;
     session.set_lifecycle_sink(Arc::new(lifecycle.clone()));
 
-    let delivery = ManagerDelivery::new(Arc::new(RestFeedbackAnswerSink::new(db, tenant)));
+    let delivery = ManagerDelivery::new(Arc::new(RestFeedbackAnswerSink::new(
+        inbox.clone(),
+        session_store.clone(),
+    )));
     let delivered = delivery
         .carry_out(&mut session, decision_point, outcome)
         .await
         .map_err(map_delivery_error)?;
-
-    // Flush the captured lifecycle events (SessionStarted / SessionResumed /
-    // SessionAwaitingInput …) to the recorded history so the Manager-driven
-    // continuation is observable to the metric and the timeline.
-    for event in lifecycle.captured() {
-        session_store
-            .add_session_event(session_id, event)
+    if !matches!(delivered.outcome, SessionDeliveryOutcome::Queued) {
+        inbox.finalize().await.map_err(map_session_delivery_error)?;
+        let operation = inbox.stored_operation().map_err(map_session_delivery_error)?;
+        let store = inbox.store().map_err(map_session_delivery_error)?;
+        let operation = store
+            .get(&operation.operation_id)
             .await
-            .map_err(|e| ServerError::Internal(format!("failed to record lifecycle event: {e}")))?;
-    }
-
-    // On the Live / Resuming paths the durable inbox has not yet been flushed to
-    // history (the resume path flushes itself). Flush now so the delivered
-    // message survives process death even on the live path.
-    if !matches!(
-        delivered.outcome,
-        SessionDeliveryOutcome::ResumedAndConsumed
-    ) {
-        for captured in inbox.captured() {
-            session_store
-                .add_session_event(
-                    session_id,
-                    SessionEvent::log(
-                        SessionLogLevel::Info,
-                        format!("manager: {captured}"),
-                        None,
-                        chrono::Utc::now().timestamp_millis() as u64,
-                    ),
-                )
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!("failed to persist manager message: {e}"))
-                })?;
-        }
+            .map_err(|error| ServerError::Internal(error.to_string()))?
+            .ok_or_else(|| ServerError::Internal("finalized operation disappeared".into()))?;
+        project_finalized_operation(&store, &session_store, &operation)
+            .await
+            .map_err(map_session_delivery_error)?;
     }
 
     Ok(delivered)
@@ -1068,6 +2751,9 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
         DeliveryError::Delivery(RunningAgentError::NotRunning(reason)) => ServerError::Conflict(
             format!("session routing changed before manager delivery: {reason}"),
         ),
+        DeliveryError::Delivery(RunningAgentError::NotSupported(reason)) => {
+            ServerError::StructuredPromptUnavailable(reason)
+        }
         other => ServerError::Internal(format!("failed to deliver manager decision: {other}")),
     }
 }
@@ -1079,7 +2765,10 @@ mod tests {
     use crate::models::DatabaseSessionStore;
     use crate::resume_machinery::ResumeLauncher;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-    use ah_local_db::{Database, PoolConfig};
+    use ah_local_db::{
+        CreateFeedbackRequestParams, CreateTaskParams, Database, FeedbackRequestId,
+        FeedbackRequestStore, FeedbackStatus, FeedbackType, PoolConfig, TaskId, TaskStore,
+    };
     use ah_rest_api_contract::{
         CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
     };
@@ -1127,8 +2816,11 @@ mod tests {
     struct DeliveryRecordingController {
         injected: Mutex<Vec<(String, String)>>,
         resumed: Mutex<Vec<String>>,
+        stopped: Mutex<Vec<String>>,
         refuse_injection: bool,
         refuse_resume: bool,
+        prompt_unavailable: bool,
+        readiness_checks_remaining: std::sync::atomic::AtomicUsize,
     }
 
     impl DeliveryRecordingController {
@@ -1145,11 +2837,97 @@ mod tests {
                 ..Self::default()
             }
         }
+
+        fn unavailable_prompt_consumer() -> Self {
+            Self {
+                prompt_unavailable: true,
+                ..Self::default()
+            }
+        }
+
+        fn delayed_prompt_registration(checks: usize) -> Self {
+            Self {
+                readiness_checks_remaining: std::sync::atomic::AtomicUsize::new(checks),
+                ..Self::default()
+            }
+        }
+    }
+
+    struct BlockingResumeController {
+        resume_entered: tokio::sync::Notify,
+        resume_release: tokio::sync::Notify,
+        injected: Mutex<Vec<(String, String)>>,
+    }
+
+    impl BlockingResumeController {
+        fn new() -> Self {
+            Self {
+                resume_entered: tokio::sync::Notify::new(),
+                resume_release: tokio::sync::Notify::new(),
+                injected: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TaskController for BlockingResumeController {
+        async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn resume_task(&self, _session_id: &str) -> anyhow::Result<()> {
+            self.resume_entered.notify_one();
+            self.resume_release.notified().await;
+            Ok(())
+        }
+
+        async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+            self.injected
+                .lock()
+                .expect("injection records")
+                .push((session_id.to_string(), message.to_string()));
+            Ok(())
+        }
+
+        async fn send_prompt(
+            &self,
+            session_id: &str,
+            message: &str,
+        ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+            self.injected
+                .lock()
+                .expect("injection records")
+                .push((session_id.to_string(), message.to_string()));
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ExternalLifecycleRecorder {
+        events: Mutex<Vec<(String, SessionEvent)>>,
+        statuses: Mutex<Vec<(String, SessionStatus)>>,
+    }
+
+    impl SessionLifecycleSink for ExternalLifecycleRecorder {
+        fn record_event(&self, session_id: &str, event: SessionEvent) {
+            self.events
+                .lock()
+                .expect("external event records")
+                .push((session_id.to_string(), event));
+        }
+
+        fn persist_status(&self, session_id: &str, status: SessionStatus) {
+            self.statuses
+                .lock()
+                .expect("external status records")
+                .push((session_id.to_string(), status));
+        }
     }
 
     #[async_trait]
     impl TaskController for DeliveryRecordingController {
-        async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        async fn stop_task(&self, session_id: &str) -> anyhow::Result<()> {
+            self.stopped.lock().expect("stop records").push(session_id.to_string());
             Ok(())
         }
 
@@ -1165,6 +2943,48 @@ mod tests {
                 .expect("injection records")
                 .push((session_id.to_string(), message.to_string()));
             anyhow::ensure!(!self.refuse_injection, "controller refused injection");
+            Ok(())
+        }
+
+        async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+            if self.prompt_unavailable {
+                return false;
+            }
+            self.readiness_checks_remaining
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |remaining| remaining.checked_sub(1),
+                )
+                .is_err()
+        }
+
+        async fn send_prompt(
+            &self,
+            session_id: &str,
+            message: &str,
+        ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+            if self.prompt_unavailable
+                || self.readiness_checks_remaining.load(std::sync::atomic::Ordering::SeqCst) != 0
+            {
+                return Err(
+                    ah_core::structured_prompt::StructuredPromptDeliveryError::unavailable(
+                        session_id,
+                    ),
+                );
+            }
+            self.injected
+                .lock()
+                .expect("injection records")
+                .push((session_id.to_string(), message.to_string()));
+            if self.refuse_injection {
+                return Err(
+                    ah_core::structured_prompt::StructuredPromptDeliveryError::DeliveryFailed {
+                        session_id: session_id.to_string(),
+                        detail: "controller refused injection".to_string(),
+                    },
+                );
+            }
             Ok(())
         }
     }
@@ -1191,11 +3011,675 @@ mod tests {
         (store, session_id)
     }
 
+    #[tokio::test]
+    async fn live_bridge_reports_snapshot_but_revalidates_prompt_at_send_boundary() {
+        let log = FailureLog::new("live-bridge-structured-capability");
+        let recording = Arc::new(DeliveryRecordingController::default());
+        let controller: Arc<dyn TaskController> = recording.clone();
+        let initially_unready =
+            LiveAgentBridge::new("direct-session", controller.clone(), true, false);
+        let available = LiveAgentBridge::new("acp-session", controller, true, true);
+        let send_result = initially_unready
+            .send_input(AgentInput::Prompt("registered after snapshot".to_string()))
+            .await;
+        log.record(format!(
+            "initially_unready={:?} available={:?} send_result={send_result:?}",
+            initially_unready.capabilities(),
+            available.capabilities(),
+        ));
+
+        assert!(!initially_unready.capabilities().structured_prompt);
+        assert!(available.capabilities().structured_prompt);
+        send_result.expect("authoritative send must revalidate a late subscriber");
+        assert_eq!(
+            recording.injected.lock().expect("injection records").as_slice(),
+            &[(
+                "direct-session".to_string(),
+                "registered after snapshot".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn attributed_delivery_restores_roster_and_records_repeat_sender_active() {
+        let log = FailureLog::new("attributed-delivery-restores-roster");
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let mut participant = Participant::from_deliverer(SessionDeliverer::Human);
+        participant.participant_id = "owner-42".to_string();
+        participant.display_name = "Alice".to_string();
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::participant(
+                    &participant,
+                    ah_rest_api_contract::ParticipantTransition::Joined,
+                    1,
+                ),
+            )
+            .await
+            .expect("seed durable roster");
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::context_injection(
+                    ContextInjectionTag::Preamble,
+                    None,
+                    ah_rest_api_contract::MULTI_PARTICIPANT_PREAMBLE,
+                    2,
+                ),
+            )
+            .await
+            .expect("seed durable preamble");
+        let before = store.get_session_events(&session_id).await.expect("read seeded events").len();
+        let controller = Arc::new(DeliveryRecordingController::default());
+
+        let result = deliver_to_session_as(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "repeat delivery",
+            SessionDeliverer::Human,
+            Some(participant),
+        )
+        .await;
+        let events = store.get_session_events(&session_id).await.expect("read events");
+        let appended = &events[before..];
+        log.record(format!("result={result:?}\nappended={appended:?}"));
+
+        assert_eq!(
+            result.expect("repeat attributed delivery"),
+            SessionDeliveryOutcome::PushedToLive
+        );
+        assert!(appended.iter().any(|event| matches!(
+            event,
+            SessionEvent::Participant(event)
+                if event.transition == ah_rest_api_contract::ParticipantTransition::Active
+        )));
+        assert!(appended.iter().all(|event| !matches!(
+            event,
+            SessionEvent::Participant(event)
+                if event.transition == ah_rest_api_contract::ParticipantTransition::Joined
+        )));
+        assert!(appended.iter().all(|event| !matches!(
+            event,
+            SessionEvent::ContextInjection(event)
+                if event.tag == ContextInjectionTag::Preamble
+        )));
+    }
+
+    #[tokio::test]
+    async fn rejected_attributed_delivery_does_not_notify_lifecycle_observer() {
+        let log = FailureLog::new("rejected-attributed-delivery-no-observer-events");
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::refusing_injection());
+        let observer = Arc::new(ExternalLifecycleRecorder::default());
+        let before = store.get_session_events(&session_id).await.expect("read initial events");
+
+        let result = deliver_to_session_as(
+            store.clone(),
+            Some(controller),
+            Some(observer.clone()),
+            &session_id,
+            SessionStatus::Running,
+            "must reject",
+            SessionDeliverer::Human,
+            Some(Participant::from_deliverer(SessionDeliverer::Human)),
+        )
+        .await;
+        let events = store.get_session_events(&session_id).await.expect("read events");
+        let observer_events = observer.events.lock().expect("external event records").clone();
+        let observer_statuses = observer.statuses.lock().expect("external status records").clone();
+        log.record(format!(
+            "result={result:?}\nevents={events:?}\nobserver_events={observer_events:?}\nobserver_statuses={observer_statuses:?}"
+        ));
+
+        assert!(matches!(result, Err(ServerError::Internal(_))));
+        assert_eq!(
+            events, before,
+            "rejected delivery must not persist lifecycle/history"
+        );
+        assert!(
+            observer_events.is_empty() && observer_statuses.is_empty(),
+            "rejected delivery must not notify an observer as if it succeeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn pretransport_history_freeze_failure_closes_the_live_claim() {
+        let log = FailureLog::new("pretransport-history-freeze-closes-claim");
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = store.session_delivery_pool().expect("durable test pool");
+        sqlx::query(
+            "CREATE TRIGGER reject_delivery_event_freeze \
+             BEFORE UPDATE OF events_json ON session_delivery_operations \
+             BEGIN SELECT RAISE(FAIL, 'injected event freeze failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("install focused pretransport failure trigger");
+        let controller = Arc::new(DeliveryRecordingController::default());
+        let before = store.get_session_events(&session_id).await.expect("read initial events");
+
+        let result = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "must not survive a failed history freeze",
+            SessionDeliverer::Human,
+        )
+        .await;
+        let operations = SessionDeliveryStore::new(&pool)
+            .list_for_session(&session_id)
+            .await
+            .expect("read failed operation");
+        let after = store.get_session_events(&session_id).await.expect("read final events");
+        log.record(format!(
+            "result={result:?}\noperations={operations:?}\nbefore={before:?}\nafter={after:?}"
+        ));
+
+        assert!(matches!(result, Err(ServerError::Internal(_))));
+        assert_eq!(operations.len(), 1);
+        assert_eq!(
+            operations[0].state,
+            SessionDeliveryState::Rejected,
+            "a pretransport persistence failure must not leave a live claim that a caller could mistake for accepted work"
+        );
+        assert!(
+            controller.injected.lock().expect("injection records").is_empty(),
+            "transport must not start after durable history freezing fails"
+        );
+        assert_eq!(after, before, "failed delivery must not publish history");
+    }
+
+    #[tokio::test]
+    async fn explicit_direct_rejection_is_not_silently_drained_after_registration() {
+        let log = FailureLog::new("direct-rejection-no-later-auto-delivery");
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::unavailable_prompt_consumer());
+        let before = store.get_session_events(&session_id).await.expect("read initial events");
+
+        let delivery = deliver_to_session_as(
+            store.clone(),
+            Some(controller),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "caller was told this was rejected",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+        let pool = store.session_delivery_pool().expect("durable test pool");
+        let durable_before = SessionDeliveryStore::new(&pool)
+            .list_for_session(&session_id)
+            .await
+            .expect("read rejected durable operation");
+        let subscribers = ah_core::structured_prompt::PromptSubscriberRegistry::new();
+        let (_subscriber_id, mut requests) = subscribers.register(session_id.clone()).await;
+        let drain = tokio::time::timeout(
+            Duration::from_millis(250),
+            drain_registered_session_inbox(
+                store.clone(),
+                subscribers.clone(),
+                session_id.clone(),
+                Some(
+                    SessionDeliveryStore::new(&pool)
+                        .delivery_sequence_watermark(&session_id)
+                        .await
+                        .expect("capture registration recovery watermark"),
+                ),
+            ),
+        )
+        .await;
+        let unexpected_request = requests.try_recv();
+        let durable_after = SessionDeliveryStore::new(&pool)
+            .list_for_session(&session_id)
+            .await
+            .expect("read operation after registration drain");
+        let events_after = store.get_session_events(&session_id).await.expect("read final events");
+        log.record(format!(
+            "delivery={delivery:?}\ndurable_before={durable_before:?}\ndrain={drain:?}\nunexpected_request={unexpected_request:?}\ndurable_after={durable_after:?}\nevents_after={events_after:?}"
+        ));
+
+        assert!(matches!(
+            delivery,
+            Err(ServerError::StructuredPromptUnavailable(_))
+        ));
+        assert_eq!(durable_before.len(), 1);
+        assert_eq!(durable_before[0].state, SessionDeliveryState::Rejected);
+        assert!(
+            matches!(drain, Ok(Ok(()))),
+            "registration drain must finish without resending: {drain:?}"
+        );
+        assert!(matches!(
+            unexpected_request,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(durable_after[0].state, SessionDeliveryState::Rejected);
+        assert_eq!(
+            events_after, before,
+            "rejected direct input must never enter history"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_dormant_request_claim_expires_rejected_without_later_delivery() {
+        let log = FailureLog::new("cancelled-dormant-request-no-later-delivery");
+        let (store, session_id) = delivery_test_session(SessionStatus::Paused).await;
+        let pool = store.session_delivery_pool().expect("durable test pool");
+        let controller = Arc::new(BlockingResumeController::new());
+        let operation_id = format!("cancelled-dormant-{}", uuid::Uuid::new_v4());
+        let before = store.get_session_events(&session_id).await.expect("read initial events");
+
+        let delivery_store = store.clone();
+        let delivery_controller = controller.clone();
+        let delivery_session_id = session_id.clone();
+        let delivery_operation_id = operation_id.clone();
+        let delivery = tokio::spawn(async move {
+            deliver_prompt_operation(
+                delivery_store,
+                Some(delivery_controller),
+                PromptDeliveryRequest {
+                    session_id: &delivery_session_id,
+                    liveness_status: SessionStatus::Paused,
+                    message: "caller disconnected before dormant transport",
+                    deliverer: SessionDeliverer::Human,
+                    from: None,
+                    operation_id: delivery_operation_id,
+                    idempotency_key: "cancelled-dormant-request-payload".to_string(),
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), controller.resume_entered.notified())
+            .await
+            .expect("dormant materializer reached the blocking resume boundary");
+
+        let claimed = SessionDeliveryStore::new(&pool)
+            .get(&operation_id)
+            .await
+            .expect("read caller-owned operation")
+            .expect("caller-owned operation exists");
+        assert_eq!(claimed.state, SessionDeliveryState::Claimed);
+        assert!(
+            claimed
+                .claim_owner
+                .as_deref()
+                .is_some_and(|owner| owner.starts_with("rest-delivery-")),
+            "the initiating HTTP request must retain the pre-transport lease"
+        );
+
+        delivery.abort();
+        assert!(
+            delivery.await.expect_err("delivery future must be cancelled").is_cancelled(),
+            "test must cancel at the caller-owned pre-transport boundary"
+        );
+        sqlx::query(
+            "UPDATE session_delivery_operations SET claim_deadline = '1970-01-01 00:00:00' \
+             WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .execute(&pool)
+        .await
+        .expect("expire abandoned caller lease");
+        SessionDeliveryStore::new(&pool)
+            .recover_stale_claims()
+            .await
+            .expect("recover abandoned caller lease");
+
+        let subscribers = ah_core::structured_prompt::PromptSubscriberRegistry::new();
+        let (_subscriber_id, mut requests) = subscribers.register(session_id.clone()).await;
+        let watermark = SessionDeliveryStore::new(&pool)
+            .delivery_sequence_watermark(&session_id)
+            .await
+            .expect("capture registration watermark");
+        let drain = drain_registered_session_inbox(
+            store.clone(),
+            subscribers.clone(),
+            session_id.clone(),
+            Some(watermark),
+        )
+        .await;
+        let recovered = SessionDeliveryStore::new(&pool)
+            .get(&operation_id)
+            .await
+            .expect("read recovered operation")
+            .expect("recovered operation exists");
+        let after = store.get_session_events(&session_id).await.expect("read final events");
+        let unexpected_request = requests.try_recv();
+        log.record(format!(
+            "claimed={claimed:?}\ndrain={drain:?}\nrecovered={recovered:?}\n\
+             unexpected_request={unexpected_request:?}\nafter={after:?}"
+        ));
+
+        drain.expect("registration recovery must ignore rejected caller operation");
+        assert_eq!(recovered.state, SessionDeliveryState::Rejected);
+        assert!(matches!(
+            unexpected_request,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(controller.injected.lock().expect("injection records").is_empty());
+        assert_eq!(
+            &after[..before.len()],
+            before.as_slice(),
+            "registration must preserve the existing history prefix"
+        );
+        assert_eq!(
+            after.len(),
+            before.len() + 1,
+            "runtime registration may publish only its Running status"
+        );
+        assert!(matches!(
+            after.last(),
+            Some(SessionEvent::Status(event)) if event.status == SessionStatus::Running
+        ));
+        assert!(
+            !after.iter().any(|event| matches!(
+                event,
+                SessionEvent::UserInput(_) | SessionEvent::SessionResumed(_)
+            )),
+            "cancelled request must publish neither input nor resume history"
+        );
+    }
+
+    #[tokio::test]
+    async fn feedback_response_and_history_finalize_only_after_acknowledged_delivery() {
+        let log = FailureLog::new("feedback-response-atomic-delivery");
+        let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = session_store.session_delivery_pool().expect("durable test pool");
+        let tenant = TenantContext::default();
+        let task_id = format!("feedback-delivery-task-{}", uuid::Uuid::new_v4());
+        TaskStore::new(&pool, &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.clone())),
+                prompt: "atomic feedback delivery".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create feedback task");
+        let feedback = FeedbackRequestStore::new(&pool, &tenant)
+            .create(&CreateFeedbackRequestParams {
+                task_id,
+                feedback_type: FeedbackType::Question,
+                question: "Proceed?".to_string(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.clone()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+            })
+            .await
+            .expect("create pending feedback");
+        let original_event = SessionEvent::log(
+            SessionLogLevel::Info,
+            "feedback_responded original".to_string(),
+            None,
+            100,
+        );
+        let before = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read history before response");
+        let rejected = deliver_feedback_response(
+            session_store.clone(),
+            Some(Arc::new(
+                DeliveryRecordingController::unavailable_prompt_consumer(),
+            )),
+            FeedbackResponseRequest {
+                session_id: &session_id,
+                liveness_status: SessionStatus::Running,
+                message: "yes\n\nbecause",
+                response_event: original_event.clone(),
+                feedback_id: feedback.id.0,
+                response_json: r#"{"text":"yes"}"#.to_string(),
+                response_comment: Some("because".to_string()),
+                responder_user_id: Some("user-42".to_string()),
+            },
+        )
+        .await;
+        let after_rejection = FeedbackRequestStore::new(&pool, &tenant)
+            .get(FeedbackRequestId(feedback.id.0))
+            .await
+            .expect("read feedback after rejection")
+            .expect("feedback remains present");
+        let rejected_history = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read history after rejection");
+
+        let retry_event = SessionEvent::log(
+            SessionLogLevel::Info,
+            "feedback_responded regenerated metadata".to_string(),
+            None,
+            999,
+        );
+        let delivered = deliver_feedback_response(
+            session_store.clone(),
+            Some(Arc::new(DeliveryRecordingController::default())),
+            FeedbackResponseRequest {
+                session_id: &session_id,
+                liveness_status: SessionStatus::Running,
+                message: "yes\n\nbecause",
+                response_event: retry_event,
+                feedback_id: feedback.id.0,
+                response_json: r#"{"text":"yes"}"#.to_string(),
+                response_comment: Some("because".to_string()),
+                responder_user_id: Some("user-42".to_string()),
+            },
+        )
+        .await;
+        let finalized = FeedbackRequestStore::new(&pool, &tenant)
+            .get(FeedbackRequestId(feedback.id.0))
+            .await
+            .expect("read finalized feedback")
+            .expect("feedback remains present");
+        let final_history = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read finalized history");
+        let operation_id = stable_session_delivery_operation_id(
+            tenant.org_id().as_str(),
+            &session_id,
+            "feedback",
+            &feedback.id.0.to_string(),
+        );
+        let operation = SessionDeliveryStore::new(&pool)
+            .get(&operation_id)
+            .await
+            .expect("read finalized operation")
+            .expect("operation exists");
+        log.record(format!(
+            "rejected={rejected:?} after_rejection={after_rejection:?} \
+             rejected_history={rejected_history:?} delivered={delivered:?} \
+             finalized={finalized:?} final_history={final_history:?} operation={operation:?}"
+        ));
+
+        assert!(matches!(
+            rejected,
+            Err(ServerError::StructuredPromptUnavailable(_))
+        ));
+        assert_eq!(after_rejection.status, FeedbackStatus::Pending);
+        assert!(after_rejection.response.is_none());
+        assert_eq!(rejected_history, before);
+        assert!(matches!(
+            delivered,
+            Ok(SessionDeliveryOutcome::PushedToLive)
+        ));
+        assert_eq!(finalized.status, FeedbackStatus::Answered);
+        assert_eq!(finalized.response, Some(serde_json::json!({"text": "yes"})));
+        assert_eq!(finalized.response_comment.as_deref(), Some("because"));
+        assert_eq!(finalized.responder_user_id.as_deref(), Some("user-42"));
+        assert_eq!(operation.state, SessionDeliveryState::Delivered);
+        assert_eq!(
+            operation.events[0].payload,
+            serde_json::to_string(&original_event).unwrap()
+        );
+        assert!(
+            final_history.len() > before.len(),
+            "acknowledged feedback must publish durable history"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_exact_retry_adopts_the_winning_generated_history() {
+        let log = FailureLog::new("concurrent-exact-retry-generated-history");
+        let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = session_store.session_delivery_pool().expect("durable test pool");
+        let store = SessionDeliveryStore::new(&pool);
+        let operation_id = format!("concurrent-retry-{}", uuid::Uuid::new_v4());
+        let org_id = TenantContext::default().org_id().as_str().to_string();
+        let winning_event = DurableDeliveryEvent {
+            kind: "log".to_string(),
+            payload: "winning generated timestamp".to_string(),
+        };
+        let stale_event = DurableDeliveryEvent {
+            kind: "log".to_string(),
+            payload: "concurrent generated timestamp".to_string(),
+        };
+        store
+            .enqueue(&NewSessionDelivery {
+                operation_id: operation_id.clone(),
+                session_id: session_id.clone(),
+                org_id: org_id.clone(),
+                message: "same caller payload".to_string(),
+                idempotency_key: "canonical caller payload".to_string(),
+                events: vec![winning_event.clone()],
+                completion: SessionDeliveryCompletion::Direct,
+            })
+            .await
+            .expect("commit the winning concurrent reservation");
+
+        let exact = enqueue_claimed_stable_retry(
+            &store,
+            NewSessionDelivery {
+                operation_id: operation_id.clone(),
+                session_id: session_id.clone(),
+                org_id: org_id.clone(),
+                message: "same caller payload".to_string(),
+                idempotency_key: "canonical caller payload".to_string(),
+                events: vec![stale_event],
+                completion: SessionDeliveryCompletion::Direct,
+            },
+            "rest-delivery-concurrent-retry",
+        )
+        .await;
+        let conflict = enqueue_claimed_stable_retry(
+            &store,
+            NewSessionDelivery {
+                operation_id,
+                session_id,
+                org_id,
+                message: "same caller payload".to_string(),
+                idempotency_key: "changed caller payload".to_string(),
+                events: vec![winning_event.clone()],
+                completion: SessionDeliveryCompletion::Direct,
+            },
+            "rest-delivery-conflicting-retry",
+        )
+        .await;
+        log.record(format!("exact={exact:?}\nconflict={conflict:?}"));
+
+        let exact = exact.expect("exact retry must adopt the durable generated history");
+        assert_eq!(exact.state, SessionDeliveryState::Claimed);
+        assert_eq!(exact.events, vec![winning_event]);
+        assert!(
+            matches!(conflict, Err(SessionDeliveryStoreError::Invalid(_))),
+            "changed caller identity must remain a conflict: {conflict:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn running_enqueue_claim_cannot_be_stolen_by_registration_watermark_drain() {
+        let log = FailureLog::new("running-enqueue-registration-claim-fence");
+        let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = session_store.session_delivery_pool().expect("durable test pool");
+        let controller = Arc::new(DeliveryRecordingController::default());
+        let inbox = RestSessionInbox::new(RestSessionInboxConfig {
+            session_store: session_store.clone(),
+            operation_id: format!("registration-race-{}", uuid::Uuid::new_v4()),
+            org_id: TenantContext::default().org_id().as_str().to_string(),
+            recording: RecordingLifecycleSink::new(),
+            context_events: Vec::new(),
+            history_actor: "user",
+            completion: SessionDeliveryCompletion::Direct,
+            idempotency_key: "direct:owned live request".to_string(),
+        });
+
+        let liveness = inbox
+            .enqueue(&session_id, "owned live request")
+            .await
+            .expect("durably enqueue live request");
+        let enqueued = inbox.stored_operation().expect("read enqueued operation");
+        let watermark = SessionDeliveryStore::new(&pool)
+            .delivery_sequence_watermark(&session_id)
+            .await
+            .expect("capture registration watermark");
+        let subscribers = ah_core::structured_prompt::PromptSubscriberRegistry::new();
+        let (_subscriber_id, mut requests) = subscribers.register(session_id.clone()).await;
+        let drain = drain_registered_session_inbox(
+            session_store.clone(),
+            subscribers,
+            session_id.clone(),
+            Some(watermark),
+        )
+        .await;
+        let recovery_request = requests.try_recv();
+
+        let send = inbox
+            .send_via(
+                controller.as_ref(),
+                Some(&session_store),
+                "owned live request",
+            )
+            .await;
+        let finalized = inbox.finalize().await;
+        let final_operation = SessionDeliveryStore::new(&pool)
+            .get(&enqueued.operation_id)
+            .await
+            .expect("read final operation")
+            .expect("final operation exists");
+        let injected = controller.injected.lock().expect("injection records").clone();
+        log.record(format!(
+            "liveness={liveness:?}\nenqueued={enqueued:?}\nwatermark={watermark}\n\
+             drain={drain:?}\nrecovery_request={recovery_request:?}\nsend={send:?}\n\
+             finalized={finalized:?}\nfinal_operation={final_operation:?}\ninjected={injected:?}"
+        ));
+
+        assert_eq!(liveness, Some(SessionLiveness::Live));
+        assert_eq!(enqueued.state, SessionDeliveryState::Claimed);
+        assert_eq!(
+            enqueued.claim_owner.as_deref(),
+            Some(inbox.claim_owner.as_str())
+        );
+        drain.expect("registration drain must honor the live request's claim");
+        assert!(matches!(
+            recovery_request,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        send.expect("the original live request must retain transport ownership");
+        assert!(finalized.expect("finalize delivery"));
+        assert_eq!(final_operation.state, SessionDeliveryState::Delivered);
+        assert_eq!(
+            injected,
+            vec![(session_id, "owned live request".to_string())],
+            "the original request must deliver exactly once"
+        );
+    }
+
     struct TransitionAfterReadStore {
         inner: Arc<dyn SessionStore>,
         transition_after_read: usize,
         transition_to: SessionStatus,
         reads: std::sync::atomic::AtomicUsize,
+        projection_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl TransitionAfterReadStore {
@@ -1209,12 +3693,29 @@ mod tests {
                 transition_after_read,
                 transition_to,
                 reads: std::sync::atomic::AtomicUsize::new(0),
+                projection_calls: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        fn projection_calls(&self) -> usize {
+            self.projection_calls.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
     #[async_trait]
     impl SessionStore for TransitionAfterReadStore {
+        fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
+            self.inner.session_delivery_pool()
+        }
+
+        fn session_delivery_store(&self, org_id: &str) -> Option<SessionDeliveryStore<'_>> {
+            self.inner.session_delivery_store(org_id)
+        }
+
+        fn session_delivery_worker_store(&self) -> Option<SessionDeliveryStore<'_>> {
+            self.inner.session_delivery_worker_store()
+        }
+
         async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
             self.inner.create_session(request).await
         }
@@ -1280,6 +3781,28 @@ mod tests {
 
         async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
             self.inner.get_session_events(session_id).await
+        }
+
+        async fn project_persisted_delivery_event(
+            &self,
+            session_id: &str,
+            org_id: &str,
+            sequence: i64,
+            operation_id: &str,
+            operation_event_index: usize,
+            event: SessionEvent,
+        ) -> anyhow::Result<()> {
+            self.projection_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner
+                .project_persisted_delivery_event(
+                    session_id,
+                    org_id,
+                    sequence,
+                    operation_id,
+                    operation_event_index,
+                    event,
+                )
+                .await
         }
     }
 
@@ -1354,15 +3877,65 @@ mod tests {
             result.expect("late dormant transition must use resume transport"),
             SessionDeliveryOutcome::ResumedAndConsumed
         );
-        assert!(
-            injected.is_empty(),
-            "delivery must use exactly one transport"
+        assert_eq!(
+            injected,
+            vec![(
+                session_id.clone(),
+                "runtime stopped after refresh".to_string()
+            )],
+            "controller-owned resume must deliver the captured continuation after materialization"
         );
         assert_eq!(resumed, vec![session_id]);
     }
 
     #[tokio::test]
-    async fn delivery_fails_retryably_when_live_route_changes_at_transport_boundary() {
+    async fn dormant_resume_waits_for_delayed_structured_prompt_registration() {
+        let log = FailureLog::new("dormant-resume-delayed-prompt-registration");
+        let (store, session_id) = delivery_test_session(SessionStatus::Stopped).await;
+        let controller = Arc::new(DeliveryRecordingController::delayed_prompt_registration(3));
+
+        let result = deliver_to_session_as(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Stopped,
+            "deliver after subscriber registration",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+        let status = store
+            .get_session(&session_id)
+            .await
+            .expect("read resumed session")
+            .expect("resumed session exists")
+            .session
+            .status;
+        let injected = controller.injected.lock().expect("injection records").clone();
+        let remaining =
+            controller.readiness_checks_remaining.load(std::sync::atomic::Ordering::SeqCst);
+        log.record(format!(
+            "result={result:?}\nstatus={status}\nremaining_checks={remaining}\ninjected={injected:?}"
+        ));
+
+        assert_eq!(
+            result.expect("resume must wait for the new structured consumer"),
+            SessionDeliveryOutcome::ResumedAndConsumed
+        );
+        assert_eq!(status, SessionStatus::Running);
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            injected,
+            vec![(
+                session_id,
+                "deliver after subscriber registration".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_keeps_single_acked_live_route_when_status_changes_at_transport_boundary() {
         let log = FailureLog::new("transport-boundary-live-to-dormant");
         let (inner, session_id) = delivery_test_session(SessionStatus::Running).await;
         let store: Arc<dyn SessionStore> = Arc::new(TransitionAfterReadStore::new(
@@ -1385,13 +3958,89 @@ mod tests {
         .await;
         log.record(format!("session={session_id}\nresult={result:?}"));
 
-        assert!(matches!(result, Err(ServerError::Conflict(_))));
-        assert!(controller.injected.lock().expect("injection records").is_empty());
+        assert_eq!(
+            result.expect("an acknowledged live transport remains authoritative"),
+            SessionDeliveryOutcome::PushedToLive
+        );
+        assert_eq!(
+            controller.injected.lock().expect("injection records").len(),
+            1
+        );
         assert!(controller.resumed.lock().expect("resume records").is_empty());
     }
 
     #[tokio::test]
-    async fn delivery_fails_retryably_when_dormant_route_changes_at_transport_boundary() {
+    async fn late_live_status_rejection_closes_pretransport_claim_immediately() {
+        let log = FailureLog::new("late-live-status-closes-claim");
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let current = store
+            .get_session(&session_id)
+            .await
+            .expect("read live session")
+            .expect("live session exists");
+        let org_id = current
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| TenantContext::default().org_id().as_str().to_string());
+        let inbox = RestSessionInbox::new(RestSessionInboxConfig {
+            session_store: store.clone(),
+            operation_id: format!("late-live-status-{}", uuid::Uuid::new_v4()),
+            org_id: org_id.clone(),
+            recording: RecordingLifecycleSink::new(),
+            context_events: Vec::new(),
+            history_actor: "user",
+            completion: SessionDeliveryCompletion::Direct,
+            idempotency_key: "late live status exact payload".to_string(),
+        });
+        inbox
+            .enqueue(&session_id, "runtime stopped before transport")
+            .await
+            .expect("durably enqueue and claim live delivery");
+        let mut stopped = current;
+        stopped.session.status = SessionStatus::Stopped;
+        store
+            .update_session(&session_id, &stopped)
+            .await
+            .expect("stop session before transport check");
+        let history_before = store
+            .get_session_events(&session_id)
+            .await
+            .expect("read history before rejected transport");
+        let controller = Arc::new(DeliveryRecordingController::default());
+        let bridge = LiveAgentBridge::new(&session_id, controller.clone(), true, true)
+            .with_session_store(store.clone())
+            .with_durable_inbox(inbox.clone());
+        let result = bridge
+            .send_input(AgentInput::Prompt(
+                "runtime stopped before transport".to_string(),
+            ))
+            .await;
+        let operation = store
+            .session_delivery_store(&org_id)
+            .expect("durable delivery store")
+            .get(&inbox.operation_id)
+            .await
+            .expect("read rejected operation")
+            .expect("rejected operation exists");
+        let history = store.get_session_events(&session_id).await.expect("read session history");
+        log.record(format!(
+            "result={result:?}\noperation={operation:?}\nhistory={history:?}"
+        ));
+
+        assert!(matches!(result, Err(RunningAgentError::NotRunning(_))));
+        assert_eq!(operation.state, SessionDeliveryState::Rejected);
+        assert!(operation.claim_owner.is_none());
+        assert!(operation.claim_deadline.is_none());
+        assert!(controller.injected.lock().expect("injection records").is_empty());
+        assert_eq!(
+            history, history_before,
+            "pre-transport rejection must not publish history"
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_finishes_reserved_resume_when_running_is_published_at_activation_boundary() {
         let log = FailureLog::new("transport-boundary-dormant-to-live");
         let (inner, session_id) = delivery_test_session(SessionStatus::Stopped).await;
         let store: Arc<dyn SessionStore> = Arc::new(TransitionAfterReadStore::new(
@@ -1414,9 +4063,15 @@ mod tests {
         .await;
         log.record(format!("session={session_id}\nresult={result:?}"));
 
-        assert!(matches!(result, Err(ServerError::Conflict(_))));
-        assert!(controller.injected.lock().expect("injection records").is_empty());
-        assert!(controller.resumed.lock().expect("resume records").is_empty());
+        assert_eq!(
+            result.expect("the reserved materializer must finish instead of spinning"),
+            SessionDeliveryOutcome::ResumedAndConsumed
+        );
+        assert_eq!(
+            controller.injected.lock().expect("injection records").len(),
+            1
+        );
+        assert_eq!(controller.resumed.lock().expect("resume records").len(), 1);
     }
 
     #[test]
@@ -1504,35 +4159,36 @@ mod tests {
 
         let outcome = result.expect("current stopped state must select resume transport");
         assert_eq!(outcome, SessionDeliveryOutcome::ResumedAndConsumed);
-        assert!(
-            injected.is_empty(),
-            "a stopped session must not use live injection"
+        assert_eq!(
+            injected,
+            vec![(
+                session_id.clone(),
+                "continue from stopped state".to_string()
+            )],
+            "controller-owned resume must receive the captured continuation"
         );
         assert_eq!(resumed, vec![session_id]);
         assert_eq!(current, SessionStatus::Running);
     }
 
     #[tokio::test]
-    async fn delivery_routes_every_persisted_status_once_for_controller_owned_runtimes() {
-        use SessionDeliveryOutcome::{PushedToLive, Queued as DeliveryQueued, ResumedAndConsumed};
+    async fn delivery_routes_stable_persisted_statuses_once_for_controller_owned_runtimes() {
+        use SessionDeliveryOutcome::{PushedToLive, ResumedAndConsumed};
         use SessionStatus::{
-            Cancelled, Completed, Failed, Paused, Pausing, Provisioning, Queued, Resuming, Running,
-            Stopped, Stopping,
+            Cancelled, Completed, Failed, Paused, Pausing, Queued, Running, Stopped, Stopping,
         };
 
         let log = FailureLog::new("persisted-status-routing");
         let cases = [
-            (Queued, ResumedAndConsumed, 0, 1),
-            (Provisioning, DeliveryQueued, 0, 0),
+            (Queued, ResumedAndConsumed, 1, 1),
             (Running, PushedToLive, 1, 0),
-            (Pausing, ResumedAndConsumed, 0, 1),
-            (Paused, ResumedAndConsumed, 0, 1),
-            (Resuming, DeliveryQueued, 0, 0),
-            (Stopping, ResumedAndConsumed, 0, 1),
-            (Stopped, ResumedAndConsumed, 0, 1),
-            (Completed, ResumedAndConsumed, 0, 1),
-            (Failed, ResumedAndConsumed, 0, 1),
-            (Cancelled, ResumedAndConsumed, 0, 1),
+            (Pausing, ResumedAndConsumed, 1, 1),
+            (Paused, ResumedAndConsumed, 1, 1),
+            (Stopping, ResumedAndConsumed, 1, 1),
+            (Stopped, ResumedAndConsumed, 1, 1),
+            (Completed, ResumedAndConsumed, 1, 1),
+            (Failed, ResumedAndConsumed, 1, 1),
+            (Cancelled, ResumedAndConsumed, 1, 1),
         ];
 
         for (status, expected, expected_injections, expected_resumes) in cases {
@@ -1569,6 +4225,102 @@ mod tests {
                 "status={status}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn inflight_materialization_queues_durably_without_false_history() {
+        let log = FailureLog::new("inflight-materialization-durable-queue");
+
+        for status in [SessionStatus::Provisioning, SessionStatus::Resuming] {
+            let (store, session_id) = delivery_test_session(status.clone()).await;
+            let controller = Arc::new(DeliveryRecordingController::default());
+            let result = deliver_to_session_as(
+                store.clone(),
+                Some(controller.clone()),
+                None,
+                &session_id,
+                status.clone(),
+                "must not disappear during materialization",
+                SessionDeliverer::Human,
+                None,
+            )
+            .await;
+            let events = store.get_session_events(&session_id).await.expect("read events");
+            let pool = store.session_delivery_pool().expect("durable test pool");
+            let operations = SessionDeliveryStore::new(&pool)
+                .list_for_session(&session_id)
+                .await
+                .expect("read durable inbox");
+            log.record(format!(
+                "status={status} result={result:?} operations={operations:?} events={events:?}"
+            ));
+
+            assert_eq!(
+                result.expect("in-flight materialization must durably accept input"),
+                SessionDeliveryOutcome::Queued,
+                "status={status}"
+            );
+            assert!(controller.injected.lock().expect("injection records").is_empty());
+            assert!(controller.resumed.lock().expect("resume records").is_empty());
+            assert_eq!(operations.len(), 1, "status={status}");
+            assert_eq!(operations[0].state, SessionDeliveryState::Pending);
+            assert_eq!(
+                operations[0].message,
+                "must not disappear during materialization"
+            );
+            assert!(events.iter().all(|event| !matches!(
+                event,
+                SessionEvent::Log(entry)
+                    if String::from_utf8_lossy(&entry.message)
+                        .contains("must not disappear during materialization")
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_owned_resume_cleans_up_when_continuation_is_undeliverable() {
+        let log = FailureLog::new("controller-owned-resume-undeliverable-cleanup");
+        let (store, session_id) = delivery_test_session(SessionStatus::Stopped).await;
+        let controller = Arc::new(DeliveryRecordingController::refusing_injection());
+
+        let result = deliver_to_session_as(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Stopped,
+            "must not be lost after resume",
+            SessionDeliverer::Human,
+            None,
+        )
+        .await;
+        let events = store.get_session_events(&session_id).await.expect("read events");
+        let status = store
+            .get_session(&session_id)
+            .await
+            .expect("read restored session")
+            .expect("restored session exists")
+            .session
+            .status;
+        let resumed = controller.resumed.lock().expect("resume records").clone();
+        let stopped = controller.stopped.lock().expect("stop records").clone();
+        log.record(format!(
+            "session={session_id} result={result:?} status={status} resumed={resumed:?} stopped={stopped:?} events={events:?}"
+        ));
+
+        assert!(
+            matches!(result, Err(ServerError::Internal(ref detail)) if detail.contains("controller refused injection")),
+            "post-resume delivery failure must remain visible: {result:?}"
+        );
+        assert_eq!(resumed, vec![session_id.clone()]);
+        assert_eq!(stopped, vec![session_id]);
+        assert_eq!(status, SessionStatus::Stopped);
+        assert!(events.iter().all(|event| !matches!(
+            event,
+            SessionEvent::Log(entry)
+                if String::from_utf8_lossy(&entry.message)
+                    .contains("must not be lost after resume")
+        )));
     }
 
     #[tokio::test]
@@ -1866,5 +4618,364 @@ mod tests {
             replay_identity, first_identity,
             "a failed retry after server restart must reuse the exact ZFS branch/token identity"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_replays_sql_finalization_to_ahr_and_cache_exactly_once() {
+        let log = FailureLog::new("delivery-projection-restart-replay");
+        let temp = tempfile::tempdir().expect("create projection replay tempdir");
+        let db_path = temp.path().join("projection.sqlite");
+        let database_url = format!("sqlite:{}", db_path.display());
+        let recordings_dir = temp.path().join("recordings");
+        let operation_id = format!("projection-replay-{}", uuid::Uuid::new_v4());
+        let delivered_event = SessionEvent::log(
+            SessionLogLevel::Info,
+            "user: crash-safe continuation".to_string(),
+            None,
+            42,
+        );
+        let delivered_payload =
+            serde_json::to_string(&delivered_event).expect("serialize projection event");
+        let delivered_kind = serde_json::from_str::<serde_json::Value>(&delivered_payload)
+            .expect("decode serialized projection event")
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .expect("projection event type")
+            .to_string();
+        let session_id;
+
+        {
+            let db = Arc::new(
+                Database::open(&database_url, &PoolConfig::default())
+                    .await
+                    .expect("open first projection database"),
+            );
+            let writers = Arc::new(crate::ahr_events::AhrEventWriterRegistry::new(
+                recordings_dir.clone(),
+                ah_core::EventStoragePolicy::SqliteIndexed,
+            ));
+            let concrete = DatabaseSessionStore::with_ahr_writers(db.clone(), writers);
+            let session_store: Arc<dyn SessionStore> = Arc::new(concrete);
+            session_id = session_store
+                .create_session(&resume_test_request())
+                .await
+                .expect("create projection session")
+                .pop()
+                .expect("created projection session id");
+            let delivery_store = SessionDeliveryStore::new(db.pool());
+            delivery_store
+                .enqueue(&NewSessionDelivery {
+                    operation_id: operation_id.clone(),
+                    session_id: session_id.clone(),
+                    org_id: TenantContext::default().org_id().as_str().to_string(),
+                    message: "crash-safe continuation".to_string(),
+                    idempotency_key: "direct:crash-safe continuation".to_string(),
+                    events: vec![DurableDeliveryEvent {
+                        kind: delivered_kind.clone(),
+                        payload: delivered_payload.clone(),
+                    }],
+                    completion: SessionDeliveryCompletion::Direct,
+                })
+                .await
+                .expect("enqueue projection operation");
+            let claim = delivery_store
+                .claim(&operation_id, "projection-worker", 30)
+                .await
+                .expect("claim projection operation");
+            delivery_store
+                .mark_in_flight(&operation_id, "projection-worker")
+                .await
+                .expect("mark projection operation in flight");
+            delivery_store
+                .mark_acknowledged(&operation_id, "projection-worker")
+                .await
+                .expect("acknowledge projection operation");
+            delivery_store
+                .finalize(&operation_id)
+                .await
+                .expect("commit SQL-only finalization");
+            let committed = delivery_store
+                .get(&operation_id)
+                .await
+                .expect("read SQL-only finalization")
+                .expect("SQL-only operation exists");
+            log.record(format!(
+                "before_restart claim={claim:?} state={} projection={:?}",
+                committed.state.as_str(),
+                committed.projection_completed_at
+            ));
+            assert!(matches!(claim, SessionDeliveryClaim::Send(_)));
+            assert_eq!(committed.state, SessionDeliveryState::Delivered);
+            assert_eq!(committed.projection_completed_at, None);
+            db.pool().close().await;
+        }
+
+        let db = Arc::new(
+            Database::open(&database_url, &PoolConfig::default())
+                .await
+                .expect("reopen projection database"),
+        );
+        let writers = Arc::new(crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::SqliteIndexed,
+        ));
+        let session_store: Arc<dyn SessionStore> = Arc::new(
+            DatabaseSessionStore::with_ahr_writers(db.clone(), writers.clone()),
+        );
+        let recovered = recover_unprojected_delivery_history(&session_store).await;
+        let replayed = recover_unprojected_delivery_history(&session_store).await;
+        writers.flush_session(&session_id);
+        let history = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("load recovered SQL history");
+        let ahr_path = crate::ahr_events::events_ahr_path(&recordings_dir, &session_id);
+        let ahr_history = crate::ahr_events::reconstruct_session_events(&ahr_path);
+        let checkpoint = SessionDeliveryStore::new(db.pool())
+            .get(&operation_id)
+            .await
+            .expect("read recovered operation")
+            .expect("recovered operation exists")
+            .projection_completed_at;
+        let sql_matches = history.iter().filter(|event| *event == &delivered_event).count();
+        let ahr_matches = ahr_history
+            .as_ref()
+            .map(|events| events.iter().filter(|event| *event == &delivered_event).count());
+        log.record(format!(
+            "after_restart recovered={recovered:?} replayed={replayed:?} checkpoint={checkpoint:?} sql_matches={sql_matches} ahr_matches={ahr_matches:?} ahr_path={}",
+            ahr_path.display()
+        ));
+
+        assert_eq!(recovered.expect("recover unprojected delivery"), 1);
+        assert_eq!(replayed.expect("idempotent projection replay"), 0);
+        assert!(checkpoint.is_some(), "recovery must persist its checkpoint");
+        assert_eq!(
+            sql_matches, 1,
+            "SQL/cache history must contain one delivery"
+        );
+        assert_eq!(
+            ahr_matches.expect("decode recovered AHR history"),
+            1,
+            "AHR recovery replay must not duplicate delivery history"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_periodic_recovery_quarantines_expired_in_flight_claims() {
+        let log = FailureLog::new("delivery-startup-periodic-lease-recovery");
+        let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = session_store.session_delivery_pool().expect("durable test pool");
+        let operation_id = format!("periodic-recovery-{}", uuid::Uuid::new_v4());
+        let delivery_store = SessionDeliveryStore::new(&pool);
+        delivery_store
+            .enqueue(&NewSessionDelivery {
+                operation_id: operation_id.clone(),
+                session_id,
+                org_id: TenantContext::default().org_id().as_str().to_string(),
+                message: "ambiguous transport".to_string(),
+                idempotency_key: "direct:ambiguous transport".to_string(),
+                events: Vec::new(),
+                completion: SessionDeliveryCompletion::Direct,
+            })
+            .await
+            .expect("enqueue recovery fixture");
+        assert!(matches!(
+            delivery_store.claim(&operation_id, "crashed-periodic-worker", 30).await,
+            Ok(SessionDeliveryClaim::Send(_))
+        ));
+        delivery_store
+            .mark_in_flight(&operation_id, "crashed-periodic-worker")
+            .await
+            .expect("enter ambiguous transport state");
+        sqlx::query(
+            "UPDATE session_delivery_operations SET claim_deadline = '1970-01-01 00:00:00' \
+             WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .execute(&pool)
+        .await
+        .expect("expire in-flight recovery fixture");
+
+        let acknowledged_session_id = session_store
+            .create_session(&resume_test_request())
+            .await
+            .expect("create acknowledged recovery session")
+            .pop()
+            .expect("acknowledged recovery session id");
+        let acknowledged_operation_id = format!("acknowledged-recovery-{}", uuid::Uuid::new_v4());
+        delivery_store
+            .enqueue(&NewSessionDelivery {
+                operation_id: acknowledged_operation_id.clone(),
+                session_id: acknowledged_session_id,
+                org_id: TenantContext::default().org_id().as_str().to_string(),
+                message: "already accepted transport".to_string(),
+                idempotency_key: "direct:already accepted transport".to_string(),
+                events: Vec::new(),
+                completion: SessionDeliveryCompletion::Direct,
+            })
+            .await
+            .expect("enqueue acknowledged recovery fixture");
+        assert!(matches!(
+            delivery_store
+                .claim(&acknowledged_operation_id, "acknowledged-worker", 30)
+                .await,
+            Ok(SessionDeliveryClaim::Send(_))
+        ));
+        delivery_store
+            .mark_in_flight(&acknowledged_operation_id, "acknowledged-worker")
+            .await
+            .expect("mark acknowledged fixture in flight");
+        delivery_store
+            .mark_acknowledged(&acknowledged_operation_id, "acknowledged-worker")
+            .await
+            .expect("acknowledge recovery fixture");
+
+        let recovered = recover_unprojected_delivery_history(&session_store).await;
+        let operation = delivery_store
+            .get(&operation_id)
+            .await
+            .expect("read recovered fixture")
+            .expect("recovered fixture exists");
+        let acknowledged = delivery_store
+            .get(&acknowledged_operation_id)
+            .await
+            .expect("read acknowledged recovery fixture")
+            .expect("acknowledged recovery fixture exists");
+        log.record(format!(
+            "recovered={recovered:?} operation={operation:?} acknowledged={acknowledged:?}"
+        ));
+
+        assert_eq!(recovered.expect("run startup/periodic recovery"), 1);
+        assert_eq!(operation.state, SessionDeliveryState::Uncertain);
+        assert_eq!(operation.projection_completed_at, None);
+        assert_eq!(acknowledged.state, SessionDeliveryState::Delivered);
+        assert!(acknowledged.projection_completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn multi_event_delivery_projection_publishes_each_event_once() {
+        let log = FailureLog::new("delivery-projection-multi-event-publication");
+        let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = session_store.session_delivery_pool().expect("durable test pool");
+        let first = SessionEvent::log(
+            SessionLogLevel::Info,
+            "participant joined before delivery".to_string(),
+            None,
+            100,
+        );
+        let second = SessionEvent::log(
+            SessionLogLevel::Info,
+            "user: projected prompt".to_string(),
+            None,
+            101,
+        );
+        let operation_id = format!("multi-event-projection-{}", uuid::Uuid::new_v4());
+        let durable_events = [&first, &second]
+            .into_iter()
+            .map(|event| {
+                let payload = serde_json::to_string(event).expect("serialize projection fixture");
+                let kind = serde_json::from_str::<serde_json::Value>(&payload)
+                    .expect("decode projection fixture")
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("projection fixture type")
+                    .to_string();
+                DurableDeliveryEvent { kind, payload }
+            })
+            .collect();
+        let delivery_store = SessionDeliveryStore::new(&pool);
+        delivery_store
+            .enqueue(&NewSessionDelivery {
+                operation_id: operation_id.clone(),
+                session_id: session_id.clone(),
+                org_id: TenantContext::default().org_id().as_str().to_string(),
+                message: "projected prompt".to_string(),
+                idempotency_key: "direct:projected prompt".to_string(),
+                events: durable_events,
+                completion: SessionDeliveryCompletion::Direct,
+            })
+            .await
+            .expect("enqueue multi-event projection");
+        delivery_store
+            .claim(&operation_id, "multi-event-worker", 30)
+            .await
+            .expect("claim multi-event projection");
+        delivery_store
+            .mark_in_flight(&operation_id, "multi-event-worker")
+            .await
+            .expect("mark multi-event projection in flight");
+        delivery_store
+            .mark_acknowledged(&operation_id, "multi-event-worker")
+            .await
+            .expect("acknowledge multi-event projection");
+        let finalized = delivery_store
+            .finalize(&operation_id)
+            .await
+            .expect("finalize multi-event projection");
+        let mut subscriber = session_store
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("created session has an event broadcaster");
+
+        let first_projection =
+            project_finalized_operation(&delivery_store, &session_store, &finalized.operation)
+                .await;
+        let published_first = tokio::time::timeout(Duration::from_secs(1), subscriber.recv()).await;
+        let published_second =
+            tokio::time::timeout(Duration::from_secs(1), subscriber.recv()).await;
+        let replay_projection =
+            project_finalized_operation(&delivery_store, &session_store, &finalized.operation)
+                .await;
+        let replay_publication =
+            tokio::time::timeout(Duration::from_millis(100), subscriber.recv()).await;
+        let checkpointed = delivery_store
+            .get(&operation_id)
+            .await
+            .expect("reload checkpointed projection")
+            .expect("checkpointed operation exists");
+        let fresh_process_probe = Arc::new(TransitionAfterReadStore::new(
+            session_store.clone(),
+            usize::MAX,
+            SessionStatus::Running,
+        ));
+        let fresh_process_store: Arc<dyn SessionStore> = fresh_process_probe.clone();
+        let checkpoint_replay =
+            project_finalized_operation(&delivery_store, &fresh_process_store, &checkpointed).await;
+        let history = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read multi-event projection history");
+        log.record(format!(
+            "first_projection={first_projection:?}\npublished_first={published_first:?}\n\
+             published_second={published_second:?}\nreplay_projection={replay_projection:?}\n\
+             replay_publication={replay_publication:?}\ncheckpoint_replay={checkpoint_replay:?}\n\
+             fresh_process_projection_calls={}\nhistory={history:?}",
+            fresh_process_probe.projection_calls()
+        ));
+
+        first_projection.expect("project both finalized events");
+        assert_eq!(
+            published_first.expect("first publication deadline").expect("first publication"),
+            first
+        );
+        assert_eq!(
+            published_second
+                .expect("second publication deadline")
+                .expect("second publication"),
+            second
+        );
+        replay_projection.expect("idempotently replay projection");
+        assert!(
+            replay_publication.is_err(),
+            "projection replay must not republish an event"
+        );
+        checkpoint_replay.expect("durably checkpointed projection is an idempotent success");
+        assert_eq!(
+            fresh_process_probe.projection_calls(),
+            0,
+            "a fresh process must honor the durable checkpoint before cache/AHR/broadcast projection"
+        );
+        assert_eq!(history.iter().filter(|event| **event == first).count(), 1);
+        assert_eq!(history.iter().filter(|event| **event == second).count(), 1);
     }
 }

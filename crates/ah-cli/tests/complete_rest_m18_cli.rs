@@ -94,11 +94,30 @@ impl Drop for CurrentDirGuard {
     }
 }
 
-struct NoopTaskController;
+#[derive(Default)]
+struct RecordingPromptTaskController {
+    prompts: Mutex<Vec<(String, String)>>,
+}
 
 #[async_trait]
-impl TaskController for NoopTaskController {
+impl TaskController for RecordingPromptTaskController {
     async fn stop_task(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> std::result::Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        self.prompts
+            .lock()
+            .expect("recorded prompt mutex")
+            .push((session_id.to_string(), message.to_string()));
         Ok(())
     }
 }
@@ -140,7 +159,9 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
-async fn create_m18_server(temp: &Path) -> Result<RunningServer> {
+async fn create_m18_server(
+    temp: &Path,
+) -> Result<(RunningServer, Arc<RecordingPromptTaskController>)> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
@@ -154,8 +175,9 @@ async fn create_m18_server(temp: &Path) -> Result<RunningServer> {
         abort_handles.is_empty(),
         "M18 black-box test must not start task execution"
     );
-    state.task_controller = Some(Arc::new(NoopTaskController));
-    start_server(state).await
+    let controller = Arc::new(RecordingPromptTaskController::default());
+    state.task_controller = Some(controller.clone());
+    Ok((start_server(state).await?, controller))
 }
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
@@ -213,9 +235,9 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     }
 }
 
-fn run_ah_json(ah_home: &Path, cwd: &Path, args: Vec<String>) -> Result<Value> {
-    let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
-        .args(&args)
+fn run_ah_output(ah_home: &Path, cwd: &Path, args: &[String]) -> Result<std::process::Output> {
+    Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        .args(args)
         .env("AH_HOME", ah_home)
         .env("AH_DAEMON_DB_PATH", ah_home.join("daemon.sqlite"))
         .env("HOME", ah_home)
@@ -223,7 +245,11 @@ fn run_ah_json(ah_home: &Path, cwd: &Path, args: Vec<String>) -> Result<Value> {
         .env_remove("AH_REST_BASE_URL")
         .current_dir(cwd)
         .output()
-        .with_context(|| format!("run ah {}", args.join(" ")))?;
+        .with_context(|| format!("run ah {}", args.join(" ")))
+}
+
+fn run_ah_json(ah_home: &Path, cwd: &Path, args: Vec<String>) -> Result<Value> {
+    let output = run_ah_output(ah_home, cwd, &args)?;
 
     if !output.status.success() {
         bail!(
@@ -243,6 +269,69 @@ fn run_ah_json(ah_home: &Path, cwd: &Path, args: Vec<String>) -> Result<Value> {
             String::from_utf8_lossy(&output.stderr)
         )
     })
+}
+
+async fn reject_structured_prompt(AxumPath(session_id): AxumPath<String>) -> Json<Value> {
+    Json(json!({
+        "sessionId": session_id,
+        "accepted": false,
+        "stopReason": "structured_prompt_unavailable"
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_session_prompt_surfaces_structured_rejection_in_text_and_json() -> Result<()> {
+    let mut log = TestLog::new("session-prompt-structured-rejection");
+    let temp = tempfile::tempdir()?;
+    let app = Router::new().route(
+        "/api/v1/sessions/:id/prompt",
+        post(reject_structured_prompt),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("mock prompt rejection server");
+    });
+
+    let common = vec![
+        "session".into(),
+        "prompt".into(),
+        "direct-session".into(),
+        "--message".into(),
+        "follow-up".into(),
+        "--remote-server".into(),
+        base_url.clone(),
+    ];
+    let text_output = run_ah_output(temp.path(), temp.path(), &common)?;
+    let mut json_args = vec!["--json".into()];
+    json_args.extend(common);
+    let json_output = run_ah_output(temp.path(), temp.path(), &json_args)?;
+    log.record(format!(
+        "text_status={:?} text_stdout={:?} text_stderr={:?}",
+        text_output.status.code(),
+        String::from_utf8_lossy(&text_output.stdout),
+        String::from_utf8_lossy(&text_output.stderr)
+    ));
+    log.record(format!(
+        "json_status={:?} json_stdout={:?} json_stderr={:?}",
+        json_output.status.code(),
+        String::from_utf8_lossy(&json_output.stdout),
+        String::from_utf8_lossy(&json_output.stderr)
+    ));
+
+    assert!(text_output.status.success());
+    assert_eq!(
+        String::from_utf8(text_output.stdout)?.trim(),
+        "rejected: structured_prompt_unavailable"
+    );
+    assert!(json_output.status.success());
+    let json: Value = serde_json::from_slice(&json_output.stdout)?;
+    assert_eq!(json["accepted"], false);
+    assert_eq!(json["stopReason"], "structured_prompt_unavailable");
+
+    handle.abort();
+    let _ = handle.await;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +381,8 @@ async fn test_cli_session_prompt_remote_backend() -> Result<()> {
             "session-remote-1".into(),
             "--message".into(),
             "remote follow-up".into(),
+            "--operation-id".into(),
+            "stable-cli-operation-1".into(),
             "--remote-server".into(),
             base_url.clone(),
         ],
@@ -308,6 +399,7 @@ async fn test_cli_session_prompt_remote_backend() -> Result<()> {
     assert_eq!(captured.method, "POST");
     assert_eq!(captured.session_id, "session-remote-1");
     assert_eq!(captured.body["prompt"], "remote follow-up");
+    assert_eq!(captured.body["operationId"], "stable-cli-operation-1");
 
     handle.abort();
     let _ = handle.await;
@@ -324,7 +416,7 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
     fs::create_dir_all(&workspace)?;
     fs::write(workspace.join("story.txt"), "base\n")?;
 
-    let server = create_m18_server(temp.path()).await?;
+    let (server, prompt_controller) = create_m18_server(temp.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let task = client
         .create_task(&sample_task_request(
@@ -490,6 +582,10 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
     )?;
     assert_eq!(prompt["sessionId"], session_id);
     assert_eq!(prompt["accepted"], true);
+    assert_eq!(
+        prompt_controller.prompts.lock().expect("recorded prompt mutex").as_slice(),
+        &[(session_id.clone(), "blackbox follow-up".to_string())]
+    );
 
     let running_api = client
         .list_sessions(Some(&FilterQuery {

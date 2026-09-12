@@ -1236,6 +1236,10 @@ impl Server {
                 post(handlers::sessions::prompt_session),
             )
             .route(
+                "/sessions/:id/delivery-operations/:operation_id/reconcile",
+                post(handlers::sessions::reconcile_session_delivery),
+            )
+            .route(
                 "/sessions/:id/participants",
                 get(handlers::sessions::get_session_participants),
             )
@@ -3761,8 +3765,8 @@ mod tests {
         let server = Server::new(config).await.expect("construct production dependencies");
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            5,
-            "local Server::new must own the executor, three legacy global sweepers, and scheduled runner"
+            6,
+            "local Server::new must own the executor, durable-delivery recovery, three legacy global sweepers, and scheduled runner"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(
