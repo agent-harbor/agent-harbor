@@ -130,13 +130,17 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
 
     // Experimental Plugin Framework (X9a): a gated integration-test seam that opens
     // the Analytics screen at startup so the live plugin surface auto-populates
-    // under a PTY harness where crossterm key delivery is unavailable (see the
-    // `#[ignore]`d input-driven dashboard PTY tests: `crossterm::event::read()`
-    // does not deliver keystrokes through the basic test PTY). It fires ONLY when
-    // the plugin feed is active (so `experimental.plugins` is on AND a host address
-    // is configured) AND `AH_TUI_OPEN_ANALYTICS_ON_START` is explicitly set — a var
-    // no real deployment sets — so the default product is byte-identical. Once
-    // open, the loop's normal tick arm pumps the SAME live feed with NO changes.
+    // without the test having to time a `Ctrl+G` keystroke against dashboard
+    // startup. (Keystrokes DO arrive through the test PTY —
+    // `dashboard_integration_tests::e2e_tui_analytics_screen_from_dashboard` opens
+    // this same screen with a real `Ctrl+G` — but the first key event can sit in
+    // `rx_ev` for tens of seconds while `start_background_loading` keeps the
+    // `select_biased!`-preferred `rx_ui` arm busy, which is a race no plugin test
+    // should have to carry.) It fires ONLY when the plugin feed is active (so
+    // `experimental.plugins` is on AND a host address is configured) AND
+    // `AH_TUI_OPEN_ANALYTICS_ON_START` is explicitly set — a var no real
+    // deployment sets — so the default product is byte-identical. Once open, the
+    // loop's normal tick arm pumps the SAME live feed with NO changes.
     maybe_open_analytics_on_start(&mut view_model, &plugin_feed);
 
     // Create channels for event handling
@@ -148,10 +152,38 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // Event reader thread: reads crossterm events from the terminal and forwards
     // them to the main loop via the `tx_ev` channel.
     //
-    // NOTE: crossterm::event::read() hangs in PTY environments (all backends tested:
-    // mio, use-dev-tty, EventStream). Raw libc::poll/read on fd 0 works, but crossterm's
-    // internal event source initialization blocks. Tests that require keyboard/mouse
-    // input in a PTY are #[ignore]d until this is resolved.
+    // This thread works under a test PTY. An earlier note here claimed the
+    // opposite — that `crossterm::event::read()` "hangs in PTY environments" on
+    // every backend — and four `dashboard_integration_tests` cases were
+    // `#[ignore]`d on that basis. It is not true, and all four now run:
+    // `e2e_tui_analytics_screen_from_dashboard` drives this loop with a real
+    // `Ctrl+G` and `Esc` through an expectrl PTY, and `ds011_draft_card_text_entry`
+    // types into the draft textarea. What those cases were actually hitting is a
+    // latency, not a hang: the first frame is painted from the tick arm while
+    // `start_background_loading` is still probing the local agent catalog, and
+    // `select_biased!` below prefers `rx_ui` over `rx_ev`, so a key event queued
+    // during that window is not drained until the loading traffic stops. The
+    // events are never lost, only late.
+    //
+    // MEASURED (three runs, `AH_TUI_TRACE_LOG`, host at load average 10-16): the
+    // gap between "Starting background agent loading" and the first "Key event
+    // received in dashboard" is 3.46-3.73 s, and the end-to-end echo is 4.0-4.4 s
+    // for a keystroke and ~6.1 s for a mouse click. An earlier note here put this
+    // at "~30 s on a loaded host"; that did not reproduce in any run, and the
+    // corrected figures are recorded in
+    // `dashboard_integration_tests::DASHBOARD_INPUT_ECHO_BUDGET`, which now
+    // asserts them so a regression is named rather than absorbed. The starvation
+    // is real but second-scale — a latency worth fixing (the `rx_ui` preference
+    // is unconditional), not a hang.
+    //
+    // Separately, crossterm 0.28's Unix source can genuinely wedge, but only on a
+    // *blocking* tty it did not open itself: `try_read`
+    // (`event/source/unix/mio.rs`) loops `read()` until `WouldBlock`, which a
+    // blocking fd never returns, so a partial escape sequence parks the thread
+    // inside `read(2)`. That is a hazard for in-process harnesses that `dup2` a
+    // PTY slave onto `STDIN_FILENO` — see the `O_NONBLOCK` note in
+    // `tests/pty_input_integration_tests.rs` — not for this loop, whose stdin is
+    // the terminal the process was started on.
     thread::spawn(move || {
         while let Ok(ev) = crossterm::event::read() {
             if tx_ev.send(ev).is_err() {

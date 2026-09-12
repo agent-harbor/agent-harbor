@@ -8,7 +8,7 @@ use crate::models::SessionStore;
 use ah_core::{
     DefaultWorkspaceTermsEnumerator, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
 };
-use ah_local_db::{Database, RepoRecord, RepoStore, TenantContext};
+use ah_local_db::{Database, RepoRecord, RepoStore, TeamContext, TenantContext};
 use ah_rest_api_contract::{
     AutocompleteFile, AutocompleteResponse, AutocompleteWorkflow, AutocompleteWorkspaceTerm,
     BranchInfo, CreateTaskRequest, CreateTaskResponse, FilterQuery, LogEntry, LogQuery, Session,
@@ -167,10 +167,12 @@ impl RepositoryService {
     /// Get branches for a repository
     pub async fn get_repository_branches(
         &self,
-        tenant_ctx: &TenantContext,
+        team_ctx: &TeamContext,
+        include_org_level: bool,
         repository_id: &str,
     ) -> ServerResult<Vec<BranchInfo>> {
-        let repo_record = self.get_tenant_repository(tenant_ctx, repository_id).await?;
+        let repo_record =
+            self.get_tenant_repository(team_ctx, include_org_level, repository_id).await?;
         let root_path = Self::repository_root_path_from_record(&repo_record, repository_id)?;
         let repo = ah_repo::VcsRepo::new(&root_path).map_err(|e| {
             ServerError::Internal(format!(
@@ -227,10 +229,12 @@ impl RepositoryService {
     /// Get files for a repository
     pub async fn get_repository_files(
         &self,
-        tenant_ctx: &TenantContext,
+        team_ctx: &TeamContext,
+        include_org_level: bool,
         repository_id: &str,
     ) -> ServerResult<Vec<ah_core::workspace_files_enumerator::RepositoryFile>> {
-        let repo_record = self.get_tenant_repository(tenant_ctx, repository_id).await?;
+        let repo_record =
+            self.get_tenant_repository(team_ctx, include_org_level, repository_id).await?;
         let root_path = Self::repository_root_path_from_record(&repo_record, repository_id)?;
         self.get_repository_files_for_root(&root_path).await
     }
@@ -269,13 +273,16 @@ impl RepositoryService {
 
     async fn get_tenant_repository(
         &self,
-        tenant_ctx: &TenantContext,
+        team_ctx: &TeamContext,
+        include_org_level: bool,
         repository_id: &str,
     ) -> ServerResult<RepoRecord> {
         let repo_id = repository_id
             .parse::<i64>()
             .map_err(|_| ServerError::NotFound(format!("Repository not found: {repository_id}")))?;
-        let repo_store = RepoStore::new(self.database.pool(), tenant_ctx);
+        let repo_store = RepoStore::for_database(self.database.as_ref(), team_ctx.tenant())
+            .with_team(team_ctx.team().cloned())
+            .with_org_level_access(include_org_level);
         repo_store
             .get_by_id(repo_id)
             .await?
@@ -315,7 +322,8 @@ impl RepositoryService {
     #[allow(clippy::too_many_arguments)]
     pub async fn autocomplete(
         &self,
-        tenant_ctx: &TenantContext,
+        team_ctx: &TeamContext,
+        include_org_level: bool,
         repository_id: &str,
         query: Option<&str>,
         include_files: bool,
@@ -327,7 +335,8 @@ impl RepositoryService {
         current_path: Option<&str>,
         limit: u32,
     ) -> ServerResult<AutocompleteResponse> {
-        let repo_record = self.get_tenant_repository(tenant_ctx, repository_id).await?;
+        let repo_record =
+            self.get_tenant_repository(team_ctx, include_org_level, repository_id).await?;
         let root_path = Self::repository_root_path_from_record(&repo_record, repository_id)?;
         let query_str = query.unwrap_or("");
         let limit = limit.min(50) as usize;
@@ -347,7 +356,7 @@ impl RepositoryService {
         let workspace_terms = if include_workspace_terms {
             Some(
                 self.search_workspace_terms_internal(
-                    tenant_ctx,
+                    team_ctx.tenant(),
                     &repo_record,
                     &root_path,
                     query,

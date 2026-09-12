@@ -509,6 +509,34 @@ A `test_name` is one of exactly four forms. The form is decided by the value
 itself, in the order listed; there is no other classification rule, and in
 particular **the presence of whitespace in a `test_name` carries no meaning**.
 
+**The value is raw to end-of-line.** The property name is split off at the
+first `": "` and everything after it, trimmed, is the value. Nothing inside the
+value is interpreted: this is not YAML, so a colon, a comma, a `#`, or a
+bracket in the value is ordinary text. That is precisely what lets a
+TypeScript title like `EG1: WebUI domain approval dialog` be pointed at
+verbatim, with no escaping.
+
+**Surrounding quotes are accepted and stripped.** Because the value is not
+YAML, quotes an author adds out of habit would otherwise become part of the
+compared string and produce a doubled-quote diagnostic. The linter therefore
+removes exactly one matched leading+trailing pair of `'…'` or `"…"` before the
+value is classified or compared, so these three pointers are equivalent:
+
+```
+    - test_name: EG1: WebUI domain approval dialog
+    - test_name: 'EG1: WebUI domain approval dialog'
+    - test_name: "EG1: WebUI domain approval dialog"
+```
+
+Only one pair is removed, and only when the leading and trailing characters are
+the same quote character. Quoting therefore stays a formatting convenience and
+never rewrites a title: internal apostrophes (`the agent can't stop`) are
+untouched, a value that merely ends in a quote (`renders 'dancing'`) is
+untouched, and mismatched or unbalanced quotes are left exactly as written.
+Since a pointer whose real title both begins and ends with the same quote
+character cannot be expressed, prefer unquoted values — the quoting is an
+affordance for authors, not part of the pointer syntax.
+
 1. **Command pointer.** The first whitespace-delimited token of `test_name` is
    one of the runner commands `just`, `cargo`, `npm`, `npx`, `yarn`, `pnpm`,
    `make`, `cmake`, `gradle`, `mvn`, `go`, `python`, `python3`, `pytest`,

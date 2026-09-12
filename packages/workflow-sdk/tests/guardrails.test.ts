@@ -19,7 +19,6 @@ import {
   lintDesignAsPlannedVoice,
   newlyIntroducedContradictions,
   parseSourceOfTruthAssignments,
-  parseTriagedFindings,
   reviewIsOnTopic,
 } from '../src/guardrails.js';
 
@@ -271,35 +270,8 @@ describe('on-topic review detection', () => {
   });
 });
 
-describe('triage parsing', () => {
-  it('keeps ACCEPT blocks and drops ALREADY_PRESENT ones', () => {
-    const triage = [
-      '- STATUS: ACCEPT',
-      '  SEVERITY: HIGH',
-      '  LOCATION: Architecture.md',
-      '  SECTION: Reliability',
-      '  SUMMARY: Define retry budgets.',
-      '  INSTRUCTION: Specify bounded retries with exponential backoff.',
-      '- STATUS: ALREADY_PRESENT',
-      '  SEVERITY: low',
-      '  LOCATION: Architecture.md',
-      '  SECTION: Reliability',
-      '  SUMMARY: No new findings.',
-      '  INSTRUCTION: None.',
-    ].join('\n');
-
-    const findings = parseTriagedFindings(triage);
-    expect(findings).toHaveLength(1);
-    expect(findings[0]).toEqual({
-      location: 'Architecture.md',
-      section: 'Reliability',
-      summary: 'Define retry budgets.',
-      instruction: 'Specify bounded retries with exponential backoff.',
-      severity: 'high',
-    });
-  });
-
-  it('reports nothing for a wholly clean triage', () => {
-    expect(parseTriagedFindings('- STATUS: ALREADY_PRESENT\n  LOCATION: a.md\n')).toEqual([]);
-  });
-});
+// NOTE: there is intentionally no test here for reading TEXTUAL `- STATUS:`
+// triage blocks. That form has one reader — `parse_triaged_findings` in
+// `crates/ah-cli/src/spec.rs` — and its tests live beside it. The TypeScript
+// loop reads triage as schema-validated structured output instead; see
+// `specs/Public/Spec-Writing.md` §"Reading a triage answer".

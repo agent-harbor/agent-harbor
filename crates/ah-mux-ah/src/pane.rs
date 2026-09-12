@@ -561,7 +561,7 @@ pub struct AhPane {
     /// slave reference: `ttylclose` first calls `ttywflush`, which waits for the
     /// master to consume the queued output, and if that wait does not succeed it
     /// falls back to `ttyflush(FREAD | FWRITE)` — silently discarding whatever
-    /// the child printed on its way out. Measured on macOS 15 (Darwin 25.5): a
+    /// the child printed on its way out. Measured on macOS 26 (Darwin 25.5): a
     /// parent that does not read gets roughly one second of grace, after which
     /// the child's exit becomes observable and its final output is gone. That is
     /// exactly how a short-lived command (`printf foo`, an editor's farewell

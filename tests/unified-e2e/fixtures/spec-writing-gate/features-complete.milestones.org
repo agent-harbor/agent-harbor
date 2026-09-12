@@ -48,7 +48,7 @@ The generation pipeline completed and handed control to `ah spec refine`.
 :status: completed
 :depends_on: M0
 :subsystem: full-suite
-:latest_round: 2
+:latest_round: 3
 :latest_reviewers: mock:alpha, mock:beta
 :latest_new_must_fix_count: 0
 :latest_contradictions_introduced: 0
@@ -74,6 +74,22 @@ Round history for subsystem `full-suite`.
 **** Round 1
 :PROPERTIES:
 :reviewers: mock:alpha, mock:beta
+:new_must_fix_count: 2
+:contradictions_introduced: 0
+:frame_challenge_open_count: 0
+:rounds_since_new_must_fix: 0
+:consolidation_passes: 1
+:convergence_verdict: needs_changes
+:checkpoint_commit: deadbeef
+:END:
+
+Accepted finding summaries:
+     - Name the catalog's authority over the requirement index.
+     - State what a feature entry claims about an unbuilt subsystem.
+
+**** Round 2
+:PROPERTIES:
+:reviewers: mock:alpha, mock:beta
 :new_must_fix_count: 0
 :contradictions_introduced: 0
 :frame_challenge_open_count: 0
@@ -86,7 +102,7 @@ Round history for subsystem `full-suite`.
 Accepted finding summaries:
      - none
 
-**** Round 2
+**** Round 3
 :PROPERTIES:
 :reviewers: mock:alpha, mock:beta
 :new_must_fix_count: 0

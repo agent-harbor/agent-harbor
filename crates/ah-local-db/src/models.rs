@@ -775,9 +775,14 @@ pub struct DraftRecord {
 /// Database operations for repositories.
 pub struct RepoStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
     tenant: &'a crate::tenant::TenantContext,
     /// Active team sub-scope (Org-Team OT4). See [`TaskStore::with_team`].
     team: Option<crate::tenant::TeamId>,
+    /// Whether explicitly organization-level rows may accompany an active
+    /// team's rows. Request handlers derive this from authenticated org
+    /// authority; local callers retain the historical permissive default.
+    include_org_level: bool,
 }
 
 impl<'a> RepoStore<'a> {
@@ -787,8 +792,29 @@ impl<'a> RepoStore<'a> {
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
         Self {
             pool,
+            database: None,
             tenant,
             team: None,
+            include_org_level: true,
+        }
+    }
+
+    /// Construct a request-scoped repository store from a typed database.
+    ///
+    /// Hosted PostgreSQL callers must use this constructor so every logical
+    /// operation establishes the authenticated, signed organization context on
+    /// the same transaction that executes the repository SQL. [`Self::new`]
+    /// remains the explicit SQLite/local constructor and refuses PostgreSQL.
+    pub fn for_database(
+        database: &'a crate::Database,
+        tenant: &'a crate::tenant::TenantContext,
+    ) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+            tenant,
+            team: None,
+            include_org_level: true,
         }
     }
 
@@ -798,18 +824,92 @@ impl<'a> RepoStore<'a> {
         self
     }
 
+    /// Control visibility of explicitly organization-level repository rows.
+    ///
+    /// An ordinary team member may read only the selected team's rows. Owners,
+    /// operators, and explicit local/non-commercial callers may additionally
+    /// read `team_id IS NULL` rows. With no selected team, denying org-level
+    /// access produces an empty scope rather than widening to the whole org.
+    pub fn with_org_level_access(mut self, include_org_level: bool) -> Self {
+        self.include_org_level = include_org_level;
+        self
+    }
+
+    async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'a, Any>> {
+        if let Some(database) = self.database {
+            return database.begin_tenant_tx(self.tenant.org_id().as_str()).await;
+        }
+
+        let mut tx = self.pool.begin().await?;
+        if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            return Err(crate::Error::generic(
+                "PostgreSQL RepoStore refused: use RepoStore::for_database with an explicit org-context provider",
+            ));
+        }
+        Ok(tx)
+    }
+
+    fn team_clause(&self) -> &'static str {
+        match (self.team.is_some(), self.include_org_level) {
+            (true, true) => " AND (CAST(team_id AS TEXT) = ? OR team_id IS NULL)",
+            (true, false) => " AND CAST(team_id AS TEXT) = ?",
+            // A typed request with no selected team is an organization-level
+            // view, not authority to enumerate every team's rows. Keep the
+            // historical whole-org behavior only for the explicit SQLite/local
+            // constructor, where there is no commercial team selector.
+            (false, true) if self.database.is_none() => "",
+            (false, true) => " AND team_id IS NULL",
+            (false, false) => " AND 1 = 0",
+        }
+    }
+
+    fn select_projection(conn: &mut sqlx::AnyConnection) -> &'static str {
+        if crate::db_time::conn_is_postgres(conn) {
+            r#"CAST(id AS BIGINT), vcs, root_path, remote_url, default_branch,
+               to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#
+        } else {
+            "id, vcs, root_path, remote_url, default_branch, created_at"
+        }
+    }
+
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<RepoRecord> {
+        Ok(RepoRecord {
+            id: row.try_get(0)?,
+            vcs: row.try_get(1)?,
+            root_path: row.try_get(2)?,
+            remote_url: row.try_get(3)?,
+            default_branch: row.try_get(4)?,
+            created_at: row.try_get(5)?,
+        })
+    }
+
     /// Insert a new repository record.
     ///
     /// The repository is automatically assigned to the tenant from the TenantContext.
     pub async fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
-        let sql = portable(
-            self.pool,
-            r#"
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let id_projection = if is_postgres {
+            "CAST(id AS BIGINT)"
+        } else {
+            "id"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
             INSERT INTO repos (org_id, team_id, vcs, root_path, remote_url, default_branch, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
-            "#,
-        )
-        .await?;
+            VALUES ({org_expression}, ?, ?, ?, ?, ?, {timestamp_expression})
+            RETURNING {id_projection}
+            "#
+            ),
+        );
         let row = sqlx::query(&sql)
             .bind(self.tenant.org_id().as_str())
             .bind(self.team.as_ref().map(|t| t.as_str()))
@@ -818,9 +918,10 @@ impl<'a> RepoStore<'a> {
             .bind(&record.remote_url)
             .bind(&record.default_branch)
             .bind(&record.created_at)
-            .fetch_one(self.pool)
+            .fetch_one(tx.as_mut())
             .await?;
         let id: i64 = row.try_get(0)?;
+        tx.commit().await?;
         Ok(id)
     }
 
@@ -828,31 +929,28 @@ impl<'a> RepoStore<'a> {
     ///
     /// Only returns the repository if it belongs to the current tenant.
     pub async fn get_by_root_path(&self, root_path: &str) -> crate::Result<Option<RepoRecord>> {
-        let sql = portable(
-            self.pool,
-            r#"
-            SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE root_path = ? AND org_id = ?
-            "#,
-        )
-        .await?;
-        let row = sqlx::query(&sql)
-            .bind(root_path)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_optional(self.pool)
-            .await?;
-
-        match row {
-            Some(row) => Ok(Some(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            })),
-            None => Ok(None),
+        let mut tx = self.begin_operation().await?;
+        let projection = Self::select_projection(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} FROM repos \
+                 WHERE root_path = ? AND CAST(org_id AS TEXT) = ?{}",
+                self.team_clause()
+            ),
+        );
+        let mut query = sqlx::query(&sql).bind(root_path).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str());
         }
+        let record = query
+            .fetch_optional(tx.as_mut())
+            .await?
+            .as_ref()
+            .map(Self::map_row)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// List all repositories for the current tenant.
@@ -860,32 +958,23 @@ impl<'a> RepoStore<'a> {
     /// When an active team is set (Org-Team OT4), this narrows to the team's
     /// rows plus org-level (`team_id IS NULL`) rows.
     pub async fn list(&self) -> crate::Result<Vec<RepoRecord>> {
-        let mut sql = String::from(
-            "SELECT id, vcs, root_path, remote_url, default_branch, created_at \
-             FROM repos WHERE org_id = ?",
+        let mut tx = self.begin_operation().await?;
+        let projection = Self::select_projection(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} FROM repos WHERE CAST(org_id AS TEXT) = ?{} \
+                 ORDER BY created_at DESC",
+                self.team_clause()
+            ),
         );
-        if self.team.is_some() {
-            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
-        }
-        sql.push_str(" ORDER BY created_at DESC");
-        let sql = portable(self.pool, &sql).await?;
         let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
         if let Some(team) = self.team.as_ref() {
-            query = query.bind(team.as_str().to_string());
+            query = query.bind(team.as_str());
         }
-        let rows = query.fetch_all(self.pool).await?;
-
-        let mut repos = Vec::new();
-        for row in rows {
-            repos.push(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            });
-        }
+        let rows = query.fetch_all(tx.as_mut()).await?;
+        let repos = rows.iter().map(Self::map_row).collect::<crate::Result<Vec<_>>>()?;
+        tx.commit().await?;
         Ok(repos)
     }
 
@@ -893,28 +982,28 @@ impl<'a> RepoStore<'a> {
     ///
     /// Only returns the repository if it belongs to the current tenant.
     pub async fn get_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE id = ? AND org_id = ?
-            "#,
-        )
-        .bind(id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
-
-        match row {
-            Some(row) => Ok(Some(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            })),
-            None => Ok(None),
+        let mut tx = self.begin_operation().await?;
+        let projection = Self::select_projection(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} FROM repos \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?{}",
+                self.team_clause()
+            ),
+        );
+        let mut query = sqlx::query(&sql).bind(id).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str());
         }
+        let record = query
+            .fetch_optional(tx.as_mut())
+            .await?
+            .as_ref()
+            .map(Self::map_row)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(record)
     }
 }
 

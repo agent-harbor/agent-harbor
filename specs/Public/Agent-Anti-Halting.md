@@ -45,12 +45,12 @@ match file.write_all(&data) {
 
 **Examples:**
 
-| Loop Pattern           | Deadline               | Degraded Outcome               |
-| ---------------------- | ---------------------- | ------------------------------ |
-| Wait for process exit  | 5s                     | Force kill, report as timeout  |
-| Collect socket states  | 500ms                  | Return partial results         |
-| Read diagnostic output | 1s per level           | Skip to next level             |
-| Kill process group     | 3 attempts, 100ms each | Mark as "potentially orphaned" |
+| Loop Pattern           | Deadline                    | Degraded Outcome                         |
+| ---------------------- | --------------------------- | ---------------------------------------- |
+| Wait for process exit  | 5s                          | Force kill, report as timeout            |
+| Collect socket states  | 500ms                       | Return partial results                   |
+| Read diagnostic output | 1s per level                | Skip to next level                       |
+| Terminate process tree | 1s SIGTERM, then 1s SIGKILL | Report the PIDs that survived escalation |
 
 **Enforcement:**
 
@@ -140,11 +140,19 @@ Reliable hang detection and termination requires **race-free process grouping** 
 
 Process containment capabilities vary by environment. The system detects available features at startup and operates at the highest available tier:
 
-| Tier                   | Linux                         | Windows                    | macOS          | Capabilities                        |
-| ---------------------- | ----------------------------- | -------------------------- | -------------- | ----------------------------------- |
-| **FullContainment**    | cgroup v2 with freeze+kill    | Job Objects (unrestricted) | —              | Atomic kill, freeze for diagnostics |
-| **PartialContainment** | cgroup v2 without freeze/kill | Job Objects (nested)       | —              | Containment + PID enumeration kill  |
-| **ProcessGroupOnly**   | Process groups (setpgid)      | Process tree enumeration   | Process groups | Best-effort tree kill, escapable    |
+| Tier                   | Linux                         | Windows                    | macOS                               | Capabilities                                                        |
+| ---------------------- | ----------------------------- | -------------------------- | ----------------------------------- | ------------------------------------------------------------------- |
+| **FullContainment**    | cgroup v2 with freeze+kill    | Job Objects (unrestricted) | —                                   | Atomic kill, freeze for diagnostics                                 |
+| **PartialContainment** | cgroup v2 without freeze/kill | Job Objects (nested)       | —                                   | Containment + PID enumeration kill                                  |
+| **ProcessGroupOnly**   | Process groups (setpgid)      | Process tree enumeration   | Process groups (setpgid), no freeze | Tree kill with no containment boundary; per-platform strength below |
+
+Every cell names the **containment primitive** the platform offers, not the
+strength of the termination built on it. Those are separable, and on macOS they
+come apart: the primitive is the weakest one — children are spawned into their
+own process group and nothing else contains them — while the tree termination
+built above it is not best-effort. What that termination does **not** do is
+signal the group. See
+[macOS: Process-Tree Snapshot Termination](#macos-process-tree-snapshot-termination).
 
 **Capability Detection:**
 
@@ -181,7 +189,9 @@ fn detect_containment_tier() -> ContainmentTier {
     }
     #[cfg(target_os = "macos")]
     {
-        // macOS always uses process groups - no cgroup equivalent
+        // No cgroup equivalent and no freeze, so macOS has no containment
+        // boundary. The tier reports that; it does not describe the kill path,
+        // which snapshots the process tree rather than signalling a group.
         ContainmentTier::ProcessGroupOnly
     }
 }
@@ -321,32 +331,57 @@ bool can_assign_to_new_job(HANDLE process) {
 }
 ```
 
-#### macOS: Process Group Containment
+#### macOS: Process-Tree Snapshot Termination
 
-macOS lacks cgroup equivalents. Containment uses process groups with acknowledged limitations:
+macOS has no cgroup equivalent and no freeze capability, so there is no
+containment boundary to kill. Children are still spawned into their own process
+group, established race-free by the pre-exec `setpgid(0, 0)` the child performs
+between fork and exec (`Command::process_group(0)`), so no window exists in which
+the child is outside its own group. That much is free, it is what the tier
+records, and it keeps a stray `kill(-pgid, …)` from reaching the invoking shell.
+What the group cannot be is the thing the **hang-termination path** signals:
+`killpg` is precisely the mechanism a `setsid()` call escapes, and real children
+escape it routinely — a language server daemonizing out of an editor's session is
+the ordinary case, not an adversarial one. Process-group signalling therefore
+remains the right tool for ending a cooperative child that the system itself
+spawned and still owns, and the wrong tool for terminating a tree that has
+stopped cooperating, which is the only case this section is about.
 
-- Processes can escape via `setsid()`
-- No freeze capability
-- Kill via `killpg()` or iterate `/proc`-equivalent via `libproc`
+Terminating such a tree is:
 
-```rust
-fn spawn_in_new_pgroup(argv: &[CString]) -> Result<Pid> {
-    match unsafe { fork() } {
-        Ok(ForkResult::Child) => {
-            // Create new process group with child as leader
-            setpgid(Pid::from_raw(0), Pid::from_raw(0))?;
-            execvp(&argv[0], &argv)?;
-            unreachable!()
-        }
-        Ok(ForkResult::Parent { child }) => {
-            // Parent also sets pgid to handle race
-            let _ = setpgid(child, child);
-            Ok(child)
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-```
+1. **Snapshot the tree before signalling anything.** Walk PPID links down from the
+   root, recursively, and record each descendant's **identity** — its PID
+   together with its start time, so a PID recycled onto a different process later
+   in the sequence is not mistaken for the one that was captured. Order the
+   snapshot deepest-first.
+2. **Escalate over the snapshot, not the group.** SIGTERM every captured
+   identity; poll for up to one second; SIGKILL whatever survived; poll for up to
+   another second; then `waitpid` to reap.
+3. **Report what survived.** A tree that still has members after the escalation
+   fails loudly with the surviving PIDs, rather than being recorded as a
+   best-effort attempt.
+
+**Why the snapshot comes first.** Once the root exits, its daemonized helpers are
+reparented and can no longer be reached by walking the root's tree — by the time
+anyone looks, nothing connects them to it. Capturing the tree while the root still
+owns it is what makes step 2's escalation exhaustive. The same reasoning forbids
+retaining a numeric process-group ID for later use: a pane can outlive its group
+leader, at which point the group number can be reused and signalling it would hit
+an unrelated process.
+
+**What this does and does not guarantee.** A descendant that has left the
+session, left the process group, and ignores SIGTERM, SIGHUP and SIGINT is still
+terminated — none of those evasions breaks the PPID link the snapshot followed,
+and SIGKILL is not ignorable. That is strictly stronger than `killpg`, and
+stronger than
+[the tier table](#platform-capability-tiers) suggests when read as a statement
+about termination. What it does not cover is a process that **double-forks and is
+reparented before the snapshot is taken**: by then no PPID link connects it to the
+root, and nothing short of a real containment boundary would find it. macOS has no
+such boundary — there is no macOS implementation of the containment traits to
+have one, only the Linux cgroup and Windows Job Object ones — which is why the
+tier stays `ProcessGroupOnly` even though this kill path does not signal a
+process group.
 
 ### Diagnostic Escalation Ladder
 
@@ -2379,7 +2414,11 @@ Every platform MUST provide at minimum:
 
 1. **Process tree enumeration**: List PIDs and parent-child relationships
 2. **Resource snapshot**: CPU %, RSS, I/O bytes (coarse granularity acceptable)
-3. **Process termination**: Ability to kill a process group (with acknowledged escapability on macOS)
+3. **Process termination**: Ability to terminate a process tree, escalating
+   SIGTERM → SIGKILL, and to report what survived. Where no containment boundary
+   exists the tree is the snapshot taken before the first signal, not the process
+   group (see [macOS](#macos-process-tree-snapshot-termination)) — a group is
+   escapable by any descendant that calls `setsid()`.
 
 These signals enable:
 

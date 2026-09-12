@@ -3513,22 +3513,22 @@
 
 *** Verification
 
-    - test_name: test_wizard_completes_full_flow
+    - test_name: should complete full wizard flow
       file: electron-app/tests/e2e/onboarding-wizard.spec.ts
       description: User can navigate through all wizard steps and complete
       status: passing
 
-    - test_name: test_wizard_skips_completed_steps
+    - test_name: should skip already-completed system setup steps
       file: electron-app/tests/e2e/onboarding-wizard.spec.ts
       description: Wizard skips daemon step if already installed
       status: passing
 
-    - test_name: test_wizard_persists_state
+    - test_name: should persist wizard state across restarts
       file: electron-app/tests/e2e/onboarding-wizard.spec.ts
       description: Wizard resumes from last step if app closes mid-wizard
       status: passing
 
-    - test_name: test_wizard_manual_trigger
+    - test_name: should allow manual trigger from Help menu
       file: electron-app/tests/e2e/onboarding-wizard.spec.ts
       description: User can re-run wizard from Help menu
       status: passing

@@ -467,15 +467,15 @@
     - [x] Decision POST resolves the request.
 
 *** Verification
-    - test_name: e2e_webui_approve_sudo_request
+    - test_name: e2e_webui_approve_sudo_request: approving posts an Allow decision (with the typed password as transient credential) and dismisses the request
       file: webui/app/src/components/task-details/cards/__tests__/SudoApprovalCard.test.tsx
       description: Approving a sudo request in the WebUI unblocks the agent
       status: passing
-    - test_name: e2e_webui_deny_sudo_request
+    - test_name: e2e_webui_deny_sudo_request: denying posts a Deny decision (no credential) and dismisses the request
       file: webui/app/src/components/task-details/cards/__tests__/SudoApprovalCard.test.tsx
       description: Denying in the WebUI returns a denial to the agent
       status: passing
-    - test_name: e2e_webui_auto_mount_sudo_card
+    - test_name: e2e_webui_auto_mount_sudo_card: auto-mounts the card when a request is pending and removes it after resolve
       file: webui/app/src/hooks/__tests__/useSudoApprovals.test.tsx
       description: The host (useSudoApprovals + SudoApprovalCard) auto-mounts the card when the pending-approval fetch returns a request, and removes it after the request is resolved
       status: passing

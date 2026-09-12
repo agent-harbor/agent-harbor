@@ -22,8 +22,8 @@
 #   5. Agent runs a shell command (runCmd -> exec_command)
 #   6. Agent runs a format check
 #   7. Agent dispatches sub-agent for test creation
-#   8. Sub-agent reads source, writes tests, and reaches its terminal response
-#   9. Agent publishes a causally gated parent checkpoint, then collects the worker
+#   8. Agent waits for the validation sub-agent
+#   9. Sub-agent reads source, writes tests, and explicitly wakes the parent
 #   10. Agent arms and interrupts a disposable child held at its terminal response
 #   11. Agent completion summary
 #
@@ -47,17 +47,16 @@ server:
       llmApiStyle: openai
     sub_agent:
       llmApiStyle: openai
-      # Codex task sub-agents inherit the parent API key, but each spawned
-      # agent uses a distinct Responses prompt_cache_key and includes the
-      # delegated prompt in its request body. Route that request to the
-      # sub-agent cursor so the parent does not consume the sub-agent script.
+      # Codex task sub-agents inherit both the parent API key and Responses
+      # prompt_cache_key. Their client_metadata.thread_id values differ, and
+      # the initial child request includes the delegated prompt. Route that
+      # thread to the sub-agent cursor so the parent does not consume its script.
       #
-      # Startup and tool turns flow immediately. The parent request carrying the
-      # spawn result is held at the proxy until this role reaches its terminal
-      # response, avoiding a client-side parent-tool/child-completion deadlock.
+      # The parent uses Codex V2's mailbox-wide wait. The worker sends an
+      # explicit message after its tests pass, waking that wait while the child
+      # is still live. A terminal completion alone cannot be the continuation
+      # boundary because Codex intentionally delivers it without a parent turn.
       promptContains: 'You are a sub-agent. Create unit tests'
-      parentWaitsForTerminalAfterTool: codex-task-tests
-      parentRole: main_agent
     cleanup_agent:
       llmApiStyle: openai
       # Keep a disposable child running long enough for the parent to exercise
@@ -302,7 +301,7 @@ timeline:
       toolName: runCmd
       toolCallId: codex-run-clippy
       args:
-        cmd: 'rm -f .codex-parent-ready-after-spawn && printf "Checking data-pipeline v0.2.0\nFinished `dev` profile [unoptimized + debuginfo] target(s) in 0.1s\n"'
+        cmd: 'printf "Checking data-pipeline v0.2.0\nFinished `dev` profile [unoptimized + debuginfo] target(s) in 0.1s\n"'
       toolExecution:
         startTimeMs: 100
         events:
@@ -382,30 +381,9 @@ timeline:
       - assistant:
           - relativeTime: 80
             content: |
-              The validation sub-agent has reached its terminal response. I'll
-              publish a parent checkpoint now, then collect its completed result.
-
-  # This command is emitted only after the request carrying codex-task-tests is
-  # released by the sub_agent terminal barrier. It therefore provides recorded
-  # evidence that the parent advanced after, rather than concurrently with, the
-  # worker's terminal response.
-  - role: main_agent
-    agentToolUse:
-      toolName: runCmd
-      toolCallId: codex-parent-ready-after-spawn
-      args:
-        cmd: "printf '%s\\n' 'codex-task-tests worker terminal observed by parent' > .codex-parent-ready-after-spawn && cat .codex-parent-ready-after-spawn"
-      result: |
-        codex-task-tests worker terminal observed by parent
-      status: ok
-
-  - role: main_agent
-    llmResponse:
-      - assistant:
-          - relativeTime: 40
-            content: |
-              The parent checkpoint is published. I'll collect the validation
-              worker's completed result now.
+              The spawn result confirms that the validation sub-agent is
+              running. I'll wait for its explicit completion message before
+              continuing with cleanup.
 
   - role: main_agent
     agentToolUse:
@@ -414,7 +392,7 @@ timeline:
       args:
         timeout_ms: 30000
       result: |
-        [{"id":"${spawn_agent_id:codex-task-tests}","status":"completed","result":"Created tests/test_validate.rs with focused unit tests covering all three validation functions. All tests pass."}]
+        {"message":"Wait completed.","timed_out":false}
       status: ok
 
   # =============================================================
@@ -597,6 +575,28 @@ timeline:
         test required_rejects_blank_values ... ok
 
         test result: ok. 3 passed; 0 failed; 0 ignored
+      status: ok
+
+  # Codex V2's wait_agent watches mailbox activity, while a child's terminal
+  # completion notification intentionally does not trigger another parent turn.
+  # Send while the child is live so wait_agent deterministically returns whether
+  # it subscribed before or after this message was queued.
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 40
+            content: |
+              All validation tests pass. I'll notify the parent before returning
+              my final summary.
+
+  - role: sub_agent
+    agentToolUse:
+      toolName: send_message
+      toolCallId: codex-sub-notify-parent
+      args:
+        target: /root
+        message: 'Validation tests complete: 3 passed; 0 failed; 0 ignored.'
+      result: 'Message sent successfully to: /root.'
       status: ok
 
   # Sub-agent completes

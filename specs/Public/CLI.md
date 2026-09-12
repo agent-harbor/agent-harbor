@@ -1265,7 +1265,7 @@ Notes:
   [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 - Alias: `--crate-metadata-commits` is accepted as a synonym for `--create-metadata-commits` for convenience.
 - Workspace selection flows through `prepare_workspace_with_fallback`, persisting the chosen provider and working-copy mode alongside session metadata. Cloud agents and any browser-automation flags (including `--browser-profile`, `--workspace`, and `--codex-workspace`) are disabled for this release and will return a clear error.
-- Delivery: `--delivery pr` requires `--target-branch` and an explicit push to a configured remote (non-interactive requires `--push-to-remote true`). `--delivery patch` never pushes; branch delivery prompts unless push intent is provided.
+- Delivery: `--delivery pr` requires `--target-branch` and an explicit push to a configured remote (non-interactive requires `--push-to-remote true`). `--delivery patch` never pushes; branch delivery prompts unless push intent is provided. This flag's vocabulary is `pr|branch|patch` and nothing else: it decides how a **finished** task's result is handed back. The refinement campaigns spell their own `--delivery` `commit|no-commit|branch|pr`, because a per-round checkpoint inside a running campaign is a different decision — see [`ah spec`](#ah-spec-specification-lifecycle). Same flag name, disjoint value sets, on purpose.
 - Notifications default to `yes` and propagate to spawned task managers. `--follow` triggers a monitoring hand-off (TUI/WebUI per `ui` config) focused on the newly created session.
 
 ##### Multiple Agent Support
@@ -3511,6 +3511,9 @@ OPTIONS (refine / consolidate)
   --until-converged     Run to the convergence (completeness) gate (default)
   --rounds <N>          Cap the number of rounds instead
   --sandbox / --working-copy  Standard workspace isolation (see `ah implement`)
+  --delivery <commit|no-commit|branch|pr>  Per-round checkpoint policy; the
+                        campaign vocabulary, identical to `ah spec refine`'s
+  --delivery-branch-suffix <SUFFIX>  Disambiguate concurrent branch campaigns
 
 SHARED
   --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
@@ -3630,6 +3633,22 @@ OPTIONS (refine / consolidate)
   --rounds <N>               Cap the number of rounds instead
   --sandbox / --working-copy Standard workspace isolation (see `ah implement`);
                              the loop is isolation-agnostic (worktree optional)
+  --delivery <commit|no-commit|branch|pr>
+                             How each round's applied edits reach you (default:
+                             commit). `commit` commits the round on the current
+                             branch; `no-commit` leaves the edits uncommitted in
+                             the working copy for review and records the
+                             `(no-commit)` sentinel as the round's
+                             `:checkpoint_commit:`; `branch` commits each round
+                             on `spec-refine/<project>`; `pr` does `branch` and
+                             then prepares a pull request (best-effort `gh`,
+                             degrading to `branch` when `gh` is absent).
+                             Orthogonal to `--working-copy`, which governs where
+                             the campaign RUNS rather than how its edits arrive.
+  --delivery-branch-suffix <SUFFIX>
+                             Disambiguate concurrent `--delivery branch|pr`
+                             campaigns: the branch becomes
+                             `spec-refine/<project>-<suffix>`.
 
 OUTPUT FILES
   specs/Public/<Project>/*.md                 Generated / refined spec suite
@@ -3642,6 +3661,19 @@ CONFIGURATION
   output-dir = "specs/Public/"
   # Subsystems are named bundles — see [bundles.*] and `ah bundle`.
 ```
+
+> **This `--delivery` is not [`ah task`'s](#ah-task).**
+> The flag names collide; the vocabularies are disjoint and stay that way. A
+> refinement campaign's `--delivery` is a **per-round checkpoint policy inside a
+> campaign that is still running** — it answers "where do the edits round 3 just
+> applied end up?" A task's `--delivery` is a **hand-off policy for a finished
+> result** — it answers "how do I receive the work?" Neither value set means
+> anything in the other's position: a campaign cannot deliver round 3 as a
+> `patch` and then continue, and a task whose whole product is the deliverable
+> has nothing to leave `no-commit`. `branch` and `pr` appear in both and mean
+> what they say in each, which is why the collision is easy to miss and worth
+> stating. `ah plan refine` and `ah research refine` are refinement campaigns and
+> take the campaign vocabulary.
 
 ```bash
 # Generate specs from scratch (shortcut for `ah spec new`)
@@ -3697,6 +3729,11 @@ OPTIONS (refine)
   --until-converged          Run to the coherence gate (default)
   --rounds <N>               Cap the number of rounds instead
   --sandbox / --working-copy Standard workspace isolation (see `ah implement`)
+  --delivery <commit|no-commit|branch|pr>
+                             Per-round checkpoint policy; the campaign
+                             vocabulary, identical to `ah spec refine`'s
+  --delivery-branch-suffix <SUFFIX>
+                             Disambiguate concurrent branch campaigns
 
   # `--iterations {1|auto|N}` is a backward-compatible shorthand spanning new+refine:
   #   1    == `new` only, no refine pass         (equivalent to `--loop rigid`, draft-only)

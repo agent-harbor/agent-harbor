@@ -620,13 +620,18 @@ Each round, per subsystem:
 2. **Review — independent and open-ended.** Send each pack to independent
    external reviewers (see [Reviewer diversity](#reviewer-diversity-and-isolation)).
    The review is open-ended (see [Open-ended review](#open-ended-review-not-a-checklist)),
-   not a fixed checklist.
+   not a fixed checklist. An answer counts only once it clears the
+   [on-topic check](#on-topic-reviews).
 3. **Triage — un-primed** (see [Un-primed triage](#un-primed-triage)). Deduplicate
    each finding against the current spec, separating "already present" from
-   "genuinely new," without telling the triage what proportion to expect.
+   "genuinely new," without telling the triage what proportion to expect. An
+   answer nobody can read is a third outcome, not an empty one (see
+   [Reading a triage answer](#reading-a-triage-answer)).
 4. **Apply — in design-as-planned voice** (see
    [Design-as-planned voice](#design-as-planned-voice-and-why)). Fold genuinely-new
-   findings into the spec as if the design was always this way.
+   findings into the spec as if the design was always this way, by EDITING the
+   document rather than re-emitting it; a document that comes back collapsed is
+   refused by [the gutting floor](#the-gutting-floor).
 5. **Re-review to convergence.** Repeat 1–4. A subsystem is converged only under
    the strict [Convergence](#convergence-defined) test — never merely because the
    latest review was short.
@@ -673,6 +678,38 @@ Distinguish two review kinds and do not conflate them:
   (e.g. `ah ask --incognito`) and **verify each output is on-topic** before
   accepting it; reject and retry any review that references the wrong subsystem.
 
+### On-topic reviews
+
+Isolation keeps one bundle's context out of the next review. This is the check
+for when it leaks anyway — and it is deliberately one-sided.
+
+A review is **off-topic only when it discusses specifications by name and none
+of them are this bundle's.** It is accepted when it names one of the bundle's own
+documents, when it names the bundle, or when it shares enough of the bundle's
+distinctive vocabulary to be discussing the same subject matter. It is also
+accepted when it names no document at all: there is then nothing to adjudicate,
+and a reviewer who argued in prose about this subsystem's design without citing a
+filename has still reviewed it. Only a review that cites foreign documents while
+carrying none of this bundle's names and none of its vocabulary is rejected.
+
+- **The leniency is the design, not slack.** A false rejection throws away a real
+  review and can end a campaign, while a thorough review legitimately names
+  foreign specs — the "external dependencies I could not verify" paragraph is
+  something reviewers are asked to produce. The check must therefore tolerate a
+  review that mentions three neighbouring subsystems while reviewing this one,
+  and it does, because such a review still carries this bundle's vocabulary. The
+  shape it catches is the one isolation failures actually produce: an answer
+  wholly about the previous pack.
+- **Re-ask once, then fail the round.** An off-topic answer is asked again — once,
+  in a fresh isolated conversation. If the second answer is off-topic too, the
+  **round fails**. It does not carry on to triage with whichever reviewers did
+  stay on topic, and it does not record the off-topic text as a verdict — not
+  even as a dirty one. Both fallbacks look like progress and are worse than a
+  failure: the gate reads `:reviewers:` as its
+  independent-reviewer floor (see [The round record](#the-round-record-normative)),
+  so a review of the wrong subsystem that reached the ledger would count toward
+  certifying this one.
+
 ### Un-primed triage
 
 The dedup step decides what to apply; it must not also quietly define "done."
@@ -687,6 +724,47 @@ The dedup step decides what to apply; it must not also quietly define "done."
 - **Report honestly.** "Already-covered" means "the spec already contains this
   text," never "this concern is settled." Do not let a dedup verdict masquerade
   as a quality judgment.
+
+### Reading a triage answer
+
+A triage answer carries one of three facts, and two of them are indistinguishable
+unless the reading is built to tell them apart: **findings to apply**, **read and
+found nothing**, and **nobody could read this**. The third is not the second.
+
+Readability is decided by whether the answer carries **a status token the prompt
+asked for**. `ACCEPT` introduces a finding. `ALREADY_PRESENT` and `NO_FINDINGS`
+are positive statements, by a model that answered in the requested shape, that
+nothing new survived triage. Free prose naming no status at all — however fluent,
+however confident — is a reviewer nobody can count, and it is reported as
+unreadable rather than returned as an empty finding list.
+
+Where the triage answer is requested as schema-validated structured output
+instead of as text blocks, the schema **is** the requested shape and the
+validator's verdict is the readability decision — an answer it rejects never
+reaches the count, and a validated answer carrying no findings is the clean
+reviewer. The three rules below are about the textual block form, which is the
+only one in which a single answer can be part legible and part not.
+
+- **Unreadable is not clean.** Collapse the two and both arrive as zero findings,
+  and zero findings ADVANCES the convergence gate — so an answer nobody could
+  parse becomes a vote for "done". This is the same defect the inertness
+  floor closes (clause 5 of [Convergence, defined](#convergence-defined)):
+  silence that was never interpreted must not be counted as agreement. The round
+  record says the same thing about the frame-challenge lens, where a lens whose
+  answer could not be read counts as one open challenge rather than none.
+- **A malformed block costs only itself.** A block that claims `STATUS: ACCEPT`
+  and then omits a field the apply step needs — its location, its section, its
+  summary, or its instruction — is neither a finding nor evidence of a clean
+  review, so the answer as a whole is reported unreadable. But the well-formed
+  blocks either side of it are carried out with that verdict and applied. A
+  well-formed finding is something somebody has to act on, and discarding it
+  because a sibling block was mangled would make the round look cleaner than it
+  was. The alternative — treating the first malformed block as fatal — pays for
+  one bad block with every round that would have followed.
+- **Severity is optional; the rest is not.** A block that omits its severity is
+  recorded as unset rather than rejected, so triage output that predates the
+  field stays legible. The four fields the apply step consumes have no such
+  latitude: without them there is nothing to apply.
 
 ### Design-as-planned voice (and why)
 
@@ -707,6 +785,45 @@ body:
 
 > This supersedes the older guidance to "add a changelog section" during
 > refinement; the changelog moves out of the document.
+
+### The gutting floor
+
+The apply step EDITS the document in place. That is the real protection against
+losing a specification to a round, and the floor below does not replace it — the
+floor exists for the case where the step re-emitted the document anyway.
+
+Every document an apply or a [consolidation](#consolidation-is-not-optional) pass
+could have edited is snapshotted before the step and re-read after it, and is
+refused when what came back is shorter than **one quarter** of what it started
+from, measured as UTF-8 bytes over the trimmed text. Refusal fails the round: a
+document reduced to a quarter of itself was not refined, and there is no repair
+pass for it the way there is for a voice slip. The floor is re-applied after each
+voice-repair pass, because a repair edits in place too.
+
+- **A quarter, not a percentage point.** The threshold sits far below any
+  legitimate pass. Consolidation is _supposed_ to delete — removing redundant and
+  superseded text is its whole job — so a floor tight enough to catch a merely
+  aggressive consolidation would fire on the passes that are working. This one
+  fires only on a collapse.
+- **Bytes, not lines or tokens**, so the number means the same thing to every
+  implementation of the loop and to every document, prose or table.
+- **A floor, not a check.** A document that came back at 60% of its original
+  length clears this and may still have been gutted. The floor answers the
+  catastrophic case and makes no claim about any other.
+- **Nothing is edited that the floor cannot be held against.** An accepted
+  finding whose location names a document that does not exist under the project
+  is refused outright rather than applied. A file outside the snapshot has no
+  before-text to compare against, so an edit to it would land with no floor and
+  no voice lint under it — which is the one case where the guardrails are absent
+  rather than merely permissive.
+
+Written down because it was earned: a chat model asked to regenerate a
+specification answered with a two-line summary of it. The summary was written
+over the 2580-line document and committed unattended —
+`1 file changed, 2 insertions(+), 2580 deletions(-)`. Every other guardrail here
+passed it. The summary used no change-history phrasing, introduced no internal
+contradiction, and named no foreign subsystem; it was a perfectly well-behaved
+round output that happened to have deleted the subsystem.
 
 ### Consolidation is not optional
 
@@ -777,6 +894,14 @@ subsystem that is merely early.
 - **Treating "already-covered" as "resolved"** conflates dedup with quality.
 - **Batched reviews without isolation** bleed context across subsystems.
 - **Reviewing a subsystem once** and calling it converged.
+- **Counting an unreadable answer as a clean one** — whether it is a triage
+  answer, a reviewer's verdict, or a frame-challenge lens. Zero findings and
+  "nobody could read it" are different facts and only one of them is evidence.
+- **Recording an off-topic review as a verdict** rather than failing the round,
+  which spends the gate's independent-reviewer floor on a review of something
+  else.
+- **Accepting a gutted document as a round's work** — an apply that re-emitted
+  the spec instead of editing it, with nothing downstream that would notice.
 - **An inert campaign** — every round reviewed, nothing ever found, nothing ever
   applied — reads exactly like a converged one on signals 1–4, and converges on
   them. Only clause 5 tells the two apart.

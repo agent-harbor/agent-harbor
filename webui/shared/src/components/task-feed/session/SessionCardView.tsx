@@ -236,24 +236,48 @@ export const SessionCardView = (props: SessionCardViewProps) => {
         </div>
       </Show>
 
-      {/* Activity lines with icons */}
+      {/*
+        Activity lines with icons.
+
+        Every supplied line gets a row element, INCLUDING the empty padding lines that
+        the view model prepends when a session has fewer than three events. This is a
+        hard product requirement, not an accident: WebUI-PRD.md §"Active Task Card
+        Layout" specifies "Lines 3-5: ALWAYS 3 fixed-height activity rows (never empty,
+        never more, never less)" and §"Task Card Live Activity Display" repeats "Always
+        3 rows visible" / "Fixed height rows: Each row has a fixed height to prevent UI
+        'dancing' as content updates". Skipping empty rows would let the card grow and
+        shrink as the first events arrive over SSE — exactly the "dancing" the PRD
+        forbids. `min-h-4` (16px) reserves the row box for a blank line; it is a floor
+        rather than a fixed `h-4` so that a row can never clip its own 10px text.
+
+        `leading-4` pins the row's line-height to exactly 16px so a POPULATED row is the
+        same height as a blank one. Without it the row inherits the card root's
+        `leading-relaxed` (unitless 1.625) and a 10px row resolves to 10 × 1.625 =
+        16.25px against the blank row's 16px floor — a sub-pixel mismatch, but one that
+        makes the PRD's "fixed height rows" only approximately true. 16px still contains
+        both children: the icon is `size="xs"` (`w-3 h-3`, 12px) and the text is 10px,
+        and the row is a flex container, so its content height is max(12px, 16px line
+        box) = 16px, exactly the `min-h-4` floor. Nothing clips.
+      */}
       <Show when={props.showActivity}>
         <div class="space-y-1.5 pl-1">
           <For each={props.activityLines}>
             {(activity, index) => (
-              <Show when={activity}>
-                <div
-                  class="flex items-center gap-2 text-[10px]"
-                  classList={{
-                    'text-brand': index() === 0,
-                    'text-secondary': index() !== 0,
-                  }}
-                  title={activity || ''}
-                >
+              <div
+                class="flex min-h-4 items-center gap-2 text-[10px] leading-4"
+                classList={{
+                  'text-brand': index() === 0,
+                  'text-secondary': index() !== 0,
+                }}
+                title={activity || ''}
+                data-testid="session-activity-row"
+              >
+                {/* Blank padding rows reserve height but show no icon or text. */}
+                <Show when={activity}>
                   <Icon variant="cloud" size="xs" class="text-muted flex-shrink-0" />
                   <span class="truncate">{activity}</span>
-                </div>
-              </Show>
+                </Show>
+              </div>
             )}
           </For>
         </div>

@@ -501,55 +501,23 @@ export function reviewIsOnTopic(reviewOutput: string, topic: BundleTopic): boole
 // Triage output
 // ---------------------------------------------------------------------------
 
-/** One accepted finding an apply step must fold into the specification. */
+/**
+ * One accepted finding an apply step must fold into the specification.
+ *
+ * This is a VALUE SHAPE only. The TypeScript refinement loop obtains these
+ * findings from `askStructured`, whose JSON Schema is the requested shape and
+ * whose validator verdict is the readability decision — see
+ * `specs/Public/Spec-Writing.md` §"Reading a triage answer". There is
+ * deliberately no TypeScript reader for the *textual* `- STATUS:` block form:
+ * that form has exactly one reader, `parse_triaged_findings` in
+ * `crates/ah-cli/src/spec.rs`, which returns the well-formed blocks alongside
+ * an unreadable verdict so one malformed block costs only itself. A second
+ * implementation of that rule here could only disagree with it.
+ */
 export interface TriagedFinding {
   location: string;
   section: string;
   summary: string;
   instruction: string;
   severity: string;
-}
-
-function extractTriageField(block: string, key: string): string {
-  const prefix = `${key}: `;
-  for (const line of block.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith(prefix)) return trimmed.slice(prefix.length);
-  }
-  throw new Error(`triage output missing ${key} field`);
-}
-
-/**
- * Parse the un-primed triage answer into the findings that must be applied.
- *
- * Only `STATUS: ACCEPT` blocks survive: `ALREADY_PRESENT` is the triage saying
- * the specification already covers the point, which is exactly the signal the
- * convergence gate reads as "this round found nothing new".
- */
-export function parseTriagedFindings(content: string): TriagedFinding[] {
-  const findings: TriagedFinding[] = [];
-  const normalized = content.includes('\n- STATUS: ') ? content : `- STATUS: ${content}`;
-  for (const rawBlock of normalized.split('\n- STATUS: ')) {
-    if (rawBlock.trim().length === 0) continue;
-    const block =
-      rawBlock.startsWith('ACCEPT') || rawBlock.startsWith('ALREADY_PRESENT')
-        ? `- STATUS: ${rawBlock}`
-        : rawBlock;
-    if (!block.includes('STATUS: ACCEPT')) continue;
-
-    let severity = 'unset';
-    try {
-      severity = extractTriageField(block, 'SEVERITY').trim().toLowerCase();
-    } catch {
-      // SEVERITY is optional for back-compat with older triage output.
-    }
-    findings.push({
-      location: extractTriageField(block, 'LOCATION'),
-      section: extractTriageField(block, 'SECTION'),
-      summary: extractTriageField(block, 'SUMMARY'),
-      instruction: extractTriageField(block, 'INSTRUCTION'),
-      severity,
-    });
-  }
-  return findings;
 }

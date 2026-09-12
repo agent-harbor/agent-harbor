@@ -319,6 +319,17 @@ expect:
       declares a barrier **and** a `${match:…}` pattern is refused — one gate
       between a parent and N siblings would release on whichever sibling
       answered first, which is arrival order wearing a causal barrier's clothes.
+      Do not use a child's terminal response as the continuation signal for a
+      mailbox-wide `wait_agent` when that client delivers terminal status without
+      triggering a parent model turn. Instead, keep the child independent of a
+      parent terminal barrier and have it send an explicit parent-directed
+      message after its required work succeeds. A wait that starts before the
+      message observes the live mailbox event; a wait that starts just after it
+      observes the queued event. This gives the parent a deterministic tool
+      result in both schedules without sleeps, filesystem polling, or forcing a
+      different client/model contract. The scenario must assert that the parent
+      waits immediately after spawn and that the child sends the message before
+      its terminal response.
     - `holdUntilInterrupt`: hold this role's terminal, tool-free response until
       the parent has executed `interrupt_agent`.
 

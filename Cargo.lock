@@ -1656,6 +1656,7 @@ version = "0.4.0"
 dependencies = [
  "ah-connectivity",
  "ah-core",
+ "ah-daemon",
  "ah-domain-types",
  "ah-ipc",
  "ah-local-db",

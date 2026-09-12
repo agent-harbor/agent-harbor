@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: Start with OQ0. It is a SPIKE and its job is to decide whether this campaign should exist in its current shape: measure `orgize` release-mode throughput on a healthy machine, survey what the ecosystem already offers, and prototype the round-trip requirement. If a release-mode `orgize` behind a thin CLI already clears the budget, OQ2-OQ4 shrink to "expose it" and OQ5 disappears. Do NOT begin before M36 in `ah-workflow-commands.milestones.org` has landed — that milestone re-homes 28 test call sites off the retiring Rust refinement engine, and collapsing two parsers while a third of the spec suite still points at the retiring one means moving a target mid-flight.
-:last_updated: 2026-08-26
-:current_milestone: OQ0
+:next_steps: OQ0 is done and its answer is "do less than this plan says" — see OQ0's Implementation Notes. Release-mode `orgize` clears the budget by ~160x on the real `parse_milestones` path (337x against the spike's own model walk), and it already round-trips 156 of 156 `.org` files in this repository byte-for-byte, which is more than the TypeScript writer this campaign was built around manages (0 of 85). So the campaign is REBASED, not rebuilt: `orgq` is a CLI and a shared model over the `orgize` this repository already depends on, not a new parser. OQ1 shrinks to documenting and pinning the AST that exists; OQ2 to a front end plus `Org::replace_range`; OQ3 is mostly already true and its "drop `orgize`" deliverable should be struck; OQ4 — delete `orga` — becomes the largest milestone and the one the campaign is for. Do NOT begin OQ4 before M36 in `ah-workflow-commands.milestones.org` has landed — that milestone re-homes 28 test call sites off the retiring Rust refinement engine, and collapsing two parsers while a third of the spec suite still points at the retiring one means moving a target mid-flight.
+:last_updated: 2026-09-11
+:current_milestone: OQ1
 :executive_summary: Agent Harbor parses org twice — `orga@4.5.1` in TypeScript and `orgize 0.10.0-alpha.10` in Rust — and both are third-party. The TypeScript one is unfit: upstream `orga.parse` stack-overflows on files this repository ships, because its driver recurses once per token so depth tracks FILE SIZE. M28 worked around that by replacing orga's driver while reusing its rule actions, which made parsing linear but left it slow, and left two parsers that must be held to the same answer by a conformance test. This campaign replaces both with one implementation exposed as a native `orgq` tool — jq/yq in spirit, for org — and bases the SDK's org handling on it. The win is not primarily speed; it is collapsing the two-implementations defect that this repository's own campaign closed eight times elsewhere.
 :END:
 
@@ -66,7 +66,7 @@ re-measure on the target machine before designing against them.
 
 ** OQ0: decide whether this campaign is the right shape
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :END:
 
@@ -76,17 +76,320 @@ unreliable host, and because the cheapest good outcome — release-mode =orgize=
 behind a thin CLI already being fast enough — would make most of OQ2-OQ5
 unnecessary.
 
+That is the outcome. **This plan should be smaller than it is written.**
+
+*** Implementation Notes — the numbers, and what they cost this plan
+
+**** The machine, so the figures can be re-run
+Apple M3 Max, 16 cores, 128 GiB, macOS 26.5.1 (=Darwin 25.5.0=), =arm64=;
+=rustc 1.94.1=; =node v24.14.1=. Unlike the Windows host that produced the
+originating campaign's figures, this one IS a trustworthy oracle: every
+measurement below was taken twice, and the worst disagreement between any two
+runs of anything — on any file, in either language — was **1.12×**. Every
+aggregate figure agreed to within 1.06×. That is comfortably inside OQ0's
+factor-of-two bar, so the finding is the numbers themselves rather than "the
+oracle cannot be trusted".
+
+A THIRD run, taken during review by a separate agent and on a host under load
+average 20-30, reproduced every aggregate: =orgize= parse 175.6 MB/s, parse +
+model 103.9 MB/s, TypeScript 312.3 KB/s, largest plan 4.931 ms against
+1774.054 ms. Worst disagreement with either original run, 1.08×; the
+parse + model aggregate landed within 1.008×. The corpus measured 4,183,539
+bytes rather than 4,166,587 because this file had itself grown by 16,952 bytes
+in the meantime — exactly the difference, which is its own consistency check.
+
+The harnesses live in the session scratchpad, not in the repository, because
+OQ0 is a spike and its artefacts are the numbers, not the code: =orgbench=,
+a standalone Rust crate whose only dependency is =orgize 0.10.0-alpha.10=;
+and =ts-bench.mjs= / =ts-roundtrip.mjs=, Node scripts loading
+=js-libs/milestones-file/dist/index.js=.
+
+**** Every timing asserts on CONTENT, on purpose
+The originating spike recorded "4.1 MB in 1 ms" — 4 GB/s — because it timed a
+call that returned nothing. Both harnesses therefore refuse to print a
+throughput number for a file that parsed to zero milestones, and both consume
+the parsed values so the optimizer cannot elide the work:
+
+- =orgbench= asserts the rowan green tree's =text_len()= equals the input
+  length on every single parse, counts headlines / =NODE_PROPERTY= / list
+  items, and in model mode prints an =extraction_checksum= summing the length
+  of every string it pulled out (=2843131=, identical across both runs).
+- =ts-bench.mjs= reads =sf.milestones.length= inside the timed span and
+  asserts a non-empty =title= per file. Total across =specs/Public/=: **704
+  milestones**.
+- The two sides agree on the number that matters: both report **36
+  milestones** for =ah-workflow-commands.milestones.org=, and =ah milestone
+  list= prints 38 lines for it (header + separator + 36).
+
+**** =orgize= release-mode throughput, all 85 plans (4,166,587 bytes)
+Command: =orgbench bench 5 specs/Public/*.milestones.org=, best-of-5 per file,
+=Instant= around =Org::parse= alone.
+
+| measurement                                    | run A      | run B      | agreement |
+|------------------------------------------------+------------+------------+-----------|
+| aggregate, 85 files                            | 167.0 MB/s | 170.4 MB/s | 1.02×     |
+| largest plan (596,395 B), best of 5            | 3.227 ms   | 2.963 ms   | 1.09×     |
+| largest plan, as throughput                    | 184.8 MB/s | 201.3 MB/s | 1.09×     |
+| slowest file, =Harness-Types= (10,494 B)       | 106.3 MB/s | 109.9 MB/s | 1.03×     |
+| fastest file, =Platform-Commercial= (1,776 B)  | 284.2 MB/s | 296.0 MB/s | 1.04×     |
+
+Bare =Org::parse= is not like-for-like with the TypeScript call, which returns
+a domain model. =orgbench bench-model= adds a walk that extracts id, title,
+=:status:=, =:depends_on:= and every deliverable checkbox — the same work —
+and it costs roughly 40% of the total:
+
+| measurement                          | run A       | run B       | agreement |
+|--------------------------------------+-------------+-------------+-----------|
+| aggregate, 85 files                  | 103.3 MB/s  | 103.1 MB/s  | 1.002×    |
+| largest plan, parse + model          | 5.214 ms    | 5.021 ms    | 1.04×     |
+| largest plan, as throughput          | 114.4 MB/s  | 118.8 MB/s  | 1.04×     |
+
+Caveat stated rather than buried: that model is =orgbench='s own
+approximation, not =ah_cli::milestone::parse_milestones=. The real one is
+covered by the end-to-end figure below.
+
+**** What =ah milestone list= costs, which is the number an operator feels
+=cargo build --release -p ah-cli --bin ah= (exit 0, 9m51s). Twenty invocations
+per run, timed with =/usr/bin/time -p=, so no interpreter start pollutes the
+span. This INCLUDES process start, file read, the real =Vec<Milestone>= build,
+and rendering 36 table rows.
+
+| binary  | 596,395 B plan | 6,039 B plan (the floor) | marginal cost of the extra 590 KB |
+|---------+----------------+--------------------------+-----------------------------------|
+| release | 42.5 / 40.5 ms | 31.5 / 31.0 ms           | ~10 ms → ~59 MB/s                 |
+| debug   | 140.5 / 139.0 ms | 40.0 / 41.5 ms         | ~99 ms → ~6 MB/s                  |
+
+Three quarters of a release run is =ah= starting up, not org parsing. The 85-file
+sweep — 85 separate processes over 4.17 MB — takes 2.65 s / 2.69 s, of which
+~2.6 s is process start.
+
+**** The TypeScript path, like-for-like
+Command: =node ts-bench.mjs 5 specs/Public/*.milestones.org=, against the
+current =dist/= build (=tsc=, newer than =src/=), calling
+=parseStatusFile(text, { requireProseSections: false })= — the same entry point
+=milestone_parser_conformance.rs= drives.
+
+| measurement                                             | run A       | run B       | agreement |
+|---------------------------------------------------------+-------------+-------------+-----------|
+| aggregate, 85 files                                     | 288.7 KB/s  | 305.8 KB/s  | 1.06×     |
+| largest plan, best of 5                                 | 1816.175 ms | 1815.280 ms | 1.0005×   |
+| largest plan, as throughput                             | 326.8 KB/s  | 327.0 KB/s  | 1.0005×   |
+| slowest file, =Installed-Version-Activation= (292,103)  | 224.3 KB/s  | 250.5 KB/s  | 1.12×     |
+| fastest file, =CLI-And-Architecture-Refactoring= (17,125) | 383.7 KB/s | 412.7 KB/s | 1.08×     |
+
+Two honest asymmetries, both stated rather than smoothed over:
+
+1. JavaScript counts UTF-16 code units and Rust counts bytes, so the same
+   corpus is 4,153,419 to Node and 4,166,587 to =orgize= — 1,422 non-ASCII
+   codepoints, a 0.47% difference that changes no conclusion.
+2. =Platform-Commercial.milestones.org= is the one plan that parses to an
+   EMPTY milestone list on both sides — deliberately, since it is a redirect
+   stub (=parser.ts:838-852=). It is whitelisted in the TypeScript harness's
+   zero-milestone assertion rather than silently passing it; every other file
+   had to return milestones to be credited with a throughput number.
+
+**** The ratio, and why it ends the performance argument
+Like-for-like — release Rust building a domain model against TypeScript
+building a domain model — =orgize= is **361× faster on the largest plan** and
+**337× faster in aggregate**. The margin is so wide that the debug binary
+already wins: debug =ah milestone list= does its ~99 ms of work against the
+TypeScript in-process parse's 1815 ms, an 18× lead with the optimizer switched
+off.
+
+The 361× and the 337× use =orgbench='s model walk, so quote them as an upper
+bound — the 18× above does not, since it is =ah milestone list= running the
+real code. Against that REAL =parse_milestones=, the headline number is smaller
+and still decisive: release =ah milestone list= spends ~10-11 ms of MARGINAL
+time on the extra 590 KB of the largest plan — full =Vec<Milestone>= build,
+process start subtracted out — against the same file's 1774-1816 ms in
+TypeScript. That is **~160×** on the code path that actually ships, roughly
+half the =orgbench= figure. Half of two and a half orders of magnitude is still
+two orders of magnitude, so nothing below changes; but ~160× is the number to
+design against, and closing the gap between the two is what the Outstanding
+Task about a criterion bench inside =ah-cli= is for.
+
+M28's remaining slowness is therefore not a thing to tune. There is no tuning
+of =orga='s tokenizer that closes a 160× gap, let alone a 337× one, which is
+exactly what M28's profiling concluded from the other direction.
+
+**** The round-trip go/no-go: PASSED, and it passed for free
+=orgize= 0.10 is built on =rowan=, rust-analyzer's lossless syntax tree
+(=src/org.rs:12=, =pub(crate) green: GreenNode=), and =to_org()= is literally
+=self.green.to_string()= (=src/org.rs:38=). Losslessness is STRUCTURAL, not
+best-effort: bytes the parser does not understand survive as tokens.
+
+- *Unmutated, the case OQ0's Verification actually demands*:
+  =orgbench roundtrip specs/Public/*.milestones.org= → **85 of 85 byte-identical**,
+  exit 0. Independently re-run over all 156 =.org= files in the repository:
+  **156 of 156**.
+- *Hostile fixture*: trailing whitespace on a headline, a padded
+  =:status:    padded-value=, an unrecognised =:SOMEDRAWER:=, a =#+begin_src=
+  block containing a line that looks like a headline, a =|---+---|= table
+  rule, unbalanced =*bold= and =verbatim=, CJK and emoji → byte-identical.
+- *Mutated*: =:status: completed= → =in-progress= on M28 of the 596 KB plan,
+  via =Org::replace_range= on the value token's =TextRange=. **Exactly one
+  line changed** (L5783). Re-parsing the output returns the new value, and
+  reverting that single span reproduces the original **byte-for-byte**.
+
+**** The writer this campaign was built around is not a round-trip today
+The Introduction says =writeStatusFile= "round-trips that richer model back to
+disk", and that porting it "is what makes this a campaign rather than a
+bullet". Measured, that premise does not hold.
+=writeStatusFile(parseStatusFile(x))= is byte-identical for **0 of 85** plans:
+
+| plan                                         | in      | out     | retained |
+|----------------------------------------------+---------+---------+----------|
+| =Agent-Test-Matrix-Completion=               | 52,625  | 5,392   | 10.2%    |
+| =Multi-Version-Agent-Compatibility=          | 46,007  | 7,033   | 15.3%    |
+| =ah-workflow-commands=                       | 593,592 | 125,157 | 21.1%    |
+
+=writer.ts= says so itself, in the comment heading its surgical helpers: "The
+full =writeStatusFile= re-serialization is LOSSY … a round-trip through it
+rewrites and drops human-authored content." The writer that IS byte-preserving
+— =setMilestoneStatusInText= — never touches the model at all; it delegates to
+=updateMilestoneHeadingProperty=, about thirty lines of raw-text line surgery,
+verified here to change one line and to revert byte-for-byte. Rust already has
+its twin: =set_status_in_content= / =set_milestone_status_on_disk= in
+=crates/ah-cli/src/milestone.rs=, same technique, same guarantee.
+
+And production code already routes AROUND the lossy writer. Both writers in
+=packages/loop-driver/src/strategies/planning.ts= —
+=persistCurrentMilestonePointer= and =persistAcceptedMilestone= — branch on
+=statusFile.wiki=: a wiki takes the page-aware surgical path, and an ordinary
+single-file plan takes =setCurrentMilestoneInFile= /
+=setMilestoneStatusInFile=. Neither ever hands an existing single-file plan to
+=writeStatusFile=. The remaining caller,
+=packages/loop-driver/src/status-file-snapshot.ts=, uses it to SYNTHESIZE a
+snapshot of a split directory, never to write a user's file back.
+
+So the writer is not a reason this must be a campaign. It is the reverse:
+=orgize= round-trips 85 of 85 plans that =writeStatusFile= destroys, and the
+TypeScript writer the orchestrator actually depends on is a line-editing
+helper that Rust has already reimplemented.
+
+**** The survey, and what it rejected
+Checked across crates.io, npm, PyPI, Go and Clojure. Rejections, with reasons —
+the point of the exercise:
+
+- *=orga@4.5.1=*, the current TypeScript dependency — REJECTED: **it ships no
+  stringifier at all.** Its entire export surface, enumerated at runtime, is
+  nine names — =isFootnoteReference=, =isLink=, =isParagraph=, =isSection=,
+  =isText=, =makeParser=, =parse=, =parseTimestamp=, =tokenize= — and none of
+  them matches =/string|write|serial|emit|stringify/i=. Not a lossy writer — no
+  writer. The TypeScript half of this repository cannot write org today at any
+  fidelity.
+- *=uniorg-stringify@1.4.0=*, the only org stringifier on npm — REJECTED:
+  architecturally incapable, not merely buggy. It reconstructs text from
+  normalized AST fields using hardcoded literals (=':' + org.key + ': ' +
+  org.value=), so the original bytes are discarded at PARSE time and no
+  stringifier fix recovers them. Round-tripped **0 of 156** of this
+  repository's =.org= files; observed damage includes drawer alignment
+  collapsed, blank lines dropped, =#+BEGIN_SRC= downcased, and =|---+---|=
+  rewritten to =|-|=.
+- *=org-rs=* — REJECTED: 803 GitHub stars, never published to crates.io, ~50
+  commits, abandoned; its serializer is a roadmap line, and "canonical Org
+  representation" is the opposite of what is needed.
+- *=go-org=* (=OrgWriter=) and *=org-tools=* — REJECTED: both are
+  pretty-printers. =go-org= re-indents, re-aligns tables and right-aligns tags
+  to column 77.
+- *=organic=*, *=org= 0.3.1* (2019), *=org-mode-parser=* (2017), *=orgparse=*
+  — REJECTED: parser-only, no writer.
+- *=org-parser=* (Clojure) — REJECTED: =write-str= is documented as partial and
+  the README says the AST can still change.
+- *=org2jsonl=* — REJECTED, and it is the closest prior art: it warns that the
+  first round-trip may normalize whitespace.
+- *=starsector=* — NOT adopted but worth naming: it round-trips, and it does so
+  by delegating property parsing to =orgize=. It is a useful design reference
+  for the mutation layer, and it is corroboration that =orgize= is the right
+  substrate.
+
+Nothing in either ecosystem round-trips a whole org document except =orgize=,
+and =starsector=, which is built on =orgize=. The =orgq= name is unclaimed on
+crates.io, npm, PyPI, RubyGems and pkg.go.dev, and no CLI in any language does
+lossless org read-modify-write with a query surface.
+
+**** Recommendation: expose the parser. Do not build one.
+OQ0 was asked to weigh "expose the existing Rust parser over a thin CLI"
+against building a new tool. The evidence is one-sided:
+
+1. *Speed is already solved* — ~160× on the real =parse_milestones= path, 337×
+   in aggregate against =orgbench='s model walk, release, like-for-like; the
+   Rust aggregate reproduced to 1.002× and the TypeScript one to 1.06×. A new
+   parser cannot win a performance argument that =orgize= wins by more than two
+   orders of magnitude.
+2. *Round-trip is already solved* — and it is solved better than the tool this
+   plan proposed to build would have managed on its first attempt, because it
+   comes from =rowan='s green tree rather than from a formatter anyone has to
+   get right. OQ1's hardest deliverable — "parse → emit is byte-identical for
+   every =*.milestones.org= in the repository" — is a property =orgize=
+   already has, today, on 156 of 156 files.
+3. *The thing that would justify a new tool is absent.* A new AST would only be
+   worth its cost if =orgize='s could not express what =Milestones-Files.md=
+   needs. Nothing measured here suggests that, and OQ1 can settle it against
+   the existing tree instead of against a hypothetical one.
+
+Building a new parser would mean writing, and then maintaining, a second
+lossless org implementation in order to delete a third-party one — while the
+third-party one already does the load-bearing job. That is the
+two-implementations defect this campaign exists to close, incurred to close it.
+
+The one real risk, named rather than glossed: =orgize= is DORMANT. Last release
+2024-06-11, last commit 2024-07-22, permanently on =0.10.0-alpha.10=, 17 open
+issues. It is still the right bet — MIT, ~14 dependencies, and the losslessness
+comes from =rowan=, which rust-analyzer keeps alive — but the exact alpha must
+stay pinned, because =-alpha= carries no semver protection, and the fallback if
+upstream stays dead is to vendor it.
+
+And it is NOT pinned today. =crates/ah-cli/Cargo.toml:377= reads
+=orgize = "0.10.0-alpha.10"=, which Cargo reads as =^0.10.0-alpha.10= — any
+=0.10.x=, including a future =0.10.0= final, satisfies it. Only =Cargo.lock=
+currently holds the version still, and a =cargo update= would move it. Changing
+the requirement from a caret to Cargo's exact-version operator is a one-line
+change and belongs in OQ1 alongside documenting the AST, since every later
+milestone builds on this tree's exact behaviour.
+
+**** What this means for OQ1-OQ5
+Recorded as OQ0's output, for whoever plans the next step:
+
+- *OQ1 shrinks to pinning what already exists.* The AST is =orgize='s; the
+  work is documenting the subset Agent Harbor uses, settling the
+  title-source-vs-rendered question M28 left disagreeing, and adding a JSON
+  encoding. The byte-identical round-trip deliverable is already satisfied and
+  needs a test, not an implementation.
+- *OQ2 shrinks to a CLI front end* over =crates/ah-cli/src/milestone.rs= and
+  =crates/ah-cli/src/lint/parser.rs=, plus the mutation surface — which is
+  =Org::replace_range= on a =TextRange=, demonstrated above in about thirty
+  lines.
+- *OQ3 is mostly already true.* =orgize= is used in exactly two places
+  (=milestone.rs=, =lint/parser.rs=); the milestone is "share one model between
+  them", not "migrate off =orgize=". Its deliverable "=orgize= is dropped from
+  =ah-cli='s dependencies" should be struck — =orgize= is the implementation.
+- *OQ4 is the milestone this campaign is actually for*, and it is now clearly
+  the largest: delete =orga=, and have =js-libs/milestones-file= reach the
+  format through =orgq=. Note that this is the milestone that finally gives the
+  TypeScript side a WRITER, which it has never had.
+- *OQ5 stands as written.*
+
 *** Deliverables
-- [ ] =orgize= release-mode throughput measured on the target machine against every =*.milestones.org= in =specs/Public/=, reported as bytes/second with the file sizes stated
-- [ ] The same measurement for the current TypeScript path, so the comparison is like-for-like rather than debug-vs-release
-- [ ] An ecosystem survey: what exists today on crates.io and npm for org as a DATA format, and whether any of it round-trips. Name what was checked and rejected, not only what was chosen
-- [ ] A round-trip prototype: parse one real =.milestones.org=, mutate one property, write it back, and diff. This is the go/no-go — a reader-only tool collapses nothing
-- [ ] A recommendation that explicitly considers "expose the existing Rust parser over a thin CLI" as an alternative to building a new tool, and says why the chosen path beats it
+- [X] =orgize= release-mode throughput measured on the target machine against every =*.milestones.org= in =specs/Public/=, reported as bytes/second with the file sizes stated
+- [X] The same measurement for the current TypeScript path, so the comparison is like-for-like rather than debug-vs-release
+- [X] An ecosystem survey: what exists today on crates.io and npm for org as a DATA format, and whether any of it round-trips. Name what was checked and rejected, not only what was chosen
+- [X] A round-trip prototype: parse one real =.milestones.org=, mutate one property, write it back, and diff. This is the go/no-go — a reader-only tool collapses nothing
+- [X] A recommendation that explicitly considers "expose the existing Rust parser over a thin CLI" as an alternative to building a new tool, and says why the chosen path beats it
 
 *** Verification
-- [ ] The throughput figures are reproducible: stated command, stated machine, two runs agreeing within a factor of two. If they do not agree within a factor of two, the machine is not a trustworthy oracle and that is the finding
-- [ ] The round-trip prototype's diff is EMPTY for an unmutated file — a parser that silently reformats is not a round-trip
-- [ ] The survey names at least one candidate it rejected and why
+- [X] The throughput figures are reproducible: stated command, stated machine, two runs agreeing within a factor of two. If they do not agree within a factor of two, the machine is not a trustworthy oracle and that is the finding
+- [X] The round-trip prototype's diff is EMPTY for an unmutated file — a parser that silently reformats is not a round-trip
+- [X] The survey names at least one candidate it rejected and why
+
+*** Outstanding Tasks — carried out of the spike
+- The spike's harnesses are scratchpad-only and will not survive this session.
+  The measurements they support are recorded above; the harness that deserves a
+  permanent home is the round-trip one, as OQ1's byte-identical test.
+- The like-for-like Rust figure uses =orgbench='s own domain-model walk rather
+  than =ah_cli::milestone::parse_milestones=. A criterion bench inside
+  =ah-cli= would remove the approximation. The end-to-end =ah milestone list=
+  figures are unaffected and were taken against the real code path.
 
 ** OQ1: the AST is the contract
 :PROPERTIES:

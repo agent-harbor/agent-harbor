@@ -100,19 +100,32 @@ fn snapshot_process_tree(root_pid: u32) -> Vec<ProcessIdentity> {
     identities
 }
 
-fn refresh_identity_processes(system: &mut System, identities: &[ProcessIdentity]) {
+/// Refresh only the already-identified PIDs into a **freshly built** `System`.
+///
+/// The `System` is constructed per call rather than reused across poll
+/// iterations. sysinfo 0.32's macOS refresh path for a PID the `System` has
+/// already recorded never re-reads `pbi_status` (`process_status` is assigned
+/// only by `create_new_process`) and never evicts a zombie (its liveness probe
+/// is `kill(pid, 0)`, which succeeds for one). A process first observed while
+/// running therefore keeps reporting a live status forever, so
+/// `surviving_processes_from` would report a killed-but-unreaped child as a
+/// survivor. Only a `System` that has not seen the PID reads its live status.
+/// See the same note on `ah_daemon::test_support::refresh_known_processes`.
+fn refresh_identity_processes(identities: &[ProcessIdentity]) -> System {
+    let mut system = System::new();
     let pids = identities
         .iter()
         .map(|identity| SysPid::from_u32(identity.pid))
         .collect::<Vec<_>>();
     if pids.is_empty() {
-        return;
+        return system;
     }
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,
         ProcessRefreshKind::new(),
     );
+    system
 }
 
 fn surviving_processes_from(
@@ -133,14 +146,12 @@ fn surviving_processes_from(
 
 #[cfg(test)]
 fn surviving_processes(identities: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
-    let mut system = System::new();
-    refresh_identity_processes(&mut system, identities);
+    let system = refresh_identity_processes(identities);
     surviving_processes_from(&system, identities)
 }
 
 fn signal_processes(identities: &[ProcessIdentity], signal: ProcessSignal) {
-    let mut system = System::new();
-    refresh_identity_processes(&mut system, identities);
+    let system = refresh_identity_processes(identities);
     for identity in identities {
         if identity.pid <= 1 || identity.pid == std::process::id() {
             warn!(
@@ -162,9 +173,8 @@ fn signal_processes(identities: &[ProcessIdentity], signal: ProcessSignal) {
 
 fn wait_for_processes(identities: &[ProcessIdentity], timeout: Duration) -> Vec<ProcessIdentity> {
     let deadline = Instant::now() + timeout;
-    let mut system = System::new();
     loop {
-        refresh_identity_processes(&mut system, identities);
+        let system = refresh_identity_processes(identities);
         let survivors = surviving_processes_from(&system, identities);
         if survivors.is_empty() || Instant::now() >= deadline {
             return survivors;
@@ -630,8 +640,7 @@ mod tests {
             "spawned pane root must be inspectable; {}",
             log_hint()
         );
-        let mut targeted_system = System::new();
-        refresh_identity_processes(&mut targeted_system, &identities);
+        let targeted_system = refresh_identity_processes(&identities);
         let caller_pid = SysPid::from_u32(std::process::id());
         assert!(
             targeted_system.process(caller_pid).is_none(),

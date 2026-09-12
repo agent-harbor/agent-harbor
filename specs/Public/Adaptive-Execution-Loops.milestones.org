@@ -82,7 +82,7 @@
       description: complete refuses (non-zero, no status change) when lint errors, unchecked deliverables, or failing verification are present; succeeds and flips :status: to completed when all gates pass; wiki writeback targets the right detail page
       status: passing
       file: crates/ah-cli/tests/milestone_complete.rs
-    - test_name: complexity_property_parsed
+    - test_name: complexity_property_parsed: round-trips milestone complexity and keeps absence tolerant
       description: :complexity: small|medium|large round-trips through the milestones-file parser/writer and is absent-tolerant
       status: passing
       file: js-libs/milestones-file/tests/writer.test.ts

@@ -42,7 +42,19 @@ command = ['just', 'build-loop-driver']
 # covers — which is exactly what bit M21, where an alias only took effect after
 # a manual `tsc`. Scoped by binary rather than `package(ah-cli)` so ah-cli's
 # unit tests still do not pay for a tsc compile they do not use.
-filter = 'package(/ide-e2e/) | package(unified-e2e) | binary(workflow_engine)'
+#
+# `package(loop-modes-e2e)` is here for the same reason and was the last gap:
+# every fixed-loop mode in that matrix runs the real `ah`, and `ExecArgs::run`
+# resolves the workflow it executes to `<root>/ah-lib/dist/workflows/<name>.js`
+# on the development checkout — the same untracked `tsc` output. Unlike
+# `workflow_engine`, that suite does NOT probe for the artifact, so a stale
+# `dist` is not a skip: the matrix runs weeks-old JavaScript and reports PASS on
+# it. Fixing this on the `test-loop-modes` recipe alone would have left the
+# narrowed paths (`just test-rust-single <mode>`, `just test-rust-package*`,
+# bare `cargo nextest`) still running the stale bundle, which is where a loop
+# mode is actually iterated on. Declaring it here covers every runner at once
+# and still costs nothing when no matching test is selected.
+filter = 'package(/ide-e2e/) | package(unified-e2e) | package(loop-modes-e2e) | binary(workflow_engine)'
 setup = 'build-loop-driver'
 
 # ── mock-tui-dashboard binary (Plugin-Framework X9a PTY test) ─────────────
@@ -277,13 +289,42 @@ slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 # expression and renders every downstream production recipe. Under the full
 # workspace schedule, unrelated Nix, Cargo, and host-heavy tests can starve that
 # work until the default timeout expires. Reserve the complete runner for this
-# exact test and bound its measured 100-160 second production evaluation with a
-# five-minute termination threshold plus a 10-second shutdown grace. This remains
-# far below the 30-minute Layer-2 archive build budget while allowing the real
-# production inputs to be checked without a mock.
+# exact test.
+#
+# Budget basis — three measurements, all macOS/aarch64, spanning 4.5x. That
+# spread is itself the reason the threshold is generous rather than snug: the
+# test is `nix eval --impure` over the whole flake plus thousands of
+# `git cat-file` spawns, so its wall time is dominated by whether that
+# evaluation and the git object store are warm, and by what else the schedule
+# is running beside it.
+#   * 247.42s — `just test-rust-package-focused ah-cli <this test>`
+#     (`--profile single`, one test thread), warm Nix eval cache, quiet host,
+#     2026-09-11.
+#   * 320.69s — the same recipe, warm cache, 2026-09-11.
+#   * 1105.76s — `cargo test -- --exact` outside nextest on a loaded host
+#     (1-minute load average 8.99 falling to 5.95).
+# All three supersede the "100-160 second" figure this comment used to quote,
+# which had stopped matching the test. Any re-measurement must state its host
+# conditions the way these three do, or the next reader cannot tell a
+# measurement from a guess. The previous 60s x 5 = 300s threshold left even the
+# FASTEST of the three only a 21% margin, which is a flake waiting to happen;
+# 600s x 3 = 1800s clears the SLOWEST by ~60% while still terminating a
+# genuinely stalled Nix evaluation well inside the 30-minute Layer-2 archive
+# build budget.
+#
+# This entry deliberately has no `[[profile.single.overrides]]` twin. nextest
+# resolves the selected profile's overrides first and then falls through to the
+# default profile's, so a default-profile override still applies under
+# `--profile single` (which is what `just test-rust-single`,
+# `just test-rust-package` and `just test-rust-package-focused` pass; plain
+# `just test-rust` uses the default profile). Verified by mutation on
+# 2026-09-11: with this entry set to `period = "7s"` and no single-profile
+# entry anywhere in this file, `just test-rust-package-focused ah-cli <this
+# test>` reported `TIMEOUT [7.006s]`. Mirroring it would only create a second
+# copy to drift.
 filter = 'package(=ah-cli) & binary(=ah_cli) & test(=vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget)'
 threads-required = "num-test-threads"
-slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+slow-timeout = { period = "600s", terminate-after = 3, grace-period = "30s" }
 
 [[profile.default.overrides]]
 # `design_fanout` runs the SAME campaign twice, at two different widths, because
@@ -315,6 +356,54 @@ slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 # the package-wide override already sets both `test-group` and `slow-timeout`,
 # so it would simply resolve first and this budget would never apply.
 filter = 'package(loop-modes-e2e) & test(/design_fanout/)'
+test-group = 'loop-modes-e2e'
+slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The `amp` column of the matrix, for the same reason as `design_fanout` above
+# and under the same ordering rule (narrow first, package-wide last).
+#
+# amp is the one agent in this matrix that pays a full executor BOOTSTRAP per
+# session — `executor_connect`, environment/guidance/skill snapshots,
+# `executor_tools_register`, `executor_tools_bootstrap_complete` — and SOME of
+# those sessions pay it twice, because its transport re-handshakes mid-run (see
+# `AmpSession` in crates/amp-poc-backend/src/amp_proto.rs). It is a MINORITY of
+# sessions, not all of them: an `implement_rigid_amp` frame log shows 7
+# `executor_connect` frames across 6 sessions (five handshake once; the sixth
+# re-handshakes with the same `clientId` and `handshakeSeq: 2`), and a
+# `spec_refine_smart_amp` one shows 36 across 26 — about 1.4 bootstraps per
+# session either way, at ~18s of wall clock per session. Its LLM-dialect
+# siblings send one HTTP request per session and finish the same mode in a
+# third of the time.
+#
+# The package-wide 480s budget below was sized while amp's sessions were NOT
+# completing at all: the amp cases hung — no `tool_lease` was ever served — so
+# the numbers its comment cites (`spec_refine_rigid_amp` at 224s,
+# `spec_refine_smart_amp` at 251s) are the cost of a run that did no work.
+#
+# With the turn actually driven, the measured spread for the slowest case,
+# `spec_refine_smart_amp` (the rigid refinement campaign PLUS a Manager
+# heartbeat per round), is 232s / 427s / >480s across three runs: warm and
+# uncontended, alone on a cold target dir, and inside a full 18-case amp run at
+# the group's six threads. The spread — not the median — is what a cap has to
+# cover, and the top of it is over 480s. Its siblings sit in the same band
+# under contention (`design_fanout_amp` 469s, `spec_refine_rigid_amp` 378s in
+# that same contended run), so this is the whole amp column being a hair under
+# a cap rather than one outlier. An independent re-measurement on macOS, running
+# the case ALONE and serially with nothing else on the host, put it at 469.83s —
+# 98% of the old 480s cap in the most favourable conditions this suite ever
+# gets, which is what settles that the old budget was too small rather than this
+# one being too generous.
+#
+# The over-budget run was NOT a wedge, which is what makes this a budget fix
+# rather than a bug to chase: its frame log ends with 26 user messages, 26
+# closed turns, 8 tool leases and 8 results, still progressing at the instant
+# nextest killed it.
+#
+# 900s matches `design_fanout` and still fails a genuinely stuck loop — roughly
+# 2x the worst healthy observation, not an open-ended wait. Scoped to `_amp` so
+# no other agent's column is weakened.
+filter = 'package(loop-modes-e2e) & test(/_amp$/)'
 test-group = 'loop-modes-e2e'
 slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
 

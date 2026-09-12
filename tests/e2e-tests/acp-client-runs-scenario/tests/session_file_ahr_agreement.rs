@@ -3932,14 +3932,14 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         ("codex-run-clippy", (Some("main_agent"), "runCmd")),
         ("codex-check-format", (Some("main_agent"), "runCmd")),
         ("codex-task-tests", (Some("main_agent"), "task")),
-        (
-            "codex-parent-ready-after-spawn",
-            (Some("main_agent"), "runCmd"),
-        ),
         ("codex-wait-tests", (Some("main_agent"), "wait_agent")),
         ("codex-sub-read-validate", (Some("sub_agent"), "readFile")),
         ("codex-sub-write-tests", (Some("sub_agent"), "writeFile")),
         ("codex-sub-run-tests", (Some("sub_agent"), "runCmd")),
+        (
+            "codex-sub-notify-parent",
+            (Some("sub_agent"), "send_message"),
+        ),
         ("codex-task-cleanup", (Some("main_agent"), "task")),
         ("codex-cleanup-arm", (Some("cleanup_agent"), "runCmd")),
         (
@@ -3968,10 +3968,10 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             matches!(
                 *tool_call_id,
                 "codex-task-tests"
-                    | "codex-parent-ready-after-spawn"
                     | "codex-sub-read-validate"
                     | "codex-sub-write-tests"
                     | "codex-sub-run-tests"
+                    | "codex-sub-notify-parent"
                     | "codex-wait-tests"
                     | "codex-task-cleanup"
                     | "codex-cleanup-arm"
@@ -3983,10 +3983,9 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
 
     let (verification_index, verification_tool) = tool_by_id(&scenario, "codex-run-clippy");
     let (spawn_index, spawn_tool) = tool_by_id(&scenario, "codex-task-tests");
-    let (parent_ready_index, parent_ready_tool) =
-        tool_by_id(&scenario, "codex-parent-ready-after-spawn");
     let (wait_index, wait_tool) = tool_by_id(&scenario, "codex-wait-tests");
-    let (_, sub_run_tool) = tool_by_id(&scenario, "codex-sub-run-tests");
+    let (sub_run_index, sub_run_tool) = tool_by_id(&scenario, "codex-sub-run-tests");
+    let (sub_notify_index, sub_notify_tool) = tool_by_id(&scenario, "codex-sub-notify-parent");
     let (cleanup_spawn_index, cleanup_spawn_tool) = tool_by_id(&scenario, "codex-task-cleanup");
     let (cleanup_arm_index, cleanup_arm_tool) = tool_by_id(&scenario, "codex-cleanup-arm");
     let (interrupt_index, interrupt_tool) = tool_by_id(&scenario, "codex-interrupt-tests");
@@ -4010,16 +4009,21 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             .then_some(index)
         })
         .expect("cleanup agent completion should exist");
+    let sub_complete_index = scenario
+        .timeline
+        .iter()
+        .enumerate()
+        .find_map(|(index, tagged)| {
+            (tagged.role.as_deref() == Some("sub_agent")
+                && matches!(&tagged.event, TimelineEvent::Complete { complete: true }))
+            .then_some(index)
+        })
+        .expect("validation sub-agent completion should exist");
     let verification_command = verification_tool
         .args
         .get("cmd")
         .and_then(|value| value.as_str())
         .expect("verification step requires a shell command");
-    let parent_ready_command = parent_ready_tool
-        .args
-        .get("cmd")
-        .and_then(|value| value.as_str())
-        .expect("parent-ready synchronization requires a shell command");
     let sub_run_command = sub_run_tool
         .args
         .get("cmd")
@@ -4051,11 +4055,10 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
              cleanup_spawn_tool={cleanup_spawn_tool:?}\n\
              cleanup_arm_tool={cleanup_arm_tool:?}\n\
              wait_tool={wait_tool:?}\n\
-             parent_ready_tool={parent_ready_tool:?}\n\
              sub_run_tool={sub_run_tool:?}\n\
+             sub_notify_tool={sub_notify_tool:?}\n\
              interrupt_tool={interrupt_tool:?}\n\
              verification_command={verification_command:?}\n\
-             parent_ready_command={parent_ready_command:?}\n\
              sub_run_command={sub_run_command:?}\n\
              cleanup_arm_command={cleanup_arm_command:?}\n\
              scenario_source:\n{scenario_source}"
@@ -4078,9 +4081,8 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         "the disposable child must remain held until the parent serves interrupt_agent"
     );
     assert_eq!(
-        codex_sub_agent_terminal_barrier,
-        Some("codex-task-tests"),
-        "the worker terminal barrier must correlate the validation spawn result by stable ID"
+        codex_sub_agent_terminal_barrier, None,
+        "the validation worker must stay independent of parent-response barriers"
     );
     assert_eq!(
         codex_cleanup_agent_terminal_barrier,
@@ -4088,9 +4090,8 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         "the cleanup terminal barrier must correlate the disposable-child spawn result by stable ID"
     );
     assert_eq!(
-        codex_sub_agent_parent_role,
-        Some("main_agent"),
-        "the worker barrier must reject cumulative spawn history from sibling roles"
+        codex_sub_agent_parent_role, None,
+        "a worker without a parent terminal barrier must not declare a parent role"
     );
     assert_eq!(
         codex_cleanup_agent_parent_role,
@@ -4121,12 +4122,11 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             "codex-run-clippy",
             "codex-check-format",
             "codex-task-tests",
-            "codex-parent-ready-after-spawn",
             "codex-wait-tests",
             "codex-task-cleanup",
             "codex-interrupt-tests",
         ],
-        "parent tools must preserve spawn -> parent-ready -> wait ordering"
+        "parent tools must preserve spawn -> wait ordering"
     );
     assert_eq!(
         sub_agent_tool_ids,
@@ -4134,8 +4134,9 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             "codex-sub-read-validate",
             "codex-sub-write-tests",
             "codex-sub-run-tests",
+            "codex-sub-notify-parent",
         ],
-        "worker tools must remain on the sub-agent cursor in read -> write -> final-test order"
+        "worker tools must remain on the sub-agent cursor in read -> write -> test -> notify order"
     );
     assert_eq!(
         cleanup_agent_tool_ids,
@@ -4149,11 +4150,11 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             .collect::<Vec<_>>(),
         vec![
             (Some("main_agent"), "codex-task-tests"),
-            (Some("main_agent"), "codex-parent-ready-after-spawn"),
             (Some("main_agent"), "codex-wait-tests"),
             (Some("sub_agent"), "codex-sub-read-validate"),
             (Some("sub_agent"), "codex-sub-write-tests"),
             (Some("sub_agent"), "codex-sub-run-tests"),
+            (Some("sub_agent"), "codex-sub-notify-parent"),
             (Some("main_agent"), "codex-task-cleanup"),
             (Some("cleanup_agent"), "codex-cleanup-arm"),
             (Some("main_agent"), "codex-interrupt-tests"),
@@ -4188,60 +4189,77 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
     );
     assert!(
         verification_index < spawn_index
-            && spawn_index < parent_ready_index
-            && parent_ready_index < wait_index,
-        "the parent checkpoint must be reset before spawn and published after the terminal-gated spawn result but before wait_agent"
+            && spawn_index < wait_index
+            && wait_index < sub_run_index
+            && sub_run_index < sub_notify_index
+            && sub_notify_index < sub_complete_index,
+        "the fixture must make the parent wait before the worker sends its post-test wake-up message"
     );
     assert!(
-        verification_command.contains("rm -f .codex-parent-ready-after-spawn"),
-        "the pre-spawn verification must clear stale parent-ready handshake state"
-    );
-    assert_eq!(parent_ready_tool.tool_name, "runCmd");
-    assert!(
-        parent_ready_command.contains("codex-task-tests worker terminal observed by parent")
-            && parent_ready_command.contains("> .codex-parent-ready-after-spawn"),
-        "the post-barrier parent command must publish explicit lifecycle evidence"
-    );
-    assert!(
-        !parent_ready_command.contains("sleep") && !parent_ready_command.contains("while"),
-        "parent readiness must be a causal marker publication, not a timing delay"
+        verification_command.contains("Checking data-pipeline v0.2.0")
+            && !verification_command.contains("codex-parent-ready")
+            && !verification_command.contains("sleep"),
+        "the pre-spawn verification must not participate in worker synchronization"
     );
     assert_eq!(wait_tool.tool_name, "wait_agent");
     assert_eq!(
         wait_tool.args.len(),
         1,
-        "current Codex wait_agent schema accepts only a timeout"
+        "Codex V2 wait_agent is mailbox-wide and accepts only a timeout"
     );
     assert!(!wait_tool.args.contains_key("targets"));
     assert_eq!(
         wait_tool.args.get("timeout_ms").and_then(|value| value.as_i64()),
         Some(30000),
-        "wait_agent should allow the child session enough time to finish"
+        "wait_agent should allow the child session enough time to report"
     );
     assert!(
         wait_tool
             .result
             .as_ref()
             .and_then(|value| value.as_str())
-            .is_some_and(|result| result.contains("${spawn_agent_id:codex-task-tests}")),
-        "wait_agent must consume the exact validation worker spawned by codex-task-tests"
+            .is_some_and(|result| {
+                result.contains("Wait completed") && result.contains("\"timed_out\":false")
+            }),
+        "wait_agent must use the current Codex V2 mailbox completion shape"
     );
     assert!(
         sub_run_command.contains("cat <<'EOF'")
             && sub_run_command.contains("test result: ok. 3 passed; 0 failed; 0 ignored")
-            && !sub_run_command.contains(".codex-parent-ready-after-spawn")
+            && !sub_run_command.contains("marker=")
             && !sub_run_command.contains("sleep")
             && !sub_run_command.contains("while")
             && !sub_run_command.contains("timeout"),
-        "the worker final command must provide test evidence without timing or filesystem polling"
+        "the worker test command must provide evidence without timing or filesystem polling"
     );
+    assert_eq!(sub_notify_tool.tool_name, "send_message");
+    assert_eq!(
+        sub_notify_tool.args.get("target").and_then(|value| value.as_str()),
+        Some("/root"),
+        "the validation worker must notify the parent mailbox"
+    );
+    assert!(
+        sub_notify_tool
+            .args
+            .get("message")
+            .and_then(|value| value.as_str())
+            .is_some_and(|message| {
+                message.contains("Validation tests complete")
+                    && message.contains("3 passed; 0 failed; 0 ignored")
+            }),
+        "the wake-up message must carry the worker's successful test evidence"
+    );
+    assert_eq!(sub_notify_tool.status.as_deref(), Some("ok"));
     assert!(
         !scenario_source.contains("terminalResponseDelayMs")
             && !scenario_source.contains("terminal_response_delay_ms")
             && !scenario_source.contains("holdTerminalUntilWaitAgent")
-            && scenario_source.contains("parentWaitsForTerminalAfterTool: codex-task-tests")
-            && scenario_source.matches("parentRole: main_agent").count() == 2,
-        "worker synchronization must use the causal role-terminal barrier without delays"
+            && !scenario_source.contains("parentWaitsForTerminalAfterTool: codex-task-tests")
+            && !scenario_source.contains("codex-parent-ready-after-spawn")
+            && scenario_source.contains("parentWaitsForTerminalAfterTool: codex-task-cleanup")
+            && scenario_source.matches("parentWaitsForTerminalAfterTool:").count() == 1
+            && scenario_source.matches("parentRole: main_agent").count() == 1,
+        "only the interrupt-held cleanup child may use a parent terminal barrier"
     );
     assert!(
         !scenario_source.contains(".codex-validation-tests-complete")

@@ -26,13 +26,125 @@
 //! Each test references one or more scenarios from the master test scenarios
 //! list at `specs/Public/TUI-Dashboard-Test-Scenarios.md`.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// PTY startup covers process spawn, terminal setup, config loading, mock
 /// service initialization, and the first ratatui frame. Under the full parallel
 /// suite that can exceed the previous 10s harness budget even though the
 /// dashboard is still healthy.
 const DASHBOARD_INITIAL_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Harness give-up point for a keystroke sent right after the first frame to
+/// show up on screen.
+///
+/// This is NOT the latency the suite claims; see [`DASHBOARD_INPUT_ECHO_BUDGET`]
+/// for the measured figure and the assertion that pins it. This constant only
+/// bounds how long `wait_for_text` is willing to sit there before reporting a
+/// hang rather than a slow echo, and is set one notch above the asserted budget
+/// so that the budget assertion — which carries a diagnostic — is what fires on
+/// a regression, not a bare timeout.
+const DASHBOARD_INPUT_ECHO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The echo latency this suite actually ASSERTS.
+///
+/// [`DASHBOARD_INPUT_ECHO_TIMEOUT`] on its own measures nothing: a
+/// `wait_for_text` that succeeds at 0.2 s and one that succeeds at 85 s are
+/// indistinguishable to it, so under the previous 90 s timeout a regression from
+/// 4 s to 30 s would have been absorbed in silence. [`measure_echo`] therefore
+/// times the echo and checks it against this budget, so a regression is named.
+///
+/// # Measured, not guessed
+///
+/// Three full `--test dashboard_integration_tests` runs on this macOS host,
+/// `RUST_LOG=ah_tui=debug`, host under heavy concurrent load throughout (1-minute
+/// load average at launch 15.9 / 11.6 / 10.1):
+///
+/// | run | ds011 text entry | shift+enter first line | OPTIONS click → Settings |
+/// |-----|------------------|------------------------|--------------------------|
+/// | 1   | 4.37 s           | 4.00 s                 | 6.09 s                   |
+/// | 2   | 4.37 s           | 4.01 s                 | 6.09 s                   |
+/// | 3   | 4.40 s           | 4.03 s                 | 6.12 s                   |
+///
+/// Spread is ±0.03 s across a 1.6x swing in load, so this is a fixed startup
+/// cost rather than contention.
+///
+/// # What the trace says about the `select_biased!` starvation
+///
+/// The dashboard's own `AH_TUI_TRACE_LOG` resolves where those seconds go. In
+/// three separate `ds011` traces, the gap between "Starting background agent
+/// loading" and the FIRST "Key event received in dashboard" was 3.73 s, 3.71 s
+/// and 3.46 s; the remaining 21 characters then drained in ~0.7 s. The 4.37 s
+/// end-to-end figure closes exactly on the last key's timestamp, which means the
+/// clock starts (first frame already painted) while the key sits undrained.
+///
+/// So the starvation mechanism described in `dashboard_loop.rs` is REAL — the
+/// `rx_ev` arm genuinely does not run while `start_background_loading` keeps the
+/// `select_biased!`-preferred `rx_ui` arm busy — but its magnitude is ~3.5-3.7 s,
+/// an order of magnitude below the ~30 s previously reported. That earlier figure
+/// (a character typed at ~7 s processed at ~36 s) did not reproduce in any run
+/// here. Consistently with that, `e2e_tui_analytics_screen_from_dashboard` has
+/// always used a 5 s budget for the same interaction and passes.
+///
+/// # Why 20 s
+///
+/// ~3.3x the worst observed value (6.12 s), which absorbs the startup cost and
+/// ordinary host noise, while being 4.5x tighter than the old 90 s and low enough
+/// to fail loudly if the starvation ever grows to the claimed 30 s. A multi-second
+/// echo is a latent product defect; if these numbers start creeping, fix the loop
+/// (e.g. stop preferring `rx_ui` unconditionally) rather than raising this.
+const DASHBOARD_INPUT_ECHO_BUDGET: Duration = Duration::from_secs(20);
+
+/// Send `keys`, wait for `needle` to appear, and assert the round trip stayed
+/// within [`DASHBOARD_INPUT_ECHO_BUDGET`].
+///
+/// This is the only thing in the suite that pins the key-input latency to a
+/// NUMBER. `wait_for_text` alone cannot: it reports success identically at
+/// 0.1 s and at 89 s.
+///
+/// The measurement is taken around `send` + `wait_for_text` together, so it
+/// includes writing to the PTY and the harness's own read/parse granularity as
+/// well as the dashboard's processing. That over-counts slightly, which is the
+/// safe direction for an upper-bound assertion.
+///
+/// `println!` is `disallowed-methods` workspace-wide (see
+/// `specs/Public/Logging-Guidelines.md` — stray stdout writes corrupt a TUI), but
+/// reporting the measurement on test stdout is the point of this helper and is
+/// the same exemption the other `ah-tui` PTY test files take.
+#[allow(clippy::disallowed_methods)]
+async fn measure_echo(
+    runner: &mut tui_testing::TuiTestRunner,
+    label: &str,
+    keys: &str,
+    needle: &str,
+) -> Duration {
+    let started = Instant::now();
+    runner.send(keys).await.expect("send keys");
+    let outcome = runner.wait_for_text(needle, DASHBOARD_INPUT_ECHO_TIMEOUT).await;
+    let elapsed = started.elapsed();
+
+    // Print unconditionally: the measurement is the point of the test, and a
+    // single line per case is cheap enough to keep in the log.
+    println!(
+        "[echo-latency] {label}: {:.2?} (budget {DASHBOARD_INPUT_ECHO_BUDGET:.0?})",
+        elapsed
+    );
+
+    outcome.unwrap_or_else(|e| {
+        panic!("{label}: '{needle}' never echoed within {DASHBOARD_INPUT_ECHO_TIMEOUT:?}: {e}")
+    });
+
+    assert!(
+        elapsed <= DASHBOARD_INPUT_ECHO_BUDGET,
+        "{label}: key-input echo took {elapsed:.2?}, over the {DASHBOARD_INPUT_ECHO_BUDGET:.0?} \
+         budget. The dashboard loop's `select_biased!` prefers `rx_ui` over `rx_ev`, so \
+         `start_background_loading` starving the key-event arm is the prime suspect — see \
+         `DASHBOARD_INPUT_ECHO_BUDGET` for the measurements this budget was set from. Do not \
+         simply raise this constant: a multi-second echo is a product defect, not a test \
+         tuning problem."
+    );
+
+    elapsed
+}
 
 fn dashboard_trace_log_path(width: u16, height: u16) -> String {
     let nanos = SystemTime::now()
@@ -165,8 +277,12 @@ async fn ds005_arrow_navigation_on_empty_dashboard() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// DS-011: Typing into the draft textarea shows the typed text on screen.
+///
+/// The draft card's task description holds focus from the first frame
+/// (`DashboardFocusState::DraftTask(0)` / `CardFocusElement::TaskDescription`),
+/// so the characters go straight into the textarea with no prior navigation.
+/// See [`DASHBOARD_INPUT_ECHO_TIMEOUT`] for why the echo budget is so generous.
 #[tokio::test]
-#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn ds011_draft_card_text_entry() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
@@ -175,14 +291,14 @@ async fn ds011_draft_card_text_entry() {
         .await
         .expect("initial render");
 
-    // Type some text
-    runner.send("Hello integration test").await.expect("send text");
-
-    // Wait for the text to appear
-    runner
-        .wait_for_text("Hello integration test", Duration::from_secs(3))
-        .await
-        .expect("Typed text should appear on screen");
+    // Type some text and pin how long the echo takes — see `measure_echo`.
+    measure_echo(
+        &mut runner,
+        "ds011_draft_card_text_entry",
+        "Hello integration test",
+        "Hello integration test",
+    )
+    .await;
 
     runner.send_control('c').await.ok();
     runner.send_control('c').await.ok();
@@ -227,13 +343,9 @@ async fn ds109_double_escape_exits_dashboard() {
 /// tab strip (Session / Project / Global) and section headers appear, and Esc
 /// returns to the dashboard.
 ///
-/// Input-dependent, like `ds011`: `crossterm::event::read()` hangs in the basic
-/// expectrl PTY, so this test is environment-blocked in the sandbox and its
-/// verification is tracked `pending` in the Session-Analytics milestone file.
-/// It is written against the real wiring (`dashboard_loop` Ctrl+G handler +
-/// `render_analytics_screen`) so it passes once run under the full PTY harness.
+/// Exercises the real wiring end-to-end: the `dashboard_loop` Ctrl+G handler and
+/// `render_analytics_screen`, driven by a real keystroke through the PTY.
 #[tokio::test]
-#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn e2e_tui_analytics_screen_from_dashboard() {
     let mut runner = dashboard_builder(120, 40).spawn().await.expect("spawn");
 
@@ -494,8 +606,10 @@ async fn ds109_escape_then_key_disarms_exit() {
 /// The OPTIONS button is rendered in the bottom-right area of the header bar.
 /// On a 120-column terminal it appears around column 112, row 8 (0-based).
 /// The hit test area is generous, so approximate coordinates are sufficient.
+// `println!` exemption: reports the measured mouse-echo latency — see
+// `measure_echo` for why this file prints its measurements.
+#[allow(clippy::disallowed_methods)]
 #[tokio::test]
-#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn settings_dialog_via_options_click() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
@@ -506,7 +620,16 @@ async fn settings_dialog_via_options_click() {
 
     // Find the OPTIONS button by searching the screen text for its row.
     // The header bar contains "OPTIONS" near the right edge.
-    runner.read_and_parse().await.ok();
+    //
+    // Wait for "OPTIONS" itself rather than scraping straight after "New Task":
+    // `wait_for_text` returns on the first 8 KiB chunk that completes its needle,
+    // and the draft-card title lands several chunks before the button row. A bare
+    // `read_and_parse()` here reads one more chunk, which is not enough to have
+    // the whole first frame in the vt100 parser.
+    runner
+        .wait_for_text("OPTIONS", DASHBOARD_INITIAL_RENDER_TIMEOUT)
+        .await
+        .expect("header OPTIONS button should render");
     let screen = runner.screen_text();
 
     // Locate the row containing "OPTIONS" — click there
@@ -517,14 +640,28 @@ async fn settings_dialog_via_options_click() {
         .map(|(row, _)| row as u16);
 
     if let Some(row) = options_row {
-        // Click on the OPTIONS text area (approximate column near the right edge)
+        // A mouse event traverses the same `rx_ev` arm as a keystroke, so it is
+        // measured against the same budget. Cannot go through `measure_echo`
+        // because the input is a click rather than a byte string, so the timing
+        // is inlined with the identical shape.
+        let started = Instant::now();
         runner.send_mouse_click(113, row).await.expect("click OPTIONS");
+        let result = runner.wait_for_text("Settings", DASHBOARD_INPUT_ECHO_TIMEOUT).await;
+        let elapsed = started.elapsed();
 
-        // Wait for the settings dialog to appear
-        let result = runner.wait_for_text("Settings", Duration::from_secs(5)).await;
+        println!(
+            "[echo-latency] mouse_click_options_button: {:.2?} (budget {DASHBOARD_INPUT_ECHO_BUDGET:.0?})",
+            elapsed
+        );
+
         assert!(
             result.is_ok(),
             "Settings dialog should appear after clicking OPTIONS"
+        );
+        assert!(
+            elapsed <= DASHBOARD_INPUT_ECHO_BUDGET,
+            "mouse-input echo took {elapsed:.2?}, over the {DASHBOARD_INPUT_ECHO_BUDGET:.0?} \
+             budget — see `DASHBOARD_INPUT_ECHO_BUDGET`."
         );
     } else {
         // OPTIONS button not found — still assert it exists in the render
@@ -583,7 +720,6 @@ async fn rapid_navigation_no_artifacts() {
 /// Shift+Enter is sent as ESC followed by Enter (\\x1b\\r) in some terminals,
 /// or as \\x1b[13;2u in kitty protocol. The mock dashboard should handle this.
 #[tokio::test]
-#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn shift_enter_multiline_pty() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
@@ -592,15 +728,14 @@ async fn shift_enter_multiline_pty() {
         .await
         .expect("initial render");
 
-    // Type first line
-    runner.send("First line of input").await.expect("first line");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Verify first line appears
-    runner
-        .wait_for_text("First line", Duration::from_secs(3))
-        .await
-        .expect("first line should appear");
+    // Type first line and verify it appears within the measured echo budget.
+    measure_echo(
+        &mut runner,
+        "shift_enter_multiline_pty/first line",
+        "First line of input",
+        "First line",
+    )
+    .await;
 
     runner.send_control('c').await.ok();
     runner.send_control('c').await.ok();

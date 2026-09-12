@@ -178,7 +178,7 @@
       file: crates/ah-plugin-protocol/tests/slot.rs
       description: A slot contribution renders in its host-managed location within size limits on both surfaces (oversized/hostile requests clamped + sanitized)
       status: passing
-    - test_name: (JS) tier gating at the host load boundary
+    - test_name: tier gating at the host load boundary
       file: js-libs/plugin-host/tests/extension-points.test.ts
       description: An OSS PluginHost never spawns a worker for a commercial-tier plugin (structurally absent from the admitted set); a commercial deployment loads both; default deployment is OSS. Plus host-side item sanitization of escape/control/script content
       status: passing
@@ -449,11 +449,11 @@
       file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
       description: Drives the REAL provider client code over the replay transport against RECORDED GitHub/GitLab API JSON. Asserts: recorded responses → normalized golden model (=goldens/github-forge.json=, =goldens/gitlab-forge.json=); a MULTI-PAGE commit list is fully collected (github Link header → 3 commits over 2 requested pages; gitlab =X-Next-Page= → 3 commits); a rate-limit response triggers a real backoff (github =403 X-RateLimit-Remaining:0 Retry-After= and gitlab =429 Retry-After= each produce exactly one =sleep(>0)= then a successful retry); human-vs-bot reviewer distinction (=carol= human, =dependabot[bot]= bot, bot excluded from the PR decision); the token is sent in the =Authorization: Bearer <token>= header on EVERY request and never appears in normalized output; github + gitlab both validate against the frozen =forge.provider@1= schema (T0) with the same required-key shape.
       status: passing
-    - test_name: x9c github-actions CI golden + per-file metrics from a real ZIP artifact (T0)
+    - test_name: X9c github-actions CI provider (real client, recorded transport)
       file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
       description: Recorded GitHub Actions runs/jobs + a real deflate ZIP artifact (built by =tools/make-ci-fixture.mjs=, round-tripped through the provider's own =zip.mjs= reader) → normalized =CiStatus= / =CiRun= / =CiJob= / =MetricRecord= golden (=goldens/ci.json=). Asserts per-job durations (test job 300000ms), current status per workflow (CI failure, WebUI success), and =.ah/metrics= ingestion into per-file series keyed by =(project, file, metric)= (=src/router.rs= coverage as a 2-point series, the bundle as a 1-point series). Every CI item validates against the frozen =ci.provider@1= schema.
       status: passing
-    - test_name: x9c unchanged repo-stats composes the real providers over live worker_threads (no network)
+    - test_name: X9c: unchanged repo-stats composes the real providers over live workers
       file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
       description: The byte-identical X5 =repo-stats= aggregator runs over the REAL X9c providers through the =LiveServiceHost= broker across real worker threads, with each worker's transport replaying recordings via =AH_PLUGIN_HTTP_FIXTURES= (still zero live network). Asserts the panel derived from real normalized data (=merged commits: 3=, =merged PRs: 1=, =carol: 1=, no =dependabot=, =ci metrics: 3= from the zip artifact), the inbox (=ci.broken= + =pr.review-requested=), that adding the real =gitlab= provider grows the SAME panel with NO aggregator change (=merged commits: 6=, =grace: 1=), that every provider hop is a brokered host-mediated =delivered= call (never peer-to-peer), providers run on distinct non-main worker threads, and the provider-owned token never leaks into any artifact handed to the aggregator.
       status: passing
@@ -492,11 +492,11 @@
       file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
       description: Replays each recorded GitHub webhook payload (=github/webhooks/*.json=) through =normalizeWebhookEvent= → normalized =ForgeEvent=(s) matching =goldens/github-webhooks.json= (embedded =PullRequest= / =Review= schema-valid, T0); asserts =capabilities().events===true= and that an unmodeled event (=ping=) drops to no events; and drives =provider.subscribe(repo, sink)= + =deliverWebhook= directly — a matching repo emits the golden event, a non-matching repo emits nothing, and the returned Unsubscribe stops delivery.
       status: passing
-    - test_name: F3 host — a delivered webhook surfaces LIVE on the subscribing consumer (real broker/workers)
+    - test_name: F3 host: a delivered webhook surfaces LIVE on the subscribing consumer
       file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
       description: A =forge-watch= consumer =subscribeService=s to the real =github= provider over the =LiveServiceHost= broker across real worker threads; =host.deliverWebhook('github', tenant, 'pull_request', payload)= (NOT injected into the sink) drives the provider worker's normalize + emit back over the wire to the consumer's sink, which contributes an inbox card — asserted LIVE, with the provider-owned token never in the artifact.
       status: passing
-    - test_name: F3 tenant isolation — a webhook for tenant A never reaches tenant B
+    - test_name: F3 tenant isolation: a webhook for tenant A never reaches tenant B
       file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
       description: Two tenants each run a =github= provider + =forge-watch= consumer; a webhook delivered for tenant A surfaces ONLY on A's consumer and, over a generous window, NEVER on B's; B's own webhook reaches only B. Proves the push path's per-tenant routing.
       status: passing

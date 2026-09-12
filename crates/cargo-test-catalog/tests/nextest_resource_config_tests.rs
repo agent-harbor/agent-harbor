@@ -51,6 +51,7 @@ const PRODUCTION_LAYER4_BUDGET_SELECTOR: &str = "package(=ah-cli) & binary(=ah_c
 const PRODUCTION_LAYER2_BUDGET_SELECTOR: &str = "package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)";
 const LOOP_MODES_SELECTOR: &str = "package(loop-modes-e2e)";
 const LOOP_MODES_DESIGN_FANOUT_SELECTOR: &str = "package(loop-modes-e2e) & test(/design_fanout/)";
+const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
@@ -1595,6 +1596,47 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
          package-wide loop-modes override (index {package_wide_loop_modes_index}); nextest \
          applies the first matching override, so reversing them silently disables the \
          design_fanout budget instead of failing; {context}"
+    );
+
+    // The `_amp` column carries the same rule for the same reason, and it needs
+    // asserting for the same reason design_fanout does: reversing it with the
+    // package-wide override does NOT error, it silently drops the amp budget
+    // back to 480s. That is not a hypothetical — `loop_mode_implement_rigid_amp`
+    // is a MEASURED 900s+ wedge without the amp-session fix and a measured 469.8s
+    // pass with it, so a silently-disabled budget puts the whole amp column back
+    // under a cap it does not fit.
+    let amp_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(LOOP_MODES_AMP_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        amp_matches.len(),
+        1,
+        "profile.default must retain exactly one narrow `_amp` loop-modes override; {context}"
+    );
+    let amp_index = amp_matches[0].0;
+    assert!(
+        amp_index < package_wide_loop_modes_index,
+        "the narrow `_amp` override (index {amp_index}) must precede the package-wide \
+         loop-modes override (index {package_wide_loop_modes_index}); nextest applies the \
+         first matching override, so reversing them silently disables the amp budget \
+         instead of failing; {context}"
+    );
+    let amp_timeout = amp_matches[0]
+        .1
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("the `_amp` override must define a bounded timeout; {context}"));
+    assert_eq!(
+        nextest_slow_timeout_budget(amp_timeout),
+        Some((60, 900)),
+        "the amp column's budget must stay at the measured 900s: enough for a 469.8s \
+         uncontended case plus contention headroom, and still short enough to fail a \
+         genuinely wedged loop; {context}"
     );
     let loop_modes_override = loop_modes_matches[0].1;
     assert_eq!(

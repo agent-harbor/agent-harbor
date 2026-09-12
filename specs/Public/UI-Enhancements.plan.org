@@ -721,17 +721,17 @@
     - [ ] Wire =FeedbackPanelVM= and =FeedbackQueueVM= to feedback UI
 
 *** Verification
-    - test_name: test_sse_events_flow_to_viewmodel
+    - test_name: test_sse_events_flow_to_viewmodel: SSE events update ActivityTimelineVM state
       description: Verifies SSE events update ActivityTimelineVM state
       status: passing
       file: webui/app/src/components/task-details/__tests__/sse-to-component-integration.test.tsx
 
-    - test_name: test_activity_card_renders_from_sse
+    - test_name: test_activity_card_renders_from_sse: Activity cards appear when SSE events arrive
       description: Verifies activity cards appear when SSE events arrive
       status: passing
       file: webui/app/src/components/task-details/__tests__/sse-to-component-integration.test.tsx
 
-    - test_name: e2e_live_session_activity_display
+    - test_name: e2e_live_session_activity_display: E2E test with mock server verifying live activity stream
       description: E2E test with mock server verifying live activity stream
       status: passing
       file: webui/app/src/components/task-details/__tests__/sse-to-component-integration.test.tsx
@@ -839,7 +839,7 @@
       status: passing
       file: webui/app/src/components/task-details/__tests__/ActivityTimeline.test.tsx
 
-    - test_name: storybook_all_card_variants
+    - test_name: M0.6: storybook_all_card_variants
       description: Storybook stories exist for all card type variations
       status: passing
       file: webui/app/src/test/__tests__/m06-verification.test.ts
@@ -864,7 +864,7 @@
     - [ ] Create staged rename plan for ViewModel types (deprecated → canonical)
 
 *** Verification
-    - test_name: verify_canonical_terms_in_docstrings
+    - test_name: M0.6: verify_canonical_terms_in_docstrings
       description: Lints core event types to ensure canonical terms appear in doc comments
       status: passing
       file: webui/app/src/test/__tests__/m06-verification.test.ts
@@ -1395,22 +1395,22 @@
     - [x] WebUI: Shared rendering helpers (markdown, code blocks) across card types
 
 *** Verification
-    - test_name: test_thought_card_markdown_bullet_points
+    - test_name: test_thought_card_markdown_bullet_points: renders dash syntax as bullet points
       description: Verifies thought cards render "- " as "• "
       status: passing
       file: webui/app/src/components/task-details/cards/__tests__/ThoughtCard.test.tsx
 
-    - test_name: test_thought_card_code_block_header
+    - test_name: test_thought_card_code_block_header: renders code block with language header and copy button
       description: Verifies code blocks have language header with copy button
       status: passing
       file: webui/app/src/components/task-details/cards/__tests__/ThoughtCard.test.tsx
 
-    - test_name: test_read_card_line_range_format
+    - test_name: test_read_card_line_range_format: shows file with line range format
       description: Verifies read cards show "file.rs (lines 40-50)"
       status: passing
       file: webui/app/src/components/task-details/cards/__tests__/ReadCard.test.tsx
 
-    - test_name: test_edited_card_diff_summary
+    - test_name: test_edited_card_diff_summary: shows diff summary with green/red coloring
       description: Verifies edited cards show "+5 -3" summary in green/red
       status: passing
       file: webui/app/src/components/task-details/cards/__tests__/EditedCard.test.tsx
@@ -1480,17 +1480,17 @@
     - [x] Ensure Plan events flow through SSE to WebUI
 
 *** Verification
-    - test_name: test_plan_card_vm_entry_status
+    - test_name: test_plan_card_vm_entry_status: renders all status types correctly
       description: Verifies PlanCardVM tracks entry statuses correctly
       status: passing
       file: webui/app/src/components/task-details/cards/__tests__/PlanCard.test.tsx
 
-    - test_name: test_plan_card_status_icons
+    - test_name: test_plan_card_status_icons: displays correct icons for each status
       description: Verifies correct icons for pending/in_progress/completed
       status: passing
       file: webui/app/src/components/task-details/cards/__tests__/PlanCard.test.tsx
 
-    - test_name: test_plan_card_incremental_update
+    - test_name: test_plan_card_incremental_update: shows update indicators when isUpdate is true
       description: Verifies is_update=true shows as incremental update
       status: passing
       file: webui/app/src/components/task-details/cards/__tests__/PlanCard.test.tsx
@@ -1549,17 +1549,17 @@
     - [x] WebUI: DiffViewModel that accepts SessionDiffEvent payloads
 
 *** Verification
-    - test_name: test_diff_hunk_header_format
+    - test_name: test_diff_hunk_header_format: verifies diff shows proper hunk header format
       description: Verifies diff shows "@@ -15,7 +15,10 @@" header
       status: passing
       file: webui/app/src/viewmodel/__tests__/diff-viewer-vm.test.ts
 
-    - test_name: test_diff_line_background_colors
+    - test_name: test_diff_line_background_colors: verifies added lines are green, removed are red
       description: Verifies added lines have green bg, removed have red bg
       status: passing
       file: webui/app/src/viewmodel/__tests__/diff-viewer-vm.test.ts
 
-    - test_name: test_diff_intraline_highlight_ranges
+    - test_name: test_diff_intraline_highlight_ranges: verifies changed characters are highlighted
       description: Verifies changed characters have brighter background
       status: passing
       file: webui/app/src/viewmodel/__tests__/diff-viewer-vm.test.ts
@@ -1618,17 +1618,17 @@
     - [x] WebUI: Recalculate context indicator when Instructions Card is repositioned for forking
 
 *** Verification
-    - test_name: test_token_accumulator_from_turn_complete
+    - test_name: test_token_accumulator_from_turn_complete: verifies TurnComplete input_tokens + output_tokens accumulate
       description: Verifies TurnComplete input_tokens + output_tokens accumulate
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
-    - test_name: test_footer_percentage_calculation
+    - test_name: test_footer_percentage_calculation: verifies percentage = accumulated / model_limit * 100
       description: Verifies percentage = accumulated / model_limit * 100
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
-    - test_name: test_footer_warning_color_threshold
+    - test_name: test_footer_warning_color_threshold: verifies >80% shows warning, >95% shows error
       description: Verifies >80% shows color:warning, >95% shows color:error
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
@@ -1692,17 +1692,17 @@
     - [x] WebUI: =InstructionsCard.tsx= component (needs creation per M2)
 
 *** Verification
-    - test_name: test_instructions_card_button_layout
+    - test_name: test_instructions_card_button_layout: verifies Send/Stop button layout
       description: Verifies button order: [MODELS] ... [GO | OPTIONS]
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
-    - test_name: test_instructions_card_optimistic_submit
+    - test_name: test_instructions_card_optimistic_submit: verifies optimistic UI on submit
       description: Verifies submitted instructions show spinner until confirmed
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
-    - test_name: test_instructions_card_stop_button_during_run
+    - test_name: test_instructions_card_stop_button_during_run: verifies stop button appears during run
       description: Verifies STOP button replaces GO during agent execution
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
@@ -1752,17 +1752,17 @@
     - [x] WebUI: =HeroCard.tsx= component with sticky positioning (needs creation per M2)
 
 *** Verification
-    - test_name: test_hero_card_accent_border
+    - test_name: test_hero_card_accent_border: verifies hero card has accent border styling
       description: Verifies active card uses color:accent border
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
-    - test_name: test_hero_card_elapsed_time_format
+    - test_name: test_hero_card_elapsed_time_format: verifies elapsed time display format
       description: Verifies elapsed shows "00:45" format during execution
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
-    - test_name: test_hero_card_docks_on_scroll
+    - test_name: test_hero_card_docks_on_scroll: verifies hero card docks when scrolled out of view
       description: Verifies hero card sticks to bottom when scrolled away
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
@@ -1810,12 +1810,12 @@
     - [x] WebUI: Fork UI components (tooltip, dimmed styling) (needs creation per M2)
 
 *** Verification
-    - test_name: test_fork_keyboard_moves_instructions
+    - test_name: test_fork_keyboard_moves_instructions: verifies keyboard fork moves instructions
       description: Verifies Ctrl+Up/Down repositions instructions card
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
-    - test_name: test_dimmed_events_use_dim_colors
+    - test_name: test_dimmed_events_use_dim_colors: verifies dimmed events use dim color styling
       description: Verifies forked events use dim_border and dim_text
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
@@ -1870,17 +1870,17 @@
     - [x] WebUI: UserInputCard rendering component (needs creation per M2)
 
 *** Verification
-    - test_name: test_user_input_card_text_title
+    - test_name: test_user_input_card_text_title: verifies "YOU WROTE" title for text input
       description: Verifies text prompts show "YOU WROTE"
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
-    - test_name: test_user_input_card_collaborative_name
+    - test_name: test_user_input_card_collaborative_name: verifies collaborative user name display
       description: Verifies collaborative shows "JOHN WROTE" instead of "YOU"
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
 
-    - test_name: test_user_input_card_optimistic_spinner
+    - test_name: test_user_input_card_optimistic_spinner: verifies spinner during optimistic submit
       description: Verifies unconfirmed input shows spinner in lower-right
       status: passing
       file: webui/app/src/test/__tests__/m05-m09-verification.test.ts
@@ -1937,7 +1937,7 @@
       description: Runs all TUI scenario tests (184 tests)
       status: passing
 
-    - test_name: test_scenario_loader_validation
+    - test_name: test_scenario_loader_validation: verifies validateScenario rejects invalid schemas
       description: Verifies scenario JSON/YAML parsing
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
@@ -2091,12 +2091,12 @@
     - [X] TUI: Auto-follow behavior (scroll to newest, pause on scroll up) (M16)
 
 *** Verification
-    - test_name: test_keyboard_navigation_timeline
+    - test_name: test_keyboard_navigation_timeline: verifies up/down arrow navigation
       description: Verifies arrow keys navigate between activity cards
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
-    - test_name: test_virtual_scrolling_performance
+    - test_name: test_virtual_scrolling_performance: verifies efficient handling of large card lists
       description: Verifies 1000+ events render without performance degradation
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
@@ -2125,17 +2125,17 @@
           - Tooltip component with auto-positioning
 
 *** Verification
-    - test_name: test_click_to_branch_hover
+    - test_name: test_click_to_branch_hover: verifies fork position can be set by card
       description: Verifies hover between cards shows "click to branch here" indicator
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
-    - test_name: test_edit_previous_prompt
+    - test_name: test_edit_previous_prompt: verifies user cards can be identified and accessed
       description: Verifies edit button on previous instructions enables editing
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
-    - test_name: test_context_indicator_updates_on_fork
+    - test_name: test_context_indicator_updates_on_fork: verifies context recalculates with fork
       description: Verifies Instructions Card context indicator recalculates when repositioned
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
@@ -2188,22 +2188,22 @@
      - [X] Support image paste and screenshot capture
 
 *** Verification
-    - test_name: test_model_performance_tps_calculation
+    - test_name: test_model_performance_tps_calculation: verifies TPS and response time metrics
       description: Verifies TPS calculated from response stream timing (deferred - requires backend API)
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
-    - test_name: test_file_context_line_range_selection
+    - test_name: test_file_context_line_range_selection: verifies line range selection and token impact
       description: Verifies line range picker returns correct ranges
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
-    - test_name: test_tool_config_preset_save_load
+    - test_name: test_tool_config_preset_save_load: verifies preset creation and application
       description: Verifies tool presets save and restore correctly
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
-    - test_name: test_attachment_drag_drop_state
+    - test_name: test_attachment_drag_drop_state: verifies drag/drop state transitions
       description: Verifies drag state updates correctly during drag
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
@@ -2239,17 +2239,17 @@
     - [x] WebUI: Smooth scroll animation for new events
 
 *** Verification
-    - test_name: test_auto_follow_pauses_on_scroll_up
+    - test_name: test_auto_follow_pauses_on_scroll_up: verifies auto-follow disables when scrolling away
       description: Verifies isAutoFollowing becomes false when scrolled up
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
-    - test_name: test_auto_follow_resumes_at_bottom
+    - test_name: test_auto_follow_resumes_at_bottom: verifies auto-follow re-enables at bottom
       description: Verifies isAutoFollowing becomes true when at scroll bottom
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
-    - test_name: test_new_events_indicator_when_paused
+    - test_name: test_new_events_indicator_when_paused: verifies new cards tracked when paused
       description: Verifies "New events" indicator shows when paused with new events
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
@@ -2321,12 +2321,12 @@
           - Expiration timer
 
 *** Verification
-    - test_name: storybook_build_succeeds
+    - test_name: storybook_build_succeeds: verifies story files exist for key components
       description: Verifies Storybook builds without errors
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
 
-    - test_name: storybook_visual_snapshots
+    - test_name: storybook_visual_snapshots: documented for future visual regression testing
       description: Visual regression tests for all stories (requires Chromatic or similar CI integration)
       status: passing
       file: webui/app/src/test/__tests__/m10-m19-verification.test.ts
@@ -2372,17 +2372,17 @@
           - parentId, forkPoint, branchingPrompt tracked
 
 *** Verification
-    - test_name: test_breadcrumb_path_display
+    - test_name: test_breadcrumb_path_display: verifies breadcrumb path from root to current session
       description: Verifies breadcrumb shows correct path hierarchy
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
-    - test_name: test_sub_session_creation_on_fork
+    - test_name: test_sub_session_creation_on_fork: verifies sub-session creation with fork point
       description: Verifies forking creates new sub-session
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
-    - test_name: test_sub_session_name_generation
+    - test_name: test_sub_session_name_generation: verifies name is generated from branching prompt
       description: Verifies sub-session names summarize branching prompt
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
@@ -2448,27 +2448,27 @@
            - CodeBlock component with copy button
 
 *** Verification
-    - test_name: test_mode_transition_to_control_box
+    - test_name: test_mode_transition_to_control_box: verifies fork mode enables control box
       description: Verifies navigate-right from card enters CONTROL_BOX_MODE (TUI tests)
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
-    - test_name: test_output_indicator_hover_tooltip
+    - test_name: test_output_indicator_hover_tooltip: verifies output size metrics for tooltip
       description: Verifies hovering output size shows bytes/tokens/lines breakdown (deferred)
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
-    - test_name: test_edit_to_branch_creates_subsession
+    - test_name: test_edit_to_branch_creates_subsession: verifies editing a prompt creates branch
       description: Verifies editing and resubmitting previous prompt creates sub-session
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
-    - test_name: test_conversation_export_markdown
+    - test_name: test_conversation_export_markdown: verifies markdown export format
       description: Verifies export generates valid markdown with all messages
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
 
-    - test_name: test_code_block_copy_button
+    - test_name: test_code_block_copy_button: verifies content extraction for copying
       description: Verifies clicking code block copy button copies content
       status: passing
       file: webui/app/src/test/__tests__/m18-m19-verification.test.ts
