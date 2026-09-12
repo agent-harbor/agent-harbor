@@ -5,7 +5,7 @@ use crate::mock_control::MockControlState;
 use crate::mock_control_store::MockControlSessionStore;
 use crate::{
     AcpAgentSpawnConfig, AcpBridge, auto_snapshot,
-    config::ServerConfig,
+    config::{DeploymentMode, ServerConfig},
     dependencies::TaskController,
     models::{InternalSession, SessionStore},
     state::AppState,
@@ -215,7 +215,10 @@ impl MockServerDependencies {
 
         let mock_control_state = MockControlState::new();
         let session_store: Arc<dyn SessionStore> = if options.scenario_files.is_empty() {
-            Arc::new(MockControlSessionStore::new(mock_control_state.clone()))
+            Arc::new(MockControlSessionStore::new(
+                mock_control_state.clone(),
+                config.deployment_mode,
+            ))
         } else {
             let sources = options
                 .scenario_files
@@ -242,7 +245,10 @@ impl MockServerDependencies {
                     tracing::warn!(
                         "Falling back to in-memory session store; failed to load scenarios: {err}"
                     );
-                    Arc::new(MockControlSessionStore::new(mock_control_state.clone()))
+                    Arc::new(MockControlSessionStore::new(
+                        mock_control_state.clone(),
+                        config.deployment_mode,
+                    ))
                 }
             }
         };
@@ -1446,7 +1452,7 @@ fn current_timestamp() -> u64 {
 /// # Usage
 ///
 /// ```rust,ignore
-/// let store = AcpBridgeSessionStore::new(working_dir);
+/// let store = AcpBridgeSessionStore::new(working_dir, DeploymentMode::SingleUser);
 /// let deps = RealAgentDependencies::new(config, store).await?;
 /// let server = Server::with_state(config, deps.into_state()).await?;
 /// ```
@@ -1467,16 +1473,20 @@ struct AcpBridgeSessionStoreInner {
 }
 
 impl AcpBridgeSessionStore {
-    /// Create a new AcpBridgeSessionStore with the given working directory.
+    /// Create a new AcpBridgeSessionStore with explicit namespace semantics.
     ///
     /// The working directory is where agent sessions will operate - file reads/writes
-    /// will be scoped to this directory for security.
-    pub fn new(working_dir: PathBuf) -> Self {
+    /// will be scoped to this directory for security. The deployment mode is
+    /// forwarded to the underlying mock store so MultiTenant callers cannot
+    /// accidentally enable SingleUser fixture namespaces.
+    pub fn new(working_dir: PathBuf, deployment_mode: DeploymentMode) -> Self {
         // Create a mock control state for this store
         let mock_control_state = MockControlState::new();
         // Create the store in an Arc so we can share it with the bridge
-        let store: Arc<dyn SessionStore> =
-            Arc::new(MockControlSessionStore::new(mock_control_state));
+        let store: Arc<dyn SessionStore> = Arc::new(MockControlSessionStore::new(
+            mock_control_state,
+            deployment_mode,
+        ));
         // The bridge needs a reference to the session store to emit events
         let bridge = AcpBridge::new(Arc::clone(&store));
 
@@ -1737,6 +1747,22 @@ impl SessionStore for AcpBridgeSessionStore {
         self.inner.store.get_session(session_id).await
     }
 
+    async fn get_session_for_tenant(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<InternalSession>> {
+        // Preserve the underlying store's deployment-mode guard. Relying on
+        // the trait default here would apply the caller's `allow_unscoped`
+        // value directly and bypass MockControlSessionStore's fail-closed
+        // MultiTenant behavior.
+        self.inner
+            .store
+            .get_session_for_tenant(session_id, org_id, allow_unscoped)
+            .await
+    }
+
     async fn update_session(
         &self,
         session_id: &str,
@@ -1782,6 +1808,19 @@ impl SessionStore for AcpBridgeSessionStore {
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
         self.inner.store.list_sessions(filters).await
+    }
+
+    async fn list_sessions_for_tenant(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        // The trait default clears `filters.org_id` before calling
+        // `list_sessions`. That both bypasses the inner mode-specific policy
+        // and forces this bucketed store back to tenant zero. Delegate the
+        // complete tenant-aware operation instead.
+        self.inner.store.list_sessions_for_tenant(filters, org_id, allow_unscoped).await
     }
 
     async fn associate_session_with_task(
@@ -1854,7 +1893,7 @@ impl RealAgentDependencies {
     /// * `working_dir` - Working directory for agent sessions
     pub async fn new(config: ServerConfig, working_dir: PathBuf) -> Result<Self> {
         let db = Arc::new(Database::open_in_memory().await?);
-        let session_store = AcpBridgeSessionStore::new(working_dir);
+        let session_store = AcpBridgeSessionStore::new(working_dir, config.deployment_mode);
 
         let token_cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
         let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
