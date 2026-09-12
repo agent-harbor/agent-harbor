@@ -715,10 +715,11 @@ where
         let _ = tx.send(capture.clone());
     }
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
-        emit_mitm_events(
+        emit_mitm_events_with_state(
             tx,
             &context.expected_tools,
             &context.completed_tools,
+            &context.consumed_codex_collaboration_messages,
             &capture,
             &request_body,
             &response_summary,
@@ -937,10 +938,11 @@ async fn handle_h2_request(
         let _ = tx.send(capture.clone());
     }
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
-        emit_mitm_events(
+        emit_mitm_events_with_state(
             tx,
             &context.expected_tools,
             &context.completed_tools,
+            &context.consumed_codex_collaboration_messages,
             &capture,
             &request_body,
             &response_summary,
@@ -3130,6 +3132,7 @@ fn emit_mitm_request_events_with_state(
     let mut deferred_tool_results = Vec::new();
     if let Ok(request_json) = serde_json::from_slice::<serde_json::Value>(request_body) {
         let (all_spawn_results, owned_spawn_results) = codex_spawn_result_ids(&request_json, path);
+        let mut newly_completed_tool_ids = Vec::new();
         for tool_use_id in tool_result_ids_from_request(&request_json, path) {
             if all_spawn_results.contains(&tool_use_id) {
                 if owned_spawn_results.contains(&tool_use_id) {
@@ -3137,19 +3140,24 @@ fn emit_mitm_request_events_with_state(
                 }
                 continue;
             }
-            if let Some(event) = correlate_tool_result(expected_tools, completed_tools, tool_use_id)
-            {
+            let (event, is_new_result) =
+                correlate_tool_result(expected_tools, completed_tools, tool_use_id.clone());
+            if is_new_result {
+                newly_completed_tool_ids.push(tool_use_id);
+            }
+            if let Some(event) = event {
                 let _ = tx.send(ExpectedEventRequest::ToolResult(event));
             }
         }
 
-        emit_codex_implicit_collaboration_result(
+        emit_codex_implicit_collaboration_result_with_explicit_results(
             tx,
             expected_tools,
             completed_tools,
             consumed_codex_collaboration_messages,
             path,
             &request_json,
+            &newly_completed_tool_ids,
         );
     }
     deferred_tool_results.sort_unstable();
@@ -3307,9 +3315,9 @@ fn emit_deferred_request_tool_results(
     tool_use_ids: &[String],
 ) {
     for tool_use_id in tool_use_ids {
-        if let Some(event) =
-            correlate_tool_result(expected_tools, completed_tools, tool_use_id.clone())
-        {
+        let (event, _) =
+            correlate_tool_result(expected_tools, completed_tools, tool_use_id.clone());
+        if let Some(event) = event {
             let _ = tx.send(ExpectedEventRequest::ToolResult(event));
         }
     }
@@ -3323,14 +3331,14 @@ fn correlate_tool_result(
     expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
     completed_tools: &Arc<Mutex<HashSet<String>>>,
     tool_use_id: String,
-) -> Option<ExpectedEventData> {
+) -> (Option<ExpectedEventData>, bool) {
     let expected_guard = expected_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let event = expected_guard.get(&tool_use_id).cloned();
     let is_new_result = completed_tools
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(tool_use_id);
-    event.filter(|_| is_new_result)
+    (event.filter(|_| is_new_result), is_new_result)
 }
 
 /// Register a response-side expected event and report whether its result was
@@ -3362,9 +3370,11 @@ fn register_expected_tool(
 /// one pending `interrupt_agent`. Parent-to-child `NEW_TASK` messages are not
 /// completion evidence. Refuse ambiguous matches instead of guessing by
 /// arrival time when more than one tool of the same kind is unresolved. Only
-/// successfully correlated messages are consumed, and consumption is scoped by
-/// the Codex session key, so early requests can be replayed after response-side
+/// successfully correlated messages and mailbox deliveries paired with a new
+/// explicit collaboration result are consumed. Consumption is scoped by the
+/// Codex session key, so early requests can be replayed after response-side
 /// event registration without leaking state across sessions.
+#[cfg(test)]
 fn emit_codex_implicit_collaboration_result(
     tx: &broadcast::Sender<ExpectedEventRequest>,
     expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
@@ -3373,16 +3383,39 @@ fn emit_codex_implicit_collaboration_result(
     path: &str,
     request: &serde_json::Value,
 ) {
+    emit_codex_implicit_collaboration_result_with_explicit_results(
+        tx,
+        expected_tools,
+        completed_tools,
+        consumed_messages,
+        path,
+        request,
+        &[],
+    );
+}
+
+fn emit_codex_implicit_collaboration_result_with_explicit_results(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: &Arc<Mutex<HashSet<String>>>,
+    consumed_messages: &Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    path: &str,
+    request: &serde_json::Value,
+    newly_completed_tool_ids: &[String],
+) {
     if !path.contains("/responses") {
         return;
     }
 
-    let parent_messages = request
+    let input = request
         .get("input")
         .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|item| {
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let parent_messages = input
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
             item.get("type").and_then(serde_json::Value::as_str) == Some("agent_message")
                 && codex_agent_message_is_child_to_parent(item)
         })
@@ -3392,25 +3425,87 @@ fn emit_codex_implicit_collaboration_result(
     }
 
     let session_key = codex_request_session_key(request);
-    let consumed = consumed_messages
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&session_key)
-        .cloned()
-        .unwrap_or_default();
+    let newly_completed_tool_ids =
+        newly_completed_tool_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+    let mut consumed_guard =
+        consumed_messages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let consumed = consumed_guard.entry(session_key.clone()).or_default();
+
+    // Codex V2 puts a mailbox delivery immediately after an explicit
+    // collaboration result. Account for that delivery together with the newly
+    // observed result; otherwise its cumulative copy can later make an
+    // unrelated implicit lifecycle result look ambiguous. Require exactly one
+    // call and output for the ID: duplicate IDs are malformed and must not
+    // consume multiple deliveries. A complete call/output pair remains usable
+    // when response-stream processing has not registered the expected event yet.
+    for call_id in newly_completed_tool_ids {
+        let matching_outputs = input
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                item.get("type").and_then(serde_json::Value::as_str) == Some("function_call_output")
+                    && item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(call_id)
+            })
+            .collect::<Vec<_>>();
+        if matching_outputs.len() != 1 {
+            continue;
+        }
+        let (output_index, _) = matching_outputs[0];
+        let matching_calls = input
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                item.get("type").and_then(serde_json::Value::as_str) == Some("function_call")
+                    && item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(call_id)
+            })
+            .collect::<Vec<_>>();
+        if matching_calls.len() != 1 || matching_calls[0].0 >= output_index {
+            continue;
+        }
+        let call_name = matching_calls[0].1.get("name").and_then(serde_json::Value::as_str);
+        if !matches!(call_name, Some("wait_agent" | "interrupt_agent")) {
+            continue;
+        }
+        let known_tool_matches = expected_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(call_id)
+            .and_then(|event| event.tool_name_str().ok())
+            .is_none_or(|expected_name| Some(expected_name) == call_name);
+        if !known_tool_matches {
+            continue;
+        }
+        let Some(delivery) = input.get(output_index + 1).filter(|item| {
+            item.get("type").and_then(serde_json::Value::as_str) == Some("agent_message")
+                && codex_agent_message_is_child_to_parent(item)
+        }) else {
+            continue;
+        };
+        consumed.insert(codex_collaboration_message_identity(
+            output_index + 1,
+            delivery,
+        ));
+    }
+
     let unconsumed_messages = parent_messages
         .into_iter()
-        .filter(|message| {
-            let identity =
-                serde_json::to_string(message).unwrap_or_else(|_| format!("{message:#?}"));
-            !consumed.contains(&identity)
+        .filter(|(index, message)| {
+            !consumed.contains(&codex_collaboration_message_identity(*index, message))
         })
         .collect::<Vec<_>>();
     if unconsumed_messages.len() != 1 {
         return;
     }
 
-    let message = unconsumed_messages[0];
+    let (message_index, message) = unconsumed_messages[0];
     let has_final_answer = json_value_contains_text(message, "Message Type: FINAL_ANSWER");
     let emitted = if has_final_answer {
         let pending_waits = pending_expected_tools(expected_tools, completed_tools, "wait_agent");
@@ -3430,31 +3525,38 @@ fn emit_codex_implicit_collaboration_result(
             && emit_implicit_tool_result(tx, completed_tools, pending_interrupts[0].clone())
     };
     if emitted {
-        let identity = serde_json::to_string(message).unwrap_or_else(|_| format!("{message:#?}"));
-        consumed_messages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(session_key)
-            .or_default()
-            .insert(identity);
+        consumed.insert(codex_collaboration_message_identity(message_index, message));
     }
+}
+
+/// Identify one mailbox delivery within a cumulative Responses API history.
+///
+/// Content alone is insufficient because two distinct deliveries may be byte
+/// identical. Codex appends to `input` between turns, so the item index is the
+/// stable occurrence discriminator when that cumulative prefix is replayed.
+fn codex_collaboration_message_identity(index: usize, message: &serde_json::Value) -> String {
+    let serialized = serde_json::to_string(message).unwrap_or_else(|_| format!("{message:#?}"));
+    format!("{index}:{serialized}")
 }
 
 fn codex_request_session_key(request: &serde_json::Value) -> String {
     request
-        .get("prompt_cache_key")
+        .get("client_metadata")
+        .and_then(|metadata| metadata.get("thread_id"))
         .and_then(serde_json::Value::as_str)
+        .filter(|thread_id| !thread_id.is_empty())
         .or_else(|| {
             request
                 .get("client_metadata")
                 .and_then(|metadata| metadata.get("session_id"))
                 .and_then(serde_json::Value::as_str)
+                .filter(|session_id| !session_id.is_empty())
         })
         .or_else(|| {
             request
-                .get("client_metadata")
-                .and_then(|metadata| metadata.get("thread_id"))
+                .get("prompt_cache_key")
                 .and_then(serde_json::Value::as_str)
+                .filter(|prompt_cache_key| !prompt_cache_key.is_empty())
         })
         .unwrap_or("legacy-unscoped")
         .to_string()
@@ -3538,10 +3640,11 @@ fn emit_implicit_tool_result(
     is_new_result
 }
 
-fn emit_mitm_events(
+fn emit_mitm_events_with_state(
     tx: &broadcast::Sender<ExpectedEventRequest>,
     expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
     completed_tools: &Arc<Mutex<HashSet<String>>>,
+    consumed_codex_collaboration_messages: &Arc<Mutex<HashMap<String, HashSet<String>>>>,
     capture: &MitmCapture,
     request_body: &[u8],
     response_body: &[u8],
@@ -3585,6 +3688,23 @@ fn emit_mitm_events(
         }
     }
 
+    // Request processing runs before the upstream response is available. A
+    // mailbox delivery can therefore arrive in the request that causes the
+    // scenario to declare its matching wait/interrupt tool. Re-evaluate the
+    // cumulative request after response-side registration so that implicit
+    // evidence does not require a later model turn to be replayed.
+    if let Some(request) = request_json.as_ref() {
+        emit_codex_implicit_collaboration_result_with_explicit_results(
+            tx,
+            expected_tools,
+            completed_tools,
+            consumed_codex_collaboration_messages,
+            &capture.path,
+            request,
+            &[],
+        );
+    }
+
     if should_emit_llm_api_call(capture, request_body) {
         let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
             capture,
@@ -3592,6 +3712,27 @@ fn emit_mitm_events(
             response_body,
         )));
     }
+}
+
+#[cfg(test)]
+fn emit_mitm_events(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: &Arc<Mutex<HashSet<String>>>,
+    capture: &MitmCapture,
+    request_body: &[u8],
+    response_body: &[u8],
+) {
+    let consumed_messages = Arc::new(Mutex::new(HashMap::new()));
+    emit_mitm_events_with_state(
+        tx,
+        expected_tools,
+        completed_tools,
+        &consumed_messages,
+        capture,
+        request_body,
+        response_body,
+    );
 }
 
 fn is_grok_responses_session_title_request(request: &serde_json::Value, path: &str) -> bool {
@@ -4670,6 +4811,325 @@ mod tests {
     }
 
     #[test]
+    fn codex_explicit_wait_delivery_does_not_mask_later_implicit_interrupt_result() {
+        let mut log = TestLog::new(
+            "codex_explicit_wait_delivery_does_not_mask_later_implicit_interrupt_result",
+        );
+        let (tx, mut rx) = broadcast::channel(8);
+        let wait = collaboration_event("wait_agent", "codex-wait-tests", 1);
+        let expected_tools = Arc::new(Mutex::new(HashMap::from([(
+            "codex-wait-tests".to_string(),
+            wait.clone(),
+        )])));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let consumed_messages = Arc::new(Mutex::new(HashMap::new()));
+        let wait_delivery = serde_json::json!({
+            "type": "agent_message",
+            "author": "/root/validation_tests",
+            "recipient": "/root",
+            "content": [{
+                "type": "input_text",
+                "text": "Message Type: MESSAGE\nValidation tests passed."
+            }]
+        });
+        let mut input = vec![
+            serde_json::json!({
+                "type": "function_call",
+                "name": "wait_agent",
+                "call_id": "codex-wait-tests",
+                "arguments": "{\"timeout_ms\":30000}"
+            }),
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "codex-wait-tests",
+                "output": "{\"message\":\"Wait completed.\",\"timed_out\":false}"
+            }),
+            wait_delivery,
+        ];
+        let wait_request = serde_json::json!({
+            "prompt_cache_key": "parent-session",
+            "input": input,
+        });
+
+        emit_mitm_request_events_with_state(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            "/v1/responses",
+            &serde_json::to_vec(&wait_request).expect("serialize explicit wait request"),
+        );
+        let wait_events = drain_notifications(&mut rx);
+
+        input = wait_request["input"].as_array().expect("wait request input").clone();
+        input.push(serde_json::json!({
+            "type": "agent_message",
+            "author": "/root/validation_tests",
+            "recipient": "/root",
+            "content": [{
+                "type": "input_text",
+                "text": "Message Type: FINAL_ANSWER\nValidation completed."
+            }]
+        }));
+        let post_interrupt_request = serde_json::json!({
+            "prompt_cache_key": "parent-session",
+            "input": input,
+        });
+        emit_mitm_request_events_with_state(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            "/v1/responses",
+            &serde_json::to_vec(&post_interrupt_request).expect("serialize post-interrupt request"),
+        );
+        let pre_response_events = drain_notifications(&mut rx);
+
+        let mut capture = test_capture();
+        capture.origin_host = "api.openai.com".to_string();
+        capture.upstream_url = "https://api.openai.com/v1/responses".to_string();
+        capture.path = "/v1/responses".to_string();
+        let interrupt_response = serde_json::json!({
+            "model": "gpt-4o",
+            "output": [{
+                "type": "function_call",
+                "name": "interrupt_agent",
+                "call_id": "codex-interrupt-cleanup",
+                "arguments": "{\"target\":\"/root/cleanup_probe\"}"
+            }]
+        });
+        emit_mitm_events_with_state(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            &capture,
+            &serde_json::to_vec(&post_interrupt_request)
+                .expect("serialize request that declares interrupt response"),
+            &serde_json::to_vec(&interrupt_response).expect("serialize interrupt response"),
+        );
+        let response_events = drain_notifications(&mut rx);
+
+        emit_mitm_request_events_with_state(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            "/v1/responses",
+            &serde_json::to_vec(&post_interrupt_request)
+                .expect("serialize replayed cumulative request"),
+        );
+        let replay_events = drain_notifications(&mut rx);
+
+        log.record("explicit wait request", &wait_request);
+        log.record("notifications after explicit wait", &wait_events);
+        log.record("post-interrupt cumulative request", &post_interrupt_request);
+        log.record(
+            "notifications before interrupt response",
+            &pre_response_events,
+        );
+        log.record("interrupt response", &interrupt_response);
+        log.record("notifications after interrupt response", &response_events);
+        log.record("notifications after cumulative replay", &replay_events);
+        log.record("completed tools", &completed_tools);
+        log.record("consumed messages", &consumed_messages);
+
+        assert_eq!(
+            wait_events,
+            vec![ExpectedEventRequest::ToolResult(wait)],
+            "the explicit wait result must be recorded exactly once; log={}",
+            log.path.display()
+        );
+        assert!(
+            pre_response_events.is_empty(),
+            "the implicit completion must wait until interrupt_agent is registered from the response; log={}",
+            log.path.display()
+        );
+        assert!(
+            matches!(
+                response_events.as_slice(),
+                [
+                    ExpectedEventRequest::Event(expected),
+                    ExpectedEventRequest::ToolResult(completed),
+                    ExpectedEventRequest::LlmApiCall(_),
+                ] if expected.tool_name_str().ok() == Some("interrupt_agent")
+                    && expected.tool_use_id_str().ok() == Some("codex-interrupt-cleanup")
+                    && completed == expected
+            ),
+            "response-side registration must immediately consume the later implicit interrupt result; events={response_events:?}; log={}",
+            log.path.display()
+        );
+        assert!(
+            replay_events.is_empty(),
+            "cumulative explicit and implicit evidence must each be consumed exactly once; log={}",
+            log.path.display()
+        );
+        let consumed = consumed_messages.lock().expect("consumed messages lock");
+        let parent_consumed = consumed.get("parent-session").expect("parent session state");
+        assert_eq!(
+            parent_consumed.len(),
+            2,
+            "the explicit wait delivery and implicit final answer must both be consumed; state={parent_consumed:?}; log={}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn codex_duplicate_explicit_result_id_does_not_consume_mailbox_deliveries() {
+        let mut log =
+            TestLog::new("codex_duplicate_explicit_result_id_does_not_consume_mailbox_deliveries");
+        let (tx, mut rx) = broadcast::channel(8);
+        let wait = collaboration_event("wait_agent", "codex-wait-duplicate", 1);
+        let interrupt = collaboration_event("interrupt_agent", "codex-interrupt-pending", 2);
+        let expected_tools = Arc::new(Mutex::new(HashMap::from([
+            ("codex-wait-duplicate".to_string(), wait.clone()),
+            ("codex-interrupt-pending".to_string(), interrupt),
+        ])));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let consumed_messages = Arc::new(Mutex::new(HashMap::new()));
+        let request = serde_json::json!({
+            "prompt_cache_key": "duplicate-session",
+            "input": [
+                {
+                    "type": "function_call",
+                    "name": "wait_agent",
+                    "call_id": "codex-wait-duplicate",
+                    "arguments": "{\"timeout_ms\":30000}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "codex-wait-duplicate",
+                    "output": "{\"message\":\"Wait completed.\",\"timed_out\":false}"
+                },
+                {
+                    "type": "agent_message",
+                    "author": "/root/validation_tests",
+                    "recipient": "/root",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Message Type: MESSAGE\nFirst delivery."
+                    }]
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "codex-wait-duplicate",
+                    "output": "{\"message\":\"Wait completed twice.\",\"timed_out\":false}"
+                },
+                {
+                    "type": "agent_message",
+                    "author": "/root/validation_tests",
+                    "recipient": "/root",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Message Type: MESSAGE\nSecond delivery."
+                    }]
+                }
+            ]
+        });
+
+        emit_mitm_request_events_with_state(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            "/v1/responses",
+            &serde_json::to_vec(&request).expect("serialize duplicate-id request"),
+        );
+        let events = drain_notifications(&mut rx);
+        log.record("duplicate-id request", &request);
+        log.record("notifications", &events);
+        log.record("completed tools", &completed_tools);
+        log.record("consumed messages", &consumed_messages);
+
+        assert_eq!(
+            events,
+            vec![ExpectedEventRequest::ToolResult(wait)],
+            "the explicit wait may complete once, but duplicate outputs must not claim either delivery; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            completed_tools
+                .lock()
+                .expect("completed tools lock")
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from(["codex-wait-duplicate".to_string()]),
+            "ambiguous deliveries must not complete the pending interrupt; log={}",
+            log.path.display()
+        );
+        assert!(
+            consumed_messages
+                .lock()
+                .expect("consumed messages lock")
+                .get("duplicate-session")
+                .is_none_or(HashSet::is_empty),
+            "duplicate result IDs must not consume adjacent mailbox deliveries; log={}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn codex_unknown_result_id_does_not_claim_adjacent_mailbox_delivery() {
+        let mut log =
+            TestLog::new("codex_unknown_result_id_does_not_claim_adjacent_mailbox_delivery");
+        let (tx, mut rx) = broadcast::channel(8);
+        let interrupt = collaboration_event("interrupt_agent", "codex-interrupt-known", 1);
+        let expected_tools = Arc::new(Mutex::new(HashMap::from([(
+            "codex-interrupt-known".to_string(),
+            interrupt.clone(),
+        )])));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let consumed_messages = Arc::new(Mutex::new(HashMap::new()));
+        let request = serde_json::json!({
+            "prompt_cache_key": "unknown-result-session",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": "unknown-result",
+                    "output": "not associated with a declared collaboration call"
+                },
+                {
+                    "type": "agent_message",
+                    "author": "/root/cleanup_probe",
+                    "recipient": "/root",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Message Type: MESSAGE\nInterrupt acknowledged."
+                    }]
+                }
+            ]
+        });
+
+        emit_mitm_request_events_with_state(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            "/v1/responses",
+            &serde_json::to_vec(&request).expect("serialize unknown-result request"),
+        );
+        let events = drain_notifications(&mut rx);
+        log.record("unknown-result request", &request);
+        log.record("notifications", &events);
+        log.record("completed tools", &completed_tools);
+        log.record("consumed messages", &consumed_messages);
+
+        assert_eq!(
+            events,
+            vec![ExpectedEventRequest::ToolResult(interrupt)],
+            "an orphan unknown result must not mask valid implicit interrupt evidence; log={}",
+            log.path.display()
+        );
+        let completed = completed_tools.lock().expect("completed tools lock");
+        assert!(
+            completed.contains("unknown-result") && completed.contains("codex-interrupt-known"),
+            "the unknown result must remain available for a response-registration race without claiming the mailbox delivery; state={completed:?}; log={}",
+            log.path.display()
+        );
+    }
+
+    #[test]
     fn codex_child_completion_refuses_ambiguous_pending_waits() {
         let mut log = TestLog::new("codex_child_completion_refuses_ambiguous_pending_waits");
         let (tx, mut rx) = broadcast::channel(8);
@@ -4807,6 +5267,169 @@ mod tests {
             second_events,
             vec![ExpectedEventRequest::ToolResult(second_wait)],
             "one newly appended child message must complete the second unique wait"
+        );
+    }
+
+    #[test]
+    fn codex_child_completion_distinguishes_identical_cumulative_deliveries() {
+        let mut log =
+            TestLog::new("codex_child_completion_distinguishes_identical_cumulative_deliveries");
+        let (tx, mut rx) = broadcast::channel(8);
+        let first_wait = collaboration_event("wait_agent", "codex-wait-first", 1);
+        let second_wait = collaboration_event("wait_agent", "codex-wait-second", 2);
+        let expected_tools = Arc::new(Mutex::new(HashMap::from([(
+            "codex-wait-first".to_string(),
+            first_wait.clone(),
+        )])));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let consumed_messages = Arc::new(Mutex::new(HashMap::new()));
+        let message = serde_json::json!({
+            "type": "agent_message",
+            "author": "/root/validation_tests",
+            "recipient": "/root",
+            "content": [{
+                "type": "input_text",
+                "text": "Message Type: FINAL_ANSWER\nValidation completed."
+            }]
+        });
+        let first_request = serde_json::json!({
+            "prompt_cache_key": "parent-session",
+            "input": [message.clone()],
+        });
+
+        emit_codex_implicit_collaboration_result(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            "/v1/responses",
+            &first_request,
+        );
+        let first_events = drain_notifications(&mut rx);
+
+        expected_tools
+            .lock()
+            .expect("expected tools lock")
+            .insert("codex-wait-second".to_string(), second_wait.clone());
+        let cumulative_request = serde_json::json!({
+            "prompt_cache_key": "parent-session",
+            "input": [message.clone(), message],
+        });
+        emit_codex_implicit_collaboration_result(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            "/v1/responses",
+            &cumulative_request,
+        );
+        let second_events = drain_notifications(&mut rx);
+
+        log.record("first request", &first_request);
+        log.record("first notifications", &first_events);
+        log.record("cumulative request", &cumulative_request);
+        log.record("second notifications", &second_events);
+        log.record("completed tools", &completed_tools);
+        log.record("consumed messages", &consumed_messages);
+
+        assert_eq!(
+            first_events,
+            vec![ExpectedEventRequest::ToolResult(first_wait)],
+            "the first delivery must complete the first wait; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            second_events,
+            vec![ExpectedEventRequest::ToolResult(second_wait)],
+            "an identical later delivery must remain distinguishable from cumulative history; log={}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn codex_child_completion_scopes_shared_prompt_cache_by_thread_id() {
+        let mut log =
+            TestLog::new("codex_child_completion_scopes_shared_prompt_cache_by_thread_id");
+        let (tx, mut rx) = broadcast::channel(8);
+        let first_wait = collaboration_event("wait_agent", "codex-wait-first-thread", 1);
+        let second_wait = collaboration_event("wait_agent", "codex-wait-second-thread", 2);
+        let expected_tools = Arc::new(Mutex::new(HashMap::from([(
+            "codex-wait-first-thread".to_string(),
+            first_wait.clone(),
+        )])));
+        let completed_tools = Arc::new(Mutex::new(HashSet::new()));
+        let consumed_messages = Arc::new(Mutex::new(HashMap::new()));
+        let message = serde_json::json!({
+            "type": "agent_message",
+            "author": "/root/validation_tests",
+            "recipient": "/root",
+            "content": [{
+                "type": "input_text",
+                "text": "Message Type: FINAL_ANSWER\nValidation completed."
+            }]
+        });
+        let first_request = serde_json::json!({
+            "client_metadata": {"thread_id": "codex-parent-thread-one"},
+            "prompt_cache_key": "shared-codex-prompt-cache",
+            "input": [message.clone()],
+        });
+        emit_codex_implicit_collaboration_result(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            "/v1/responses",
+            &first_request,
+        );
+        let first_events = drain_notifications(&mut rx);
+
+        expected_tools
+            .lock()
+            .expect("expected tools lock")
+            .insert("codex-wait-second-thread".to_string(), second_wait.clone());
+        let second_request = serde_json::json!({
+            "client_metadata": {"thread_id": "codex-parent-thread-two"},
+            "prompt_cache_key": "shared-codex-prompt-cache",
+            "input": [message],
+        });
+        emit_codex_implicit_collaboration_result(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &consumed_messages,
+            "/v1/responses",
+            &second_request,
+        );
+        let second_events = drain_notifications(&mut rx);
+
+        log.record("first request", &first_request);
+        log.record("first notifications", &first_events);
+        log.record("second request", &second_request);
+        log.record("second notifications", &second_events);
+        log.record("completed tools", &completed_tools);
+        log.record("consumed messages", &consumed_messages);
+
+        assert_eq!(
+            first_events,
+            vec![ExpectedEventRequest::ToolResult(first_wait)],
+            "the first thread must consume its own delivery; log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            second_events,
+            vec![ExpectedEventRequest::ToolResult(second_wait)],
+            "a shared prompt-cache key must not hide an identical delivery from another Codex thread; log={}",
+            log.path.display()
+        );
+        let consumed = consumed_messages.lock().expect("consumed messages lock");
+        assert_eq!(
+            consumed.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from([
+                "codex-parent-thread-one".to_string(),
+                "codex-parent-thread-two".to_string(),
+            ]),
+            "mailbox consumption must be keyed by stable Codex thread identity; log={}",
+            log.path.display()
         );
     }
 

@@ -397,6 +397,11 @@ impl ToolProfiles {
                 name: "request_user_input".to_string(),
                 args: scenario_args.clone(),
             }),
+            "send_message" => Some(super::ToolCall {
+                id,
+                name: "send_message".to_string(),
+                args: scenario_args.clone(),
+            }),
             "wait_agent" => Some(super::ToolCall {
                 id,
                 name: "wait_agent".to_string(),
@@ -3473,12 +3478,7 @@ impl DeclaredTools {
         let mut nested_tools = HashMap::new();
         if let Some(tools) = super::declared_tool_definitions(payload) {
             for entry in tools {
-                Self::collect_tool_entry(
-                    entry,
-                    &mut names,
-                    &mut argument_names,
-                    &mut nested_tools,
-                );
+                Self::collect_tool_entry(entry, &mut names, &mut argument_names, &mut nested_tools);
             }
         }
         Self {
@@ -3894,10 +3894,7 @@ impl ToolProfiles {
     /// `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`: both
     /// shapes stay supported, and which one is emitted is decided purely by
     /// what the connected build declared.
-    fn redirect_call_to_nested_host(
-        call: &mut super::ToolCall,
-        declared: &DeclaredTools,
-    ) -> bool {
+    fn redirect_call_to_nested_host(call: &mut super::ToolCall, declared: &DeclaredTools) -> bool {
         if declared.is_empty() {
             return false;
         }
@@ -3929,9 +3926,10 @@ impl ToolProfiles {
         // tool's schema the JavaScript call has to satisfy: the static Codex
         // profile emits `shell_command`'s `command`, while the nested
         // `exec_command` declares `cmd`.
-        if let (Some(from_key), Some(to_key)) =
-            (Self::shell_command_arg_key(&call.name), Self::shell_command_arg_key(&nested))
-        {
+        if let (Some(from_key), Some(to_key)) = (
+            Self::shell_command_arg_key(&call.name),
+            Self::shell_command_arg_key(&nested),
+        ) {
             if from_key != to_key {
                 if let Some(value) = call.args.remove(from_key) {
                     call.args.insert(to_key.to_string(), value);
@@ -4442,6 +4440,110 @@ mod tests {
                 .contains("interrupt_agent"),
             "Codex valid-tools profile must include interrupt_agent"
         );
+    }
+
+    #[test]
+    fn codex_send_message_maps_for_declared_v2_collaboration_namespace() {
+        use std::io::Write as _;
+
+        struct FailureLog(std::path::PathBuf);
+
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size = std::fs::metadata(&self.0).map(|entry| entry.len()).unwrap_or(0);
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(stderr, "test log: {} ({} bytes)", self.0.display(), size);
+                }
+            }
+        }
+
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let log_dir = workspace.join("target/test-logs/llm-api-proxy");
+        std::fs::create_dir_all(&log_dir).expect("create send_message regression log directory");
+        let log_path = log_dir.join(format!(
+            "codex-send-message-v2-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let failure_log = FailureLog(log_path.clone());
+
+        let profiles = ToolProfiles::new();
+        let args = HashMap::from([
+            ("target".to_string(), string_arg("/root")),
+            (
+                "message".to_string(),
+                string_arg("Validation tests complete: 3 passed."),
+            ),
+        ]);
+        let declared = DeclaredTools::from_request_payload(&serde_json::json!({
+            "type": "response.create",
+            "generate": false,
+            "input": [{
+                "type": "additional_tools",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "collaboration",
+                    "tools": [{
+                        "type": "function",
+                        "name": "send_message",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "target": { "type": "string" },
+                                "message": { "type": "string" }
+                            },
+                            "required": ["target", "message"],
+                            "additionalProperties": false
+                        }
+                    }]
+                }]
+            }]
+        }));
+        let call = profiles.map_tool_call_for_declared(
+            AgentSoftware::Codex,
+            "send_message",
+            &args,
+            Some("codex-sub-notify-parent"),
+            &declared,
+        );
+        std::fs::write(
+            &log_path,
+            format!("declared={declared:#?}\ncall={call:#?}\nexpected_args={args:#?}\n"),
+        )
+        .expect("write send_message regression log");
+
+        assert!(
+            declared.contains("send_message"),
+            "the Codex V2 collaboration namespace must declare send_message as a callable tool; log={}",
+            log_path.display()
+        );
+        let call = call.unwrap_or_else(|| {
+            panic!(
+                "Codex V2 send_message must not be dropped by the scenario mapper; log={}",
+                log_path.display()
+            )
+        });
+        assert_eq!(
+            call.id,
+            "codex-sub-notify-parent",
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(call.name, "send_message", "log={}", log_path.display());
+        assert_eq!(call.args, args, "log={}", log_path.display());
+        assert!(
+            profiles
+                .valid_tools_for_agent_type(AgentSoftware::Codex)
+                .contains("send_message"),
+            "Codex valid-tools profile must include send_message; log={}",
+            log_path.display()
+        );
+
+        drop(failure_log);
     }
 
     #[test]
@@ -5968,8 +6070,7 @@ mod tests {
             !nested.freeform,
             "exec_command takes an object, not a raw string"
         );
-        let mut arguments: Vec<&str> =
-            nested.argument_names.iter().map(String::as_str).collect();
+        let mut arguments: Vec<&str> = nested.argument_names.iter().map(String::as_str).collect();
         arguments.sort_unstable();
         assert_eq!(arguments, ["cmd", "login", "workdir", "yield_time_ms"]);
 
