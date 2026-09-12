@@ -183,9 +183,15 @@ export interface ApiClient {
   /**
    * Lists all drafts.
    *
+   * @param params - Optional tenant/project scope, mirroring {@link listSessions}.
+   *   Omitting it reads the default tenant, which silently returns another
+   *   scope's drafts when the caller is operating inside one.
    * @returns Effect that yields object with items array of drafts
    */
-  readonly listDrafts: () => Effect.Effect<{ items: DraftTask[] }, Error>;
+  readonly listDrafts: (params?: {
+    tenantId?: string;
+    projectId?: string;
+  }) => Effect.Effect<{ items: DraftTask[] }, Error>;
 
   /**
    * Gets executor summary for dashboard badge.
@@ -541,9 +547,9 @@ export function createApiClientService(client: RestApiClient) {
         catch: error => error as Error,
       }),
 
-    listDrafts: () =>
+    listDrafts: (params?: { tenantId?: string; projectId?: string }) =>
       Effect.tryPromise({
-        try: () => client.listDrafts(),
+        try: () => client.listDrafts(params),
         catch: error => error as Error,
       }),
 

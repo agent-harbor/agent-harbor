@@ -681,6 +681,12 @@ pub async fn mock_expectation_middleware(
         return mock_response_into_axum(response);
     }
 
+    if method == Method::GET && uri.path() == "/api/v1/drafts" {
+        if let Some(response) = mock_drafts_response(&state, &tenant_candidates) {
+            return response;
+        }
+    }
+
     // Publish the caller's *requested* scope for the rest of this request so the
     // mock session store can attribute writes to the E2E context that made them.
     // The URL wins when present; otherwise fall back to the body, which is the
@@ -690,6 +696,104 @@ pub async fn mock_expectation_middleware(
 
     let request = Request::from_parts(parts, Body::from(body_bytes));
     MOCK_REQUEST_SCOPE.scope(requested_scope, next.run(request)).await
+}
+
+/// Serve `GET /api/v1/drafts` from per-test seeded mock state.
+///
+/// Sessions do not need this: `AppState::session_store` is an
+/// `Arc<dyn SessionStore>` that the mock server swaps for
+/// [`crate::mock_control_store::MockControlSessionStore`]. Drafts have no such
+/// seam — `handlers::drafts::list_drafts` builds a concrete
+/// `DraftStore::for_database` — so drafts seeded per-test via `__mock__/state`
+/// were never reachable through the REST surface at all. The dashboard got
+/// `{"items":[]}` back and fell through to the WebUI's own
+/// `createFallbackDraft()`, which meant every dashboard draft spec silently
+/// exercised the fallback draft instead of the fixture it had just seeded.
+///
+/// Short-circuiting here keeps the fix inside the mock surface instead of
+/// introducing a `DraftStore` trait seam in production code (that seam may
+/// still be worth having on its own merits, but it is far more than a
+/// test-isolation fix warrants).
+///
+/// Falls through when the resolved tenant seeded nothing, so specs that create
+/// drafts through `POST /api/v1/drafts` keep exercising the real database path.
+fn mock_drafts_response(
+    state: &MockControlState,
+    tenant_candidates: &[TenantKey],
+) -> Option<AxumResponse> {
+    for key in tenant_candidates {
+        let seeded = {
+            let Some(tenant) = state.get_tenant(key) else {
+                continue;
+            };
+            // Clone out and drop the DashMap guard before doing any further work.
+            tenant.get_drafts()
+        };
+        if seeded.is_empty() {
+            continue;
+        }
+
+        let mut items = Vec::with_capacity(seeded.len());
+        for draft in seeded {
+            match draft_task_from_mock(draft) {
+                Ok(item) => items.push(item),
+                Err(err) => {
+                    // A malformed fixture must be loud: silently serving a short
+                    // list would surface as a baffling assertion failure in the
+                    // spec that seeded it.
+                    return Some(
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("seeded mock draft could not be projected: {err}"),
+                        )
+                            .into_response(),
+                    );
+                }
+            }
+        }
+
+        items.sort_by(|left, right| left.id.cmp(&right.id));
+        return Some(Json(crate::handlers::drafts::DraftsListResponse { items }).into_response());
+    }
+
+    None
+}
+
+/// Project a mock-control draft fixture onto the REST `DraftTask` contract.
+///
+/// `__mock__/state` accepts `ah_domain_types::DraftTask` (the flat
+/// `repository`/`branch` record shape the E2E helper sends), while the REST
+/// contract exposes the nested `repo: { mode, url, branch }` form. Reuses
+/// `handlers::drafts::legacy_draft` so the mapping — in particular that an
+/// empty `repository` means `repo.mode = "none"` — cannot drift from the
+/// database path.
+fn draft_task_from_mock(mock: DraftTask) -> Result<ah_rest_api_contract::DraftTask, String> {
+    let record = ah_local_db::DraftRecord {
+        id: mock.id,
+        description: mock.description,
+        repository: mock.repository,
+        branch: if mock.branch.is_empty() {
+            None
+        } else {
+            Some(mock.branch)
+        },
+        // `legacy_draft` takes the agents directly, so the encoded `models`
+        // column it would otherwise decode is unused here.
+        models: String::new(),
+        created_at: mock.created_at.clone(),
+        updated_at: mock.created_at,
+        repository_id: mock.repository_id,
+    };
+
+    let draft = crate::handlers::drafts::legacy_draft(&record, mock.selected_agents)
+        .map_err(|err| format!("{err:?}"))?;
+
+    Ok(ah_rest_api_contract::DraftTask {
+        draft,
+        id: record.id,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+    })
 }
 
 fn match_mock_expectation(

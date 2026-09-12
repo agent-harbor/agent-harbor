@@ -42,7 +42,14 @@ fn draft_now() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
-fn legacy_draft(
+/// Project a legacy flat draft record (`repository` + `branch` columns) onto the
+/// current [`DraftCreate`] contract shape (`repo: { mode, url, branch }`).
+///
+/// `pub(crate)` so the mock-control surface can reuse it when serving
+/// `GET /api/v1/drafts` from per-test seeded state — see
+/// `crate::mock_control::mock_drafts_response`. Kept shared rather than copied
+/// so the two paths cannot drift on how `repository` maps to `repo.mode`.
+pub(crate) fn legacy_draft(
     record: &DraftRecord,
     agents: Vec<ah_domain_types::AgentChoice>,
 ) -> ServerResult<DraftCreate> {

@@ -314,32 +314,46 @@ export const getAgents = cache(async (): Promise<Array<{ type: string; version: 
 }, 'agents');
 
 /**
- * Fetch drafts from the API server during SSR
+ * Fetch drafts from the API server during SSR.
+ *
+ * Takes the same optional tenant/project scope as {@link getSessions}. Without
+ * it the request resolves to the mock server's default tenant, so a Playwright
+ * spec that seeded drafts under its own `org_id` via `__mock__/state` got an
+ * empty list back and the dashboard fell through to `createFallbackDraft()` —
+ * meaning dashboard draft specs exercised the fallback draft rather than their
+ * own fixture.
  */
-export const getDrafts = cache(async (): Promise<DraftTask[]> => {
-  'use server';
+export const getDrafts = cache(
+  async (params?: { tenantId?: string; projectId?: string }): Promise<DraftTask[]> => {
+    'use server';
 
-  try {
-    const url = `${API_BASE_URL}/api/v1/drafts`;
+    try {
+      const queryParams = new URLSearchParams();
+      if (params?.tenantId) queryParams.append('org_id', params.tenantId);
+      if (params?.projectId) queryParams.append('project_id', params.projectId);
+      const query = queryParams.toString();
+      const url = `${API_BASE_URL}/api/v1/drafts${query ? `?${query}` : ''}`;
 
-    logger.log(`[SSR] Fetching drafts from: ${url}`);
+      logger.log(`[SSR] Fetching drafts from: ${url}`);
 
-    const response = await fetch(url, {
-      headers: {
-        Accept: 'application/json',
-      },
-    });
+      const response = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+        },
+      });
 
-    if (!response.ok) {
-      console.error(`[SSR] Failed to fetch drafts: ${response.status} ${response.statusText}`);
+      if (!response.ok) {
+        console.error(`[SSR] Failed to fetch drafts: ${response.status} ${response.statusText}`);
+        return [];
+      }
+
+      const data = await response.json();
+      logger.log(`[SSR] Fetched ${data.items?.length || 0} drafts`);
+      return data.items || [];
+    } catch (error) {
+      console.error('[SSR] Error fetching drafts:', error);
       return [];
     }
-
-    const data = await response.json();
-    logger.log(`[SSR] Fetched ${data.items?.length || 0} drafts`);
-    return data.items || [];
-  } catch (error) {
-    console.error('[SSR] Error fetching drafts:', error);
-    return [];
-  }
-}, 'drafts');
+  },
+  'drafts',
+);

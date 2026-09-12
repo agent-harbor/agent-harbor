@@ -92,7 +92,14 @@ export default function Dashboard() {
 
   const draftsData = createAsync(async () => {
     logger.log('[Dashboard CSR] Fetching drafts from API...');
-    const result = await apiClient.listDrafts();
+    // Scope the read like `sessionsData` above: an unscoped list returns the
+    // default tenant's drafts rather than the caller's.
+    const params: Parameters<typeof apiClient.listDrafts>[0] = {};
+    const currentTenantId = tenantId();
+    const currentProjectId = projectId();
+    if (currentTenantId) params.tenantId = currentTenantId;
+    if (currentProjectId) params.projectId = currentProjectId;
+    const result = await apiClient.listDrafts(params);
     logger.log(`[Dashboard CSR] Fetched ${result.items.length} drafts`);
     return result.items;
   });
