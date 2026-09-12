@@ -49,6 +49,33 @@ const PRODUCTION_LAYER4_BUDGET_TEST: &str =
     "vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget";
 const PRODUCTION_LAYER4_BUDGET_SELECTOR: &str = "package(=ah-cli) & binary(=ah_cli) & test(=vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget)";
 const PRODUCTION_LAYER2_BUDGET_SELECTOR: &str = "package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)";
+/// Slowest recorded wall time of the production Layer-4 evaluation, rounded UP
+/// to whole seconds from the 1105.76s observation documented beside the override
+/// in `.config/nextest.toml` (`cargo test -- --exact` outside nextest on a
+/// loaded macOS/aarch64 host, 1-minute load average 8.99 falling to 5.95).
+/// Rounding up keeps the derived floor from ever being laxer than the
+/// observation it came from.
+const PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS: u64 = 1_106;
+/// The literal the seconds figure above was transcribed from. It is asserted
+/// against the raw text of `.config/nextest.toml` so a re-measurement cannot
+/// update the documented figure and silently leave this file's copy behind --
+/// the config and this guard drifting apart is precisely how the Layer-4 budget
+/// check broke before (see `PRODUCTION_LAYER4_MIN_BUDGET_MARGIN`).
+const PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER: &str = "1105.76s";
+/// Minimum ratio of termination budget to slowest observation, as
+/// (numerator, denominator) so the comparison stays in integer arithmetic.
+///
+/// The three recorded measurements span 4.5x (247.42s / 320.69s / 1105.76s),
+/// because the subject is `nix eval --impure` over the whole flake plus
+/// thousands of `git cat-file` spawns: its wall time tracks how warm the Nix
+/// eval cache and the git object store are, and what else the schedule is
+/// running. A budget that merely matches the slowest observation is a flake
+/// waiting to happen, so require a quarter again on top of it.
+const PRODUCTION_LAYER4_MIN_BUDGET_MARGIN: (u64, u64) = (5, 4);
+/// Bounds on the Layer-4 termination grace period, in seconds. The lower bound
+/// leaves a terminated evaluation time to flush its log; the upper bound keeps
+/// "grace" from becoming a second, undeclared timeout.
+const PRODUCTION_LAYER4_GRACE_PERIOD_BOUNDS_SECS: std::ops::RangeInclusive<u64> = 10..=60;
 const LOOP_MODES_SELECTOR: &str = "package(loop-modes-e2e)";
 const LOOP_MODES_DESIGN_FANOUT_SELECTOR: &str = "package(loop-modes-e2e) & test(/design_fanout/)";
 const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
@@ -1257,15 +1284,116 @@ fn e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout()
         3,
         "the Layer-4 timeout must contain only period, termination count, and grace period; {context}"
     );
-    assert_eq!(
-        nextest_slow_timeout_budget(layer4_timeout),
-        Some((60, 300)),
-        "the measured production evaluation needs five minutes, not an unbounded or image-build-sized window; {context}"
+    // The budget below is checked as a PROPERTY of the recorded measurements
+    // rather than pinned to one magic `(period, budget)` pair, and that is a
+    // deliberate reaction to how this guard broke. `b4f6be4b5` introduced the
+    // override and this assertion together at 60s x 5 = 300s, in sync.
+    // `eb2a0355f` then re-measured the subject and raised the override to
+    // 600s x 3 = 1800s, touching only `.config/nextest.toml` -- so the pinned
+    // pair here started failing against a config that was now the CORRECT one.
+    // A guard that has to be hand-edited whenever the value it guards
+    // legitimately moves will be out of date the first time someone forgets.
+    // Encoding *why* a budget is acceptable means a future re-measurement only
+    // has to update the measurement.
+    let (layer4_period, layer4_budget) = nextest_slow_timeout_budget(layer4_timeout)
+        .unwrap_or_else(|| {
+            panic!(
+                "the Layer-4 timeout must state a parseable `period` and an integer \
+                 `terminate-after`; {context}"
+            )
+        });
+    let (margin_numerator, margin_denominator) = PRODUCTION_LAYER4_MIN_BUDGET_MARGIN;
+    let minimum_layer4_budget =
+        (PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS * margin_numerator).div_ceil(margin_denominator);
+    assert!(
+        layer4_budget >= minimum_layer4_budget,
+        "the Layer-4 termination budget is {layer4_budget}s, but the slowest recorded \
+         production evaluation is {PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS}s and the budget \
+         must clear it by at least {margin_numerator}/{margin_denominator}, i.e. \
+         {minimum_layer4_budget}s. Either raise `slow-timeout` on the Layer-4 override in \
+         `.config/nextest.toml`, or -- if the evaluation genuinely got faster -- re-measure \
+         it, record the new figure WITH its host conditions in that file's comment block, and \
+         update PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS and \
+         PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER here to match; {context}"
     );
+    // Keeping the guard honest about its own input: the seconds constant above
+    // is a transcription of a figure that lives in the config's comment block,
+    // and a transcription with no check is a copy waiting to go stale.
+    let config_text = fs::read_to_string(root.join(".config/nextest.toml")).unwrap_or_else(|err| {
+        panic_with_log(
+            &format!("failed to re-read .config/nextest.toml: {err}"),
+            &log,
+        )
+    });
+    assert!(
+        config_text.contains(PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER),
+        "the slowest Layer-4 measurement this guard derives its floor from \
+         ({PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER}) is no longer recorded in \
+         `.config/nextest.toml`. If the test was re-measured, update \
+         PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS and PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER \
+         to the new slowest observation so the floor tracks it; do not simply delete the \
+         measurement, because the budget has no justification without one; {context}"
+    );
+    // Presence alone is only half a transcription check: it catches the config
+    // moving out from under this file, but not this file's seconds constant
+    // being edited down while the marker stays put -- and down is the direction
+    // that silently loosens the floor. Tie the two together so neither can move
+    // without the other.
+    let marker_secs = PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER
+        .trim_end_matches('s')
+        .parse::<f64>()
+        .unwrap_or_else(|err| {
+            panic_with_log(
+                &format!(
+                    "PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER \
+                     ({PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER:?}) must be a duration literal \
+                     in whole or fractional seconds: {err}"
+                ),
+                &log,
+            )
+        });
     assert_eq!(
-        layer4_timeout.get("grace-period").and_then(toml::Value::as_str),
-        Some("10s"),
-        "the Layer-4 timeout must retain a bounded termination grace period; {context}"
+        PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS,
+        marker_secs.ceil() as u64,
+        "PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS must be \
+         {PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER} rounded UP to whole seconds. Rounding up \
+         is deliberate: it keeps the derived floor from ever being laxer than the measurement \
+         it came from; {context}"
+    );
+    let layer4_terminate_after = layer4_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| {
+            panic!("the Layer-4 timeout must set `terminate-after` to an integer; {context}")
+        });
+    assert!(
+        layer4_terminate_after >= 2,
+        "the Layer-4 timeout terminates after {layer4_terminate_after} period(s) of \
+         {layer4_period}s. nextest emits a SLOW notice once per period and kills the test on \
+         the last one, so a count below 2 kills it without ever marking it slow -- the run log \
+         then cannot distinguish an evaluation that was merely slow from one that was \
+         terminated. See https://nexte.st/docs/configuration/#slow-tests-and-timeouts; {context}"
+    );
+    let layer4_grace = layer4_timeout
+        .get("grace-period")
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| {
+            panic!("the Layer-4 timeout must retain a bounded termination grace period; {context}")
+        });
+    let layer4_grace_secs = parse_timeout_duration(layer4_grace)
+        .unwrap_or_else(|err| {
+            panic_with_log(
+                &format!("the Layer-4 grace period {layer4_grace:?} must parse: {err}"),
+                &log,
+            )
+        })
+        .as_secs();
+    assert!(
+        PRODUCTION_LAYER4_GRACE_PERIOD_BOUNDS_SECS.contains(&layer4_grace_secs),
+        "the Layer-4 grace period is {layer4_grace_secs}s; it must fall within \
+         {:?}s -- long enough for a terminated evaluation to flush its log, short enough that \
+         `grace-period` does not become a second undeclared timeout; {context}",
+        PRODUCTION_LAYER4_GRACE_PERIOD_BOUNDS_SECS
     );
 
     assert_eq!(
@@ -1321,6 +1449,25 @@ fn e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout()
         nextest_slow_timeout_budget(layer2_timeout),
         Some((300, 1_800)),
         "the production Layer-2 archive build must retain its 30-minute budget; {context}"
+    );
+    // The Layer-4 ceiling is derived here rather than pinned beside the floor
+    // above, because the Layer-2 archive build is what the Layer-4 evaluation
+    // feeds: letting a stalled evaluation outlive the build it produces inputs
+    // for would turn a bounded window into an effectively unbounded one. Reading
+    // the ceiling off the already-asserted Layer-2 budget also avoids minting a
+    // second constant that would have to be edited in lockstep with it.
+    let layer2_budget = nextest_slow_timeout_budget(layer2_timeout)
+        .map(|(_, budget)| budget)
+        .unwrap_or_else(|| {
+            panic!("the production Layer-2 budget must be parseable to bound Layer-4; {context}")
+        });
+    assert!(
+        layer4_budget <= layer2_budget,
+        "the Layer-4 termination budget is {layer4_budget}s, which exceeds the {layer2_budget}s \
+         Layer-2 archive build budget it feeds. A Layer-4 evaluation allowed to outlive that \
+         build is not meaningfully bounded. Lower the Layer-4 `slow-timeout` in \
+         `.config/nextest.toml`, or -- if the evaluation really is this slow -- say so by \
+         raising the Layer-2 budget first and recording why; {context}"
     );
     assert_eq!(
         layer2_timeout.get("grace-period").and_then(toml::Value::as_str),
