@@ -42,6 +42,7 @@ run_test() {
   local rebuilt_nar_size
   local independently_hashed_nar
   local platform_dir="${AH_PLATFORM_DIR:-${repo_root}/platform}"
+  local platform_gitlink
   local platform_head
   local platform_lock
   local platform_override_metadata
@@ -74,6 +75,12 @@ run_test() {
     ' "${repo_root}/flake.lock"
   )"
   IFS=$'\t' read -r platform_head platform_override_nar_hash <<<"$platform_lock"
+  platform_gitlink="$(git -C "$repo_root" rev-parse HEAD:platform)"
+  if [[ "$platform_gitlink" != "$platform_head" ]]; then
+    printf 'platform lock does not match the committed gitlink %s\n' \
+      "$platform_gitlink" >&2
+    return 65
+  fi
   if [[ "$(git -C "$platform_dir" rev-parse HEAD)" != "$platform_head" ]]; then
     printf 'platform checkout does not match the locked revision %s\n' "$platform_head" >&2
     return 65

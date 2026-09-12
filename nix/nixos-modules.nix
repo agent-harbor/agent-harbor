@@ -7,6 +7,7 @@
 # - nixosModules.agent-harbor: NixOS service modules for Agent Harbor
 # - nixosModules.default: Same as agent-harbor (convenience alias)
 # - darwinModules.agent-harbor: nix-darwin service module for Agent Harbor
+# - checks.ah-admin-api-test: NixOS VM test for the Admin API service
 # - checks.ah-access-point-test: NixOS VM test for the access point service
 # - checks.ah-observability-test: NixOS VM test for observability services
 
@@ -57,6 +58,11 @@
     {
       # NixOS VM tests
       checks = pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-linux") {
+        # Test the Admin API service module and runtime EnvironmentFile boundary.
+        ah-admin-api-test = import ./nixos-modules/tests/ah-admin-api-test.nix {
+          inherit pkgs system;
+        };
+
         # Test the access point service module
         ah-access-point-test = import ./nixos-modules/tests/ah-access-point-test.nix {
           inherit pkgs system;

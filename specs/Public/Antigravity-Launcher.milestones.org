@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let users run Google Antigravity from Agent Harbor exactly like the CLI agents: enter a branch/workspace with `ah branch`, launch the Antigravity GUI on that workspace via the branch-exec composition (`ah branch create --exec -- ah antigravity …` / `ah agent fs branch exec <BRANCH_ID> -- …`, so the launcher inherits exec_path + AH_BRANCH_ID and never re-implements workspace resolution), and hand it the starting prompt as AH does for other clients. Concretely - add an `antigravity` variant to the AgentSoftware enum and a direct launcher `ah antigravity [PROMPT] [OPTIONS]` per CLI.md section 20 conventions; build a discovery module that finds/launches the app, resolves the language_server address, CSRF token, and a DEDICATED per-branch Antigravity project for the workspace directory (the window-isolation guarantee: never bind a session into a pre-existing project or window context, with focus/surface verification via `ah desktop` where UI attachment matters); deliver the starting prompt via `agentapi new-conversation`, route `ah session prompt` follow-ups via `agentapi send-message`, and surface conversation status in AH session listings via `agentapi get-conversation-metadata`; test the integration through the LLM API Proxy using the language_server's --api_server_url/--cloud_code_endpoint overrides (falling back to contract tests against a fake agentapi server); and translate Extras MCP servers into Antigravity's native config (~/.gemini/config/mcp_config.json for the agent manager, `antigravity-ide --add-mcp` for the IDE surface). Because every interface involved is private and unversioned, pin the tested app version, centralize all touchpoints, and fail honestly on drift.
-  :related_specs: [[file:Antigravity-Launcher.md][Antigravity Launcher — Research & Design]], [[file:Cursor-Launcher.md][Cursor Launcher]], [[file:CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers Milestones]], [[file:Computer-Use/Computer-Use.md][Computer Use Automation]], [[file:Extras.md][Extras — Design]], [[file:Agent-Capability-Model.md][Agent Capability Model]], [[file:LLM-Request-Capture.md][LLM Request Capture]], [[file:3rd-Party-Agents/Gemini-CLI.md][Gemini CLI Integration Notes]], [[file:Third-Party-Agents/Gemini.md][Gemini Remote-Session Integration]], [[file:Milestones-Files.md][Milestone Files Specification]]
+  :related_specs: [[file:Antigravity-Launcher.md][Antigravity Launcher — Research & Design]], [[file:Cursor-Launcher.md][Cursor Launcher]], [[file:CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers Milestones]], [[file:Computer-Use/Computer-Use.md][Computer Use Automation]], [[file:Extras.md][Extras — Design]], [[file:Agent-Capability-Model.md][Agent Capability Model]], [[file:LLM-Request-Capture.md][LLM Request Capture]], [[file:3rd-Party-Agents/Gemini-CLI.md][Gemini CLI Integration Notes]], [[file:3rd-Party-Agents/Gemini-Recording-Notes.md][Gemini Remote-Session Integration]], [[file:Milestones-Files.md][Milestone Files Specification]]
   :END:
 
   Antigravity is the first GUI-class agent in the supported set: the
@@ -273,7 +273,7 @@
    `--api_server_url` / `--cloud_code_endpoint` /
    `--inference_api_server_url` pointed at the LLM API Proxy — all
    three flags verified present — reusing the proxy's existing native
-   Gemini wire (Third-Party-Agents/Gemini.md, GREEN). The flagship test
+   Gemini wire (3rd-Party-Agents/Gemini-Recording-Notes.md, GREEN). The flagship test
    asserts the starting prompt handed over by `ah antigravity` reaches
    the model in the proxy-observed request. If auth or endpoint
    pinning defeats flag overrides, fall back to (a) the raw-TLS-MITM
@@ -354,7 +354,7 @@
 
    Land the durable documentation: CLI.md section 20 gains
    `ah antigravity` with its GUI-class caveats; a
-   3rd-Party-Agents/Antigravity.md description doc follows the
+   3rd-Party-Agents/AntiGravity.md description doc follows the
    3rd-Party-Agent-Description-Template (noting which template
    obligations do not apply to a GUI agent and why — e.g. native-TUI
    recognizer verdicts); Antigravity-Launcher.md is refreshed from
@@ -364,7 +364,7 @@
 *** Deliverables
     - [X] CLI.md section 20 lists `ah antigravity` under GUI-class agents with
       its sandbox/non-interactive caveats.
-    - [x] specs/Public/3rd-Party-Agents/Antigravity.md per the
+    - [x] specs/Public/3rd-Party-Agents/AntiGravity.md per the
       description template (session storage under ~/.gemini/antigravity,
       MCP config location, credentials, launch commands), with explicit
       not-applicable notes for TUI-only obligations.
@@ -390,5 +390,5 @@
   - [[file:Extras.md][Extras — Design]] and [[file:Extras.milestones.org][Extras Milestones]]
   - [[file:Agent-Capability-Model.md][Agent Capability Model]]
   - [[file:LLM-Request-Capture.md][LLM Request Capture]]
-  - [[file:Third-Party-Agents/Gemini.md][Gemini Remote-Session Integration]] (native Gemini wire in the LLM API Proxy)
+  - [[file:3rd-Party-Agents/Gemini-Recording-Notes.md][Gemini Remote-Session Integration]] (native Gemini wire in the LLM API Proxy)
   - [[file:Milestones-Files.md][Milestone Files Specification]]

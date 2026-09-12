@@ -12,6 +12,7 @@
 //! - O(1) session lookups via global session index
 //! - Co-located broadcasters with sessions to eliminate dual-lock acquisition
 
+use crate::config::DeploymentMode;
 use crate::mock_control::{MockControlState, TenantKey};
 use crate::models::{InternalSession, SessionStore};
 use ah_local_db::DEFAULT_TENANT_ID;
@@ -29,11 +30,20 @@ use tokio::sync::broadcast;
 #[derive(Clone)]
 pub struct MockControlSessionStore {
     mock_state: MockControlState,
+    deployment_mode: DeploymentMode,
 }
 
 impl MockControlSessionStore {
-    pub fn new(mock_state: MockControlState) -> Self {
-        Self { mock_state }
+    /// Create a store whose namespace rules match the deployment mode.
+    ///
+    /// MultiTenant stores accept ownership only from the middleware-rewritten
+    /// request tenant. SingleUser stores additionally preserve client-selected
+    /// namespaces used to partition mock fixtures.
+    pub fn new(mock_state: MockControlState, deployment_mode: DeploymentMode) -> Self {
+        Self {
+            mock_state,
+            deployment_mode,
+        }
     }
 
     /// Push an event through the broadcast channel for a given session.
@@ -56,6 +66,15 @@ impl MockControlSessionStore {
             filters.project_id.clone(),
         )
     }
+
+    /// Whether this call may use a client-selected mock namespace.
+    ///
+    /// The trait-level flag retains legacy/unscoped behavior for SingleUser
+    /// stores. It cannot enable that behavior on a MultiTenant store, even if a
+    /// caller accidentally passes a flag inconsistent with the deployment.
+    fn allows_requested_namespace(&self, allow_unscoped: bool) -> bool {
+        allow_unscoped && self.deployment_mode == DeploymentMode::SingleUser
+    }
 }
 
 #[async_trait]
@@ -64,11 +83,25 @@ impl SessionStore for MockControlSessionStore {
         &self,
         request: &ah_rest_api_contract::CreateTaskRequest,
     ) -> anyhow::Result<Vec<String>> {
-        // Extract tenant key from request
-        let tenant_key = TenantKey::new(
+        // `create_task` overwrites `request.org_id` from the middleware-resolved
+        // TenantContext before calling this store. That post-rewrite value is
+        // therefore the ownership authority in MultiTenant mode; the raw-body
+        // mock namespace is client-controlled and must never override it.
+        let authoritative_key = TenantKey::new(
             request.org_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
             request.project_id.clone(),
         );
+        let tenant_key = match self.deployment_mode {
+            DeploymentMode::MultiTenant => authoritative_key,
+            // SingleUser has no client-selectable tenant: middleware always
+            // resolves tenant zero. The mock server nevertheless supports an
+            // explicitly requested namespace so parallel E2E fixtures can keep
+            // their cache entries separate. This is test partitioning only,
+            // never authentication or production ownership authority.
+            DeploymentMode::SingleUser => {
+                crate::mock_control::current_requested_mock_namespace().unwrap_or(authoritative_key)
+            }
+        };
 
         let mut session_ids = Vec::new();
 
@@ -187,6 +220,7 @@ impl SessionStore for MockControlSessionStore {
         // legacy/unscoped sessions via `session_matches_tenant`. Without this
         // filter the global-by-id lookup would let any authenticated tenant read
         // another tenant's session by id — a cross-tenant data leak.
+        let allow_unscoped = self.allows_requested_namespace(allow_unscoped);
         Ok(self.get_session(session_id).await?.filter(|session| {
             crate::models::session_matches_tenant(&session.session, org_id, allow_unscoped)
         }))
@@ -199,17 +233,24 @@ impl SessionStore for MockControlSessionStore {
         _launch_params: Option<ah_local_db::TaskLaunchParamsRecord>,
     ) -> anyhow::Result<()> {
         let session_id = session.session.id.clone();
-        let tenant_key = session
-            .session
-            .parent_session_ids
-            .first()
-            .and_then(|parent_id| self.mock_state.get_tenant_key_for_session(parent_id))
-            .unwrap_or_else(|| {
-                TenantKey::new(
-                    session.session.org_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
-                    session.session.project_id.clone(),
-                )
-            });
+        let authoritative_key = TenantKey::new(
+            session.session.org_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
+            session.session.project_id.clone(),
+        );
+        let tenant_key = match self.deployment_mode {
+            // Parent-bucket inheritance exists to retain a SingleUser fixture's
+            // requested namespace when a derived session carries tenant zero.
+            // In MultiTenant mode the stored value is authoritative instead: a
+            // stale, colliding, or malformed parent index must not redirect a
+            // tenant's session into another tenant's bucket.
+            DeploymentMode::MultiTenant => authoritative_key,
+            DeploymentMode::SingleUser => session
+                .session
+                .parent_session_ids
+                .first()
+                .and_then(|parent_id| self.mock_state.get_tenant_key_for_session(parent_id))
+                .unwrap_or(authoritative_key),
+        };
 
         let (tx, _) = broadcast::channel(128);
         for event in &session.events {
@@ -335,9 +376,11 @@ impl SessionStore for MockControlSessionStore {
         org_id: &str,
         allow_unscoped: bool,
     ) -> anyhow::Result<Vec<Session>> {
-        // Scope selection depends on the deployment mode:
+        // Scope selection depends on the explicit store deployment mode (the
+        // trait's `allow_unscoped` flag may narrow SingleUser behavior but can
+        // never widen a MultiTenant store):
         //
-        // * SingleUser (`allow_unscoped == true`, the mode the mock_server
+        // * SingleUser with `allow_unscoped == true` (the mode the mock_server
         //   binary runs in): the tenant supplied by the request's URL query
         //   (FilterQuery.org_id) is the source of truth for test isolation —
         //   parallel Playwright tests each seed a distinct mock tenant via
@@ -348,34 +391,61 @@ impl SessionStore for MockControlSessionStore {
         //   prefer filters.org_id when present, falling back to the
         //   middleware-resolved value only when the URL has no org_id at all.
         //
-        // * MultiTenant (`allow_unscoped == false`): the authenticated (JWT)
+        // * MultiTenant: the authenticated (JWT)
         //   tenant is authoritative. A client-supplied `?org_id=` must NEVER
         //   widen scope to another tenant, or a tenant could list another
         //   tenant's sessions simply by passing its id in the query string.
+        let allow_unscoped = self.allows_requested_namespace(allow_unscoped);
         let mut tenant_filters = filters.clone();
-        let effective_tenant_id = if allow_unscoped {
-            filters.org_id.as_deref().filter(|value| !value.is_empty()).unwrap_or(org_id)
+        if allow_unscoped {
+            // `existing_session_ids_for_team` intentionally has no FilterQuery,
+            // so its default implementation reaches this method with an empty
+            // filter. Recover the GET request's namespace in that case to keep
+            // cache-only sessions from being mistaken for legacy recordings.
+            // An explicit filter remains authoritative for direct store calls.
+            if tenant_filters.org_id.as_deref().is_none_or(str::is_empty) {
+                if let Some(namespace) = crate::mock_control::current_requested_mock_namespace() {
+                    tenant_filters.org_id = Some(namespace.org_id);
+                    tenant_filters.project_id = namespace.project_id;
+                }
+            }
         } else {
-            org_id
-        };
-        tenant_filters.org_id = Some(effective_tenant_id.to_string());
+            // MultiTenant stores fail closed on the middleware-resolved org,
+            // regardless of a spoofed query or an inconsistent caller flag.
+            tenant_filters.org_id = Some(org_id.to_string());
+        }
+        if tenant_filters.org_id.as_deref().is_none_or(str::is_empty) {
+            tenant_filters.org_id = Some(org_id.to_string());
+        }
         let mut sessions = self.list_sessions(&tenant_filters).await?;
-
-        // In SingleUser deployment mode the tenant middleware always resolves
-        // requests to the default tenant (DEFAULT_TENANT_ID, the zero UUID),
-        // and the hardened `create_task` handler overwrites any client-supplied
-        // org_id with that authoritative value before persisting sessions.
-        // So when the URL query carries a non-default org_id (used purely for
-        // Playwright test isolation), unscoped reads must ALSO surface sessions
-        // stored under the real default tenant — otherwise round-tripping a task
-        // created in SingleUser mode would never list. The previous literal
-        // "default" never matched any persisted key, leaving this fallback dead.
-        if allow_unscoped && effective_tenant_id != DEFAULT_TENANT_ID {
-            let mut default_filters = filters.clone();
-            default_filters.org_id = Some(DEFAULT_TENANT_ID.to_string());
-            sessions.extend(self.list_sessions(&default_filters).await?);
+        if !allow_unscoped {
+            // The bucket key is the primary ownership boundary. Filtering the
+            // stored value too prevents a malformed or legacy cache entry from
+            // becoming visible merely because it landed in the wrong bucket.
+            sessions
+                .retain(|session| crate::models::session_matches_tenant(session, org_id, false));
         }
 
+        // NOTE: there is deliberately no default-tenant fallback here.
+        //
+        // This used to fold the ENTIRE default tenant into every scoped read,
+        // because in SingleUser mode the hardened `create_task` handler stores
+        // sessions under tenant zero regardless of the scope the caller asked
+        // for, so a task round-trip would otherwise never list. But because the
+        // fallback could not tell *whose* default-tenant sessions those were, it
+        // made every parallel Playwright spec visible to every other: a spec
+        // asserting on its own three seeded sessions received thirteen, the
+        // extra ten belonging to the `complete-rest-*` specs running alongside
+        // it, and which spec failed depended on timing.
+        //
+        // In SingleUser mode `create_session` attributes each write to the
+        // explicitly requested mock namespace (recovered from the URL query or
+        // request body before the tenant-zero rewrite), so a round-tripped task
+        // is found in the namespace that created it and no cross-scope fallback
+        // is needed. MultiTenant mode never consumes that client-controlled
+        // namespace; its cache key comes from the rewritten authoritative org.
+        // `DeploymentMode::SingleUser`'s tenant-zero guarantee is untouched:
+        // this is the mock store only, and nothing here widens a real read.
         Ok(sessions)
     }
 
@@ -423,9 +493,61 @@ impl SessionStore for MockControlSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_dependencies::AcpBridgeSessionStore;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     use chrono::Utc;
-    use std::collections::HashMap;
+    use std::{
+        collections::HashMap,
+        fs::{File, metadata},
+        io::Write,
+        path::PathBuf,
+    };
+
+    struct TestLog {
+        path: PathBuf,
+        file: File,
+        finished: bool,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> anyhow::Result<Self> {
+            let path = std::env::temp_dir().join(format!(
+                "ah-rest-mock-control-store-{name}-{}.log",
+                uuid::Uuid::new_v4()
+            ));
+            let file = File::create(&path)?;
+            Ok(Self {
+                path,
+                file,
+                finished: false,
+            })
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) -> anyhow::Result<()> {
+            writeln!(self.file, "{}", message.as_ref())?;
+            Ok(())
+        }
+
+        fn finish(&mut self) {
+            self.finished = true;
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            // A test returning `Err` through `?` does not unwind, so
+            // `thread::panicking()` alone would hide its diagnostic log.
+            if std::thread::panicking() || !self.finished {
+                let bytes = metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    bytes
+                );
+            }
+        }
+    }
 
     fn make_internal_session(session_id: &str) -> InternalSession {
         let now = Utc::now();
@@ -520,8 +642,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_scoped_list_sessions_uses_inserted_task_id() {
-        let store = MockControlSessionStore::new(MockControlState::new());
+    async fn task_scoped_list_sessions_uses_inserted_task_id() -> anyhow::Result<()> {
+        let mut log = TestLog::new("inserted-task-id")?;
+        let store =
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
 
         store
             .insert_session(
@@ -529,59 +653,53 @@ mod tests {
                 Some("task-one".to_string()),
                 None,
             )
-            .await
-            .expect("insert session one");
+            .await?;
         store
             .insert_session(
                 make_internal_session("session-two"),
                 Some("task-two".to_string()),
                 None,
             )
-            .await
-            .expect("insert session two");
+            .await?;
 
-        assert_eq!(
-            listed_ids(&store, &task_filter("task-one")).await,
-            vec!["session-one"]
-        );
-        assert_eq!(
-            listed_ids(&store, &task_filter("task-two")).await,
-            vec!["session-two"]
-        );
-        assert!(listed_ids(&store, &task_filter("missing-task")).await.is_empty());
+        let task_one_ids = listed_ids(&store, &task_filter("task-one")).await;
+        let task_two_ids = listed_ids(&store, &task_filter("task-two")).await;
+        let missing_task_ids = listed_ids(&store, &task_filter("missing-task")).await;
+        log.record(format!(
+            "task_one_ids={task_one_ids:?} task_two_ids={task_two_ids:?} missing_task_ids={missing_task_ids:?}"
+        ))?;
+
+        assert_eq!(task_one_ids, vec!["session-one"]);
+        assert_eq!(task_two_ids, vec!["session-two"]);
+        assert!(missing_task_ids.is_empty());
+        log.finish();
+        Ok(())
     }
 
     #[tokio::test]
-    async fn task_scoped_list_sessions_uses_associated_task_id() {
-        let store = MockControlSessionStore::new(MockControlState::new());
+    async fn task_scoped_list_sessions_uses_associated_task_id() -> anyhow::Result<()> {
+        let mut log = TestLog::new("associated-task-id")?;
+        let store =
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
 
-        store
-            .insert_session(make_internal_session("session-one"), None, None)
-            .await
-            .expect("insert session one");
-        store
-            .insert_session(make_internal_session("session-two"), None, None)
-            .await
-            .expect("insert session two");
+        store.insert_session(make_internal_session("session-one"), None, None).await?;
+        store.insert_session(make_internal_session("session-two"), None, None).await?;
 
-        store
-            .associate_session_with_task("session-one", "task-one")
-            .await
-            .expect("associate session one");
-        store
-            .associate_session_with_task("session-two", "task-two")
-            .await
-            .expect("associate session two");
+        store.associate_session_with_task("session-one", "task-one").await?;
+        store.associate_session_with_task("session-two", "task-two").await?;
 
-        assert_eq!(
-            listed_ids(&store, &task_filter("task-one")).await,
-            vec!["session-one"]
-        );
-        assert_eq!(
-            listed_ids(&store, &task_filter("task-two")).await,
-            vec!["session-two"]
-        );
-        assert!(listed_ids(&store, &task_filter("missing-task")).await.is_empty());
+        let task_one_ids = listed_ids(&store, &task_filter("task-one")).await;
+        let task_two_ids = listed_ids(&store, &task_filter("task-two")).await;
+        let missing_task_ids = listed_ids(&store, &task_filter("missing-task")).await;
+        log.record(format!(
+            "task_one_ids={task_one_ids:?} task_two_ids={task_two_ids:?} missing_task_ids={missing_task_ids:?}"
+        ))?;
+
+        assert_eq!(task_one_ids, vec!["session-one"]);
+        assert_eq!(task_two_ids, vec!["session-two"]);
+        assert!(missing_task_ids.is_empty());
+        log.finish();
+        Ok(())
     }
 
     fn tenant_filter(org_id: &str, project_id: Option<&str>) -> FilterQuery {
@@ -596,25 +714,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_sessions_for_tenant_honors_explicit_mock_scope() {
+    async fn list_sessions_for_tenant_honors_explicit_mock_scope() -> anyhow::Result<()> {
+        let mut log = TestLog::new("explicit-single-user-scope")?;
         // SingleUser/Playwright scenario (`allow_unscoped = true`): the URL query
         // org_id is the source of truth for per-test isolation, while the
         // middleware-resolved tenant is the default tenant.
-        let store = MockControlSessionStore::new(MockControlState::new());
+        let store =
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
 
         let default_session = make_internal_session("default-session");
-        store
-            .insert_session(default_session, None, None)
-            .await
-            .expect("insert default session");
+        store.insert_session(default_session, None, None).await?;
 
         let mut tenant_session = make_internal_session("tenant-session");
         tenant_session.session.org_id = Some("tenant-e2e".to_string());
         tenant_session.session.project_id = Some("project-e2e".to_string());
-        store
-            .insert_session(tenant_session, None, None)
-            .await
-            .expect("insert tenant session");
+        store.insert_session(tenant_session, None, None).await?;
 
         let sessions = store
             .list_sessions_for_tenant(
@@ -622,23 +736,26 @@ mod tests {
                 DEFAULT_TENANT_ID,
                 true,
             )
-            .await
-            .expect("list tenant-scoped sessions");
+            .await?;
+        let session_ids = sessions.into_iter().map(|session| session.id).collect::<Vec<_>>();
+        log.record(format!("session_ids={session_ids:?}"))?;
 
-        assert_eq!(
-            sessions.into_iter().map(|session| session.id).collect::<Vec<_>>(),
-            vec!["tenant-session"]
-        );
+        assert_eq!(session_ids, vec!["tenant-session"]);
+        log.finish();
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_sessions_for_tenant_scoped_mode_ignores_url_tenant() {
-        // MultiTenant scenario (`allow_unscoped = false`): the authenticated
-        // tenant is authoritative. A client passing another tenant's id in the
-        // `?org_id=` query must NOT be able to list that tenant's sessions.
+    async fn multi_tenant_list_fails_closed_on_spoofed_scope_and_poisoned_bucket()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("multi-tenant-list-fails-closed")?;
+        // MultiTenant scenario: the authenticated tenant is authoritative. A
+        // client passing another tenant's id in the `?org_id=` query must NOT
+        // be able to list that tenant's sessions.
         let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
         let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        let store = MockControlSessionStore::new(MockControlState::new());
+        let store =
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::MultiTenant);
 
         let mut session_a = make_internal_session("session-a");
         session_a.session.org_id = Some(tenant_a.to_string());
@@ -654,49 +771,96 @@ mod tests {
             .await
             .expect("insert tenant B session");
 
+        // Even if a malformed/colliding parent index points at tenant A, a
+        // MultiTenant insert must keep the child's stored tenant B authority.
+        let mut cross_parent_session = make_internal_session("cross-parent-session-b");
+        cross_parent_session.session.org_id = Some(tenant_b.to_string());
+        cross_parent_session.session.parent_session_ids = vec!["session-a".to_string()];
+        store
+            .insert_session(cross_parent_session, None, None)
+            .await
+            .expect("insert tenant B session with foreign parent index");
+
+        // Simulate a malformed legacy cache entry whose value says tenant B but
+        // whose bucket says tenant A. Strict listing must validate both.
+        let mut poisoned_session = make_internal_session("poisoned-session-b");
+        poisoned_session.session.org_id = Some(tenant_b.to_string());
+        store
+            .mock_state
+            .get_or_create_tenant(TenantKey::new(tenant_a.to_string(), None))
+            .add_session(poisoned_session.session);
+
         // Tenant B authenticates but spoofs tenant A's id in the query string.
-        let sessions = store
-            .list_sessions_for_tenant(&tenant_filter(tenant_a, None), tenant_b, false)
+        // Pass an inconsistent `allow_unscoped` hint too: the store's explicit
+        // deployment mode must prevent that hint from weakening isolation.
+        let tenant_b_sessions = store
+            .list_sessions_for_tenant(&tenant_filter(tenant_a, None), tenant_b, true)
             .await
             .expect("list scoped sessions");
+        let mut tenant_b_ids =
+            tenant_b_sessions.into_iter().map(|session| session.id).collect::<Vec<_>>();
+        tenant_b_ids.sort();
+
+        let tenant_a_sessions = store
+            .list_sessions_for_tenant(&tenant_filter(tenant_b, None), tenant_a, true)
+            .await
+            .expect("list tenant A sessions");
+        let tenant_a_ids =
+            tenant_a_sessions.into_iter().map(|session| session.id).collect::<Vec<_>>();
+        log.record(format!(
+            "tenant_a_ids={tenant_a_ids:?} tenant_b_ids={tenant_b_ids:?}"
+        ))?;
 
         assert_eq!(
-            sessions.into_iter().map(|session| session.id).collect::<Vec<_>>(),
-            vec!["session-b"],
-            "scoped list must return only the authenticated tenant's sessions"
+            tenant_b_ids,
+            vec!["cross-parent-session-b", "session-b"],
+            "scoped list must retain authenticated ownership despite a foreign parent bucket"
         );
+        assert_eq!(
+            tenant_a_ids,
+            vec!["session-a"],
+            "strict list must reject a foreign session value in the authenticated tenant's bucket"
+        );
+        log.finish();
+        Ok(())
     }
 
     #[tokio::test]
-    async fn get_session_for_tenant_reads_mock_control_session_by_id() {
+    async fn get_session_for_tenant_reads_mock_control_session_by_id() -> anyhow::Result<()> {
+        let mut log = TestLog::new("single-user-legacy-id-lookup")?;
         // SingleUser scenario (`allow_unscoped = true`): a legacy/unscoped
         // session (non-UUID tenant) is readable by the default tenant.
-        let store = MockControlSessionStore::new(MockControlState::new());
+        let store =
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
         let mut tenant_session = make_internal_session("tenant-session");
         tenant_session.session.org_id = Some("tenant-e2e".to_string());
         tenant_session.session.project_id = Some("project-e2e".to_string());
-        store
-            .insert_session(tenant_session, None, None)
-            .await
-            .expect("insert tenant session");
+        store.insert_session(tenant_session, None, None).await?;
 
         let session = store
             .get_session_for_tenant("tenant-session", DEFAULT_TENANT_ID, true)
-            .await
-            .expect("get tenant session")
+            .await?
             .expect("session should be readable from mock control state");
+        log.record(format!(
+            "session_id={} org_id={:?} project_id={:?}",
+            session.session.id, session.session.org_id, session.session.project_id
+        ))?;
 
         assert_eq!(session.session.id, "tenant-session");
+        log.finish();
+        Ok(())
     }
 
     #[tokio::test]
-    async fn get_session_for_tenant_scoped_mode_rejects_cross_tenant() {
-        // MultiTenant scenario (`allow_unscoped = false`): a session is only
-        // visible to its owning tenant; another authenticated tenant must get
-        // `None` (which the handlers translate to 404), never the session.
+    async fn multi_tenant_lookup_cannot_be_widened_by_unscoped_hint() -> anyhow::Result<()> {
+        let mut log = TestLog::new("multi-tenant-lookup-fails-closed")?;
+        // A MultiTenant session is only visible to its owning tenant. Even an
+        // inconsistent `allow_unscoped = true` hint must not widen visibility;
+        // another authenticated tenant gets `None` (translated to 404).
         let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
         let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        let store = MockControlSessionStore::new(MockControlState::new());
+        let store =
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::MultiTenant);
 
         let mut session_a = make_internal_session("session-a");
         session_a.session.org_id = Some(tenant_a.to_string());
@@ -706,23 +870,141 @@ mod tests {
             .expect("insert tenant A session");
 
         // Owning tenant can read it.
-        assert!(
-            store
-                .get_session_for_tenant("session-a", tenant_a, false)
-                .await
-                .expect("owner get")
-                .is_some(),
-            "owning tenant must be able to read its own session"
-        );
+        let owner_can_read =
+            store.get_session_for_tenant("session-a", tenant_a, true).await?.is_some();
 
         // A different authenticated tenant must not.
+        let foreign_can_read =
+            store.get_session_for_tenant("session-a", tenant_b, true).await?.is_some();
+        log.record(format!(
+            "owner_can_read={owner_can_read} foreign_can_read={foreign_can_read}"
+        ))?;
+
         assert!(
-            store
-                .get_session_for_tenant("session-a", tenant_b, false)
-                .await
-                .expect("cross-tenant get")
-                .is_none(),
+            owner_can_read,
+            "owning tenant must be able to read its own session"
+        );
+        assert!(
+            !foreign_can_read,
             "cross-tenant get must not expose another tenant's session"
         );
+        log.finish();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_user_cache_only_sessions_remain_partitioned_and_visible() -> anyhow::Result<()>
+    {
+        let mut log = TestLog::new("single-user-cache-only-partitioning")?;
+        let store =
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
+        let default_session_id = "single-user-default-cache-only-session";
+        let namespaced_session_id = "single-user-namespaced-cache-only-session";
+        let namespace = "tenant-e2e";
+        store
+            .cache_persisted_session(make_internal_session(default_session_id), None)
+            .await?;
+        let mut namespaced_session = make_internal_session(namespaced_session_id);
+        namespaced_session.session.org_id = Some(namespace.to_string());
+        store.cache_persisted_session(namespaced_session, None).await?;
+
+        let candidates = vec![
+            default_session_id.to_string(),
+            namespaced_session_id.to_string(),
+        ];
+        let default_existing_ids = store
+            .existing_session_ids_for_team(&candidates, DEFAULT_TENANT_ID, None, true)
+            .await?;
+        let namespaced_existing_ids = crate::mock_control::with_requested_mock_namespace(
+            Some(TenantKey::new(namespace.to_string(), None)),
+            store.existing_session_ids_for_team(&candidates, DEFAULT_TENANT_ID, None, true),
+        )
+        .await?;
+        let default_snapshot = store
+            .list_session_prefix_for_team(
+                &FilterQuery::default(),
+                DEFAULT_TENANT_ID,
+                None,
+                true,
+                None,
+            )
+            .await?;
+        let namespaced_snapshot = store
+            .list_session_prefix_for_team(
+                &tenant_filter(namespace, None),
+                DEFAULT_TENANT_ID,
+                None,
+                true,
+                None,
+            )
+            .await?;
+        let default_listed_ids = default_snapshot
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>();
+        let namespaced_listed_ids = namespaced_snapshot
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>();
+        log.record(format!(
+            "default_existing={default_existing_ids:?} namespaced_existing={namespaced_existing_ids:?} default_listed={default_listed_ids:?} namespaced_listed={namespaced_listed_ids:?}"
+        ))?;
+
+        assert_eq!(
+            default_existing_ids,
+            std::collections::HashSet::from([default_session_id.to_string()])
+        );
+        assert_eq!(
+            namespaced_existing_ids,
+            std::collections::HashSet::from([namespaced_session_id.to_string()])
+        );
+        assert_eq!(default_listed_ids, vec![default_session_id]);
+        assert_eq!(namespaced_listed_ids, vec![namespaced_session_id]);
+        assert_eq!(default_snapshot.total, 1);
+        assert_eq!(namespaced_snapshot.total, 1);
+        log.finish();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_bridge_delegates_multi_tenant_scope_guards() -> anyhow::Result<()> {
+        let mut log = TestLog::new("acp-bridge-multi-tenant-scope")?;
+        let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+        let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        let store = AcpBridgeSessionStore::new(std::env::temp_dir(), DeploymentMode::MultiTenant);
+
+        let mut session_a = make_internal_session("acp-session-a");
+        session_a.session.org_id = Some(tenant_a.to_string());
+        store.cache_persisted_session(session_a, None).await?;
+
+        let mut legacy_session = make_internal_session("acp-legacy-session");
+        legacy_session.session.org_id = Some("legacy-fixture".to_string());
+        store.cache_persisted_session(legacy_session, None).await?;
+
+        let listed = store
+            .list_sessions_for_tenant(&tenant_filter(tenant_b, None), tenant_a, true)
+            .await?;
+        let listed_ids = listed.into_iter().map(|session| session.id).collect::<Vec<_>>();
+        let legacy_visible = store
+            .get_session_for_tenant("acp-legacy-session", tenant_b, true)
+            .await?
+            .is_some();
+        log.record(format!(
+            "listed_ids={listed_ids:?} legacy_visible_to_tenant_b={legacy_visible}"
+        ))?;
+
+        assert_eq!(
+            listed_ids,
+            vec!["acp-session-a"],
+            "the wrapper must delegate authoritative listing to its inner store"
+        );
+        assert!(
+            !legacy_visible,
+            "the wrapper must not bypass the inner MultiTenant unscoped guard"
+        );
+        log.finish();
+        Ok(())
     }
 }

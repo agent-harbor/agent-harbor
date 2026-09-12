@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Multi-participant session-sharing + org-context RBAC + moderated-driving E2E
-//! runner — **only the LLM is mocked**.
+//! runner -- only the ACP agent's scripted LLM turn is mocked.
 //!
 //! This runner boots the REAL Agent Harbor REST server (`MultiTenant` mode with
 //! a live SQLite DB, the production [`DefaultGranteeResolver`], the real
@@ -14,31 +14,31 @@
 //! Every authorization decision is the server's: each participant presents an
 //! HS256 JWT whose `sub` the server matches against a person's `ah-user-ids` in
 //! the merged org configuration (org/team fragment), deriving authority from that person's role
-//! grants. There is NO `StubGranteeResolver` and NO recording `TaskController`
-//! double — an approved suggestion is framed with the nested attribution and
-//! delivered through the REAL delivery pipeline, and we observe the delivered,
-//! fully-framed instruction on the session's durable, resumable history read
-//! back over REAL HTTP (`GET /sessions/{id}/logs`) — the exact bytes a resumed
-//! agent re-imports. (The mock-agent's own `MOCK_AGENT_PROMPT_LOG` echo is kept
-//! as a best-effort secondary signal only: a REST session is single-turn, so the
-//! approved follow-up reaches the agent via resume/import, not a fresh live
-//! prompt.)
+//! grants. There is NO `StubGranteeResolver` and no recording transport. The
+//! HTTP delivery controller forwards stable operations into a production
+//! [`GenericLocalTaskManager`], whose real subscriber registry talks to the
+//! real `ah agent start` launcher and its [`AcpAgentSession`].
 //!
-//! The ONLY fake is the mock-agent's scripted LLM turn (a fixed acknowledge
-//! turn); the delivered-prompt text is produced entirely by the real
-//! moderated-driving pipeline.
+//! The mock-agent is the only fake: the delivery operation, socket protocol,
+//! ACP `session/prompt` request/response, persistence, and moderation stack all
+//! execute production code.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use ah_rest_api_contract::sharing::{ApprovalPolicy, GranteeIdentity, MintShareRequest, ShareMode};
+use ah_rest_server::dependencies::TaskController;
 use ah_scenario_format::{Scenario, ShareGrantMode, SuggestDecisionKind, TimelineEvent};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use async_trait::async_trait;
 use tempfile::TempDir;
 use tracing::{info, warn};
 
+use crate::local_task_harness::{LocalTaskHarness, LocalTaskHarnessBuilder};
 use crate::rest_task_harness::{RestTaskHarness, RestTaskHarnessBuilder};
 
 /// A minted share grant handle (its capability token + granted mode).
@@ -74,12 +74,100 @@ pub struct MultiParticipantScenarioRunner {
     participant_tokens: HashMap<String, String>,
     /// suggestPropose `id` handle → server suggestion id.
     proposals: HashMap<String, String>,
-    /// Where the mock-agent writes each received prompt.
-    prompt_log: PathBuf,
+    /// Bridge from the REST controller seam to the production local task
+    /// manager registry used by the real launcher.
+    prompt_controller: Arc<ProductionPromptController>,
+    /// Owns the production local task manager, launcher, and ACP agent process.
+    prompt_harness: Option<LocalTaskHarness>,
+    prompt_scenario_path: PathBuf,
+    /// Append-only child-process evidence for every ACP `session/prompt`.
+    prompt_trace_path: PathBuf,
+    /// Exact fully-framed delivery most recently accepted by approval REST.
+    expected_delivered_prompt: Option<String>,
     /// Keeps the seed repo alive for the harness lifetime.
     _repo_dir: TempDir,
     events_dispatched: usize,
     assertions_checked: usize,
+}
+
+#[derive(Default)]
+struct ProductionPromptController {
+    manager: tokio::sync::RwLock<Option<Arc<ah_core::local_task_manager::GenericLocalTaskManager>>>,
+}
+
+struct EnvironmentRestore {
+    key: &'static str,
+    previous: Option<OsString>,
+}
+
+impl EnvironmentRestore {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvironmentRestore {
+    fn drop(&mut self) {
+        match self.previous.as_ref() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+impl ProductionPromptController {
+    async fn install(&self, manager: Arc<ah_core::local_task_manager::GenericLocalTaskManager>) {
+        *self.manager.write().await = Some(manager);
+    }
+
+    async fn manager(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        Arc<ah_core::local_task_manager::GenericLocalTaskManager>,
+        ah_core::structured_prompt::StructuredPromptDeliveryError,
+    > {
+        self.manager.read().await.clone().ok_or_else(|| {
+            ah_core::structured_prompt::StructuredPromptDeliveryError::unavailable(session_id)
+        })
+    }
+}
+
+#[async_trait]
+impl TaskController for ProductionPromptController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn structured_prompt_ready(&self, session_id: &str) -> bool {
+        let Some(manager) = self.manager.read().await.clone() else {
+            return false;
+        };
+        manager.structured_prompt_ready(session_id).await
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        self.send_prompt_operation(session_id, &operation_id, message).await
+    }
+
+    async fn send_prompt_operation(
+        &self,
+        session_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        self.manager(session_id)
+            .await?
+            .send_prompt_operation(session_id, operation_id, message.as_bytes().to_vec())
+            .await
+    }
 }
 
 impl MultiParticipantScenarioRunner {
@@ -121,7 +209,7 @@ impl MultiParticipantScenarioRunner {
         let org_id = uuid::Uuid::new_v4().to_string();
         let jwt_secret = "multi-participant-e2e-hs256-secret-key-32bytes-min-0123456789";
 
-        let prompt_log = repo_dir.path().join(".mock-agent-prompt.log");
+        let prompt_controller = Arc::new(ProductionPromptController::default());
 
         // The initial owner prompt (the first `userInputs` entry) seeds the task;
         // the mock-agent stays live to receive later injected/approved messages.
@@ -135,6 +223,7 @@ impl MultiParticipantScenarioRunner {
             .timeout(timeout)
             .prompt(initial_prompt)
             .multi_participant_auth(jwt_secret, org_id.clone())
+            .task_controller(prompt_controller.clone())
             .build()
             .await
             .context("build multi-participant harness")?;
@@ -155,6 +244,7 @@ impl MultiParticipantScenarioRunner {
             .context("scenario has no participants")?;
         harness.set_owner_participant(owner_id);
 
+        let prompt_trace_path = repo_dir.path().join("mock-agent-prompt-trace.jsonl");
         Ok(Self {
             scenario,
             harness,
@@ -162,7 +252,11 @@ impl MultiParticipantScenarioRunner {
             shares: HashMap::new(),
             participant_tokens: HashMap::new(),
             proposals: HashMap::new(),
-            prompt_log,
+            prompt_controller,
+            prompt_harness: None,
+            prompt_scenario_path: mock_agent_scenario_path.to_path_buf(),
+            prompt_trace_path,
+            expected_delivered_prompt: None,
             _repo_dir: repo_dir,
             events_dispatched: 0,
             assertions_checked: 0,
@@ -172,22 +266,44 @@ impl MultiParticipantScenarioRunner {
     /// Launch the session, seed + guard the org configuration, then replay the timeline
     /// over real HTTP and evaluate every assertion.
     pub async fn run(&mut self) -> Result<RunOutcome> {
-        // Point the mock-agent at our prompt log so we can observe the delivered,
-        // fully-framed approved instruction it receives. (We deliberately do NOT
-        // set MOCK_AGENT_EXPECT_PROMPT_CONTAINS: it is process-global and would
-        // fail the initial non-attributed "kick off" turn; we assert on the log
-        // instead — see run_delivered_assertion.)
-        // SAFETY: set before launch so the spawned agent inherits it.
-        unsafe {
-            std::env::set_var("MOCK_AGENT_PROMPT_LOG", &self.prompt_log);
-        }
-
         let session_id = self.harness.launch_session().await.context("launch session")?;
         self.harness
             .wait_for_live_session(&session_id)
             .await
             .context("wait for live multi-participant session")?;
         info!(session_id = %session_id, "multi-participant session launched");
+
+        // Launch a real interactive ACP consumer under the exact REST session
+        // identity, then install its production task-manager registry behind
+        // the REST controller seam. This is the cross-surface handoff the E2E
+        // exists to prove: HTTP -> durable operation -> production registry ->
+        // launcher socket -> AcpAgentSession::send_prompt -> mock ACP agent.
+        let mut prompt_harness = LocalTaskHarnessBuilder::new(self.prompt_scenario_path.clone())
+            .working_dir(self._repo_dir.path().to_path_buf())
+            .session_id(session_id.clone())
+            .timeout(self.harness.timeout())
+            .idle_timeout(Duration::from_secs(2))
+            .build()
+            .await
+            .context("build production prompt-consumer harness")?;
+        let prompt_trace_env =
+            EnvironmentRestore::set("MOCK_AGENT_PROMPT_TRACE", &self.prompt_trace_path);
+        let prompt_launch = prompt_harness.launch().await;
+        drop(prompt_trace_env);
+        prompt_launch.context("launch production ACP prompt consumer")?;
+        let manager = prompt_harness
+            .task_manager_handle()
+            .context("production prompt harness did not retain its task manager")?;
+        self.prompt_controller.install(manager.clone()).await;
+        let deadline = tokio::time::Instant::now() + self.harness.timeout();
+        while !manager.structured_prompt_ready(&session_id).await {
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "production ACP prompt subscriber did not become ready"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        self.prompt_harness = Some(prompt_harness);
 
         // CFG4: now that the server (and its DB) is up, write the org roster as
         // the authoritative org/team config fragment. The `DefaultGranteeResolver`
@@ -226,7 +342,19 @@ impl MultiParticipantScenarioRunner {
     /// Clean up the harness (stop the agent + server).
     pub async fn cleanup(&mut self) -> Result<()> {
         use crate::test_harness::TestHarness;
-        self.harness.cleanup().await
+        let prompt_result = match self.prompt_harness.as_mut() {
+            Some(prompt_harness) => prompt_harness.cleanup().await,
+            None => Ok(()),
+        };
+        let rest_result = self.harness.cleanup().await;
+        match (prompt_result, rest_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(prompt_error), Ok(())) => Err(prompt_error),
+            (Ok(()), Err(rest_error)) => Err(rest_error),
+            (Err(prompt_error), Err(rest_error)) => Err(anyhow::anyhow!(
+                "prompt-harness cleanup failed: {prompt_error:#}; REST-harness cleanup failed: {rest_error:#}"
+            )),
+        }
     }
 
     fn session_id(&self) -> Result<String> {
@@ -318,6 +446,7 @@ impl MultiParticipantScenarioRunner {
         let req = ah_rest_api_contract::SessionPromptRequest {
             prompt: text.to_string(),
             from: None,
+            operation_id: None,
         };
         client
             .prompt_session(&session_id, &req)
@@ -464,6 +593,14 @@ impl MultiParticipantScenarioRunner {
                     .await
                     .with_context(|| format!("{actor} approve_suggestion"))?;
                 ensure!(resp.delivered, "approve did not deliver to the agent");
+                let attribution = resp
+                    .attribution
+                    .as_deref()
+                    .context("delivered approval omitted its attribution")?;
+                self.expected_delivered_prompt = Some(format!(
+                    "{attribution}\n{}",
+                    ah_rest_api_contract::escape_participant_framing(&resp.suggestion.body)
+                ));
                 info!(%actor, attribution = ?resp.attribution, "approved proposal (delivered)");
             }
             SuggestDecisionKind::EditAndApprove => {
@@ -476,6 +613,14 @@ impl MultiParticipantScenarioRunner {
                     .await
                     .with_context(|| format!("{actor} edit_and_approve"))?;
                 ensure!(resp.delivered, "edit-and-approve did not deliver");
+                let attribution = resp
+                    .attribution
+                    .as_deref()
+                    .context("delivered edited approval omitted its attribution")?;
+                self.expected_delivered_prompt = Some(format!(
+                    "{attribution}\n{}",
+                    ah_rest_api_contract::escape_participant_framing(edited)
+                ));
                 info!(%actor, "edit-and-approved proposal (delivered)");
             }
             SuggestDecisionKind::Dismiss => {
@@ -669,59 +814,48 @@ impl MultiParticipantScenarioRunner {
         // The nested attribution the real pipeline frames the delivery with.
         let header_prefix = format!("[from: {from_display} (suggested), approved by");
 
-        // The authoritative delivery record is the session's durable, resumable
-        // history. On approval, `deliver_approved` frames the instruction with
-        // the nested attribution and records it on the session log through the
-        // REAL delivery path (`deliver_to_session_as` → `inject_message`) — the
-        // exact bytes a resumed agent re-imports (via `loadSession`) and
-        // continues from. We assert on it over REAL HTTP as the owner; nothing
-        // in the stack is faked but the LLM (the mock-agent's scripted turn).
-        //
-        // We deliberately do NOT gate on the mock-agent's own prompt-log echo: a
-        // REST session is single-turn (`--non-interactive`), so the approved
-        // follow-up reaches the agent through resume/import — a `loadSession`
-        // replay, not a fresh live `session/prompt` — which makes the process-
-        // side echo a racy, unreliable observation point. The prompt log is
-        // still surfaced below as a best-effort secondary signal.
+        // The durable history is written only after the production launcher
+        // receives the real ACP response and acknowledges the stable operation.
         let session_id = self.session_id()?;
         let owner = self.owner_id();
         let client = self.harness.participant_client(&owner)?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let logs = client
-                .get_session_logs(&session_id, None)
-                .await
-                .context("get_session_logs for delivered assertion")?;
-            let combined =
-                logs.items.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("\n");
-            let header_ok = combined.contains(&header_prefix);
-            let body_ok =
-                delivered.contains.as_deref().map(|c| combined.contains(c)).unwrap_or(true);
-            if header_ok && body_ok {
-                info!(
-                    "assert.delivered: framed approved instruction is on the REAL session \
-                     history (nested attribution + fragment {:?})",
-                    delivered.contains
-                );
-                // Best-effort: note when the live mock-agent process also echoed
-                // the framed prompt (present only if it was still connected).
-                let echoed = std::fs::read_to_string(&self.prompt_log).unwrap_or_default();
-                if echoed.contains(&header_prefix) {
-                    info!(
-                        "assert.delivered: mock-agent prompt-log also captured the framed prompt"
-                    );
-                }
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                bail!(
-                    "assert.delivered: REAL session history did not contain the framed \
-                     attribution {header_prefix:?} + fragment {:?} within timeout. Logs: {combined:?}",
-                    delivered.contains,
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        let logs = client
+            .get_session_logs(&session_id, None)
+            .await
+            .context("get_session_logs for delivered assertion")?;
+        let combined = logs.items.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("\n");
+        let expected_prompt = self
+            .expected_delivered_prompt
+            .as_deref()
+            .context("delivered assertion has no approved prompt expectation")?;
+        let prompt_trace = std::fs::read_to_string(&self.prompt_trace_path).with_context(|| {
+            format!(
+                "read mock agent's append-only ACP prompt evidence {}",
+                self.prompt_trace_path.display()
+            )
+        })?;
+        let observed_acp_prompts = prompt_trace
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<String>(line).context("decode ACP prompt trace line")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let exact_delivery_count = observed_acp_prompts
+            .iter()
+            .filter(|prompt| prompt.as_str() == expected_prompt)
+            .count();
+        ensure!(
+            combined.contains(&header_prefix)
+                && delivered.contains.as_deref().is_none_or(|fragment| combined.contains(fragment)),
+            "assert.delivered: durable history missing attribution {header_prefix:?} + fragment {:?}. Logs: {combined:?}",
+            delivered.contains,
+        );
+        ensure!(
+            exact_delivery_count == 1,
+            "assert.delivered: expected exact ACP prompt once, observed {exact_delivery_count}. Expected: {expected_prompt:?}. Trace: {observed_acp_prompts:?}",
+        );
+        info!("assert.delivered passed against exact-once ACP trace and durable history");
+        Ok(())
     }
 
     async fn run_audit_assertion(

@@ -8,13 +8,14 @@ use crate::auto_snapshot;
 use ah_core::{EventStoragePolicy, observed_events::ObservedEventTimeline};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
-    Database, RecordingsIndexStore, SessionEventStore, SessionListFilter, SessionRecord,
-    SessionStore as DbSessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore as DbTaskStore,
-    TenantContext, TenantId,
+    Database, RecordingsIndexStore, SessionDeliveryStore as DbSessionDeliveryStore,
+    SessionEventStore, SessionListFilter, SessionRecord, SessionStore as DbSessionStore,
+    TaskLaunchParamsRecord, TaskLaunchParamsStore as DbTaskStore, TenantContext, TenantId,
 };
 use ah_rest_api_contract::*;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -76,6 +77,22 @@ fn durable_session_event_kind(event: &SessionEvent) -> anyhow::Result<(String, S
         .unwrap_or("unknown")
         .to_string();
     Ok((kind, serde_json::to_string(&value)?))
+}
+
+/// Derive a bounded identity for one parent projection of a finalized child
+/// delivery. Components are length-prefixed before hashing so unusual but
+/// valid session/operation identifiers cannot alias through separators.
+fn parent_delivery_projection_id(
+    operation_id: &str,
+    child_session_id: &str,
+    parent_session_id: &str,
+) -> String {
+    let mut digest = Sha256::new();
+    for component in [operation_id, child_session_id, parent_session_id] {
+        digest.update(component.len().to_be_bytes());
+        digest.update(component.as_bytes());
+    }
+    format!("session-delivery-parent-{:x}", digest.finalize())
 }
 
 fn merge_durable_session_events_with_cache(
@@ -547,6 +564,27 @@ pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
 
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync {
+    /// Direct pool for explicitly broad local/background-worker code and test
+    /// fault injection. Hosted request stores return `None` so callers cannot
+    /// accidentally bypass signed tenant transactions.
+    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
+        None
+    }
+
+    /// Build a journal store for one already-authorized organization. Hosted
+    /// request stores establish signed transaction-local PostgreSQL context;
+    /// local and explicit worker stores use their directly authorized pool.
+    fn session_delivery_store(&self, _org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
+        None
+    }
+
+    /// Build the explicit cross-organization worker journal store used by
+    /// startup/periodic projection recovery and launcher registration drains.
+    /// Request-facing stores must not expose this capability.
+    fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
+        None
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>>;
     /// Create sessions with an authoritative owning-team sub-scope.
     ///
@@ -810,6 +848,26 @@ pub trait SessionStore: Send + Sync {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Project an event that was already committed to `session_events` by a
+    /// durable delivery finalization. Database stores must update live caches,
+    /// AHR mirrors, and subscribers without inserting the SQL row a second time.
+    async fn project_persisted_delivery_event(
+        &self,
+        session_id: &str,
+        _org_id: &str,
+        _sequence: i64,
+        _operation_id: &str,
+        _operation_event_index: usize,
+        event: SessionEvent,
+    ) -> anyhow::Result<()> {
+        self.publish_session_event(session_id, event).await
+    }
+
+    /// Release process-local target checkpoints after the durable operation
+    /// checkpoint commits. The complete operation is serialized while this
+    /// runs, so a stale concurrent replay cannot recreate a cleared target.
+    async fn clear_persisted_delivery_publications(&self, _operation_id: &str) {}
 
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
@@ -1445,6 +1503,11 @@ enum SessionDatabaseAccess {
     BackgroundWorker,
 }
 
+type DeliveryProjectionKey = (String, usize, String);
+type DeliveryProjectionLatch = Arc<tokio::sync::OnceCell<()>>;
+type DeliveryProjectionRegistry =
+    tokio::sync::Mutex<HashMap<DeliveryProjectionKey, DeliveryProjectionLatch>>;
+
 pub struct DatabaseSessionStore {
     db: Arc<Database>,
     database_access: SessionDatabaseAccess,
@@ -1459,6 +1522,12 @@ pub struct DatabaseSessionStore {
     /// representation one authoritative order without blocking unrelated
     /// sessions.
     event_append_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Process-local publication checkpoint for SQL-finalized delivery events.
+    /// Cache refresh can load later events before their individual projection
+    /// call, so cache membership alone cannot prove an event was broadcast.
+    /// Each cell also makes concurrent recovery callers wait for the active
+    /// publisher instead of treating its in-progress reservation as success.
+    delivery_projection_publications: Arc<DeliveryProjectionRegistry>,
     broadcasters: Arc<tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     /// In-memory storage for observed event timelines (for session forking support).
     ///
@@ -1516,6 +1585,7 @@ impl DatabaseSessionStore {
             database_access,
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1564,6 +1634,7 @@ impl DatabaseSessionStore {
             database_access,
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1589,6 +1660,7 @@ impl DatabaseSessionStore {
             database_access: SessionDatabaseAccess::BackgroundWorker,
             events: Arc::clone(&self.events),
             event_append_locks: Arc::clone(&self.event_append_locks),
+            delivery_projection_publications: Arc::clone(&self.delivery_projection_publications),
             broadcasters: Arc::clone(&self.broadcasters),
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
@@ -2193,6 +2265,130 @@ impl DatabaseSessionStore {
         Ok(())
     }
 
+    /// Broadcast an event whose durable/cache projections are already
+    /// complete. Parent fan-out is deliberately separate: delivery recovery
+    /// checkpoints each target independently so a transient parent write
+    /// cannot cause the child event to be broadcast again on retry.
+    async fn broadcast_session_event_only(&self, session_id: &str, event: SessionEvent) {
+        let (event_kind, tool_id) = classify_event_for_timing(&event);
+        if let Some(sender) = self.broadcasters.read().await.get(session_id) {
+            tracing::debug!(
+                target: "ah_timing",
+                stage = "rest_recording_broadcast",
+                session_id = %session_id,
+                event_kind = event_kind,
+                tool_execution_id = tool_id.as_deref().unwrap_or(""),
+                "REST DatabaseSessionStore: broadcasting uploaded recording event"
+            );
+            let _ = sender.send(event);
+        }
+    }
+
+    /// Persist and publish a parent wrapper in the same order as a normal
+    /// append. Durable storage precedes cache/AHR/broadcast publication so an
+    /// RLS or database failure cannot poison the cache with an event which was
+    /// never committed.
+    async fn publish_parent_session_event(
+        &self,
+        parent_id: &str,
+        org_id: &str,
+        projection_id: &str,
+        projection_event_index: usize,
+        wrapped: SessionEvent,
+    ) -> anyhow::Result<()> {
+        let append_lock = self.event_append_lock(parent_id).await;
+        let _append_guard = append_lock.lock().await;
+
+        if self.event_storage_policy.writes_to_sqlite() {
+            let (kind, payload) = durable_session_event_kind(&wrapped)?;
+            let event = ah_local_db::SessionDeliveryEvent { kind, payload };
+            let store = match self.database_access {
+                SessionDatabaseAccess::Request => {
+                    DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
+                }
+                SessionDatabaseAccess::BackgroundWorker => {
+                    DbSessionDeliveryStore::new(self.db.pool())
+                }
+            };
+            let sequence = store
+                .append_projection_event_once(
+                    parent_id,
+                    projection_id,
+                    i64::try_from(projection_event_index)?,
+                    &event,
+                )
+                .await?;
+            self.write_delivery_event_to_ahr_and_index(
+                parent_id,
+                &wrapped,
+                sequence,
+                projection_id,
+                projection_event_index,
+            )
+            .await?;
+            let durable_events = self.load_delivery_projection_events(parent_id, org_id).await?;
+            let event_offset = usize::try_from(sequence.checked_sub(1).ok_or_else(|| {
+                anyhow::anyhow!("invalid parent delivery event sequence {sequence}")
+            })?)?;
+            if durable_events.get(event_offset) != Some(&wrapped) {
+                return Err(anyhow::anyhow!(
+                    "parent delivery event {sequence} for session {parent_id} changed during projection"
+                ));
+            }
+            self.replace_cached_session_events(parent_id, &durable_events).await;
+        } else {
+            let event_index = self.cached_session_events(parent_id).await.len();
+            let sequence = i64::try_from(event_index)? + 1;
+            self.write_delivery_event_to_ahr_and_index(
+                parent_id,
+                &wrapped,
+                sequence,
+                projection_id,
+                projection_event_index,
+            )
+            .await?;
+            self.events
+                .write()
+                .await
+                .entry(parent_id.to_string())
+                .or_default()
+                .push(wrapped.clone());
+            if let Some(parent) = self.sessions.write().await.get_mut(parent_id) {
+                parent.events.push(wrapped.clone());
+                parent.touch();
+            }
+        }
+        if let Some(sender) = self.broadcasters.read().await.get(parent_id) {
+            let _ = sender.send(wrapped);
+        }
+        Ok(())
+    }
+
+    /// Resolve parent fan-out from both the live registry and the durable DAG.
+    /// The registry is process-local, so startup recovery must not rely on it.
+    /// Missing or cross-tenant parent rows are ignored: a deleted parent must
+    /// not block the child's delivery checkpoint, and a corrupted reference
+    /// must never become a cross-organization worker write.
+    async fn delivery_projection_parent_ids(
+        &self,
+        session_id: &str,
+        org_id: &str,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        let mut candidates =
+            self.parent_registry.read().await.get(session_id).cloned().unwrap_or_default();
+        if let Some(child) = self.get_session_for_tenant(session_id, org_id, false).await? {
+            candidates.extend(child.session.parent_session_ids);
+        }
+
+        let mut parents = BTreeSet::new();
+        for parent_id in candidates {
+            if self.get_session_for_tenant(&parent_id, org_id, false).await?.is_some() {
+                parents.insert(parent_id);
+            }
+        }
+        Ok(parents)
+    }
+
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         self.append_and_broadcast_event(session_id, event.clone()).await?;
 
@@ -2253,6 +2449,44 @@ impl DatabaseSessionStore {
         }
     }
 
+    async fn write_delivery_event_to_ahr_and_index(
+        &self,
+        session_id: &str,
+        event: &SessionEvent,
+        sequence: i64,
+        operation_id: &str,
+        operation_event_index: usize,
+    ) -> anyhow::Result<()> {
+        let Some(writers) = self.ahr_event_writers.as_ref() else {
+            return Ok(());
+        };
+        if !writers.policy().writes_to_ahr() {
+            return Ok(());
+        }
+        let event_idx =
+            u32::try_from(sequence.checked_sub(1).ok_or_else(|| {
+                anyhow::anyhow!("invalid durable session event sequence {sequence}")
+            })?)
+            .map_err(|_| {
+                anyhow::anyhow!("durable session event sequence {sequence} exceeds AHR")
+            })?;
+        let (_, ahr_event_idx) = writers.write_delivery_event_once(
+            session_id,
+            event,
+            operation_id,
+            operation_event_index,
+            event_idx,
+        )?;
+
+        let events_path = crate::ahr_events::events_ahr_path(writers.recordings_dir(), session_id)
+            .to_string_lossy()
+            .to_string();
+        let store = RecordingsIndexStore::new(self.db.pool());
+        store.ensure_row(session_id, &events_path).await?;
+        store.bump_acknowledged_seq(session_id, i64::from(ahr_event_idx) + 1).await?;
+        Ok(())
+    }
+
     async fn persist_event_to_sqlite(
         &self,
         session_id: &str,
@@ -2290,6 +2524,42 @@ impl DatabaseSessionStore {
                 ),
             }
         }
+        Ok(events)
+    }
+
+    /// Read canonical history for a delivery projection under the same
+    /// organization that authorized the journal operation. Hosted request
+    /// roles cannot use the raw event pool because `session_events` is behind
+    /// forced RLS; background/local stores retain their explicit broad path.
+    async fn load_delivery_projection_events(
+        &self,
+        session_id: &str,
+        org_id: &str,
+    ) -> anyhow::Result<Vec<SessionEvent>> {
+        if self.database_access == SessionDatabaseAccess::BackgroundWorker {
+            return self.load_session_events_from_sqlite(session_id).await;
+        }
+        let mut tx = self.db.begin_tenant_tx(org_id).await?;
+        let sql = match self.db.backend() {
+            ah_local_db::DatabaseBackend::Postgres => {
+                "SELECT payload FROM session_events WHERE session_id = $1 ORDER BY seq ASC"
+            }
+            ah_local_db::DatabaseBackend::Sqlite => {
+                "SELECT payload FROM session_events WHERE session_id = ? ORDER BY seq ASC"
+            }
+        };
+        let rows = sqlx::query(sql).bind(session_id).fetch_all(tx.as_mut()).await?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload: Option<String> = sqlx::Row::try_get(&row, "payload")?;
+            let Some(payload) = payload else {
+                continue;
+            };
+            events.push(serde_json::from_str(&payload).map_err(|error| {
+                anyhow::anyhow!("failed to decode durable event for session {session_id}: {error}")
+            })?);
+        }
+        tx.commit().await?;
         Ok(events)
     }
 
@@ -2358,8 +2628,62 @@ impl DatabaseSessionStore {
     }
 }
 
+/// Publish one process-local delivery target. The child broadcast and every
+/// parent fan-out use distinct keys, so retrying a failed parent does not
+/// duplicate already successful targets. Concurrent callers share a `OnceCell`:
+/// they wait for the active attempt, and only a genuinely failed initializer
+/// leaves the target available for retry.
+async fn publish_projection_target_once<F, Fut>(
+    publications: &DeliveryProjectionRegistry,
+    key: DeliveryProjectionKey,
+    publish: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let publication = publications
+        .lock()
+        .await
+        .entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+        .clone();
+
+    // `OnceCell` distinguishes an in-progress attempt from a completed one.
+    // Concurrent recovery callers wait for the owner instead of mistaking its
+    // reservation for success and advancing the durable operation checkpoint.
+    // A failed initializer leaves the cell empty, so one waiter may perform a
+    // real retry while successful publication remains process-idempotent.
+    publication.get_or_try_init(publish).await.map(|_| ())
+}
+
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
+    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
+        matches!(
+            self.database_access,
+            SessionDatabaseAccess::BackgroundWorker
+        )
+        .then(|| self.db.pool().clone())
+    }
+
+    fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
+        Some(match self.database_access {
+            SessionDatabaseAccess::Request => {
+                DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
+            }
+            SessionDatabaseAccess::BackgroundWorker => DbSessionDeliveryStore::new(self.db.pool()),
+        })
+    }
+
+    fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
+        matches!(
+            self.database_access,
+            SessionDatabaseAccess::BackgroundWorker
+        )
+        .then(|| DbSessionDeliveryStore::new(self.db.pool()))
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         self.create_session_for_team(request, None).await
     }
@@ -3335,18 +3659,7 @@ impl SessionStore for DatabaseSessionStore {
         session_id: &str,
         event: SessionEvent,
     ) -> anyhow::Result<()> {
-        let (event_kind, tool_id) = classify_event_for_timing(&event);
-        if let Some(sender) = self.broadcasters.read().await.get(session_id) {
-            tracing::debug!(
-                target: "ah_timing",
-                stage = "rest_recording_broadcast",
-                session_id = %session_id,
-                event_kind = event_kind,
-                tool_execution_id = tool_id.as_deref().unwrap_or(""),
-                "REST DatabaseSessionStore: broadcasting uploaded recording event"
-            );
-            let _ = sender.send(event.clone());
-        }
+        self.broadcast_session_event_only(session_id, event.clone()).await;
 
         if !matches!(event, SessionEvent::SubAgent(_)) {
             let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
@@ -3358,23 +3671,102 @@ impl SessionStore for DatabaseSessionStore {
                         serde_json::to_string(&event).unwrap_or_default(),
                         event.timestamp(),
                     );
-                    let parent_event_idx;
-                    {
-                        let mut events = self.events.write().await;
-                        let entry = events.entry(parent_id.clone()).or_default();
-                        parent_event_idx = entry.len() as u32;
-                        entry.push(wrapped.clone());
-                    }
-                    self.persist_event_to_sqlite(&parent_id, &wrapped).await?;
-                    self.write_event_to_ahr_and_index(&parent_id, &wrapped, parent_event_idx).await;
-                    if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
-                        let _ = sender.send(wrapped);
-                    }
+                    self.append_and_broadcast_event(&parent_id, wrapped).await?;
                 }
             }
         }
 
         Ok(())
+    }
+
+    async fn project_persisted_delivery_event(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        sequence: i64,
+        operation_id: &str,
+        operation_event_index: usize,
+        event: SessionEvent,
+    ) -> anyhow::Result<()> {
+        let append_lock = self.event_append_lock(session_id).await;
+        let _append_guard = append_lock.lock().await;
+        let event_offset = usize::try_from(sequence.checked_sub(1).ok_or_else(|| {
+            anyhow::anyhow!("invalid durable session event sequence {sequence}")
+        })?)?;
+
+        // AHR/index success is part of the projection checkpoint. This strict
+        // append is idempotent by the authoritative SQL cursor, so a crash
+        // after its flush but before the DB checkpoint cannot duplicate it.
+        self.write_delivery_event_to_ahr_and_index(
+            session_id,
+            &event,
+            sequence,
+            operation_id,
+            operation_event_index,
+        )
+        .await?;
+
+        let durable_events = self.load_delivery_projection_events(session_id, org_id).await?;
+        if durable_events.get(event_offset) != Some(&event) {
+            return Err(anyhow::anyhow!(
+                "durable event {sequence} for session {session_id} changed during projection"
+            ));
+        }
+        self.replace_cached_session_events(session_id, &durable_events).await;
+        drop(_append_guard);
+
+        publish_projection_target_once(
+            self.delivery_projection_publications.as_ref(),
+            (
+                operation_id.to_string(),
+                operation_event_index,
+                session_id.to_string(),
+            ),
+            || async {
+                self.broadcast_session_event_only(session_id, event.clone()).await;
+                Ok(())
+            },
+        )
+        .await?;
+
+        if !matches!(event, SessionEvent::SubAgent(_)) {
+            for parent_id in self.delivery_projection_parent_ids(session_id, org_id).await? {
+                let projection_id =
+                    parent_delivery_projection_id(operation_id, session_id, &parent_id);
+                let wrapped = SessionEvent::sub_agent(
+                    session_id.to_string(),
+                    parent_id.clone(),
+                    serde_json::to_string(&event).unwrap_or_default(),
+                    event.timestamp(),
+                );
+                publish_projection_target_once(
+                    self.delivery_projection_publications.as_ref(),
+                    (
+                        operation_id.to_string(),
+                        operation_event_index,
+                        parent_id.clone(),
+                    ),
+                    || {
+                        self.publish_parent_session_event(
+                            &parent_id,
+                            org_id,
+                            &projection_id,
+                            operation_event_index,
+                            wrapped,
+                        )
+                    },
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn clear_persisted_delivery_publications(&self, operation_id: &str) {
+        self.delivery_projection_publications
+            .lock()
+            .await
+            .retain(|(candidate, _, _), _| candidate != operation_id);
     }
 
     async fn subscribe_session_events(
@@ -3460,6 +3852,204 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn delivery_projection_retries_only_the_failed_publication_target() -> anyhow::Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut log = TestLog::new("delivery-projection-target-retry")?;
+        let publications = tokio::sync::Mutex::new(HashMap::new());
+        let child_key = ("child".to_string(), 7, "child".to_string());
+        let parent_key = ("child".to_string(), 7, "parent".to_string());
+        let child_calls = AtomicUsize::new(0);
+        let parent_calls = AtomicUsize::new(0);
+
+        for _ in 0..2 {
+            publish_projection_target_once(&publications, child_key.clone(), || async {
+                child_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await?;
+        }
+        let first_parent =
+            publish_projection_target_once(&publications, parent_key.clone(), || async {
+                parent_calls.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow::anyhow!("simulated parent persistence failure"))
+            })
+            .await;
+        for _ in 0..2 {
+            publish_projection_target_once(&publications, parent_key.clone(), || async {
+                parent_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await?;
+        }
+
+        let child_calls = child_calls.load(Ordering::SeqCst);
+        let parent_calls = parent_calls.load(Ordering::SeqCst);
+        let checkpoints = publications.lock().await.keys().cloned().collect::<HashSet<_>>();
+        log.record(format!(
+            "first_parent={first_parent:?} child_calls={child_calls} parent_calls={parent_calls} checkpoints={checkpoints:?}"
+        ))?;
+
+        assert!(first_parent.is_err());
+        assert_eq!(
+            child_calls, 1,
+            "a completed child broadcast must not repeat"
+        );
+        assert_eq!(
+            parent_calls, 2,
+            "a failed parent target must retry once and then remain checkpointed"
+        );
+        assert_eq!(checkpoints, HashSet::from([child_key, parent_key]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_delivery_projection_waits_for_the_real_publication_result()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut log = TestLog::new("delivery-projection-concurrent-result")?;
+        let publications = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let key = ("child".to_string(), 11, "parent".to_string());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let first_publications = Arc::clone(&publications);
+        let first_key = key.clone();
+        let first_calls = Arc::clone(&calls);
+        let first = tokio::spawn(async move {
+            publish_projection_target_once(first_publications.as_ref(), first_key, || async move {
+                first_calls.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                Err(anyhow::anyhow!("simulated first publication failure"))
+            })
+            .await
+        });
+        started_rx.await?;
+
+        let second_publications = Arc::clone(&publications);
+        let second_key = key.clone();
+        let second_calls = Arc::clone(&calls);
+        let second = tokio::spawn(async move {
+            publish_projection_target_once(
+                second_publications.as_ref(),
+                second_key,
+                || async move {
+                    second_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let returned_before_owner = second.is_finished();
+        let _ = release_tx.send(());
+        let first_result = first.await?;
+        let second_result = second.await?;
+
+        let replay_calls = Arc::clone(&calls);
+        let replay_result =
+            publish_projection_target_once(publications.as_ref(), key, || async move {
+                replay_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        let calls = calls.load(Ordering::SeqCst);
+        log.record(format!(
+            "returned_before_owner={returned_before_owner} first={first_result:?} \
+             second={second_result:?} replay={replay_result:?} calls={calls}"
+        ))?;
+
+        assert!(
+            !returned_before_owner,
+            "a concurrent caller treated in-progress publication as complete"
+        );
+        assert!(first_result.is_err());
+        assert!(second_result.is_ok());
+        assert!(replay_result.is_ok());
+        assert_eq!(
+            calls, 2,
+            "failure should retry once; success must remain exact"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delivery_recovery_rehydrates_parent_fanout_from_the_durable_dag() -> anyhow::Result<()>
+    {
+        let mut log = TestLog::new("delivery-recovery-durable-parent-fanout")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let setup = DatabaseSessionStore::new(Arc::clone(&db));
+        let parent_id = setup
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("parent session id");
+        let child_id = setup
+            .create_session(&test_request(Some(parent_id.clone())))
+            .await?
+            .pop()
+            .expect("child session id");
+        let event = SessionEvent::log(
+            SessionLogLevel::Info,
+            "recovered child delivery".to_string(),
+            None,
+            91,
+        );
+        let (kind, payload) = durable_session_event_kind(&event)?;
+        let sequence = SessionEventStore::new(db.pool())
+            .append(&child_id, &kind, Some(&payload))
+            .await?;
+
+        // Model a fresh process: the parent registry is empty even though the
+        // child row still carries its durable DAG parents.
+        let recovery = DatabaseSessionStore::new(Arc::clone(&db));
+        assert!(recovery.parent_registry.read().await.is_empty());
+        recovery
+            .project_persisted_delivery_event(
+                &child_id,
+                TenantContext::default().org_id().as_str(),
+                sequence,
+                "durable-parent-recovery-operation",
+                0,
+                event.clone(),
+            )
+            .await?;
+        // A second fresh process models a crash after parent SQL/AHR commit but
+        // before the source operation's projection checkpoint.
+        let replay = DatabaseSessionStore::new(Arc::clone(&db));
+        replay
+            .project_persisted_delivery_event(
+                &child_id,
+                TenantContext::default().org_id().as_str(),
+                sequence,
+                "durable-parent-recovery-operation",
+                0,
+                event,
+            )
+            .await?;
+        let parent_history = replay.get_session_events(&parent_id).await?;
+        log.record(format!(
+            "parent={parent_id} child={child_id} sequence={sequence} parent_history={parent_history:?}"
+        ))?;
+
+        assert_eq!(
+            parent_history
+                .iter()
+                .filter(|event| matches!(event, SessionEvent::SubAgent(sub_agent)
+                    if sub_agent.sub_agent_id == child_id.as_bytes()
+                        && sub_agent.parent_session_id == parent_id.as_bytes()))
+                .count(),
+            1,
+            "startup delivery recovery must reconstruct parent fan-out from persisted DAG metadata"
+        );
+        Ok(())
     }
 
     #[test]

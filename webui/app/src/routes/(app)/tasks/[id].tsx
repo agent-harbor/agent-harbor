@@ -38,6 +38,7 @@
 import {
   Show,
   For,
+  Suspense,
   createSignal,
   createMemo,
   createResource,
@@ -413,7 +414,38 @@ function describeApiError(error: unknown, fallback: string): string {
 // loading fallback.
 const clientOnlyResourceOptions = {};
 
+/**
+ * Route entry point whose only job is to own a Suspense boundary.
+ *
+ * `app.tsx` wraps the router root in a bare `<Suspense>` with NO fallback,
+ * which in Solid renders *nothing* while any registered resource is in
+ * flight. `createResource` registers with the Suspense context that is
+ * active at *creation* time — i.e. the enclosing component body — so a
+ * `<Suspense>` returned from inside `TaskDetailsPageInner`'s JSX is a
+ * *descendant* of that registration and cannot catch it. The boundary has to
+ * be an ancestor of the component that creates the resources, which is what
+ * this wrapper provides.
+ *
+ * Without it the whole app blanked — navbar, footer and this route's own
+ * `TaskDetailsLoadingState` alike — while `GET /sessions/{id}` was pending.
+ * Measured from a Playwright trace: with that request held for 9.2s the page
+ * stayed completely blank for the entire window (screencast frames stop and
+ * only resume after the response lands) and neither `task-details-loading`
+ * nor "Task not found" ever entered the DOM.
+ *
+ * Spec: `specs/Public/WebUI-PRD.md` expects a loading state while the task
+ * resolves, not a blank page.
+ */
 export default function TaskDetailsPage() {
+  const params = useParams();
+  return (
+    <Suspense fallback={<TaskDetailsLoadingState taskId={params['id']} />}>
+      <TaskDetailsPageInner />
+    </Suspense>
+  );
+}
+
+function TaskDetailsPageInner() {
   const params = useParams();
   const navigate = useNavigate();
   const { setBreadcrumbs } = useBreadcrumbs();

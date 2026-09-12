@@ -3141,7 +3141,7 @@ repomix-specs *args:
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix specs/ -o {{REPOMIX_OUT_DIR}}/Agent-Harbor-Specs.md --style markdown --header-text "Agent Harbor Specifications" {{args}}
 
-# Create repomix bundle of all Third-Party-Agents files
+# Create repomix bundle of all 3rd-Party-Agents files
 repomix-agent-questions *args:
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix \

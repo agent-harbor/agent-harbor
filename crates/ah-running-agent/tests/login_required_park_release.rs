@@ -51,12 +51,18 @@ impl RecordingInbox {
     }
 }
 
+#[async_trait]
 impl SessionInbox for RecordingInbox {
-    fn enqueue(&self, session_id: &str, message: &str) {
+    async fn enqueue(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> RunningAgentResult<Option<SessionLiveness>> {
         self.messages
             .lock()
             .unwrap()
             .push((session_id.to_string(), message.to_string()));
+        Ok(None)
     }
 }
 

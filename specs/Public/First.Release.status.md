@@ -357,7 +357,7 @@
   - Ensure sandbox HOME contains all required files (config, cache, OAuth tokens) with correct permissions.
   - Add opt-in redaction logging to confirm which credential schemes were used (without leaking secrets).
 - [x] Surface clear diagnostics when credentials are missing or malformed (CLI exit code, TUI banner, REST task failure message).
-- [x] Update documentation (`specs/Public/3rd-Party-Agents/Claude.md` or equivalent) to describe how credentials are detected and how users can remediate failures.
+- [x] Update documentation (`specs/Public/3rd-Party-Agents/Claude-Code.md` or equivalent) to describe how credentials are detected and how users can remediate failures.
 - [x] Publish a manual troubleshooting checklist (`just manual-test-claude-credentials`) covering platform-specific verification steps.
 
 **Verification (automated):**

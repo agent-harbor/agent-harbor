@@ -681,8 +681,120 @@ pub async fn mock_expectation_middleware(
         return mock_response_into_axum(response);
     }
 
+    if method == Method::GET && uri.path() == "/api/v1/drafts" {
+        if let Some(response) = mock_drafts_response(&state, &tenant_candidates) {
+            return response;
+        }
+    }
+
+    // Publish the caller's requested mock namespace for the rest of this
+    // request so SingleUser E2E fixtures can partition their cache writes.
+    // The URL wins when present; otherwise fall back to the body, which is the
+    // only place `POST /api/v1/tasks` records it. See
+    // `REQUESTED_MOCK_NAMESPACE`.
+    let requested_namespace =
+        explicit_scope_from_uri(&uri).or_else(|| explicit_scope_from_body(&body_bytes));
+
     let request = Request::from_parts(parts, Body::from(body_bytes));
-    next.run(request).await
+    REQUESTED_MOCK_NAMESPACE.scope(requested_namespace, next.run(request)).await
+}
+
+/// Serve `GET /api/v1/drafts` from per-test seeded mock state.
+///
+/// Sessions do not need this: `AppState::session_store` is an
+/// `Arc<dyn SessionStore>` that the mock server swaps for
+/// [`crate::mock_control_store::MockControlSessionStore`]. Drafts have no such
+/// seam — `handlers::drafts::list_drafts` builds a concrete
+/// `DraftStore::for_database` — so drafts seeded per-test via `__mock__/state`
+/// were never reachable through the REST surface at all. The dashboard got
+/// `{"items":[]}` back and fell through to the WebUI's own
+/// `createFallbackDraft()`, which meant every dashboard draft spec silently
+/// exercised the fallback draft instead of the fixture it had just seeded.
+///
+/// Short-circuiting here keeps the fix inside the mock surface instead of
+/// introducing a `DraftStore` trait seam in production code (that seam may
+/// still be worth having on its own merits, but it is far more than a
+/// test-isolation fix warrants).
+///
+/// Falls through when the resolved tenant seeded nothing, so specs that create
+/// drafts through `POST /api/v1/drafts` keep exercising the real database path.
+fn mock_drafts_response(
+    state: &MockControlState,
+    tenant_candidates: &[TenantKey],
+) -> Option<AxumResponse> {
+    for key in tenant_candidates {
+        let seeded = {
+            let Some(tenant) = state.get_tenant(key) else {
+                continue;
+            };
+            // Clone out and drop the DashMap guard before doing any further work.
+            tenant.get_drafts()
+        };
+        if seeded.is_empty() {
+            continue;
+        }
+
+        let mut items = Vec::with_capacity(seeded.len());
+        for draft in seeded {
+            match draft_task_from_mock(draft) {
+                Ok(item) => items.push(item),
+                Err(err) => {
+                    // A malformed fixture must be loud: silently serving a short
+                    // list would surface as a baffling assertion failure in the
+                    // spec that seeded it.
+                    return Some(
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("seeded mock draft could not be projected: {err}"),
+                        )
+                            .into_response(),
+                    );
+                }
+            }
+        }
+
+        items.sort_by(|left, right| left.id.cmp(&right.id));
+        return Some(Json(crate::handlers::drafts::DraftsListResponse { items }).into_response());
+    }
+
+    None
+}
+
+/// Project a mock-control draft fixture onto the REST `DraftTask` contract.
+///
+/// `__mock__/state` accepts `ah_domain_types::DraftTask` (the flat
+/// `repository`/`branch` record shape the E2E helper sends), while the REST
+/// contract exposes the nested `repo: { mode, url, branch }` form. Reuses
+/// `handlers::drafts::legacy_draft` so the mapping — in particular that an
+/// empty `repository` means `repo.mode = "none"` — cannot drift from the
+/// database path.
+fn draft_task_from_mock(mock: DraftTask) -> Result<ah_rest_api_contract::DraftTask, String> {
+    let record = ah_local_db::DraftRecord {
+        id: mock.id,
+        description: mock.description,
+        repository: mock.repository,
+        branch: if mock.branch.is_empty() {
+            None
+        } else {
+            Some(mock.branch)
+        },
+        // `legacy_draft` takes the agents directly, so the encoded `models`
+        // column it would otherwise decode is unused here.
+        models: String::new(),
+        created_at: mock.created_at.clone(),
+        updated_at: mock.created_at,
+        repository_id: mock.repository_id,
+    };
+
+    let draft = crate::handlers::drafts::legacy_draft(&record, mock.selected_agents)
+        .map_err(|err| format!("{err:?}"))?;
+
+    Ok(ah_rest_api_contract::DraftTask {
+        draft,
+        id: record.id,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+    })
 }
 
 fn match_mock_expectation(
@@ -792,6 +904,87 @@ fn uri_path_and_query(uri: &Uri) -> String {
     uri.path_and_query()
         .map(|path_and_query| path_and_query.as_str().to_string())
         .unwrap_or_else(|| uri.path().to_string())
+}
+
+tokio::task_local! {
+    /// Mock namespace explicitly requested by the in-flight request, if any.
+    ///
+    /// Set by [`mock_expectation_middleware`] for the duration of each request
+    /// so a SingleUser [`crate::mock_control_store::MockControlSessionStore`]
+    /// can partition cache writes and existing-ID reconciliation by the E2E
+    /// context that issued the request.
+    ///
+    /// Why this exists: in `DeploymentMode::SingleUser` the tenant middleware
+    /// forces every unauthenticated request to tenant zero — a deliberate
+    /// security guarantee we must not relax — and the hardened `create_task`
+    /// handler overwrites `CreateTaskRequest::org_id` with that value before
+    /// the store ever sees it. The caller's *intended* scope is therefore lost
+    /// by the time a session is persisted, which is why the mock store used to
+    /// fold the whole default tenant into every scoped read. That made parallel
+    /// Playwright specs mutually visible: a spec asserting on its own three
+    /// seeded sessions saw thirteen, the extra ten belonging to whichever
+    /// `complete-rest-*` specs happened to be running beside it.
+    ///
+    /// This value is client-controlled and is NOT tenant authority. A
+    /// MultiTenant mock store must ignore it for both reads and writes, using
+    /// the middleware-resolved org instead. It exists only to retain SingleUser
+    /// mock fixture partitioning.
+    static REQUESTED_MOCK_NAMESPACE: Option<TenantKey>;
+}
+
+/// Client-requested mock namespace, or `None` outside a mock request or when the
+/// caller did not name one. This is never authentication or tenant authority.
+pub fn current_requested_mock_namespace() -> Option<TenantKey> {
+    REQUESTED_MOCK_NAMESPACE.try_with(|scope| scope.clone()).ok().flatten()
+}
+
+#[cfg(test)]
+/// Run a unit-test future with the same namespace context the middleware sets.
+pub(crate) async fn with_requested_mock_namespace<T>(
+    namespace: Option<TenantKey>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    REQUESTED_MOCK_NAMESPACE.scope(namespace, future).await
+}
+
+/// Extract an explicitly requested mock namespace from a request's URL query.
+///
+/// Unlike [`tenant_key_candidates_from_uri`] this never falls back to a default
+/// tenant: absence of `org_id` means "caller named no scope", which the caller
+/// must be able to distinguish from "caller asked for the default tenant".
+fn explicit_scope_from_uri(uri: &Uri) -> Option<TenantKey> {
+    let mut org_id = None;
+    let mut project_id = None;
+    if let Some(query) = uri.query() {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "org_id" if !value.is_empty() => org_id = Some(value.into_owned()),
+                "project_id" if !value.is_empty() => project_id = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+    }
+    org_id.map(|org_id| TenantKey::new(org_id, project_id))
+}
+
+/// Extract an explicitly requested mock namespace from a JSON request body.
+///
+/// `POST /api/v1/tasks` carries no query string (neither `RestClient::create_task`
+/// nor the E2E `postApi` helpers add one), so for writes the body's `org_id` is
+/// the only record of the caller's SingleUser fixture namespace before the
+/// tenant middleware and `create_task` rewrite ownership to tenant zero. A
+/// MultiTenant store never consumes this value. Non-object or non-JSON bodies
+/// simply yield `None`.
+fn explicit_scope_from_body(body: &[u8]) -> Option<TenantKey> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let org_id = object.get("org_id")?.as_str().filter(|value| !value.is_empty())?;
+    let project_id = object
+        .get("project_id")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+    Some(TenantKey::new(org_id.to_string(), project_id))
 }
 
 fn tenant_key_candidates_from_uri(uri: &Uri) -> Vec<TenantKey> {

@@ -97,17 +97,24 @@ export default function Dashboard() {
   });
 
   const draftsData = createAsync(async () => {
-    // See tasksData above — drafts are also not tenant-partitioned in the
-    // mock server, so return empty for isolated test tenants.
-    const currentTenantId = tenantId();
-    if (currentTenantId) {
-      logger.log('[Dashboard CSR] Skipping drafts fetch for isolated test tenant', {
-        tenantId: currentTenantId,
-      });
-      return [];
-    }
+    // Drafts ARE tenant-partitioned now: the mock-control surface serves
+    // `GET /api/v1/drafts` from per-test seeded state for a supplied
+    // `?org_id=` (see `mock_control::mock_drafts_response`), and
+    // `listDrafts` forwards the scope. So pass it through, exactly as
+    // `sessionsData` above does.
+    //
+    // This previously returned [] whenever a tenant was present, which meant a
+    // scoped page got NO drafts and fell back to a synthesized local draft
+    // instead of the fixture it had seeded. Unlike `tasksData` above — which
+    // still has to bail out, because tasks have no mock-store path — drafts no
+    // longer need the workaround.
     logger.log('[Dashboard CSR] Fetching drafts from API...');
-    const result = await apiClient.listDrafts();
+    const params: Parameters<typeof apiClient.listDrafts>[0] = {};
+    const currentTenantId = tenantId();
+    const currentProjectId = projectId();
+    if (currentTenantId) params.tenantId = currentTenantId;
+    if (currentProjectId) params.projectId = currentProjectId;
+    const result = await apiClient.listDrafts(params);
     logger.log(`[Dashboard CSR] Fetched ${result.items.length} drafts`);
     return result.items;
   });

@@ -14,8 +14,10 @@
 //!   share-token grantee (`?st=`) — including a drive grantee **capped at
 //!   suggest** because they lack `task.steer` — or the tenant caller. When the
 //!   grant's [`ApprovalPolicy`] and the suggester's org-context authority
-//!   auto-approve (the answering-policy / autonomy-curve dial), the proposal is
-//!   delivered immediately.
+//!   auto-approve (the answering-policy / autonomy-curve dial), the proposal's
+//!   durable delivery operation is started immediately. During provisioning or
+//!   an already-running resume it remains honestly pending until the
+//!   materializer acknowledges and finalizes that operation.
 //! - `GET  /api/v1/sessions/{id}/suggestions` — an approver lists the pending
 //!   queue (`?status=` filters).
 //! - `POST /api/v1/sessions/{id}/suggestions/{sid}/approve` — approve, or
@@ -52,6 +54,7 @@
 
 use ah_local_db::{
     AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, NewSessionSuggestion,
+    SessionDeliveryAuditEvent, SessionDeliveryCompletion, SessionDeliveryState,
     SessionSuggestionRecord, SessionSuggestionStore, ShareGrantRecord, ShareGrantStore,
     TenantContext, TenantId,
 };
@@ -82,7 +85,9 @@ use std::collections::HashMap;
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::sessions::{load_session_events, require_tenant_session};
 use crate::middleware::tenant::RequestPrincipal;
-use crate::session_delivery::deliver_to_session_as;
+use crate::session_delivery::{
+    PreframedSuggestionRequest, deliver_preframed_suggestion, deliver_to_session_as,
+};
 use crate::state::AppState;
 
 // ── Attribution headers (authorization is resolved server-side) ──────────────
@@ -138,6 +143,8 @@ fn record_to_contract(rec: SessionSuggestionRecord) -> Suggestion {
         body: rec.body,
         category: rec.category,
         status: SuggestionStatus::parse(&rec.status).unwrap_or(SuggestionStatus::Pending),
+        delivery_operation_id: rec.delivery_operation_id,
+        delivery_operation_state: rec.delivery_operation_state,
         edited_body: rec.edited_body,
         decided_by: rec.decided_by,
         reason: rec.reason,
@@ -170,6 +177,17 @@ fn suggester_participant(rec: &SessionSuggestionRecord, elevated: bool) -> Parti
 
 // ── Audit ────────────────────────────────────────────────────────────────────
 
+fn suggestion_audit_origin(state: &AppState) -> serde_json::Value {
+    ah_rest_api_contract::sharing::resolve_origins(
+        state.config.public_base_url.as_deref(),
+        state.config.sharing.share_base_url.as_deref(),
+        state.server_port.unwrap_or_else(|| state.config.bind_addr.port()),
+    )
+    .ok()
+    .map(|origins| serde_json::Value::String(origins.share_origin().as_str().to_string()))
+    .unwrap_or(serde_json::Value::Null)
+}
+
 /// Record a moderated-driving lifecycle event (submit / approve / dismiss /
 /// auto_approve). Records the actor plus, on a resolution, the originator and
 /// editor in the details (`Session-Sharing.md` §"Attribution + audit": approver,
@@ -193,16 +211,7 @@ async fn audit_suggestion(
         // Session-Sharing M11 cross-mode audit: every share-lifecycle record
         // (including suggest / approve / dismiss) names the origin the link was
         // served from, matching the mint/open/view/drive/downgrade/revoke records.
-        obj.entry("origin").or_insert_with(|| {
-            ah_rest_api_contract::sharing::resolve_origins(
-                state.config.public_base_url.as_deref(),
-                state.config.sharing.share_base_url.as_deref(),
-                state.server_port.unwrap_or_else(|| state.config.bind_addr.port()),
-            )
-            .ok()
-            .map(|o| serde_json::Value::String(o.share_origin().as_str().to_string()))
-            .unwrap_or(serde_json::Value::Null)
-        });
+        obj.entry("origin").or_insert_with(|| suggestion_audit_origin(state));
     }
     let store = AuditEventStore::new(state.db.pool(), tenant_ctx);
     let event_type = match action {
@@ -555,27 +564,75 @@ const HELD_MESSAGE_AWAIT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// [`PendingAwaitRegistry`](ah_notification_routing::PendingAwaitRegistry)
 /// (`state.notification_awaiters` — the same in-process response channel
 /// [`NotificationRouter::publish_and_await`](ah_notification_routing::NotificationRouter::publish_and_await)
-/// drives) keyed by the proposal id, then awaits the approver's decision bounded
-/// by [`HELD_MESSAGE_AWAIT_TIMEOUT`]. Returns the decision text on resolution,
-/// or `None` on timeout / cancellation (the caller then returns the queued
-/// `held` outcome so the requester is never wedged).
-async fn park_held_message_for_reply(state: &AppState, suggestion_id: &str) -> Option<String> {
+/// drives) keyed by the proposal id. The durable source is also polled so a
+/// background recovery worker which finalizes after the HTTP approval handler
+/// has returned still releases this requester. Both paths are bounded by
+/// [`HELD_MESSAGE_AWAIT_TIMEOUT`]. Returns the decision text on resolution, or
+/// `None` on timeout / cancellation (the caller then returns the queued `held`
+/// outcome so the requester is never wedged).
+async fn park_held_message_for_reply(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    suggestion_id: &str,
+) -> Option<String> {
     let id = uuid::Uuid::parse_str(suggestion_id).ok()?;
-    let rx = state.notification_awaiters.insert(id);
-    match tokio::time::timeout(HELD_MESSAGE_AWAIT_TIMEOUT, rx).await {
-        Ok(Ok(AwaitOutcome::Resolved(boxed))) => {
-            use ah_notification_routing::ResponsePayload;
-            Some(match boxed.response {
-                ResponsePayload::Text { value } => value,
-                ResponsePayload::Acknowledge => "approved".to_string(),
-                other => format!("{other:?}"),
-            })
-        }
-        // Timeout, cancellation, or a dropped sender: reclaim the slot so a late
-        // resolve does not leak the oneshot, and fall back to the `held` outcome.
-        _ => {
-            let _ = state.notification_awaiters.take(id);
-            None
+    let mut rx = state.notification_awaiters.insert(id);
+    let mut deadline = Box::pin(tokio::time::sleep(HELD_MESSAGE_AWAIT_TIMEOUT));
+    let mut poll = tokio::time::interval(std::time::Duration::from_millis(250));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let store =
+        SessionSuggestionStore::for_database(state.db.as_ref(), tenant_ctx.org_id().as_str());
+    loop {
+        tokio::select! {
+            resolved = &mut rx => {
+                use ah_notification_routing::ResponsePayload;
+                return match resolved {
+                    Ok(AwaitOutcome::Resolved(boxed)) => Some(match boxed.response {
+                        ResponsePayload::Text { value } => value,
+                        ResponsePayload::Acknowledge => "approved".to_string(),
+                        other => format!("{other:?}"),
+                    }),
+                    _ => {
+                        let _ = state.notification_awaiters.take(id);
+                        None
+                    }
+                };
+            }
+            _ = poll.tick() => {
+                match store.get(suggestion_id, tenant_ctx.org_id().as_str()).await {
+                    Ok(Some(record)) if record.status == SuggestionStatus::Approved.as_str() => {
+                        let _ = state.notification_awaiters.take(id);
+                        let approver = record.decided_by.as_deref().unwrap_or("approver");
+                        return Some(format!(
+                            "approved by {approver}{}",
+                            if record.edited_body.is_some() { " (edited)" } else { "" }
+                        ));
+                    }
+                    Ok(Some(record)) if record.status == SuggestionStatus::Dismissed.as_str() => {
+                        let _ = state.notification_awaiters.take(id);
+                        return Some(match record.reason {
+                            Some(reason) => format!("dismissed: {reason}"),
+                            None => "dismissed".to_string(),
+                        });
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        let _ = state.notification_awaiters.take(id);
+                        return None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            suggestion_id,
+                            %error,
+                            "failed to poll durable held-message decision"
+                        );
+                    }
+                }
+            }
+            _ = &mut deadline => {
+                let _ = state.notification_awaiters.take(id);
+                return None;
+            }
         }
     }
 }
@@ -645,6 +702,43 @@ fn resume_awaiting_requester(
 
 // ── Delivery on approval ─────────────────────────────────────────────────────
 
+fn durable_approval_audits(
+    state: &AppState,
+    rec: &SessionSuggestionRecord,
+    approver_id: &str,
+    auto_after_delay: Option<bool>,
+) -> Vec<SessionDeliveryAuditEvent> {
+    let origin = suggestion_audit_origin(state);
+    let mut events = vec![SessionDeliveryAuditEvent {
+        action: "suggest:approve".to_string(),
+        details: serde_json::json!({
+            "originator": rec.suggester_id,
+            "approver": approver_id,
+            "editor": rec.edited_body.as_ref().map(|_| approver_id),
+            "edited": rec.edited_body.is_some(),
+            "actor": approver_id,
+            "origin": origin,
+        }),
+    }];
+    if let Some(after_delay) = auto_after_delay {
+        let mut details = serde_json::json!({
+            "originator": rec.suggester_id,
+            "approver": approver_id,
+            "auto": true,
+            "actor": approver_id,
+            "origin": suggestion_audit_origin(state),
+        });
+        if after_delay {
+            details["after_delay"] = serde_json::Value::Bool(true);
+        }
+        events.push(SessionDeliveryAuditEvent {
+            action: "suggest:auto_approve".to_string(),
+            details,
+        });
+    }
+    events
+}
+
 /// Deliver an approved proposal to the agent with nested attribution, emitting
 /// the suggester's (first-time) join announcement and recording the framing.
 /// Returns the host-generated nested attribution header the agent saw.
@@ -653,8 +747,10 @@ async fn deliver_approved(
     grant_tenant: &TenantContext,
     session_id: &str,
     rec: &SessionSuggestionRecord,
+    approver_id: &str,
     approver_name: &str,
-) -> ServerResult<String> {
+    audit_events: Vec<SessionDeliveryAuditEvent>,
+) -> ServerResult<(String, bool)> {
     let internal = require_tenant_session(state, grant_tenant, session_id).await?;
     let suggester = suggester_participant(rec, /* elevated */ true);
 
@@ -667,64 +763,58 @@ async fn deliver_approved(
         .get(&rec.suggester_id)
         .map(|e| e.state != ParticipantState::Left)
         .unwrap_or(false);
-    if !already {
-        let ts = now_millis();
-        state
-            .session_store
-            .add_session_event(
-                session_id,
-                SessionEvent::participant(&suggester, ParticipantTransition::Joined, ts),
-            )
-            .await?;
-        state
-            .session_store
-            .add_session_event(
-                session_id,
-                SessionEvent::context_injection(
-                    ContextInjectionTag::ParticipantJoined,
-                    Some(&rec.suggester_id),
-                    render_join_announcement(&suggester),
-                    ts,
-                ),
-            )
-            .await?;
-    }
-
     // Nested attribution: [from: X (suggested), approved by Y].
     let body = rec.delivered_body();
     let framed = render_suggestion_delivery(&suggester, approver_name, body);
     let marker = suggestion_framing_marker(&suggester, approver_name);
 
-    // Record the framing marker for auditability (M1 parity).
-    state
-        .session_store
-        .add_session_event(
-            session_id,
-            SessionEvent::context_injection(
-                ContextInjectionTag::Attribution,
-                Some(&rec.suggester_id),
-                marker.clone(),
-                now_millis(),
-            ),
-        )
-        .await?;
+    // Stage roster and attribution history until the delivery transport has
+    // acknowledged the complete structured frame. This preserves the expected
+    // event order without leaking a join, activation, or framing marker for a
+    // prompt the agent could not consume.
+    let ts = now_millis();
+    let transition = if already {
+        ParticipantTransition::Active
+    } else {
+        ParticipantTransition::Joined
+    };
+    let mut context_events = vec![SessionEvent::participant(&suggester, transition, ts)];
+    if !already {
+        context_events.push(SessionEvent::context_injection(
+            ContextInjectionTag::ParticipantJoined,
+            Some(&rec.suggester_id),
+            render_join_announcement(&suggester),
+            ts,
+        ));
+    }
+    context_events.push(SessionEvent::context_injection(
+        ContextInjectionTag::Attribution,
+        Some(&rec.suggester_id),
+        marker.clone(),
+        ts,
+    ));
 
     // Deliver the fully-framed text verbatim through the unified delivery path
     // (from = None: the nested header is already rendered, so it is not
     // re-framed) — it reaches the agent and is recorded on the durable history.
-    deliver_to_session_as(
+    let (_outcome, newly_finalized) = deliver_preframed_suggestion(
         state.session_store.clone(),
         state.task_controller.clone(),
-        None,
-        session_id,
-        internal.session.status,
-        &framed,
-        SessionDeliverer::Human,
-        None,
+        PreframedSuggestionRequest {
+            session_id,
+            liveness_status: internal.session.status,
+            message: &framed,
+            context_events,
+            suggestion_id: rec.id.clone(),
+            decided_by: approver_id.to_string(),
+            edited_body: rec.edited_body.clone(),
+            decided_at: now_secs(),
+            audit_events,
+        },
     )
     .await?;
 
-    Ok(marker)
+    Ok((marker, newly_finalized))
 }
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
@@ -781,7 +871,10 @@ pub async fn submit_suggestion(
     let id = uuid::Uuid::new_v4().to_string();
     let correlation = uuid::Uuid::new_v4().to_string();
     let created_at = now_secs();
-    let store = SessionSuggestionStore::new(state.db.pool());
+    let store = SessionSuggestionStore::for_database(
+        state.db.as_ref(),
+        suggester.grant_tenant.org_id().as_str(),
+    );
     let created = store
         .create(&NewSessionSuggestion {
             id: id.clone(),
@@ -831,47 +924,30 @@ pub async fn submit_suggestion(
             .or_else(|| header_str(&headers, HDR_APPROVER_NAME).map(str::to_string))
             .unwrap_or_else(|| "auto-approval policy".to_string());
         let approver_name = approver_name.as_str();
-        let marker = deliver_approved(
+        // Use the same claim -> acknowledged delivery -> finalize sequence as
+        // human and delayed-policy approvals. Leaving this immediate path
+        // outside the claim would let a concurrent approver deliver the same
+        // newly-created suggestion a second time before `resolve` ran.
+        let (decided, marker) = approve_one(
             &state,
             &suggester.grant_tenant,
-            &session_id,
-            &created,
-            approver_name,
+            ApprovalResolution {
+                session_id: &session_id,
+                suggestion_id: &created.id,
+                approver_id: approver_name,
+                approver_name,
+                edited_body: None,
+                auto_after_delay: Some(false),
+            },
         )
         .await?;
-        let decided = store
-            .resolve(
-                &created.id,
-                suggester.grant_tenant.org_id().as_str(),
-                "approved",
-                approver_name,
-                None,
-                None,
-                now_secs(),
-            )
-            .await
-            .map_err(|e| ServerError::Internal(format!("failed to record auto-approval: {e}")))?;
-        audit_suggestion(
-            &state,
-            &suggester.grant_tenant,
-            "suggest:auto_approve",
-            &session_id,
-            &decided.id,
-            Some(approver_name),
-            serde_json::json!({
-                "originator": decided.suggester_id,
-                "approver": approver_name,
-                "auto": true,
-            }),
-            true,
-        )
-        .await;
+        let delivered = decided.status == SuggestionStatus::Approved.as_str();
         return Ok((
             StatusCode::CREATED,
             Json(SubmitSuggestionResponse {
                 suggestion: record_to_contract(decided),
                 auto_approved: true,
-                attribution: Some(marker),
+                attribution: delivered.then_some(marker),
             }),
         ));
     }
@@ -903,7 +979,8 @@ pub async fn list_suggestions(
         Some("all") => None,
         Some(other) => Some(other),
     };
-    let store = SessionSuggestionStore::new(state.db.pool());
+    let store =
+        SessionSuggestionStore::for_database(state.db.as_ref(), tenant_ctx.org_id().as_str());
     let rows = store
         .list_for_session(&session_id, tenant_ctx.org_id().as_str(), status)
         .await
@@ -914,74 +991,124 @@ pub async fn list_suggestions(
 }
 
 /// Resolve one proposal to approved (verbatim or edited) and deliver it.
+struct ApprovalResolution<'a> {
+    session_id: &'a str,
+    suggestion_id: &'a str,
+    approver_id: &'a str,
+    approver_name: &'a str,
+    edited_body: Option<&'a str>,
+    auto_after_delay: Option<bool>,
+}
+
 async fn approve_one(
     state: &AppState,
     tenant_ctx: &TenantContext,
-    session_id: &str,
-    suggestion_id: &str,
-    approver_id: &str,
-    approver_name: &str,
-    edited_body: Option<&str>,
+    resolution: ApprovalResolution<'_>,
 ) -> ServerResult<(SessionSuggestionRecord, String)> {
-    let store = SessionSuggestionStore::new(state.db.pool());
+    let ApprovalResolution {
+        session_id,
+        suggestion_id,
+        approver_id,
+        approver_name,
+        edited_body,
+        auto_after_delay,
+    } = resolution;
+    let store =
+        SessionSuggestionStore::for_database(state.db.as_ref(), tenant_ctx.org_id().as_str());
     let pending = store
         .get(suggestion_id, tenant_ctx.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("failed to load suggestion: {e}")))?
         .filter(|s| s.session_id == session_id)
         .ok_or_else(|| ServerError::NotFound(format!("suggestion {suggestion_id}")))?;
+    let was_pending = pending.status == SuggestionStatus::Pending.as_str();
 
-    // Record the decision first (pending-guarded) so a concurrent approve loses
-    // the race and we never double-deliver.
-    let decided = store
-        .resolve(
-            suggestion_id,
-            tenant_ctx.org_id().as_str(),
-            "approved",
-            approver_id,
-            edited_body,
-            None,
-            now_secs(),
-        )
-        .await
-        .map_err(|e| ServerError::Conflict(format!("cannot approve suggestion: {e}")))?;
-
-    let marker = deliver_approved(state, tenant_ctx, session_id, &decided, approver_name).await?;
-
-    // A9: resume any requester parked on this held cross-agent message (`--await`)
-    // with the approval outcome. No-op on the common path (nobody parked).
-    resume_awaiting_requester(
+    // The suggestion stays honestly pending while its durable operation moves
+    // through claimed/in-flight/acknowledged. The source row is reserved by the
+    // operation id and becomes approved atomically with delivered history.
+    let mut approval = pending.clone();
+    approval.edited_body = edited_body.map(str::to_string);
+    let approval_audits = durable_approval_audits(state, &approval, approver_id, auto_after_delay);
+    let delivery = deliver_approved(
         state,
         tenant_ctx,
-        &decided,
-        ah_notification_routing::ResponsePayload::Text {
-            value: format!(
-                "approved by {approver_name}{}",
-                if edited_body.is_some() {
-                    " (edited)"
-                } else {
-                    ""
-                }
-            ),
-        },
-    );
-
-    audit_suggestion(
-        state,
-        tenant_ctx,
-        "suggest:approve",
         session_id,
-        suggestion_id,
-        Some(approver_id),
-        serde_json::json!({
-            "originator": pending.suggester_id,
-            "approver": approver_id,
-            "editor": edited_body.map(|_| approver_id),
-            "edited": edited_body.is_some(),
-        }),
-        true,
+        &approval,
+        approver_id,
+        approver_name,
+        approval_audits.clone(),
     )
     .await;
+    let (marker, _newly_finalized) = match delivery {
+        Ok((marker, newly_finalized)) => (marker, newly_finalized),
+        Err(error) => {
+            let suggester = suggester_participant(&approval, /* elevated */ true);
+            let expected_message =
+                render_suggestion_delivery(&suggester, approver_name, approval.delivered_body());
+            let expected_completion = SessionDeliveryCompletion::Suggestion {
+                suggestion_id: suggestion_id.to_string(),
+                decided_by: approver_id.to_string(),
+                edited_body: edited_body.map(str::to_string),
+                // Retry compatibility intentionally ignores the first
+                // reservation's wall-clock decision timestamp.
+                decided_at: 0,
+                audit_events: approval_audits,
+            };
+            let operation = state
+                .session_store
+                .session_delivery_store(tenant_ctx.org_id().as_str())
+                .ok_or_else(|| {
+                    ServerError::NotImplemented(
+                        "session suggestion delivery requires the durable inbox".to_string(),
+                    )
+                })?
+                .get_for_source(tenant_ctx.org_id().as_str(), "suggestion", suggestion_id)
+                .await
+                .map_err(|store_error| ServerError::Internal(store_error.to_string()))?;
+            let exact_in_progress = operation.as_ref().is_some_and(|operation| {
+                operation.session_id == session_id
+                    && operation.message == expected_message
+                    && operation.completion.retry_compatible(&expected_completion)
+                    && matches!(
+                        operation.state,
+                        SessionDeliveryState::Claimed
+                            | SessionDeliveryState::InFlight
+                            | SessionDeliveryState::Acknowledged
+                            | SessionDeliveryState::Delivered
+                    )
+            });
+            if !exact_in_progress {
+                return Err(error);
+            }
+            (suggestion_framing_marker(&suggester, approver_name), false)
+        }
+    };
+    let decided = store
+        .get(suggestion_id, tenant_ctx.org_id().as_str())
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to load finalized suggestion: {e}")))?
+        .ok_or_else(|| ServerError::Internal("finalized suggestion disappeared".into()))?;
+
+    if was_pending && decided.status == SuggestionStatus::Approved.as_str() {
+        // Wake a parked requester only after transport acknowledgement,
+        // delivered history, and source finalization committed atomically. A
+        // queued provisioning/resume operation is not an approval outcome yet.
+        resume_awaiting_requester(
+            state,
+            tenant_ctx,
+            &decided,
+            ah_notification_routing::ResponsePayload::Text {
+                value: format!(
+                    "approved by {approver_name}{}",
+                    if edited_body.is_some() {
+                        " (edited)"
+                    } else {
+                        ""
+                    }
+                ),
+            },
+        );
+    }
 
     Ok((decided, marker))
 }
@@ -995,7 +1122,7 @@ async fn approve_one(
 // proposal with `hold_reason = "auto_after_delay"` (see [`submit_suggestion`]);
 // this background sweep is what finally approves it once the delay lapses. It
 // goes through the SAME [`approve_one`] path a human approve / batch-approve
-// uses — so the delivery, nested attribution, audit, and pending-guard
+// uses -- so the delivery, nested attribution, audit, and exclusive claim
 // idempotency are all shared — attributed to the auto-approval **policy**, never
 // a spoofed human.
 
@@ -1039,12 +1166,12 @@ pub async fn run_auto_approval_sweep(state: &AppState) {
 /// proposal submitted at or before `now - delay_secs`. Injecting `now` /
 /// `delay_secs` lets a test seed a proposal with a past `created_at` and assert
 /// the transition without waiting on wall-clock. Store / delivery errors are
-/// logged and skipped — one bad row never wedges the sweep, and the
-/// pending-guard on [`SessionSuggestionStore::resolve`] keeps a concurrent human
-/// decision (or an overlapping sweep) from double-delivering.
+/// logged and skipped -- one bad row never wedges the sweep, and the delivery
+/// claim in [`approve_one`] keeps a concurrent human decision (or an
+/// overlapping sweep) from double-delivering.
 pub async fn run_auto_approval_sweep_at(state: &AppState, now: i64, delay_secs: i64) {
     let cutoff = now.saturating_sub(delay_secs);
-    let store = SessionSuggestionStore::new(state.db.pool());
+    let store = SessionSuggestionStore::new(state.background_db.pool());
     let due = match store.list_pending_due_auto_after_delay(cutoff).await {
         Ok(rows) => rows,
         Err(err) => {
@@ -1057,44 +1184,29 @@ pub async fn run_auto_approval_sweep_at(state: &AppState, now: i64, delay_secs: 
         match approve_one(
             state,
             &tenant_ctx,
-            &rec.session_id,
-            &rec.id,
-            AUTO_APPROVAL_APPROVER,
-            AUTO_APPROVAL_APPROVER,
-            None,
+            ApprovalResolution {
+                session_id: &rec.session_id,
+                suggestion_id: &rec.id,
+                approver_id: AUTO_APPROVAL_APPROVER,
+                approver_name: AUTO_APPROVAL_APPROVER,
+                edited_body: None,
+                auto_after_delay: Some(true),
+            },
         )
         .await
         {
-            Ok((decided, _marker)) => {
-                // Consistency with the immediate auto-approve path in
-                // `submit_suggestion` (which audits `suggest:auto_approve` with
-                // `auto:true`): `approve_one` audits the shared delivery under the
-                // human `suggest:approve` label, so record a targeted
-                // auto-approval audit event for THIS delayed-policy approval —
-                // attributed to the policy, `after_delay:true` — rather than
-                // leaving it recorded only as a human approve.
-                audit_suggestion(
-                    state,
-                    &tenant_ctx,
-                    "suggest:auto_approve",
-                    &rec.session_id,
-                    &rec.id,
-                    Some(AUTO_APPROVAL_APPROVER),
-                    serde_json::json!({
-                        "originator": decided.suggester_id,
-                        "approver": AUTO_APPROVAL_APPROVER,
-                        "auto": true,
-                        "after_delay": true,
-                    }),
-                    true,
-                )
-                .await;
+            Ok((decided, _marker)) if decided.status == SuggestionStatus::Approved.as_str() => {
                 tracing::info!(
                     suggestion_id = %rec.id,
                     session_id = %rec.session_id,
                     "auto-approved proposal after delay elapsed"
                 );
             }
+            Ok((_queued, _marker)) => tracing::info!(
+                suggestion_id = %rec.id,
+                session_id = %rec.session_id,
+                "auto-approval operation queued durably until session delivery resumes"
+            ),
             Err(err) => tracing::warn!(
                 suggestion_id = %rec.id,
                 error = %err,
@@ -1117,7 +1229,8 @@ async fn dismiss_one(
     approver_id: &str,
     reason: Option<&str>,
 ) -> ServerResult<SessionSuggestionRecord> {
-    let store = SessionSuggestionStore::new(state.db.pool());
+    let store =
+        SessionSuggestionStore::for_database(state.db.as_ref(), tenant_ctx.org_id().as_str());
     let existing = store
         .get(suggestion_id, tenant_ctx.org_id().as_str())
         .await
@@ -1190,18 +1303,22 @@ pub async fn approve_suggestion(
     let (decided, marker) = approve_one(
         &state,
         &tenant_ctx,
-        &session_id,
-        &suggestion_id,
-        &approver_id,
-        &approver_name,
-        edited.as_deref(),
+        ApprovalResolution {
+            session_id: &session_id,
+            suggestion_id: &suggestion_id,
+            approver_id: &approver_id,
+            approver_name: &approver_name,
+            edited_body: edited.as_deref(),
+            auto_after_delay: None,
+        },
     )
     .await?;
 
+    let delivered = decided.status == SuggestionStatus::Approved.as_str();
     Ok(Json(ResolveSuggestionResponse {
         suggestion: record_to_contract(decided),
-        delivered: true,
-        attribution: Some(marker),
+        delivered,
+        attribution: delivered.then_some(marker),
     }))
 }
 
@@ -1253,11 +1370,14 @@ pub async fn approve_suggestions_batch(
         match approve_one(
             &state,
             &tenant_ctx,
-            &session_id,
-            id,
-            &approver_id,
-            &approver_name,
-            None,
+            ApprovalResolution {
+                session_id: &session_id,
+                suggestion_id: id,
+                approver_id: &approver_id,
+                approver_name: &approver_name,
+                edited_body: None,
+                auto_after_delay: None,
+            },
         )
         .await
         {
@@ -1466,7 +1586,10 @@ pub async fn post_agent_message(
             // Advisor edge: enqueue as a proposal — it does NOT reach the agent.
             let id = uuid::Uuid::new_v4().to_string();
             let correlation = uuid::Uuid::new_v4().to_string();
-            let store = SessionSuggestionStore::new(state.db.pool());
+            let store = SessionSuggestionStore::for_database(
+                state.db.as_ref(),
+                tenant_ctx.org_id().as_str(),
+            );
             let created = store
                 .create(&NewSessionSuggestion {
                     id: id.clone(),
@@ -1510,7 +1633,9 @@ pub async fn post_agent_message(
             // requester is never wedged. `--await=false` (default) skips the
             // park entirely — the fire-and-forget queue behaviour is unchanged.
             if req.await_reply {
-                if let Some(reply) = park_held_message_for_reply(&state, &created.id).await {
+                if let Some(reply) =
+                    park_held_message_for_reply(&state, &tenant_ctx, &created.id).await
+                {
                     return Ok((
                         StatusCode::OK,
                         Json(InboundAgentMessageResponse {

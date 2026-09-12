@@ -259,7 +259,7 @@ The LS accepts endpoint overrides — verified both in `language_server
   uses default if not in enterprise mode")
 
 Because the AH LLM API Proxy already serves the native Gemini wire for
-the Gemini CLI integration (Third-Party-Agents/Gemini.md, status GREEN),
+the Gemini CLI integration (3rd-Party-Agents/Gemini-Recording-Notes.md, status GREEN),
 proxy-based integration tests are plausible: launch `language_server
 --standalone` directly with overridden endpoints and assert the starting
 prompt reaches the model. The raw-TLS-MITM interpose path
@@ -326,5 +326,5 @@ must therefore:
 - [Extras.md](Extras.md) — per-agent MCP/skill translation.
 - [LLM-Request-Capture.md](LLM-Request-Capture.md) — proxy vs MITM.
 - [3rd-Party-Agents/Gemini-CLI.md](3rd-Party-Agents/Gemini-CLI.md),
-  [Third-Party-Agents/Gemini.md](Third-Party-Agents/Gemini.md) — the
+  [3rd-Party-Agents/Gemini-Recording-Notes.md](3rd-Party-Agents/Gemini-Recording-Notes.md) — the
   existing Gemini wire support in the LLM API Proxy.

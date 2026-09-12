@@ -132,10 +132,13 @@ const POSTGRES_HOSTED_PARITY_TABLES: &[&str] = &[
     "tenant_data_keys",
 ];
 
-const POSTGRES_HOSTED_TEAM_SCOPE_INDEXES: &[&str] = &[
+/// Product-owned indexes added after the tenant-key compatibility expansion.
+/// They mention `org_id` but are not clones of a released `tenant_id` index.
+const POSTGRES_ADDITIVE_ORG_INDEXES: &[&str] = &[
     "idx_drafts_team",
     "idx_issued_svids_team",
     "idx_repos_team",
+    "idx_sessions_id_org_delivery",
     "idx_sessions_team",
     "idx_starting_points_team",
     "idx_tasks_team",
@@ -855,14 +858,14 @@ async fn assert_cloned_postgres_tenant_keys(pool: &sqlx::PgPool) {
                AND index_record.indexprs IS NULL",
         )
         .bind(table)
-        .bind(POSTGRES_HOSTED_TEAM_SCOPE_INDEXES)
+        .bind(POSTGRES_ADDITIVE_ORG_INDEXES)
         .fetch_all(pool)
         .await
         .unwrap_or_else(|error| panic!("inspect {table} org indexes: {error}"));
         // Current-serving schema-only preparation also installs product-owned
-        // team-scope indexes. They are independent additive indexes, not clones
-        // of a released tenant-key index, so exclude them from this exact
-        // tenant/org clone comparison.
+        // team-scope and durable-delivery indexes. They are independent
+        // additive indexes, not clones of a released tenant-key index, so
+        // exclude them from this exact tenant/org clone comparison.
         org_indexes.sort();
         assert_eq!(
             org_indexes, tenant_indexes,

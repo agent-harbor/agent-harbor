@@ -802,7 +802,7 @@ This works for all agents that use a sub-agent tool:
 - **Claude Code**: `Task` tool with `parentUuid` threading
 - **Codex**: Nested `function_call` entries
 - **Other agents**: Agent-specific sub-agent mechanisms (documented in
-  `specs/Public/Third-Party-Agents/*.md`)
+  `specs/Public/3rd-Party-Agents/*-Recording-Notes.md`)
 
 The sub-agent ID is the tool_use_id of the `Task` call, which is a
 stable, unique identifier. Multiple parallel sub-agents each have
@@ -1077,7 +1077,7 @@ they should not become ordinary CI-gating tests.
 - `crates/ah-agents/src/session_watchers/` — per-agent session file parsers
 - `crates/llm-api-proxy/src/notification_socket.rs` — expected event protocol
 - `crates/ah-core/src/observed_events.rs` — ObservedEventTimeline (target of fusion output)
-- `specs/Public/Third-Party-Agents/*.md` — agent-specific session file formats
+- `specs/Public/3rd-Party-Agents/*-Recording-Notes.md` — agent-specific session file formats
 - `specs/Public/LLM-Request-Capture.md` — LLM request capture, routing, trust injection, and provider parsing
 - [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md) — the milestone that wires this fusion pipeline into the in-VM recorder; SC17 extends it with MITM + trace-shim observers
 - [Command-Execution-Tracing.md](Command-Execution-Tracing.md) — the shim that produces `CommandExecuted` events the fusion buffer correlates with `LlmRequest`

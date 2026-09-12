@@ -539,11 +539,12 @@ impl Backstore for RealBackstore {
 
     fn snapshot_clonefile_materialize(
         &self,
-        snapshot_name: &str,
+        snapshot_id: SnapshotId,
         upper_files: &[(std::path::PathBuf, std::path::PathBuf)],
     ) -> FsResult<()> {
-        // Create snapshot directory
-        let snapshot_dir = self.root.join("snapshots").join(snapshot_name);
+        // Keyed by the snapshot ID, never the caller-supplied name: see the
+        // `Backstore::snapshot_clonefile_materialize` doc comment for why.
+        let snapshot_dir = self.root.join("snapshots").join(snapshot_id.to_string());
         std::fs::create_dir_all(&snapshot_dir)?;
 
         // For each upper file, create a clonefile copy using native APFS clonefile
@@ -744,11 +745,12 @@ impl Backstore for MockApfsBackstore {
 
     fn snapshot_clonefile_materialize(
         &self,
-        snapshot_name: &str,
+        snapshot_id: SnapshotId,
         upper_files: &[(std::path::PathBuf, std::path::PathBuf)],
     ) -> FsResult<()> {
-        // Create snapshot directory
-        let snapshot_dir = self.root.path().join("snapshots").join(snapshot_name);
+        // Keyed by the snapshot ID, never the caller-supplied name: see the
+        // `Backstore::snapshot_clonefile_materialize` doc comment for why.
+        let snapshot_dir = self.root.path().join("snapshots").join(snapshot_id.to_string());
         std::fs::create_dir_all(&snapshot_dir)?;
 
         // For each upper file, create a clonefile copy using mock reflink (copy)
@@ -2519,8 +2521,10 @@ mod benches {
         assert_eq!(snapshots[0].0, snap);
         assert_eq!(snapshots[0].1, Some("clonefile_test".to_string()));
 
-        // Check that snapshot directory was created with cloned files
-        let snapshot_dir = ramdisk_backstore.root_path().join("snapshots").join("clonefile_test");
+        // Check that snapshot directory was created with cloned files.
+        // The directory is keyed by the snapshot ID, not its display name —
+        // see `Backstore::snapshot_clonefile_materialize`.
+        let snapshot_dir = ramdisk_backstore.root_path().join("snapshots").join(snap.to_string());
         assert!(snapshot_dir.exists());
 
         // Check that the content file was cloned in the snapshot
@@ -2640,9 +2644,10 @@ mod benches {
         assert_eq!(snapshots[0].0, empty_snap);
         assert_eq!(snapshots[0].1, Some("empty_snapshot".to_string()));
 
-        // Check that snapshot directory was created even though it's empty
+        // Check that snapshot directory was created even though it's empty.
+        // Keyed by snapshot ID, not display name.
         let empty_snapshot_dir =
-            ramdisk_backstore.root_path().join("snapshots").join("empty_snapshot");
+            ramdisk_backstore.root_path().join("snapshots").join(empty_snap.to_string());
         assert!(empty_snapshot_dir.exists());
         assert!(empty_snapshot_dir.is_dir());
 
@@ -2655,13 +2660,14 @@ mod benches {
         core.write(&pid, h, 0, b"UPPER")?;
         core.close(&pid, h)?;
 
-        let _snap_with_files = core.snapshot_create(Some("snapshot_with_files"))?;
+        let snap_with_files = core.snapshot_create(Some("snapshot_with_files"))?;
         let snapshots = core.snapshot_list();
         assert_eq!(snapshots.len(), 2);
 
-        // Check that second snapshot has the cloned content file
+        // Check that second snapshot has the cloned content file.
+        // Keyed by snapshot ID, not display name.
         let file_snapshot_dir =
-            ramdisk_backstore.root_path().join("snapshots").join("snapshot_with_files");
+            ramdisk_backstore.root_path().join("snapshots").join(snap_with_files.to_string());
         assert!(file_snapshot_dir.exists());
 
         let entries: Vec<_> =

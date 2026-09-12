@@ -23,8 +23,9 @@
 //!
 //! - Multi-turn prompt injection works via `harness.send_prompt(text)`. The
 //!   harness routes the prompt through `TaskManager::send_prompt`, which
-//!   forwards a `TaskManagerMessage::SendPrompt` frame to the launcher's
-//!   side connection, which dispatches into `AcpAgentSession::send_prompt`.
+//!   forwards a stable `TaskManagerMessage::SendPromptOperation` frame to the
+//!   launcher's side connection, which dispatches into
+//!   `AcpAgentSession::send_prompt` and returns a matching acknowledgement.
 
 use acp_client_runs_scenario::local_task_harness::LocalTaskHarnessBuilder;
 use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
@@ -33,17 +34,48 @@ use ah_scenario_format::Scenario;
 use anyhow::Result;
 use ci_skip_tracker::skip_if_path_missing;
 use serial_test::serial;
-use std::path::PathBuf;
 use std::time::Duration;
+use std::{fs::File, io::Write, path::PathBuf};
 use tempfile::TempDir;
 use tracing::info;
+
+struct FailureLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl FailureLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "acp-client-runs-scenario-{name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let file = File::create(&path).expect("create ACP scenario test log");
+        Self { path, file }
+    }
+}
+
+impl Drop for FailureLog {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
 
 /// Initialize logging for tests
 fn init_logging() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .with_test_writer()
         .try_init();
@@ -101,6 +133,7 @@ async fn test_local_task_harness_creation() -> Result<()> {
 #[tokio::test]
 #[serial]
 async fn test_local_task_harness_send_prompt_round_trip() -> Result<()> {
+    let mut log = FailureLog::new("local-task-harness-send-prompt-round-trip");
     init_logging();
     info!("Test: test_local_task_harness_send_prompt_round_trip");
 
@@ -123,6 +156,7 @@ async fn test_local_task_harness_send_prompt_round_trip() -> Result<()> {
     // First turn: drive a prompt and assert the agent emits at least one
     // structured event, including a Status event.
     let events = harness.send_prompt("Say hello").await?;
+    let _ = writeln!(log.file, "events={events:#?}");
     assert!(
         !events.is_empty(),
         "expected at least one event from send_prompt; got none"
@@ -134,6 +168,49 @@ async fn test_local_task_harness_send_prompt_round_trip() -> Result<()> {
     );
 
     harness.cleanup().await?;
+    Ok(())
+}
+
+/// Explicit harness cleanup must travel through the task manager's cancellation
+/// protocol before the owned process tree is reaped. Otherwise the recorder
+/// observes only EOF/nonzero and truthfully reports a spurious task failure.
+#[tokio::test]
+#[serial]
+async fn local_task_harness_cleanup_records_orderly_cancellation_before_reap() -> Result<()> {
+    let mut log = FailureLog::new("local-task-harness-orderly-cleanup");
+    init_logging();
+    let temp_dir = TempDir::new()?;
+    let scenario_path = scenarios_dir().join("event-types").join("llm-response-text.yaml");
+    assert!(scenario_path.exists());
+
+    let mut harness = LocalTaskHarnessBuilder::new(scenario_path)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(15))
+        .idle_timeout(Duration::from_secs(2))
+        .build()
+        .await?;
+    let events = harness.send_prompt("Exercise orderly teardown").await?;
+    let cleanup_result = harness.cleanup().await;
+    writeln!(
+        log.file,
+        "events={events:#?}\ncleanup_result={cleanup_result:?}\ncleanup_terminal_state={:?}\nterminated_owned_process_ids={:?}",
+        harness.cleanup_terminal_state(),
+        harness.terminated_owned_process_ids(),
+    )?;
+
+    assert!(
+        cleanup_result.is_ok(),
+        "orderly teardown failed: {cleanup_result:?}"
+    );
+    assert_eq!(
+        harness.cleanup_terminal_state(),
+        Some(ah_domain_types::TaskState::Cancelled),
+        "explicit cleanup must be observed as cancellation, never unexpected EOF/nonzero"
+    );
+    assert!(
+        !harness.terminated_owned_process_ids().is_empty(),
+        "teardown regression did not own a real process tree"
+    );
     Ok(())
 }
 

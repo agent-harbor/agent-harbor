@@ -9,7 +9,8 @@
 # specs/Public/Org-Team.milestones.org OT8.
 #
 # Features:
-# - Runtime-only request-role DSN, org-context signer, and auth credentials
+# - Runtime-only request-role and narrow maintenance-resolver DSNs,
+#   org-context signer, and auth credentials
 # - Explicit bind address and port
 # - Security hardening with systemd sandboxing
 #
@@ -81,13 +82,18 @@ in
         serving process. The file must live outside the Nix store and contain:
 
           AH_SERVING_DATABASE_URL=postgresql://ah_request:...@db/agent_harbor
+          AH_MAINTENANCE_DATABASE_URL=postgresql://dedicated-jit-login:...@db/agent_harbor
           AH_ORG_CONTEXT_HMAC_KEY=exact-32-byte-hex-or-base64
           ADMIN_API_BEARER_TOKENS=admin-token
 
         Tenant portal deployments additionally provide
-        PORTAL_API_SESSION_TOKENS. PORTAL_API_ACCEPT_API_KEYS is deliberately
-        unsupported for the restricted request role because an unscoped key
-        prefix lookup cannot safely establish organization context first.
+        PORTAL_API_SESSION_TOKENS and/or PORTAL_API_ACCEPT_API_KEYS. Enabling
+        hosted API-key authentication also requires a distinct
+        AH_MAINTENANCE_DATABASE_URL whose non-owner JIT login can become the
+        exact prepared SELECT-only maintenance role. The binary validates both
+        its session and active principal and uses it only for the read-only
+        pre-org candidate lookup; all post-verification lifecycle checks and
+        writes return to the signed request-role transaction.
 
         Secret values are read only by systemd at process start. This module
         never renders a database URL, HMAC key, or authentication token into a

@@ -17,10 +17,9 @@
 //!   `SessionResumed{deliverer}`.
 //!
 //! But nothing wired the deliver side's live-push to the park side's release: a
-//! `Session::deliver` on a question-parked live session called
-//! `LiveAgentBridge::send_input(Prompt)` → `TaskController::inject_message`,
-//! which pushes a prompt to the recorder socket — it does **not** resolve the
-//! held `request_permission` RPC, so the real agent stays blocked forever. The
+//! `Session::deliver` on a question-parked live session called a generic live
+//! transport that did **not** resolve the held `request_permission` RPC, so the
+//! real agent stayed blocked forever. The
 //! answer (whether the Manager's or the human's) never reached the agent.
 //!
 //! This module is that missing bridge. The [`BlockingQuestionAgent`] is a
@@ -92,6 +91,11 @@ impl ParkedQuestionRegistry {
         self.parked.lock().expect("parked registry poisoned").get(session_id).cloned()
     }
 
+    /// Atomically consume the readiness lease for one parked question.
+    fn take_parked(&self, session_id: &str) -> Option<ParkedQuestion> {
+        self.parked.lock().expect("parked registry poisoned").remove(session_id)
+    }
+
     /// `true` if any session is currently parked.
     pub fn is_empty(&self) -> bool {
         self.parked.lock().expect("parked registry poisoned").is_empty()
@@ -152,8 +156,8 @@ async fn release_parked_question(
     session_id: &str,
     answer: &str,
 ) -> RunningAgentResult<()> {
-    let parked = registry.parked_for(session_id).ok_or_else(|| {
-        RunningAgentError::SendFailed(format!(
+    let parked = registry.take_parked(session_id).ok_or_else(|| {
+        RunningAgentError::not_supported(format!(
             "no blocking question parked for session {session_id} to release with answer {answer:?}"
         ))
     })?;
@@ -169,7 +173,7 @@ async fn release_parked_question(
 
     let released = acp_client.answer_question(&parked.request_id, blocking_answer).await;
     if !released {
-        return Err(RunningAgentError::SendFailed(format!(
+        return Err(RunningAgentError::not_supported(format!(
             "blocking question {} for session {session_id} had no waiting request_permission RPC to release",
             parked.request_id
         )));
@@ -177,14 +181,14 @@ async fn release_parked_question(
     Ok(())
 }
 
-/// A [`TaskController`] whose `inject_message` RELEASES the session's parked
+/// A [`TaskController`] whose structured-prompt delivery RELEASES the session's parked
 /// blocking question (via [`RestAcpClient::answer_question`]) instead of pushing
 /// a prompt to a running backend.
 ///
 /// This is the production-faithful bridge for a question-parked live session:
 /// both delivery paths build their live handle as a
 /// [`LiveAgentBridge`](crate::session_delivery::LiveAgentBridge) over a
-/// `TaskController` and route `send_input(Prompt)` → `inject_message`. Supplying
+/// `TaskController` and route `send_input(Prompt)` -> `send_prompt`. Supplying
 /// this controller makes that push resolve the held ACP RPC, so the Manager's or
 /// the human's answer — delivered through the unchanged
 /// [`deliver_manager_decision`](crate::session_delivery::deliver_manager_decision)
@@ -220,6 +224,32 @@ impl TaskController for BlockingQuestionReleaseController {
         release_parked_question(&self.acp_client, &self.registry, session_id, message)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    async fn structured_prompt_ready(&self, session_id: &str) -> bool {
+        self.registry.parked_for(session_id).is_some()
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        release_parked_question(&self.acp_client, &self.registry, session_id, message)
+            .await
+            .map_err(|error| match error {
+                RunningAgentError::NotSupported(_) | RunningAgentError::NotRunning(_) => {
+                    ah_core::structured_prompt::StructuredPromptDeliveryError::unavailable(
+                        session_id,
+                    )
+                }
+                error => {
+                    ah_core::structured_prompt::StructuredPromptDeliveryError::DeliveryFailed {
+                        session_id: session_id.to_string(),
+                        detail: error.to_string(),
+                    }
+                }
+            })
     }
 }
 
@@ -379,8 +409,15 @@ mod tests {
 
     #[derive(Default)]
     struct NoopInbox;
+    #[async_trait]
     impl SessionInbox for NoopInbox {
-        fn enqueue(&self, _session_id: &str, _message: &str) {}
+        async fn enqueue(
+            &self,
+            _session_id: &str,
+            _message: &str,
+        ) -> RunningAgentResult<Option<SessionLiveness>> {
+            Ok(None)
+        }
     }
 
     /// The registry records the allow option and correlates it by request id.
@@ -437,5 +474,9 @@ mod tests {
         }
         // The pending question is consumed.
         assert!(!acp.has_pending_question("req-42").await);
+        assert!(
+            registry.is_empty(),
+            "released question must revoke readiness"
+        );
     }
 }

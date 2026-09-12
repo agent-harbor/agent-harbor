@@ -775,9 +775,14 @@ pub struct DraftRecord {
 /// Database operations for repositories.
 pub struct RepoStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
     tenant: &'a crate::tenant::TenantContext,
     /// Active team sub-scope (Org-Team OT4). See [`TaskStore::with_team`].
     team: Option<crate::tenant::TeamId>,
+    /// Whether explicitly organization-level rows may accompany an active
+    /// team's rows. Request handlers derive this from authenticated org
+    /// authority; local callers retain the historical permissive default.
+    include_org_level: bool,
 }
 
 impl<'a> RepoStore<'a> {
@@ -787,8 +792,29 @@ impl<'a> RepoStore<'a> {
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
         Self {
             pool,
+            database: None,
             tenant,
             team: None,
+            include_org_level: true,
+        }
+    }
+
+    /// Construct a request-scoped repository store from a typed database.
+    ///
+    /// Hosted PostgreSQL callers must use this constructor so every logical
+    /// operation establishes the authenticated, signed organization context on
+    /// the same transaction that executes the repository SQL. [`Self::new`]
+    /// remains the explicit SQLite/local constructor and refuses PostgreSQL.
+    pub fn for_database(
+        database: &'a crate::Database,
+        tenant: &'a crate::tenant::TenantContext,
+    ) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+            tenant,
+            team: None,
+            include_org_level: true,
         }
     }
 
@@ -798,18 +824,92 @@ impl<'a> RepoStore<'a> {
         self
     }
 
+    /// Control visibility of explicitly organization-level repository rows.
+    ///
+    /// An ordinary team member may read only the selected team's rows. Owners,
+    /// operators, and explicit local/non-commercial callers may additionally
+    /// read `team_id IS NULL` rows. With no selected team, denying org-level
+    /// access produces an empty scope rather than widening to the whole org.
+    pub fn with_org_level_access(mut self, include_org_level: bool) -> Self {
+        self.include_org_level = include_org_level;
+        self
+    }
+
+    async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'a, Any>> {
+        if let Some(database) = self.database {
+            return database.begin_tenant_tx(self.tenant.org_id().as_str()).await;
+        }
+
+        let mut tx = self.pool.begin().await?;
+        if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            return Err(crate::Error::generic(
+                "PostgreSQL RepoStore refused: use RepoStore::for_database with an explicit org-context provider",
+            ));
+        }
+        Ok(tx)
+    }
+
+    fn team_clause(&self) -> &'static str {
+        match (self.team.is_some(), self.include_org_level) {
+            (true, true) => " AND (CAST(team_id AS TEXT) = ? OR team_id IS NULL)",
+            (true, false) => " AND CAST(team_id AS TEXT) = ?",
+            // A typed request with no selected team is an organization-level
+            // view, not authority to enumerate every team's rows. Keep the
+            // historical whole-org behavior only for the explicit SQLite/local
+            // constructor, where there is no commercial team selector.
+            (false, true) if self.database.is_none() => "",
+            (false, true) => " AND team_id IS NULL",
+            (false, false) => " AND 1 = 0",
+        }
+    }
+
+    fn select_projection(conn: &mut sqlx::AnyConnection) -> &'static str {
+        if crate::db_time::conn_is_postgres(conn) {
+            r#"CAST(id AS BIGINT), vcs, root_path, remote_url, default_branch,
+               to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#
+        } else {
+            "id, vcs, root_path, remote_url, default_branch, created_at"
+        }
+    }
+
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<RepoRecord> {
+        Ok(RepoRecord {
+            id: row.try_get(0)?,
+            vcs: row.try_get(1)?,
+            root_path: row.try_get(2)?,
+            remote_url: row.try_get(3)?,
+            default_branch: row.try_get(4)?,
+            created_at: row.try_get(5)?,
+        })
+    }
+
     /// Insert a new repository record.
     ///
     /// The repository is automatically assigned to the tenant from the TenantContext.
     pub async fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
-        let sql = portable(
-            self.pool,
-            r#"
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let id_projection = if is_postgres {
+            "CAST(id AS BIGINT)"
+        } else {
+            "id"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
             INSERT INTO repos (org_id, team_id, vcs, root_path, remote_url, default_branch, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
-            "#,
-        )
-        .await?;
+            VALUES ({org_expression}, ?, ?, ?, ?, ?, {timestamp_expression})
+            RETURNING {id_projection}
+            "#
+            ),
+        );
         let row = sqlx::query(&sql)
             .bind(self.tenant.org_id().as_str())
             .bind(self.team.as_ref().map(|t| t.as_str()))
@@ -818,9 +918,10 @@ impl<'a> RepoStore<'a> {
             .bind(&record.remote_url)
             .bind(&record.default_branch)
             .bind(&record.created_at)
-            .fetch_one(self.pool)
+            .fetch_one(tx.as_mut())
             .await?;
         let id: i64 = row.try_get(0)?;
+        tx.commit().await?;
         Ok(id)
     }
 
@@ -828,31 +929,28 @@ impl<'a> RepoStore<'a> {
     ///
     /// Only returns the repository if it belongs to the current tenant.
     pub async fn get_by_root_path(&self, root_path: &str) -> crate::Result<Option<RepoRecord>> {
-        let sql = portable(
-            self.pool,
-            r#"
-            SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE root_path = ? AND org_id = ?
-            "#,
-        )
-        .await?;
-        let row = sqlx::query(&sql)
-            .bind(root_path)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_optional(self.pool)
-            .await?;
-
-        match row {
-            Some(row) => Ok(Some(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            })),
-            None => Ok(None),
+        let mut tx = self.begin_operation().await?;
+        let projection = Self::select_projection(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} FROM repos \
+                 WHERE root_path = ? AND CAST(org_id AS TEXT) = ?{}",
+                self.team_clause()
+            ),
+        );
+        let mut query = sqlx::query(&sql).bind(root_path).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str());
         }
+        let record = query
+            .fetch_optional(tx.as_mut())
+            .await?
+            .as_ref()
+            .map(Self::map_row)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// List all repositories for the current tenant.
@@ -860,32 +958,23 @@ impl<'a> RepoStore<'a> {
     /// When an active team is set (Org-Team OT4), this narrows to the team's
     /// rows plus org-level (`team_id IS NULL`) rows.
     pub async fn list(&self) -> crate::Result<Vec<RepoRecord>> {
-        let mut sql = String::from(
-            "SELECT id, vcs, root_path, remote_url, default_branch, created_at \
-             FROM repos WHERE org_id = ?",
+        let mut tx = self.begin_operation().await?;
+        let projection = Self::select_projection(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} FROM repos WHERE CAST(org_id AS TEXT) = ?{} \
+                 ORDER BY created_at DESC",
+                self.team_clause()
+            ),
         );
-        if self.team.is_some() {
-            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
-        }
-        sql.push_str(" ORDER BY created_at DESC");
-        let sql = portable(self.pool, &sql).await?;
         let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
         if let Some(team) = self.team.as_ref() {
-            query = query.bind(team.as_str().to_string());
+            query = query.bind(team.as_str());
         }
-        let rows = query.fetch_all(self.pool).await?;
-
-        let mut repos = Vec::new();
-        for row in rows {
-            repos.push(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            });
-        }
+        let rows = query.fetch_all(tx.as_mut()).await?;
+        let repos = rows.iter().map(Self::map_row).collect::<crate::Result<Vec<_>>>()?;
+        tx.commit().await?;
         Ok(repos)
     }
 
@@ -893,28 +982,28 @@ impl<'a> RepoStore<'a> {
     ///
     /// Only returns the repository if it belongs to the current tenant.
     pub async fn get_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE id = ? AND org_id = ?
-            "#,
-        )
-        .bind(id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
-
-        match row {
-            Some(row) => Ok(Some(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            })),
-            None => Ok(None),
+        let mut tx = self.begin_operation().await?;
+        let projection = Self::select_projection(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} FROM repos \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?{}",
+                self.team_clause()
+            ),
+        );
+        let mut query = sqlx::query(&sql).bind(id).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str());
         }
+        let record = query
+            .fetch_optional(tx.as_mut())
+            .await?
+            .as_ref()
+            .map(Self::map_row)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(record)
     }
 }
 
@@ -2928,6 +3017,12 @@ pub struct FeedbackRequestRecord {
     pub timeout: Option<String>,
     /// Current status of this feedback request
     pub status: FeedbackStatus,
+    /// Durable Manager-answer delivery operation, while one exists. The
+    /// request remains Pending until that operation is acknowledged and
+    /// finalized atomically.
+    pub delivery_operation_id: Option<String>,
+    /// Current state of the durable Manager-answer delivery operation.
+    pub delivery_operation_state: Option<String>,
     /// User's response (JSON value)
     pub response: Option<serde_json::Value>,
     /// Optional user comment submitted with the response.
@@ -3027,15 +3122,114 @@ pub struct FeedbackRequestFilter {
 /// Feedback requests are used for asynchronous human feedback during loop execution.
 pub struct FeedbackRequestStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
     tenant: &'a crate::tenant::TenantContext,
 }
 
 impl<'a> FeedbackRequestStore<'a> {
+    /// Apply expired durable-delivery lease transitions before exposing an
+    /// operation state through feedback projections.
+    ///
+    /// This makes read-only post-crash polling sufficient to expose a
+    /// pre-send claim as retryable and a post-send claim as uncertain.  The
+    /// latter must remain quarantined until explicit reconciliation.
+    async fn recover_expired_delivery_leases(&self) -> crate::Result<()> {
+        let store = match self.database {
+            Some(database) => {
+                crate::session_delivery_operations::SessionDeliveryStore::for_database(
+                    database,
+                    self.tenant.org_id().as_str(),
+                )
+            }
+            None => crate::session_delivery_operations::SessionDeliveryStore::new(self.pool),
+        };
+        store.recover_stale_claims().await.map(|_| ()).map_err(|error| {
+            crate::Error::generic(format!(
+                "failed to recover expired feedback delivery leases: {error}"
+            ))
+        })
+    }
+
+    /// Keep `AnyRow` decoding backend-neutral. PostgreSQL exposes JSONB and
+    /// TIMESTAMPTZ with backend-specific type metadata that sqlx's `Any`
+    /// driver cannot decode into the strings used by the public record model.
+    /// Casting at the projection boundary also keeps JSON parsing centralized
+    /// in [`Self::map_row`].
+    fn row_projection(is_postgres: bool) -> &'static str {
+        if is_postgres {
+            "CAST(id AS BIGINT) AS id, task_id, feedback_type, question, \
+             CAST(options AS TEXT) AS options, \
+             CAST(attachments AS TEXT) AS attachments, \
+             CAST(context AS TEXT) AS context, \
+             session_id, content_dir, timeout, status, \
+             CAST(response AS TEXT) AS response, response_comment, \
+             CAST(created_at AS TEXT) AS created_at, \
+             CAST(updated_at AS TEXT) AS updated_at, \
+             CAST(expires_at AS TEXT) AS expires_at, \
+             responder_user_id, delivery_operation_id"
+        } else {
+            "id, task_id, feedback_type, question, options, attachments, context, \
+             session_id, content_dir, timeout, status, response, response_comment, \
+             created_at, updated_at, expires_at, responder_user_id, delivery_operation_id"
+        }
+    }
+
     /// Create a new FeedbackRequestStore with the given database pool and tenant context.
     ///
     /// All operations will be automatically scoped to the tenant in the context.
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+        Self {
+            pool,
+            database: None,
+            tenant,
+        }
+    }
+
+    /// Construct a request-scoped store whose PostgreSQL operations establish
+    /// the signed transaction-local tenant context required by forced RLS.
+    pub fn for_database(
+        database: &'a crate::Database,
+        tenant: &'a crate::tenant::TenantContext,
+    ) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+            tenant,
+        }
+    }
+
+    async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'a, Any>> {
+        if let Some(database) = self.database {
+            database.begin_tenant_tx(self.tenant.org_id().as_str()).await
+        } else {
+            Ok(self.pool.begin().await?)
+        }
+    }
+
+    async fn get_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        id: FeedbackRequestId,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let is_postgres = crate::db_time::conn_is_postgres(conn);
+        let projection = Self::row_projection(is_postgres);
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            conn,
+            &format!(
+                "SELECT {projection}, \
+                   (SELECT state FROM session_delivery_operations delivery \
+                     WHERE delivery.operation_id = feedback_requests.delivery_operation_id) \
+                     AS delivery_operation_state \
+                 FROM feedback_requests WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+        row.as_ref().map(Self::map_row).transpose()
     }
 
     /// Create a new feedback request and return the created record.
@@ -3051,36 +3245,49 @@ impl<'a> FeedbackRequestStore<'a> {
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
 
-        let mut transaction = self.pool.begin().await?;
-        let row = sqlx::query(
-            r#"
+        let mut transaction = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let projection = Self::row_projection(is_postgres);
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
             INSERT INTO feedback_requests (
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-            RETURNING id, task_id, feedback_type, question, options,
-                      attachments, context, session_id, content_dir, timeout,
-                      status, response, response_comment, created_at, updated_at, expires_at,
-                      responder_user_id
+            VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
+                    {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
+                    {timestamp_expression}, {timestamp_expression})
+            RETURNING {projection},
+                      NULL AS delivery_operation_state
             "#,
-        )
-        .bind(self.tenant.org_id().as_str())
-        .bind(&params.task_id)
-        .bind(params.feedback_type.to_string())
-        .bind(&params.question)
-        .bind(&options_json)
-        .bind(&attachments_json)
-        .bind(&context_json)
-        .bind(&params.session_id)
-        .bind(&params.content_dir)
-        .bind(&params.timeout)
-        .bind(&now)
-        .bind(&now)
-        .bind(&params.expires_at)
-        .fetch_one(&mut *transaction)
-        .await?;
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&params.task_id)
+            .bind(params.feedback_type.to_string())
+            .bind(&params.question)
+            .bind(&options_json)
+            .bind(&attachments_json)
+            .bind(&context_json)
+            .bind(&params.session_id)
+            .bind(&params.content_dir)
+            .bind(&params.timeout)
+            .bind(&now)
+            .bind(&now)
+            .bind(&params.expires_at)
+            .fetch_one(&mut *transaction)
+            .await?;
 
         let record = Self::map_row(&row)?;
         // SQLite's SQLx executor returns from `fetch_one` after receiving the
@@ -3096,24 +3303,11 @@ impl<'a> FeedbackRequestStore<'a> {
     ///
     /// Only returns the feedback request if it belongs to the current tenant.
     pub async fn get(&self, id: FeedbackRequestId) -> crate::Result<Option<FeedbackRequestRecord>> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, task_id, feedback_type, question, options,
-                   attachments, context, session_id, content_dir, timeout,
-                   status, response, response_comment, created_at, updated_at, expires_at,
-                   responder_user_id
-            FROM feedback_requests WHERE id = ? AND org_id = ?
-            "#,
-        )
-        .bind(id.0)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
-
-        match row {
-            Some(row) => Ok(Some(Self::map_row(&row)?)),
-            None => Ok(None),
-        }
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
+        let record = self.get_on(tx.as_mut(), id).await?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Update a feedback request with the given parameters.
@@ -3126,9 +3320,10 @@ impl<'a> FeedbackRequestStore<'a> {
         id: FeedbackRequestId,
         params: &UpdateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
-        // First, fetch the current record to merge with updates
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
         let current = self
-            .get(id)
+            .get_on(tx.as_mut(), id)
             .await?
             .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
 
@@ -3146,52 +3341,85 @@ impl<'a> FeedbackRequestStore<'a> {
         // a previously stamped human responder.
         let responder_user_id = params.responder_user_id.clone().or(current.responder_user_id);
 
-        sqlx::query(
-            r#"
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
             UPDATE feedback_requests
-            SET status = ?, response = ?, response_comment = ?, updated_at = ?, responder_user_id = ?
-            WHERE id = ? AND org_id = ?
+            SET status = ?, response = {json_expression}, response_comment = ?,
+                updated_at = {timestamp_expression}, responder_user_id = ?
+            WHERE id = ? AND org_id = {org_expression}
+              AND delivery_operation_id IS NULL
             "#,
-        )
-        .bind(status.to_string())
-        .bind(&response_json)
-        .bind(&response_comment)
-        .bind(&now)
-        .bind(&responder_user_id)
-        .bind(id.0)
-        .bind(self.tenant.org_id().as_str())
-        .execute(self.pool)
-        .await?;
-
-        self.get(id)
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(status.to_string())
+            .bind(&response_json)
+            .bind(&response_comment)
+            .bind(&now)
+            .bind(&responder_user_id)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
             .await?
-            .ok_or_else(|| crate::Error::generic("Failed to retrieve updated feedback request"))
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot update feedback request {id}: a durable delivery operation owns finalization"
+            )));
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Failed to retrieve updated feedback request"))?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// List feedback requests for a task.
     ///
     /// Only returns feedback requests that belong to the current tenant.
     pub async fn list_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, task_id, feedback_type, question, options,
-                   attachments, context, session_id, content_dir, timeout,
-                   status, response, response_comment, created_at, updated_at, expires_at,
-                   responder_user_id
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
+            SELECT {projection},
+                   (SELECT state FROM session_delivery_operations delivery
+                     WHERE delivery.operation_id = feedback_requests.delivery_operation_id)
+                     AS delivery_operation_state
             FROM feedback_requests
-            WHERE task_id = ? AND org_id = ?
+            WHERE task_id = ? AND org_id = {org_expression}
             ORDER BY created_at DESC
             "#,
-        )
-        .bind(task_id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(task_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
 
         let mut result = Vec::new();
         for row in rows {
             result.push(Self::map_row(&row)?);
         }
+        tx.commit().await?;
         Ok(result)
     }
 
@@ -3202,14 +3430,19 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         filter: &FeedbackRequestFilter,
     ) -> crate::Result<Vec<FeedbackRequestRecord>> {
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
         // Build the query dynamically based on filter options
         // Always include org_id filter for security
-        let mut sql = String::from(
-            "SELECT id, task_id, feedback_type, question, options, \
-             attachments, context, session_id, content_dir, timeout, \
-             status, response, response_comment, created_at, updated_at, expires_at, \
-             responder_user_id \
-             FROM feedback_requests WHERE org_id = ?",
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let mut sql = format!(
+            "SELECT {projection}, \
+             (SELECT state FROM session_delivery_operations delivery \
+               WHERE delivery.operation_id = feedback_requests.delivery_operation_id) \
+               AS delivery_operation_state \
+             FROM feedback_requests WHERE org_id = {org_expression}",
         );
 
         if filter.task_id.is_some() {
@@ -3246,6 +3479,7 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
+        let sql = portable_conn(tx.as_mut(), &sql);
         let mut query = sqlx::query(&sql);
 
         // Bind org_id first
@@ -3267,12 +3501,13 @@ impl<'a> FeedbackRequestStore<'a> {
             query = query.bind(session_id);
         }
 
-        let rows = query.fetch_all(self.pool).await?;
+        let rows = query.fetch_all(tx.as_mut()).await?;
 
         let mut result = Vec::new();
         for row in rows {
             result.push(Self::map_row(&row)?);
         }
+        tx.commit().await?;
         Ok(result)
     }
 
@@ -3283,26 +3518,36 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         task_id: &str,
     ) -> crate::Result<Vec<FeedbackRequestRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, task_id, feedback_type, question, options,
-                   attachments, context, session_id, content_dir, timeout,
-                   status, response, response_comment, created_at, updated_at, expires_at,
-                   responder_user_id
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
+            SELECT {projection},
+                   (SELECT state FROM session_delivery_operations delivery
+                     WHERE delivery.operation_id = feedback_requests.delivery_operation_id)
+                     AS delivery_operation_state
             FROM feedback_requests
-            WHERE task_id = ? AND status = 'pending' AND org_id = ?
+            WHERE task_id = ? AND status = 'pending' AND org_id = {org_expression}
             ORDER BY created_at ASC
             "#,
-        )
-        .bind(task_id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(task_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
 
         let mut result = Vec::new();
         for row in rows {
             result.push(Self::map_row(&row)?);
         }
+        tx.commit().await?;
         Ok(result)
     }
 
@@ -3310,24 +3555,74 @@ impl<'a> FeedbackRequestStore<'a> {
     ///
     /// Only deletes the feedback request if it belongs to the current tenant.
     pub async fn delete(&self, id: FeedbackRequestId) -> crate::Result<()> {
-        sqlx::query("DELETE FROM feedback_requests WHERE id = ? AND org_id = ?")
+        let mut tx = self.begin_operation().await?;
+        let org_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "CAST(? AS UUID)"
+        } else {
+            "?"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "DELETE FROM feedback_requests WHERE id = ? AND org_id = {org_expression} \
+                 AND delivery_operation_id IS NULL"
+            ),
+        );
+        let affected = sqlx::query(&sql)
             .bind(id.0)
             .bind(self.tenant.org_id().as_str())
-            .execute(self.pool)
-            .await?;
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot delete feedback request {id}: it is absent or has a durable delivery reservation"
+            )));
+        }
+        tx.commit().await?;
         Ok(())
     }
 
     /// Withdraw a feedback request (set status to withdrawn).
     pub async fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
-        self.update(
-            id,
-            &UpdateFeedbackRequestParams {
-                status: Some(FeedbackStatus::Withdrawn),
-                ..Default::default()
-            },
-        )
-        .await
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET status = 'withdrawn', \
+                 updated_at = {timestamp_expression} \
+                 WHERE id = ? AND org_id = {org_expression} AND status = 'pending' \
+                   AND delivery_operation_id IS NULL"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&now)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot withdraw feedback request {id}: it is not pending or has a durable delivery reservation"
+            )));
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Withdrawn feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Submit a response to a feedback request.
@@ -3343,29 +3638,49 @@ impl<'a> FeedbackRequestStore<'a> {
         response_comment: Option<String>,
         responder_user_id: Option<String>,
     ) -> crate::Result<FeedbackRequestRecord> {
-        // Verify the request is pending
-        let request = self
-            .get(id)
+        let response_json = serde_json::to_string(&response)?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET status = 'answered', \
+                 response = {json_expression}, response_comment = ?, responder_user_id = ?, \
+                 updated_at = {timestamp_expression} \
+                 WHERE id = ? AND org_id = {org_expression} AND status = 'pending' \
+                   AND delivery_operation_id IS NULL"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(response_json)
+            .bind(response_comment)
+            .bind(responder_user_id)
+            .bind(&now)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
             .await?
-            .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
-
-        if !request.is_pending() {
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
             return Err(crate::Error::generic(format!(
-                "Cannot respond to feedback request in '{}' status",
-                request.status
+                "Cannot respond to feedback request {id}: it is not pending or has a durable delivery reservation"
             )));
         }
-
-        self.update(
-            id,
-            &UpdateFeedbackRequestParams {
-                status: Some(FeedbackStatus::Answered),
-                response: Some(response),
-                response_comment,
-                responder_user_id,
-            },
-        )
-        .await
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Answered feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Expire feedback requests that have passed their expiration time.
@@ -3374,20 +3689,33 @@ impl<'a> FeedbackRequestStore<'a> {
     /// Returns the number of requests that were expired.
     pub async fn expire_overdue(&self) -> crate::Result<usize> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-
-        let result = sqlx::query(
-            r#"
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
             UPDATE feedback_requests
-            SET status = 'expired', updated_at = ?
-            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND org_id = ?
+            SET status = 'expired', updated_at = {timestamp_expression}
+            WHERE status = 'pending' AND expires_at IS NOT NULL
+              AND expires_at < {timestamp_expression} AND org_id = {org_expression}
+              AND delivery_operation_id IS NULL
             "#,
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(self.tenant.org_id().as_str())
-        .execute(self.pool)
-        .await?;
-
+            ),
+        );
+        let result = sqlx::query(&sql)
+            .bind(&now)
+            .bind(&now)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() as usize)
     }
 
@@ -3396,7 +3724,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// Expected column order:
     /// id, task_id, feedback_type, question, options, attachments, context,
     /// session_id, content_dir, timeout, status, response, response_comment,
-    /// created_at, updated_at, expires_at, responder_user_id
+    /// created_at, updated_at, expires_at, responder_user_id,
+    /// delivery_operation_id, delivery_operation_state
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -3424,6 +3753,8 @@ impl<'a> FeedbackRequestStore<'a> {
             updated_at: row.try_get(14)?,
             expires_at: row.try_get(15)?,
             responder_user_id: row.try_get(16)?,
+            delivery_operation_id: row.try_get(17)?,
+            delivery_operation_state: row.try_get(18)?,
         })
     }
 }
@@ -6226,6 +6557,8 @@ mod tests {
             updated_at: "2025-01-01".to_string(),
             expires_at: None,
             responder_user_id: None,
+            delivery_operation_id: None,
+            delivery_operation_state: None,
         };
 
         assert!(!record.is_terminal());

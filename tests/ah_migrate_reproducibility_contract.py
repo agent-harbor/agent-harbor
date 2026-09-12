@@ -21,12 +21,19 @@ SCRIPT = ROOT / "scripts" / "test-ah-migrate-reproducibility.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "nix-ci.yml"
 JUSTFILE = ROOT / "Justfile"
 FLAKE_LOCK = ROOT / "flake.lock"
+FLAKE_NIX = ROOT / "flake.nix"
 PACKAGES_NIX = ROOT / "nix" / "packages.nix"
+LEGACY_BRIDGE_NIX = ROOT / "nix" / "legacy-signed-context-bridge.nix"
+OT8_MILESTONE = ROOT / "specs" / "Public" / "Org-Team.milestones.org"
 PLATFORM = ROOT / "platform"
 
 INSTALLABLE = ".#packages.x86_64-linux.ah-migrate"
-PLATFORM_REV = "247581cffba58a6caa63d2aa75968595972a34d5"
-PLATFORM_NAR = "sha256-YMOYrCcMMAUB6x5xRBeBzkiY4J9lJK5oNbCA3X9cvwE="
+PLATFORM_REV = "c8047b227676ffea298a701820c44a46f47fbd02"
+PLATFORM_NAR = "sha256-H5l7uXEbUAwzUxk+Fi/cAkQkY/CoFZ/ztO/cyoEE93k="
+PLATFORM_LAST_MODIFIED = 1789207732
+LEGACY_PLATFORM_REV = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3"
+LEGACY_PLATFORM_NAR = "sha256-cMs5n0svhlkUqsGtDAm3tE7HjgKtTetQ7bjVQ7UQK6s="
+LEGACY_PLATFORM_LAST_MODIFIED = 1784621798
 SQLX_REV = "166dbaa99d0609daa94982d5d775de5bad6f4aab"
 SQLX_SOURCE = (
     "git+https://github.com/agent-harbor/sqlx?"
@@ -106,6 +113,8 @@ def validate_script(text: str) -> None:
             '.repo == "platform"',
             '(.rev | type == "string" and length == 40)',
             '(.narHash | type == "string" and startswith("sha256-"))',
+            'git -C "$repo_root" rev-parse HEAD:platform',
+            '"$platform_gitlink" != "$platform_head"',
             'git -C "$platform_dir" rev-parse HEAD',
             '!= "$platform_head"',
             'git -C "$platform_dir" status --porcelain --untracked-files=normal',
@@ -245,8 +254,8 @@ def validate_workflow(text: str) -> None:
     require(isinstance(pull_request, dict), "workflow: pull_request must be a mapping")
     branches = pull_request.get("branches")
     require(
-        branches == ["main", "dev"],
-        "workflow: Nix pull-request gate must target exactly main and dev",
+        branches == ["dev"],
+        "workflow: Nix pull-request gate must target exactly the active dev mainline",
     )
 
     jobs = workflow.get("jobs")
@@ -452,13 +461,28 @@ def validate_shallow_checkout() -> None:
         )
 
 
-def validate_source_identity() -> None:
-    lock = json.loads(FLAKE_LOCK.read_text(encoding="utf-8"))
+def validate_release_source_identity(
+    lock_text: str,
+    flake_nix: str,
+    legacy_bridge_nix: str,
+    ot8_milestone: str,
+    *,
+    gitlink_rev: str,
+    checkout_rev: str,
+    checkout_status: str,
+) -> None:
+    """Bind the current release input to Git, review, and immutable Nix metadata."""
+
+    try:
+        lock = json.loads(lock_text)
+    except (json.JSONDecodeError, TypeError) as error:
+        raise ContractError(f"source identity: invalid flake.lock: {error}") from error
+
     platform_lock = lock["nodes"]["platform"]["locked"]
     require(
         platform_lock
         == {
-            "lastModified": 1788757560,
+            "lastModified": PLATFORM_LAST_MODIFIED,
             "narHash": PLATFORM_NAR,
             "owner": "agent-harbor",
             "repo": "platform",
@@ -468,19 +492,88 @@ def validate_source_identity() -> None:
         "source identity: platform flake lock is not the reviewed immutable input",
     )
     require(
-        git_output("-C", str(PLATFORM), "rev-parse", "HEAD") == PLATFORM_REV,
-        "source identity: platform checkout does not match flake.lock",
+        lock["nodes"]["platform"]["original"]
+        == {
+            "owner": "agent-harbor",
+            "ref": "dev",
+            "repo": "platform",
+            "type": "github",
+        },
+        "source identity: platform flake input origin changed unexpectedly",
     )
     require(
-        git_output(
+        gitlink_rev == PLATFORM_REV,
+        "source identity: superproject platform gitlink is not the reviewed OT8 revision",
+    )
+    require(
+        checkout_rev == gitlink_rev,
+        "source identity: platform checkout does not match the superproject gitlink",
+    )
+    require(
+        checkout_status == "",
+        "source identity: platform checkout is dirty",
+    )
+    require_count(
+        ot8_milestone,
+        f"reviewed platform merge ={PLATFORM_REV}=.",
+        1,
+        "source identity: OT8 reviewed platform identity",
+    )
+
+    # AHPR-M01's already accepted bridge is a separate rollback artifact. A
+    # current-release pin bump must never retarget its historical platform.
+    legacy_platform_lock = lock["nodes"]["ahpr-legacy-platform"]
+    require(
+        legacy_platform_lock["locked"]
+        == {
+            "lastModified": LEGACY_PLATFORM_LAST_MODIFIED,
+            "narHash": LEGACY_PLATFORM_NAR,
+            "owner": "agent-harbor",
+            "repo": "platform",
+            "rev": LEGACY_PLATFORM_REV,
+            "type": "github",
+        },
+        "source identity: exact-legacy platform lock moved",
+    )
+    require(
+        legacy_platform_lock["original"]
+        == {
+            "owner": "agent-harbor",
+            "repo": "platform",
+            "rev": LEGACY_PLATFORM_REV,
+            "type": "github",
+        },
+        "source identity: exact-legacy platform input origin moved",
+    )
+    require_count(
+        flake_nix,
+        f'url = "github:agent-harbor/platform/{LEGACY_PLATFORM_REV}";',
+        1,
+        "source identity: exact-legacy platform flake source",
+    )
+    require_count(
+        legacy_bridge_nix,
+        f'platformRef = "{LEGACY_PLATFORM_REV}";',
+        1,
+        "source identity: exact-legacy bridge platform ref",
+    )
+
+
+def validate_source_identity() -> None:
+    validate_release_source_identity(
+        FLAKE_LOCK.read_text(encoding="utf-8"),
+        FLAKE_NIX.read_text(encoding="utf-8"),
+        LEGACY_BRIDGE_NIX.read_text(encoding="utf-8"),
+        OT8_MILESTONE.read_text(encoding="utf-8"),
+        gitlink_rev=git_output("rev-parse", "HEAD:platform"),
+        checkout_rev=git_output("-C", str(PLATFORM), "rev-parse", "HEAD"),
+        checkout_status=git_output(
             "-C",
             str(PLATFORM),
             "status",
             "--porcelain",
             "--untracked-files=normal",
-        )
-        == "",
-        "source identity: platform checkout is dirty",
+        ),
     )
 
     product_lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
@@ -517,6 +610,114 @@ def expect_rejected(
     raise ContractError(f"mutation {name!r} was incorrectly accepted")
 
 
+def validate_source_identity_mutations() -> int:
+    lock_text = FLAKE_LOCK.read_text(encoding="utf-8")
+    flake_nix = FLAKE_NIX.read_text(encoding="utf-8")
+    legacy_bridge_nix = LEGACY_BRIDGE_NIX.read_text(encoding="utf-8")
+    ot8_milestone = OT8_MILESTONE.read_text(encoding="utf-8")
+
+    def validate(
+        hostile_lock: str = lock_text,
+        hostile_flake_nix: str = flake_nix,
+        hostile_bridge_nix: str = legacy_bridge_nix,
+        hostile_milestone: str = ot8_milestone,
+        *,
+        gitlink_rev: str = PLATFORM_REV,
+        checkout_rev: str = PLATFORM_REV,
+    ) -> None:
+        validate_release_source_identity(
+            hostile_lock,
+            hostile_flake_nix,
+            hostile_bridge_nix,
+            hostile_milestone,
+            gitlink_rev=gitlink_rev,
+            checkout_rev=checkout_rev,
+            checkout_status="",
+        )
+
+    stale_rev = "a3d408e487fafab6c25f17fa5dd0fe309d277408"
+    stale_lock = json.loads(lock_text)
+    stale_lock["nodes"]["platform"]["locked"] = {
+        "lastModified": 1789081955,
+        "narHash": "sha256-Qc2jiw2YuUUrNJ862pkYC/WWWQH26eNbn+wOxF9SDO8=",
+        "owner": "agent-harbor",
+        "repo": "platform",
+        "rev": stale_rev,
+        "type": "github",
+    }
+    # Even a manually moved checkout that agrees with a stale lock cannot hide
+    # disagreement with the committed gitlink and reviewed OT8 release source.
+    try:
+        validate(json.dumps(stale_lock), checkout_rev=stale_rev)
+    except ContractError:
+        pass
+    else:
+        raise ContractError(
+            "mutation 'stale-lock-and-checkout' was incorrectly accepted"
+        )
+
+    mutations: tuple[tuple[str, Callable[[], None]], ...] = (
+        (
+            "moved-superproject-gitlink",
+            lambda: validate(gitlink_rev=stale_rev, checkout_rev=stale_rev),
+        ),
+        (
+            "stale-local-checkout",
+            lambda: validate(checkout_rev=stale_rev),
+        ),
+        (
+            "wrong-current-platform-nar",
+            lambda: validate(
+                replace_once(lock_text, PLATFORM_NAR, LEGACY_PLATFORM_NAR)
+            ),
+        ),
+        (
+            "moved-ot8-reviewed-platform",
+            lambda: validate(
+                hostile_milestone=replace_once(
+                    ot8_milestone,
+                    f"reviewed platform merge ={PLATFORM_REV}=.",
+                    f"reviewed platform merge ={stale_rev}=.",
+                )
+            ),
+        ),
+        (
+            "moved-legacy-platform-lock",
+            lambda: validate(
+                replace_once(
+                    lock_text,
+                    f'"narHash": "{LEGACY_PLATFORM_NAR}"',
+                    f'"narHash": "{PLATFORM_NAR}"',
+                )
+            ),
+        ),
+        (
+            "moved-legacy-platform-flake-source",
+            lambda: validate(
+                hostile_flake_nix=replace_once(
+                    flake_nix, LEGACY_PLATFORM_REV, PLATFORM_REV
+                )
+            ),
+        ),
+        (
+            "moved-legacy-bridge-platform-ref",
+            lambda: validate(
+                hostile_bridge_nix=replace_once(
+                    legacy_bridge_nix, LEGACY_PLATFORM_REV, PLATFORM_REV
+                )
+            ),
+        ),
+    )
+    for name, mutation in mutations:
+        try:
+            mutation()
+        except ContractError:
+            continue
+        raise ContractError(f"mutation {name!r} was incorrectly accepted")
+
+    return 1 + len(mutations)
+
+
 def validate_mutations(script: str, workflow: str, justfile: str) -> int:
     script_mutations = {
         "remove-rebuild": replace_once(
@@ -543,7 +744,19 @@ def validate_mutations(script: str, workflow: str, justfile: str) -> int:
             script, "length == 40", "length > 0"
         ),
         "weaken-platform-head": replace_once(
-            script, '!= "$platform_head"', '!= "${platform_head:-}"'
+            script,
+            'if [[ "$(git -C "$platform_dir" rev-parse HEAD)" != "$platform_head" ]]; then',
+            'if [[ "$(git -C "$platform_dir" rev-parse HEAD)" != "${platform_head:-}" ]]; then',
+        ),
+        "weaken-platform-gitlink": replace_once(
+            script,
+            '"$platform_gitlink" != "$platform_head"',
+            '"${platform_gitlink:-}" != "$platform_head"',
+        ),
+        "read-gitlink-from-checkout": replace_once(
+            script,
+            'git -C "$repo_root" rev-parse HEAD:platform',
+            'git -C "$platform_dir" rev-parse HEAD',
         ),
         "weaken-platform-clean": replace_once(
             script,
@@ -619,8 +832,10 @@ def validate_mutations(script: str, workflow: str, justfile: str) -> int:
         expect_rejected(name, validate_script, hostile)
 
     workflow_mutations = {
-        "remove-dev-trigger": replace_once(
-            workflow, "branches: [main, dev]", "branches: [main]"
+        "retarget-away-from-dev": replace_once(
+            workflow,
+            "pull_request:\n    branches: [dev]",
+            "pull_request:\n    branches: [main]",
         ),
         "run-gate-on-darwin": replace_once(
             workflow,
@@ -670,7 +885,8 @@ def main() -> None:
     validate_justfile(justfile)
     validate_source_identity()
     validate_shallow_checkout()
-    mutation_count = validate_mutations(script, workflow, justfile)
+    mutation_count = validate_source_identity_mutations()
+    mutation_count += validate_mutations(script, workflow, justfile)
     print(f"validated production sources and rejected {mutation_count} hostile mutations")
 
 

@@ -29,7 +29,7 @@ Our concrete blocker is the **grok** CLI: `file …/libexec/grok/grok` →
 `static-pie linked`. The shim cannot load into grok, so grok's own exec of its
 shell tool is never interposed and its filesystem write (a `printf > file` shell
 builtin inside the shell grok execs) lands locally. See
-[Third-Party-Agents/Grok.md](Third-Party-Agents/Grok.md#known-limitations).
+[3rd-Party-Agents/Grok-Recording-Notes.md](3rd-Party-Agents/Grok-Recording-Notes.md#known-limitations).
 grok is green over ACP; this spec is about closing the **native-TUI** path.
 
 ## Prior art (validated elsewhere)
@@ -321,7 +321,7 @@ is CI-verified `0 DT_NEEDED`. macOS behaviour is documented, not regressed.
 
 - [SSH-Remote-Sessions.md](SSH-Remote-Sessions.md),
   [Proxy-Driven-Command-Routing.md](Proxy-Driven-Command-Routing.md)
-- [Third-Party-Agents/Grok.md](Third-Party-Agents/Grok.md)
+- [3rd-Party-Agents/Grok-Recording-Notes.md](3rd-Party-Agents/Grok-Recording-Notes.md)
 - MCR (prior art): `~/m/dev/codetracer-specs/Recording-Backends/Multi-Core-Recorder/`
   (`MCR-Multi-Mechanism-Hooking.milestones.org` §MR-M8; `MCR-Interception-Levels.md`;
   macOS: `MCR-macOS-Replay-Symmetry-Options.md`, `MCR-macOS-Stage0-Inject.md`).

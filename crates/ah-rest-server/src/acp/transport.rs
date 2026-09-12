@@ -87,7 +87,7 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateTaskRequest, FilterQuery, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, Session,
-    SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
+    SessionEvent, SessionStatus, SessionToolStatus,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -1690,6 +1690,36 @@ async fn handle_session_load_stdio(
     }
 }
 
+async fn deliver_structured_session_prompt(
+    state: &AcpTransportState,
+    session_id: &str,
+    status: SessionStatus,
+    message: &str,
+) -> ServerResult<Value> {
+    match crate::session_delivery::deliver_to_session(
+        state.app_state.session_store.clone(),
+        state.app_state.task_controller.clone(),
+        None,
+        session_id,
+        status,
+        message,
+        ah_rest_api_contract::SessionDeliverer::Human,
+    )
+    .await
+    {
+        Ok(_) => Ok(json!({
+            "sessionId": session_id,
+            "accepted": true
+        })),
+        Err(ServerError::StructuredPromptUnavailable(_)) => Ok(json!({
+            "sessionId": session_id,
+            "accepted": false,
+            "stopReason": "structured_prompt_unavailable"
+        })),
+        Err(error) => Err(error),
+    }
+}
+
 async fn handle_session_prompt(
     state: &AcpTransportState,
     ctx: &mut AcpSessionContext,
@@ -1720,7 +1750,7 @@ async fn handle_session_prompt(
         }));
     }
 
-    let Some(mut session) = state.app_state.session_store.get_session(session_id).await? else {
+    let Some(session) = state.app_state.session_store.get_session(session_id).await? else {
         return Err(ServerError::SessionNotFound(session_id.to_string()));
     };
 
@@ -1759,52 +1789,7 @@ async fn handle_session_prompt(
     let notifier = ctx.notifier.clone();
     let _ = seed_history(&state.app_state, session_id, &notifier).await;
     ctx.sessions.insert(session_id.to_string());
-    if matches!(
-        session.session.status,
-        SessionStatus::Queued | SessionStatus::Provisioning
-    ) {
-        session.session.status = SessionStatus::Running;
-        state.app_state.session_store.update_session(session_id, &session).await?;
-        state
-            .app_state
-            .session_store
-            .add_session_event(
-                session_id,
-                SessionEvent::status(
-                    SessionStatus::Running,
-                    chrono::Utc::now().timestamp_millis() as u64,
-                ),
-            )
-            .await?;
-    }
-
-    state
-        .app_state
-        .session_store
-        .add_session_event(
-            session_id,
-            SessionEvent::log(
-                SessionLogLevel::Info,
-                format!("user: {}", message),
-                None,
-                chrono::Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await?;
-
-    let controller =
-        state.app_state.task_controller.as_ref().ok_or_else(|| {
-            ServerError::NotImplemented("live prompt delivery unavailable".into())
-        })?;
-    controller
-        .inject_message(session_id, message)
-        .await
-        .map_err(|e| ServerError::Internal(format!("failed to deliver prompt: {e}")))?;
-
-    Ok(json!({
-        "sessionId": session_id,
-        "accepted": true
-    }))
+    deliver_structured_session_prompt(state, session_id, session.session.status, message).await
 }
 
 async fn handle_session_prompt_stdio(
@@ -1837,7 +1822,7 @@ async fn handle_session_prompt_stdio(
         }));
     }
 
-    let Some(mut session) = state.app_state.session_store.get_session(session_id).await? else {
+    let Some(session) = state.app_state.session_store.get_session(session_id).await? else {
         return Err(ServerError::SessionNotFound(session_id.to_string()));
     };
 
@@ -1876,52 +1861,7 @@ async fn handle_session_prompt_stdio(
     let notifier = ctx.notifier.clone();
     let _ = seed_history_stdio(&state.app_state, session_id, &notifier).await;
     ctx.sessions.insert(session_id.to_string());
-    if matches!(
-        session.session.status,
-        SessionStatus::Queued | SessionStatus::Provisioning
-    ) {
-        session.session.status = SessionStatus::Running;
-        state.app_state.session_store.update_session(session_id, &session).await?;
-        state
-            .app_state
-            .session_store
-            .add_session_event(
-                session_id,
-                SessionEvent::status(
-                    SessionStatus::Running,
-                    chrono::Utc::now().timestamp_millis() as u64,
-                ),
-            )
-            .await?;
-    }
-
-    state
-        .app_state
-        .session_store
-        .add_session_event(
-            session_id,
-            SessionEvent::log(
-                SessionLogLevel::Info,
-                format!("user: {}", message),
-                None,
-                chrono::Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await?;
-
-    let controller =
-        state.app_state.task_controller.as_ref().ok_or_else(|| {
-            ServerError::NotImplemented("live prompt delivery unavailable".into())
-        })?;
-    controller
-        .inject_message(session_id, message)
-        .await
-        .map_err(|e| ServerError::Internal(format!("failed to deliver prompt: {e}")))?;
-
-    Ok(json!({
-        "sessionId": session_id,
-        "accepted": true
-    }))
+    deliver_structured_session_prompt(state, session_id, session.session.status, message).await
 }
 
 async fn handle_session_cancel(
@@ -2577,7 +2517,11 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::SessionEventSeq(_)
         | TaskManagerMessage::SendPrompt(_)
         | TaskManagerMessage::DeliverQuestionAnswer(_)
-        | TaskManagerMessage::BacklogFloor(_) => false,
+        | TaskManagerMessage::BacklogFloor(_)
+        | TaskManagerMessage::RegisterPromptSubscriber(_)
+        | TaskManagerMessage::SendPromptOperation(_)
+        | TaskManagerMessage::PromptDeliveryAck(_)
+        | TaskManagerMessage::PromptSubscriberReady(_) => false,
     }
 }
 
@@ -2628,7 +2572,11 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::SessionEventSeq(_)
         | TaskManagerMessage::SendPrompt(_)
         | TaskManagerMessage::DeliverQuestionAnswer(_)
-        | TaskManagerMessage::BacklogFloor(_) => json!({}),
+        | TaskManagerMessage::BacklogFloor(_)
+        | TaskManagerMessage::RegisterPromptSubscriber(_)
+        | TaskManagerMessage::SendPromptOperation(_)
+        | TaskManagerMessage::PromptDeliveryAck(_)
+        | TaskManagerMessage::PromptSubscriberReady(_) => json!({}),
     }
 }
 

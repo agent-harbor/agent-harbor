@@ -26,8 +26,14 @@ use ah_core::{
     expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
     observed_events::{AgentType, ObservedEvent, ObservedEventKind, SessionMetadata},
+    structured_prompt::{
+        PromptSubscriberRegistry, StructuredPromptDeliveryError, exchange_prompt_request,
+    },
     task_manager_ipc::{BoxedIpcStream, IpcListener},
-    task_manager_wire::{TaskManagerMessage, portable_socket_path, socket_dir},
+    task_manager_wire::{
+        MAX_TASK_MANAGER_FRAME_BYTES, MAX_TASK_MANAGER_REGISTRATION_BYTES,
+        TASK_MANAGER_REGISTRATION_TIMEOUT, TaskManagerMessage, portable_socket_path, socket_dir,
+    },
 };
 use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
@@ -67,6 +73,9 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error, info, warn};
 use uuid;
+
+#[cfg(test)]
+use ah_core::task_manager_wire::{PromptDeliveryAckPayload, PromptOperationPayload};
 
 const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -1327,6 +1336,9 @@ pub struct TaskExecutor {
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// Launcher side-connections that consume `SendPrompt` as structured ACP
+    /// turns. Kept separate from recorders, which only consume PTY controls.
+    prompt_subscribers: PromptSubscriberRegistry,
     accept_loop_running: Arc<Mutex<bool>>,
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
     task_manager_socket_path: PathBuf,
@@ -1498,6 +1510,7 @@ impl TaskExecutor {
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
             recorder_senders: Arc::new(Mutex::new(HashMap::new())),
+            prompt_subscribers: PromptSubscriberRegistry::new(),
             accept_loop_running: Arc::new(Mutex::new(false)),
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
@@ -1649,6 +1662,7 @@ impl TaskExecutor {
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
             recorder_senders: Arc::clone(&self.recorder_senders),
+            prompt_subscribers: self.prompt_subscribers.clone(),
             accept_loop_running: Arc::clone(&self.accept_loop_running),
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
@@ -1866,6 +1880,7 @@ impl TaskExecutor {
         *running = true;
 
         let recorder_senders = Arc::clone(&self.recorder_senders);
+        let prompt_subscribers = self.prompt_subscribers.clone();
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
         let hub_root = Arc::clone(&self.task_socket_hub);
         let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
@@ -1900,6 +1915,7 @@ impl TaskExecutor {
                     Ok(stream) => {
                         info!("Task manager socket: accepted new recorder connection");
                         let recorder_senders = Arc::clone(&recorder_senders);
+                        let prompt_subscribers = prompt_subscribers.clone();
                         let hub = Arc::clone(&hub_root);
                         let store = Arc::clone(&session_store);
                         let append_pool = append_pool.clone();
@@ -1913,6 +1929,7 @@ impl TaskExecutor {
                             if let Err(e) = handle_recorder_connection(
                                 stream,
                                 recorder_senders,
+                                prompt_subscribers,
                                 hub,
                                 store,
                                 Some(append_pool),
@@ -2573,44 +2590,61 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Inject a user/system message into the running session by recording it as a log event.
+    /// Inject newline-terminated terminal input into a connected recorder.
+    ///
+    /// This does not represent a structured agent turn. Structured follow-ups
+    /// use [`Self::send_prompt`] and require a dedicated launcher subscriber.
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
-        let ts = chrono::Utc::now().timestamp_millis() as u64;
-
-        // Attempt to forward to live recorder via task manager socket
         let sender = {
             let guard = self.recorder_senders.lock().await;
             guard.get(session_id).cloned()
         };
-        if let Some(tx) = sender {
-            let mut payload = message.as_bytes().to_vec();
-            payload.push(b'\n');
-            if let Err(e) = tx.send(TaskManagerMessage::InjectInput(payload)) {
-                error!(
-                    "Failed to forward inject_message to recorder for {}: {}",
-                    session_id, e
-                );
-            }
-        } else {
-            debug!(
-                "No recorder sender found for {}; inject_message will be logged only",
-                session_id
-            );
-        }
-
-        let _ = self
-            .session_store
-            .add_session_event(
-                session_id,
-                SessionEvent::log(
-                    ah_rest_api_contract::SessionLogLevel::Info,
-                    format!("user: {}", message),
-                    None,
-                    ts,
-                ),
-            )
-            .await;
+        let sender = sender.ok_or_else(|| {
+            anyhow::anyhow!("no recorder connection available for session {session_id}")
+        })?;
+        let mut payload = message.as_bytes().to_vec();
+        payload.push(b'\n');
+        sender.send(TaskManagerMessage::InjectInput(payload)).map_err(|error| {
+            anyhow::anyhow!("failed to queue terminal input for session {session_id}: {error}")
+        })?;
         Ok(())
+    }
+
+    /// Snapshot whether a launcher capable of consuming structured prompts is
+    /// currently registered for `session_id`.
+    pub async fn structured_prompt_ready(&self, session_id: &str) -> bool {
+        self.prompt_subscribers.is_ready(session_id).await
+    }
+
+    /// Revoke the launcher's current structured-prompt readiness lease.
+    pub async fn revoke_structured_prompt(&self, session_id: &str) -> bool {
+        self.prompt_subscribers.revoke(session_id).await
+    }
+
+    /// Deliver a follow-up only through a dedicated structured-prompt socket.
+    /// The registry waits for the complete frame write and propagates missing,
+    /// closed, and failed endpoints.
+    pub async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), StructuredPromptDeliveryError> {
+        self.prompt_subscribers
+            .send_prompt(session_id, message.as_bytes().to_vec())
+            .await
+    }
+
+    /// Deliver one stable durable operation and wait for the interactive ACP
+    /// consumer's acknowledgement, not merely a socket-frame write.
+    pub async fn send_prompt_operation(
+        &self,
+        session_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<(), StructuredPromptDeliveryError> {
+        self.prompt_subscribers
+            .send_prompt_operation(session_id, operation_id, message.as_bytes().to_vec())
+            .await
     }
 
     /// Inject raw bytes into the session PTY (no newline).
@@ -3168,7 +3202,7 @@ impl TaskExecutor {
         // origin (not in the connect-redirect host set), bypassing the MITM.
         // Cursor is such an agent: `--llm-api` sets `CURSOR_API_ENDPOINT` to the
         // mock and cursor-agent fails its native auth / hosted validation (exit 1)
-        // — see specs/Public/Third-Party-Agents/Cursor.md and
+        // — see specs/Public/3rd-Party-Agents/Cursor-Recording-Notes.md and
         // crates/ah-cli/tests/remote_agent_matrix.rs.
         let request_capture_active = env_vars.iter().any(|(key, value)| {
             key == "AH_REQUEST_CAPTURE"
@@ -5833,6 +5867,10 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
+        TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
+        TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
+        TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
+        TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
     }
 }
 
@@ -5928,6 +5966,7 @@ async fn build_session_link_resolver(
 async fn handle_recorder_connection(
     stream: BoxedIpcStream,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    prompt_subscribers: PromptSubscriberRegistry,
     hub: Arc<crate::task_socket::TaskSocketHub>,
     session_store: Arc<dyn SessionStore>,
     append_pool: Option<sqlx::AnyPool>,
@@ -5937,20 +5976,158 @@ async fn handle_recorder_connection(
     // Read the opening registration frame. Older in-process task managers used
     // a raw length-prefixed UTF-8 session id; daemon-mediated recorders now use
     // a length-prefixed `TaskManagerMessage::{RegisterSession, RegisterRunner}`.
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    let mut open_buf = vec![0u8; len];
-    stream.read_exact(&mut open_buf).await?;
-    let session_id = match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
-        Ok(TaskManagerMessage::RegisterSession(payload)) => String::from_utf8(payload.session_id)?,
-        Ok(TaskManagerMessage::RegisterRunner(payload)) => String::from_utf8(payload.session_id)?,
-        Ok(other) => anyhow::bail!(
-            "task manager socket opening frame must register a session, got {}",
-            task_manager_message_debug_name(&other)
-        ),
-        Err(_) => String::from_utf8(open_buf)?,
-    };
+    let open_buf = tokio::time::timeout(TASK_MANAGER_REGISTRATION_TIMEOUT, async {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        anyhow::ensure!(
+            len <= MAX_TASK_MANAGER_REGISTRATION_BYTES,
+            "task manager socket registration is too large: {len} bytes"
+        );
+        let mut open_buf = vec![0u8; len];
+        stream.read_exact(&mut open_buf).await?;
+        anyhow::Ok(open_buf)
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "task manager socket registration timed out after {} seconds",
+            TASK_MANAGER_REGISTRATION_TIMEOUT.as_secs()
+        )
+    })??;
+    let (session_id, is_prompt_subscriber) =
+        match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
+            Ok(TaskManagerMessage::RegisterSession(payload)) => {
+                (String::from_utf8(payload.session_id)?, false)
+            }
+            Ok(TaskManagerMessage::RegisterRunner(payload)) => {
+                (String::from_utf8(payload.session_id)?, false)
+            }
+            Ok(TaskManagerMessage::RegisterPromptSubscriber(session_id)) => {
+                (String::from_utf8(session_id)?, true)
+            }
+            Ok(other) => anyhow::bail!(
+                "task manager socket opening frame must register a session, got {}",
+                task_manager_message_debug_name(&other)
+            ),
+            Err(_) => (String::from_utf8(open_buf)?, false),
+        };
+
+    // ACP launchers use a dedicated typed registration whose reader turns
+    // `SendPrompt` into `session.send_prompt`. It must never replace the
+    // primary recorder sender: recorders explicitly ignore `SendPrompt`, and
+    // treating their queue as delivery created false accepts.
+    if is_prompt_subscriber {
+        anyhow::ensure!(
+            !session_id.is_empty(),
+            "prompt subscriber session id is empty"
+        );
+        // For an already-Running session, recover only operations that existed
+        // before this first usable registration. Newer operations belong to
+        // their live HTTP/ACP caller and must not be stolen by this recovery
+        // task. Provisioning/Resuming deliberately remain open-ended: their
+        // registered launcher is the active materializer for turns appended
+        // during startup.
+        let recovery_watermark = if append_pool.is_some() {
+            let running = session_store
+                .get_session(&session_id)
+                .await?
+                .is_some_and(|session| session.session.status == SessionStatus::Running);
+            if running {
+                Some(
+                    session_store
+                        .session_delivery_worker_store()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "prompt registration recovery requires a background-worker delivery store"
+                            )
+                        })?
+                        .delivery_sequence_watermark(&session_id)
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (subscriber_id, mut requests) = prompt_subscribers.register(session_id.clone()).await;
+        let ready_result = tokio::time::timeout(
+            Duration::from_secs(5),
+            TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("prompt-subscriber readiness ack timed out"))
+        .and_then(|result| result.map_err(anyhow::Error::from));
+        if let Err(error) = ready_result {
+            prompt_subscribers.unregister(&session_id, subscriber_id).await;
+            return Err(error);
+        }
+        if append_pool.is_some() {
+            let drain_store = session_store.clone();
+            let drain_subscribers = prompt_subscribers.clone();
+            let drain_session_id = session_id.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::session_delivery::drain_registered_session_inbox(
+                    drain_store,
+                    drain_subscribers,
+                    drain_session_id.clone(),
+                    recovery_watermark,
+                )
+                .await
+                {
+                    warn!(
+                        session_id = %drain_session_id,
+                        %error,
+                        "durable session inbox drain stopped"
+                    );
+                }
+            });
+        }
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+        heartbeat.tick().await;
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    let Some(request) = request else {
+                        break;
+                    };
+                    if !exchange_prompt_request(&mut stream, request).await {
+                        debug!(%session_id, "Structured-prompt subscriber exchange failed");
+                        break;
+                    }
+                },
+                idle_read = stream.read_u8() => {
+                    // A prompt subscriber is server-driven: outside an
+                    // outstanding exchange it has no valid frames to send.
+                    // Keep an idle read armed so EOF (or unsolicited bytes)
+                    // removes the capability immediately instead of leaving a
+                    // dead subscriber advertised until the next heartbeat.
+                    debug!(
+                        %session_id,
+                        result = ?idle_read,
+                        "Structured-prompt subscriber closed or sent an unsolicited byte"
+                    );
+                    break;
+                },
+                _ = heartbeat.tick() => {
+                    if !matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(5),
+                            TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+                        ).await,
+                        Ok(Ok(()))
+                    ) {
+                        debug!(%session_id, "Structured-prompt subscriber heartbeat failed");
+                        break;
+                    }
+                }
+            }
+        }
+        prompt_subscribers.unregister(&session_id, subscriber_id).await;
+        debug!(session_id = %session_id, "Structured-prompt subscriber disconnected");
+        return Ok(());
+    }
 
     // FM3: build the executor-side link resolver for this session's workspace
     // once per recorder connection, so agent-thought text can be linkified on
@@ -6038,6 +6215,15 @@ async fn handle_recorder_connection(
             break;
         }
         let len = u32::from_le_bytes(len_buf) as usize;
+        if len > MAX_TASK_MANAGER_FRAME_BYTES {
+            warn!(
+                session_id = %session_id,
+                len,
+                max = MAX_TASK_MANAGER_FRAME_BYTES,
+                "Recorder frame exceeds the global task-manager limit"
+            );
+            break;
+        }
         let mut buf = vec![0u8; len];
         if reader.read_exact(&mut buf).await.is_err() {
             break;
@@ -6246,6 +6432,14 @@ async fn handle_recorder_connection(
                 // follower session-socket control frame, not a recorder → server
                 // frame. The REST executor socket should never see it; drop it.
                 debug!(session = %session_id, "Received BacklogFloor on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::RegisterPromptSubscriber(_)) => {
+                debug!(session = %session_id, "Received repeated prompt-subscriber registration on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::SendPromptOperation(_))
+            | Ok(TaskManagerMessage::PromptDeliveryAck(_))
+            | Ok(TaskManagerMessage::PromptSubscriberReady(_)) => {
+                debug!(session = %session_id, "Received structured-prompt protocol frame on recorder connection; ignoring");
             }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
@@ -7495,6 +7689,7 @@ mod tests {
     use async_trait::async_trait;
     use clap::Parser;
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+    use std::io::Write;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7690,6 +7885,41 @@ mod tests {
                     std::io::stderr().lock(),
                     "test log: {} ({size} bytes)",
                     self.0.display()
+                );
+            }
+        }
+    }
+
+    struct ExecutorFailureLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl ExecutorFailureLog {
+        fn new(name: &str) -> Self {
+            let path = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
+                "{name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(path.parent().expect("log parent"))
+                .expect("create executor test log directory");
+            let file = std::fs::File::create(&path).expect("create executor test log");
+            Self { path, file }
+        }
+    }
+
+    impl Drop for ExecutorFailureLog {
+        fn drop(&mut self) {
+            use std::io::Write as _;
+
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
                 );
             }
         }
@@ -8705,6 +8935,7 @@ mod tests {
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
             Arc::clone(&recorder_senders),
+            PromptSubscriberRegistry::new(),
             hub,
             store_clone,
             None,
@@ -8829,6 +9060,7 @@ mod tests {
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
             Arc::clone(&recorder_senders),
+            PromptSubscriberRegistry::new(),
             hub,
             store_clone,
             None,
@@ -9016,6 +9248,7 @@ mod tests {
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
             Arc::clone(&recorder_senders),
+            PromptSubscriberRegistry::new(),
             hub,
             store_clone,
             None,
@@ -9211,6 +9444,7 @@ mod tests {
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
             Arc::clone(&recorder_senders),
+            PromptSubscriberRegistry::new(),
             hub,
             store_clone,
             None,
@@ -10077,7 +10311,9 @@ mod tests {
 
     /// Verifies inject_message forwards input to the recorder socket.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("inject-message-forwards-to-recorder-socket");
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
@@ -10105,12 +10341,21 @@ mod tests {
             let _ = msg_tx.send(msg);
         });
 
-        // Give the accept loop a brief moment to register the recorder connection.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if executor.recorder_senders.lock().await.contains_key(&session_id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recorder registration timeout");
 
         executor.inject_message(&session_id, "ping").await?;
 
         let received = timeout(Duration::from_secs(1), msg_rx).await??;
+        let _ = writeln!(log.file, "received={received:?}");
         match received {
             TaskManagerMessage::InjectInput(bytes) => assert_eq!(bytes, b"ping\n"),
             other => panic!("Unexpected message {:?}", other),
@@ -10122,6 +10367,472 @@ mod tests {
             std::env::remove_var("AH_SOCKET_DIR");
         }
 
+        Ok(())
+    }
+
+    /// A REST-created direct launcher is live but has no ACP prompt side
+    /// connection. It must not turn a recorder/PTY queue into an accepted
+    /// structured follow-up or a durable user-delivery event.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn direct_noninteractive_delivery_rejects_without_recording() -> anyhow::Result<()> {
+        let mut log =
+            ExecutorFailureLog::new("direct-noninteractive-delivery-rejects-without-recording");
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(TaskExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+        ));
+        let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = session_store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        session_store.update_session(&session_id, &session).await?;
+        executor.ensure_task_manager_listener().await?;
+
+        // Reproduce a direct noninteractive launcher's ordinary recorder
+        // registration. The recorder is a valid terminal/event endpoint, but
+        // it does not consume SendPrompt as a structured agent turn.
+        let socket_path = executor.task_manager_socket_path.clone();
+        let recorder_session_id = session_id.clone();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let recorder = tokio::spawn(async move {
+            let mut stream = ipc_connect(&socket_path).await?;
+            stream.write_all(&(recorder_session_id.len() as u32).to_le_bytes()).await?;
+            stream.write_all(recorder_session_id.as_bytes()).await?;
+            let _ = release_rx.await;
+            anyhow::Ok(())
+        });
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if executor.recorder_senders.lock().await.contains_key(&session_id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("primary recorder registration timeout");
+        assert!(
+            !executor.structured_prompt_ready(&session_id).await,
+            "an ordinary recorder must not advertise structured prompt readiness"
+        );
+
+        let store: Arc<dyn SessionStore> = session_store.clone();
+        let controller: Arc<dyn crate::dependencies::TaskController> = executor;
+        let result = crate::session_delivery::deliver_to_session(
+            store,
+            Some(controller),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "must have a real consumer",
+            ah_rest_api_contract::SessionDeliverer::Human,
+        )
+        .await;
+        let events = session_store.get_session_events(&session_id).await?;
+        let delivered_logs = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Log(log)
+                        if String::from_utf8_lossy(&log.message).contains("must have a real consumer")
+                )
+            })
+            .count();
+        let _ = writeln!(
+            log.file,
+            "session={session_id} result={result:?} delivered_logs={delivered_logs} events={events:?}"
+        );
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::ServerError::StructuredPromptUnavailable(ref detail))
+                    if detail.contains("no live prompt subscriber")
+            ),
+            "direct live session must reject structured delivery: {result:?}"
+        );
+        assert_eq!(
+            delivered_logs, 0,
+            "failed delivery must not enter durable history"
+        );
+        let _ = release_tx.send(());
+        recorder.await??;
+        Ok(())
+    }
+
+    /// Legacy recorder registrations are always recorders, even when the
+    /// ordinary session id happens to begin with the prefix used by the
+    /// pre-hardening ad-hoc prompt handshake.
+    #[tokio::test]
+    async fn legacy_prompt_prefixed_session_id_is_not_a_prompt_subscriber() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("legacy-prompt-prefix-remains-recorder-registration");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
+        let prompt_subscribers = PromptSubscriberRegistry::new();
+        let hub = Arc::new(crate::task_socket::TaskSocketHub::new());
+        let (mut client, server) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::clone(&recorder_senders),
+            prompt_subscribers.clone(),
+            hub,
+            store,
+            None,
+            None,
+        ));
+
+        let ordinary_session_id = "prompt:ordinary-recorder";
+        client.write_all(&(ordinary_session_id.len() as u32).to_le_bytes()).await?;
+        client.write_all(ordinary_session_id.as_bytes()).await?;
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if recorder_senders.lock().await.contains_key(ordinary_session_id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("legacy recorder registration timeout");
+        let prompt_ready = prompt_subscribers.is_ready("ordinary-recorder").await;
+        let recorder_registered = recorder_senders.lock().await.contains_key(ordinary_session_id);
+        let _ = writeln!(
+            log.file,
+            "recorder_registered={recorder_registered} prompt_ready={prompt_ready}"
+        );
+
+        assert!(recorder_registered);
+        assert!(
+            !prompt_ready,
+            "a raw recorder id must not register prompt capability"
+        );
+        drop(client);
+        handler.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_rejects_empty_typed_prompt_registration() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("rest-executor-empty-prompt-registration");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let prompt_subscribers = PromptSubscriberRegistry::new();
+        let (mut client, server) = tokio::io::duplex(256);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            prompt_subscribers.clone(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        TaskManagerMessage::RegisterPromptSubscriber(Vec::new())
+            .write_to(&mut client)
+            .await?;
+        drop(client);
+        let result = handler.await?;
+        let _ = writeln!(log.file, "result={result:?}");
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("session id is empty")),
+            "empty typed registration must be rejected: {result:?}"
+        );
+        assert!(!prompt_subscribers.is_ready("").await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_rejects_oversized_registration_before_payload() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("rest-executor-oversized-registration");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let (mut client, server) = tokio::io::duplex(32);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            PromptSubscriberRegistry::new(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        client
+            .write_all(&((MAX_TASK_MANAGER_REGISTRATION_BYTES + 1) as u32).to_le_bytes())
+            .await?;
+        let result = timeout(Duration::from_secs(1), handler).await??;
+        let _ = writeln!(log.file, "result={result:?}");
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("registration is too large")),
+            "oversized opener must be rejected without waiting for its payload: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_stalled_registration_is_bounded() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("rest-executor-stalled-registration");
+        // SQLx establishes its migration pool on background tasks guarded by
+        // a long Tokio timeout. Starting the runtime paused lets Tokio advance
+        // directly to that timeout before SQLite's connection task runs, so
+        // construct the fixture against real time and pause only the protocol
+        // deadline exercised by this test.
+        let db = Arc::new(Database::open_in_memory().await?);
+        tokio::time::pause();
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let (client, server) = tokio::io::duplex(32);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            PromptSubscriberRegistry::new(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(TASK_MANAGER_REGISTRATION_TIMEOUT + Duration::from_millis(1)).await;
+        let result = handler.await?;
+        let _ = writeln!(log.file, "result={result:?}");
+        drop(client);
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("registration timed out")),
+            "stalled opener must be rejected at its bounded deadline: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_rejects_oversized_recorder_frame_before_payload() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("rest-executor-oversized-recorder-frame");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let (mut client, server) = tokio::io::duplex(64);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            PromptSubscriberRegistry::new(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        let session_id = b"oversized-recorder-frame";
+        client.write_all(&(session_id.len() as u32).to_le_bytes()).await?;
+        client.write_all(session_id).await?;
+        client
+            .write_all(&((MAX_TASK_MANAGER_FRAME_BYTES + 1) as u32).to_le_bytes())
+            .await?;
+        let result = timeout(Duration::from_secs(1), handler).await??;
+        let _ = writeln!(log.file, "result={result:?}");
+
+        assert!(
+            result.is_ok(),
+            "oversized recorder frame handler failed unexpectedly: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_stalled_prompt_writer_is_bounded_and_unregistered() -> anyhow::Result<()>
+    {
+        let mut log = ExecutorFailureLog::new("rest-executor-stalled-prompt-writer");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let prompt_subscribers = PromptSubscriberRegistry::new();
+        let (mut client, server) = tokio::io::duplex(64);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            prompt_subscribers.clone(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        let session_id = "stalled-production-subscriber";
+        TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec())
+            .write_to(&mut client)
+            .await?;
+        timeout(Duration::from_secs(1), async {
+            while !prompt_subscribers.is_ready(session_id).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prompt subscriber registration timeout");
+
+        let sending_registry = prompt_subscribers.clone();
+        let delivery = tokio::spawn(async move {
+            sending_registry.send_prompt(session_id, vec![b'x'; 4096]).await
+        });
+        let delivery_result = timeout(Duration::from_secs(8), delivery)
+            .await
+            .expect("stalled prompt delivery exceeded its bounded deadline")?;
+        let handler_result = timeout(Duration::from_secs(1), handler).await??;
+        let ready_after = prompt_subscribers.is_ready(session_id).await;
+        let _ = writeln!(
+            log.file,
+            "delivery={delivery_result:?} handler={handler_result:?} ready_after={ready_after}"
+        );
+
+        assert!(matches!(
+            delivery_result,
+            Err(StructuredPromptDeliveryError::Ambiguous { ref detail, .. })
+                if detail.contains("socket write timed out")
+        ));
+        assert!(handler_result.is_ok());
+        assert!(!ready_after, "failed subscriber must be unregistered");
+        Ok(())
+    }
+
+    /// Production-path regression: the REST executor classifies the launcher's
+    /// typed prompt registration separately, the lifecycle bridge sends exactly
+    /// one stable operation, waits for a matching consumer acknowledgement, and
+    /// appends durable history exactly once.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn rest_executor_prompt_subscriber_delivers_structured_turn_once() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new(
+            "rest-executor-prompt-subscriber-delivers-structured-turn-once",
+        );
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(TaskExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+        ));
+        let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = session_store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        session_store.update_session(&session_id, &session).await?;
+        executor.ensure_task_manager_listener().await?;
+
+        let socket_path = executor.task_manager_socket_path.clone();
+        let subscriber_session_id = session_id.clone();
+        let (received_tx, received_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let subscriber = tokio::spawn(async move {
+            let mut stream = ipc_connect(&socket_path).await?;
+            TaskManagerMessage::RegisterPromptSubscriber(subscriber_session_id.into_bytes())
+                .write_to(&mut stream)
+                .await?;
+            let ready = TaskManagerMessage::read_from(&mut stream).await?;
+            anyhow::ensure!(
+                ready == TaskManagerMessage::PromptSubscriberReady(1),
+                "unexpected readiness frame: {ready:?}"
+            );
+            let message = TaskManagerMessage::read_from(&mut stream).await?;
+            let operation_id = match &message {
+                TaskManagerMessage::SendPromptOperation(payload) => payload.operation_id.clone(),
+                other => anyhow::bail!("unexpected prompt frame: {other:?}"),
+            };
+            TaskManagerMessage::PromptDeliveryAck(PromptDeliveryAckPayload {
+                operation_id,
+                accepted: 1,
+                detail: Vec::new(),
+            })
+            .write_to(&mut stream)
+            .await?;
+            let _ = received_tx.send(message);
+            let _ = release_rx.await;
+            anyhow::Ok(())
+        });
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if executor.structured_prompt_ready(&session_id).await {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prompt subscriber registration timeout");
+
+        let store: Arc<dyn SessionStore> = session_store.clone();
+        let controller: Arc<dyn crate::dependencies::TaskController> = executor.clone();
+        let outcome = crate::session_delivery::deliver_to_session(
+            store,
+            Some(controller),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "run the focused checks",
+            ah_rest_api_contract::SessionDeliverer::Human,
+        )
+        .await?;
+        let received = timeout(Duration::from_secs(1), received_rx).await??;
+        let _ = release_tx.send(());
+        subscriber.await??;
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if !executor.structured_prompt_ready(&session_id).await {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prompt subscriber removal timeout");
+        let stale_result = executor.send_prompt(&session_id, "must fail after close").await;
+        let events = session_store.get_session_events(&session_id).await?;
+        let delivered_logs = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Log(log)
+                        if String::from_utf8_lossy(&log.message).contains("run the focused checks")
+                )
+            })
+            .count();
+        let _ = writeln!(
+            log.file,
+            "session={session_id} outcome={outcome:?} received={received:?} stale_result={stale_result:?} delivered_logs={delivered_logs}"
+        );
+
+        assert_eq!(
+            outcome,
+            ah_running_agent::SessionDeliveryOutcome::PushedToLive
+        );
+        assert!(matches!(
+            received,
+            TaskManagerMessage::SendPromptOperation(PromptOperationPayload { ref prompt, ref operation_id })
+                if prompt == b"run the focused checks" && !operation_id.is_empty()
+        ));
+        assert_eq!(
+            delivered_logs, 1,
+            "successful delivery must be recorded once"
+        );
+        assert!(matches!(
+            stale_result,
+            Err(StructuredPromptDeliveryError::Unavailable { .. })
+        ));
         Ok(())
     }
 

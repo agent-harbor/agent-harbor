@@ -3127,19 +3127,16 @@ impl PassthroughSessionEventForwarder {
                     socket_path.display()
                 )
             })?;
-            let session_id_bytes = session_id.as_bytes();
-            let session_id_len = u32::try_from(session_id_bytes.len())
-                .context("task-manager session ID exceeds the wire length limit")?
-                .to_le_bytes();
             let (_reader, mut writer) = tokio::io::split(stream);
-            writer
-                .write_all(&session_id_len)
-                .await
-                .context("write direct task-manager session ID length")?;
-            writer
-                .write_all(session_id_bytes)
-                .await
-                .context("write direct task-manager session ID")?;
+            TaskManagerMessage::RegisterRunner(ah_core::task_manager_wire::RegisterRunnerPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                runner_protocol_version:
+                    ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+                last_event_seq: 0,
+            })
+            .write_to(&mut writer)
+            .await
+            .context("register direct passthrough event runner")?;
             let session_id = session_id.to_owned();
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
@@ -5873,6 +5870,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::PassthroughPing(_))
                                 | Ok(TaskManagerMessage::PassthroughPong(_))
                                 | Ok(TaskManagerMessage::BacklogFloor(_))
+                                | Ok(TaskManagerMessage::RegisterPromptSubscriber(_))
+                                | Ok(TaskManagerMessage::SendPromptOperation(_))
+                                | Ok(TaskManagerMessage::PromptDeliveryAck(_))
+                                | Ok(TaskManagerMessage::PromptSubscriberReady(_))
                                 | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
                                     // PTY recorder doesn't handle SendPrompt — that's
                                     // for the ACP launcher's socket reader.
@@ -7006,6 +7007,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Set when the user explicitly ESC-exits. Skips the post-recording activity UI
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
+    // A task-manager Stop is an explicit cancellation request. The recorded
+    // child commonly exits nonzero after SIGTERM/SIGKILL; preserve that exit
+    // code in the emitted lifecycle event, but do not make the recorder
+    // wrapper itself fail after it successfully honored the request.
+    let mut task_manager_termination_requested = false;
     let mut last_pty_output_at: Option<std::time::Instant> = None;
     let mut termination_deadline: Option<RecordedChildTerminationDeadline> = None;
 
@@ -7676,6 +7682,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             "Ignoring unsupported non-terminating lifecycle signal in recorder"
                         );
                     } else if sig == 1 || sig == 15 {
+                        task_manager_termination_requested = true;
                         arm_recorded_child_termination(
                             &mut session,
                             agent_pid,
@@ -7692,6 +7699,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
                         if sig == 9 {
+                            task_manager_termination_requested = true;
                             termination_deadline = None;
                         }
                     }
@@ -8848,12 +8856,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let _ = client.close().await;
     }
 
-    validate_recorded_process_exit(exited, esc_exit_requested, process_exit_code)
+    validate_recorded_process_exit(
+        exited,
+        esc_exit_requested,
+        task_manager_termination_requested,
+        process_exit_code,
+    )
 }
 
 fn validate_recorded_process_exit(
     exited: bool,
     esc_exit_requested: bool,
+    task_manager_termination_requested: bool,
     process_exit_code: Option<u32>,
 ) -> Result<()> {
     if esc_exit_requested {
@@ -8861,6 +8875,9 @@ fn validate_recorded_process_exit(
     }
     if !exited {
         anyhow::bail!("Process did not exit cleanly");
+    }
+    if task_manager_termination_requested {
+        return Ok(());
     }
     match process_exit_code {
         Some(0) => Ok(()),
@@ -8875,13 +8892,13 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn zero_exit_status_is_success() {
-        validate_recorded_process_exit(true, false, Some(0)).expect("zero exit succeeds");
+        validate_recorded_process_exit(true, false, false, Some(0)).expect("zero exit succeeds");
     }
 
     #[test]
     fn nonzero_exit_status_is_failure() {
-        let error =
-            validate_recorded_process_exit(true, false, Some(42)).expect_err("nonzero exit fails");
+        let error = validate_recorded_process_exit(true, false, false, Some(42))
+            .expect_err("nonzero exit fails");
 
         assert!(
             error.to_string().contains("non-zero status: 42"),
@@ -8891,8 +8908,8 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn missing_exit_event_is_failure() {
-        let error =
-            validate_recorded_process_exit(false, false, None).expect_err("missing exit fails");
+        let error = validate_recorded_process_exit(false, false, false, None)
+            .expect_err("missing exit fails");
 
         assert!(
             error.to_string().contains("did not exit cleanly"),
@@ -8902,7 +8919,36 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn esc_requested_exit_preserves_user_abort_behavior() {
-        validate_recorded_process_exit(true, true, None).expect("user-requested exit succeeds");
+        validate_recorded_process_exit(true, true, false, None)
+            .expect("user-requested exit succeeds");
+    }
+
+    #[test]
+    fn task_manager_termination_accepts_nonzero_but_not_missing_exit() {
+        let log_dir = std::env::temp_dir().join("ah_tui_recorded_process_exit_logs");
+        std::fs::create_dir_all(&log_dir).expect("create test log directory");
+        let log_path = log_dir.join(format!(
+            "task-manager-termination-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let result = validate_recorded_process_exit(true, false, true, Some(143));
+        let missing = validate_recorded_process_exit(false, false, true, None);
+        std::fs::write(
+            &log_path,
+            format!("nonzero={result:?}\nmissing={missing:?}\n"),
+        )
+        .expect("write unique regression log");
+
+        assert!(result.is_ok(), "log={}", log_path.display());
+        assert!(
+            missing
+                .expect_err("a requested stop still requires an observed process exit")
+                .to_string()
+                .contains("did not exit cleanly"),
+            "log={}",
+            log_path.display()
+        );
     }
 }
 
@@ -11720,7 +11766,6 @@ mod passthrough_session_event_forwarder_tests {
     use ah_core::task_manager_ipc::IpcListener;
     use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
     use std::io::Write as _;
-    use tokio::io::AsyncReadExt as _;
 
     #[tokio::test]
     async fn direct_passthrough_forwarder_delivers_proven_native_event_to_rest_socket()
@@ -11755,21 +11800,19 @@ mod passthrough_session_event_forwarder_tests {
         );
         forwarder.send(event.clone(), "test native event").await;
 
-        let mut session_id_len = [0_u8; 4];
-        stream.read_exact(&mut session_id_len).await?;
-        let mut received_session_id = vec![0_u8; u32::from_le_bytes(session_id_len) as usize];
-        stream.read_exact(&mut received_session_id).await?;
+        let registration = TaskManagerMessage::read_from(&mut stream).await?;
         let received = TaskManagerMessage::read_from(&mut stream).await?;
-        writeln!(
-            log,
-            "session_id={} event={received:?}",
-            String::from_utf8_lossy(&received_session_id)
-        )?;
+        writeln!(log, "registration={registration:?} event={received:?}")?;
 
-        assert_eq!(
-            received_session_id,
-            session_id.as_bytes(),
-            "log={}",
+        assert!(
+            matches!(
+                registration,
+                TaskManagerMessage::RegisterRunner(ref payload)
+                    if payload.session_id == session_id.as_bytes()
+                        && payload.runner_protocol_version
+                            == ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT
+            ),
+            "direct event-only connections must not claim recorder-control ownership; log={}",
             log_path.display()
         );
         assert_eq!(

@@ -781,7 +781,8 @@ impl RecordingAggregator {
             | TaskManagerMessage::SessionFileEvent(_)
             | TaskManagerMessage::PassthroughPing(_)
             | TaskManagerMessage::PassthroughPong(_)
-            | TaskManagerMessage::BacklogFloor(_) => {
+            | TaskManagerMessage::BacklogFloor(_)
+            | TaskManagerMessage::RegisterPromptSubscriber(_) => {
                 debug!(
                     session_id = %session_id,
                     "Ignoring non-event task_manager_sock frame in M7 aggregator (covered in M8/M10)"
@@ -793,6 +794,9 @@ impl RecordingAggregator {
             TaskManagerMessage::InjectInput(_)
             | TaskManagerMessage::Signal(_)
             | TaskManagerMessage::SendPrompt(_)
+            | TaskManagerMessage::SendPromptOperation(_)
+            | TaskManagerMessage::PromptDeliveryAck(_)
+            | TaskManagerMessage::PromptSubscriberReady(_)
             | TaskManagerMessage::DeliverQuestionAnswer(_) => {
                 warn!(
                     session_id = %session_id,
@@ -953,6 +957,10 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
+        TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
+        TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
+        TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
+        TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
     }
 }
 

@@ -28,6 +28,24 @@ pub const RUNNER_PROTOCOL_VERSION_CURRENT: u16 = 2;
 /// Oldest recorder/runner protocol version this daemon may adopt.
 pub const RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED: u16 = 1;
 
+/// Maximum accepted size of the opening task-manager socket registration.
+///
+/// Registrations contain only a session identifier and small fixed metadata;
+/// bounding the caller-declared frame length prevents an unauthenticated local
+/// peer from forcing an arbitrary allocation before it is classified.
+pub const MAX_TASK_MANAGER_REGISTRATION_BYTES: usize = 64 * 1024;
+
+/// Maximum time an accepted local peer may hold a task-manager connection
+/// before completing its opening registration frame.
+pub const TASK_MANAGER_REGISTRATION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Defensible upper bound for every task-manager frame, checked before payload
+/// allocation. Session events and PTY chunks are expected to be substantially
+/// smaller; 16 MiB leaves headroom while preventing a peer-controlled `u32`
+/// declaration from forcing a multi-gigabyte allocation.
+pub const MAX_TASK_MANAGER_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 /// Return whether a runner protocol version is inside the bounded adoption
 /// compatibility window.
 pub const fn runner_protocol_version_supported(version: u16) -> bool {
@@ -124,6 +142,41 @@ pub enum TaskManagerMessage {
     /// been evicted (the whole session is buffered locally). Appended last to keep
     /// every prior SSZ union selector stable.
     BacklogFloor(u64),
+    /// ACP launcher -> task manager: opening handshake for a dedicated
+    /// structured-prompt reverse channel.
+    ///
+    /// This is intentionally distinct from recorder/runner registration. A
+    /// recorder whose ordinary session id happens to share a string prefix
+    /// must never be reclassified as a prompt consumer. The payload is the
+    /// UTF-8 session id and must be non-empty. Appended last to preserve every
+    /// existing union selector.
+    RegisterPromptSubscriber(Vec<u8>),
+    /// Task manager -> ACP launcher: a durable structured prompt with the stable
+    /// operation identity used for deduplication and acknowledgement.
+    SendPromptOperation(PromptOperationPayload),
+    /// ACP launcher -> task manager: the actual interactive consumer accepted or
+    /// explicitly rejected a stable prompt operation.
+    PromptDeliveryAck(PromptDeliveryAckPayload),
+    /// Task manager -> ACP launcher: registration was validated and the reverse
+    /// channel is ready. A launcher must receive this before waiting for prompts.
+    PromptSubscriberReady(u8),
+}
+
+/// Stable structured-prompt operation carried across the launcher socket.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PromptOperationPayload {
+    pub operation_id: Vec<u8>,
+    pub prompt: Vec<u8>,
+}
+
+/// Consumer acknowledgement for one stable prompt operation.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PromptDeliveryAckPayload {
+    pub operation_id: Vec<u8>,
+    /// `1` accepted, `0` explicitly rejected before dispatch, `2` ambiguous
+    /// after dispatch may have begun.
+    pub accepted: u8,
+    pub detail: Vec<u8>,
 }
 
 /// Payload for the M9 idempotent RegisterSession handshake.
@@ -214,9 +267,24 @@ impl TaskManagerMessage {
     where
         R: AsyncReadExt + Unpin,
     {
+        Self::read_from_bounded(reader, MAX_TASK_MANAGER_FRAME_BYTES).await
+    }
+
+    /// Decode one frame while rejecting an oversized peer declaration before
+    /// allocating its payload buffer.
+    pub async fn read_from_bounded<R>(reader: &mut R, max_bytes: usize) -> std::io::Result<Self>
+    where
+        R: AsyncReadExt + Unpin,
+    {
         let mut len_buf = [0u8; 4];
         reader.read_exact(&mut len_buf).await?;
         let len = u32::from_le_bytes(len_buf) as usize;
+        if len > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("task-manager frame length {len} exceeds maximum {max_bytes}"),
+            ));
+        }
 
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf).await?;
@@ -230,8 +298,19 @@ impl TaskManagerMessage {
     where
         W: AsyncWriteExt + Unpin,
     {
-        let framed = self.to_length_prefixed_bytes();
-        writer.write_all(&framed).await
+        let payload = self.as_ssz_bytes();
+        if payload.len() > MAX_TASK_MANAGER_FRAME_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "task-manager frame length {} exceeds maximum {}",
+                    payload.len(),
+                    MAX_TASK_MANAGER_FRAME_BYTES
+                ),
+            ));
+        }
+        writer.write_all(&(payload.len() as u32).to_le_bytes()).await?;
+        writer.write_all(&payload).await
     }
 }
 
@@ -993,7 +1072,6 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -1002,6 +1080,104 @@ mod tests {
     use std::sync::{LazyLock, Mutex};
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    struct WireFailureLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl WireFailureLog {
+        fn new(test_name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ah-core-task-manager-wire-{test_name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let file = std::fs::File::create(&path).expect("create task-manager wire test log");
+            Self { file, path }
+        }
+
+        fn record(&mut self, value: impl std::fmt::Display) {
+            writeln!(self.file, "{value}").expect("write task-manager wire test log");
+        }
+    }
+
+    impl Drop for WireFailureLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stable_prompt_operation_and_ack_round_trip() {
+        let mut log = WireFailureLog::new("stable-prompt-round-trip");
+        let frames = [
+            TaskManagerMessage::PromptSubscriberReady(1),
+            TaskManagerMessage::SendPromptOperation(PromptOperationPayload {
+                operation_id: b"operation-123".to_vec(),
+                prompt: b"continue".to_vec(),
+            }),
+            TaskManagerMessage::PromptDeliveryAck(PromptDeliveryAckPayload {
+                operation_id: b"operation-123".to_vec(),
+                accepted: 1,
+                detail: Vec::new(),
+            }),
+        ];
+        for frame in frames {
+            let (mut writer, mut reader) = tokio::io::duplex(1024);
+            frame.write_to(&mut writer).await.expect("write prompt protocol frame");
+            let decoded = TaskManagerMessage::read_from(&mut reader)
+                .await
+                .expect("read prompt protocol frame");
+            log.record(format!("frame={frame:?} decoded={decoded:?}"));
+            assert_eq!(decoded, frame);
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_oversized_frame_is_rejected_before_payload_read() {
+        let mut log = WireFailureLog::new("oversized-frame");
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        writer
+            .write_all(&((MAX_TASK_MANAGER_FRAME_BYTES as u32) + 1).to_le_bytes())
+            .await
+            .expect("write oversized length declaration");
+        let result = TaskManagerMessage::read_from(&mut reader).await;
+        log.record(format!("result={result:?}"));
+        let error = result.expect_err("oversized declaration must fail before payload read");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("exceeds maximum"));
+    }
+
+    #[tokio::test]
+    async fn oversized_outbound_prompt_is_rejected_before_socket_write() {
+        let mut log = WireFailureLog::new("oversized-outbound-prompt");
+        let frame = TaskManagerMessage::SendPromptOperation(PromptOperationPayload {
+            operation_id: b"oversized-operation".to_vec(),
+            prompt: vec![b'x'; MAX_TASK_MANAGER_FRAME_BYTES],
+        });
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        let result = frame.write_to(&mut writer).await;
+        let unread = tokio::time::timeout(std::time::Duration::from_millis(10), async {
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte).await
+        })
+        .await;
+        log.record(format!("result={result:?} unread={unread:?}"));
+
+        let error = result.expect_err("oversized outbound frame must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("exceeds maximum"));
+        assert!(unread.is_err(), "rejected frame wrote bytes to the socket");
+    }
 
     #[cfg(unix)]
     struct SocketTestLog {
@@ -1160,6 +1336,17 @@ mod tests {
         register_resume.write_to(&mut a).await.expect("write register resume");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read register resume");
         assert_eq!(decoded, register_resume);
+
+        let prompt_subscriber = TaskManagerMessage::RegisterPromptSubscriber(b"sess-7".to_vec());
+        let (mut a, mut b) = duplex(1024);
+        prompt_subscriber
+            .write_to(&mut a)
+            .await
+            .expect("write prompt subscriber registration");
+        let decoded = TaskManagerMessage::read_from(&mut b)
+            .await
+            .expect("read prompt subscriber registration");
+        assert_eq!(decoded, prompt_subscriber);
 
         let versioned_register = TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
             session_id: b"sess-7".to_vec(),

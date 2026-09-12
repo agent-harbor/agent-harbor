@@ -44,8 +44,9 @@
 
 use crate::api_keys::extract_key_prefix;
 use crate::auth::constant_time_compare;
+use crate::credential_resolver::ApiKeyCredentialCandidate;
 use crate::models::ErrorResponse;
-use crate::tenants::AdminApiState;
+use crate::tenants::{AdminApiError, AdminApiState};
 use ah_local_db::TenantId;
 use argon2::{
     Argon2,
@@ -306,9 +307,8 @@ pub async fn require_portal_auth(
     if layer.config.accept_api_keys {
         match resolve_api_key_credential(&layer.state, presented).await {
             Ok(Some(credential)) => {
-                return match org_is_active(&layer.state, &credential.org_id).await {
+                return match validate_and_stamp_api_key(&layer.state, &credential).await {
                     Ok(true) => {
-                        stamp_api_key_last_used(&layer.state, &credential.key_id).await;
                         req.extensions_mut().insert(PortalActor {
                             org_id: credential.org_id,
                             credential_id: format!("portal-api-key:{}", credential.key_id),
@@ -328,9 +328,10 @@ pub async fn require_portal_auth(
 }
 
 /// A tenant API key that successfully authenticated.
-struct ApiKeyCredential {
-    org_id: String,
-    key_id: String,
+pub(crate) struct ApiKeyCredential {
+    pub(crate) org_id: String,
+    pub(crate) key_id: String,
+    pub(crate) key_hash: String,
 }
 
 /// Extract the `Bearer` token from an `Authorization` header value.
@@ -348,36 +349,57 @@ fn bearer_token(value: Option<&HeaderValue>) -> Option<&str> {
 /// prefix: the org is only accepted after a full Argon2id verification of the
 /// whole 256-bit secret.
 ///
-/// Revoked keys are excluded in SQL, and expired keys are skipped here. An
-/// `expires_at` that cannot be parsed is treated as expired: failing closed on
-/// malformed lifecycle data is the only safe reading.
-async fn resolve_api_key_credential(
+/// Every same-prefix row receives a complete Argon2 verification, including
+/// rows whose lifecycle has ended. Revocation and expiry are authority checks,
+/// not candidate-selection shortcuts: after exactly one hash matches, the
+/// signed request transaction re-reads and locks the lifecycle state.
+pub(crate) async fn resolve_api_key_credential(
     state: &Arc<AdminApiState>,
     presented: &str,
-) -> Result<Option<ApiKeyCredential>, sqlx::Error> {
-    // Every issued key carries this prefix; anything else cannot be one, and
-    // skipping the query avoids a database round trip per bogus Authorization
-    // header.
-    if !presented.starts_with("ah_") {
+) -> Result<Option<ApiKeyCredential>, AdminApiError> {
+    // Every issued key has exactly 32 bytes rendered as 64 hexadecimal ASCII
+    // characters after `ah_`. Validate the complete public shape before prefix
+    // extraction so an arbitrary Unicode Authorization header cannot reach a
+    // byte-index boundary or spend database/Argon2 resources.
+    if !has_api_key_wire_shape(presented) {
         return Ok(None);
     }
 
     let prefix = extract_key_prefix(presented);
+    let candidates = if state.is_local_compatibility() {
+        let mut tx = state.begin_global_operation("API-key credential resolution").await?;
+        let sql = state.portable_sql_conn(
+            tx.as_mut(),
+            "SELECT id, CAST(org_id AS TEXT) AS org_id, key_hash
+             FROM api_keys
+             WHERE key_prefix = ?",
+        );
+        let rows = sqlx::query(&sql).bind(&prefix).fetch_all(tx.as_mut()).await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|row| {
+                Ok(ApiKeyCredentialCandidate {
+                    org_id: row.try_get("org_id")?,
+                    key_id: row.try_get("id")?,
+                    key_hash: row.try_get("key_hash")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()?
+    } else {
+        let resolver = state.api_key_credential_resolver().ok_or_else(|| {
+            AdminApiError::Unavailable(
+                "hosted API-key portal authentication requires a validated narrow pre-org credential resolver"
+                    .to_string(),
+            )
+        })?;
+        resolver.candidates_for_prefix(&prefix).await?
+    };
 
-    let sql = state
-        .portable_sql(
-            "SELECT id, CAST(org_id AS TEXT) AS org_id, key_hash, expires_at
-         FROM api_keys
-         WHERE key_prefix = ? AND revoked_at IS NULL",
-        )
-        .await?;
-    let rows = sqlx::query(&sql).bind(&prefix).fetch_all(state.db.pool()).await?;
+    let mut authenticated = None;
+    let mut ambiguous = false;
 
-    let now = chrono::Utc::now();
-
-    for row in &rows {
-        let stored_hash: String = row.get("key_hash");
-        let Ok(parsed) = PasswordHash::new(&stored_hash) else {
+    for candidate in candidates {
+        let Ok(parsed) = PasswordHash::new(&candidate.key_hash) else {
             // A row whose hash will not parse can never authenticate anyone.
             warn!("skipping API key with unparseable stored hash during portal auth");
             continue;
@@ -387,23 +409,33 @@ async fn resolve_api_key_credential(
             continue;
         }
 
-        let expires_at: Option<String> = row.try_get("expires_at").ok().flatten();
-        if let Some(expires_at) = expires_at {
-            let still_valid = chrono::DateTime::parse_from_rfc3339(&expires_at)
-                .map(|expiry| expiry.with_timezone(&chrono::Utc) > now)
-                .unwrap_or(false);
-            if !still_valid {
-                continue;
-            }
+        let credential = ApiKeyCredential {
+            org_id: candidate.org_id,
+            key_id: candidate.key_id,
+            key_hash: candidate.key_hash,
+        };
+        if authenticated.is_some() {
+            // Still verify every same-prefix candidate. Besides avoiding a
+            // database-order-dependent choice, this keeps a second matching
+            // row from shortening the verification work for later candidates.
+            ambiguous = true;
+        } else {
+            authenticated = Some(credential);
         }
-
-        return Ok(Some(ApiKeyCredential {
-            org_id: row.get("org_id"),
-            key_id: row.get("id"),
-        }));
     }
 
-    Ok(None)
+    if ambiguous {
+        warn!("rejecting ambiguous API key credential during portal auth");
+        Ok(None)
+    } else {
+        Ok(authenticated)
+    }
+}
+
+fn has_api_key_wire_shape(presented: &str) -> bool {
+    presented.strip_prefix("ah_").is_some_and(|material| {
+        material.len() == 64 && material.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 /// Whether the org exists and is still allowed to use the system.
@@ -411,31 +443,91 @@ async fn resolve_api_key_credential(
 /// Suspended and soft-deleted orgs must not be able to read usage, mint keys,
 /// or open tickets, so this is checked on every request rather than only at
 /// credential-issuing time.
-async fn org_is_active(state: &Arc<AdminApiState>, org_id: &str) -> Result<bool, sqlx::Error> {
-    let sql = state.portable_sql("SELECT status FROM orgs WHERE CAST(id AS TEXT) = ?").await?;
+async fn org_is_active(state: &Arc<AdminApiState>, org_id: &str) -> Result<bool, AdminApiError> {
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT status FROM orgs WHERE CAST(id AS TEXT) = ?",
+    );
     let status: Option<String> =
-        sqlx::query_scalar(&sql).bind(org_id).fetch_optional(state.db.pool()).await?;
+        sqlx::query_scalar(&sql).bind(org_id).fetch_optional(tx.as_mut()).await?;
+    tx.commit().await?;
 
     Ok(status.as_deref() == Some("active"))
 }
 
-/// Record that an API key was just used.
+/// Revalidate a verified key and stamp its use in one org-signed transaction.
 ///
-/// Best-effort: the portal request has already authenticated, so a failure to
-/// update this display-only column must not turn into a failed request. It is
-/// logged instead.
-async fn stamp_api_key_last_used(state: &Arc<AdminApiState>, key_id: &str) {
+/// The maintenance resolver has already closed its read transaction before
+/// this runs. Revocation, expiry, hash replacement, and organization suspension
+/// are checked again under the credential-derived organization context, closing
+/// the race between the pre-org candidate read and the tenant request.
+pub(crate) async fn validate_and_stamp_api_key(
+    state: &Arc<AdminApiState>,
+    credential: &ApiKeyCredential,
+) -> Result<bool, AdminApiError> {
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    let sql = match state.portable_sql("UPDATE api_keys SET last_used_at = ? WHERE id = ?").await {
-        Ok(sql) => sql,
-        Err(err) => {
-            warn!(error = %err, key_id = %key_id, "failed to adapt API-key last-used SQL");
-            return;
-        }
-    };
-    if let Err(err) = sqlx::query(&sql).bind(&now).bind(key_id).execute(state.db.pool()).await {
-        warn!("failed to record API key last_used_at: {err}");
+    let mut tx = state.begin_tenant_operation(&credential.org_id).await?;
+    let mut sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT k.key_hash,
+                CAST(k.revoked_at AS TEXT) AS revoked_at,
+                CAST(k.expires_at AS TEXT) AS expires_at,
+                o.status
+         FROM api_keys k
+         JOIN orgs o ON o.id = k.org_id
+         WHERE k.id = ? AND CAST(k.org_id AS TEXT) = ?",
+    );
+    if !state.is_local_compatibility() {
+        // Lock both lifecycle rows before examining them. A concurrent rotate,
+        // revoke, or suspension therefore either commits before this SELECT
+        // returns (and is observed below) or waits until our signed stamp
+        // transaction commits. SQLite retains its established local path,
+        // whose dialect does not support `FOR UPDATE`.
+        sql.push_str(" FOR UPDATE OF k, o");
     }
+    let current = sqlx::query(&sql)
+        .bind(&credential.key_id)
+        .bind(&credential.org_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+    let Some(current) = current else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    let key_hash: String = current.try_get("key_hash")?;
+    let revoked_at: Option<String> = current.try_get("revoked_at")?;
+    let expires_at: Option<String> = current.try_get("expires_at")?;
+    let status: String = current.try_get("status")?;
+    let unexpired = expires_at
+        .as_deref()
+        .map(|expiry| {
+            chrono::DateTime::parse_from_rfc3339(expiry)
+                .map(|expiry| expiry.with_timezone(&chrono::Utc) > chrono::Utc::now())
+                .unwrap_or(false)
+        })
+        .unwrap_or(true);
+    if status != "active" || revoked_at.is_some() || key_hash != credential.key_hash || !unexpired {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "UPDATE api_keys SET last_used_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+    );
+    let updated = sqlx::query(&sql)
+        .bind(&now)
+        .bind(&credential.key_id)
+        .bind(&credential.org_id)
+        .execute(tx.as_mut())
+        .await?;
+    if updated.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// The single rejection response for every authentication failure.
@@ -453,16 +545,9 @@ fn unauthorized_response() -> Response {
     (StatusCode::UNAUTHORIZED, body).into_response()
 }
 
-fn internal_error_response(err: sqlx::Error) -> Response {
+fn internal_error_response(err: AdminApiError) -> Response {
     error!("portal authentication failed: {err}");
-
-    let body = axum::Json(ErrorResponse {
-        error: "database_error".to_string(),
-        message: "Internal server error".to_string(),
-        details: None,
-    });
-
-    (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+    err.into_response()
 }
 
 /// Stable non-secret identifier for a configured portal session token.
@@ -536,6 +621,22 @@ mod tests {
                 .with_api_keys()
                 .accept_api_keys
         );
+    }
+
+    #[test]
+    fn api_key_wire_shape_rejects_malformed_untrusted_headers() {
+        assert!(has_api_key_wire_shape(&format!("ah_{}", "a1".repeat(32))));
+        assert!(has_api_key_wire_shape(&format!("ah_{}", "A1".repeat(32))));
+
+        for malformed in [
+            "ah_",
+            "ah_not-hex",
+            "ah_ééééé",
+            &format!("ah_{}", "a".repeat(63)),
+            &format!("ah_{}", "a".repeat(65)),
+        ] {
+            assert!(!has_api_key_wire_shape(malformed));
+        }
     }
 
     #[test]

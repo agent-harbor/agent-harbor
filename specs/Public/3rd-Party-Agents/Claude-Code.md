@@ -340,6 +340,38 @@ Claude Code stores credentials and configuration in the following precise locati
 
 The configuration system supports hierarchical settings (global → local → command-line overrides).
 
+**Subscription-backed headless credential (AH).** `claude setup-token` mints a **~1-year**
+`CLAUDE_CODE_OAUTH_TOKEN` on a Pro/Max/Team/Enterprise subscription — the reference case for AH's
+[long-lived issued-token](../Credential-Automation.md) path: minted by one interactive login, then
+stored as a **shareable** vault object (no per-executor lineage, no refresh), re-minted on expiry.
+Caveats: model-requests-only (no Remote Control / connectors), and a set `ANTHROPIC_API_KEY` **takes
+precedence** so AH unsets it at projection. Cross-agent comparison:
+[Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
+
+**Runtime credential switching (hot-swap).** Claude Code actively resists network-request emulation
+(version-pinned beta/version headers), so proxy-side impersonation is the _fragile fallback_. The
+tested, preferred path is the **AH-managed `apiKeyHelper` (TTL 0) reading a rewritten backing file in
+the isolated HOME** — demonstrated to coerce Claude Code onto fresh credentials mid-retry (one stale
+retry observed on `2.1.137`). Full analysis + the per-agent matrix:
+[Fault-Injection-and-Credential-Switching.md](Fault-Injection-and-Credential-Switching.md) and
+[Credentials-Management.md §Runtime Credential Switching](../Credentials-Management.md).
+
+Structured metadata (worked example of the template's `# ah:credentials` convention — the
+cross-cutting catalog is generated from these blocks):
+
+```yaml
+# ah:credentials
+kind: long-lived-token
+native_paths: ['~/.claude/.credentials.json', 'Keychain: Claude Code-credentials']
+auth_modes: ['oauth_subscription', 'api_key', 'setup_token']
+rotation: true
+reuse_detection: unknown
+headless_token: CLAUDE_CODE_OAUTH_TOKEN
+token_lifetime: '1y'
+subscription_backed: true
+multi_executor: shareable
+```
+
 ### Agent Harbor Output Options Mapping
 
 Claude Code has comprehensive support for different output modes.

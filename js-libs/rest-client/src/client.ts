@@ -1537,8 +1537,27 @@ export class ApiClient {
    *
    * @returns List of draft tasks
    */
-  async listDrafts(): Promise<{ items: DraftTask[] }> {
-    return this.request('/drafts');
+  /**
+   * Lists persisted task drafts.
+   *
+   * `tenantId`/`projectId` are optional and mirror {@link listSessions}: they
+   * become `org_id`/`project_id`, which the server already understands. They
+   * exist because omitting them made the client always read the default
+   * tenant — so a caller operating in a specific scope silently got another
+   * scope's drafts (in the E2E harness, an empty list, which then fell back to
+   * a synthesized local draft). Additive and optional, so existing callers are
+   * unaffected.
+   */
+  async listDrafts(params?: {
+    tenantId?: string;
+    projectId?: string;
+  }): Promise<{ items: DraftTask[] }> {
+    const searchParams = new URLSearchParams();
+    if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+    if (params?.projectId) searchParams.set('project_id', params.projectId);
+
+    const query = searchParams.toString();
+    return this.request(`/drafts${query ? `?${query}` : ''}`);
   }
 
   /**

@@ -86,6 +86,36 @@ pub struct AuthenticatedTenantPrincipal {
     pub role: Option<String>,
 }
 
+impl AuthenticatedTenantPrincipal {
+    /// Whether this request may address resources explicitly owned by the
+    /// organization rather than by an active team.
+    ///
+    /// Hosted organization membership carries an authoritative role. A missing
+    /// role grants nothing: single-user/local requests are assigned the explicit
+    /// owner role above, while an SDK or upstream context must not acquire
+    /// organization-level authority merely because no role was resolved.
+    pub fn can_access_org_level_resources(&self) -> bool {
+        matches!(self.role.as_deref(), Some("owner" | "operator"))
+    }
+}
+
+/// Apply the intra-organization team gate to an authoritative nullable
+/// resource scope. Team-owned resources require the exact selected team;
+/// organization-level resources require separately resolved organization
+/// authority. Neither a missing team nor a missing role widens access.
+pub(crate) fn request_can_access_team_scope(
+    team_ctx: &TeamContext,
+    include_org_level: bool,
+    owning_team: Option<&str>,
+) -> bool {
+    match owning_team {
+        Some(owning_team) => {
+            team_ctx.team().is_some_and(|selected| selected.as_str() == owning_team)
+        }
+        None => include_org_level,
+    }
+}
+
 /// The validated JWT [`Claims`] for the request, when the credential that
 /// resolved the tenant was a Bearer JWT (`None` for single-user, SDK-token, and
 /// hosted-cookie flows, which carry no JWT claims).
@@ -158,6 +188,7 @@ pub async fn tenant_middleware(
         req.extensions_mut().insert(TenantContext::default());
         req.extensions_mut().insert(TeamContext::default());
         req.extensions_mut().insert(RequestPrincipal::default());
+        req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
         return next.run(req).await;
     }
 
@@ -167,6 +198,9 @@ pub async fn tenant_middleware(
         // TeamContext extension from the upstream tenant (org-level) if absent.
         if req.extensions().get::<RequestPrincipal>().is_none() {
             req.extensions_mut().insert(RequestPrincipal::default());
+        }
+        if req.extensions().get::<AuthenticatedTenantPrincipal>().is_none() {
+            req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
         }
         if req.extensions().get::<TeamContext>().is_none() {
             let tenant = req.extensions().get::<TenantContext>().cloned().unwrap_or_default();
@@ -185,6 +219,7 @@ pub async fn tenant_middleware(
         req.extensions_mut().insert(TenantContext::default());
         req.extensions_mut().insert(TeamContext::default());
         req.extensions_mut().insert(RequestPrincipal::default());
+        req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
         return next.run(req).await;
     }
 
@@ -640,7 +675,7 @@ async fn resolve_tenant_from_request_credentials(
         &claims.sub,
         claims.active_team_id.as_deref(),
     )
-    .await;
+    .await?;
     Ok((
         TeamContext::new(tenant, team),
         AuthenticatedTenantPrincipal {
@@ -669,28 +704,30 @@ fn jwt_principal_role(roles: &[String]) -> Option<String> {
 /// Resolve the active team from a `hint` (a signed `active_team_id` claim or an
 /// `acting_team_id` UI hint), re-verifying it against live `team_members`
 /// membership within `org_id`. Returns `None` (org-level) when there is no pool
-/// to check against or when no team resolves — this is the fail-closed default,
-/// never an error and never a cross-org scope.
+/// to check against or when no live team resolves. A live-membership query
+/// failure is authorization failure, never an org-level fallback.
 async fn resolve_active_team_hint(
     hosted_request_pool: Option<&sqlx::AnyPool>,
     org_id: &str,
     user_id: &str,
     hint: Option<&str>,
-) -> Option<TeamId> {
-    let pool = hosted_request_pool?;
+) -> Result<Option<TeamId>, TenantError> {
+    let Some(pool) = hosted_request_pool else {
+        return Ok(None);
+    };
     match ah_local_db::resolve_active_team(pool, org_id, user_id, hint).await {
-        Ok(team) => team,
+        Ok(team) => Ok(team),
         Err(error) => {
-            // Fail closed to org-level on a resolution error; never 500 the
-            // request over an optional intra-org refinement.
             tracing::warn!(
                 target: "ah_audit",
                 event = "active_team_resolution_error",
                 org_id = %org_id,
                 error = %error,
-                "active-team resolution failed; falling back to org-level"
+                "active-team live authorization failed"
             );
-            None
+            Err(TenantError::Forbidden(
+                "Active-team authorization is unavailable".to_string(),
+            ))
         }
     }
 }
@@ -872,15 +909,24 @@ async fn resolve_tenant_from_real_hosted_session(
     // `user_team_memberships` SECURITY DEFINER function under forced RLS) before
     // trusting it, falling back to the user's first active team in the org or
     // org-level (None). A cross-org hint can never be honored (the re-check is
-    // org-scoped). Fail-closed: a resolution error yields org-level, never 500.
+    // org-scoped). A membership or hint-query failure rejects authorization;
+    // it never widens to an organization-level view.
     let hinted_team = sqlx::query_scalar::<_, Option<String>>(
         "SELECT CAST(acting_team_id AS TEXT) FROM auth_sessions WHERE id_hash = $1",
     )
     .bind(session_hash)
     .fetch_optional(pool)
     .await
-    .ok()
-    .flatten()
+    .map_err(|error| {
+        tracing::error!(
+            target: "ah_audit",
+            event = "active_team_hint_query_error",
+            user_id = %session.user.user_id,
+            error = %error,
+            "active-team session hint query failed"
+        );
+        TenantError::Forbidden("Active-team authorization is unavailable".to_string())
+    })?
     .flatten();
     let team = resolve_active_team_hint(
         Some(pool),
@@ -888,7 +934,7 @@ async fn resolve_tenant_from_real_hosted_session(
         &session.user.user_id,
         hinted_team.as_deref(),
     )
-    .await;
+    .await?;
 
     let org_id = TenantId::new(&org_id)
         .map_err(|error| TenantError::Forbidden(format!("Invalid hosted organization: {error}")))?;
@@ -1167,16 +1213,24 @@ mod tests {
             .body(Body::empty())
             .unwrap();
 
-        let tenant_ctx = resolve_tenant_context(
+        let (team_ctx, principal, claims) = resolve_tenant_request(
             config.deployment_mode,
             TenantRequestCredentials::from_request(&req).expect("valid request credentials"),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
+            config.hosted_request_pool.as_ref(),
             config.sdk_tokens.clone(),
         )
         .await
         .expect("tenant SDK token should resolve tenant context");
-        assert_eq!(tenant_ctx.org_id().as_str(), org_id);
+        assert_eq!(team_ctx.tenant().org_id().as_str(), org_id);
+        assert!(team_ctx.team().is_none());
+        assert_eq!(principal, AuthenticatedTenantPrincipal::default());
+        assert!(
+            !principal.can_access_org_level_resources(),
+            "an SDK tenant hint without live membership must not invent organization authority"
+        );
+        assert!(claims.is_none());
     }
 
     #[tokio::test]

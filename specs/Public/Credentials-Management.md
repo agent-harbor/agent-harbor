@@ -1,4 +1,4 @@
-<!-- cspell:ignore claudeai -->
+<!-- cspell:ignore claudeai gpgsign signingkey -->
 
 # Credentials Management
 
@@ -13,6 +13,23 @@ The system provides:
 - **Account selection** during task creation
 - **Health monitoring** across all accounts
 - **Interactive credential acquisition** via specialized CLI commands
+
+### Related specifications
+
+This spec owns the local credential **registry, storage, multi-account selection, and managed-home
+projection**. The credential _lifecycle-automation_ initiative builds on it:
+
+- [Credential-Automation.md](Credential-Automation.md) — automated refresh, expiry/health, unattended
+  2FA, the WebUI/TUI Credentials page; with its discovery findings in
+  [Credential-Automation-Discovery.md](Credential-Automation-Discovery.md) and the
+  subscription-token landscape in [Agent-Subscription-Auth.md](Agent-Subscription-Auth.md).
+- [Browser-Session-Migration.md](Browser-Session-Migration.md) and
+  [Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md) — supporting mechanisms.
+- [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md) — the vault (storage
+  - cross-executor sync).
+- **Canonical per-agent detail** (each agent's native credential files, auth modes, headless token)
+  lives in `specs/Public/3rd-Party-Agents/<Agent>.md` §Credentials; the docs above are
+  cross-cutting _views_ over those per-agent homes.
 
 ## Architecture
 
@@ -498,6 +515,55 @@ This design means AH does not need to trust a stale registry snapshot when the t
 already refreshed its own subscription tokens. It also avoids relying on host-home symlinks or
 custom provider configuration, both of which can bypass normal subscription-handling paths.
 
+### Git Identity In An AH-Managed Home
+
+The managed home is scoped at _credentials_ — it exists so third-party agents refresh their own
+subscription tokens without writing into the user's real HOME. But `HOME` is not a
+credential-only switch: it also relocates every path git resolves its configuration from
+(`$HOME/.gitconfig` and `$HOME/.config/git/config`, absent `GIT_CONFIG_GLOBAL`/`XDG_CONFIG_HOME`).
+An AH-managed home contains neither, so an agent launched into one has **no git identity at all**,
+even though the caller has a perfectly good one.
+
+The agent is nonetheless expected to commit: `ah task create` hands it a prepared worktree and the
+task prompt routinely ends in "commit your work". So the first `git commit` fails with
+`Author identity unknown` / `unable to auto-detect email address`, and what happens next is decided
+by the agent rather than by Agent Harbor. Both observed outcomes are bad:
+
+- The agent invents an identity and persists it, e.g.
+  `git config --global user.email "<user>@agent-harbor.dev"`. Because the managed home is
+  **persistent** (that is the whole point of the section above), the fabricated identity is written
+  to `$AH_HOME/agents/<agent>/.gitconfig` and silently authors every later commit by that agent
+  family — an attribution error that outlives the session that created it.
+- The agent goes looking for the caller's real identity and passes it via `git -c user.email=…`.
+  Attribution is then correct but incidental, it depends on the agent being resourceful enough to
+  find it, and any `commit.gpgsign` the user configured is silently dropped.
+
+Neither is a decision Agent Harbor made; both are an agent papering over a missing input.
+
+The in-VM launch path already answers this question, and answers it differently: it seeds
+`GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` as
+`Agent Harbor Agent <agent@agent-harbor.local>` before launching the agent. The local isolated-home
+path has no counterpart.
+
+> **Status — unspecified and unimplemented.** As of 2026-09 nothing supplies a git identity to an
+> agent launched into an AH-managed home on the local path, and the two candidate answers differ in
+> what a resulting commit _means_:
+>
+> 1. **Inherit the caller's identity.** Home isolation is aimed at credentials, so severing git
+>    identity is collateral damage; restoring it returns the behaviour the user would have had
+>    without isolation. Commits are attributed to the human who asked for them. This must resolve
+>    the identity from the caller's real home _before_ `HOME` is overridden, and should carry
+>    `commit.gpgsign` and `user.signingkey` with it or deliberately disable signing rather than
+>    fail on it.
+> 2. **Use a distinct agent identity**, matching the in-VM path. Commits are honestly marked as
+>    machine-authored and are greppable after the fact, at the cost of no longer identifying the
+>    responsible human in `git log` without consulting AH's own session records.
+>
+> The choice is a product decision about attribution of pushed commits, not an implementation
+> detail, and it should be settled for the local and in-VM paths together — they disagree today.
+> Until it is settled, agents will keep inventing identities, and any commit authored by an agent
+> in an AH-managed home should be treated as having unreliable authorship.
+
 ## Multi-Account Selection Policy
 
 ### Problem Statement (stand-alone)
@@ -600,6 +666,60 @@ happy" from "policy gave up and we picked the least-bad option".
 The single-account fast path (`SelectionReason::OnlyAccount`) short-circuits above the strategy
 dispatch and is unaffected by `Auto`.
 
+### Weekly-Limit Resets and Capacity Planning (provider-gated)
+
+Some providers (currently OpenAI Codex/ChatGPT) grant a periodic stock of **usage-limit
+resets** — consumable tokens that reset an account's weekly limit ahead of its natural window
+boundary, and that **themselves expire if unused**. This adds a _second_ scarce, expiring
+resource on top of the natural window, and it turns account selection from a stateless picker
+into a **horizon-aware capacity planner**: the reset-spend decision and the everyday routing
+decision are one joint optimization, not two. It is modeled behind a provider capability flag
+(`supports_usage_reset`); accounts for providers without it are unaffected.
+
+**Additional state** (extends `RateLimitInfo`): per account, `available_resets: u32` and, per
+reset, an `expires_at`, observed by the same usage-telemetry path that populates `rate_limits`
+(`ah credentials refresh-usage` / the usage loop). Concretely (D6, confirmed 2026-09-09): Codex/
+ChatGPT "banked resets" — one granted to every Plus/Pro subscriber at launch, more earned via
+promotions/referrals — each **expire 30 days after grant** and vanish if unredeemed; that 30-day
+window is the `expires_at` the planner tracks. Triggering a reset is a provider **action** — a
+"reset adapter" analogous to the refresh adapters, driven via the provider's CLI or WebUI; the exact
+headless trigger API (CLI subcommand vs a WebUI action AH must drive) is the remaining open item of
+discovery **S6/D6** in [Credential-Automation.md](Credential-Automation.md).
+
+**Objective.** Maximize total usable capacity over a planning horizon. A reset token is
+_convertible-but-forfeitable_ capacity — worth roughly one extra window **iff** it is spent on
+an account that is at its limit, before the token expires, with enough runway afterward to use
+the reclaimed quota. Two consequences fall out of this single objective:
+
+1. **Which account to reset.** Among limited accounts, prefer the one **furthest from its natural
+   window reset** — resetting an account that would naturally reset tomorrow buys ~1 day; one that
+   resets in 6 days buys ~6. As a token nears its own `expires_at`, its spend-priority rises
+   (use-it-or-lose-it): eventually "spend it suboptimally" beats "waste it entirely".
+2. **How hard to lean on an account (routing feedback).** A reset is only cashable against an
+   account that is _actually at its limit_. So an expiring reset can **invert** the selector's
+   normal spread/preserve bias into **concentrate**: deliberately route more traffic onto the
+   intended reset-target to drive it to its limit before the token expires, converting
+   soon-to-be-lost potential into a real extra window. Reset-urgency therefore feeds _back_ into
+   how often the account is chosen in the first place.
+
+**Guardrails.** Concentrate-to-unlock is only rational when: **(reachable)** a lightweight demand
+forecast (e.g. recent usage rate) says the target can realistically hit its limit before the
+token expires — otherwise the token is lost regardless and routing must not be distorted;
+**(runway)** enough time remains after the reset to actually spend the reclaimed window; and
+**(autonomy-gated)** because this changes AH's spend/usage _pattern_, not just a one-off action,
+it rides the unattended-authentication autonomy dial
+([Credential-Automation.md](Credential-Automation.md)) — conservative/off by default, or surfaced
+as a recommendation ("lean on `work-2` to cash a reset expiring Friday"), with an opt-in auto
+mode.
+
+**Policy shape.** Capacity planning is an additional, pluggable scoring dimension plus a
+reset-spend action layered on `SelectionStrategy::Auto`. Inputs: per-account usage + natural
+`reset_at`, the reset stock + expiries, and the demand forecast. Output: the joint decision —
+which account to route to now **and** when/where to spend a reset. The heuristics above are the
+default; alternative planners (demand-aware, reserve-holding) plug into the same objective. It is
+surfaced in the WebUI Credentials page as available-resets + expiries + the planner's
+recommendation.
+
 ### Known Gaps (work in progress)
 
 - **Explicit window-length telemetry (shipped in AH-Browser M6)**: `RateLimitInfo` carries
@@ -673,6 +793,14 @@ credential path in the AH-managed agent home. On a credential fault, the proxy r
 first. A refreshed primary credential is modeled as a new attempt for the same account label because
 the auth-header fingerprint changes; an unchanged stale credential remains marked failed and the
 proxy proceeds to compatible alternates.
+
+> Keeping those alternates _fresh_ — so a hot-swap target is not silently stale when summoned — is
+> the job of the credential-refresh scheduler in
+> [Credential-Automation.md](Credential-Automation.md) §"Hot-swap, the serving/lineage split, and
+> warm alternates": every hot-swap-eligible account is proactively verified/refreshed/re-minted with
+> its expiry tracked, there is **no un-monitored hot spare**, and the swap stays on the serving layer
+> (proxy injection or the serving-token file) so a lineage home is never rewritten with a foreign
+> account's credential.
 
 The production code exposes this contract through
 `AgentSoftware::credential_switching_capability()`. That capability is intentionally
@@ -756,7 +884,7 @@ The proxy-level auth-mode vocabulary intentionally distinguishes:
 For every supported third-party agent version bump:
 
 1. Record the exact version, package/source commit, date, platform, and launch command in
-   `specs/Public/Third-Party-Agents/`.
+   `specs/Public/3rd-Party-Agents/`.
 2. Run the transparent capture sentinel for the exact production hostname/model path. Abort if the
    sentinel is not captured before any real provider request.
 3. Run `just probe-agent-credential-reload <agent> ...` and record whether retries use the primary
@@ -788,7 +916,7 @@ For every supported third-party agent version bump:
 12. Verify terminal prompt handling. If a provider changes the native login command so that choosing
     browser login cannot be pre-seeded by config or flags, add or update the Rust expect driver
     before enabling web re-auth for that agent/version.
-13. Update `AgentSoftware::credential_switching_capability()` and the Third-Party-Agents matrix in
+13. Update `AgentSoftware::credential_switching_capability()` and the 3rd-Party-Agents matrix in
     the same change as any code or config that depends on the new behavior.
 14. Add or update automated regression tests for provider detection, alternate filtering, billing
     model preservation, header construction, credential projection, transient retry, credential

@@ -541,6 +541,21 @@ fn task_list_ids(body: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+fn session_list_ids(body: &serde_json::Value) -> Vec<String> {
+    body.get("items")
+        .and_then(|value| value.as_array())
+        .expect("session list array")
+        .iter()
+        .map(|session| {
+            session
+                .get("id")
+                .and_then(|value| value.as_str())
+                .expect("session id")
+                .to_string()
+        })
+        .collect()
+}
+
 fn agentfs_workspace(root: &std::path::Path, name: &str, secret: &str) -> PathBuf {
     let workspace = root.join(name);
     fs::create_dir_all(&workspace).expect("create AgentFS tenant workspace");
@@ -1835,6 +1850,95 @@ async fn test_single_user_mode_uses_default_tenant() {
     assert!(
         body.get("items").is_some() || body.is_array(),
         "Response should be a valid session list"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_single_user_mock_namespaces_partition_created_sessions() {
+    let mut log = TestLog::new("single-user-mock-namespace-partitioning");
+    let namespace_a = "123e4567-e89b-12d3-a456-426614174000";
+    let namespace_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let create_a = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .json(&sample_task_request(namespace_a, "single-user namespace A"))
+        .send();
+    let create_b = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .json(&sample_task_request(namespace_b, "single-user namespace B"))
+        .send();
+    let (create_a, create_b) = tokio::join!(create_a, create_b);
+    let create_a = create_a.expect("create namespace A task");
+    let create_b = create_b.expect("create namespace B task");
+    let create_a_status = create_a.status();
+    let create_b_status = create_b.status();
+    let create_a_text = create_a.text().await.expect("namespace A create body");
+    let create_b_text = create_b.text().await.expect("namespace B create body");
+    log.record(format!(
+        "create_a_status={create_a_status} body={create_a_text} create_b_status={create_b_status} body={create_b_text}"
+    ));
+    assert_eq!(create_a_status.as_u16(), 201);
+    assert_eq!(create_b_status.as_u16(), 201);
+    let create_a: serde_json::Value =
+        serde_json::from_str(&create_a_text).expect("namespace A create JSON");
+    let create_b: serde_json::Value =
+        serde_json::from_str(&create_b_text).expect("namespace B create JSON");
+    let created_session_id = |body: &serde_json::Value| {
+        body.get("session_ids")
+            .or_else(|| body.get("sessionIds"))
+            .and_then(|value| value.as_array())
+            .and_then(|items| items.first())
+            .and_then(|value| value.as_str())
+            .expect("created session id")
+            .to_string()
+    };
+    let session_a = created_session_id(&create_a);
+    let session_b = created_session_id(&create_b);
+    assert_ne!(
+        session_a, session_b,
+        "concurrent namespace creations must produce distinct sessions"
+    );
+
+    let list_a = client.get(format!("{}/api/v1/sessions?org_id={namespace_a}", base_url)).send();
+    let list_b = client.get(format!("{}/api/v1/sessions?org_id={namespace_b}", base_url)).send();
+    let list_default = client.get(format!("{}/api/v1/sessions", base_url)).send();
+    let (list_a, list_b, list_default) = tokio::join!(list_a, list_b, list_default);
+    let list_a = list_a.expect("list namespace A sessions");
+    let list_b = list_b.expect("list namespace B sessions");
+    let list_default = list_default.expect("list default sessions");
+    let list_a_status = list_a.status();
+    let list_b_status = list_b.status();
+    let list_default_status = list_default.status();
+    let list_a_text = list_a.text().await.expect("namespace A list body");
+    let list_b_text = list_b.text().await.expect("namespace B list body");
+    let list_default_text = list_default.text().await.expect("default namespace list body");
+    log.record(format!(
+        "list_a_status={list_a_status} body={list_a_text} list_b_status={list_b_status} body={list_b_text} list_default_status={list_default_status} body={list_default_text}"
+    ));
+    assert_eq!(list_a_status.as_u16(), 200);
+    assert_eq!(list_b_status.as_u16(), 200);
+    assert_eq!(list_default_status.as_u16(), 200);
+    let list_a: serde_json::Value =
+        serde_json::from_str(&list_a_text).expect("namespace A list JSON");
+    let list_b: serde_json::Value =
+        serde_json::from_str(&list_b_text).expect("namespace B list JSON");
+    let list_default: serde_json::Value =
+        serde_json::from_str(&list_default_text).expect("default namespace list JSON");
+
+    assert_eq!(session_list_ids(&list_a), vec![session_a]);
+    assert_eq!(session_list_ids(&list_b), vec![session_b]);
+    assert!(
+        session_list_ids(&list_default).is_empty(),
+        "client-selected SingleUser mock namespaces must not collapse into tenant zero"
     );
 
     handle.abort();
@@ -4765,24 +4869,48 @@ async fn test_api_list_only_shows_tenant_tasks() {
     let token_a = create_jwt_token(Some(tenant_a));
     let token_b = create_jwt_token(Some(tenant_b));
 
-    let (task_a, _session_a) =
-        create_tenant_session(&client, &base_url, tenant_a, "tenant A visible task").await;
-
     let mut spoofed_request = sample_task_request(tenant_a, "tenant B spoofed tenant task");
     spoofed_request.org_id = Some(tenant_a.to_string());
-    let spoofed_response = client
+    let tenant_a_create = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&sample_task_request(tenant_a, "tenant A visible task"))
+        .send();
+    let tenant_b_spoof_create = client
         .post(format!("{}/api/v1/tasks", base_url))
         .header("Authorization", format!("Bearer {}", token_b))
         .json(&spoofed_request)
-        .send()
-        .await
-        .expect("tenant B create spoofed task");
+        .send();
+    let (tenant_a_response, spoofed_response) =
+        tokio::join!(tenant_a_create, tenant_b_spoof_create);
+    let tenant_a_response = tenant_a_response.expect("tenant A create task");
+    let spoofed_response = spoofed_response.expect("tenant B create spoofed task");
+    let tenant_a_status = tenant_a_response.status();
     let spoofed_status = spoofed_response.status();
-    let spoofed_body: serde_json::Value = spoofed_response.json().await.expect("spoofed task json");
+    let tenant_a_text = tenant_a_response.text().await.expect("tenant A task body");
+    let spoofed_text = spoofed_response.text().await.expect("spoofed task body");
     log.record(format!(
-        "tenant_b_spoof_create_status={spoofed_status} body={spoofed_body}"
+        "tenant_a_create_status={tenant_a_status} body={tenant_a_text} tenant_b_spoof_create_status={spoofed_status} body={spoofed_text}"
     ));
+    assert_eq!(tenant_a_status.as_u16(), 201);
     assert_eq!(spoofed_status.as_u16(), 201);
+    let tenant_a_body: serde_json::Value =
+        serde_json::from_str(&tenant_a_text).expect("tenant A task json");
+    let spoofed_body: serde_json::Value =
+        serde_json::from_str(&spoofed_text).expect("spoofed task json");
+    let task_a = tenant_a_body
+        .get("task_id")
+        .and_then(|value| value.as_str())
+        .expect("tenant A task id")
+        .to_string();
+    let session_a = tenant_a_body
+        .get("session_ids")
+        .or_else(|| tenant_a_body.get("sessionIds"))
+        .and_then(|value| value.as_array())
+        .and_then(|items| items.first())
+        .and_then(|value| value.as_str())
+        .expect("tenant A session id")
+        .to_string();
     let task_b = spoofed_body
         .get("task_id")
         .and_then(|value| value.as_str())
@@ -4796,6 +4924,10 @@ async fn test_api_list_only_shows_tenant_tasks() {
         .and_then(|value| value.as_str())
         .expect("tenant B spoofed session id")
         .to_string();
+    assert_ne!(
+        session_a, session_b_spoofed,
+        "simultaneous tenant creations must produce distinct sessions"
+    );
 
     let list_a = client
         .get(format!("{}/api/v1/tasks", base_url))
@@ -4847,14 +4979,29 @@ async fn test_api_list_only_shows_tenant_tasks() {
         .send()
         .await
         .expect("tenant A list sessions after org_id spoof");
-    assert_eq!(tenant_a_sessions.status().as_u16(), 200);
+    let tenant_a_sessions_status = tenant_a_sessions.status();
+    let tenant_a_sessions_text = tenant_a_sessions.text().await.expect("tenant A sessions body");
+    log.record(format!(
+        "tenant_a_sessions_status={tenant_a_sessions_status} body={tenant_a_sessions_text}"
+    ));
+    assert_eq!(tenant_a_sessions_status.as_u16(), 200);
     let tenant_a_sessions: serde_json::Value =
-        tenant_a_sessions.json().await.expect("tenant A sessions json");
-    log.record(format!("tenant_a_sessions={tenant_a_sessions}"));
+        serde_json::from_str(&tenant_a_sessions_text).expect("tenant A sessions json");
     let tenant_a_session_items = tenant_a_sessions
         .get("items")
         .and_then(|value| value.as_array())
         .expect("tenant A session list items");
+    assert_eq!(
+        tenant_a_session_items.len(),
+        1,
+        "tenant A must see exactly its own cached session"
+    );
+    assert!(
+        tenant_a_session_items.iter().any(|item| {
+            item.get("id").and_then(|value| value.as_str()) == Some(session_a.as_str())
+        }),
+        "tenant A should list its own concurrently created cached session"
+    );
     assert!(
         !tenant_a_session_items.iter().any(|item| {
             item.get("id").and_then(|value| value.as_str()) == Some(session_b_spoofed.as_str())
@@ -4863,24 +5010,39 @@ async fn test_api_list_only_shows_tenant_tasks() {
     );
 
     let tenant_b_sessions = client
-        .get(format!("{}/api/v1/sessions", base_url))
+        .get(format!("{}/api/v1/sessions?org_id={tenant_a}", base_url))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
-        .expect("tenant B list sessions after org_id spoof");
-    assert_eq!(tenant_b_sessions.status().as_u16(), 200);
+        .expect("tenant B list sessions with spoofed org_id query");
+    let tenant_b_sessions_status = tenant_b_sessions.status();
+    let tenant_b_sessions_text = tenant_b_sessions.text().await.expect("tenant B sessions body");
+    log.record(format!(
+        "tenant_b_spoofed_query_sessions_status={tenant_b_sessions_status} body={tenant_b_sessions_text}"
+    ));
+    assert_eq!(tenant_b_sessions_status.as_u16(), 200);
     let tenant_b_sessions: serde_json::Value =
-        tenant_b_sessions.json().await.expect("tenant B sessions json");
-    log.record(format!("tenant_b_sessions={tenant_b_sessions}"));
+        serde_json::from_str(&tenant_b_sessions_text).expect("tenant B sessions json");
     let tenant_b_session_items = tenant_b_sessions
         .get("items")
         .and_then(|value| value.as_array())
         .expect("tenant B session list items");
+    assert_eq!(
+        tenant_b_session_items.len(),
+        1,
+        "tenant B must see exactly its own cached session despite spoofing tenant A in the query"
+    );
     assert!(
         tenant_b_session_items.iter().any(|item| {
             item.get("id").and_then(|value| value.as_str()) == Some(session_b_spoofed.as_str())
         }),
         "tenant B should list the spoof-attempt session as its own authenticated tenant"
+    );
+    assert!(
+        !tenant_b_session_items.iter().any(|item| {
+            item.get("id").and_then(|value| value.as_str()) == Some(session_a.as_str())
+        }),
+        "tenant B must not list tenant A's concurrently created cached session"
     );
 
     for (label, url) in [
@@ -4924,9 +5086,14 @@ async fn test_api_list_only_shows_tenant_tasks() {
         .send()
         .await
         .expect("tenant B get own spoof-attempt session");
-    assert_eq!(tenant_b_session.status().as_u16(), 200);
+    let tenant_b_session_status = tenant_b_session.status();
+    let tenant_b_session_text = tenant_b_session.text().await.expect("tenant B session body");
+    log.record(format!(
+        "tenant_b_get_own_status={tenant_b_session_status} body={tenant_b_session_text}"
+    ));
+    assert_eq!(tenant_b_session_status.as_u16(), 200);
     let tenant_b_session: serde_json::Value =
-        tenant_b_session.json().await.expect("tenant B session json");
+        serde_json::from_str(&tenant_b_session_text).expect("tenant B session json");
     assert_eq!(
         tenant_b_session.get("org_id").and_then(|value| value.as_str()),
         Some(tenant_b),

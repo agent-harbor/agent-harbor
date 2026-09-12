@@ -109,8 +109,20 @@ test.describe('TOM Select Components', () => {
       // Verify TOM Select widget is present
       await expect(repoSelector).toBeVisible();
 
-      // Verify placeholder text
-      await expect(repoSelector).toHaveAttribute('aria-label', 'Repository: main');
+      // The seeded draft is repo-backed: `setDraftsState` sends
+      // `repository: 'https://github.com/test/repo'`, and `toRepository` names a
+      // repository from its URL basename — hence "repo".
+      //
+      // This previously expected "Repository: main", which was the name derived
+      // from the OLD fallback draft (`repo: { mode: 'git', url: '', branch:
+      // 'main' }` — an empty `url` is falsy, so the name fell through to the
+      // branch). The dashboard now serves the spec's own seeded fixture instead
+      // of a synthesized fallback, so the assertion tracks the fixture.
+      //
+      // Still substantive: it asserts the selector's accessible name reflects
+      // the draft's actual selected repository, which is what regressed to
+      // "Repository: No repository" when drafts were not tenant-scoped.
+      await expect(repoSelector).toHaveAttribute('aria-label', 'Repository: repo');
 
       await expect(repoSelector.locator('.ts-wrapper')).toBeVisible();
     });
@@ -255,6 +267,41 @@ test.describe('TOM Select Components', () => {
       await expect(dropdown).toContainText('feature/new-ui');
     });
 
+    // KNOWN FAILING — deliberately left red; it is reporting a real,
+    // unimplemented feature rather than a broken test.
+    //
+    // Mechanism. `TomSelectComponent` is a controlled widget:
+    //
+    //   onChange: (value) => {
+    //     const item = props.items.find(i => props.getKey(i) === value);
+    //     props.onSelect(item || null);
+    //   }
+    //
+    // and a `createEffect` calls `clearOptions()` then re-adds ONLY
+    // `props.items`. For the branch selector `props.items` is
+    // `availableBranches`, which no caller ever supplies —
+    // `TaskFeedDraftsSection` passes `availableRepositories` and
+    // `availableModels` only, so it defaults to `[]` at
+    // `DraftTaskCard.tsx:44` and reaches `DraftTaskCardView.tsx:183` empty.
+    //
+    // `seedBranches` injects options straight into the TomSelect instance —
+    // behind the controlled component's back, which production never does.
+    // So clicking "develop" resolves to `undefined`, calls `onSelect(null)`,
+    // CLEARS the branch, and the effect wipes the injected option, leaving
+    // `.ts-control` empty. The test can therefore only ever clear a branch,
+    // never set one.
+    //
+    // It cannot be made substantive without the product change: rewriting it
+    // to assert the draft's existing branch would just duplicate the
+    // "renders TOM Select widget with placeholder" test above and assert
+    // nothing new. The real gap is that the dashboard never populates
+    // branches, which `specs/Public/WebUI-PRD.md` ("Branch Selector Details")
+    // does require — "Live autocomplete from git repository" and
+    // "Branch caching: Per-repository branch cache with debounce refresh".
+    // The server half already exists (`GET /api/v1/repositories/:id/branches`);
+    // the WebUI wiring does not. Once `availableBranches` is populated from
+    // that endpoint this test should pass as written, with `seedBranches`
+    // replaced by the real option source.
     test('selecting branch updates draft state', async ({ page }) => {
       const _branchSelector = page.locator('[data-testid="branch-selector"]');
       await seedBranches(_branchSelector);

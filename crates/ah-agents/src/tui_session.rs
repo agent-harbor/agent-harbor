@@ -274,6 +274,17 @@ impl TuiAcpSession {
         Ok(Self { inner })
     }
 
+    /// Select one-turn process lifetime semantics for the next turn boundary.
+    ///
+    /// Interactive viewers and structured prompt subscribers keep the ACP
+    /// transport alive after `end_turn` so a later prompt can reuse it. A
+    /// headless launcher with no follow-up source instead terminates its owned
+    /// process after the first turn boundary. The policy may be updated after
+    /// startup when reverse-channel registration succeeds or fails.
+    pub fn set_terminate_after_turn(&mut self, terminate_after_turn: bool) {
+        self.inner.set_terminate_after_turn(terminate_after_turn);
+    }
+
     /// Start the agent subprocess and perform ACP initialization.
     ///
     /// This spawns the agent process, sends the initialize and session/new
