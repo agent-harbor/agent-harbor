@@ -167,6 +167,8 @@ export type {
   RuntimeType,
   RepositoryItem,
   RepositoriesListResponse,
+  BranchInfo,
+  RepositoryBranchesResponse,
   // Draft types
   DraftCreate,
   DraftTask,
