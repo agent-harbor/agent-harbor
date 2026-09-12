@@ -95,6 +95,12 @@ struct ProcessIdentity {
 }
 
 #[cfg(unix)]
+struct ProcessTreeSnapshot {
+    identities: Vec<ProcessIdentity>,
+    failures: Vec<String>,
+}
+
+#[cfg(unix)]
 fn process_identity(pid: Pid, start_time: u64, depth: usize) -> ProcessIdentity {
     ProcessIdentity {
         pid,
@@ -110,6 +116,7 @@ fn process_identity(pid: Pid, start_time: u64, depth: usize) -> ProcessIdentity 
 struct LinuxProcessSnapshot {
     start_time: u64,
     state: u8,
+    parent_pid: Pid,
 }
 
 #[cfg(target_os = "linux")]
@@ -131,40 +138,244 @@ fn linux_process_snapshot(pid: Pid) -> io::Result<LinuxProcessSnapshot> {
     }
     Ok(LinuxProcessSnapshot {
         state: fields[0].as_bytes()[0],
+        parent_pid: Pid::from_raw(
+            fields[1]
+                .parse()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        ),
         start_time: fields[19]
             .parse()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
     })
 }
 
+#[cfg(target_os = "linux")]
+fn linux_task_ids(pid: Pid) -> io::Result<Vec<i32>> {
+    let task_path = format!("/proc/{}/task", pid.as_raw());
+    let entries = std::fs::read_dir(&task_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("failed to enumerate {task_path}: {error}"),
+        )
+    })?;
+    let mut tids = Vec::new();
+
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("failed to enumerate an entry in {task_path}: {error}"),
+            )
+        })?;
+        let tid = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+            .filter(|tid| *tid > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid thread entry in {task_path}: {:?}",
+                        entry.file_name()
+                    ),
+                )
+            })?;
+        tids.push(tid);
+    }
+
+    tids.sort_unstable();
+    tids.dedup();
+    Ok(tids)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxChildrenSnapshot {
+    children: Vec<Pid>,
+    failures: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_children_once(pid: Pid) -> LinuxChildrenSnapshot {
+    let mut result = LinuxChildrenSnapshot::default();
+    let tids_before = match linux_task_ids(pid) {
+        Ok(tids) => tids,
+        Err(error) => {
+            result.failures.push(error.to_string());
+            return result;
+        }
+    };
+
+    for tid in &tids_before {
+        let children_path = format!("/proc/{}/task/{tid}/children", pid.as_raw());
+        let contents = match std::fs::read_to_string(&children_path) {
+            Ok(contents) => contents,
+            Err(error) => {
+                result.failures.push(format!("failed to read {children_path}: {error}"));
+                continue;
+            }
+        };
+        for raw_child in contents.split_ascii_whitespace() {
+            match raw_child.parse::<i32>() {
+                Ok(child) if child > 1 => result.children.push(Pid::from_raw(child)),
+                Ok(child) => {
+                    result.failures.push(format!("unsafe child PID in {children_path}: {child}"))
+                }
+                Err(error) => result.failures.push(format!(
+                    "invalid child PID in {children_path}: {raw_child}: {error}"
+                )),
+            }
+        }
+    }
+
+    match linux_task_ids(pid) {
+        Ok(tids_after) if tids_after != tids_before => result.failures.push(format!(
+            "thread set for process {} changed during child enumeration: before={tids_before:?}, after={tids_after:?}",
+            pid.as_raw()
+        )),
+        Ok(_) => {}
+        Err(error) => result.failures.push(error.to_string()),
+    }
+    result.children.sort_unstable_by_key(|child| child.as_raw());
+    result.children.dedup();
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_children(pid: Pid) -> LinuxChildrenSnapshot {
+    // A single read of `children` is explicitly allowed to skip entries while
+    // children exit. Requiring two identical, internally stable task scans also
+    // catches a TID created or removed while the first scan is in flight. If
+    // churn never settles, retain every child we did see and make the caller
+    // report that the resulting process-tree snapshot is incomplete.
+    // https://docs.kernel.org/filesystems/proc.html#proc-pid-task-tid-children-information-about-task-children
+    const MAX_ATTEMPTS: usize = 4;
+
+    let mut discovered = Vec::new();
+    let mut failures = Vec::new();
+    let mut previous_complete = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let scan = linux_process_children_once(pid);
+        discovered.extend(scan.children.iter().copied());
+        if scan.failures.is_empty() {
+            if previous_complete.as_ref() == Some(&scan.children) {
+                return LinuxChildrenSnapshot {
+                    children: scan.children,
+                    failures: Vec::new(),
+                };
+            }
+            previous_complete = Some(scan.children);
+        } else {
+            previous_complete = None;
+            failures.extend(
+                scan.failures.into_iter().map(|failure| format!("attempt {attempt}: {failure}")),
+            );
+        }
+    }
+
+    discovered.sort_unstable_by_key(|child| child.as_raw());
+    discovered.dedup();
+    failures.sort();
+    failures.dedup();
+    failures.push(format!(
+        "child scan for process {} did not stabilize after {MAX_ATTEMPTS} attempts",
+        pid.as_raw()
+    ));
+    LinuxChildrenSnapshot {
+        children: discovered,
+        failures,
+    }
+}
+
 #[cfg(unix)]
-fn snapshot_process_tree(root: Pid) -> Vec<ProcessIdentity> {
+fn snapshot_process_tree(root: Pid) -> ProcessTreeSnapshot {
     #[cfg(target_os = "linux")]
     {
         let mut identities = Vec::new();
-        let mut pending = vec![(root, 0usize)];
-        while let Some((pid, depth)) = pending.pop() {
-            if identities.iter().any(|identity: &ProcessIdentity| identity.pid == pid) {
+        let mut failures = Vec::new();
+        let mut pending = vec![(root, 0usize, None::<ProcessIdentity>)];
+        while let Some((pid, depth, expected_parent)) = pending.pop() {
+            if let Some(previous) = identities
+                .iter_mut()
+                .find(|previous: &&mut ProcessIdentity| previous.pid == pid)
+            {
+                match linux_process_snapshot(pid) {
+                    Ok(snapshot) if snapshot.start_time != previous.start_time => {
+                        failures.push(format!("PID {pid} was reused during tree capture"));
+                    }
+                    Ok(_) => previous.depth = previous.depth.max(depth),
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => failures.push(
+                        format!("failed to revalidate duplicate process {pid}: {error}"),
+                    ),
+                    Err(_) => {}
+                }
                 continue;
             }
-            let Ok(snapshot) = linux_process_snapshot(pid) else {
-                continue;
-            };
-            identities.push(process_identity(pid, snapshot.start_time, depth));
-            let children = std::fs::read_to_string(format!(
-                "/proc/{pid}/task/{pid}/children",
-                pid = pid.as_raw()
-            ))
-            .unwrap_or_default();
-            for child in children.split_ascii_whitespace() {
-                let Ok(child) = child.parse::<i32>() else {
+
+            let process = match linux_process_snapshot(pid) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    failures.push(format!(
+                        "failed to capture process {pid} while snapshotting root {root}: {error}"
+                    ));
                     continue;
-                };
-                pending.push((Pid::from_raw(child), depth + 1));
+                }
+            };
+            if let Some(parent) = &expected_parent {
+                let parent_is_current = linux_process_snapshot(parent.pid)
+                    .is_ok_and(|snapshot| snapshot.start_time == parent.start_time)
+                    && match &parent.pidfd {
+                        Ok(pidfd) => pidfd.send_signal(0).is_ok(),
+                        Err(ah_proc_contain::linux::pidfd::PidFdError::NotSupported) => true,
+                        Err(_) => false,
+                    };
+                if !parent_is_current || process.parent_pid != parent.pid {
+                    failures.push(format!(
+                        "process {pid} no longer belongs to captured parent {} during tree capture",
+                        parent.pid
+                    ));
+                    continue;
+                }
             }
+
+            let identity = process_identity(pid, process.start_time, depth);
+            let current = linux_process_snapshot(pid);
+            if !current.is_ok_and(|current| {
+                current.start_time == process.start_time
+                    && expected_parent
+                        .as_ref()
+                        .is_none_or(|parent| current.parent_pid == parent.pid)
+            }) {
+                failures.push(format!(
+                    "process {pid} changed identity before its task scan"
+                ));
+                continue;
+            }
+            let children = linux_process_children(pid);
+            failures.extend(children.failures);
+            if !linux_process_snapshot(pid)
+                .is_ok_and(|current| current.start_time == process.start_time)
+            {
+                failures.push(format!(
+                    "process {pid} changed identity during its task scan"
+                ));
+                identities.push(identity);
+                continue;
+            }
+            pending.extend(
+                children
+                    .children
+                    .into_iter()
+                    .map(|child| (child, depth + 1, Some(identity.clone()))),
+            );
+            identities.push(identity);
         }
         identities.sort_by_key(|identity| std::cmp::Reverse(identity.depth));
-        identities
+        ProcessTreeSnapshot {
+            identities,
+            failures,
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -172,7 +383,10 @@ fn snapshot_process_tree(root: Pid) -> Vec<ProcessIdentity> {
         let system = System::new_all();
         let root_sys = SysPid::from_u32(root.as_raw() as u32);
         let Some(root_process) = system.process(root_sys) else {
-            return Vec::new();
+            return ProcessTreeSnapshot {
+                identities: Vec::new(),
+                failures: Vec::new(),
+            };
         };
 
         let mut depths = HashMap::from([(root_sys, 0usize)]);
@@ -212,7 +426,10 @@ fn snapshot_process_tree(root: Pid) -> Vec<ProcessIdentity> {
         if !identities.iter().any(|identity| identity.pid == root) {
             identities.push(process_identity(root, root_process.start_time(), 0));
         }
-        identities
+        ProcessTreeSnapshot {
+            identities,
+            failures: Vec::new(),
+        }
     }
 }
 
@@ -1060,7 +1277,8 @@ impl AhPane {
         // Capture descendants while the root still owns them. Once the editor
         // exits, daemonized helpers are reparented and can no longer be found by
         // walking the root's process tree.
-        let identities = snapshot_process_tree(root_pid);
+        let snapshot = snapshot_process_tree(root_pid);
+        let identities = snapshot.identities;
         self.close_master_pty();
         send_tree_signal(&identities, Signal::SIGTERM);
 
@@ -1069,19 +1287,28 @@ impl AhPane {
         loop {
             self.check_child_status();
             survivors = surviving_processes(&identities);
-            if survivors.is_empty() || Instant::now() >= graceful_deadline {
+            if (survivors.is_empty() && self.child.is_none()) || Instant::now() >= graceful_deadline
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        if !survivors.is_empty() {
+        if !survivors.is_empty() || self.child.is_some() {
             send_tree_signal(&survivors, Signal::SIGKILL);
+            // The owned handle cannot suffer PID reuse while it remains
+            // unreaped. It is therefore the safe final fallback when the root
+            // could not be captured through procfs or pidfd_open.
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+            }
             let force_deadline = Instant::now() + Duration::from_secs(1);
             loop {
                 self.check_child_status();
                 survivors = surviving_processes(&survivors);
-                if survivors.is_empty() || Instant::now() >= force_deadline {
+                if (survivors.is_empty() && self.child.is_none())
+                    || Instant::now() >= force_deadline
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -1092,7 +1319,7 @@ impl AhPane {
         // kernel a bounded window to publish the exit; this final call performs
         // the reap and updates pane state.
         self.check_child_status();
-        if survivors.is_empty() && self.child.is_none() {
+        if survivors.is_empty() && self.child.is_none() && snapshot.failures.is_empty() {
             return Ok(());
         }
 
@@ -1101,10 +1328,15 @@ impl AhPane {
         if self.child.is_some() && !remaining.contains(&root_pid.as_raw()) {
             remaining.push(root_pid.as_raw());
         }
-        Err(PaneError::ProcessTermination(format!(
+        let mut failure = format!(
             "root pid {} left pids {remaining:?} after TERM/KILL escalation",
             root_pid.as_raw()
-        )))
+        );
+        if !snapshot.failures.is_empty() {
+            failure.push_str("; incomplete process-tree snapshot: ");
+            failure.push_str(&snapshot.failures.join("; "));
+        }
+        Err(PaneError::ProcessTermination(failure))
     }
 }
 
@@ -1263,6 +1495,286 @@ mod tests {
         assert_eq!(pane.title(), "My Terminal");
     }
 
+    #[cfg(target_os = "linux")]
+    fn process_test_failure(path: &Path, message: impl std::fmt::Display) -> ! {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        panic!("{message}; log={} ({size} bytes)", path.display());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_test_result<T, E: std::fmt::Display>(
+        result: Result<T, E>,
+        path: &Path,
+        context: &str,
+    ) -> T {
+        result.unwrap_or_else(|error| process_test_failure(path, format!("{context}: {error}")))
+    }
+
+    #[cfg(target_os = "linux")]
+    const PROCESS_TREE_FIXTURE: &str =
+        "pane::tests::linux_snapshot_and_termination_include_a_non_leader_threads_child";
+
+    /// Linux exposes children under the task that called fork, not necessarily
+    /// under the thread-group leader. The test re-executes its own test binary
+    /// so the scanned root cannot acquire unrelated children from parallel
+    /// libtest cases, then keeps the spawning thread alive in `wait` throughout
+    /// the snapshot.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_snapshot_and_termination_include_a_non_leader_threads_child() {
+        use std::io::Write as _;
+        use std::process::{Child, Command, ExitStatus, Stdio};
+
+        if let Some(ready_path) = std::env::var_os(PROCESS_TREE_FIXTURE) {
+            let worker = std::thread::Builder::new()
+                .name("pane-tree-fixture".to_owned())
+                .spawn(move || {
+                    let worker_tid = unistd::gettid();
+                    let mut child = Command::new("sleep")
+                        .arg("300")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()?;
+                    if let Err(error) = std::fs::write(
+                        ready_path,
+                        format!("{} {}\n", worker_tid.as_raw(), child.id()),
+                    ) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(error);
+                    }
+                    child.wait()
+                })
+                .expect("spawn fixture worker thread");
+            let status = worker
+                .join()
+                .expect("fixture worker did not panic")
+                .expect("fixture worker reaped its child");
+            writeln!(std::io::stdout().lock(), "fixture_child_status={status}")
+                .expect("record fixture child status");
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGKILL),
+                "fixture descendant was not force-killed"
+            );
+            return;
+        }
+
+        struct FixtureGuard {
+            root: Option<Child>,
+            descendant: Option<ProcessIdentity>,
+            log_path: std::path::PathBuf,
+        }
+
+        impl FixtureGuard {
+            fn root_pid(&self) -> Option<Pid> {
+                self.root.as_ref().map(|child| Pid::from_raw(child.id() as i32))
+            }
+
+            fn wait_for_exit(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let Some(root) = self.root.as_mut() else {
+                        return Ok(None);
+                    };
+                    if let Some(status) = root.try_wait()? {
+                        self.root = None;
+                        return Ok(Some(status));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+
+            fn cleanup(&mut self) {
+                if let Some(identity) = &self.descendant {
+                    let _ = signal_process_identity(identity, Signal::SIGKILL);
+                }
+                let mut status = self.wait_for_exit(Duration::from_secs(2)).ok().flatten();
+                if status.is_none() {
+                    if let Some(root_pid) = self.root_pid() {
+                        let snapshot = snapshot_process_tree(root_pid);
+                        send_tree_signal(&snapshot.identities, Signal::SIGKILL);
+                    }
+                    if let Some(root) = self.root.as_mut() {
+                        let _ = root.kill();
+                    }
+                    status = self.wait_for_exit(Duration::from_secs(2)).ok().flatten();
+                }
+                if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&self.log_path) {
+                    let _ = writeln!(log, "fixture_guard_root_status={status:?}");
+                }
+            }
+        }
+
+        impl Drop for FixtureGuard {
+            fn drop(&mut self) {
+                self.cleanup();
+            }
+        }
+
+        let (mut log, log_path) = process_test_log("threaded-child-process-tree");
+        let ready_path = log_path.with_extension("ready");
+        let executable = process_test_result(
+            std::env::current_exe(),
+            &log_path,
+            "resolve test executable",
+        );
+        let stdout = process_test_result(log.try_clone(), &log_path, "clone fixture stdout log");
+        let stderr = process_test_result(log.try_clone(), &log_path, "clone fixture stderr log");
+        let root = process_test_result(
+            Command::new(executable)
+                .arg("--exact")
+                .arg(PROCESS_TREE_FIXTURE)
+                .arg("--test-threads=1")
+                .arg("--nocapture")
+                .env(PROCESS_TREE_FIXTURE, &ready_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(stderr))
+                .spawn(),
+            &log_path,
+            "spawn isolated threaded-child fixture",
+        );
+        let mut fixture = FixtureGuard {
+            root: Some(root),
+            descendant: None,
+            log_path: log_path.clone(),
+        };
+        let expected_root_pid = fixture
+            .root_pid()
+            .unwrap_or_else(|| process_test_failure(&log_path, "lost fixture root handle"));
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        let ready = loop {
+            match std::fs::read_to_string(&ready_path) {
+                Ok(ready) if ready.ends_with('\n') => break ready,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    process_test_failure(&log_path, format!("read fixture identities: {error}"))
+                }
+            }
+            if Instant::now() >= ready_deadline {
+                process_test_failure(&log_path, "fixture did not publish identities within 5s");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let fields = ready
+            .split_ascii_whitespace()
+            .map(str::parse::<i32>)
+            .collect::<Result<Vec<_>, _>>();
+        let fields = process_test_result(fields, &log_path, "parse fixture identities");
+        if fields.len() != 2 {
+            process_test_failure(
+                &log_path,
+                format!("expected worker and child identities, got {fields:?}"),
+            );
+        }
+        let root_pid = expected_root_pid;
+        let worker_tid = Pid::from_raw(fields[0]);
+        let child_pid = Pid::from_raw(fields[1]);
+        let child = process_test_result(
+            linux_process_snapshot(child_pid),
+            &log_path,
+            "capture fixture child identity",
+        );
+        if child.parent_pid != root_pid {
+            process_test_failure(
+                &log_path,
+                format!(
+                    "fixture child {child_pid} has foreign parent {}",
+                    child.parent_pid
+                ),
+            );
+        }
+        fixture.descendant = Some(process_identity(child_pid, child.start_time, 1));
+
+        let leader_path = format!("/proc/{root_pid}/task/{root_pid}/children");
+        let worker_path = format!("/proc/{root_pid}/task/{worker_tid}/children");
+        let leader_children = process_test_result(
+            std::fs::read_to_string(&leader_path),
+            &log_path,
+            "read leader children",
+        );
+        let worker_children = process_test_result(
+            std::fs::read_to_string(&worker_path),
+            &log_path,
+            "read worker children",
+        );
+        let contains_child = |contents: &str| {
+            contents
+                .split_ascii_whitespace()
+                .filter_map(|field| field.parse::<i32>().ok())
+                .any(|pid| pid == child_pid.as_raw())
+        };
+        let snapshot = snapshot_process_tree(root_pid);
+        let captured = snapshot
+            .identities
+            .iter()
+            .map(|identity| (identity.pid.as_raw(), identity.depth))
+            .collect::<Vec<_>>();
+        process_test_result(
+            writeln!(
+                log,
+                "root_pid={root_pid}\nworker_tid={worker_tid}\nchild_pid={child_pid}\nleader_children={leader_children:?}\nworker_children={worker_children:?}\ncaptured={captured:?}\nsnapshot_failures={:?}",
+                snapshot.failures
+            ),
+            &log_path,
+            "record snapshot diagnostics",
+        );
+        let hint = format!("log={} ({} bytes)", log_path.display(), test_log_size(&log));
+        assert_ne!(worker_tid, root_pid, "fixture ran on the leader; {hint}");
+        assert!(
+            !contains_child(&leader_children) && contains_child(&worker_children),
+            "fixture child was not owned exclusively by the worker TID; {hint}"
+        );
+        assert!(
+            snapshot.failures.is_empty(),
+            "process-tree snapshot was incomplete: {:?}; {hint}",
+            snapshot.failures
+        );
+        let child_identity = snapshot.identities.iter().find(|identity| identity.pid == child_pid);
+        assert_eq!(
+            captured,
+            [(child_pid.as_raw(), 1), (root_pid.as_raw(), 0)],
+            "isolated snapshot did not contain exactly root and worker-thread child; {hint}"
+        );
+        assert!(
+            child_identity
+                .is_some_and(|identity| { signal_process_identity(identity, Signal::SIGKILL) }),
+            "failed to terminate the captured worker-thread child; {hint}"
+        );
+
+        let root_status = process_test_result(
+            fixture.wait_for_exit(Duration::from_secs(5)),
+            &log_path,
+            "wait for fixture root to reap descendant",
+        )
+        .unwrap_or_else(|| process_test_failure(&log_path, "fixture root did not exit within 5s"));
+        let descendant_alive = process_identity_is_current(
+            fixture
+                .descendant
+                .as_ref()
+                .unwrap_or_else(|| process_test_failure(&log_path, "lost child identity")),
+        );
+        process_test_result(
+            writeln!(
+                log,
+                "root_status={root_status}\ndescendant_alive_after_signal={descendant_alive}"
+            ),
+            &log_path,
+            "record termination diagnostics",
+        );
+        let hint = format!("log={} ({} bytes)", log_path.display(), test_log_size(&log));
+        assert!(
+            root_status.success() && !descendant_alive,
+            "fixture did not verify force-kill and reap its child; {hint}"
+        );
+        fixture.descendant = None;
+    }
     #[cfg(unix)]
     #[test]
     fn stale_or_caller_process_identity_is_never_signalled() {
@@ -1272,6 +1784,7 @@ mod tests {
         let (mut log, log_path) = process_test_log("stale-or-caller-process-identity");
         let caller_pid = unistd::getpid();
         let caller_identity = snapshot_process_tree(caller_pid)
+            .identities
             .into_iter()
             .find(|identity| identity.pid == caller_pid)
             .expect("capture test runner process identity");
@@ -1291,6 +1804,7 @@ mod tests {
             .expect("spawn identity fixture");
         let child_pid = Pid::from_raw(child.id() as i32);
         let mut child_identity = snapshot_process_tree(child_pid)
+            .identities
             .into_iter()
             .find(|identity| identity.pid == child_pid)
             .expect("capture child identity");
