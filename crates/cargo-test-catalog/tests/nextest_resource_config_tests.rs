@@ -139,6 +139,10 @@ const DELEGATED_AGENT_LIFECYCLE_SELECTOR: &str =
 const AGENTFS_INTERPOSE_CASE_SELECTOR: &str = "package(agentfs) & test(/case_1_interpose/)";
 const AGENTFS_CORE_FD_SELECTOR: &str = "package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)";
 const AGENTFS_SHARED_MOUNT_SELECTOR: &str = "package(agentfs) & test(/case_[2345]_/)";
+const REST_CONFIGURATION_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)";
+const REST_OVERLAY_ISOLATION_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)";
+const REST_CONFIGURATION_MATRIX_SOURCE: &str =
+    "tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs";
 const REST_AGENTFS_SHARED_MOUNT_SELECTORS: &[&str] = &[
     "binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)",
     "binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)",
@@ -170,6 +174,7 @@ const GROK_SANDBOX_PROFILE_MATRIX_SELECTOR: &str = "package(acp-client-runs-scen
 const GROK_FS_ISOLATION_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_grok_write_isolation_via_rest_api)";
 const BROAD_SANDBOXED_MATRIX_SELECTOR: &str =
     "package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)";
+const BROAD_REST_MATRIX_SELECTOR_FRAGMENT: &str = "test(/rest_api_.*matrix/)";
 const REPO_INIT_MOCK_PROVIDER_TEST: &str = "repo_init_runs_agent_session_with_mock_provider";
 const REPO_INIT_MOCK_PROVIDER_SELECTOR: &str =
     "package(ah-cli) & test(repo_init_runs_agent_session_with_mock_provider)";
@@ -2585,14 +2590,118 @@ fn agentfs_interpose_and_passthrough_fd_tests_are_queued_before_process_start() 
 fn agentfs_shared_mount_tests_are_queued_before_process_start() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
+    let source_path = root.join(REST_CONFIGURATION_MATRIX_SOURCE);
     let log = write_resource_config_log(
         &root,
         "agentfs-shared-mount",
         format!(
-            "group=agentfs-shared-mount\nprofiles=default,single\nselectors={:#?}\n",
-            REST_AGENTFS_SHARED_MOUNT_SELECTORS
+            "group=agentfs-shared-mount\nprofiles=default,single\nselectors={:#?}\nsource={}\n",
+            REST_AGENTFS_SHARED_MOUNT_SELECTORS,
+            source_path.display(),
         ),
     );
+    let context = || test_log_context(&log);
+    let source = fs::read_to_string(&source_path).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to read {}: {error}", source_path.display()),
+            &log,
+        )
+    });
+    let syntax = syn::parse_file(&source).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to parse {} as Rust: {error}", source_path.display()),
+            &log,
+        )
+    });
+
+    let max_cells = rust_usize_constant(&syntax, "REST_CONFIGURATION_MATRIX_MAX_CELLS")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "REST_CONFIGURATION_MATRIX_MAX_CELLS must be a literal usize",
+                &log,
+            )
+        });
+    let cell_timeout =
+        rust_duration_secs_constant(&syntax, "REST_CONFIGURATION_MATRIX_CELL_TIMEOUT")
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    "REST_CONFIGURATION_MATRIX_CELL_TIMEOUT must be a literal Duration::from_secs",
+                    &log,
+                )
+            });
+    let timeout_headroom = rust_duration_secs_constant(
+        &syntax,
+        "REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM",
+    )
+    .unwrap_or_else(|| {
+        panic_with_log(
+            "REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM must be a literal Duration::from_secs",
+            &log,
+        )
+    });
+    let profile_timeout = rust_duration_secs_constant(
+        &syntax,
+        "REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT",
+    )
+    .unwrap_or_else(|| {
+        panic_with_log(
+            "REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT must be a literal Duration::from_secs",
+            &log,
+        )
+    });
+    let derived_timeout =
+        cell_timeout.saturating_mul(max_cells as u64).saturating_add(timeout_headroom);
+    let matrix_function = rust_function(&syntax, "test_rest_api_configuration_matrix")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "REST configuration matrix source must define test_rest_api_configuration_matrix",
+                &log,
+            )
+        });
+    let matrix_loop = rust_for_loop_over_path(matrix_function, "configs").unwrap_or_else(|| {
+        panic_with_log(
+            "REST configuration matrix must execute every selected config through one loop",
+            &log,
+        )
+    });
+    let result_initializer = rust_local_initializer_in_block(&matrix_loop.body, "result")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "REST configuration matrix loop must retain its per-cell result block",
+                &log,
+            )
+        });
+    let syn::Expr::Await(awaited_result) = result_initializer else {
+        panic_with_log(
+            "REST configuration matrix per-cell result block must be awaited",
+            &log,
+        );
+    };
+    let syn::Expr::Async(cell_execution) = awaited_result.base.as_ref() else {
+        panic_with_log(
+            "REST configuration matrix per-cell result must remain an async block",
+            &log,
+        );
+    };
+    let builder_initializer = rust_local_initializer_in_block(&cell_execution.block, "builder")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "REST configuration matrix cell must construct a RestTaskHarnessBuilder",
+                &log,
+            )
+        });
+    let harness_timeout = rust_method_call_in_chain(builder_initializer, "timeout")
+        .filter(|call| {
+            call.args.len() == 1
+                && rust_path_is(&call.args[0], "REST_CONFIGURATION_MATRIX_CELL_TIMEOUT")
+        })
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "every selected REST configuration matrix cell must pass the contract-checked \
+                 timeout to RestTaskHarnessBuilder",
+                &log,
+            )
+        });
 
     let max_threads = config
         .get("test-groups")
@@ -2614,6 +2723,8 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
         );
     }
 
+    let mut profile_timeouts = Vec::new();
+    let mut profile_retries = Vec::new();
     for profile in ["default", "single"] {
         let filter = filter_for_group(&config, profile, "agentfs-shared-mount");
         for selector in std::iter::once(AGENTFS_SHARED_MOUNT_SELECTOR)
@@ -2631,43 +2742,141 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
         }
 
         let overrides = profile_overrides(&config, profile);
-        let rest_override_index = overrides
+        let overlay_matches = overrides
             .iter()
-            .position(|override_table| {
-                override_table.get("test-group").and_then(toml::Value::as_str)
-                    == Some("agentfs-shared-mount")
-                    && override_table.get("filter").and_then(toml::Value::as_str).is_some_and(
-                        |filter| {
-                            REST_AGENTFS_SHARED_MOUNT_SELECTORS
-                                .iter()
-                                .all(|selector| filter.contains(selector))
-                        },
-                    )
+            .enumerate()
+            .filter(|(_, override_table)| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(REST_OVERLAY_ISOLATION_SELECTOR)
             })
+            .collect::<Vec<_>>();
+        if overlay_matches.len() != 1
+            || overlay_matches[0].1.get("test-group").and_then(toml::Value::as_str)
+                != Some("agentfs-shared-mount")
+        {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} must define exactly one narrow, serialized REST overlay \
+                     isolation override"
+                ),
+                &log,
+            );
+        }
+        let overlay_override_index = overlay_matches[0].0;
+        let matrix_matches = overrides
+            .iter()
+            .enumerate()
+            .filter(|(_, override_table)| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(REST_CONFIGURATION_MATRIX_SELECTOR)
+            })
+            .collect::<Vec<_>>();
+        if matrix_matches.len() != 1 {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} must define exactly one narrow REST configuration matrix \
+                     override, found {}",
+                    matrix_matches.len()
+                ),
+                &log,
+            );
+        }
+        let (matrix_override_index, matrix_override) = matrix_matches[0];
+        if matrix_override.get("test-group").and_then(toml::Value::as_str)
+            != Some("agentfs-shared-mount")
+        {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} REST configuration matrix must retain \
+                     agentfs-shared-mount serialization"
+                ),
+                &log,
+            );
+        }
+        if matrix_override.contains_key("retries") {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} REST configuration matrix override must not retry cells"
+                ),
+                &log,
+            );
+        }
+        let slow_timeout = matrix_override
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
             .unwrap_or_else(|| {
                 panic_with_log(
                     &format!(
-                        "profile.{profile} must assign both REST AgentFS mount \
-                         scenarios to agentfs-shared-mount in one narrow override"
+                        "profile.{profile} REST configuration matrix override must set a \
+                         bounded slow-timeout"
                     ),
                     &log,
                 )
             });
+        let timeout_keys = slow_timeout.keys().map(String::as_str).collect::<BTreeSet<_>>();
+        let expected_timeout_keys = ["grace-period", "period", "terminate-after"]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if timeout_keys != expected_timeout_keys {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} REST configuration matrix slow-timeout must contain \
+                     exactly period, terminate-after, and grace-period; found {timeout_keys:?}"
+                ),
+                &log,
+            );
+        }
+        let (period, budget) = nextest_slow_timeout_budget(slow_timeout).unwrap_or_else(|| {
+            panic_with_log(
+                &format!("profile.{profile} REST configuration matrix slow-timeout must be valid"),
+                &log,
+            )
+        });
+        let grace_period = slow_timeout
+            .get("grace-period")
+            .and_then(toml::Value::as_str)
+            .and_then(|value| parse_timeout_duration(value).ok())
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!(
+                        "profile.{profile} REST configuration matrix slow-timeout needs a valid \
+                         grace-period"
+                    ),
+                    &log,
+                )
+            });
+        profile_timeouts.push((profile, period, budget, grace_period.as_secs()));
+        let profile_retry_count = config
+            .get("profile")
+            .and_then(toml::Value::as_table)
+            .and_then(|profiles| profiles.get(profile))
+            .and_then(toml::Value::as_table)
+            .and_then(|profile| profile.get("retries"))
+            .map(|retries| {
+                retries.as_integer().unwrap_or_else(|| {
+                    panic_with_log(
+                        &format!("profile.{profile}.retries must be an integer"),
+                        &log,
+                    )
+                })
+            })
+            .unwrap_or(0);
+        if profile_retry_count != 0 {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} REST configuration matrix must not inherit retries; \
+                     profile retries={profile_retry_count}"
+                ),
+                &log,
+            );
+        }
+        profile_retries.push((profile, profile_retry_count));
 
         if profile == "default" {
-            // Both broad selectors also match one of these tests. The narrow
-            // resource override must precede them because nextest applies the
+            // Broad selectors also match this test. The exact resource and
+            // timeout override must precede them because nextest applies the
             // first matching override.
             for (description, broad_index) in [
-                (
-                    "sandboxed matrix",
-                    overrides.iter().position(|override_table| {
-                        override_table
-                            .get("filter")
-                            .and_then(toml::Value::as_str)
-                            .is_some_and(|filter| filter.contains(BROAD_SANDBOXED_MATRIX_SELECTOR))
-                    }),
-                ),
                 (
                     "ACP spawn-heavy",
                     overrides.iter().position(|override_table| {
@@ -2679,6 +2888,14 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
                         )
                     }),
                 ),
+                (
+                    "REST matrix timeout",
+                    overrides.iter().position(|override_table| {
+                        override_table.get("filter").and_then(toml::Value::as_str).is_some_and(
+                            |filter| filter.contains(BROAD_REST_MATRIX_SELECTOR_FRAGMENT),
+                        )
+                    }),
+                ),
             ] {
                 let broad_index = broad_index.unwrap_or_else(|| {
                     panic_with_log(
@@ -2686,17 +2903,122 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
                         &log,
                     )
                 });
-                if rest_override_index >= broad_index {
+                if matrix_override_index >= broad_index {
                     panic_with_log(
                         &format!(
-                            "default REST AgentFS override index {rest_override_index} must \
+                            "default REST matrix override index {matrix_override_index} must \
                              precede {description} override index {broad_index}"
                         ),
                         &log,
                     );
                 }
             }
+
+            let broad_sandboxed_matrix_index = overrides
+                .iter()
+                .position(|override_table| {
+                    override_table
+                        .get("filter")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|filter| filter.contains(BROAD_SANDBOXED_MATRIX_SELECTOR))
+                })
+                .unwrap_or_else(|| {
+                    panic_with_log(
+                        "default profile is missing the broad sandboxed-matrix override",
+                        &log,
+                    )
+                });
+            if overlay_override_index >= broad_sandboxed_matrix_index {
+                panic_with_log(
+                    &format!(
+                        "default REST overlay isolation override index {overlay_override_index} \
+                         must precede sandboxed-matrix override index \
+                         {broad_sandboxed_matrix_index}"
+                    ),
+                    &log,
+                );
+            }
         }
+    }
+
+    let evidence = format!(
+        "group=agentfs-shared-mount\nmax_threads={max_threads}\nprofiles=default,single\n\
+         selectors={REST_AGENTFS_SHARED_MOUNT_SELECTORS:#?}\nsource={}\nmax_cells={max_cells}\n\
+         cell_timeout_secs={cell_timeout}\ntimeout_headroom_secs={timeout_headroom}\n\
+         derived_timeout_secs={derived_timeout}\nprofile_timeout_secs={profile_timeout}\n\
+         profile_timeouts={profile_timeouts:#?}\nprofile_retries={profile_retries:#?}\n\
+         harness_timeout_argument={}\n",
+        source_path.display(),
+        harness_timeout
+            .args
+            .first()
+            .map(|_| "REST_CONFIGURATION_MATRIX_CELL_TIMEOUT")
+            .unwrap_or("missing"),
+    );
+    fs::write(&log, evidence)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", log.display()));
+
+    assert_eq!(
+        max_cells,
+        8,
+        "the dynamic matrix maximum is four supported working-copy modes times two sandbox \
+         states; {}",
+        context()
+    );
+    assert_eq!(
+        cell_timeout,
+        60,
+        "each REST configuration matrix cell must retain its strict 60s harness timeout; {}",
+        context()
+    );
+    assert_eq!(
+        timeout_headroom,
+        120,
+        "the bounded outer budget must reserve two 60s periods for setup, cleanup, and fixture \
+         removal outside the per-cell event timeout; {}",
+        context()
+    );
+    assert_eq!(
+        profile_timeout,
+        derived_timeout,
+        "the Rust profile timeout must equal max cells * strict cell timeout + bounded \
+         infrastructure headroom; {}",
+        context()
+    );
+    assert_eq!(
+        (
+            profile_timeouts[0].1,
+            profile_timeouts[0].2,
+            profile_timeouts[0].3,
+        ),
+        (
+            profile_timeouts[1].1,
+            profile_timeouts[1].2,
+            profile_timeouts[1].3,
+        ),
+        "default and single REST configuration matrix timeouts must remain identical; {}",
+        context()
+    );
+    for (profile, period, budget, grace_period) in profile_timeouts {
+        assert_eq!(
+            period,
+            cell_timeout,
+            "profile.{profile} nextest periods must stay tied to the strict cell timeout; {}",
+            context()
+        );
+        assert_eq!(
+            budget,
+            profile_timeout,
+            "profile.{profile} timeout must be sufficient for every dynamic cell and bounded at \
+             the derived profile timeout; {}",
+            context()
+        );
+        assert_eq!(
+            grace_period,
+            10,
+            "profile.{profile} must retain a finite 10s process-termination grace period; {}",
+            context()
+        );
     }
 }
 
@@ -6703,7 +7025,16 @@ fn rust_constant<'a>(syntax: &'a syn::File, name: &str) -> Option<&'a syn::ItemC
 }
 
 fn rust_usize_constant(syntax: &syn::File, name: &str) -> Option<usize> {
-    let syn::Expr::Lit(expression) = rust_constant(syntax, name)?.expr.as_ref() else {
+    let constant = rust_constant(syntax, name)?;
+    let syn::Type::Path(constant_type) = constant.ty.as_ref() else {
+        return None;
+    };
+    if constant_type.path.segments.len() != 1
+        || constant_type.path.segments.first()?.ident != "usize"
+    {
+        return None;
+    }
+    let syn::Expr::Lit(expression) = constant.expr.as_ref() else {
         return None;
     };
     let syn::Lit::Int(value) = &expression.lit else {
@@ -6713,14 +7044,26 @@ fn rust_usize_constant(syntax: &syn::File, name: &str) -> Option<usize> {
 }
 
 fn rust_duration_secs_constant(syntax: &syn::File, name: &str) -> Option<u64> {
-    let syn::Expr::Call(call) = rust_constant(syntax, name)?.expr.as_ref() else {
+    let constant = rust_constant(syntax, name)?;
+    let syn::Type::Path(constant_type) = constant.ty.as_ref() else {
+        return None;
+    };
+    if constant_type.path.segments.len() != 1
+        || constant_type.path.segments.first()?.ident != "Duration"
+    {
+        return None;
+    }
+    let syn::Expr::Call(call) = constant.expr.as_ref() else {
         return None;
     };
     let syn::Expr::Path(function) = call.func.as_ref() else {
         return None;
     };
-    let mut segments = function.path.segments.iter().rev();
-    if segments.next()?.ident != "from_secs" || segments.next()?.ident != "Duration" {
+    if function.path.segments.len() != 2 {
+        return None;
+    }
+    let mut segments = function.path.segments.iter();
+    if segments.next()?.ident != "Duration" || segments.next()?.ident != "from_secs" {
         return None;
     }
     let mut arguments = call.args.iter();
@@ -6737,7 +7080,11 @@ fn rust_duration_secs_constant(syntax: &syn::File, name: &str) -> Option<u64> {
 }
 
 fn rust_local_initializer<'a>(function: &'a syn::ItemFn, name: &str) -> Option<&'a syn::Expr> {
-    function.block.stmts.iter().find_map(|statement| {
+    rust_local_initializer_in_block(&function.block, name)
+}
+
+fn rust_local_initializer_in_block<'a>(block: &'a syn::Block, name: &str) -> Option<&'a syn::Expr> {
+    block.stmts.iter().find_map(|statement| {
         let syn::Stmt::Local(local) = statement else {
             return None;
         };
@@ -6745,6 +7092,18 @@ fn rust_local_initializer<'a>(function: &'a syn::ItemFn, name: &str) -> Option<&
             return None;
         };
         (pattern.ident == name).then(|| local.init.as_ref().map(|init| init.expr.as_ref()))?
+    })
+}
+
+fn rust_for_loop_over_path<'a>(
+    function: &'a syn::ItemFn,
+    iterator_name: &str,
+) -> Option<&'a syn::ExprForLoop> {
+    function.block.stmts.iter().find_map(|statement| {
+        let syn::Stmt::Expr(syn::Expr::ForLoop(for_loop), _) = statement else {
+            return None;
+        };
+        rust_path_is(for_loop.expr.as_ref(), iterator_name).then_some(for_loop)
     })
 }
 
