@@ -754,26 +754,124 @@ impl AgentHarborFsWinFsp {
         self.core.register_process_identity_simple(pid, 0, 0)
     }
 
+    /// Read the caller's NT **`ShareAccess`** mask for the create/open
+    /// request currently being serviced.
+    ///
+    /// # Why this has to go out of band
+    ///
+    /// WinFsp does not pass the share mode to the user-mode filesystem.
+    /// None of `Create`, `CreateEx`, `Open` or `Overwrite` in
+    /// `FSP_FILE_SYSTEM_INTERFACE` has a share parameter — only
+    /// `GrantedAccess` — and the `winfsp` crate's [`FileSystemContext`]
+    /// trait mirrors that exactly.  The share mask *is* present in the
+    /// kernel→user transaction record, as
+    /// `FSP_FSCTL_TRANSACT_REQ::Req::Create::ShareAccess`
+    /// (`third_party/winfsp-sys/winfsp/inc/winfsp/fsctl.h`, the field
+    /// commented `/* FILE_SHARE_{READ,WRITE,DELETE} */`), and
+    /// [`FileSystemContext::with_operation_request`] is the accessor for
+    /// the in-flight record — it reads the thread-local operation context
+    /// that WinFsp installs for the duration of the callback.
+    ///
+    /// Both callers (`open` and `create`) run inside a WinFsp callback, so
+    /// the thread-local context is populated and the `unsafe` contract on
+    /// `with_operation_request` ("may be used only when servicing one of
+    /// the `FileSystemContext` operations") is satisfied.  The union arm is
+    /// `Create` for both, because the FSD sends one `Create`-kind
+    /// transaction for every `IRP_MJ_CREATE` and WinFsp then dispatches it
+    /// to either callback depending on the disposition.
+    ///
+    /// Returns `None` only if there is no operation context — which cannot
+    /// happen from the two call sites, and for which the callers fail open
+    /// (see `convert_open_options`).
+    fn current_share_access(&self) -> Option<u32> {
+        // SAFETY: called only from the `open` / `create` callbacks, where
+        // WinFsp guarantees a live thread-local operation context. Reading
+        // the `Create` arm of the request union is correct for both (see
+        // the doc comment above); `ShareAccess` is a plain `UINT32`, so the
+        // read cannot be invalidated by a wrong-arm interpretation of a
+        // pointer or buffer field.
+        unsafe { self.with_operation_request(|req| req.Req.Create.ShareAccess) }
+    }
+
+    /// Translate a WinFsp create/open into core's [`OpenOptions`].
+    ///
+    /// `granted_access` is an NT **`ACCESS_MASK`** and `share_access` is an
+    /// NT **share mask**.  These are two different bit namespaces that
+    /// happen to use the same low three values, which is why they must
+    /// never be read out of the same word:
+    ///
+    /// | value | access right (`ACCESS_MASK`) | share right (share mask) |
+    /// | ----- | ---------------------------- | ------------------------ |
+    /// | `0x1` | `FILE_READ_DATA`             | `FILE_SHARE_READ`        |
+    /// | `0x2` | `FILE_WRITE_DATA`            | `FILE_SHARE_WRITE`       |
+    /// | `0x4` | `FILE_APPEND_DATA`           | `FILE_SHARE_DELETE`      |
+    ///
+    /// Access-right values:
+    /// <https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights>
+    /// Share-mode values (`dwShareMode`):
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>
+    ///
+    /// This function used to derive the share vector by masking
+    /// `granted_access` with `FILE_SHARE_*`.  Because of the table above
+    /// that compiled, ran, and produced a share vector that was a pure
+    /// alias of the *access* bits: a read-only open recorded
+    /// `share = [Read]`, and an append open recorded `share = [Delete]`.
+    /// Core enforces share conflicts in `FsCore::share_mode_conflicts`
+    /// (`agentharborfs-core/src/vfs.rs`), so the aliased vector could deny a
+    /// legitimate second open with `STATUS_ACCESS_DENIED` — e.g. a
+    /// write-only open (`granted = FILE_WRITE_DATA`) recorded
+    /// `share = [Write]`, after which any reader was refused even though
+    /// the writer had asked for `FILE_SHARE_READ | FILE_SHARE_WRITE`.
+    ///
+    /// # Lossiness of the mapping, and why failing open is right
+    ///
+    /// Core models sharing as `Vec<ShareMode>` where the **empty vector
+    /// means "unrestricted"** (`share_allows` short-circuits on
+    /// `share.is_empty()`).  NT's `ShareAccess == 0` means the opposite —
+    /// exclusive access — so that one value cannot be represented.  We map
+    /// it to the empty vector (permissive) rather than inventing a
+    /// representation, because WinFsp's FSD has *already* performed the
+    /// share-access check before the callback fires: "Upon receiving this
+    /// call all access checks have been performed and the user mode file
+    /// system need not perform any additional checks"
+    /// (`winfsp.h`, `Create`/`Open`/`CreateEx` `GrantedAccess` docs).  The
+    /// kernel is the authority for Windows share semantics; core's check is
+    /// belt-and-braces, so an under-restrictive core view can only ever
+    /// agree with the FSD, never contradict it.  An *over*-restrictive one
+    /// — which is what the aliasing bug produced — invents denials the
+    /// kernel never asked for.
+    ///
+    /// `create_options` is deliberately unused for `truncate`: WinFsp's FSD
+    /// splits overwriting dispositions (`FILE_SUPERSEDE`,
+    /// `FILE_OVERWRITE`, `FILE_OVERWRITE_IF`) into a `Create`/`Open`
+    /// followed by a separate `Overwrite` dispatch, so truncation is never
+    /// this callback's job.
+    /// Deliberately an associated function, not a method: the translation
+    /// is a pure function of the three NT masks, so it stays unit-testable
+    /// without a mounted volume, an `FsCore`, or a live WinFsp operation
+    /// context (see `mod tests` at the end of this file).
     fn convert_open_options(
-        &self,
         _create_options: u32,
         granted_access: FILE_ACCESS_RIGHTS,
+        share_access: Option<u32>,
     ) -> OpenOptions {
         let granted = granted_access;
-        let share_read = (granted & FILE_SHARE_READ) != 0;
-        let share_write = (granted & FILE_SHARE_WRITE) != 0;
-        let share_delete = (granted & FILE_SHARE_DELETE) != 0;
-
-        let mut share = Vec::new();
-        if share_read {
-            share.push(ShareMode::Read);
-        }
-        if share_write {
-            share.push(ShareMode::Write);
-        }
-        if share_delete {
-            share.push(ShareMode::Delete);
-        }
+        // Fail open when the share mask is unavailable: see the doc comment
+        // — the FSD already enforced sharing, and an empty vector is core's
+        // "unrestricted" encoding.
+        let share = share_access.map_or_else(Vec::new, |share_access| {
+            let mut share = Vec::new();
+            if (share_access & FILE_SHARE_READ) != 0 {
+                share.push(ShareMode::Read);
+            }
+            if (share_access & FILE_SHARE_WRITE) != 0 {
+                share.push(ShareMode::Write);
+            }
+            if (share_access & FILE_SHARE_DELETE) != 0 {
+                share.push(ShareMode::Delete);
+            }
+            share
+        });
 
         OpenOptions {
             read: (granted & FILE_READ_DATA) != 0,
@@ -1636,7 +1734,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                         .opendir_in_branch(branch_id, &pid, &branch_path)
                         .map_err(AgentHarborFsWinFsp::map_fs_error)?
                 } else {
-                    let opts = self.convert_open_options(create_options, granted_access);
+                    let opts = Self::convert_open_options(
+                        create_options,
+                        granted_access,
+                        self.current_share_access(),
+                    );
                     self.core
                         .open_in_branch(branch_id, &pid, &branch_path, &opts)
                         .map_err(AgentHarborFsWinFsp::map_fs_error)?
@@ -1697,7 +1799,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let handle_id = if attrs.is_dir {
                     self.core.opendir(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?
                 } else {
-                    let opts = self.convert_open_options(create_options, granted_access);
+                    let opts = Self::convert_open_options(
+                        create_options,
+                        granted_access,
+                        self.current_share_access(),
+                    );
                     self.core
                         .open(&pid, &ws_path, &opts)
                         .map_err(AgentHarborFsWinFsp::map_fs_error)?
@@ -1756,7 +1862,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                         .opendir_in_branch(branch_id, &pid, &branch_path)
                         .map_err(AgentHarborFsWinFsp::map_fs_error)?
                 } else {
-                    let mut opts = self.convert_open_options(create_options, granted_access);
+                    let mut opts = Self::convert_open_options(
+                        create_options,
+                        granted_access,
+                        self.current_share_access(),
+                    );
                     opts.create = true;
                     self.core
                         .create_in_branch(branch_id, &pid, &branch_path, &opts)
@@ -1785,7 +1895,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                         .map_err(AgentHarborFsWinFsp::map_fs_error)?;
                     self.core.opendir(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?
                 } else {
-                    let mut opts = self.convert_open_options(create_options, granted_access);
+                    let mut opts = Self::convert_open_options(
+                        create_options,
+                        granted_access,
+                        self.current_share_access(),
+                    );
                     opts.create = true;
                     self.core
                         .create(&pid, &ws_path, &opts)
@@ -3510,5 +3624,133 @@ mod startup_diagnostics_tests {
     fn drive_letter_mount_points_are_not_probed_as_paths() {
         assert_eq!(describe_mount_point_problem(Path::new("Z:")), None);
         assert_eq!(describe_mount_point_problem(Path::new("Z:\\")), None);
+    }
+}
+
+/// Regression coverage for the NT **access-mask vs share-mask** confusion
+/// in [`AgentHarborFsWinFsp::convert_open_options`].
+///
+/// The two masks are separate bit namespaces that share their low three
+/// values (see the table on `convert_open_options`), so reading share bits
+/// out of `granted_access` type-checks, compiles, and silently produces a
+/// share vector that is an alias of the *access* bits. Nothing but a test
+/// that feeds the two masks DIFFERENT values can catch that — which is
+/// exactly why the defect survived: every existing exercise happened to
+/// pass masks whose low bits agreed.
+#[cfg(all(test, target_os = "windows"))]
+mod share_access_tests {
+    use super::*;
+
+    /// Every test here is written against the identity that made the bug
+    /// invisible, so pin it. If a future `windows-sys` ever renumbers these
+    /// (it cannot — they are ABI) the tests below would stop being
+    /// discriminating and this assertion says so out loud.
+    ///
+    /// Access rights:
+    /// <https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights>
+    /// Share modes:
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>
+    #[test]
+    fn access_and_share_bit_namespaces_collide_numerically() {
+        assert_eq!(FILE_SHARE_READ, FILE_READ_DATA);
+        assert_eq!(FILE_SHARE_WRITE, FILE_WRITE_DATA);
+        assert_eq!(FILE_SHARE_DELETE, FILE_APPEND_DATA);
+    }
+
+    /// A write-only open that permits full sharing.
+    ///
+    /// `granted_access = FILE_WRITE_DATA` (0x2) and
+    /// `share_access = FILE_SHARE_READ | WRITE | DELETE` (0x7) disagree, so
+    /// this distinguishes the two sources.
+    ///
+    /// With the fix: `share == [Read, Write, Delete]` — the caller said all
+    /// three are shareable.
+    /// Without it (masking `granted_access`): `share == [Write]`, after
+    /// which `FsCore::share_mode_conflicts` refuses any later reader with
+    /// `STATUS_ACCESS_DENIED` even though the writer explicitly allowed
+    /// `FILE_SHARE_READ`.
+    #[test]
+    fn share_vector_comes_from_the_share_mask_not_the_access_mask() {
+        let opts = AgentHarborFsWinFsp::convert_open_options(
+            0,
+            FILE_WRITE_DATA,
+            Some(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
+        );
+        assert_eq!(
+            opts.share,
+            vec![ShareMode::Read, ShareMode::Write, ShareMode::Delete],
+            "the share vector must be decoded from the NT ShareAccess mask \
+             (FSP_FSCTL_TRANSACT_REQ::Req::Create::ShareAccess), not from \
+             granted_access. Deriving it from granted_access yields [Write] \
+             here, and FsCore::share_mode_conflicts then denies every \
+             subsequent reader."
+        );
+        // The access-derived fields must still come from granted_access.
+        assert!(opts.write, "FILE_WRITE_DATA must set OpenOptions::write");
+        assert!(!opts.read, "FILE_WRITE_DATA must not set OpenOptions::read");
+        assert!(!opts.append, "FILE_WRITE_DATA is not FILE_APPEND_DATA");
+    }
+
+    /// The inverse aliasing: an append open that shares only for reading.
+    ///
+    /// `granted_access = FILE_APPEND_DATA` (0x4) and
+    /// `share_access = FILE_SHARE_READ` (0x1).
+    ///
+    /// With the fix: `share == [Read]`.
+    /// Without it: `FILE_APPEND_DATA` collides with `FILE_SHARE_DELETE`, so
+    /// the old code produced `share == [Delete]` — a vector that permits
+    /// neither reading nor writing and therefore denies both.
+    #[test]
+    fn append_access_is_not_mistaken_for_delete_sharing() {
+        let opts =
+            AgentHarborFsWinFsp::convert_open_options(0, FILE_APPEND_DATA, Some(FILE_SHARE_READ));
+        assert_eq!(
+            opts.share,
+            vec![ShareMode::Read],
+            "FILE_APPEND_DATA (0x4) in granted_access must not be read as \
+             FILE_SHARE_DELETE (0x4) in the share vector"
+        );
+        assert!(opts.append, "FILE_APPEND_DATA must set OpenOptions::append");
+        assert!(
+            opts.write,
+            "append implies write for core's copy-up decision"
+        );
+    }
+
+    /// A read-only open that permits no sharing at all (`ShareAccess == 0`,
+    /// i.e. NT exclusive access).
+    ///
+    /// Core encodes "unrestricted" as the EMPTY share vector
+    /// (`FsCore::share_allows` short-circuits on `share.is_empty()`), so
+    /// NT's "exclusive" cannot be represented and maps to the permissive
+    /// value. That is deliberate and safe: WinFsp's FSD has already
+    /// performed the share-access check before this callback runs
+    /// (`winfsp.h`, `Create`/`Open` `GrantedAccess` docs), so an
+    /// under-restrictive core view can only agree with the kernel, while an
+    /// over-restrictive one invents denials. This test pins the direction
+    /// of that trade-off so it cannot be silently inverted.
+    #[test]
+    fn exclusive_open_maps_to_cores_permissive_encoding() {
+        let opts = AgentHarborFsWinFsp::convert_open_options(0, FILE_READ_DATA, Some(0));
+        assert!(
+            opts.share.is_empty(),
+            "ShareAccess == 0 (exclusive) has no representation in core's \
+             Vec<ShareMode>; it must map to the empty (permissive) vector \
+             because the FSD is the authority for Windows share semantics"
+        );
+        assert!(opts.read);
+        assert!(!opts.write);
+    }
+
+    /// No operation context ⇒ no share mask ⇒ fail open, for the same
+    /// reason as the exclusive case above.
+    #[test]
+    fn absent_share_mask_fails_open() {
+        let opts = AgentHarborFsWinFsp::convert_open_options(0, FILE_READ_DATA, None);
+        assert!(
+            opts.share.is_empty(),
+            "an unavailable ShareAccess must not be fabricated from \
+             granted_access; it must fall back to core's permissive encoding"
+        );
     }
 }
