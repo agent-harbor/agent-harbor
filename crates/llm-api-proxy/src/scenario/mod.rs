@@ -504,6 +504,18 @@ struct RoleTerminalGateKey {
     role_name: String,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum RoleCacheIdentity {
+    CodexThreadId(String),
+    PromptCacheKey(String),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RoleCacheKey {
+    session_id: String,
+    identity: RoleCacheIdentity,
+}
+
 /// Scenario player for deterministic playback
 pub struct ScenarioPlayer {
     config: Arc<RwLock<ProxyConfig>>,
@@ -512,7 +524,7 @@ pub struct ScenarioPlayer {
     active_sessions: HashMap<String, ScenarioSession>,
     observed_declared_tools: HashMap<String, tool_profiles::DeclaredTools>,
     observed_declared_custom_tools: HashMap<String, HashSet<String>>,
-    prompt_cache_roles: HashMap<String, String>,
+    role_cache: HashMap<RoleCacheKey, String>,
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
     role_terminal_gates: std::sync::Mutex<HashMap<RoleTerminalGateKey, Arc<RoleTerminalGate>>>,
 }
@@ -1225,7 +1237,7 @@ impl ScenarioPlayer {
             active_sessions: HashMap::new(),
             observed_declared_tools: HashMap::new(),
             observed_declared_custom_tools: HashMap::new(),
-            prompt_cache_roles: HashMap::new(),
+            role_cache: HashMap::new(),
             tool_profiles,
             role_terminal_gates: std::sync::Mutex::new(HashMap::new()),
         })
@@ -1396,12 +1408,10 @@ impl ScenarioPlayer {
     fn role_name_for_request(&self, request: &ProxyRequest, scenario: &Scenario) -> Option<String> {
         let mut role = self.identify_role(request, scenario);
         if role.as_deref().is_none_or(|role| role == "main_agent") {
-            if let (Ok(session_id), Some(prompt_cache_key)) = (
-                self.extract_session_id(request),
-                request.payload.get("prompt_cache_key").and_then(JsonValue::as_str),
-            ) {
-                let cache_key = format!("{session_id}::{prompt_cache_key}");
-                if let Some(cached_role) = self.prompt_cache_roles.get(&cache_key) {
+            if let Ok(session_id) = self.extract_session_id(request) {
+                if let Some(cached_role) = Self::role_cache_key(request, &session_id)
+                    .and_then(|cache_key| self.role_cache.get(&cache_key))
+                {
                     role = Some(cached_role.clone());
                 }
             }
@@ -2487,26 +2497,55 @@ impl ScenarioPlayer {
     ) -> Option<String> {
         let mut role = self.identify_role(request, scenario);
 
-        let Some(prompt_cache_key) =
-            request.payload.get("prompt_cache_key").and_then(|value| value.as_str())
-        else {
+        let Some(cache_key) = Self::role_cache_key(request, session_id) else {
             return role;
         };
-        let cache_key = format!("{session_id}::{prompt_cache_key}");
 
         if role.as_deref().is_none_or(|role| role == "main_agent") {
-            if let Some(cached_role) = self.prompt_cache_roles.get(&cache_key) {
+            if let Some(cached_role) = self.role_cache.get(&cache_key) {
                 role = Some(cached_role.clone());
             }
         }
 
         if let Some(role_name) = role.as_ref() {
             if role_name != "main_agent" {
-                self.prompt_cache_roles.insert(cache_key, role_name.clone());
+                self.role_cache.insert(cache_key, role_name.clone());
             }
         }
 
         role
+    }
+
+    /// Build the stable per-client identity used to retain a scenario role
+    /// across cumulative Codex requests that no longer include the delegated
+    /// prompt. Newer Codex releases share `prompt_cache_key` between parent and
+    /// child threads, so their stable thread IDs take precedence. Older Codex
+    /// and other clients retain the prompt-cache behavior.
+    fn role_cache_key(request: &ProxyRequest, session_id: &str) -> Option<RoleCacheKey> {
+        let codex_thread_id = (request.client_format == ApiFormat::OpenAIResponses)
+            .then(|| {
+                request
+                    .payload
+                    .get("client_metadata")
+                    .and_then(|metadata| metadata.get("thread_id"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|thread_id| !thread_id.is_empty())
+            })
+            .flatten();
+        let identity = codex_thread_id
+            .map(|thread_id| RoleCacheIdentity::CodexThreadId(thread_id.to_string()))
+            .or_else(|| {
+                request.payload.get("prompt_cache_key").and_then(JsonValue::as_str).map(
+                    |prompt_cache_key| {
+                        RoleCacheIdentity::PromptCacheKey(prompt_cache_key.to_string())
+                    },
+                )
+            })?;
+
+        Some(RoleCacheKey {
+            session_id: session_id.to_string(),
+            identity,
+        })
     }
 
     fn identify_prompt_contains_role(
@@ -8298,7 +8337,7 @@ timeline:
             active_sessions: HashMap::new(),
             observed_declared_tools: HashMap::new(),
             observed_declared_custom_tools: HashMap::new(),
-            prompt_cache_roles: HashMap::new(),
+            role_cache: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
             role_terminal_gates: std::sync::Mutex::new(HashMap::new()),
         }
@@ -9106,10 +9145,10 @@ timeline:
         let cached_session_id = player
             .extract_session_id(&cached_child_request)
             .expect("derive cached child session id");
-        player.prompt_cache_roles.insert(
-            format!("{cached_session_id}::cleanup-cache"),
-            "cleanup".to_string(),
-        );
+        let cached_role_key =
+            ScenarioPlayer::role_cache_key(&cached_child_request, &cached_session_id)
+                .expect("prompt-cache request must produce a role-cache key");
+        player.role_cache.insert(cached_role_key, "cleanup".to_string());
         log.record("prompt-cache child request", &cached_child_request);
         assert!(
             player.parent_wait_for_child_terminal_handle(&cached_child_request).is_none(),
@@ -12921,6 +12960,123 @@ timeline: []
             tool_result_role,
             Some("sub_agent".to_string()),
             "Codex child tool-result turns only carry prompt_cache_key, not the delegated prompt"
+        );
+    }
+
+    #[test]
+    fn identify_role_scopes_shared_codex_prompt_cache_key_by_thread_id() {
+        let mut log =
+            TestLog::new("identify_role_scopes_shared_codex_prompt_cache_key_by_thread_id");
+        let mut player = make_player();
+        let scenario = parse_scenario(
+            r#"
+name: codex_thread_role_cache_test
+server:
+  mode: mock
+  llmApiStyle: openai
+  roles:
+    main_agent:
+      llmApiStyle: openai
+    sub_agent:
+      llmApiStyle: openai
+      promptContains: "You are a sub-agent. Create unit tests"
+timeline: []
+"#,
+        );
+        let headers = HashMap::from([(
+            "authorization".to_string(),
+            "Bearer test-key-main_agent".to_string(),
+        )]);
+        let child_initial = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "client_metadata": {"thread_id": "codex-child-thread"},
+                "prompt_cache_key": "shared-codex-prompt-cache",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "You are a sub-agent. Create unit tests for src/validate.rs."
+                    }]
+                }]
+            }),
+            headers: headers.clone(),
+            request_id: "test-codex-child-initial-shared-cache".to_string(),
+            streaming: false,
+        };
+        let main_follow_up = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "client_metadata": {"thread_id": "codex-main-thread"},
+                "prompt_cache_key": "shared-codex-prompt-cache",
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "codex-main-spawn",
+                    "output": {"agent_id": "child-1"}
+                }]
+            }),
+            headers: headers.clone(),
+            request_id: "test-codex-main-follow-up-shared-cache".to_string(),
+            streaming: false,
+        };
+        let child_follow_up = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "client_metadata": {"thread_id": "codex-child-thread"},
+                "prompt_cache_key": "shared-codex-prompt-cache",
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "codex-child-test",
+                    "output": "tests passed"
+                }]
+            }),
+            headers,
+            request_id: "test-codex-child-follow-up-shared-cache".to_string(),
+            streaming: false,
+        };
+
+        let child_initial_role =
+            player.identify_role_for_session(&child_initial, &scenario, "test-key-main_agent");
+        let main_follow_up_role =
+            player.identify_role_for_session(&main_follow_up, &scenario, "test-key-main_agent");
+        let main_lookup_role = player.role_name_for_request(&main_follow_up, &scenario);
+        let child_follow_up_role =
+            player.identify_role_for_session(&child_follow_up, &scenario, "test-key-main_agent");
+        let child_lookup_role = player.role_name_for_request(&child_follow_up, &scenario);
+        log.record("child initial request", &child_initial);
+        log.record("main follow-up request", &main_follow_up);
+        log.record("child follow-up request", &child_follow_up);
+        log.record("child initial role", &child_initial_role);
+        log.record("main follow-up role", &main_follow_up_role);
+        log.record("main lookup role", &main_lookup_role);
+        log.record("child follow-up role", &child_follow_up_role);
+        log.record("child lookup role", &child_lookup_role);
+        log.record("role cache", &player.role_cache);
+
+        assert_eq!(child_initial_role, Some("sub_agent".to_string()));
+        assert_eq!(
+            main_follow_up_role,
+            Some("main_agent".to_string()),
+            "the child's cached role must not override its parent when Codex shares a prompt_cache_key"
+        );
+        assert_eq!(
+            main_lookup_role,
+            Some("main_agent".to_string()),
+            "response-side role lookup must use the same thread-scoped cache identity"
+        );
+        assert_eq!(
+            child_follow_up_role,
+            Some("sub_agent".to_string()),
+            "the parent turn must not overwrite or invalidate the child's cached role"
+        );
+        assert_eq!(
+            child_lookup_role,
+            Some("sub_agent".to_string()),
+            "response-side lookup must preserve the child's thread-scoped role"
         );
     }
 

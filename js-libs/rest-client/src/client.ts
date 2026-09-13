@@ -149,6 +149,8 @@ import type {
   RefreshTokenRequest,
   RepositoriesListResponse,
   RepositoryItem,
+  BranchInfo,
+  RepositoryBranchesResponse,
   ResetPasswordConfirmRequest,
   ResetPasswordRequest,
   RecordingAppendRequest,
@@ -592,6 +594,169 @@ function normalizeSessionsListResponse(value: unknown): SessionsListResponse {
       total,
       totalPages,
     },
+  };
+}
+
+/**
+ * Derives a human-readable repository name from a remote URL.
+ *
+ * The server's `displayName` is already the repository path (`org/repo`), so
+ * this is only the fallback for servers/fixtures that send a bare URL.
+ */
+function repositoryNameFromUrl(url: string): string {
+  const withoutQuery = url.split(/[?#]/)[0] ?? url;
+  const trimmed = withoutQuery.replace(/\/+$/, '');
+  const basename = trimmed.split('/').pop() ?? trimmed;
+  return basename.replace(/\.git$/i, '') || trimmed;
+}
+
+/**
+ * Normalizes one `GET /api/v1/repos` item.
+ *
+ * The server sends the contract shape (`displayName`/`remoteUrl`/`defaultBranch`);
+ * this fills in the legacy `name`/`branch`/`url` aliases this client has always
+ * exposed so both spellings are always populated, whichever the server used.
+ */
+function normalizeRepositoryItem(value: unknown): RepositoryItem {
+  const raw = isRecord(value) ? value : {};
+  const readString = (...keys: string[]): string | undefined => {
+    for (const key of keys) {
+      const candidate = raw[key];
+      if (typeof candidate === 'string' && candidate.length > 0) {
+        return candidate;
+      }
+    }
+    return undefined;
+  };
+
+  const remoteUrl = readString('remoteUrl', 'remote_url', 'url') ?? '';
+  const id = readString('id') ?? remoteUrl;
+  const displayName =
+    readString('displayName', 'display_name', 'name') ?? repositoryNameFromUrl(remoteUrl);
+  const defaultBranch = readString('defaultBranch', 'default_branch', 'branch') ?? '';
+  const lastCommit = readString('lastCommit', 'last_commit');
+  const lastUsedAt = readString('lastUsedAt', 'last_used_at');
+
+  return {
+    id,
+    name: displayName,
+    branch: defaultBranch,
+    displayName,
+    scmProvider: readString('scmProvider', 'scm_provider') ?? '',
+    remoteUrl,
+    defaultBranch,
+    ...(remoteUrl ? { url: remoteUrl } : {}),
+    ...(lastCommit !== undefined ? { lastCommit } : {}),
+    ...(lastUsedAt !== undefined ? { lastUsedAt } : {}),
+  };
+}
+
+/**
+ * Normalizes `GET /api/v1/repos`, which returns a BARE `Vec<Repository>` array.
+ *
+ * An envelope (`{ items, pagination }`) is also accepted so a future paginated
+ * server, and the E2E mock fixtures, both work without a client change.
+ */
+function normalizeRepositoriesListResponse(value: unknown): RepositoriesListResponse {
+  const rawItems = Array.isArray(value)
+    ? value
+    : isRecord(value) && Array.isArray(value['items'])
+      ? value['items']
+      : [];
+  const items = rawItems.map(normalizeRepositoryItem);
+  const rawPagination =
+    isRecord(value) && isRecord(value['pagination']) ? value['pagination'] : undefined;
+  const total =
+    typeof rawPagination?.['total'] === 'number' ? rawPagination['total'] : items.length;
+  const perPage =
+    typeof rawPagination?.['perPage'] === 'number'
+      ? rawPagination['perPage']
+      : typeof rawPagination?.['per_page'] === 'number'
+        ? rawPagination['per_page']
+        : items.length;
+
+  return {
+    items,
+    pagination: {
+      page: typeof rawPagination?.['page'] === 'number' ? rawPagination['page'] : 1,
+      perPage,
+      total,
+      totalPages:
+        typeof rawPagination?.['totalPages'] === 'number'
+          ? rawPagination['totalPages']
+          : perPage > 0
+            ? Math.ceil(total / perPage)
+            : 0,
+    },
+  };
+}
+
+/**
+ * Normalizes one branch entry, accepting both the implemented camelCase
+ * spelling (`isDefault`/`lastCommit`) and the snake_case spelling used in the
+ * `specs/Public/REST-Service/API.md` example (`is_default`/`last_commit`).
+ */
+function normalizeBranchInfo(value: unknown): BranchInfo | null {
+  if (typeof value === 'string') {
+    // Tolerate a bare branch-name array, the simplest shape a fixture can send.
+    return value.length > 0 ? { name: value, isDefault: false } : null;
+  }
+  if (!isRecord(value)) {
+    return null;
+  }
+  const name = typeof value['name'] === 'string' ? value['name'] : undefined;
+  if (!name) {
+    return null;
+  }
+  const isDefault =
+    typeof value['isDefault'] === 'boolean'
+      ? value['isDefault']
+      : typeof value['is_default'] === 'boolean'
+        ? value['is_default']
+        : false;
+  const lastCommit =
+    typeof value['lastCommit'] === 'string'
+      ? value['lastCommit']
+      : typeof value['last_commit'] === 'string'
+        ? value['last_commit']
+        : undefined;
+
+  return {
+    name,
+    isDefault,
+    ...(lastCommit !== undefined ? { lastCommit } : {}),
+  };
+}
+
+/**
+ * Normalizes `GET /api/v1/repositories/{id}/branches`.
+ *
+ * Unparsable entries are dropped rather than surfaced as `undefined` branch
+ * names, so a partially-malformed payload degrades to the branches that ARE
+ * usable instead of poisoning the selector with blank options.
+ */
+function normalizeRepositoryBranchesResponse(
+  value: unknown,
+  requestedRepositoryId: string,
+): RepositoryBranchesResponse {
+  const raw = isRecord(value) ? value : {};
+  const rawBranches = Array.isArray(value)
+    ? value
+    : Array.isArray(raw['branches'])
+      ? raw['branches']
+      : [];
+  const repositoryId =
+    typeof raw['repositoryId'] === 'string'
+      ? raw['repositoryId']
+      : typeof raw['repository_id'] === 'string'
+        ? raw['repository_id']
+        : requestedRepositoryId;
+
+  return {
+    repositoryId,
+    branches: rawBranches
+      .map(normalizeBranchInfo)
+      .filter((branch): branch is BranchInfo => branch !== null),
   };
 }
 
@@ -1501,21 +1666,74 @@ export class ApiClient {
   }
 
   /**
-   * Lists repositories with optional pagination.
+   * Lists the repositories the service has indexed.
    *
-   * @param params - Optional pagination parameters
+   * Hits `GET /api/v1/repos`, which is the route the server actually mounts
+   * (`crates/ah-rest-server/src/server.rs`, `handlers::projects::list_repositories`)
+   * and the one `specs/Public/REST-Service/API.md` documents:
+   *
+   * > `GET /api/v1/repos?tenantId=<id>&projectId=<id>` → Returns repositories
+   * > the service has indexed (from historical tasks or explicit imports).
+   *
+   * This previously requested `/repositories`, which no server route serves, so
+   * every call 404'd.
+   *
+   * `tenantId`/`projectId` mirror {@link listSessions} and {@link listDrafts}:
+   * they are sent as `org_id`/`project_id`, the spellings the server's scope
+   * plumbing understands. Omitting them reads the default tenant, which is how
+   * a scoped page silently gets another scope's repositories.
+   *
+   * @param params - Optional scope and pagination parameters
    * @returns Paginated list of repositories
    */
   async listRepositories(params?: {
+    tenantId?: string;
+    projectId?: string;
     page?: number;
     perPage?: number;
   }): Promise<RepositoriesListResponse> {
     const searchParams = new URLSearchParams();
+    if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+    if (params?.projectId) searchParams.set('project_id', params.projectId);
     if (params?.page) searchParams.set('page', params.page.toString());
     if (params?.perPage) searchParams.set('perPage', params.perPage.toString());
 
     const query = searchParams.toString();
-    return this.request(`/repositories${query ? `?${query}` : ''}`);
+    const response = await this.request<unknown>(`/repos${query ? `?${query}` : ''}`);
+    return normalizeRepositoriesListResponse(response);
+  }
+
+  /**
+   * Lists the branches of an indexed repository.
+   *
+   * `GET /api/v1/repositories/{id}/branches`
+   * (`specs/Public/REST-Service/API.md` §"Repository Branches"). The server
+   * resolves them from the actual VCS repository
+   * (`RepositoryService::get_repository_branches` → `VcsRepo::list_branches_with_info`),
+   * which is what makes the WebUI's "Live autocomplete from git repository"
+   * (`specs/Public/WebUI-PRD.md` §"Branch Selector Details") live rather than
+   * synthetic.
+   *
+   * @param repositoryId - The repository `id` from {@link listRepositories}
+   * @param params - Optional tenant/project scope, threaded as `org_id`/`project_id`
+   * @returns The repository's branches, with the default branch flagged
+   */
+  async listRepositoryBranches(
+    repositoryId: string,
+    params?: {
+      tenantId?: string;
+      projectId?: string;
+    },
+  ): Promise<RepositoryBranchesResponse> {
+    const searchParams = new URLSearchParams();
+    if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+    if (params?.projectId) searchParams.set('project_id', params.projectId);
+
+    const query = searchParams.toString();
+    const response = await this.request<unknown>(
+      `/repositories/${encodeURIComponent(repositoryId)}/branches${query ? `?${query}` : ''}`,
+    );
+    return normalizeRepositoryBranchesResponse(response, repositoryId);
   }
 
   /**
@@ -1525,7 +1743,8 @@ export class ApiClient {
    * @returns Repository details
    */
   async getRepository(id: string): Promise<RepositoryItem> {
-    return this.request(`/repositories/${id}`);
+    const response = await this.request<unknown>(`/repositories/${encodeURIComponent(id)}`);
+    return normalizeRepositoryItem(response);
   }
 
   // ===========================================================================

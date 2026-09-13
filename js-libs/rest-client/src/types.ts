@@ -1816,23 +1816,49 @@ export interface RuntimeType {
 }
 
 /**
- * Repository metadata.
+ * Repository metadata as served by `GET /api/v1/repos`.
+ *
+ * Mirrors the Rust contract type `ah_rest_api_contract::Repository`
+ * (`crates/ah-rest-api-contract/src/types.rs`), which is what the server
+ * actually serializes: `id`, `displayName`, `scmProvider`, `remoteUrl`,
+ * `defaultBranch`, `lastUsedAt`. `specs/Public/REST-Service/API.md` documents
+ * the same field set ("Each item includes `id`, `displayName`, `scmProvider`,
+ * `remoteUrl`, `defaultBranch`, and `lastUsedAt`").
+ *
+ * `name` / `branch` / `url` are legacy aliases this client has always exposed.
+ * They are not sent by the server; {@link normalizeRepositoryItem} derives them
+ * so existing consumers keep working, which is why they stay required here.
  */
 export interface RepositoryItem {
-  /** Repository identifier */
+  /** Repository identifier — the key `GET /repositories/{id}/branches` takes. */
   id: string;
-  /** Repository name */
+  /** Human-readable repository name (derived from `displayName`). */
   name: string;
-  /** Default branch */
+  /** Default branch (alias of `defaultBranch`). */
   branch: string;
-  /** Latest commit SHA */
-  lastCommit: string;
-  /** Repository URL */
+  /** Repository URL (alias of `remoteUrl`). */
   url?: string;
+  /** Latest commit SHA. Not part of `GET /repos`; present only if a server sends it. */
+  lastCommit?: string;
+  /** Server-side display name. */
+  displayName: string;
+  /** SCM provider identifier (e.g. `github`, `local`). */
+  scmProvider: string;
+  /** Canonical remote URL. */
+  remoteUrl: string;
+  /** Default branch as named by the server contract. */
+  defaultBranch: string;
+  /** ISO-8601 timestamp of the last task that used this repository, if known. */
+  lastUsedAt?: string;
 }
 
 /**
  * Paginated list of repositories.
+ *
+ * `GET /api/v1/repos` returns a BARE JSON array (`Vec<Repository>`), not an
+ * envelope. {@link RestClient.listRepositories} normalizes both shapes into
+ * this one so callers do not have to care; `pagination` is synthesized from
+ * the item count when the server sends no envelope.
  */
 export interface RepositoriesListResponse {
   /** Array of repositories */
@@ -1844,6 +1870,34 @@ export interface RepositoriesListResponse {
     total: number;
     totalPages: number;
   };
+}
+
+/**
+ * A single branch as served by `GET /api/v1/repositories/{id}/branches`.
+ *
+ * Mirrors `ah_rest_api_contract::BranchInfo`, which serializes `name`,
+ * `isDefault` and `lastCommit`. The example in
+ * `specs/Public/REST-Service/API.md` §"Repository Branches" shows the
+ * snake_case spellings (`is_default` / `last_commit`); the implementation is
+ * camelCase, so {@link normalizeBranchInfo} accepts either.
+ */
+export interface BranchInfo {
+  /** Branch name, e.g. `main` or `feature/auth`. */
+  name: string;
+  /** Whether this is the repository's default branch. */
+  isDefault: boolean;
+  /** Tip commit hash, when the server could resolve one. */
+  lastCommit?: string;
+}
+
+/**
+ * Response of `GET /api/v1/repositories/{id}/branches`.
+ */
+export interface RepositoryBranchesResponse {
+  /** The repository the branches belong to. */
+  repositoryId: string;
+  /** The repository's branches. */
+  branches: BranchInfo[];
 }
 
 // =============================================================================

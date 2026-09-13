@@ -49,6 +49,40 @@ from typing import Any, BinaryIO
 BENCH_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH_DIR))
 
+
+def _force_utf8_streams() -> None:
+    """Make stdout/stderr UTF-8 so non-ASCII output cannot abort a bench run.
+
+    On Windows, Python picks the console/ANSI code page (cp1252 here) when its
+    output is redirected, and this harness prints U+2713 / U+2717 in the
+    provider-availability table. That made `just bench-providers` die with
+
+        UnicodeEncodeError: 'charmap' codec can't encode character '✓'
+
+    *after* the work had succeeded -- the crash was in `print`, not in any
+    check. A benchmark harness must not fail because of the code page its
+    output happens to be piped through, so the streams are reconfigured up
+    front rather than the characters removed: the table is easier to read with
+    them, and every other platform already handled them.
+
+    `errors="replace"` is deliberate belt-and-braces: if a stream cannot be
+    reconfigured at all (an exotic wrapper without `reconfigure`), we would
+    rather print a replacement glyph than lose a completed run's report.
+    """
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            # A detached or already-closed stream is not worth failing over.
+            pass
+
+
+_force_utf8_streams()
+
 from analyze import (  # noqa: E402
     extract_phases_from_log,
     extract_prepopulate_ms,

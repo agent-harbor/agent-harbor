@@ -3,7 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { onMount, onCleanup, createEffect, createSignal, createUniqueId, For } from 'solid-js';
+import {
+  onMount,
+  onCleanup,
+  createEffect,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  For,
+} from 'solid-js';
 import TomSelect from 'tom-select';
 
 type TomSelectProps<T = string> = {
@@ -59,8 +67,24 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
       placeholder: props.placeholder || 'Select...',
       searchField: props.getSearchTokens ? ['text', 'searchTokens'] : ['text'],
       maxOptions: 100,
-      score: (search: { query: string }) => {
-        const query = normalize(search?.query ?? '');
+      // TOM Select 2 hands the custom scorer the RAW QUERY STRING:
+      // `search(query)` calls `settings.score.call(self, query)`, and its own
+      // typings declare `score?: (query: string) => () => any`.
+      //
+      // This used to be typed (and read) as `{ query: string }`, so
+      // `search.query` was always `undefined`, `query` normalized to `''`, and
+      // the scorer returned the constant `() => 1` for every option. Sifter
+      // keeps every option whose score is > 0, so NOTHING was ever filtered:
+      // the dropdown showed the full list no matter what the user typed, and
+      // the PRD's "Dropdown with fuzzy search using TOM Select"
+      // (`specs/Public/WebUI-PRD.md`, both the Repository and Branch selector
+      // sections) did not actually work.
+      //
+      // A defensive object form is still accepted so a future TOM Select that
+      // passes a prepared search object keeps working.
+      score: (search: string | { query?: string }) => {
+        const rawQuery = typeof search === 'string' ? search : (search?.query ?? '');
+        const query = normalize(rawQuery);
         if (!query.length) {
           return () => 1;
         }
@@ -115,20 +139,59 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
     setDropdownReady(true);
   });
 
+  /**
+   * The option set, projected into the exact records TomSelect is fed.
+   *
+   * Derived through a `createMemo` on purpose. `props.items` is normally read
+   * out of a parent memo that recomputes whenever ANY of its inputs change —
+   * `DraftCardVM`, for instance, rebuilds every one of its view props when a
+   * single draft field moves, so a keystroke in the prompt textarea or an
+   * unrelated save-status transition re-published an identical option list.
+   * Solid's default `===` comparison on the serialized projection below stops
+   * those no-op republications from reaching the effect.
+   *
+   * That matters because rebuilding the option table is destructive: it drops
+   * and re-adds every option, which rebuilds the dropdown DOM and discards the
+   * user's in-progress filter. Doing that on unrelated state changes made a
+   * dropdown close (or lose its typed query) while the user was still using it.
+   */
+  const optionRecords = createMemo(
+    () =>
+      props.items.map(item => {
+        const displayText = props.getDisplayText(item);
+        const tokens = props.getSearchTokens ? props.getSearchTokens(item) : [];
+        return {
+          value: props.getKey(item),
+          text: displayText,
+          normalizedText: normalize(displayText),
+          searchTokens: tokens.map(token => token.toLowerCase()).join(' '),
+        };
+      }),
+    undefined,
+    {
+      // Compare by content, not identity: a fresh array carrying the same
+      // options must not count as a change.
+      equals: (previous, next) =>
+        previous.length === next.length &&
+        previous.every((option, index) => {
+          const candidate = next[index];
+          return (
+            candidate !== undefined &&
+            option.value === candidate.value &&
+            option.text === candidate.text &&
+            option.searchTokens === candidate.searchTokens
+          );
+        }),
+    },
+  );
+
   createEffect(() => {
+    const records = optionRecords();
     if (tomSelectInstance && typeof window !== 'undefined') {
       tomSelectInstance!.clearOptions();
 
-      props.items.forEach(item => {
-        const displayText = props.getDisplayText(item);
-        const normalizedText = normalize(displayText);
-        const tokens = props.getSearchTokens ? props.getSearchTokens(item) : [];
-        tomSelectInstance!.addOption({
-          value: props.getKey(item),
-          text: displayText,
-          normalizedText,
-          searchTokens: tokens.map(token => token.toLowerCase()).join(' '),
-        });
+      records.forEach(record => {
+        tomSelectInstance!.addOption(record);
       });
 
       tomSelectInstance!.refreshOptions(false);

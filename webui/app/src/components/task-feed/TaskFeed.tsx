@@ -5,6 +5,7 @@
 
 import { Show, createEffect, onCleanup, onMount } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
+import type { RepositoryCatalog } from '../../state/repository-catalog';
 
 import { useFocus } from '../../contexts/FocusContext';
 import { useSession } from '../../contexts/SessionContext';
@@ -24,6 +25,12 @@ type TaskFeedProps = {
   initialTasks?: TasksResponse;
   initialDrafts?: DraftTask[];
   availableModels?: string[];
+  /**
+   * Repository / branch catalog for the draft cards' selectors. Supplied by the
+   * dashboard route alongside `availableModels`; see
+   * `state/repository-catalog.ts`.
+   */
+  repositoryCatalog?: RepositoryCatalog;
 };
 
 function initialSessionsKey(data: SessionsResponse | undefined): string | undefined {
@@ -201,7 +208,10 @@ export const TaskFeed = (props: TaskFeedProps) => {
         }}
       >
         <div class="p-4">
-          <TaskFeedDraftsSection availableModels={props.availableModels ?? []} />
+          <TaskFeedDraftsSection
+            availableModels={props.availableModels ?? []}
+            {...(props.repositoryCatalog ? { repositoryCatalog: props.repositoryCatalog } : {})}
+          />
 
           <Show
             when={(props.initialTasks?.tasks.length ?? 0) > 0}

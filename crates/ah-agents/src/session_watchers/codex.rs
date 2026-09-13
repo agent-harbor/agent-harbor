@@ -205,10 +205,14 @@ impl CodexSessionWatcher {
             }
             // These records describe model/runtime state rather than a
             // semantic conversation turn. In particular, Codex 0.143 added
-            // `world_state`; attempting to deserialize it as an older rollout
-            // item both logs a false parse error and invites downstream readers
-            // to invent their own classification.
-            Some("turn_context" | "event_msg" | "compacted" | "world_state") => {
+            // `world_state`, while Codex 0.153.3 persists response, turn, and
+            // thread token counters as `token_usage_record`; attempting to
+            // deserialize either as an older rollout item both logs a false
+            // parse error and invites downstream readers to invent their own
+            // classification.
+            Some(
+                "turn_context" | "event_msg" | "compacted" | "world_state" | "token_usage_record",
+            ) => {
                 return Ok(Vec::new());
             }
             _ => {}
@@ -1052,6 +1056,79 @@ mod tests {
             let events = watcher.parse_entry(0, &json).expect("Should parse");
             assert!(events.is_empty(), "{record_type} should not emit evidence");
         }
+    }
+
+    /// Codex 0.153.3 writes token accounting after model responses. It must not
+    /// interrupt projection of the following semantic record, while unclassified
+    /// top-level records must continue to fail closed.
+    #[test]
+    fn test_token_usage_record_is_nonsemantic_without_weakening_unknown_types() -> Result<()> {
+        const START_OFFSET: u64 = 317;
+        const TOKEN_USAGE: &str = r#"{"timestamp":"2026-09-10T07:56:27.528Z","ordinal":12,"type":"token_usage_record","payload":{"thread_id":"01a08a51-432f-7aa2-8637-5e807d49c21d","turn_id":"01a08a51-593e-7c10-ad30-be3a31cb840b","session_id":"01a08a51-432f-7aa2-8637-5e807d49c21d","root_turn_id":"01a08a51-593e-7c10-ad30-be3a31cb840b","response_id":"resp_0e82489334da7e69016aa262a7469887d2988e1609278126b1","usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554},"turn_token_usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554},"thread_token_usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554}}}"#;
+        const SEMANTIC: &str = r#"{"timestamp":"2026-09-10T07:56:35.176Z","ordinal":21,"type":"response_item","payload":{"type":"message","id":"msg_0e82489334da7e69016aa262b240a487d28852d34a09c17c77","role":"assistant","content":[{"type":"output_text","text":"I’ll run a harmless command that prints the current directory and system information."}],"phase":"commentary","internal_chat_message_metadata_passthrough":{"turn_id":"01a08a51-7f47-7632-bf5f-8feca1809f76","create_time":1789026992.756362,"content_item_kinds":["unknown"]}}}"#;
+        const UNKNOWN: &str = r#"{"timestamp":"2026-09-10T07:56:35.177Z","ordinal":22,"type":"arbitrary_runtime_record","payload":{"opaque":true}}"#;
+
+        let log = PersistentTestLog::new("token-usage-record-classification")?;
+        let semantic_offset = START_OFFSET + TOKEN_USAGE.len() as u64 + 2;
+        let unknown_offset = semantic_offset + SEMANTIC.len() as u64 + 1;
+        let stream = format!("{TOKEN_USAGE}\r\n{SEMANTIC}\n{UNKNOWN}\r\n");
+        let physical_end = START_OFFSET + stream.len() as u64;
+        let mut parser = CodexSessionEventParser::new(START_OFFSET);
+        let projected = parser.parse_new_content(stream.as_bytes());
+        log.note(format!(
+            "start_offset={START_OFFSET}\nsemantic_offset={semantic_offset}\n\
+             unknown_offset={unknown_offset}\nphysical_end={physical_end}\n\
+             token_usage={TOKEN_USAGE}\nsemantic={SEMANTIC}\nunknown={UNKNOWN}\n\
+             projected={projected:#?}"
+        ))?;
+
+        anyhow::ensure!(
+            projected.len() == 3,
+            "expected one projection result per framed record; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(&projected[0], Ok(events) if events.is_empty()),
+            "token_usage_record did not project to an empty successful batch; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                &projected[1],
+                Ok(events) if matches!(
+                    events.as_slice(),
+                    [SessionFileEvent {
+                        entry_type: SessionEntryType::AgentMessage { content, is_thinking: false },
+                        file_offset,
+                        raw_json: Some(raw_json),
+                        ..
+                    }] if content
+                        == "I’ll run a harmless command that prints the current directory and system information."
+                        && *file_offset == semantic_offset
+                        && raw_json == SEMANTIC
+                )
+            ),
+            "semantic record after token usage was not projected exactly; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            matches!(
+                &projected[2],
+                Err(SessionWatcherError::JsonParse { offset, message })
+                    if *offset == unknown_offset
+                        && message.contains("arbitrary_runtime_record")
+            ),
+            "arbitrary unknown type did not fail closed at its exact offset; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            parser.offset() == physical_end && !parser.has_partial_record(),
+            "framing state did not consume the complete CRLF/LF stream; {}",
+            log.hint()
+        );
+
+        log.note("result=ok")?;
+        Ok(())
     }
 
     #[test]

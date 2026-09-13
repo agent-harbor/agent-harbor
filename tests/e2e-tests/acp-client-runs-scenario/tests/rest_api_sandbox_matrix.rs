@@ -206,6 +206,19 @@ use tracing::{debug, info, warn};
 // Test Infrastructure
 // =============================================================================
 
+// The configuration matrix is sequential because AgentFS and native snapshot
+// providers share host resources. At most four working-copy modes are selected:
+// the two baseline modes, AgentFS overlay, and one native provider (ZFS wins
+// when both ZFS and Btrfs are available). Each mode has unsandboxed and
+// sandboxed cells, for a maximum of eight.
+const REST_CONFIGURATION_MATRIX_MAX_CELLS: usize = 8;
+const REST_CONFIGURATION_MATRIX_CELL_TIMEOUT: Duration = Duration::from_secs(60);
+// Harness setup, runtime cleanup, filesystem verification, and fixture removal
+// sit outside event collection's per-cell timeout. Retain the established two
+// nextest periods of aggregate headroom while keeping the matrix bounded.
+const REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM: Duration = Duration::from_secs(120);
+const REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Initialize tracing for test output.
 fn init_tracing() {
     // Disable OpenCode's default auth plugin downloads (bun add) which take ~20s
@@ -1498,6 +1511,38 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         }
     }
 
+    let derived_profile_timeout = REST_CONFIGURATION_MATRIX_CELL_TIMEOUT
+        .checked_mul(REST_CONFIGURATION_MATRIX_MAX_CELLS as u32)
+        .and_then(|timeout| timeout.checked_add(REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM))
+        .context("derive REST configuration matrix profile timeout")?;
+    anyhow::ensure!(
+        derived_profile_timeout == REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT,
+        "REST configuration matrix timeout contract drifted: {REST_CONFIGURATION_MATRIX_MAX_CELLS} \
+         cells * {REST_CONFIGURATION_MATRIX_CELL_TIMEOUT:?} + \
+         {REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM:?} headroom = {derived_profile_timeout:?}, \
+         profile budget is {REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT:?}"
+    );
+    anyhow::ensure!(
+        configs.len() <= REST_CONFIGURATION_MATRIX_MAX_CELLS,
+        "REST configuration matrix selected {} cells, exceeding the contract-checked maximum of \
+         {REST_CONFIGURATION_MATRIX_MAX_CELLS}",
+        configs.len()
+    );
+    use std::io::Write as _;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&summary_log)
+            .with_context(|| format!("open REST matrix log {}", summary_log.display()))?,
+        "selected_cells={} max_cells={} cell_timeout_secs={} timeout_headroom_secs={} profile_timeout_secs={}",
+        configs.len(),
+        REST_CONFIGURATION_MATRIX_MAX_CELLS,
+        REST_CONFIGURATION_MATRIX_CELL_TIMEOUT.as_secs(),
+        REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM.as_secs(),
+        REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT.as_secs(),
+    )
+    .with_context(|| format!("append REST matrix budget to {}", summary_log.display()))?;
+
     info!(
         "Testing {} configurations across available modes",
         configs.len()
@@ -1565,7 +1610,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         let result = async {
             let mut builder = RestTaskHarnessBuilder::new(scenario_path.clone())
                 .working_dir(workspace.clone())
-                .timeout(Duration::from_secs(60))
+                .timeout(REST_CONFIGURATION_MATRIX_CELL_TIMEOUT)
                 .log_dir(&cell_log_dir)
                 .prompt("Create a file named .fs_test_marker with content 'test'")
                 .working_copy_mode(config.working_copy_mode)
@@ -1667,7 +1712,6 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         }
 
         let latest = results.last().expect("matrix cell must record one result");
-        use std::io::Write as _;
         writeln!(
             std::fs::OpenOptions::new()
                 .append(true)

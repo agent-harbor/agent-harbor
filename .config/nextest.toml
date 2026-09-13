@@ -494,17 +494,27 @@ test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# These REST scenarios create source repositories directly below the shared
-# AgentHarborFS FUSE mount. Keep this narrow override before the broad
-# `sandboxed_matrix` timeout override: nextest applies the first matching
-# resource settings, and concurrent branch cleanup can otherwise invalidate a
-# sibling test's current directory while it initializes Git.
-filter = '''
-package(acp-client-runs-scenario) & (
-  binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)
-  | binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)
-)
-'''
+# The REST configuration matrix can select at most eight sequential cells: two
+# baseline working-copy modes, AgentHarborFS overlay, and one native snapshot provider,
+# each with sandbox disabled and enabled. Each cell has a strict 60s harness
+# timeout. Eight periods cover those 480s of inner bounds; two more periods
+# retain the established 120s aggregate allowance for capability detection,
+# per-cell Git setup, cleanup verification, and provider-backed fixture removal.
+#
+# Keep this exact selector before the broad ACP and REST-matrix overrides:
+# nextest applies the first matching resource settings. It also must keep the
+# shared AgentHarborFS mount serialized even though the timeout differs from the next
+# REST scenario's four-period budget.
+filter = 'package(acp-client-runs-scenario) & binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)'
+test-group = 'agentharborfs-shared-mount'
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# This REST scenario also creates its source repository below the shared
+# AgentHarborFS FUSE mount. Keep its existing four-period bound and serialize it before
+# the broad `sandboxed_matrix` override so concurrent branch cleanup cannot
+# invalidate its current directory while it initializes Git.
+filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)'
 test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
@@ -956,14 +966,15 @@ filter = 'package(agentharborfs) & test(/case_[2345]_/)'
 test-group = 'agentharborfs-shared-mount'
 
 [[profile.single.overrides]]
-# Keep focused selector runs aligned with the default profile even though the
-# single profile currently has one global test thread.
-filter = '''
-package(acp-client-runs-scenario) & (
-  binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)
-  | binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)
-)
-'''
+# Keep the focused configuration matrix aligned with the default profile: one
+# serialized AgentHarborFS slot and the same derived, bounded 8 x 60s + 120s budget.
+filter = 'package(acp-client-runs-scenario) & binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)'
+test-group = 'agentharborfs-shared-mount'
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.single.overrides]]
+# Keep focused overlay-isolation runs serialized on the shared AgentHarborFS mount.
+filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)'
 test-group = 'agentharborfs-shared-mount'
 
 [[profile.single.overrides]]

@@ -5942,7 +5942,7 @@ fn codex_transparent_config() -> AgentTestConfig {
     let mut config = transparent_config(codex_config(), "codex_transparent");
     // Floor matches the full ToolResult sequence the trace pipeline now
     // accepts for codex_all_events.yaml: six base commands, validation spawn,
-    // parent-ready marker, three validation-child tools, wait, cleanup spawn,
+    // three validation-child tools, child notification, wait, cleanup spawn,
     // cleanup arm, and interrupt.
     config.expected_min_snapshots = 15;
     config.shim_trace_validation = Some(ShimTraceValidation::CodexTransparentMainToolResults);
@@ -6829,8 +6829,8 @@ fn validate_shim_trace_log(
             }
 
             // Parent and worker requests can arrive concurrently. Keep exact
-            // tool/id membership, then pin each role's order and the configured
-            // terminal barrier that prevents concurrent parent tool execution.
+            // tool/id membership, then pin each role's order and the explicit
+            // worker notification that wakes the parent's mailbox-wide wait.
             //
             // The NAMES here are the codex build's own declared vocabulary, not
             // "whatever the last run printed". The authority is this repo's
@@ -6873,11 +6873,11 @@ fn validate_shim_trace_log(
                 ("exec", "codex-run-clippy"),
                 ("exec", "codex-check-format"),
                 ("spawn_agent", "codex-task-tests"),
-                ("exec", "codex-parent-ready-after-spawn"),
                 ("wait_agent", "codex-wait-tests"),
                 ("exec", "codex-sub-read-validate"),
                 ("exec", "codex-sub-write-tests"),
                 ("exec", "codex-sub-run-tests"),
+                ("send_message", "codex-sub-notify-parent"),
                 ("spawn_agent", "codex-task-cleanup"),
                 ("exec", "codex-cleanup-arm"),
                 ("interrupt_agent", "codex-interrupt-tests"),
@@ -6890,11 +6890,11 @@ fn validate_shim_trace_log(
                 "codex-run-clippy",
                 "codex-check-format",
                 "codex-task-tests",
-                "codex-parent-ready-after-spawn",
                 "codex-sub-read-validate",
                 "codex-sub-write-tests",
                 "codex-sub-run-tests",
                 "codex-wait-tests",
+                "codex-sub-notify-parent",
                 "codex-task-cleanup",
                 "codex-cleanup-arm",
                 "codex-interrupt-tests",
@@ -6907,7 +6907,6 @@ fn validate_shim_trace_log(
                 "codex-run-clippy",
                 "codex-check-format",
                 "codex-task-tests",
-                "codex-parent-ready-after-spawn",
                 "codex-wait-tests",
                 "codex-task-cleanup",
                 "codex-interrupt-tests",
@@ -6916,6 +6915,7 @@ fn validate_shim_trace_log(
                 "codex-sub-read-validate",
                 "codex-sub-write-tests",
                 "codex-sub-run-tests",
+                "codex-sub-notify-parent",
             ];
             const CLEANUP_EVENT_IDS: &[&str] = &["codex-cleanup-arm"];
             let expected_event_set =
@@ -6983,18 +6983,20 @@ fn validate_shim_trace_log(
             let spawn_accepted_line = *accepted_line_by_id
                 .get("codex-task-tests")
                 .context("Codex trace has no accepted codex-task-tests result")?;
-            let parent_ready_expected_line = *expected_line_by_id
-                .get("codex-parent-ready-after-spawn")
-                .context("Codex trace has no parent-ready expected event")?;
-            let parent_ready_accepted_line = *accepted_line_by_id
-                .get("codex-parent-ready-after-spawn")
-                .context("Codex trace has no accepted parent-ready result")?;
             let wait_expected_line = *expected_line_by_id
                 .get("codex-wait-tests")
                 .context("Codex trace has no wait_agent expected event")?;
             let worker_final_accepted_line = *accepted_line_by_id
                 .get("codex-sub-run-tests")
                 .context("Codex trace has no accepted worker final-test result")?;
+            let worker_notify_expected_line =
+                *expected_line_by_id
+                    .get("codex-sub-notify-parent")
+                    .context("Codex trace has no worker send_message expected event")?;
+            let worker_notify_accepted_line =
+                *accepted_line_by_id
+                    .get("codex-sub-notify-parent")
+                    .context("Codex trace has no accepted worker send_message result")?;
             let wait_accepted_line = *accepted_line_by_id
                 .get("codex-wait-tests")
                 .context("Codex trace has no accepted wait_agent result")?;
@@ -7017,23 +7019,21 @@ fn validate_shim_trace_log(
                 .get("codex-interrupt-tests")
                 .context("Codex trace has no accepted interrupt_agent result")?;
             anyhow::ensure!(
-                worker_final_accepted_line < spawn_accepted_line
-                    && spawn_accepted_line < parent_ready_expected_line,
-                "parent checkpoint was announced before the worker terminal barrier released the spawn result\n{}",
+                spawn_accepted_line < wait_expected_line,
+                "wait_agent was announced before the parent consumed spawn_agent\n{}",
                 diagnostic()
             );
             anyhow::ensure!(
-                parent_ready_accepted_line < wait_expected_line,
-                "wait_agent was announced before the terminal-gated parent checkpoint was consumed\n{}",
+                worker_final_accepted_line < worker_notify_expected_line
+                    && worker_notify_expected_line < wait_accepted_line
+                    && worker_notify_expected_line < worker_notify_accepted_line,
+                "wait_agent completed before the worker finished its tests and notified the parent\n{}",
                 diagnostic()
             );
             anyhow::ensure!(
-                worker_final_accepted_line < wait_accepted_line,
-                "wait_agent completed before the worker's final command\n{}",
-                diagnostic()
-            );
-            anyhow::ensure!(
-                cleanup_spawn_expected_line < cleanup_spawn_accepted_line
+                wait_accepted_line < cleanup_spawn_expected_line
+                    && worker_notify_accepted_line < cleanup_spawn_expected_line
+                    && cleanup_spawn_expected_line < cleanup_spawn_accepted_line
                     && cleanup_spawn_expected_line < cleanup_arm_expected_line
                     && cleanup_arm_expected_line < cleanup_arm_accepted_line
                     && cleanup_arm_accepted_line < cleanup_spawn_accepted_line
@@ -7428,17 +7428,17 @@ fn validates_codex_transparent_main_session_trace_boundary() {
 [expected #011] EXPECTED tool=exec id=codex-check-format may_modify_fs=true pending=1
 [expected #012] TOOL_RESULT tool=exec id=codex-check-format ACCEPTED(pending_remaining=0)
 [expected #013] EXPECTED tool=spawn_agent id=codex-task-tests may_modify_fs=true pending=1
-[expected #014] EXPECTED tool=exec id=codex-sub-read-validate may_modify_fs=true pending=2
-[expected #015] TOOL_RESULT tool=exec id=codex-sub-read-validate ACCEPTED(pending_remaining=1)
-[expected #016] EXPECTED tool=exec id=codex-sub-write-tests may_modify_fs=true pending=2
-[expected #017] TOOL_RESULT tool=exec id=codex-sub-write-tests ACCEPTED(pending_remaining=1)
-[expected #018] EXPECTED tool=exec id=codex-sub-run-tests may_modify_fs=true pending=2
-[expected #019] TOOL_RESULT tool=exec id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
-[expected #020] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=0)
-[expected #021] EXPECTED tool=exec id=codex-parent-ready-after-spawn may_modify_fs=true pending=1
-[expected #022] TOOL_RESULT tool=exec id=codex-parent-ready-after-spawn ACCEPTED(pending_remaining=0)
-[expected #023] EXPECTED tool=wait_agent id=codex-wait-tests may_modify_fs=true pending=1
-[expected #024] TOOL_RESULT tool=wait_agent id=codex-wait-tests ACCEPTED(pending_remaining=0)
+[expected #014] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=0)
+[expected #015] EXPECTED tool=wait_agent id=codex-wait-tests may_modify_fs=true pending=1
+[expected #016] EXPECTED tool=exec id=codex-sub-read-validate may_modify_fs=true pending=2
+[expected #017] TOOL_RESULT tool=exec id=codex-sub-read-validate ACCEPTED(pending_remaining=1)
+[expected #018] EXPECTED tool=exec id=codex-sub-write-tests may_modify_fs=true pending=2
+[expected #019] TOOL_RESULT tool=exec id=codex-sub-write-tests ACCEPTED(pending_remaining=1)
+[expected #020] EXPECTED tool=exec id=codex-sub-run-tests may_modify_fs=true pending=2
+[expected #021] TOOL_RESULT tool=exec id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
+[expected #022] EXPECTED tool=send_message id=codex-sub-notify-parent may_modify_fs=true pending=2
+[expected #023] TOOL_RESULT tool=wait_agent id=codex-wait-tests ACCEPTED(pending_remaining=1)
+[expected #024] TOOL_RESULT tool=send_message id=codex-sub-notify-parent ACCEPTED(pending_remaining=0)
 [expected #025] EXPECTED tool=spawn_agent id=codex-task-cleanup may_modify_fs=true pending=1
 [expected #026] EXPECTED tool=exec id=codex-cleanup-arm may_modify_fs=true pending=2
 [expected #027] TOOL_RESULT tool=exec id=codex-cleanup-arm ACCEPTED(pending_remaining=1)
