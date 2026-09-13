@@ -44,7 +44,32 @@ pub struct FsLimits {
 impl Default for FsLimits {
     fn default() -> Self {
         Self {
-            max_open_handles: 10000,
+            // 65536, as specified by the `FsLimits` construction in
+            // `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` §"Usage
+            // Sketch (Rust)". The code previously defaulted to 10000, which
+            // disagreed with the spec and had no documented derivation.
+            //
+            // The spec value is also the operationally correct one. This
+            // limit is a *backstop* against unbounded growth of the handle
+            // table, not a workload budget: the thing that actually bounds
+            // the table in a long-lived daemon is per-process handle reaping
+            // (see `Handle::owner` in `vfs.rs`, which exists precisely
+            // because the kernel reaps a dying process's HANDLEs without the
+            // interpose shim's `NtClose` hook ever running). Before reaping
+            // existed, `bench-nim`'s `koch boot` — which spawns thousands of
+            // short-lived gcc/cc1/as/ld processes — walked the table into the
+            // 10000 cap partway through the run and every subsequent
+            // `opendir` failed with `TooManyOpenFiles`. A cap that a real
+            // build workload can reach is a cap set too low: crossing it is
+            // indistinguishable, from the caller's side, from a genuine
+            // resource exhaustion, so it must sit well above any legitimate
+            // concurrent-handle count. 65536 is one handle table's natural
+            // granularity (a 16-bit index space) and leaves that headroom
+            // while still bounding a runaway leak to a bounded table.
+            //
+            // `insert_handle` enforces it atomically under the handle-table
+            // mutex (`vfs.rs`), returning `FsError::TooManyOpenFiles`.
+            max_open_handles: 65536,
             max_branches: 1000,
             max_snapshots: 10000,
         }

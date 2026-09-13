@@ -1608,6 +1608,131 @@ fn max_open_handles_is_an_atomic_filesystem_wide_limit() {
     assert_eq!(core.stats().open_handles, 0);
 }
 
+/// `FsLimits::default()` must agree with the `FsLimits` construction written
+/// down in `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` §"Usage Sketch
+/// (Rust)".
+///
+/// # Why this is a test and not a comment
+///
+/// The limit was a silent spec/code disagreement: the spec sketch said
+/// `max_open_handles: 65536` while `FsLimits::default()` said `10000`. Nothing
+/// detected it, because neither side is executable from the other's point of
+/// view — the spec is prose and the default is a literal. A reader who trusted
+/// the spec would size a workload against a cap 6.5x larger than the one the
+/// daemon actually enforced, and the failure mode when the real cap is crossed
+/// (`FsError::TooManyOpenFiles`) is indistinguishable from genuine resource
+/// exhaustion, so the disagreement surfaces as a mystery I/O error rather than
+/// as a configuration mistake. (That is exactly how it surfaced: see the
+/// `Handle::owner` comment in `vfs.rs` for the `bench-nim` incident.)
+///
+/// This test makes the two sides check each other. It parses the value out of
+/// the spec rather than hardcoding it, so changing the spec without changing
+/// the code — or vice versa — is a build failure in whichever direction the
+/// drift happens.
+#[test]
+fn default_fs_limits_agree_with_the_core_spec() {
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FailureLog(PathBuf);
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join(format!(
+        "agentharborfs-core-spec-fs-limits-{}-{}.log",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    let mut log = std::fs::File::create(&log_path).unwrap();
+    let _failure_log = FailureLog(log_path.clone());
+
+    let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../specs/Public/AgentHarborFS/AgentHarborFS-Core.md");
+    let spec = std::fs::read_to_string(&spec_path).unwrap_or_else(|err| {
+        panic!(
+            "cannot read the AgentHarborFS core spec at {}: {err}. This test pins \
+             the code's default limits to the spec's documented limits; if the \
+             spec moved, update the path here rather than deleting the check.",
+            spec_path.display()
+        )
+    });
+
+    /// Pull `<field>: <integer>` out of the spec's `FsLimits { ... }` sketch.
+    ///
+    /// The sketch is a single-line Rust expression inside a fenced code block,
+    /// so a line scan keyed on the field name is sufficient and avoids
+    /// dragging a Markdown parser into the core crate's test deps.
+    ///
+    /// Note the `continue` rather than an early return: the spec contains
+    /// TWO lines matching `FsLimits {` — the type declaration
+    /// (`pub struct FsLimits {`, which has no values) as well as the usage
+    /// sketch. Bailing out on the first line that lacks the field would make
+    /// this function always return `None`.
+    fn spec_limit(spec: &str, field: &str) -> Option<u32> {
+        let needle = format!("{field}:");
+        for line in spec.lines() {
+            if !line.contains("FsLimits {") {
+                continue;
+            }
+            let Some(at) = line.find(&needle) else {
+                continue;
+            };
+            let after = &line[at + needle.len()..];
+            let digits: String =
+                after.trim_start().chars().take_while(char::is_ascii_digit).collect();
+            if !digits.is_empty() {
+                return digits.parse().ok();
+            }
+        }
+        None
+    }
+
+    let documented = spec_limit(&spec, "max_open_handles").unwrap_or_else(|| {
+        panic!(
+            "the AgentHarborFS core spec at {} no longer contains an \
+             `FsLimits {{ ... max_open_handles: <n> ... }}` construction. That \
+             sketch is the only written statement of the intended handle-table \
+             ceiling; restore it (or move this assertion to wherever the limit \
+             is now specified) instead of dropping the spec/code cross-check.",
+            spec_path.display()
+        )
+    });
+    let implemented = FsLimits::default().max_open_handles;
+    writeln!(
+        log,
+        "spec={} (from {})\ncode=FsLimits::default().max_open_handles={}",
+        documented,
+        spec_path.display(),
+        implemented
+    )
+    .unwrap();
+
+    assert_eq!(
+        implemented,
+        documented,
+        "`FsLimits::default().max_open_handles` is {implemented} but \
+         {spec} documents {documented}. These must not drift: the default is \
+         the cap `FsCore::insert_handle` enforces, and a cap lower than the \
+         documented one turns a legitimate concurrent-handle count into a \
+         spurious `TooManyOpenFiles`. Change both sides together, and record \
+         the reason in `FsLimits::default`.",
+        spec = spec_path.display()
+    );
+}
+
 /// Storage capacity and I/O failures must be returned to callers instead of
 /// panicking in lazy stream allocation or copy-on-write preparation.
 #[test]
