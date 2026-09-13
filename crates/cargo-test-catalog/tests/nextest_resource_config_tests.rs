@@ -1272,13 +1272,13 @@ fn e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout()
     );
     assert_eq!(
         nextest_slow_timeout_budget(layer4_timeout),
-        Some((60, 300)),
-        "the measured production evaluation needs five minutes, not an unbounded or image-build-sized window; {context}"
+        Some((600, 1_800)),
+        "the measured production evaluation must retain its 600-second period and bounded 30-minute termination threshold; {context}"
     );
     assert_eq!(
         layer4_timeout.get("grace-period").and_then(toml::Value::as_str),
-        Some("10s"),
-        "the Layer-4 timeout must retain a bounded termination grace period; {context}"
+        Some("30s"),
+        "the Layer-4 timeout must retain its bounded 30-second termination grace period; {context}"
     );
 
     assert_eq!(
