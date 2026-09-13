@@ -99,6 +99,22 @@ pub enum TerminalEmulator {
     Default,
 )]
 #[serde(rename_all = "kebab-case")]
+// Every AgentHarborFS variant pins its clap `name` and serde `rename`
+// explicitly instead of inheriting the derived kebab-case form.
+//
+// clap's `ValueEnum` and serde's `rename_all` both kebab-case the *Rust
+// identifier*, so `AgentHarborFsFuse` derives `agent-harbor-fs-fuse`.  Nothing
+// else in the tree spells it that way: `as_config_str()` below returns
+// `agentharborfs-fuse`, the doc comments document `agentharborfs-fuse` /
+// `agentharborfs-winfsp`, and `bench/ah_bench.py` passes `agentharborfs-fuse`.
+// When the variants were renamed from `AgentFs*`, the derived spellings changed
+// with them and every AgentHarborFS bench cell began failing in ~22ms with
+// `error: invalid value 'agentharborfs-fuse' for '--fs-snapshots'` — the CLI
+// had stopped accepting the only spelling the rest of the tree uses.
+//
+// The pre-rename `agentfs-*` spellings are kept as aliases so existing configs
+// and scripts keep working.  `fs_snapshots_accepts_documented_spellings` pins
+// all of this.
 pub enum FsSnapshotsType {
     /// Auto-detect the best available snapshot provider
     #[default]
@@ -110,6 +126,8 @@ pub enum FsSnapshotsType {
     /// AgentHarborFS overlay filesystem (auto-selects best mode for
     /// platform: FSKit on macOS 15.4+, WinFSP on Windows, FUSE on
     /// Linux).
+    #[value(name = "agentharborfs", alias = "agentfs")]
+    #[serde(rename = "agentharborfs", alias = "agentfs")]
     AgentHarborFs,
     /// AgentHarborFS using the kernel-mount overlay backend: libfuse on
     /// Linux, macFUSE on macOS, **WinFSP on Windows**.  The
@@ -123,14 +141,28 @@ pub enum FsSnapshotsType {
     /// `--fs-snapshots agentharborfs-winfsp` was rejected with "invalid
     /// value" despite being the documented Windows spelling (and the
     /// name of the `sandbox-agentharborfs-winfsp` bench-nim cells).
-    #[value(alias = "agentharborfs-winfsp")]
+    #[value(
+        name = "agentharborfs-fuse",
+        alias = "agentharborfs-winfsp",
+        alias = "agentfs-fuse",
+        alias = "agentfs-winfsp"
+    )]
+    #[serde(
+        rename = "agentharborfs-fuse",
+        alias = "agentharborfs-winfsp",
+        alias = "agentfs-fuse"
+    )]
     AgentHarborFsFuse,
     /// AgentHarborFS using interpose / library injection (macOS and Linux;
     /// Detours-based DLL injection on Windows is implemented but
     /// has materially higher per-syscall cost than WinFSP — prefer
     /// `agentharborfs-winfsp` on Windows).
+    #[value(name = "agentharborfs-interpose", alias = "agentfs-interpose")]
+    #[serde(rename = "agentharborfs-interpose", alias = "agentfs-interpose")]
     AgentHarborFsInterpose,
     /// AgentHarborFS using FSKit (macOS 15.4+ only, Apple's native filesystem framework)
+    #[value(name = "agentharborfs-fskit", alias = "agentfs-fskit")]
+    #[serde(rename = "agentharborfs-fskit", alias = "agentfs-fskit")]
     AgentHarborFsFskit,
     /// Git shadow commits
     Git,
@@ -4342,6 +4374,101 @@ exit 0
                 "config value '{}' should be recognised (case-insensitive)",
                 value
             );
+        }
+    }
+
+    /// `--fs-snapshots` must accept exactly the spellings the rest of the tree
+    /// uses, and every variant must round-trip through `as_config_str()`.
+    ///
+    /// Regression guard for the rename that broke the whole AgentHarborFS bench
+    /// matrix.  clap's `ValueEnum` and serde's `rename_all` derive kebab-case
+    /// from the *Rust identifier*, so renaming `AgentFsFuse` ->
+    /// `AgentHarborFsFuse` silently changed the accepted CLI value from
+    /// `agentfs-fuse` to `agent-harbor-fs-fuse` — a spelling nothing else
+    /// produces.  `as_config_str()` still returned `agentharborfs-fuse`, the doc
+    /// comments still documented `agentharborfs-fuse`, and `bench/ah_bench.py`
+    /// still passed `agentharborfs-fuse`, so all six AgentHarborFS cells failed
+    /// in ~22ms with `error: invalid value 'agentharborfs-fuse'` before any
+    /// sandbox was created.
+    ///
+    /// Asserting via `as_config_str()` rather than a hand-written list means a
+    /// future rename cannot drift the two apart without failing here.
+    #[test]
+    fn fs_snapshots_accepts_documented_spellings() {
+        use clap::ValueEnum as _;
+
+        // 1. Every variant's canonical CLI value equals its config string.
+        for variant in crate::tui::FsSnapshotsType::value_variants() {
+            let config = variant.as_config_str();
+            let parsed = crate::tui::FsSnapshotsType::from_str(config, true).unwrap_or_else(|e| {
+                panic!(
+                    "`--fs-snapshots {config}` is rejected by clap ({e}), but \
+                         `as_config_str()` returns exactly that string.  The CLI \
+                         and the rest of the tree disagree about how to spell \
+                         {variant:?}; pin the variant's `#[value(name = ...)]`."
+                )
+            });
+            assert_eq!(
+                parsed, *variant,
+                "`{config}` parsed to {parsed:?} but `as_config_str()` produced \
+                 it from {variant:?}"
+            );
+        }
+
+        // 2. The spellings the bench matrix and the docs use, explicitly — so a
+        //    reader can see the contract without deriving it.
+        let expected = [
+            ("agentharborfs", crate::tui::FsSnapshotsType::AgentHarborFs),
+            (
+                "agentharborfs-fuse",
+                crate::tui::FsSnapshotsType::AgentHarborFsFuse,
+            ),
+            (
+                "agentharborfs-winfsp",
+                crate::tui::FsSnapshotsType::AgentHarborFsFuse,
+            ),
+            (
+                "agentharborfs-interpose",
+                crate::tui::FsSnapshotsType::AgentHarborFsInterpose,
+            ),
+            (
+                "agentharborfs-fskit",
+                crate::tui::FsSnapshotsType::AgentHarborFsFskit,
+            ),
+        ];
+        for (spelling, want) in expected {
+            let got = crate::tui::FsSnapshotsType::from_str(spelling, true).unwrap_or_else(|e| {
+                panic!("`--fs-snapshots {spelling}` must be accepted, got: {e}")
+            });
+            assert_eq!(got, want, "`{spelling}` must decode to {want:?}");
+        }
+
+        // 3. The pre-rename spellings stay accepted so existing configs and
+        //    scripts do not break.
+        let legacy = [
+            ("agentfs", crate::tui::FsSnapshotsType::AgentHarborFs),
+            (
+                "agentfs-fuse",
+                crate::tui::FsSnapshotsType::AgentHarborFsFuse,
+            ),
+            (
+                "agentfs-winfsp",
+                crate::tui::FsSnapshotsType::AgentHarborFsFuse,
+            ),
+            (
+                "agentfs-interpose",
+                crate::tui::FsSnapshotsType::AgentHarborFsInterpose,
+            ),
+            (
+                "agentfs-fskit",
+                crate::tui::FsSnapshotsType::AgentHarborFsFskit,
+            ),
+        ];
+        for (spelling, want) in legacy {
+            let got = crate::tui::FsSnapshotsType::from_str(spelling, true).unwrap_or_else(|e| {
+                panic!("legacy `--fs-snapshots {spelling}` must still work, got: {e}")
+            });
+            assert_eq!(got, want, "legacy `{spelling}` must decode to {want:?}");
         }
     }
 }
