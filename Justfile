@@ -2982,7 +2982,7 @@ webui-test *args: webui-build-libs webui-build-mock
 # Usage: just webui-test-xvfb                    # Run tests in headless X11
 #        just webui-test-xvfb --record           # Run tests with video recording (30 FPS)
 #        just webui-test-xvfb --stream           # Run tests with live streaming to mpv
-webui-test-xvfb *args:
+webui-test-xvfb *args: webui-build-libs webui-build-mock
     ./scripts/xvfb-run-test.sh {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests in headless Wayland
@@ -2992,32 +2992,32 @@ webui-test-xvfb *args:
 #        just webui-test-wayland --record           # Run tests with video recording (Sway)
 #        just webui-test-wayland --compositor sway  # Force Sway compositor
 #        just webui-test-wayland --compositor cage  # Force Cage compositor
-webui-test-wayland *args:
+webui-test-wayland *args: webui-build-libs webui-build-mock
     ./scripts/wayland-run-test.sh {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI tests in Wayland with specific compositor (convenience targets)
 # Sway: Has active render loop, best for recording (uses wlr-screencopy)
 # Weston: Lightweight, good for basic tests, no wlr-screencopy support
 # Cage: Kiosk mode, has damage-based rendering issues in headless mode
-webui-test-wayland-sway *args:
+webui-test-wayland-sway *args: webui-build-libs webui-build-mock
     ./scripts/wayland-run-test.sh --compositor sway {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
-webui-test-wayland-weston *args:
+webui-test-wayland-weston *args: webui-build-libs webui-build-mock
     ./scripts/wayland-run-test.sh --compositor weston {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
-webui-test-wayland-cage *args:
+webui-test-wayland-cage *args: webui-build-libs webui-build-mock
     ./scripts/wayland-run-test.sh --compositor cage {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests with video recording (default: Xvfb)
 # Automatically enables recording and saves video to test-output/
 # Useful for debugging test failures and visual regression testing
-webui-test-headless-record *args:
+webui-test-headless-record *args: webui-build-libs webui-build-mock
     ./scripts/xvfb-run-test.sh --record {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests in CI mode (headless with recording on failure)
 # This is the recommended target for CI/CD pipelines
 # Records video automatically for failed tests, keeps logs minimal on success
-webui-test-ci *args:
+webui-test-ci *args: webui-build-libs webui-build-mock
     ./scripts/xvfb-run-test.sh --record {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run only API contract tests (mock server only)
@@ -3067,8 +3067,21 @@ test-manual-remote-smoke:
 webui-test-scenario:
     cd webui/app && yarn test:run src/test/__tests__/
 
-# Run all WebUI E2E tests with Playwright
-webui-test-e2e:
+# Run all WebUI E2E tests with Playwright.
+#
+# The `webui-build-mock` dependency is load-bearing, not belt-and-braces.
+# start-servers.sh only checks that the backend binaries EXIST (it errors with
+# "is missing. Build it first"); it has no way to tell a stale binary from a
+# fresh one, so without this dependency the suite silently exercises whatever
+# happens to be sitting in CARGO_TARGET_DIR/debug. That can be arbitrarily old,
+# which makes every result unsound in the worst way: a server-side fix appears
+# not to work, and a server-side regression appears not to exist.
+#
+# Observed 2026-09-13: a portal fix committed at 04:57 was tested against an
+# `ah-admin-api.exe` built at 04:50, so the run reproduced the exact bug the
+# fix removes. `webui-test` already declared these deps; the e2e/perf/display
+# variants did not, despite launching the same servers.
+webui-test-e2e: webui-build-libs webui-build-mock
     cd webui/e2e-tests && ./start-servers.sh
 
 # Run WebUI accessibility tests only
@@ -3076,7 +3089,7 @@ webui-test-a11y:
     cd webui/app && yarn test:run src/test/__tests__/accessibility.test.tsx
 
 # Run WebUI performance tests only
-webui-test-perf:
+webui-test-perf: webui-build-libs webui-build-mock
     cd webui/e2e-tests && ./start-servers.sh tests/performance-tests.spec.ts
 
 # Run all WebUI test suites (unit, scenario, Storybook stories, E2E).
