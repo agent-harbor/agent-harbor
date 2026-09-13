@@ -430,6 +430,12 @@ const RUNNER_COMMANDS: &[&str] = &[
     "nix",
     "nix-instantiate",
     "git",
+    // `emacs --quick --batch … -f ert-run-tests-batch-and-exit` (or
+    // `-f batch-byte-compile`) is how this repository's Emacs extension suite
+    // and byte-compile gate are run headlessly. It belongs here for the same
+    // reason the shells and `git` do: the vocabulary is "commands a milestone
+    // may legitimately ask you to run", not "test runners".
+    "emacs",
 ];
 
 /// File extensions whose test pointers are vitest/jest block titles rather
@@ -1489,6 +1495,15 @@ mod tests {
         assert!(is_command_pointer(
             "nix-instantiate --parse nix/home-manager-module.nix"
         ));
+        // Same reasoning for `emacs`: the Emacs extension's ERT suite and
+        // byte-compile gate are run as `emacs --quick --batch …`, so a
+        // milestone citing that check must be able to say so as form 1 rather
+        // than be classified, by elimination, as a Rust `fn` pointer.
+        assert!(is_command_pointer(
+            "emacs --quick --batch -L ide-plugins/emacs -f batch-byte-compile"
+        ));
+        assert!(!is_command_pointer("emacs"));
+        assert!(!is_command_pointer("emacs_byte_compile"));
         assert!(!is_command_pointer("git"));
     }
 

@@ -575,10 +575,11 @@ affordance for authors, not part of the pointer syntax.
    one of the runner commands `just`, `cargo`, `npm`, `npx`, `yarn`, `pnpm`,
    `make`, `cmake`, `gradle`, `mvn`, `go`, `python`, `python3`, `pytest`,
    `node`, `deno`, `bun`, `bash`, `sh`, `prek`, `nix`, `nix-instantiate`,
-   `git` — and the token is
+   `git`, `emacs` — and the token is
    followed by at least one argument. The vocabulary is "commands a milestone
-   may legitimately ask you to run", not "test runners"; that is why shells and
-   `git` are in it. This is the only form for which `file`
+   may legitimately ask you to run", not "test runners"; that is why shells,
+   `git`, and `emacs` (`emacs --quick --batch … -f ert-run-tests-batch-and-exit`
+   is how an Emacs suite runs headlessly) are in it. This is the only form for which `file`
    is optional, because the pointer already says how to run the check. When
    `file` IS given it is still validated: the path must exist, and a `just <target>`
    pointer whose `file` is a Justfile must name a target that Justfile defines.
