@@ -788,6 +788,20 @@ pub async fn respond_to_feedback(
     // turning the response endpoint into a delivery confused deputy.
     let session =
         crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, session_id).await?;
+    // The durable inbox is a *precondition* of session-bound delivery, not a
+    // post-hoc lookup. Resolving it only after `deliver_feedback_response` had
+    // already failed meant this check's `?` fired first and replaced the real
+    // delivery error with an unrelated one, so the HTTP surface reported a
+    // cause that was not the cause. Fail closed here, before any transport is
+    // attempted.
+    let delivery_store = state
+        .session_store
+        .session_delivery_store(tenant_ctx.org_id().as_str())
+        .ok_or_else(|| {
+            ServerError::NotImplemented(
+                "session feedback delivery requires the durable inbox".to_string(),
+            )
+        })?;
     let response_json = serde_json::to_string(&response_payload)
         .map_err(|error| ServerError::Internal(format!("failed to serialize response: {error}")))?;
     let message = compose_feedback_message(&response_payload, comment.as_deref());
@@ -813,18 +827,21 @@ pub async fn respond_to_feedback(
         "feedback",
         &existing.id.0.to_string(),
     );
-    let operation = state
-        .session_store
-        .session_delivery_store(tenant_ctx.org_id().as_str())
-        .ok_or_else(|| {
-            ServerError::NotImplemented(
-                "session feedback delivery requires the durable inbox".to_string(),
-            )
-        })?
+    let stored = delivery_store
         .get_for_session(&operation_id, session_id, tenant_ctx.org_id().as_str())
         .await
-        .map_err(|error| ServerError::Internal(error.to_string()))?
-        .ok_or_else(|| ServerError::Internal("feedback delivery operation disappeared".into()))?;
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    let Some(operation) = stored else {
+        // No durable operation exists, so nothing was reserved and nothing was
+        // sent. Surface why delivery failed instead of inventing a
+        // "disappeared" internal error that hides the real diagnosis.
+        return Err(match delivery {
+            Err(error) => error,
+            Ok(_) => ServerError::Internal(
+                "feedback delivery reported success without reserving a durable operation".into(),
+            ),
+        });
+    };
     let exact_operation = operation.message == message
         && matches!(
             &operation.completion,
