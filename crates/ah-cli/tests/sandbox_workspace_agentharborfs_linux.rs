@@ -38,6 +38,8 @@
 //! stale, the test starts a local `ah-fs-snapshots-daemon` and keeps it alive
 //! until the isolation assertion finishes.
 
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -221,6 +223,210 @@ fn test_interpose_runtime_dir() -> PathBuf {
     PathBuf::from("/tmp").join(format!("ah-afs-interpose-{}", std::process::id()))
 }
 
+fn unique_interpose_runtime_dir() -> PathBuf {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    PathBuf::from("/tmp").join(format!("ah-afs-interpose-{}-{nonce}", std::process::id()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AgentHarborFsDaemonProcess {
+    pid: u32,
+    ppid: u32,
+    argv: Vec<OsString>,
+    socket_path: PathBuf,
+}
+
+fn process_argv(pid: u32) -> Option<Vec<OsString>> {
+    let command_line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(
+        command_line
+            .split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| OsString::from_vec(arg.to_vec()))
+            .collect(),
+    )
+}
+
+fn executable_name_is(argv: &[OsString], expected: &str) -> bool {
+    argv.first()
+        .and_then(|executable| Path::new(executable).file_name())
+        .is_some_and(|name| name == expected)
+}
+
+fn argument_value<'a>(argv: &'a [OsString], flag: &str) -> Option<&'a std::ffi::OsStr> {
+    argv.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].as_os_str())
+}
+
+fn agentharborfs_daemon_inventory() -> Vec<AgentHarborFsDaemonProcess> {
+    let mut processes = std::fs::read_dir("/proc")
+        .expect("read /proc while checking AgentHarborFS daemon cleanup")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
+        .filter_map(|pid| {
+            let argv = process_argv(pid)?;
+            if !executable_name_is(&argv, "agentharborfs-daemon") {
+                return None;
+            }
+            let socket_path = PathBuf::from(argv.get(1)?.clone());
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let ppid = status
+                .lines()
+                .find_map(|line| line.strip_prefix("PPid:"))?
+                .trim()
+                .parse()
+                .ok()?;
+            Some(AgentHarborFsDaemonProcess {
+                pid,
+                ppid,
+                argv,
+                socket_path,
+            })
+        })
+        .collect::<Vec<_>>();
+    processes.sort_by_key(|process| process.pid);
+    processes
+}
+
+fn agentharborfs_daemon_pids_for_socket(socket_path: &Path) -> Vec<u32> {
+    agentharborfs_daemon_inventory()
+        .into_iter()
+        .filter(|process| process.socket_path == socket_path)
+        .map(|process| process.pid)
+        .collect()
+}
+
+fn wait_for_agentharborfs_daemon_exit(socket_path: &Path) -> Vec<u32> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let pids = agentharborfs_daemon_pids_for_socket(socket_path);
+        if pids.is_empty() || Instant::now() >= deadline {
+            return pids;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[derive(Debug)]
+struct RunningInterposeObservation {
+    status: String,
+    pid_file: String,
+    daemon: AgentHarborFsDaemonProcess,
+    supervisor_argv: Vec<OsString>,
+    backstores: Vec<PathBuf>,
+}
+
+fn interpose_backstores(runtime_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut backstores = std::fs::read_dir(runtime_dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| name.as_bytes().starts_with(b"backstore-"))
+        })
+        .collect::<Vec<_>>();
+    backstores.sort();
+    Ok(backstores)
+}
+
+fn wait_for_running_interpose(
+    child: &mut Child,
+    runtime_dir: &Path,
+    socket_path: &Path,
+    workspace: &Path,
+    supervisor_socket_path: &Path,
+) -> Result<RunningInterposeObservation, String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status_path = runtime_dir.join("status.json");
+    let pid_path = runtime_dir.join("agentharborfs-daemon.pid");
+    let mut last_diagnostic = "runtime metadata not created".to_string();
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "ah exited before the intentional command was released: {status}; last observation: {last_diagnostic}"
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => return Err(format!("poll ah child: {err}")),
+        }
+
+        if let Ok(status_text) = std::fs::read_to_string(&status_path) {
+            match serde_json::from_str::<serde_json::Value>(&status_text) {
+                Ok(status) => {
+                    let state = status.get("state").and_then(serde_json::Value::as_str);
+                    let pid = status.get("pid").and_then(serde_json::Value::as_u64);
+                    let reported_socket =
+                        status.get("socket_path").and_then(serde_json::Value::as_str);
+                    let reported_runtime =
+                        status.get("runtime_dir").and_then(serde_json::Value::as_str);
+                    let pid_file = std::fs::read_to_string(&pid_path).ok();
+                    let backstores = interpose_backstores(runtime_dir).unwrap_or_default();
+                    let daemon = pid.and_then(|pid| {
+                        agentharborfs_daemon_inventory()
+                            .into_iter()
+                            .find(|process| u64::from(process.pid) == pid)
+                    });
+                    let supervisor_argv =
+                        daemon.as_ref().and_then(|process| process_argv(process.ppid));
+                    let daemon_argv_matches = daemon.as_ref().is_some_and(|process| {
+                        process.socket_path == socket_path
+                            && process.argv.get(1).is_some_and(|arg| arg == socket_path)
+                            && argument_value(&process.argv, "--lower-dir")
+                                == Some(workspace.as_os_str())
+                            && argument_value(&process.argv, "--backstore-mode")
+                                == Some(std::ffi::OsStr::new("HostFs"))
+                            && backstores.first().is_some_and(|backstore| {
+                                argument_value(&process.argv, "--backstore-root")
+                                    == Some(backstore.as_os_str())
+                            })
+                    });
+
+                    if state == Some("running")
+                        && pid.is_some_and(|pid| pid > 0)
+                        && reported_socket == socket_path.to_str()
+                        && reported_runtime == runtime_dir.to_str()
+                        && socket_path.exists()
+                        && pid_file.as_deref().map(str::trim)
+                            == pid.map(|pid| pid.to_string()).as_deref()
+                        && daemon_argv_matches
+                        && supervisor_argv.as_deref().is_some_and(|argv| {
+                            executable_name_is(argv, "ah-fs-snapshots-daemon")
+                                && argument_value(argv, "--socket-path")
+                                    == Some(supervisor_socket_path.as_os_str())
+                        })
+                        && backstores.len() == 1
+                        && backstores[0].is_dir()
+                    {
+                        return Ok(RunningInterposeObservation {
+                            status: status_text,
+                            pid_file: pid_file.unwrap_or_default(),
+                            daemon: daemon.expect("daemon checked above"),
+                            supervisor_argv: supervisor_argv
+                                .expect("supervisor argv checked above"),
+                            backstores,
+                        });
+                    }
+
+                    last_diagnostic = format!(
+                        "status={status_text:?}, pid_file={pid_file:?}, daemon={daemon:?}, supervisor_argv={supervisor_argv:?}, backstores={backstores:?}, socket_exists={}",
+                        socket_path.exists()
+                    );
+                }
+                Err(err) => {
+                    last_diagnostic = format!("partially written status {status_text:?}: {err}");
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "AgentHarborFS interpose session did not become fully observable within 15s; last observation: {last_diagnostic}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Create a fresh git repo in a temp dir and return it. The
 /// bench-style integrity check uses `git status --porcelain --ignored`
 /// to detect leakage, so the workspace must be a real git repo.
@@ -246,16 +452,17 @@ fn fresh_git_workspace() -> tempfile::TempDir {
 /// Run `ah agent sandbox --fs-snapshots <provider> -- bash -c '<cmd>'`
 /// and return (exit_code, stdout, stderr). Inherits the daemon-socket
 /// env var.
-fn run_sandbox(
-    ah: &std::path::Path,
-    cwd: &std::path::Path,
+fn sandbox_command(
+    ah: &Path,
+    cwd: &Path,
     provider: &str,
     bash_cmd: &str,
-    socket_path: &std::path::Path,
-) -> (i32, String, String) {
-    let interpose_runtime = test_interpose_runtime_dir();
+    socket_path: &Path,
+    interpose_runtime: &Path,
+) -> Command {
     let interpose_socket = interpose_runtime.join("agentharborfs.sock");
-    let output = Command::new(ah)
+    let mut command = Command::new(ah);
+    command
         .args([
             "agent",
             "sandbox",
@@ -269,10 +476,22 @@ fn run_sandbox(
         .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket_path)
         .env(
             "AGENTHARBORFS_INTERPOSE_RUNTIME_DIR_HINT",
-            &interpose_runtime,
+            interpose_runtime,
         )
-        .env("AGENTHARBORFS_INTERPOSE_SOCKET_HINT", &interpose_socket)
-        .current_dir(cwd)
+        .env("AGENTHARBORFS_INTERPOSE_SOCKET_HINT", interpose_socket)
+        .current_dir(cwd);
+    command
+}
+
+fn run_sandbox(
+    ah: &std::path::Path,
+    cwd: &std::path::Path,
+    provider: &str,
+    bash_cmd: &str,
+    socket_path: &std::path::Path,
+) -> (i32, String, String) {
+    let interpose_runtime = test_interpose_runtime_dir();
+    let output = sandbox_command(ah, cwd, provider, bash_cmd, socket_path, &interpose_runtime)
         .output()
         .expect("ah agent sandbox spawn");
     (
@@ -434,6 +653,146 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 #[test]
 fn linux_sandbox_agentharborfs_interpose_does_not_leak_writes() {
     assert_sandbox_does_not_leak("agentharborfs-interpose");
+}
+
+#[test]
+fn linux_sandbox_agentharborfs_interpose_reaps_daemon_when_command_fails() {
+    let daemon = ensure_agentharborfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let runtime_dir = unique_interpose_runtime_dir();
+    let interpose_socket = runtime_dir.join("agentharborfs.sock");
+    assert!(
+        !runtime_dir.exists(),
+        "unique AgentHarborFS runtime unexpectedly exists: {}",
+        runtime_dir.display()
+    );
+
+    let mut child = sandbox_command(
+        &ah,
+        workspace.path(),
+        "agentharborfs-interpose",
+        "sleep 10; printf 'intentional-agent-command-failure\\n' >&2; exit 73",
+        daemon.socket_path(),
+        &runtime_dir,
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn held failing ah agent sandbox command");
+
+    let running = wait_for_running_interpose(
+        &mut child,
+        &runtime_dir,
+        &interpose_socket,
+        workspace.path(),
+        daemon.socket_path(),
+    );
+    let output = child.wait_with_output().expect("wait for failing ah agent sandbox command");
+    let rc = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let surviving_pids = wait_for_agentharborfs_daemon_exit(&interpose_socket);
+    let status_after = std::fs::read_to_string(runtime_dir.join("status.json"));
+    let backstores_after = interpose_backstores(&runtime_dir);
+    let diagnostics = format!(
+        "runtime_dir={runtime_dir:?}\ninterpose_socket={interpose_socket:?}\nrunning_observation={running:#?}\nsurviving_daemon_pids={surviving_pids:?}\nstatus_after={status_after:?}\nbackstores_after={backstores_after:?}\n"
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentharborfs_interpose_reaps_daemon_when_command_fails",
+        &stdout,
+        &format!("{stderr}\n\nlifecycle diagnostics:\n{diagnostics}"),
+    );
+
+    let running = running.unwrap_or_else(|err| {
+        panic!(
+            "the production sandbox did not expose the expected supervised daemon identity before command failure: {err}; log: {}",
+            log_path.display()
+        )
+    });
+    assert_ne!(
+        running.daemon.ppid,
+        1,
+        "the observed daemon was already reparented to init before command failure; log: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        running.pid_file.trim().parse::<u32>(),
+        Ok(running.daemon.pid),
+        "the supervisor PID file did not identify the observed daemon; log: {}",
+        log_path.display()
+    );
+    assert!(
+        executable_name_is(&running.supervisor_argv, "ah-fs-snapshots-daemon"),
+        "the observed daemon parent was not the expected supervisor: {:?}; log: {}",
+        running.supervisor_argv,
+        log_path.display()
+    );
+    assert_eq!(
+        running.backstores.len(),
+        1,
+        "the live session did not have exactly one backstore: {:?}; log: {}",
+        running.backstores,
+        log_path.display()
+    );
+    let running_status: serde_json::Value =
+        serde_json::from_str(&running.status).expect("parse live AgentHarborFS supervisor status");
+    assert_eq!(
+        running_status.get("state").and_then(serde_json::Value::as_str),
+        Some("running"),
+        "the pre-failure supervisor status was not running: {}; log: {}",
+        running.status,
+        log_path.display()
+    );
+
+    assert_eq!(
+        rc,
+        1,
+        "ah must report the sandbox command failure through its stable CLI exit code; log: {}",
+        log_path.display()
+    );
+    assert!(
+        stderr.contains("intentional-agent-command-failure")
+            && stderr.contains("Child process exited with code 73"),
+        "the intended failing command path was not observed; log: {}",
+        log_path.display()
+    );
+    assert!(
+        surviving_pids.is_empty(),
+        "the production sandbox owner left AgentHarborFS daemon processes alive after the agent command failed: {surviving_pids:?}; log: {}",
+        log_path.display()
+    );
+    assert!(
+        !interpose_socket.exists(),
+        "the production sandbox owner left its AgentHarborFS socket at {}; log: {}",
+        interpose_socket.display(),
+        log_path.display()
+    );
+    let residual_backstores =
+        backstores_after.expect("read retained AgentHarborFS runtime metadata");
+    assert!(
+        residual_backstores.is_empty(),
+        "the production sandbox owner left AgentHarborFS backstores behind: {residual_backstores:?}; log: {}",
+        log_path.display()
+    );
+    let status = status_after.expect("read retained AgentHarborFS supervisor status");
+    let status_json: serde_json::Value =
+        serde_json::from_str(&status).expect("parse retained AgentHarborFS supervisor status");
+    assert_eq!(
+        status_json.get("state").and_then(serde_json::Value::as_str),
+        Some("unmounted"),
+        "the supervisor did not persist an unmounted state: {status}; log: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        status_json.get("pid").and_then(serde_json::Value::as_u64),
+        Some(0),
+        "the supervisor did not persist a zero PID: {status}; log: {}",
+        log_path.display()
+    );
+
+    std::fs::remove_dir_all(&runtime_dir).expect("remove verified AgentHarborFS test metadata");
 }
 
 #[test]

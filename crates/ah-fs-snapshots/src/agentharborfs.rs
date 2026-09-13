@@ -1934,8 +1934,12 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                             harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
 
                         let cleanup_token = generate_unique_id();
+                        let supervisor_session = harness
+                            .claim_supervisor_session_ownership()
+                            .map_err(|e| Error::provider(e.to_string()))?;
                         let session = AgentHarborFsSession {
                             harness: harness.clone(),
+                            supervisor_session,
                             cleanup_token: cleanup_token.clone(),
                             workspace_path: workspace_path.clone(),
                             source_repo,
@@ -2431,7 +2435,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
 
             if let Some(session) = session {
                 match session {
-                    MacOsSession::Interpose(interpose_session) => {
+                    MacOsSession::Interpose(mut interpose_session) => {
                         // Milestone 1 — Stage-A close-session,
                         // 2026-06-01: tell the daemon to drop the
                         // session's branch and any per-session
@@ -2476,7 +2480,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                                 );
                             }
                         }
-                        interpose_session.release_exports()?;
+                        interpose_session.finish_cleanup()?;
                     }
                     MacOsSession::Fuse(fuse_session) => {
                         // FUSE cleanup: attempt to delete the branch to reclaim storage
@@ -2594,7 +2598,10 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                 // daemon branch alive for the token-based owner — exactly the
                 // FUSE handoff contract. Without this, `ah branch create
                 // --fs-snapshots agentharborfs-interpose` fails to hand off.
-                Some(MacOsSession::Interpose(_)) => Ok(()),
+                Some(MacOsSession::Interpose(session)) => {
+                    session.harness.release_supervisor_session_ownership();
+                    Ok(())
+                }
                 #[cfg(target_os = "macos")]
                 Some(MacOsSession::FSKit(session)) if !session.owns_mount => Ok(()),
                 #[cfg(target_os = "macos")]
@@ -2643,7 +2650,7 @@ impl AgentHarborFsProvider {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn cleanup_macos_session(&self, session: MacOsSession) -> Result<()> {
         match session {
-            MacOsSession::Interpose(interpose_session) => {
+            MacOsSession::Interpose(mut interpose_session) => {
                 // Milestone 1 — Stage-A close-session, 2026-06-01:
                 // mirror the explicit-cleanup path so dropped
                 // provider state still drops the daemon's branch
@@ -2662,7 +2669,7 @@ impl AgentHarborFsProvider {
                         );
                     }
                 }
-                interpose_session.release_exports()
+                interpose_session.finish_cleanup()
             }
             MacOsSession::Fuse(fuse_session) => {
                 if let Err(err) = fuse_session.control.branch_delete(&fuse_session.branch_id) {
@@ -2872,8 +2879,12 @@ impl AgentHarborFsProvider {
             Error::provider("AgentHarborFS daemon did not return an interpose cleanup token")
         })?;
         let cleanup_token = interpose_cleanup_token_for_daemon_token(&daemon_cleanup_token);
+        let supervisor_session = harness
+            .claim_supervisor_session_ownership()
+            .map_err(|e| Error::provider(e.to_string()))?;
         let session = AgentHarborFsSession {
             harness: harness.clone(),
+            supervisor_session,
             cleanup_token: cleanup_token.clone(),
             workspace_path: workspace_path.clone(),
             source_repo: repo.to_path_buf(),
@@ -3669,6 +3680,7 @@ struct AgentHarborFsState {}
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct AgentHarborFsSession {
     harness: runtime::AgentHarborFsHarness,
+    supervisor_session: Option<runtime::SupervisorSessionOwnership>,
     cleanup_token: String,
     workspace_path: PathBuf,
     source_repo: PathBuf,
@@ -3686,14 +3698,40 @@ impl AgentHarborFsSession {
         }
 
         let mut client = self.harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+        let mut errors = Vec::new();
 
         for export in &self.readonly_exports {
-            client
-                .snapshot_export_release(&export.cleanup_token)
-                .map_err(|e| Error::provider(e.to_string()))?;
+            if let Err(err) = client.snapshot_export_release(&export.cleanup_token) {
+                errors.push(format!("{}: {err}", export.cleanup_token));
+            }
         }
 
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::provider(format!(
+                "failed to release AgentHarborFS readonly exports: {}",
+                errors.join("; ")
+            )))
+        }
+    }
+
+    fn finish_cleanup(&mut self) -> Result<()> {
+        let export_cleanup = self.release_exports();
+        let supervisor_cleanup = self
+            .supervisor_session
+            .as_mut()
+            .map(runtime::SupervisorSessionOwnership::finish_cleanup)
+            .unwrap_or(Ok(()))
+            .map_err(|err| Error::provider(err.to_string()));
+
+        match (export_cleanup, supervisor_cleanup) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+            (Err(export_err), Err(supervisor_err)) => Err(Error::provider(format!(
+                "AgentHarborFS export cleanup failed: {export_err}; supervisor cleanup also failed: {supervisor_err}"
+            ))),
+        }
     }
 }
 
@@ -4967,7 +5005,8 @@ mod runtime {
     use super::*;
     use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
     use ah_fs_snapshots_daemon::client::{
-        AgentHarborFsInterposeMountHints, AgentHarborFsInterposeMountRequest, DaemonClient,
+        AgentHarborFsFuseState, AgentHarborFsInterposeMountHints,
+        AgentHarborFsInterposeMountRequest, AgentHarborFsInterposeStatusData, DaemonClient,
     };
     use anyhow::{Context, Result, anyhow};
     use fslock::LockFile;
@@ -4983,10 +5022,99 @@ mod runtime {
         inner: Arc<AgentHarborFsHarnessInner>,
     }
 
+    struct SupervisorMountIdentity {
+        socket_path: Vec<u8>,
+        runtime_dir: Vec<u8>,
+        repo_root: Vec<u8>,
+        backstore_root: Vec<u8>,
+    }
+
+    impl SupervisorMountIdentity {
+        fn from_status(status: &AgentHarborFsInterposeStatusData) -> Self {
+            Self {
+                socket_path: status.socket_path.clone(),
+                runtime_dir: status.runtime_dir.clone(),
+                repo_root: status.repo_root.clone(),
+                backstore_root: status.backstore_root.clone(),
+            }
+        }
+
+        fn matches(&self, status: &AgentHarborFsInterposeStatusData) -> bool {
+            self.socket_path == status.socket_path
+                && self.runtime_dir == status.runtime_dir
+                && self.repo_root == status.repo_root
+                && self.backstore_root == status.backstore_root
+        }
+
+        fn describe(&self) -> String {
+            format!(
+                "socket={}, runtime={}, repo={}, backstore={}",
+                String::from_utf8_lossy(&self.socket_path),
+                String::from_utf8_lossy(&self.runtime_dir),
+                String::from_utf8_lossy(&self.repo_root),
+                String::from_utf8_lossy(&self.backstore_root),
+            )
+        }
+    }
+
+    struct OwnedSupervisorMount {
+        client: DaemonClient,
+        identity: SupervisorMountIdentity,
+        session_owners: usize,
+    }
+
+    impl OwnedSupervisorMount {
+        fn new(client: DaemonClient, status: &AgentHarborFsInterposeStatusData) -> Self {
+            Self {
+                client,
+                identity: SupervisorMountIdentity::from_status(status),
+                session_owners: 0,
+            }
+        }
+
+        fn unmount_if_current(&self) -> Result<()> {
+            let status = self.client.status_agentharborfs_interpose().map_err(|err| {
+                anyhow!(
+                    "failed to identify owned AgentHarborFS interpose supervisor session ({}): {err}",
+                    self.identity.describe()
+                )
+            })?;
+
+            if status.state == AgentHarborFsFuseState::Unmounted.as_code() {
+                return Ok(());
+            }
+
+            if !self.identity.matches(&status) {
+                tracing::info!(
+                    owned_session = %self.identity.describe(),
+                    current_socket = %String::from_utf8_lossy(&status.socket_path),
+                    current_runtime = %String::from_utf8_lossy(&status.runtime_dir),
+                    current_repo = %String::from_utf8_lossy(&status.repo_root),
+                    current_backstore = %String::from_utf8_lossy(&status.backstore_root),
+                    "Owned AgentHarborFS supervisor session was already replaced; preserving the current session"
+                );
+                return Ok(());
+            }
+
+            self.client
+                .unmount_agentharborfs_interpose()
+                .map_err(|err| {
+                    anyhow!(
+                        "failed to unmount owned AgentHarborFS interpose supervisor session ({}): {err}",
+                        self.identity.describe()
+                    )
+                })
+        }
+    }
+
     struct AgentHarborFsHarnessInner {
         _temp_dir: Mutex<Option<TempDir>>,
         // Holds the process-wide AgentHarborFS lock so no other test can reuse the daemon socket.
         _lock: Mutex<Option<LockFile>>,
+        /// Supervisor mount created by `start()`. The last harness owner must
+        /// unmount it so the supervisor reaps the daemon and its backstore.
+        /// Harnesses connected to an existing socket do not own that mount.
+        supervisor_mount: Mutex<Option<OwnedSupervisorMount>>,
         socket_path: PathBuf,
         daemon: Mutex<Option<Child>>,
         workspace_path: PathBuf,
@@ -5010,8 +5138,43 @@ mod runtime {
         backstore_root: Mutex<Option<PathBuf>>,
     }
 
+    impl AgentHarborFsHarnessInner {
+        fn lock_supervisor_mount(&self) -> std::sync::MutexGuard<'_, Option<OwnedSupervisorMount>> {
+            match self.supervisor_mount.lock() {
+                Ok(owner) => owner,
+                Err(poisoned) => {
+                    tracing::warn!(
+                        "AgentHarborFS supervisor mount ownership lock was poisoned; recovering ownership"
+                    );
+                    poisoned.into_inner()
+                }
+            }
+        }
+    }
+
     impl Drop for AgentHarborFsHarnessInner {
         fn drop(&mut self) {
+            let supervisor_mount = match self.supervisor_mount.get_mut() {
+                Ok(owner) => owner,
+                Err(poisoned) => {
+                    tracing::warn!(
+                        "AgentHarborFS supervisor mount ownership lock was poisoned during drop; recovering ownership"
+                    );
+                    poisoned.into_inner()
+                }
+            };
+            if let Some(owner) = supervisor_mount.as_ref() {
+                if let Err(err) = owner.unmount_if_current() {
+                    tracing::warn!(
+                        error = %err,
+                        socket = %self.socket_path.display(),
+                        "Failed to unmount owned AgentHarborFS interpose supervisor session during drop"
+                    );
+                } else {
+                    supervisor_mount.take();
+                }
+            }
+
             if let Ok(mut child_guard) = self.daemon.lock() {
                 if let Some(mut child) = child_guard.take() {
                     let _ = child.kill();
@@ -5081,6 +5244,94 @@ mod runtime {
                         None => std::env::remove_var("AGENTHARBORFS_BRANCH_ID"),
                     }
                 }
+            }
+        }
+    }
+
+    struct PendingSupervisorMount {
+        owner: Option<OwnedSupervisorMount>,
+    }
+
+    impl PendingSupervisorMount {
+        fn new(client: DaemonClient, status: &AgentHarborFsInterposeStatusData) -> Self {
+            Self {
+                owner: Some(OwnedSupervisorMount::new(client, status)),
+            }
+        }
+
+        fn transfer_to(mut self, harness: &AgentHarborFsHarness) -> Result<()> {
+            let mut owner = harness.inner.lock_supervisor_mount();
+            if owner.is_some() {
+                return Err(anyhow!(
+                    "AgentHarborFS harness already owns a supervisor mount"
+                ));
+            }
+            *owner = self.owner.take();
+            Ok(())
+        }
+
+        fn finish_cleanup(&mut self) -> Result<()> {
+            let Some(owner) = self.owner.as_ref() else {
+                return Ok(());
+            };
+            owner.unmount_if_current()?;
+            self.owner.take();
+            Ok(())
+        }
+    }
+
+    impl Drop for PendingSupervisorMount {
+        fn drop(&mut self) {
+            if let Err(err) = self.finish_cleanup() {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to unmount AgentHarborFS interpose supervisor session after startup error"
+                );
+            }
+        }
+    }
+
+    pub struct SupervisorSessionOwnership {
+        inner: Arc<AgentHarborFsHarnessInner>,
+        active: bool,
+    }
+
+    impl SupervisorSessionOwnership {
+        pub fn finish_cleanup(&mut self) -> Result<()> {
+            if !self.active {
+                return Ok(());
+            }
+
+            let mut slot = self.inner.lock_supervisor_mount();
+            let Some(owner) = slot.as_mut() else {
+                self.active = false;
+                return Ok(());
+            };
+            if owner.session_owners == 0 {
+                return Err(anyhow!(
+                    "AgentHarborFS supervisor mount session ownership underflow"
+                ));
+            }
+            if owner.session_owners > 1 {
+                owner.session_owners -= 1;
+                self.active = false;
+                return Ok(());
+            }
+
+            owner.unmount_if_current()?;
+            slot.take();
+            self.active = false;
+            Ok(())
+        }
+    }
+
+    impl Drop for SupervisorSessionOwnership {
+        fn drop(&mut self) {
+            if let Err(err) = self.finish_cleanup() {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to release AgentHarborFS supervisor session ownership during drop"
+                );
             }
         }
     }
@@ -5172,6 +5423,7 @@ mod runtime {
                     anyhow!("failed to launch AgentHarborFS interpose daemon via supervisor: {err}")
                 })?,
             };
+            let pending_supervisor_mount = PendingSupervisorMount::new(client.clone(), &status);
             let socket_path =
                 PathBuf::from(String::from_utf8_lossy(&status.socket_path).into_owned());
             let runtime_dir_path =
@@ -5211,6 +5463,7 @@ mod runtime {
                     }
                 }
             };
+            pending_supervisor_mount.transfer_to(&harness)?;
 
             // Now that we've confirmed the daemon is ready and accepting connections,
             // activate the interpose environment variables and trigger reconnect.
@@ -5349,6 +5602,7 @@ mod runtime {
             Ok(Self {
                 inner: Arc::new(AgentHarborFsHarnessInner {
                     _temp_dir: Mutex::new(None), // No temp dir for existing daemon
+                    supervisor_mount: Mutex::new(None),
                     socket_path: socket_path.to_path_buf(),
                     daemon: Mutex::new(None), // No daemon process to manage
                     workspace_path: repo.to_path_buf(),
@@ -5392,6 +5646,26 @@ mod runtime {
 
         pub fn connect(&self) -> Result<AgentHarborFsClient> {
             AgentHarborFsClient::connect(self.socket_path(), &self.inner.client_config)
+        }
+
+        pub fn claim_supervisor_session_ownership(
+            &self,
+        ) -> Result<Option<SupervisorSessionOwnership>> {
+            let mut slot = self.inner.lock_supervisor_mount();
+            let Some(owner) = slot.as_mut() else {
+                return Ok(None);
+            };
+            owner.session_owners = owner.session_owners.checked_add(1).ok_or_else(|| {
+                anyhow!("AgentHarborFS supervisor mount session ownership overflow")
+            })?;
+            Ok(Some(SupervisorSessionOwnership {
+                inner: self.inner.clone(),
+                active: true,
+            }))
+        }
+
+        pub fn release_supervisor_session_ownership(&self) {
+            self.inner.lock_supervisor_mount().take();
         }
 
         /// Set the branch ID environment variable for interposition
