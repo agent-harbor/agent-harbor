@@ -206,9 +206,9 @@ use tracing::{debug, info, warn};
 // Test Infrastructure
 // =============================================================================
 
-// The configuration matrix is sequential because AgentFS and native snapshot
+// The configuration matrix is sequential because AgentHarborFS and native snapshot
 // providers share host resources. At most four working-copy modes are selected:
-// the two baseline modes, AgentFS overlay, and one native provider (ZFS wins
+// the two baseline modes, AgentHarborFS overlay, and one native provider (ZFS wins
 // when both ZFS and Btrfs are available). Each mode has unsandboxed and
 // sandboxed cells, for a maximum of eight.
 const REST_CONFIGURATION_MATRIX_MAX_CELLS: usize = 8;
