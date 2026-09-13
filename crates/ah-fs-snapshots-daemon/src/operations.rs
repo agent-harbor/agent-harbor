@@ -3,13 +3,13 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::fuse_manager::AgentfsFuseManager;
-use crate::interpose_manager::AgentfsInterposeManager;
+use crate::fuse_manager::AgentHarborFsFuseManager;
+use crate::interpose_manager::AgentHarborFsInterposeManager;
 use crate::server::{PeerCred, authorize_zfs_mountpoint};
 use crate::types::{
-    AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Response,
-    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsExactResourcePolicy, ZfsLeaseRenewalRequest,
-    ZfsResourceIdentity, ZfsResourcePolicy,
+    AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
+    AgentHarborFsInterposeMountRequest, Response, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+    ZfsExactResourcePolicy, ZfsLeaseRenewalRequest, ZfsResourceIdentity, ZfsResourcePolicy,
 };
 use libc::geteuid;
 use std::process::{Output, Stdio};
@@ -54,33 +54,33 @@ async fn mount_zfs_dataset_at_temporary_mountpoint(dataset: &str) -> Result<Stri
     Ok(mountpoint)
 }
 
-pub async fn handle_mount_agentfs_fuse(
-    manager: &AgentfsFuseManager,
-    request: AgentfsFuseMountRequest,
+pub async fn handle_mount_agentharborfs_fuse(
+    manager: &AgentHarborFsFuseManager,
+    request: AgentHarborFsFuseMountRequest,
     session_id: &str,
 ) -> Response {
-    debug!(operation = "handle_mount_agentfs_fuse", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&request.mount_point), timeout_ms = %request.mount_timeout_ms, "Handling FUSE mount request");
+    debug!(operation = "handle_mount_agentharborfs_fuse", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&request.mount_point), timeout_ms = %request.mount_timeout_ms, "Handling FUSE mount request");
 
     match manager.mount(request).await {
         Ok(status) => {
-            debug!(operation = "handle_mount_agentfs_fuse_success", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE mount request completed successfully");
-            Response::agentfs_fuse_status(status)
+            debug!(operation = "handle_mount_agentharborfs_fuse_success", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE mount request completed successfully");
+            Response::agentharborfs_fuse_status(status)
         }
         Err(err) => {
-            debug!(operation = "handle_mount_agentfs_fuse_error", session_id = %session_id, error = %err, "FUSE mount request failed");
+            debug!(operation = "handle_mount_agentharborfs_fuse_error", session_id = %session_id, error = %err, "FUSE mount request failed");
             Response::error(err.to_string())
         }
     }
 }
 
-pub async fn handle_mount_agentfs_interpose(
+pub async fn handle_mount_agentharborfs_interpose(
     state: &Arc<crate::server::DaemonState>,
-    request: AgentfsInterposeMountRequest,
-    hints: Option<AgentfsInterposeMountHints>,
+    request: AgentHarborFsInterposeMountRequest,
+    hints: Option<AgentHarborFsInterposeMountHints>,
     session_id: &str,
 ) -> Response {
     let manager = state.interpose_manager();
-    debug!(operation = "handle_mount_agentfs_interpose", session_id = %session_id, repo_root_len = %request.repo_root.len(), timeout_ms = %request.mount_timeout_ms, has_hints = %hints.is_some(), "Handling interpose mount request");
+    debug!(operation = "handle_mount_agentharborfs_interpose", session_id = %session_id, repo_root_len = %request.repo_root.len(), timeout_ms = %request.mount_timeout_ms, has_hints = %hints.is_some(), "Handling interpose mount request");
 
     match manager
         .mount(
@@ -94,57 +94,61 @@ pub async fn handle_mount_agentfs_interpose(
         .await
     {
         Ok(status) => {
-            debug!(operation = "handle_mount_agentfs_interpose_success", session_id = %session_id, socket_path = ?status.socket_path, runtime_dir = ?status.runtime_dir, state = ?status.state, "Interpose mount request completed successfully");
-            Response::agentfs_interpose_status(status)
+            debug!(operation = "handle_mount_agentharborfs_interpose_success", session_id = %session_id, socket_path = ?status.socket_path, runtime_dir = ?status.runtime_dir, state = ?status.state, "Interpose mount request completed successfully");
+            Response::agentharborfs_interpose_status(status)
         }
         Err(err) => {
-            debug!(operation = "handle_mount_agentfs_interpose_error", session_id = %session_id, error = %err, "Interpose mount request failed");
+            debug!(operation = "handle_mount_agentharborfs_interpose_error", session_id = %session_id, error = %err, "Interpose mount request failed");
             Response::error(err.to_string())
         }
     }
 }
 
-pub async fn handle_unmount_agentfs_interpose(manager: &AgentfsInterposeManager) -> Response {
+pub async fn handle_unmount_agentharborfs_interpose(
+    manager: &AgentHarborFsInterposeManager,
+) -> Response {
     match manager.unmount().await {
         Ok(()) => Response::success(),
         Err(err) => Response::error(err.to_string()),
     }
 }
 
-pub async fn handle_status_agentfs_interpose(manager: &AgentfsInterposeManager) -> Response {
+pub async fn handle_status_agentharborfs_interpose(
+    manager: &AgentHarborFsInterposeManager,
+) -> Response {
     let status = manager.status().await;
-    Response::agentfs_interpose_status(status)
+    Response::agentharborfs_interpose_status(status)
 }
 
-pub async fn handle_unmount_agentfs_fuse(manager: &AgentfsFuseManager) -> Response {
+pub async fn handle_unmount_agentharborfs_fuse(manager: &AgentHarborFsFuseManager) -> Response {
     debug!(
-        operation = "handle_unmount_agentfs_fuse",
+        operation = "handle_unmount_agentharborfs_fuse",
         "Handling FUSE unmount request"
     );
 
     match manager.unmount().await {
         Ok(()) => {
             debug!(
-                operation = "handle_unmount_agentfs_fuse_success",
+                operation = "handle_unmount_agentharborfs_fuse_success",
                 "FUSE unmount request completed successfully"
             );
             Response::success()
         }
         Err(err) => {
-            debug!(operation = "handle_unmount_agentfs_fuse_error", error = %err, "FUSE unmount request failed");
+            debug!(operation = "handle_unmount_agentharborfs_fuse_error", error = %err, "FUSE unmount request failed");
             Response::error(err.to_string())
         }
     }
 }
 
-pub async fn handle_status_agentfs_fuse(manager: &AgentfsFuseManager) -> Response {
+pub async fn handle_status_agentharborfs_fuse(manager: &AgentHarborFsFuseManager) -> Response {
     debug!(
-        operation = "handle_status_agentfs_fuse",
+        operation = "handle_status_agentharborfs_fuse",
         "Handling FUSE status request"
     );
     let status = manager.status().await;
-    debug!(operation = "handle_status_agentfs_fuse_response", mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE status request completed");
-    Response::agentfs_fuse_status(status)
+    debug!(operation = "handle_status_agentharborfs_fuse_response", mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE status request completed");
+    Response::agentharborfs_fuse_status(status)
 }
 
 pub async fn handle_zfs_clone(snapshot: String, clone: String) -> Response {
@@ -1436,7 +1440,7 @@ pub async fn handle_btrfs_delete(target: String) -> Response {
 /// Marker fragment in [`Response::Error`] returned by
 /// [`handle_btrfs_qgroup_show`] when btrfs reports that qgroups aren't
 /// enabled on the parent filesystem. Stable string the client matches on so
-/// `AgentFsProvider::snapshot_usage` can degrade gracefully (return
+/// `AgentHarborFsProvider::snapshot_usage` can degrade gracefully (return
 /// `None` + a note) instead of surfacing the error.
 pub const BTRFS_QGROUP_DISABLED_MARKER: &str = "btrfs_qgroup_disabled";
 
@@ -3844,27 +3848,27 @@ pub async fn handle_reset_fskit(_force: bool) -> Response {
     )
 }
 
-/// macOS-only: recover a WEDGED AgentFS FSKit stack — the escalation for the
+/// macOS-only: recover a WEDGED AgentHarborFS FSKit stack — the escalation for the
 /// case [`handle_reset_fskit`] deliberately refuses (a live mount is present),
 /// used precisely when that "live" mount is a deadlocked, unkillable FSKit
-/// vnode wedge. Steps: (1) `killall AgentFSKitExtension` — aborts the stuck
+/// vnode wedge. Steps: (1) `killall AgentHarborFSKitExtension` — aborts the stuck
 /// in-kernel vnode ops so the mount's blocked syscalls return and `fskitd`
 /// drops the registration (FsKit-Resource-Management.md A3); (2) force-unmount
 /// every live `AgentHarborFS` mount and detach its backing device; (3) run the
 /// standard `fskitd` reset now that no mount pins remain. Runs as root inside
 /// the daemon so dev recovery needs no `sudo`.
 #[cfg(target_os = "macos")]
-pub async fn handle_recover_agentfs_wedge() -> Response {
+pub async fn handle_recover_agentharborfs_wedge() -> Response {
     let mut steps: Vec<String> = Vec::new();
 
-    // 1. Kill the (deadlocked) AgentFSKitExtension.
+    // 1. Kill the (deadlocked) AgentHarborFSKitExtension.
     match tokio::process::Command::new("killall")
-        .args(["-9", "AgentFSKitExtension"])
+        .args(["-9", "AgentHarborFSKitExtension"])
         .output()
         .await
     {
-        Ok(o) if o.status.success() => steps.push("killed AgentFSKitExtension".to_string()),
-        _ => steps.push("AgentFSKitExtension not running".to_string()),
+        Ok(o) if o.status.success() => steps.push("killed AgentHarborFSKitExtension".to_string()),
+        _ => steps.push("AgentHarborFSKitExtension not running".to_string()),
     }
     // Let the kernel abort the now-unblocked vnode operations.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -3902,15 +3906,15 @@ pub async fn handle_recover_agentfs_wedge() -> Response {
         Err(e) => steps.push(format!("fskitd reset warning: {e}")),
     }
 
-    info!(operation = "recover_agentfs_wedge", steps = ?steps, "AgentFS wedge recovery complete");
-    Response::Success(format!("AgentFS wedge recovery: {}.", steps.join("; ")).into_bytes())
+    info!(operation = "recover_agentharborfs_wedge", steps = ?steps, "AgentHarborFS wedge recovery complete");
+    Response::Success(format!("AgentHarborFS wedge recovery: {}.", steps.join("; ")).into_bytes())
 }
 
 /// Non-macOS platforms have no FSKit; wedge recovery is unsupported.
 #[cfg(not(target_os = "macos"))]
-pub async fn handle_recover_agentfs_wedge() -> Response {
+pub async fn handle_recover_agentharborfs_wedge() -> Response {
     Response::error(
-        "recover-agentfs-wedge is only supported on macOS (FSKit is a macOS 15.4+ facility)"
+        "recover-agentharborfs-wedge is only supported on macOS (FSKit is a macOS 15.4+ facility)"
             .to_string(),
     )
 }

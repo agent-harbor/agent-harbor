@@ -43,8 +43,8 @@ pub struct PrepareWorkspaceRequestPayload {
     pub starting_point: StartingPoint,
     pub working_copy_mode: WorkingCopyMode,
     /// Optional fs-snapshot provider hint (one of "auto", "git", "zfs",
-    /// "btrfs", "agentfs", "agentfs-fuse", "agentfs-interpose",
-    /// "agentfs-fskit", "disable"). If `None`, the daemon defaults to
+    /// "btrfs", "agentharborfs", "agentharborfs-fuse", "agentharborfs-interpose",
+    /// "agentharborfs-fskit", "disable"). If `None`, the daemon defaults to
     /// "auto".
     #[serde(default)]
     pub fs_snapshots: Option<String>,

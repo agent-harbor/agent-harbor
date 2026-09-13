@@ -400,7 +400,7 @@ pub fn compose_recorder_env(config: &PassthroughRecorderConfig) -> Vec<(String, 
             let new_value =
                 if let Some(existing) = env.iter().find(|(k, _)| k == var_name).map(|(_, v)| v) {
                     // Prepend the shim so an already-injected library
-                    // (e.g. agentfs's interpose layer) keeps loading.
+                    // (e.g. agentharborfs's interpose layer) keeps loading.
                     if existing.is_empty() {
                         shim_str
                     } else {
@@ -1110,19 +1110,19 @@ impl portable_pty::ChildKiller for NoopChildKiller {
 }
 
 /// Session-Sharing M16: a terminal snapshot-moment injected into the recorder
-/// from outside the PTY event loop (the in-VM `AgentFsSnapshotTrigger`).
+/// from outside the PTY event loop (the in-VM `AgentHarborFsSnapshotTrigger`).
 ///
-/// When an AgentFS filesystem snapshot is captured, the trigger sends one of
+/// When an AgentHarborFS filesystem snapshot is captured, the trigger sends one of
 /// these so the recorder writes a correlated terminal `RecSnapshot` into the
 /// MAIN recording (`events.ahr`) at the current PTY byte anchor. The `label`
-/// carries the AgentFS snapshot id encoded via
+/// carries the AgentHarborFS snapshot id encoded via
 /// `ah_rest_api_contract::encode_fs_snapshot_moment_label`, so the M13
 /// moment-index renderer can decode the correlation back out. Keeping this type
 /// contract-agnostic (a plain label string) avoids a dependency edge from the
 /// recorder onto the label convention.
 #[derive(Debug, Clone)]
 pub struct RecorderSnapshotMoment {
-    /// The terminal moment label (carries the encoded AgentFS snapshot id).
+    /// The terminal moment label (carries the encoded AgentHarborFS snapshot id).
     pub label: String,
     /// Snapshot timestamp in nanoseconds since the UNIX epoch. `None` lets the
     /// recorder stamp it at write time.
@@ -1178,7 +1178,7 @@ pub struct PassthroughRecorder {
     /// and waits for the producer to close the feed before finalizing the AHR.
     session_event_source_stop: Option<Arc<AtomicBool>>,
     /// Session-Sharing M16: externally-injected terminal snapshot-moments
-    /// (in-VM AgentFS-snapshot correlation). `None` until a caller installs a
+    /// (in-VM AgentHarborFS-snapshot correlation). `None` until a caller installs a
     /// receiver via [`PassthroughRecorder::set_snapshot_receiver`] before
     /// [`PassthroughRecorder::run`]; the host/leader recorder leaves it unset so
     /// its existing snapshot behavior is unchanged.
@@ -1342,7 +1342,7 @@ impl PassthroughRecorder {
     }
 
     /// Session-Sharing M16: install a receiver of externally-injected terminal
-    /// snapshot-moments (in-VM AgentFS-snapshot correlation). Call this after
+    /// snapshot-moments (in-VM AgentHarborFS-snapshot correlation). Call this after
     /// [`PassthroughRecorder::start`] and before [`PassthroughRecorder::run`].
     /// Each received [`RecorderSnapshotMoment`] causes the recorder to write a
     /// correlated `RecSnapshot` into the main recording at the current PTY byte
@@ -1927,11 +1927,11 @@ impl PassthroughRecorder {
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
         // Session-Sharing M16: externally-injected terminal snapshot-moments
-        // (in-VM AgentFS-snapshot correlation). Taken out of `self` so the
+        // (in-VM AgentHarborFS-snapshot correlation). Taken out of `self` so the
         // select loop can borrow it mutably; `None` for the host/leader path.
         let mut snapshot_rx = self.snapshot_rx.take();
         // AHR-local monotonic snapshot id for the RecSnapshot records this loop
-        // writes; the AgentFS snapshot id it correlates with rides on the label.
+        // writes; the AgentHarborFS snapshot id it correlates with rides on the label.
         let mut next_correlated_snapshot_id: u64 = 1;
 
         // FM1 (passthrough): native session-file events fed by the caller's
@@ -2000,10 +2000,10 @@ impl PassthroughRecorder {
                 }
 
                 // Session-Sharing M16: externally-injected terminal
-                // snapshot-moments (in-VM AgentFS-snapshot correlation). Write a
+                // snapshot-moments (in-VM AgentHarborFS-snapshot correlation). Write a
                 // correlated `RecSnapshot` into the MAIN recording at the current
                 // PTY byte anchor so the M13 moment index is non-empty for in-VM
-                // sessions and each moment carries its AgentFS snapshot id.
+                // sessions and each moment carries its AgentHarborFS snapshot id.
                 maybe_moment = async {
                     match snapshot_rx.as_mut() {
                         Some(rx) => rx.recv().await,
@@ -3172,8 +3172,8 @@ mod tests {
     }
 
     /// Session-Sharing M16 (part A): an externally-injected terminal
-    /// snapshot-moment (the in-VM `AgentFsSnapshotTrigger` path) is written into
-    /// the MAIN recording as a `RecSnapshot`, correlated with its AgentFS
+    /// snapshot-moment (the in-VM `AgentHarborFsSnapshotTrigger` path) is written into
+    /// the MAIN recording as a `RecSnapshot`, correlated with its AgentHarborFS
     /// snapshot id via the encoded label and anchored at the current PTY byte
     /// offset. This is the recorder-side wiring that makes the in-VM (M15
     /// delegated) moment index non-empty — proving the recorder emits the
@@ -3185,7 +3185,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("temp dir");
         let ahr = tmp.path().join("events.ahr");
-        let fs_id = "agentfs-snap-abc-123";
+        let fs_id = "agentharborfs-snap-abc-123";
         let human = "shim-file-write:/workspace/out.txt:12";
         let label = ah_rest_api_contract::encode_fs_snapshot_moment_label(fs_id, Some(human));
 
@@ -3253,14 +3253,14 @@ mod tests {
         assert_eq!(
             snap.label.as_deref(),
             Some(label.as_str()),
-            "the encoded AgentFS-correlation label survives into the AHR"
+            "the encoded AgentHarborFS-correlation label survives into the AHR"
         );
         let (decoded_fs, decoded_human) =
             ah_rest_api_contract::decode_fs_snapshot_moment_label(snap.label.as_deref().unwrap());
         assert_eq!(
             decoded_fs.as_deref(),
             Some(fs_id),
-            "the AgentFS snapshot id decodes back out of the moment label"
+            "the AgentHarborFS snapshot id decodes back out of the moment label"
         );
         assert_eq!(decoded_human.as_deref(), Some(human));
         assert!(
@@ -3491,7 +3491,7 @@ mod tests {
 
         let config = PassthroughRecorderConfig {
             command: "agent".to_string(),
-            env_vars: vec![(var_name.to_string(), "/lib/libagentfs.so".to_string())],
+            env_vars: vec![(var_name.to_string(), "/lib/libagentharborfs.so".to_string())],
             trace_shim_path: Some(shim.clone()),
             ..Default::default()
         };
@@ -3504,7 +3504,7 @@ mod tests {
             .clone();
         assert_eq!(
             loader_value,
-            format!("{}:{}", shim.display(), "/lib/libagentfs.so"),
+            format!("{}:{}", shim.display(), "/lib/libagentharborfs.so"),
             "shim should be prepended to existing loader value"
         );
     }

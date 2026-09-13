@@ -8,8 +8,8 @@
 #
 # The helpers split the benchmark into named phases, emit machine-parseable
 # AH_BENCH_PHASE_* markers on stdout for the harness, and (when running
-# inside an `ah agent sandbox --fs-snapshots agentfs` session with
-# AH_BENCH_TAKE_SNAPSHOTS=1) take an AgentFS snapshot at the end of each
+# inside an `ah agent sandbox --fs-snapshots agentharborfs` session with
+# AH_BENCH_TAKE_SNAPSHOTS=1) take an AgentHarborFS snapshot at the end of each
 # phase. Outside a sandbox the snapshot call is a silent no-op so the
 # same script runs vanilla too.
 
@@ -58,9 +58,9 @@ _ah_bench_log_snapshot() {
 # Used to emit per-phase AH_BENCH_PHASE_DISK markers so the harness can
 # show "what did this phase actually write to disk" alongside the timing.
 # The visible working-tree size is a *logical* upper bound on the
-# AgentFS overlay's CoW cost: when running under sandbox-agentfs the
+# AgentHarborFS overlay's CoW cost: when running under sandbox-agentharborfs the
 # real backstore delta is ≤ this number (CoW shares unchanged blocks
-# with the parent snapshot). The agentfs-proto currently exposes no
+# with the parent snapshot). The agentharborfs-proto currently exposes no
 # per-snapshot byte counter, so we report the logical size and let
 # the user interpret accordingly.
 _ah_bench_disk_bytes() {
@@ -169,7 +169,7 @@ ah_phase_begin() {
 
 # ah_phase_end
 # Emits AH_BENCH_PHASE_END=<name> elapsed=<seconds> and, when enabled, takes
-# an AgentFS snapshot. Idempotent if no phase is currently active.
+# an AgentHarborFS snapshot. Idempotent if no phase is currently active.
 ah_phase_end() {
   if [ -z "$_ah_bench_phase_name" ]; then
     return 0
@@ -203,7 +203,7 @@ ah_phase_end() {
 }
 
 # ah_snapshot <label>
-# Takes an AgentFS snapshot if AH_BENCH_TAKE_SNAPSHOTS=1 and `ah` is on PATH.
+# Takes an AgentHarborFS snapshot if AH_BENCH_TAKE_SNAPSHOTS=1 and `ah` is on PATH.
 # Errors are swallowed so a benchmark run never fails just because the
 # snapshot couldn't be taken (e.g. running outside a sandbox).
 ah_snapshot() {
@@ -231,11 +231,11 @@ ah_snapshot() {
     _ah_bench_log_snapshot "ok: $label"
     # Forward the provider's snapshot-usage line to stdout so the bench
     # harness can attribute per-phase disk cost per backend (much better
-    # than the working-tree `du -sb` upper bound for ZFS/btrfs/AgentFS).
+    # than the working-tree `du -sb` upper bound for ZFS/btrfs/AgentHarborFS).
     # The line format is:
     #   snapshot-usage:id=<id> used=<bytes|-> referenced=<bytes|-> captures_content=<0|1>
     # The harness parses it into per-phase snap_bytes maps. Captures-
-    # content=0 marks metadata-only snapshots (interpose AgentFS) where
+    # content=0 marks metadata-only snapshots (interpose AgentHarborFS) where
     # any positive byte count would be misleading. We rewrite the leading
     # token to AH_BENCH_PHASE_SNAP_USAGE=<phase> so the harness can scope
     # the figure to the phase that just ended without needing to track

@@ -485,10 +485,10 @@ ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-launcher' /usr/
 
   # Print FSKit extension activation instructions
   echo ""
-  info "To enable the AgentFS filesystem extension:"
+  info "To enable the AgentHarborFS filesystem extension:"
   info "  1. Open System Settings → General → Login Items & Extensions"
   info "  2. Click the ⓘ next to \"File System Extensions\""
-  info "  3. Enable \"AgentFSKitExtension\""
+  info "  3. Enable \"AgentHarborFSKitExtension\""
   echo ""
 
   # Offer to open System Settings

@@ -12,7 +12,7 @@ import {
   type AutoStartEvidence,
   type DaemonDiscoveryResult,
 } from './daemon-discovery.js';
-import { AgentFsController } from './agentfs.js';
+import { AgentHarborFsController } from './agentharborfs.js';
 import {
   AgentHarborChatSessionsController,
   shouldRegisterWebviewSurface,
@@ -238,7 +238,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
   });
-  const agentfs = new AgentFsController(output, {
+  const agentharborfs = new AgentHarborFsController(output, {
     getDiagnostics: () => controller.getDiagnostics(),
     refreshDaemonStatus: () => controller.refreshDaemonStatus(),
   });
@@ -261,7 +261,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     windowBroker,
     workspaceFolders,
     {
-      openPreview: uri => agentfs.openPreview(uri),
+      openPreview: uri => agentharborfs.openPreview(uri),
     },
   );
   const uriHandler = new AgentHarborUriHandler(
@@ -280,7 +280,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
     controller,
     windowBroker,
     workspaceFolders,
-    agentfs,
+    agentharborfs,
     scm,
     chatSessions,
     sidebar,
@@ -320,7 +320,7 @@ export function activate(context: vscode.ExtensionContext): AgentHarborExtension
   controller.start();
   windowBroker.start();
   workspaceFolders.start();
-  agentfs.start();
+  agentharborfs.start();
   scm.start();
   chatSessions.start();
   uriHandler.start();

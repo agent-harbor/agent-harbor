@@ -9,7 +9,7 @@
 # - The marker file exists in the workspace
 # - The marker file does NOT exist in the source (for non-in_place modes)
 #
-# Based on T16.2 from scripts/test-agentfs-sandbox.sh:
+# Based on T16.2 from scripts/test-agentharborfs-sandbox.sh:
 # "File created in sandbox did not persist to host"
 #
 # The mock-agent executes runCmd tool calls via terminal, creating a real file

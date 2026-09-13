@@ -198,12 +198,12 @@ fn unknown_docker_payloads_are_discovered_from_copy_to_root() {
 #[test]
 fn known_platform_and_interpose_payloads_map_to_documented_components() {
     assert_known_component(
-        "agentfs-interpose-shim-portable",
+        "agentharborfs-interpose-shim-portable",
         "nix/packages.nix",
         "macOS/Linux interpose shims and sandbox tools",
     );
     assert_known_component(
-        "libagentfs_interpose_shim.so",
+        "libagentharborfs_interpose_shim.so",
         "packaging/nfpm/agent-harbor-fs.yaml",
         "macOS/Linux interpose shims and sandbox tools",
     );
@@ -761,8 +761,8 @@ fn add_path_component(
         "sandbox-tools".to_string()
     } else if normalized.contains("cli/lib") || normalized.contains("onnxruntime") {
         "onnxruntime-portable".to_string()
-    } else if normalized.contains("AgentFSKitExtension.appex") {
-        "AgentFSKitExtension.appex".to_string()
+    } else if normalized.contains("AgentHarborFSKitExtension.appex") {
+        "AgentHarborFSKitExtension.appex".to_string()
     } else if normalized.contains("electron") {
         "electron".to_string()
     } else if normalized.contains(".service")
@@ -901,22 +901,22 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`claude-code-acp` and npm payload",
             aliases: &["`claude-code-acp`"],
         },
-        "agentfs-fuse" | "agentfs-fuse-musl" => ComponentRequirement {
-            canonical: "`agentfs-fuse` / `agentfs-fuse-host`",
-            aliases: &["`agentfs-fuse`"],
+        "agentharborfs-fuse" | "agentharborfs-fuse-musl" => ComponentRequirement {
+            canonical: "`agentharborfs-fuse` / `agentharborfs-fuse-host`",
+            aliases: &["`agentharborfs-fuse`"],
         },
-        "agentfs-winfsp-host" => ComponentRequirement {
-            canonical: "`agentfs-winfsp-host.exe`",
-            aliases: &["`agentfs-winfsp-host.exe`"],
+        "agentharborfs-winfsp-host" => ComponentRequirement {
+            canonical: "`agentharborfs-winfsp-host.exe`",
+            aliases: &["`agentharborfs-winfsp-host.exe`"],
         },
         "ah_sandbox_interpose_shim.dll" => ComponentRequirement {
             canonical: "`ah_sandbox_interpose_shim.dll`",
             aliases: &["`ah_sandbox_interpose_shim.dll`"],
         },
         "sandbox-tools"
-        | "agentfs-interpose-shim"
-        | "agentfs-interpose-shim-binary"
-        | "libagentfs_interpose_shim.so" => ComponentRequirement {
+        | "agentharborfs-interpose-shim"
+        | "agentharborfs-interpose-shim-binary"
+        | "libagentharborfs_interpose_shim.so" => ComponentRequirement {
             canonical: "macOS/Linux interpose shims and sandbox tools",
             aliases: &["interpose shims", "sandbox tools"],
         },
@@ -926,17 +926,17 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`ah-fs-snapshots-daemon`",
             aliases: &["`ah-fs-snapshots-daemon`"],
         },
-        "agentfs-daemon" | "agentfs-daemon-binary" | "agentfs-daemon-musl" => {
+        "agentharborfs-daemon" | "agentharborfs-daemon-binary" | "agentharborfs-daemon-musl" => {
             ComponentRequirement {
-                canonical: "`agentfs-daemon`",
-                aliases: &["`agentfs-daemon`"],
+                canonical: "`agentharborfs-daemon`",
+                aliases: &["`agentharborfs-daemon`"],
             }
         }
         "service-metadata" => ComponentRequirement {
             canonical: "systemd and launchd service metadata",
             aliases: &["systemd and launchd service metadata"],
         },
-        "agentfskitextension.appex" => ComponentRequirement {
+        "agentharborfskitextension.appex" => ComponentRequirement {
             canonical: "macOS FSKit extension",
             aliases: &["macos fskit extension", "fskit extension"],
         },

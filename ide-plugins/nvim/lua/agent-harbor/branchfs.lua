@@ -99,19 +99,19 @@ end
 
 local function manifest(resource)
   if resource.kind == "branch" then
-    return rest.agentfs_branch_manifest(daemon.endpoint, resource.id, { timeout_ms = 2000 })
+    return rest.agentharborfs_branch_manifest(daemon.endpoint, resource.id, { timeout_ms = 2000 })
   end
   if resource.kind == "snapshot" then
-    return rest.agentfs_snapshot_manifest(daemon.endpoint, resource.id, { timeout_ms = 2000 })
+    return rest.agentharborfs_snapshot_manifest(daemon.endpoint, resource.id, { timeout_ms = 2000 })
   end
   if resource.kind == "branch-base" then
-    return rest.agentfs_snapshot_manifest(daemon.endpoint, branch_base_snapshot_id(resource.id), { timeout_ms = 2000 })
+    return rest.agentharborfs_snapshot_manifest(daemon.endpoint, branch_base_snapshot_id(resource.id), { timeout_ms = 2000 })
   end
   if resource.kind == "share" and resource.source_kind == "branch" then
-    return rest.agentfs_branch_manifest(daemon.endpoint, resource.id, { token = resource.token, timeout_ms = 2000 })
+    return rest.agentharborfs_branch_manifest(daemon.endpoint, resource.id, { token = resource.token, timeout_ms = 2000 })
   end
   if resource.kind == "share" and resource.source_kind == "snapshot" then
-    return rest.agentfs_snapshot_manifest(daemon.endpoint, resource.id, { token = resource.token, timeout_ms = 2000 })
+    return rest.agentharborfs_snapshot_manifest(daemon.endpoint, resource.id, { token = resource.token, timeout_ms = 2000 })
   end
   error("unsupported BranchFS resource kind: " .. tostring(resource.kind))
 end
@@ -143,7 +143,7 @@ local function read_bytes(resource, allow_missing)
       return bytes, status.headSnapshotId or status.head_snapshot_id, true
     end
     if status.import ~= nil then
-      rest.agentfs_branch_prefetch(daemon.endpoint, resource.id, {
+      rest.agentharborfs_branch_prefetch(daemon.endpoint, resource.id, {
         prefixes = { resource.path },
         limit = 1,
         timeout_ms = 5000,
@@ -164,7 +164,7 @@ local function read_bytes(resource, allow_missing)
   if found.kind == "directory" then
     error("BranchFS path is a directory: " .. tostring(resource.path))
   end
-  return rest.agentfs_blob(daemon.endpoint, doc.algorithm or "b3", found.hash, {
+  return rest.agentharborfs_blob(daemon.endpoint, doc.algorithm or "b3", found.hash, {
     token = resource.token,
     timeout_ms = 3000,
   }),

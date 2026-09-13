@@ -10,7 +10,7 @@ last_updated: 2026-05-19
 
 ## Summary
 
-The Voice Channel is a [Communication Channel](Communication-Channels.md) implementation that enables spoken interaction with Agent Harbor. It supports two modes: real-time conversation for interactive work and async voice memos for hands-free task submission and status consumption. The key innovation is domain-vocabulary error correction, which uses the [Semantic Index](Semantic-Index.md) to rescue project-specific terms from garbled ASR transcriptions — turning "agent office" back into "AgentFS" and "a seep bridge" into "ACP bridge".
+The Voice Channel is a [Communication Channel](Communication-Channels.md) implementation that enables spoken interaction with Agent Harbor. It supports two modes: real-time conversation for interactive work and async voice memos for hands-free task submission and status consumption. The key innovation is domain-vocabulary error correction, which uses the [Semantic Index](Semantic-Index.md) to rescue project-specific terms from garbled ASR transcriptions — turning "agent office" back into "AgentHarborFS" and "a seep bridge" into "ACP bridge".
 
 ## Goals
 
@@ -664,15 +664,15 @@ The Semantic Index maintains a vocabulary table of domain terms. The corrector c
 - Edit distance (Levenshtein ≤ 2)
 - Phonetic similarity (Soundex/Metaphone)
 
-| ASR Output         | Domain Term    | Match Type            |
-| ------------------ | -------------- | --------------------- |
-| "agent office"     | "AgentFS"      | Phonetic              |
-| "a seep"           | "ACP"          | Phonetic              |
-| "fuse adapter"     | "FUSE adapter" | Case correction       |
-| "bee and 25"       | "BM25"         | Phonetic + vocabulary |
-| "cube drant"       | "Qdrant"       | Phonetic              |
-| "sequel light"     | "SQLite"       | Vocabulary            |
-| "sequel light vec" | "sqlite-vec"   | Vocabulary            |
+| ASR Output         | Domain Term     | Match Type            |
+| ------------------ | --------------- | --------------------- |
+| "agent office"     | "AgentHarborFS" | Phonetic              |
+| "a seep"           | "ACP"           | Phonetic              |
+| "fuse adapter"     | "FUSE adapter"  | Case correction       |
+| "bee and 25"       | "BM25"          | Phonetic + vocabulary |
+| "cube drant"       | "Qdrant"        | Phonetic              |
+| "sequel light"     | "SQLite"        | Vocabulary            |
+| "sequel light vec" | "sqlite-vec"    | Vocabulary            |
 
 **2. Context-Aware Correction**
 
@@ -701,7 +701,7 @@ The domain dictionary is rebuilt whenever the Semantic Index updates:
 
 ```
 1. Extract all unique terms from the vocabulary table.
-2. Add known acronyms and their expansions (ACP, AgentFS, FTS5, etc.).
+2. Add known acronyms and their expansions (ACP, AgentHarborFS, FTS5, etc.).
 3. Generate phonetic representations for each term.
 4. Build n-gram index for multi-word terms.
 5. Cache the dictionary for fast lookup during correction.

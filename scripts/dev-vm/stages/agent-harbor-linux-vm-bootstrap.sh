@@ -228,7 +228,7 @@ ah_linux_vm_systemd_override_root() {
   printf '%s\n' "$override_root"
 }
 
-ah_linux_vm_agentfs_systemctl() {
+ah_linux_vm_agentharborfs_systemctl() {
   local build_policy="$1"
   local label="$2"
   shift 2
@@ -243,17 +243,17 @@ ah_linux_vm_agentfs_systemctl() {
       sudo -n systemctl "$@" && return 0
       status=$?
     fi
-    echo "WARN: agentfs-daemon $label failed (attempt $attempt/3, status $status)" >&2
+    echo "WARN: agentharborfs-daemon $label failed (attempt $attempt/3, status $status)" >&2
     attempt=$((attempt + 1))
     sleep 2
   done
 
   if [[ "$build_policy" == "no-build" ]]; then
-    echo "WARN: deferring strict agentfs-daemon verification until after nix develop warmup" >&2
+    echo "WARN: deferring strict agentharborfs-daemon verification until after nix develop warmup" >&2
     return 0
   fi
 
-  echo "FAIL: agentfs-daemon $label failed after service repair" >&2
+  echo "FAIL: agentharborfs-daemon $label failed after service repair" >&2
   return "$status"
 }
 
@@ -384,7 +384,7 @@ UNIT
 ExecStart=
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never
 Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin
-Environment=AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock
+Environment=AGENTHARBORFS_INTERPOSE_SOCKET=/var/lib/agentharborfs-daemon/agentharborfs.sock
 Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell
 Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell
 Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop
@@ -408,7 +408,7 @@ UNIT
 
   sudo -n install -d -m 0755 /etc/sudoers.d
   {
-    echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
+    echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTHARBORFS_INTERPOSE_SOCKET AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
     echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *'
   } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
   sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah
@@ -420,7 +420,7 @@ UNIT
   fi
 }
 
-ah_linux_vm_install_agentfs_daemon_systemd_override() {
+ah_linux_vm_install_agentharborfs_daemon_systemd_override() {
   local build_policy="${1:-build}"
   if [[ "$BASE_FLAVOR" != "nixos" ]]; then
     return 0
@@ -429,73 +429,73 @@ ah_linux_vm_install_agentfs_daemon_systemd_override() {
     return 0
   fi
   if ! ah_project_can_sudo; then
-    echo "WARN: sudo unavailable; cannot repair agentfs-daemon.service" >&2
+    echo "WARN: sudo unavailable; cannot repair agentharborfs-daemon.service" >&2
     return 0
   fi
 
-  local daemon_source="${AH_HOST_AGENTFS_DAEMON_BINARY:-/tmp/ah-vm-build/host-agentfs-daemon}"
-  if [[ ! -x "$daemon_source" && -x "$SOURCE_TARGET_ROOT/debug/agentfs-daemon" ]]; then
-    daemon_source="$SOURCE_TARGET_ROOT/debug/agentfs-daemon"
+  local daemon_source="${AH_HOST_AGENTHARBORFS_DAEMON_BINARY:-/tmp/ah-vm-build/host-agentharborfs-daemon}"
+  if [[ ! -x "$daemon_source" && -x "$SOURCE_TARGET_ROOT/debug/agentharborfs-daemon" ]]; then
+    daemon_source="$SOURCE_TARGET_ROOT/debug/agentharborfs-daemon"
   fi
 
   if [[ ! -x "$daemon_source" ]]; then
     if [[ "$build_policy" == "no-build" ]]; then
-      echo ">>> host-built agentfs-daemon missing; deferring in-VM build until after nix develop warmup" >&2
+      echo ">>> host-built agentharborfs-daemon missing; deferring in-VM build until after nix develop warmup" >&2
       return 0
     fi
-    echo ">>> building agentfs-daemon for in-VM service repair" >&2
-    ah_project_run_devshell_command cargo build -p agentfs-daemon --locked
-    daemon_source="$TARGET_ROOT/debug/agentfs-daemon"
+    echo ">>> building agentharborfs-daemon for in-VM service repair" >&2
+    ah_project_run_devshell_command cargo build -p agentharborfs-daemon --locked
+    daemon_source="$TARGET_ROOT/debug/agentharborfs-daemon"
   fi
 
   if [[ ! -x "$daemon_source" ]]; then
-    echo "FAIL: agentfs-daemon binary unavailable after build at '$daemon_source'" >&2
+    echo "FAIL: agentharborfs-daemon binary unavailable after build at '$daemon_source'" >&2
     return 6
   fi
 
-  echo ">>> installing agentfs-daemon from $daemon_source" >&2
+  echo ">>> installing agentharborfs-daemon from $daemon_source" >&2
   local override_root=""
-  if ! override_root="$(ah_linux_vm_systemd_override_root agentfs-daemon)"; then
+  if ! override_root="$(ah_linux_vm_systemd_override_root agentharborfs-daemon)"; then
     if [[ "$build_policy" == "no-build" ]]; then
       return 0
     fi
-    echo "FAIL: no writable systemd override root for agentfs-daemon repair" >&2
+    echo "FAIL: no writable systemd override root for agentharborfs-daemon repair" >&2
     return 6
   fi
 
-  local agentfs_group=root
+  local agentharborfs_group=root
   if getent group ah-enroll-client >/dev/null 2>&1; then
-    agentfs_group=ah-enroll-client
+    agentharborfs_group=ah-enroll-client
   fi
 
   sudo -n install -d -m 0755 /usr/local/bin
-  sudo -n install -m 0755 "$daemon_source" /usr/local/bin/agentfs-daemon
-  sudo -n install -d -o root -g "$agentfs_group" -m 2750 /var/lib/agentfs-daemon
-  sudo -n install -d -o root -g root -m 0750 /var/lib/agentfs-daemon/backstore
-  sudo -n install -d -m 0755 "$override_root/agentfs-daemon.service.d"
-  sudo -n tee "$override_root/agentfs-daemon.service.d/10-local-agentfs-daemon.conf" >/dev/null <<'UNIT'
+  sudo -n install -m 0755 "$daemon_source" /usr/local/bin/agentharborfs-daemon
+  sudo -n install -d -o root -g "$agentharborfs_group" -m 2750 /var/lib/agentharborfs-daemon
+  sudo -n install -d -o root -g root -m 0750 /var/lib/agentharborfs-daemon/backstore
+  sudo -n install -d -m 0755 "$override_root/agentharborfs-daemon.service.d"
+  sudo -n tee "$override_root/agentharborfs-daemon.service.d/10-local-agentharborfs-daemon.conf" >/dev/null <<'UNIT'
 [Service]
 ExecStart=
-ExecStartPre=/run/current-system/sw/bin/sh -c 'agentfs_group=root; if /run/current-system/sw/bin/getent group ah-enroll-client >/dev/null 2>&1; then agentfs_group=ah-enroll-client; fi; /run/current-system/sw/bin/install -d -o root -g "$agentfs_group" -m 2750 /var/lib/agentfs-daemon; /run/current-system/sw/bin/install -d -o root -g root -m 0750 /var/lib/agentfs-daemon/backstore; /run/current-system/sw/bin/rm -f /var/lib/agentfs-daemon/agentfs.sock'
-ExecStart=/usr/local/bin/agentfs-daemon /var/lib/agentfs-daemon/agentfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentfs-daemon/backstore
+ExecStartPre=/run/current-system/sw/bin/sh -c 'agentharborfs_group=root; if /run/current-system/sw/bin/getent group ah-enroll-client >/dev/null 2>&1; then agentharborfs_group=ah-enroll-client; fi; /run/current-system/sw/bin/install -d -o root -g "$agentharborfs_group" -m 2750 /var/lib/agentharborfs-daemon; /run/current-system/sw/bin/install -d -o root -g root -m 0750 /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/rm -f /var/lib/agentharborfs-daemon/agentharborfs.sock'
+ExecStart=/usr/local/bin/agentharborfs-daemon /var/lib/agentharborfs-daemon/agentharborfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentharborfs-daemon/backstore
 UMask=0007
 UNIT
 
-  ah_linux_vm_agentfs_systemctl "$build_policy" "daemon-reload" daemon-reload
-  ah_linux_vm_agentfs_systemctl "$build_policy" "reset-failed" reset-failed agentfs-daemon.service
-  ah_linux_vm_agentfs_systemctl "$build_policy" "enable/start" enable --now agentfs-daemon.service
-  ah_linux_vm_agentfs_systemctl "$build_policy" "active check" is-active --quiet agentfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "daemon-reload" daemon-reload
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "reset-failed" reset-failed agentharborfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "enable/start" enable --now agentharborfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "active check" is-active --quiet agentharborfs-daemon.service
 
   if [[ "$build_policy" == "no-build" ]]; then
-    if ! sudo -n test -S /var/lib/agentfs-daemon/agentfs.sock 2>/dev/null; then
-      echo "WARN: deferring strict agentfs-daemon socket verification until after nix develop warmup" >&2
+    if ! sudo -n test -S /var/lib/agentharborfs-daemon/agentharborfs.sock 2>/dev/null; then
+      echo "WARN: deferring strict agentharborfs-daemon socket verification until after nix develop warmup" >&2
     fi
     return 0
   fi
 
-  sudo -n test -S /var/lib/agentfs-daemon/agentfs.sock
+  sudo -n test -S /var/lib/agentharborfs-daemon/agentharborfs.sock
   if "$id_bin" ah-enroll >/dev/null 2>&1; then
-    sudo -n -u ah-enroll test -w /var/lib/agentfs-daemon/agentfs.sock
+    sudo -n -u ah-enroll test -w /var/lib/agentharborfs-daemon/agentharborfs.sock
   fi
 }
 
@@ -583,8 +583,8 @@ if [[ -x "$HOST_AH" ]]; then
 else
   echo "WARN: host-built ah missing; keeping base-image binary" >&2
 fi
-ah_project_install_agentfs_interpose_shim "$SOURCE_ROOT"
-ah_linux_vm_install_agentfs_daemon_systemd_override no-build
+ah_project_install_agentharborfs_interpose_shim "$SOURCE_ROOT"
+ah_linux_vm_install_agentharborfs_daemon_systemd_override no-build
 
 if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
   if ! command -v nix >/dev/null 2>&1; then
@@ -607,7 +607,7 @@ if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
       ah_project_install_cached_devshell "$PROJECT_ROOT"
     fi
     ah_project_verify_cached_devshell_agent_clis
-    ah_linux_vm_install_agentfs_daemon_systemd_override
+    ah_linux_vm_install_agentharborfs_daemon_systemd_override
   else
     echo "FAIL: no flake.nix at $PROJECT_ROOT" >&2
     exit 5

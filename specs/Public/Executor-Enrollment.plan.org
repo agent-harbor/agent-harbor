@@ -538,18 +538,18 @@ References (specs + key source files):
     unrelated failures: acp-client-runs-scenario sandboxed_matrix_fs_isolation
     test_full_matrix_fs_and_sandbox_via_rest_api, test_write_isolation_via_rest_api;
     ah-rest-server auto_snapshot::tests::diff_emitted_after_second_file_edit;
-    ah-tui snapshot render tests; cargo-test-catalog agentfs external harness tests;
-    fs-snapshots-test-harness agentfs_provider_matrix_linux; sandbox-core::acceptance_e2e
+    ah-tui snapshot render tests; cargo-test-catalog agentharborfs external harness tests;
+    fs-snapshots-test-harness agentharborfs_provider_matrix_linux; sandbox-core::acceptance_e2e
     test_concurrent_sandboxes). just lint-rust passed; prek run unavailable
     (command not found).
     2026-02-15: Added exec identity example scripts for OpenSSL, step-ca, and cfssl
     under examples/exec-identity. Ran just test-rust-single test_exec_provider_runs_command
     (pass). Ran just test-rust (timed out after 600s; failures include
     acp-client-runs-scenario::sandboxed_matrix_fs_isolation test_full_matrix_fs_and_sandbox_via_rest_api,
-    cargo-test-catalog::external_harness ext::agentfs_orphan_cleanup_on_restart,
-    ext::agentfs_process_isolation, ext::agentfs_provider_telemetry,
-    ext::agentfs_single_test_flag, ext::agentfs_writable_carveouts,
-    fs-snapshots-test-harness::smoke agentfs_provider_matrix_linux, and
+    cargo-test-catalog::external_harness ext::agentharborfs_orphan_cleanup_on_restart,
+    ext::agentharborfs_process_isolation, ext::agentharborfs_provider_telemetry,
+    ext::agentharborfs_single_test_flag, ext::agentharborfs_writable_carveouts,
+    fs-snapshots-test-harness::smoke agentharborfs_provider_matrix_linux, and
     sandbox-core::acceptance_e2e test_concurrent_sandboxes timeout; run was still
     executing acp-client-runs-scenario::matrix_native_tui test_native_tui_multi_agent
     when terminated). Ran just lint-rust (pass). prek run unavailable (command not found).
@@ -2300,7 +2300,7 @@ References (specs + key source files):
      =503 + executor_unreachable= response. The in-daemon dispatcher
      ([`crate::server::pull_rpc_dispatcher`] in =ah-cli=) decodes
      inbound bidi streams and routes them to a `LocalServices` trait
-     (production wires AgentFS branch service + recorder; tests inject
+     (production wires AgentHarborFS branch service + recorder; tests inject
      `MockBranchService`). The presence registry is now wired into
      [`AppState`] alongside the heartbeat ingest endpoint
      (=POST /api/v1/executors/{id}/heartbeat=). The on-wire
@@ -2318,7 +2318,7 @@ References (specs + key source files):
        plan's scope-cut note).
      - The dispatcher's `LocalServices` trait is currently exercised
        only by `MockBranchService`. Real wiring to a live in-VM
-       AgentFS instance + the recorder needs the
+       AgentHarborFS instance + the recorder needs the
        executor-side daemon to actually own those services — that
        work is part of the follow-up to land alongside the persistent
        `sessions.executor_id` column.
@@ -2338,7 +2338,7 @@ References (specs + key source files):
    =ExecutorControl= service so server-side REST handlers like
    =/sessions/{id}/diff= can forward to the enrollment-agent daemon
    over QUIC and the daemon can dispatch to the right local service
-   (AgentFS branch service, recorder, session process).
+   (AgentHarborFS branch service, recorder, session process).
 
    Required for any session whose live workspace lives on a remote
    executor; without this, those endpoints can only ever return
@@ -2355,7 +2355,7 @@ References (specs + key source files):
       =crates/ah-executor-control-proto=.
     - [X] Server-side REST handler routing: each REST handler
       consults [`crate::executor_routing::ExecutorSessionRouter`]
-      and falls through to the local AgentFS path when the router
+      and falls through to the local AgentHarborFS path when the router
       returns =None= or =ExecutorRoute::Local=. Currently wired for
       =GET /sessions/{id}/diff=,
       =GET /branches/{id}/files/{path}=, and

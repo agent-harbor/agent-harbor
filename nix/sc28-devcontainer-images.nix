@@ -55,17 +55,18 @@
             cp ${ciDevshellClosure}/store-paths $out/etc/ah-ci-devshell-store-paths
             touch $out/etc/ah-ci-devshell-store-baked
           '';
-      # SC31: the in-VM AgentFS control-plane daemon — baked alongside
+      # SC31: the in-VM AgentHarborFS control-plane daemon — baked alongside
       # `ah` so the in-VM `InVmLocalServices::execute_agent` can wire an
-      # `AgentFsProvider` to it (closes the SC30 in-VM AgentFS gap).
-      agentfsDaemonPackage = config.legacyPackages.agentfs-daemon-binary or null;
-      agentfsInterposeShimPackage = config.legacyPackages.agentfs-interpose-shim-binary or null;
+      # `AgentHarborFsProvider` to it (closes the SC30 in-VM AgentHarborFS gap).
+      agentharborfsDaemonPackage = config.legacyPackages.agentharborfs-daemon-binary or null;
+      agentharborfsInterposeShimPackage =
+        config.legacyPackages.agentharborfs-interpose-shim-binary or null;
       # SC28/SC31: privileged snapshot + FUSE helpers are also part of
       # the usable in-container development surface. Without them the
       # container has sudo but cannot start `ah-fs-snapshots-daemon` or
-      # mount AgentFS branches.
+      # mount AgentHarborFS branches.
       fsSnapshotsDaemonPackage = config.legacyPackages.ah-fs-snapshot-daemon-binary or null;
-      agentfsFusePackage = config.legacyPackages.agentfs-fuse-binary or null;
+      agentharborfsFusePackage = config.legacyPackages.agentharborfs-fuse-binary or null;
 
       # Docker's overlay2 driver enforces 128 lower directories. Moby's layer
       # store independently caps immutable image chains at 125 so graphdrivers
@@ -125,7 +126,7 @@
         mkdir -p $out/etc/pam.d $out/etc/sudoers.d $out/usr/bin
         ln -s /bin/env $out/usr/bin/env
         cat >$out/etc/fuse.conf <<'FUSE_CONF'
-        # Required for AgentFS mounts created with the allow_other option.
+        # Required for AgentHarborFS mounts created with the allow_other option.
         user_allow_other
         FUSE_CONF
         chmod 0444 $out/etc/fuse.conf
@@ -142,7 +143,7 @@
         SUDOERS_AGENT
         chmod 0440 $out/etc/sudoers.d/agent
         cat >$out/etc/sudoers.d/ah-enroll-agent <<'SUDOERS_AH_ENROLL_AGENT'
-        Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
+        Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTHARBORFS_INTERPOSE_SOCKET AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
         ah-enroll ALL=(root) NOPASSWD: SETENV: /bin/ah --log-file /dev/null server drop-privs-exec *
         ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *
         SUDOERS_AH_ENROLL_AGENT
@@ -164,15 +165,15 @@
       entrypointShim = pkgs.writeShellScriptBin "ah-container-entrypoint" ''
         set -euo pipefail
 
-        agentfs_pid=""
+        agentharborfs_pid=""
         dispatch_pid=""
-        agentfs_socket=""
-        agentfs_socket_path=""
-        agentfs_socket_identity=""
-        agentfs_log=""
-        agentfs_lock_fd=""
-        agentfs_state_anchor=""
-        agentfs_started=0
+        agentharborfs_socket=""
+        agentharborfs_socket_path=""
+        agentharborfs_socket_identity=""
+        agentharborfs_log=""
+        agentharborfs_lock_fd=""
+        agentharborfs_state_anchor=""
+        agentharborfs_started=0
         completed_pid=""
         forwarded_signal=""
 
@@ -189,7 +190,7 @@
           trap ':' USR1
           (
             # The timer must not extend ownership of the state-directory lock.
-            exec {agentfs_lock_fd}<&-
+            exec {agentharborfs_lock_fd}<&-
             ${pkgs.coreutils}/bin/sleep "$timeout_seconds"
             kill -USR1 "$$"
           ) &
@@ -237,31 +238,31 @@
         }
 
         remove_started_socket() {
-          if [ "$agentfs_started" -ne 1 ] \
-            || [ -z "$agentfs_socket_path" ] \
-            || [ -z "$agentfs_socket_identity" ] \
-            || [ -L "$agentfs_socket_path" ] \
-            || [ ! -S "$agentfs_socket_path" ]; then
+          if [ "$agentharborfs_started" -ne 1 ] \
+            || [ -z "$agentharborfs_socket_path" ] \
+            || [ -z "$agentharborfs_socket_identity" ] \
+            || [ -L "$agentharborfs_socket_path" ] \
+            || [ ! -S "$agentharborfs_socket_path" ]; then
             return 0
           fi
 
           local current_identity
-          current_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_socket_path" 2>/dev/null)" \
+          current_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentharborfs_socket_path" 2>/dev/null)" \
             || return 0
-          if [ "$current_identity" = "$agentfs_socket_identity" ]; then
-            ${pkgs.coreutils}/bin/rm -f -- "$agentfs_socket_path"
+          if [ "$current_identity" = "$agentharborfs_socket_identity" ]; then
+            ${pkgs.coreutils}/bin/rm -f -- "$agentharborfs_socket_path"
           fi
         }
 
-        cleanup_agentfs() {
+        cleanup_agentharborfs() {
           local status=$?
           local cleanup_signal="''${forwarded_signal:-TERM}"
           trap - EXIT HUP INT TERM
 
           stop_and_reap "$dispatch_pid" "$cleanup_signal"
           dispatch_pid=""
-          stop_and_reap "$agentfs_pid" "$cleanup_signal"
-          agentfs_pid=""
+          stop_and_reap "$agentharborfs_pid" "$cleanup_signal"
+          agentharborfs_pid=""
           remove_started_socket
 
           exit "$status"
@@ -274,13 +275,13 @@
           if [ -n "$dispatch_pid" ] && ! child_is_reaped "$dispatch_pid"; then
             kill -"$signal" "$dispatch_pid" 2>/dev/null || true
           fi
-          if [ -n "$agentfs_pid" ] && ! child_is_reaped "$agentfs_pid"; then
-            kill -"$signal" "$agentfs_pid" 2>/dev/null || true
+          if [ -n "$agentharborfs_pid" ] && ! child_is_reaped "$agentharborfs_pid"; then
+            kill -"$signal" "$agentharborfs_pid" 2>/dev/null || true
           fi
           return "$interrupted_status"
         }
 
-        trap cleanup_agentfs EXIT
+        trap cleanup_agentharborfs EXIT
         trap 'forward_signal HUP' HUP
         trap 'forward_signal INT' INT
         trap 'forward_signal TERM' TERM
@@ -291,29 +292,29 @@
           ah server bootstrap-from-carrier --allow-missing-carrier
         fi
 
-        agentfs_socket_accessible() {
-          [ -n "$agentfs_state_anchor" ] || return 1
+        agentharborfs_socket_accessible() {
+          [ -n "$agentharborfs_state_anchor" ] || return 1
           [ ! -L "$state_dir" ] || return 1
           [ -d "$state_dir" ] || return 1
 
           local current_state_identity anchored_state_identity
           current_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$state_dir")" \
             || return 1
-          anchored_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_state_anchor")" \
+          anchored_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentharborfs_state_anchor")" \
             || return 1
           [ "$current_state_identity" = "$anchored_state_identity" ] || return 1
 
-          [ -S "$agentfs_socket_path" ] || return 1
+          [ -S "$agentharborfs_socket_path" ] || return 1
 
-          [ ! -L "$agentfs_socket_path" ] || return 1
+          [ ! -L "$agentharborfs_socket_path" ] || return 1
 
           local socket_mode socket_owner socket_group socket_identity mode_bits
-          socket_mode="$(${pkgs.coreutils}/bin/stat -Lc '%a' -- "$agentfs_socket_path")" || return 1
-          socket_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$agentfs_socket_path")" || return 1
-          socket_group="$(${pkgs.coreutils}/bin/stat -Lc '%g' -- "$agentfs_socket_path")" || return 1
-          socket_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_socket_path")" \
+          socket_mode="$(${pkgs.coreutils}/bin/stat -Lc '%a' -- "$agentharborfs_socket_path")" || return 1
+          socket_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$agentharborfs_socket_path")" || return 1
+          socket_group="$(${pkgs.coreutils}/bin/stat -Lc '%g' -- "$agentharborfs_socket_path")" || return 1
+          socket_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentharborfs_socket_path")" \
             || return 1
-          [ "$socket_identity" = "$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_socket")" ] \
+          [ "$socket_identity" = "$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentharborfs_socket")" ] \
             || return 1
           mode_bits=$((8#$socket_mode))
 
@@ -322,7 +323,7 @@
             # client group. Check the effective credentials of both production
             # clients, not merely the socket's textual mode.
             [ "$socket_owner" -eq 0 ] || return 1
-            [ "$socket_group" -eq "$(${pkgs.coreutils}/bin/stat -Lc '%g' -- "$agentfs_state_anchor")" ] \
+            [ "$socket_group" -eq "$(${pkgs.coreutils}/bin/stat -Lc '%g' -- "$agentharborfs_state_anchor")" ] \
               || return 1
             (( (mode_bits & 0660) == 0660 )) || return 1
             (( (mode_bits & 0007) == 0 )) || return 1
@@ -335,7 +336,7 @@
                 --reuid="$uid" \
                 --regid="$gid" \
                 --init-groups \
-                ${pkgs.netcat-openbsd}/bin/nc -z -w 1 -U "$agentfs_socket" \
+                ${pkgs.netcat-openbsd}/bin/nc -z -w 1 -U "$agentharborfs_socket" \
                 >/dev/null 2>&1 || return 1
             done
           else
@@ -345,51 +346,51 @@
             [ "$socket_owner" -eq "$(${pkgs.coreutils}/bin/id -u)" ] || return 1
             (( (mode_bits & 0600) == 0600 )) || return 1
             (( (mode_bits & 0077) == 0 )) || return 1
-            ${pkgs.netcat-openbsd}/bin/nc -z -w 1 -U "$agentfs_socket" \
+            ${pkgs.netcat-openbsd}/bin/nc -z -w 1 -U "$agentharborfs_socket" \
               >/dev/null 2>&1 || return 1
           fi
         }
 
-        report_agentfs_failure() {
+        report_agentharborfs_failure() {
           printf 'ah-container-entrypoint: %s\n' "$1" >&2
-          if [ -n "$agentfs_log" ] && [ -f "$agentfs_log" ]; then
-            printf '%s\n' '--- agentfs-daemon log (last 50 lines) ---' >&2
-            ${pkgs.coreutils}/bin/tail -n 50 "$agentfs_log" >&2 || true
+          if [ -n "$agentharborfs_log" ] && [ -f "$agentharborfs_log" ]; then
+            printf '%s\n' '--- agentharborfs-daemon log (last 50 lines) ---' >&2
+            ${pkgs.coreutils}/bin/tail -n 50 "$agentharborfs_log" >&2 || true
           fi
         }
 
-        # SC31: an image containing `agentfs-daemon` advertises AgentFS-backed
+        # SC31: an image containing `agentharborfs-daemon` advertises AgentHarborFS-backed
         # sessions. Start it before enrollment and require a usable control
         # socket; dispatch never silently continues with raw workspace access.
         # Root uses the same setgid group/umask contract as the NixOS service.
         # The configured non-root image user instead receives an owner-only
         # state tree and socket, requiring no privileged ownership operation.
-        if command -v agentfs-daemon >/dev/null 2>&1; then
-          state_dir="''${AGENTFS_STATE_DIR:-/tmp/agentfs-daemon}"
-          agentfs_socket="$state_dir/agentfs.sock"
-          export AGENTFS_INTERPOSE_SOCKET="$agentfs_socket"
+        if command -v agentharborfs-daemon >/dev/null 2>&1; then
+          state_dir="''${AGENTHARBORFS_STATE_DIR:-/tmp/agentharborfs-daemon}"
+          agentharborfs_socket="$state_dir/agentharborfs.sock"
+          export AGENTHARBORFS_INTERPOSE_SOCKET="$agentharborfs_socket"
 
           if [ -L "$state_dir" ]; then
-            report_agentfs_failure "refusing symlinked AgentFS state directory at $state_dir"
+            report_agentharborfs_failure "refusing symlinked AgentHarborFS state directory at $state_dir"
             exit 1
           fi
 
           current_uid="$(${pkgs.coreutils}/bin/id -u)"
           if [ -e "$state_dir" ]; then
             if [ ! -d "$state_dir" ]; then
-              report_agentfs_failure "refusing non-directory AgentFS state path at $state_dir"
+              report_agentharborfs_failure "refusing non-directory AgentHarborFS state path at $state_dir"
               exit 1
             fi
             state_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$state_dir")"
             if [ "$state_owner" -ne "$current_uid" ]; then
-              report_agentfs_failure \
-                "refusing AgentFS state directory owned by uid $state_owner at $state_dir"
+              report_agentharborfs_failure \
+                "refusing AgentHarborFS state directory owned by uid $state_owner at $state_dir"
               exit 1
             fi
             state_mode="$(${pkgs.coreutils}/bin/stat -Lc '%a' -- "$state_dir")"
             if (( (8#$state_mode & 0022) != 0 )); then
-              report_agentfs_failure \
-                "refusing writable-by-others AgentFS state directory mode $state_mode at $state_dir"
+              report_agentharborfs_failure \
+                "refusing writable-by-others AgentHarborFS state directory mode $state_mode at $state_dir"
               exit 1
             fi
           else
@@ -399,130 +400,130 @@
           state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$state_dir")"
           # Lock the directory inode itself. Opening a lock file here would
           # follow a hostile symlink before flock(1) ever saw the descriptor.
-          exec {agentfs_lock_fd}<"$state_dir"
-          if ! ${pkgs.util-linux}/bin/flock --exclusive --nonblock "$agentfs_lock_fd"; then
-            report_agentfs_failure "another entrypoint owns AgentFS state directory $state_dir"
+          exec {agentharborfs_lock_fd}<"$state_dir"
+          if ! ${pkgs.util-linux}/bin/flock --exclusive --nonblock "$agentharborfs_lock_fd"; then
+            report_agentharborfs_failure "another entrypoint owns AgentHarborFS state directory $state_dir"
             exit 1
           fi
-          agentfs_state_anchor="/proc/$$/fd/$agentfs_lock_fd"
-          anchored_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_state_anchor")"
+          agentharborfs_state_anchor="/proc/$$/fd/$agentharborfs_lock_fd"
+          anchored_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentharborfs_state_anchor")"
           current_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$state_dir")" \
             || current_state_identity=""
           if [ "$state_identity" != "$anchored_state_identity" ] \
             || [ "$current_state_identity" != "$anchored_state_identity" ] \
             || [ -L "$state_dir" ]; then
-            report_agentfs_failure "AgentFS state directory changed while acquiring its lock at $state_dir"
+            report_agentharborfs_failure "AgentHarborFS state directory changed while acquiring its lock at $state_dir"
             exit 1
           fi
 
           if [ "$current_uid" -eq 0 ]; then
-            ${pkgs.coreutils}/bin/chown root:ah-enroll-client "$agentfs_state_anchor"
-            ${pkgs.coreutils}/bin/chmod 2750 "$agentfs_state_anchor"
+            ${pkgs.coreutils}/bin/chown root:ah-enroll-client "$agentharborfs_state_anchor"
+            ${pkgs.coreutils}/bin/chmod 2750 "$agentharborfs_state_anchor"
             backstore_mode=0750
             daemon_umask=0007
           else
-            ${pkgs.coreutils}/bin/chmod 0700 "$agentfs_state_anchor"
+            ${pkgs.coreutils}/bin/chmod 0700 "$agentharborfs_state_anchor"
             backstore_mode=0700
             daemon_umask=0077
           fi
 
-          backstore_path="$agentfs_state_anchor/backstore"
+          backstore_path="$agentharborfs_state_anchor/backstore"
           if [ -L "$backstore_path" ]; then
-            report_agentfs_failure "refusing symlinked AgentFS backstore at $state_dir/backstore"
+            report_agentharborfs_failure "refusing symlinked AgentHarborFS backstore at $state_dir/backstore"
             exit 1
           fi
           if [ -e "$backstore_path" ]; then
             if [ ! -d "$backstore_path" ]; then
-              report_agentfs_failure "refusing non-directory AgentFS backstore at $state_dir/backstore"
+              report_agentharborfs_failure "refusing non-directory AgentHarborFS backstore at $state_dir/backstore"
               exit 1
             fi
             backstore_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$backstore_path")"
             if [ "$backstore_owner" -ne "$current_uid" ]; then
-              report_agentfs_failure \
-                "refusing AgentFS backstore owned by uid $backstore_owner at $state_dir/backstore"
+              report_agentharborfs_failure \
+                "refusing AgentHarborFS backstore owned by uid $backstore_owner at $state_dir/backstore"
               exit 1
             fi
           else
             ${pkgs.coreutils}/bin/install -d -m "$backstore_mode" "$backstore_path"
           fi
           ${pkgs.coreutils}/bin/chmod "$backstore_mode" "$backstore_path"
-          agentfs_socket_path="$agentfs_state_anchor/agentfs.sock"
-          agentfs_log="$(${pkgs.coreutils}/bin/mktemp "$agentfs_state_anchor/agentfs-daemon.XXXXXX.log")"
-          ${pkgs.coreutils}/bin/chmod 0600 "$agentfs_log"
+          agentharborfs_socket_path="$agentharborfs_state_anchor/agentharborfs.sock"
+          agentharborfs_log="$(${pkgs.coreutils}/bin/mktemp "$agentharborfs_state_anchor/agentharborfs-daemon.XXXXXX.log")"
+          ${pkgs.coreutils}/bin/chmod 0600 "$agentharborfs_log"
 
-          if [ -L "$agentfs_socket_path" ]; then
-            report_agentfs_failure "refusing symlinked AgentFS socket at $agentfs_socket"
+          if [ -L "$agentharborfs_socket_path" ]; then
+            report_agentharborfs_failure "refusing symlinked AgentHarborFS socket at $agentharborfs_socket"
             exit 1
           fi
-          if [ -e "$agentfs_socket_path" ]; then
-            if [ ! -S "$agentfs_socket_path" ]; then
-              report_agentfs_failure \
-                "refusing to remove non-socket path at $agentfs_socket"
+          if [ -e "$agentharborfs_socket_path" ]; then
+            if [ ! -S "$agentharborfs_socket_path" ]; then
+              report_agentharborfs_failure \
+                "refusing to remove non-socket path at $agentharborfs_socket"
               exit 1
             fi
-            socket_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$agentfs_socket_path")"
+            socket_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$agentharborfs_socket_path")"
             if [ "$socket_owner" -ne "$current_uid" ]; then
-              report_agentfs_failure \
-                "refusing to remove AgentFS socket owned by uid $socket_owner at $agentfs_socket"
+              report_agentharborfs_failure \
+                "refusing to remove AgentHarborFS socket owned by uid $socket_owner at $agentharborfs_socket"
               exit 1
             fi
-            if ${pkgs.netcat-openbsd}/bin/nc -z -w 1 -U "$agentfs_socket" \
+            if ${pkgs.netcat-openbsd}/bin/nc -z -w 1 -U "$agentharborfs_socket" \
               >/dev/null 2>&1; then
-              report_agentfs_failure "AgentFS socket is already active at $agentfs_socket"
+              report_agentharborfs_failure "AgentHarborFS socket is already active at $agentharborfs_socket"
               exit 1
             fi
-            ${pkgs.coreutils}/bin/rm -f -- "$agentfs_socket_path"
+            ${pkgs.coreutils}/bin/rm -f -- "$agentharborfs_socket_path"
           fi
 
-          agentfs_started=1
+          agentharborfs_started=1
           (
             # The supervisor alone owns the flock. Descendants must not keep
             # the directory locked after the entrypoint has reaped them.
-            exec {agentfs_lock_fd}<&-
+            exec {agentharborfs_lock_fd}<&-
             # Bash marks asynchronous children as ignoring SIGINT. Install a
             # caught disposition so exec(2) resets all three signals to their
             # defaults in the daemon instead of preserving SIG_IGN.
             trap ':' HUP INT TERM
             umask "$daemon_umask"
-            exec agentfs-daemon "$agentfs_socket_path" \
+            exec agentharborfs-daemon "$agentharborfs_socket_path" \
                 --backstore-mode HostFs \
                 --backstore-root "$backstore_path" \
-                >"$agentfs_log" 2>&1
+                >"$agentharborfs_log" 2>&1
           ) &
-          agentfs_pid=$!
+          agentharborfs_pid=$!
 
-          ready_timeout="''${AGENTFS_READY_TIMEOUT_SECONDS:-10}"
+          ready_timeout="''${AGENTHARBORFS_READY_TIMEOUT_SECONDS:-10}"
           case "$ready_timeout" in
             ""|*[!0-9]*|0)
-              report_agentfs_failure \
-                "AGENTFS_READY_TIMEOUT_SECONDS must be a positive integer, got '$ready_timeout'"
+              report_agentharborfs_failure \
+                "AGENTHARBORFS_READY_TIMEOUT_SECONDS must be a positive integer, got '$ready_timeout'"
               exit 1
               ;;
           esac
 
           ready_deadline=$((SECONDS + ready_timeout))
-          while ! agentfs_socket_accessible; do
-            if ! kill -0 "$agentfs_pid" 2>/dev/null; then
+          while ! agentharborfs_socket_accessible; do
+            if ! kill -0 "$agentharborfs_pid" 2>/dev/null; then
               set +e
-              wait "$agentfs_pid"
+              wait "$agentharborfs_pid"
               daemon_status=$?
               set -e
-              agentfs_pid=""
-              report_agentfs_failure \
-                "agentfs-daemon exited with status $daemon_status before its control socket became usable"
+              agentharborfs_pid=""
+              report_agentharborfs_failure \
+                "agentharborfs-daemon exited with status $daemon_status before its control socket became usable"
               exit 1
             fi
             if (( SECONDS >= ready_deadline )); then
-              report_agentfs_failure \
-                "timed out after ''${ready_timeout}s waiting for an accessible Unix socket at $agentfs_socket"
+              report_agentharborfs_failure \
+                "timed out after ''${ready_timeout}s waiting for an accessible Unix socket at $agentharborfs_socket"
               exit 1
             fi
             ${pkgs.coreutils}/bin/sleep 0.05
           done
-          agentfs_socket_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_socket_path")"
+          agentharborfs_socket_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentharborfs_socket_path")"
         fi
 
-        # Phase 2: select the long-lived process. With AgentFS enabled the
+        # Phase 2: select the long-lived process. With AgentHarborFS enabled the
         # entrypoint remains as a supervisor so it can stop the daemon and
         # remove the control socket when dispatch exits or a signal arrives.
         if [ $# -gt 0 ]; then
@@ -533,27 +534,27 @@
           dispatch_command=( /bin/sh -l )
         fi
 
-        if [ "$agentfs_started" -eq 0 ]; then
+        if [ "$agentharborfs_started" -eq 0 ]; then
           trap - EXIT HUP INT TERM
           exec "''${dispatch_command[@]}"
         fi
 
         (
-          exec {agentfs_lock_fd}<&-
+          exec {agentharborfs_lock_fd}<&-
           trap ':' HUP INT TERM
           exec "''${dispatch_command[@]}"
         ) &
         dispatch_pid=$!
         completed_pid=""
         set +e
-        wait -n -p completed_pid "$dispatch_pid" "$agentfs_pid"
+        wait -n -p completed_pid "$dispatch_pid" "$agentharborfs_pid"
         completed_status=$?
         set -e
 
-        if [ "''${completed_pid:-}" = "$agentfs_pid" ]; then
-          agentfs_pid=""
-          report_agentfs_failure \
-            "agentfs-daemon exited with status $completed_status while the container workload was running"
+        if [ "''${completed_pid:-}" = "$agentharborfs_pid" ]; then
+          agentharborfs_pid=""
+          report_agentharborfs_failure \
+            "agentharborfs-daemon exited with status $completed_status while the container workload was running"
           if [ "$completed_status" -eq 0 ]; then
             completed_status=1
           fi
@@ -626,15 +627,15 @@
             ++ lib.optionals (ciDevshellMarker != null) [
               ciDevshellMarker
             ]
-            # SC31: bake the in-VM AgentFS daemon into the Family A
+            # SC31: bake the in-VM AgentHarborFS daemon into the Family A
             # devcontainer base when the legacyPackages alias is wired.
-            # The entrypoint shim below starts `agentfs-daemon` and gates
+            # The entrypoint shim below starts `agentharborfs-daemon` and gates
             # enrollment dispatch on a permission-checked control socket.
-            ++ lib.optionals (agentfsDaemonPackage != null) [
-              agentfsDaemonPackage
+            ++ lib.optionals (agentharborfsDaemonPackage != null) [
+              agentharborfsDaemonPackage
             ]
-            ++ lib.optionals (agentfsInterposeShimPackage != null) [
-              agentfsInterposeShimPackage
+            ++ lib.optionals (agentharborfsInterposeShimPackage != null) [
+              agentharborfsInterposeShimPackage
             ]
             # SC28/SC31: bake the privileged snapshot daemon and FUSE host
             # into the same base image. The project devcontainer grants
@@ -644,8 +645,8 @@
             ++ lib.optionals (fsSnapshotsDaemonPackage != null) [
               fsSnapshotsDaemonPackage
             ]
-            ++ lib.optionals (agentfsFusePackage != null) [
-              agentfsFusePackage
+            ++ lib.optionals (agentharborfsFusePackage != null) [
+              agentharborfsFusePackage
             ]
           );
 
@@ -713,8 +714,8 @@
       };
 
       checks = lib.optionalAttrs isLinux {
-        ah-devcontainer-agentfs-entrypoint-test =
-          import ./nixos-modules/tests/ah-devcontainer-agentfs-entrypoint-test.nix
+        ah-devcontainer-agentharborfs-entrypoint-test =
+          import ./nixos-modules/tests/ah-devcontainer-agentharborfs-entrypoint-test.nix
             {
               inherit pkgs entrypointShim;
             };

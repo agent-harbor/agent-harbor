@@ -5,11 +5,11 @@
 //!
 //! These tests exercise the `VmStartingPointProvider` (M29) wired to a
 //! stub Layer 1 `FsSnapshotProvider`. The stub stands in for the
-//! in-guest ZFS / Btrfs / AgentFS / Git providers so we can validate the
+//! in-guest ZFS / Btrfs / AgentHarborFS / Git providers so we can validate the
 //! VM-orchestration shape without a live VM. The four spec-required
 //! tests are pinned here; the heavyweight ZFS / Btrfs variants run as
 //! `integration_vm_starting_point_zfs_backend` /
-//! `integration_vm_starting_point_agentfs_backend` against the
+//! `integration_vm_starting_point_agentharborfs_backend` against the
 //! corresponding M21 guest images.
 
 use std::sync::Arc;
@@ -62,14 +62,14 @@ async fn integration_vm_starting_point_zfs_backend() {
     assert_eq!(snapshot_id_of(&again), snap_id);
 }
 
-/// integration_vm_starting_point_agentfs_backend
+/// integration_vm_starting_point_agentharborfs_backend
 ///
-/// Same lifecycle, AgentFS backend — proves the provider is filesystem-
-/// agnostic. The live-guest variant runs against AgentFS-on-FUSE
+/// Same lifecycle, AgentHarborFS backend — proves the provider is filesystem-
+/// agnostic. The live-guest variant runs against AgentHarborFS-on-FUSE
 /// (Linux) / FSKit (macOS) / WinFsp (Windows) inside the VM.
 #[tokio::test]
-async fn integration_vm_starting_point_agentfs_backend() {
-    let provider = vm_provider_with(SnapshotProviderKind::AgentFs);
+async fn integration_vm_starting_point_agentharborfs_backend() {
+    let provider = vm_provider_with(SnapshotProviderKind::AgentHarborFs);
 
     let build = BuildConfig {
         build_command: "cargo build".to_string(),
@@ -85,7 +85,7 @@ async fn integration_vm_starting_point_agentfs_backend() {
     assert!(snap_id.starts_with("stub-snap-"));
 
     let workspace = provider.prepare_workspace(&sp, WorkingCopyMode::CowOverlay).await.unwrap();
-    assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
+    assert_eq!(workspace.provider, SnapshotProviderKind::AgentHarborFs);
 }
 
 /// integration_vm_starting_point_incremental_build_across_commits
@@ -138,7 +138,7 @@ async fn integration_vm_starting_point_incremental_build_across_commits() {
 /// re-materialisation round-trip via `prepare_workspace`.
 #[tokio::test]
 async fn integration_vm_starting_point_session_moment_linkage() {
-    let provider = vm_provider_with(SnapshotProviderKind::AgentFs);
+    let provider = vm_provider_with(SnapshotProviderKind::AgentHarborFs);
 
     let sp = provider.create_clean_clone("repo", "moment-commit").await.unwrap();
     let snap_id = snapshot_id_of(&sp);
@@ -166,7 +166,7 @@ async fn integration_vm_starting_point_session_moment_linkage() {
     // workable in-VM workspace. This is the operational shape of
     // time-travel replay.
     let ws = provider.prepare_workspace(&sp, WorkingCopyMode::CowOverlay).await.unwrap();
-    assert_eq!(ws.provider, SnapshotProviderKind::AgentFs);
+    assert_eq!(ws.provider, SnapshotProviderKind::AgentHarborFs);
 }
 
 /// Storage stats roll up across multiple commits.

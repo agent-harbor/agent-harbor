@@ -7,7 +7,7 @@
 //! `ah task --remote` session (see `specs/Public/SSH-Remote-Sessions.md`). It
 //! bundles two services behind one process lifecycle:
 //!
-//! * the **FS service** — an embedded [`agentfs_daemon::AgentFsDaemon`] that
+//! * the **FS service** — an embedded [`agentharborfs_daemon::AgentHarborFsDaemon`] that
 //!   serves the FD-less *remote* interpose protocol; and
 //! * the **command-exec service** — a second listener reserved for the remote
 //!   PTY command-execution service (a placeholder accept loop in milestone M0;
@@ -63,7 +63,7 @@ const COMPONENT: &str = "ah-remote-session-daemon";
 /// Which server backend the daemon serves the FS + command-exec services with
 /// (SSH-Remote-Sessions §1.1). The **default is [`ServerMode::InPlace`]**: the
 /// forwarded `FsRequest` ops and the command-exec children act directly on the
-/// remote's real filesystem. [`ServerMode::Agentfs`] selects the M2/M3 overlay
+/// remote's real filesystem. [`ServerMode::AgentHarborFs`] selects the M2/M3 overlay
 /// (`FsCore` + loopback-shim command-exec) and is opt-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ServerMode {
@@ -71,19 +71,19 @@ pub enum ServerMode {
     /// default; spec §1.1).
     #[default]
     InPlace,
-    /// The embedded AgentFS overlay (`FsCore`) — copy-on-write + snapshots —
+    /// The embedded AgentHarborFS overlay (`FsCore`) — copy-on-write + snapshots —
     /// with loopback-shim command-exec (the M2/M3 path, now opt-in).
-    Agentfs,
+    AgentHarborFs,
 }
 
 impl ServerMode {
-    /// Parse the `--mode` CLI value (`in-place` | `agentfs`).
+    /// Parse the `--mode` CLI value (`in-place` | `agentharborfs`).
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "in-place" | "inplace" => Ok(ServerMode::InPlace),
-            "agentfs" => Ok(ServerMode::Agentfs),
+            "agentharborfs" => Ok(ServerMode::AgentHarborFs),
             other => Err(anyhow!(
-                "invalid --mode {other:?}: expected `in-place` or `agentfs`"
+                "invalid --mode {other:?}: expected `in-place` or `agentharborfs`"
             )),
         }
     }
@@ -96,16 +96,16 @@ pub const READY_LINE_PREFIX: &str = "ah-remote-session-daemon ready";
 /// Configuration for a [`RemoteSessionDaemon`].
 #[derive(Clone, Debug)]
 pub struct RemoteSessionConfig {
-    /// Path of the AgentFS (filesystem) Unix socket the daemon binds.
+    /// Path of the AgentHarborFS (filesystem) Unix socket the daemon binds.
     pub fs_socket: PathBuf,
     /// Path of the command-exec Unix socket the daemon binds. When `None`, a
     /// path is derived next to `fs_socket` inside the scratch directory.
     pub command_exec_socket: Option<PathBuf>,
-    /// Optional lower directory for the embedded AgentFS overlay.
+    /// Optional lower directory for the embedded AgentHarborFS overlay.
     pub lower_dir: Option<PathBuf>,
-    /// Optional upper directory for the embedded AgentFS overlay.
+    /// Optional upper directory for the embedded AgentHarborFS overlay.
     pub upper_dir: Option<PathBuf>,
-    /// Optional working directory for the embedded AgentFS overlay.
+    /// Optional working directory for the embedded AgentHarborFS overlay.
     pub workdir: Option<PathBuf>,
     /// Idle timeout: after this much time with no live FS or command-exec
     /// connection the daemon tears down. `None` is the low-level standalone
@@ -129,7 +129,7 @@ pub struct RemoteSessionConfig {
     /// In-place mode only: confine `FsRequest` path resolution under `workdir`
     /// (reject `..`/symlink escapes). Defaults to `true`; the daemon's
     /// `--unconfined` flag sets it false for trusted callers. Ignored in
-    /// agentfs mode.
+    /// agentharborfs mode.
     pub confine: bool,
     /// Optional routing-witness nonce injected into EVERY command-exec child's
     /// environment as `AH_REMOTE_EXEC_NONCE=<value>`. `None` (the default and
@@ -352,7 +352,7 @@ pub struct RemoteSessionDaemon {
     /// it (M7 ungraceful-kill cleanup).
     #[cfg_attr(not(unix), allow(dead_code))]
     cleanup_scratch_dir: Option<PathBuf>,
-    /// The pluggable FS backend (in-place real-FS, or the agentfs overlay).
+    /// The pluggable FS backend (in-place real-FS, or the agentharborfs overlay).
     #[cfg_attr(not(unix), allow(dead_code))]
     fs_backend: FsBackend,
     /// Which server mode is active (governs command-exec shim injection too).
@@ -370,7 +370,7 @@ pub struct RemoteSessionDaemon {
 }
 
 impl RemoteSessionDaemon {
-    /// Bind both listeners and create the embedded AgentFS daemon.
+    /// Bind both listeners and create the embedded AgentHarborFS daemon.
     ///
     /// The parent directory of each socket is created if needed. On unix the
     /// scratch directory is created mode `0700` and each socket mode `0600`.
@@ -405,7 +405,7 @@ impl RemoteSessionDaemon {
         set_socket_mode_0600(&command_exec_socket)?;
 
         // Build the pluggable FS backend per the selected mode (§1.1). In-place
-        // (the default) serves real syscalls rooted at `--workdir`; agentfs
+        // (the default) serves real syscalls rooted at `--workdir`; agentharborfs
         // embeds the `FsCore` overlay (the M2/M3 path).
         let fs_backend = match config.mode {
             ServerMode::InPlace => {
@@ -416,14 +416,14 @@ impl RemoteSessionDaemon {
                     confine: config.confine,
                 }))
             }
-            ServerMode::Agentfs => {
-                let daemon = agentfs_daemon::AgentFsDaemon::new_with_overlay(
+            ServerMode::AgentHarborFs => {
+                let daemon = agentharborfs_daemon::AgentHarborFsDaemon::new_with_overlay(
                     config.lower_dir.clone(),
                     config.upper_dir.clone(),
                     config.workdir.clone(),
                 )
-                .map_err(|e| anyhow!("failed to create embedded AgentFS daemon: {:?}", e))?;
-                FsBackend::Agentfs(Arc::new(std::sync::Mutex::new(daemon)))
+                .map_err(|e| anyhow!("failed to create embedded AgentHarborFS daemon: {:?}", e))?;
+                FsBackend::AgentHarborFs(Arc::new(std::sync::Mutex::new(daemon)))
             }
         };
 
@@ -498,7 +498,7 @@ impl RemoteSessionDaemon {
         //   remote filesystem with NO FS-shim injection — the agent's forwarded
         //   ops and the command both hit the same real FS, so consistency is
         //   automatic. We pass an empty loopback env (no socket, no shim).
-        // * **agentfs**: the child interposes to the daemon's loopback FS
+        // * **agentharborfs**: the child interposes to the daemon's loopback FS
         //   socket so it shares the `FsCore` overlay (the M2/M3 path).
         //
         // The command's cwd in in-place mode is the resolved `--workdir`.
@@ -528,7 +528,7 @@ impl RemoteSessionDaemon {
             .set_nonblocking(true)
             .context("failed to set command-exec listener non-blocking")?;
 
-        // FS accept loop. The backend (in-place real-FS, or the agentfs
+        // FS accept loop. The backend (in-place real-FS, or the agentharborfs
         // overlay) is selected at bind time and dispatched per connection.
         let fs_thread = {
             let shared = Arc::clone(&shared);
@@ -647,12 +647,12 @@ fn fs_accept_loop(
                     // rooted at `--workdir` (SSH-Remote-Sessions M9 / §1.1).
                     inplace::serve_inplace_fs_connection(stream, cfg);
                 }
-                FsBackend::Agentfs(daemon) => {
-                    // Agentfs overlay backend: the M2/M3 `FsCore` path.
-                    agentfs_daemon::handle_client_connection_with_options(
+                FsBackend::AgentHarborFs(daemon) => {
+                    // AgentHarborFs overlay backend: the M2/M3 `FsCore` path.
+                    agentharborfs_daemon::handle_client_connection_with_options(
                         stream,
                         daemon,
-                        agentfs_daemon::ConnectionOptions { remote_mode: true },
+                        agentharborfs_daemon::ConnectionOptions { remote_mode: true },
                     );
                 }
             }
@@ -678,7 +678,7 @@ fn command_exec_accept_loop(
     // Cap the worker and blocking pools to a small fixed size. The default
     // multi-thread runtime spawns one worker per CPU plus a large blocking pool;
     // with one runtime *per daemon*, a host running many daemons in parallel
-    // (e.g. the full agentfs-e2e suite under nextest) would explode the thread
+    // (e.g. the full agentharborfs-e2e suite under nextest) would explode the thread
     // count and exhaust system resources — which manifested as the daemon
     // tearing down a serve task before it could send its SpawnAck under heavy
     // load. A session serves only a handful of concurrent commands, so a small
@@ -940,10 +940,10 @@ mod tests {
     /// @spec specs/Public/SSH-Remote-Sessions.md
     #[cfg(unix)]
     #[test]
-    fn agentfs_remote_socket_accepts_stat_then_fsrequest() {
-        use agentfs_client::{AgentFsClient, ClientConfig};
-        use agentfs_proto::Response;
-        use agentfs_proto::messages::{FsRequest, FsResponse};
+    fn agentharborfs_remote_socket_accepts_stat_then_fsrequest() {
+        use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
+        use agentharborfs_proto::Response;
+        use agentharborfs_proto::messages::{FsRequest, FsResponse};
 
         let scratch = tempfile::tempdir().expect("scratch");
         let fs_socket = scratch.path().join("fs.sock");
@@ -960,7 +960,7 @@ mod tests {
             idle_timeout: None,
             fs_shim_path: None,
             cleanup_scratch_dir: None,
-            mode: ServerMode::Agentfs,
+            mode: ServerMode::AgentHarborFs,
             confine: true,
             command_exec_nonce: None,
         })
@@ -974,7 +974,7 @@ mod tests {
             .write_timeout(Duration::from_secs(5))
             .build()
             .expect("client config");
-        let mut client = AgentFsClient::connect(&fs_socket, &config).expect("connect");
+        let mut client = AgentHarborFsClient::connect(&fs_socket, &config).expect("connect");
         assert_eq!(
             std::str::from_utf8(client.handshake_ack()).unwrap(),
             "OK remote fdless command-exec\n"
@@ -982,14 +982,14 @@ mod tests {
 
         let file_path = workdir.join("socket.txt").to_string_lossy().to_string();
         match client
-            .send_request(agentfs_proto::Request::stat(file_path.clone()))
+            .send_request(agentharborfs_proto::Request::stat(file_path.clone()))
             .expect("stat request")
         {
             Response::Stat(_) | Response::Error(_) => {}
             other => panic!("expected Stat/Error response, got {other:?}"),
         }
         let response = client
-            .send_request(agentfs_proto::Request::fs(FsRequest::create(
+            .send_request(agentharborfs_proto::Request::fs(FsRequest::create(
                 file_path, true, true,
             )))
             .expect("FsRequest create");

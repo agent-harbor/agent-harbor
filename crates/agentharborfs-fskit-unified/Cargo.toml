@@ -1,0 +1,22 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentharborfs-fskit-unified"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+name = "agentharborfs_fskit_unified"
+
+[dependencies]
+# Include all FSKit-related crates to create single unified library
+# This avoids duplicate symbol issues when linking with Swift
+# See: https://mozilla.github.io/application-services/book/design/swift-package-manager.html
+agentharborfs-ffi = { workspace = true }
+agentharborfs-fskit-bridge = { workspace = true }
+agentharborfs-fskit-sys = { workspace = true }

@@ -6,7 +6,7 @@
 //! # Why this crate exists
 //!
 //! Many integration tests in this workspace spawn a *sibling package's* binary
-//! (`ah`, `agentfs-daemon`, `mock-agent`, …) or `LD_PRELOAD` a cdylib shim.
+//! (`ah`, `agentharborfs-daemon`, `mock-agent`, …) or `LD_PRELOAD` a cdylib shim.
 //! Cargo only hands a test the `CARGO_BIN_EXE_<name>` variable for binaries
 //! declared by the package currently under test, so these tests have to find
 //! the artifact on disk themselves.
@@ -41,8 +41,8 @@
 //!
 //! ```no_run
 //! // Panics with an actionable message naming the `just` target to run.
-//! let daemon = ah_test_paths::require_executable("agentfs-daemon");
-//! let shim = ah_test_paths::require_shared_library("agentfs_interpose_shim");
+//! let daemon = ah_test_paths::require_executable("agentharborfs-daemon");
+//! let shim = ah_test_paths::require_shared_library("agentharborfs_interpose_shim");
 //! ```
 //!
 //! Prefer [`require_executable`] over a bespoke `assert!(path.exists())`: it
@@ -126,8 +126,8 @@ pub fn executable_file_name(name: &str) -> String {
 /// The on-disk file name of a cdylib target, with the platform prefix/suffix.
 ///
 /// `stem` is the *crate* name with underscores as Cargo emits it — for the
-/// `agentfs-interpose-shim` package that is `agentfs_interpose_shim`, yielding
-/// `libagentfs_interpose_shim.so` / `.dylib` / `agentfs_interpose_shim.dll`.
+/// `agentharborfs-interpose-shim` package that is `agentharborfs_interpose_shim`, yielding
+/// `libagentharborfs_interpose_shim.so` / `.dylib` / `agentharborfs_interpose_shim.dll`.
 pub fn shared_library_file_name(stem: &str) -> String {
     if cfg!(windows) {
         format!("{stem}.dll")
@@ -565,26 +565,26 @@ mod tests {
         let target = tmp.path();
         let deps = target.join("debug").join("deps");
         fs::create_dir_all(&deps).unwrap();
-        let name = shared_library_file_name("agentfs_interpose_shim");
+        let name = shared_library_file_name("agentharborfs_interpose_shim");
         let (stem, ext) = name.rsplit_once('.').unwrap();
         let hashed = deps.join(format!("{stem}-1a2b3c4d.{ext}"));
         fs::write(&hashed, b"").unwrap();
 
         assert_eq!(
-            search_profile_deps(target, DEFAULT_PROFILES, "agentfs_interpose_shim").unwrap(),
+            search_profile_deps(target, DEFAULT_PROFILES, "agentharborfs_interpose_shim").unwrap(),
             hashed
         );
     }
 
     #[test]
     fn shared_library_name_matches_the_platform_convention() {
-        let name = shared_library_file_name("agentfs_interpose_shim");
+        let name = shared_library_file_name("agentharborfs_interpose_shim");
         if cfg!(windows) {
-            assert_eq!(name, "agentfs_interpose_shim.dll");
+            assert_eq!(name, "agentharborfs_interpose_shim.dll");
         } else if cfg!(target_os = "macos") {
-            assert_eq!(name, "libagentfs_interpose_shim.dylib");
+            assert_eq!(name, "libagentharborfs_interpose_shim.dylib");
         } else {
-            assert_eq!(name, "libagentfs_interpose_shim.so");
+            assert_eq!(name, "libagentharborfs_interpose_shim.so");
         }
     }
 

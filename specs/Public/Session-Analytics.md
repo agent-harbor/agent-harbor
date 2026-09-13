@@ -265,10 +265,10 @@ feedback API.
 
 - **Definition.** The number of filesystem snapshots a session holds and the disk space they
   consume.
-- **Data source.** The active FS-snapshot provider (`zfs`, `btrfs`, `agentfs`, `git`, per the
+- **Data source.** The active FS-snapshot provider (`zfs`, `btrfs`, `agentharborfs`, `git`, per the
   TUI/WebUI FS-snapshot selection), queried for the session's snapshots and their on-disk
-  size. The WebUI AgentFS Snapshot Browser already surfaces a provider storage-usage bar and
-  snapshot count (`WebUI-PRD.md` §AgentFS Snapshot Browser) and is backed by
+  size. The WebUI AgentHarborFS Snapshot Browser already surfaces a provider storage-usage bar and
+  snapshot count (`WebUI-PRD.md` §AgentHarborFS Snapshot Browser) and is backed by
   `GET /api/v1/sessions/:id/snapshots`.
 - **Cadence.** On snapshot create/delete and on demand when an indicator/modal is opened.
 - **Unit.** Count and bytes.
@@ -297,11 +297,11 @@ are backed by the following methodology:
 - **Per-provider reality (current).** The provider trait already exposes the right shape —
   `SnapshotUsage { used_bytes (exclusive/reclaimable), referenced_bytes (nominal) }` — and
   **ZFS** (`zfs list -o used,referenced`) and **btrfs** (`qgroup show -e`, needs quotas
-  enabled) report both. **AgentFS-interpose** and the **git** provider cannot report
+  enabled) report both. **AgentHarborFS-interpose** and the **git** provider cannot report
   exclusive bytes (content lives on the host / no override) — these report nominal only or
-  "not reportable". Today the session-scoped REST listing hardcodes `provider:"agentfs"` and
+  "not reportable". Today the session-scoped REST listing hardcodes `provider:"agentharborfs"` and
   ships nominal `size_bytes`, so surfacing reclaimable bytes requires threading
-  `snapshot_usage()` through REST. Deletion is wired end-to-end only for AgentFS via
+  `snapshot_usage()` through REST. Deletion is wired end-to-end only for AgentHarborFS via
   `DELETE /api/v1/snapshots/:id`; ZFS/btrfs deletion exists at the daemon layer and needs a
   trait-level verb plus the active/branch-point guard (`used_in_branches` data exists for
   the guard). The modal should label non-reportable providers honestly rather than show a
@@ -351,9 +351,9 @@ rollup), **New instrumentation** (the data is not collected at all today).
 | Tokens per workspace                                             | Ready                              | session→workspace exists; needs sum-over-`TokenUsage` rollup                                                    |
 | Models used per project                                          | Ready                              | `model` on every `LlmRequest`; needs group-by + project join                                                    |
 | Human response time to feedback                                  | Ready                              | `feedback_requests.created_at/updated_at/status` is sufficient                                                  |
-| Snapshot count + nominal bytes                                   | Ready (AgentFS)                    | other providers via trait, not yet via REST                                                                     |
-| Snapshot reclaimable bytes                                       | Plumbing                           | `SnapshotUsage.used_bytes` exists for ZFS/btrfs; not threaded to REST; N/A for git & AgentFS-interpose          |
-| Snapshot delete/reclaim                                          | Plumbing                           | AgentFS wired; ZFS/btrfs need a trait verb + active/branch-point guard                                          |
+| Snapshot count + nominal bytes                                   | Ready (AgentHarborFS)              | other providers via trait, not yet via REST                                                                     |
+| Snapshot reclaimable bytes                                       | Plumbing                           | `SnapshotUsage.used_bytes` exists for ZFS/btrfs; not threaded to REST; N/A for git & AgentHarborFS-interpose    |
+| Snapshot delete/reclaim                                          | Plumbing                           | AgentHarborFS wired; ZFS/btrfs need a trait verb + active/branch-point guard                                    |
 | `proxy_credential_switch` / `proxy_rate_limit_absorbed`          | Plumbing                           | proxy computes these but only `warn!`-logs them; promote to typed events                                        |
 | `dispatcher_restart`                                             | Plumbing                           | loop-driver restart emits `phase_change`; needs a keyed event + `campaign_id`                                   |
 | CPU vs I/O-wait ratio                                            | New instrumentation                | sampler records I/O **bytes** + CPU **time**, not I/O-**wait time** (use bytes, or add `delayacct_blkio_ticks`) |

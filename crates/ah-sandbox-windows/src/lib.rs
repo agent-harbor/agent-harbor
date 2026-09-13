@@ -14,7 +14,7 @@
 //! ┌─────────────────────────────────────────────┐
 //! │         Windows Sandbox Session             │
 //! ├────────────┬──────────┬─────────────────────┤
-//! │ AgentFS    │  Drive   │  Sandbox Interpose  │
+//! │ AgentHarborFS    │  Drive   │  Sandbox Interpose  │
 //! │ WinFSP     │  Subst   │  DLL (Detours)      │
 //! │ Host       │          │                     │
 //! │  Z:\       │  S: →    │  • FS path rewrite  │
@@ -117,13 +117,13 @@ impl Default for WindowsSandboxProvider {
     }
 }
 
-/// Belt-and-suspenders safety-net plan for `agentfs-interpose` sandbox
+/// Belt-and-suspenders safety-net plan for `agentharborfs-interpose` sandbox
 /// launches on Windows.
 ///
 /// In interpose mode the shim's hook coverage IS the primary isolation
 /// mechanism (writes are intercepted in the child and forwarded to the
 /// daemon).  If subst were the primary mechanism we'd be in WinFsp mode
-/// (`--fs-snapshots agentfs` on Windows), where the kernel routes all
+/// (`--fs-snapshots agentharborfs` on Windows), where the kernel routes all
 /// FS calls through the WinFsp adapter on a substed drive letter.
 ///
 /// This safety net exists *only* as defense in depth: a per-process
@@ -131,7 +131,7 @@ impl Default for WindowsSandboxProvider {
 /// NT directory so that, if a future hook-coverage regression lets an
 /// unhooked syscall through, that syscall resolves to nothing instead
 /// of the host workspace.  Tests in
-/// `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` cover
+/// `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs` cover
 /// both the "safety net catches a deliberate gap" property and the
 /// "safety net OFF, hook coverage alone isolates" property — see
 /// `Windows-Interpose-Parity.milestones.org` M4.
@@ -145,7 +145,7 @@ pub struct InterposeSafetyNet {
     /// chars where the first is alphabetic and the second is `:`.
     pub drive: String,
     /// Unreachable NT object path to point the drive letter at.
-    /// Conventionally `\Device\AgentFsSafetyNet_<token>` — `\Device\`
+    /// Conventionally `\Device\AgentHarborFsSafetyNet_<token>` — `\Device\`
     /// is a real NT directory but the named child doesn't exist, so
     /// every resolution through the substed drive returns
     /// `STATUS_OBJECT_NAME_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
@@ -155,10 +155,10 @@ pub struct InterposeSafetyNet {
 }
 
 /// Construct the conventional unreachable NT target for an interpose-mode
-/// safety-net device map.  Uses `\Device\AgentFsSafetyNet_<token>` —
+/// safety-net device map.  Uses `\Device\AgentHarborFsSafetyNet_<token>` —
 /// `\Device\` is a real NT directory (so the symbolic-link target
 /// itself is well-formed and `NtCreateSymbolicLinkObject` accepts it),
-/// but no `AgentFsSafetyNet_<token>` device exists, so any path lookup
+/// but no `AgentHarborFsSafetyNet_<token>` device exists, so any path lookup
 /// through the substed drive letter resolves to nothing.  `<token>` is
 /// the caller-supplied session id, which keeps concurrent sandboxes
 /// from accidentally sharing or colliding on the same name.
@@ -173,25 +173,25 @@ pub fn safety_net_unreachable_target(session_id: &str) -> String {
             }
         })
         .collect();
-    format!(r"\Device\AgentFsSafetyNet_{cleaned}")
+    format!(r"\Device\AgentHarborFsSafetyNet_{cleaned}")
 }
 
-/// Per-process device-map plan for AgentFS WinFsp sandbox launches.
+/// Per-process device-map plan for AgentHarborFS WinFsp sandbox launches.
 ///
-/// In WinFsp mode the AgentFS host exposes the workspace at its drive-
+/// In WinFsp mode the AgentHarborFS host exposes the workspace at its drive-
 /// shaped path inside each branch (see `FsConfig::workspace_prefix`):
 /// for a workspace at `D:\ah\dev\agent-harbor` and a mount root at
-/// `C:\Users\u\AppData\Local\AgentHarbor\agentfs`, the workspace files
+/// `C:\Users\u\AppData\Local\AgentHarbor\agentharborfs`, the workspace files
 /// live at `<mount>\branches\<id>\ah\dev\agent-harbor\...`.
 ///
 /// This plan installs a per-process device map on the launched child
 /// that redirects one or more drive letters into the branch root in
 /// NT-object form (`\??\<mount>\branches\<id>`), so the child sees its
 /// CWD at the original host path and every drive in scope of the spec
-/// §5.2 path-policy classes routes through the AgentFS overlay.  The
+/// §5.2 path-policy classes routes through the AgentHarborFS overlay.  The
 /// per-drive policy enforcement (workspace CoW / overlay-cache / RO
 /// passthrough / blacklisted / persistent carve-out) is consulted at
-/// the AgentFS layer; the device map just makes the right drive
+/// the AgentHarborFS layer; the device map just makes the right drive
 /// letters point at the policy-aware overlay.
 ///
 /// `drives` MUST contain at least the workspace's drive letter.  For
@@ -243,7 +243,7 @@ pub struct WinFspOverlayDriveRedirect {
 /// non-existent object literally called `/Users/u/branches/7` directly
 /// under the volume device.  Nothing resolves through it.
 ///
-/// This is exactly how a forward-slash `AGENTFS_CONTROL_PATH` used to
+/// This is exactly how a forward-slash `AGENTHARBORFS_CONTROL_PATH` used to
 /// take down a sandboxed launch: the mount root, the exec path, and
 /// hence the branch root all inherited `/`, the drive-letter symbolic
 /// link in the child's private device map was created pointing at that
@@ -297,7 +297,7 @@ pub fn nt_symbolic_link_target_for_win32_path(path: &std::path::Path) -> String 
 /// against the **calling process's device map**.  Inside the sandboxed
 /// child that map is the private directory we just installed, so a
 /// target of `\??\C:\…` is re-resolved through our own redirects.  When
-/// the workspace drive and the drive hosting the AgentFS mount are the
+/// the workspace drive and the drive hosting the AgentHarborFS mount are the
 /// same letter (very common — a workspace under `%TEMP%` on `C:` with
 /// the mount under `%LOCALAPPDATA%`, also on `C:`), `C:` → `\??\C:\…`
 /// is a self-referential loop and every open through the redirected
@@ -392,7 +392,7 @@ impl<'a> ResolvedDeviceMap<'a> {
             drive: &plan.drive,
             target: &plan.unreachable_target,
             session_id: &plan.session_id,
-            diag_label: "AgentFS interpose safety-net",
+            diag_label: "AgentHarborFS interpose safety-net",
         }
     }
 }
@@ -405,7 +405,7 @@ impl<'a> ResolvedDeviceMap<'a> {
 /// Originally this function spawned management processes
 /// (`ah tui acp-client`) which deliberately ran without API hooks so
 /// the supervisor's named-pipe IPC and process orchestration aren't
-/// intercepted. Workloads that DO want interpose hooks (AgentFS
+/// intercepted. Workloads that DO want interpose hooks (AgentHarborFS
 /// CoW overlay, command tracing, etc.) must use
 /// `run_in_job_object_with_dlls` and pass the relevant DLL paths.
 pub fn run_in_job_object(
@@ -448,7 +448,7 @@ pub fn run_in_job_object_with_dlls(
 /// `safety_net.unreachable_target`.
 ///
 /// This is the **belt-and-suspenders safety net** for
-/// `agentfs-interpose` mode (M4 of `Windows-Interpose-Parity`):
+/// `agentharborfs-interpose` mode (M4 of `Windows-Interpose-Parity`):
 /// subst is NOT the primary isolation mechanism — the shim's hook
 /// coverage is.  If subst were primary we'd be in WinFsp mode.  See
 /// [`InterposeSafetyNet`] for the rationale.
@@ -483,11 +483,11 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
 /// Like [`run_in_job_object_with_dlls`] but additionally installs a
 /// per-process device map on the suspended child (before
 /// `ResumeThread`) that redirects `overlay.drive` to
-/// `overlay.overlay_target` — the NT-object form of the AgentFS branch
+/// `overlay.overlay_target` — the NT-object form of the AgentHarborFS branch
 /// root inside the WinFsp mount.  The child then sees its workspace at
 /// the original host path (e.g. `D:\ah\dev\agent-harbor`) and every
 /// I/O routes through the WinFsp overlay.  See
-/// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md` and
+/// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` and
 /// [`WinFspOverlayDeviceMap`].
 ///
 /// When `overlay` is `None`, behaves identically to
@@ -508,7 +508,7 @@ pub fn run_in_job_object_with_dlls_and_winfsp_overlay(
                 drive: &d.drive,
                 target: &d.overlay_target,
                 session_id: &plan.session_id,
-                diag_label: "AgentFS WinFsp overlay",
+                diag_label: "AgentHarborFS WinFsp overlay",
             })
             .collect(),
         None => Vec::new(),
@@ -654,7 +654,7 @@ fn run_in_job_object_with_dlls_and_device_map(
             }
         } else {
             api_name = "DetourCreateProcessWithDllsW";
-            // Link to Detours statically (the agentfs-winfsp-host build
+            // Link to Detours statically (the agentharborfs-winfsp-host build
             // also pulls Detours; vendored via third_party/detours).
             #[link(name = "detours", kind = "static")]
             unsafe extern "system" {
@@ -713,18 +713,18 @@ fn run_in_job_object_with_dlls_and_device_map(
         // Optional per-process device map applied to the suspended child
         // before ResumeThread.  Two modes share this code path:
         //
-        // - **Interpose safety-net** (`agentfs-interpose` mode): redirects
+        // - **Interpose safety-net** (`agentharborfs-interpose` mode): redirects
         //   the workspace's drive letter to an unreachable NT target so
         //   any syscall that escapes the shim's hook coverage fails
         //   closed.  Subst is NOT the primary isolation mechanism —
         //   the shim's coverage is.
         //
-        // - **WinFsp overlay redirect** (`agentfs` / WinFsp mode):
-        //   redirects the workspace's drive letter to the AgentFS branch
+        // - **WinFsp overlay redirect** (`agentharborfs` / WinFsp mode):
+        //   redirects the workspace's drive letter to the AgentHarborFS branch
         //   root in NT-object form.  Subst IS the primary mechanism here:
         //   the child sees its CWD at the original host path and the
         //   kernel routes every I/O through the WinFsp overlay.  See
-        //   `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+        //   `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
         // Install every drive-letter symlink in the shared private
         // device-map directory.  All entries share the same session_id
         // (and therefore the same directory) — the directory creation
@@ -1101,7 +1101,7 @@ mod nt_target_tests {
     // ── Forward-slash normalization at the Win32 → NT boundary ──────
     //
     // Regression for the malformed device-map target that a forward-slash
-    // `AGENTFS_CONTROL_PATH` used to produce.  The `/` propagated from the
+    // `AGENTHARBORFS_CONTROL_PATH` used to produce.  The `/` propagated from the
     // control path through the mount root and exec path into the branch
     // root, and the composed target came out as
     // `\Device\HarddiskVolume5/Users/...`.  `/` is not a separator in the

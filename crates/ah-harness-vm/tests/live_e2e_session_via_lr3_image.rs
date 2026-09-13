@@ -47,7 +47,7 @@ Prerequisites:
     (`brew install cirruslabs/cli/tart`).
   - Passwordless sudo configured for the operator account.
   - Apple developer profile signed in (FSKit dev-mode-on enabled via
-    `csrutil` + reboot if AgentFS-FSKit snapshots are exercised).
+    `csrutil` + reboot if AgentHarborFS-FSKit snapshots are exercised).
   - `agent-harbor` repo cloned at HEAD (this branch).
   - `nix develop` shell so the workspace's pinned Rust toolchain +
     `ah` binary are on $PATH.

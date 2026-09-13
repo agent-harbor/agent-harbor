@@ -6,10 +6,10 @@
 // Purpose
 // -------
 // Brings the MSI installer to parity with the NSIS installer's WinFsp
-// prerequisite check (see build-resources/installer.nsh). AgentFS on Windows
-// is hosted by WinFsp (specs/Public/AgentFS/AgentFS-WinFsp-Adapter.md and
+// prerequisite check (see build-resources/installer.nsh). AgentHarborFS on Windows
+// is hosted by WinFsp (specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md and
 // specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3). Without WinFsp,
-// AgentFS mounts and the sandbox's hidden fallback mounts silently fail.
+// AgentHarborFS mounts and the sandbox's hidden fallback mounts silently fail.
 //
 // WinFsp is intentionally NOT bundled — it is a separately-maintained,
 // signed kernel-mode driver from https://winfsp.dev/.
@@ -59,7 +59,7 @@ const WARNING_TEXT =
   'WinFsp does not appear to be installed on this system.\\n\\n' +
   'You can continue the installation now and install WinFsp later from:\\n' +
   '    https://winfsp.dev/\\n\\n' +
-  'Without WinFsp, AgentFS mounts and sandbox sessions will not work.';
+  'Without WinFsp, AgentHarborFS mounts and sandbox sessions will not work.';
 
 // The WiX fragment. Placed immediately before </Product>.
 //

@@ -2,12 +2,12 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Ensure the persistent AgentFS-FUSE test mount the bench harness expects
+# Ensure the persistent AgentHarborFS-FUSE test mount the bench harness expects
 # (~/.cache/agent-harbor/fuse_mount) is mounted via the daemon.
 #
 # The bench's `_find_fuse_mount` falls back to that path when the daemon's
-# default mount point doesn't have a `.agentfs/control` shim, so without
-# this step the `ah-agentfs-fuse` config can't probe the FUSE host and
+# default mount point doesn't have a `.agentharborfs/control` shim, so without
+# this step the `ah-agentharborfs-fuse` config can't probe the FUSE host and
 # fails with EACCES on the workspace's chdir.  Idempotent: a no-op if
 # the mount is already healthy at that path.
 #

@@ -23,7 +23,7 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 1. **When `session/new` arrives** (from an ACP client):
    - The server selects the downstream agent (by model prefix or default).
    - It **prepares a writable workspace** for the session using `prepare_workspace_with_fallback` (FS snapshots spec):
-     - Provider chosen automatically (ZFS/Btrfs/AgentFS/Git; falls back to in-place only if explicitly configured).
+     - Provider chosen automatically (ZFS/Btrfs/AgentHarborFS/Git; falls back to in-place only if explicitly configured).
      - The working copy is mounted so the agent **sees the original repo path** (Cow overlay) whenever supported; otherwise a worktree path is used.
      - A `cleanup_token` is recorded to allow deterministic teardown.
    - Session state stores: snapshot provider, working copy mode, exec path, cleanup token, sandbox policy.

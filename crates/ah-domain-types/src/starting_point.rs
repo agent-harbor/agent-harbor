@@ -7,7 +7,7 @@
 //! agent sessions can be launched almost instantly. Starting points come in three
 //! flavours — clean clone, clean build, and dirty — and are managed by a
 //! [`StartingPointProvider`] trait (defined in the `ah-rest-server` crate) that
-//! abstracts over different storage backends (ZFS, Btrfs, AgentFS, Git).
+//! abstracts over different storage backends (ZFS, Btrfs, AgentHarborFS, Git).
 //!
 //! This module contains the pure data types that are shared across the REST API,
 //! the local database, the TUI, and other components. No business logic lives
@@ -126,7 +126,7 @@ impl std::fmt::Display for StartingPointArtifactId {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum StartingPointArtifactKind {
-    /// A local filesystem snapshot managed by ZFS, Btrfs, AgentFS, Git, or
+    /// A local filesystem snapshot managed by ZFS, Btrfs, AgentHarborFS, Git, or
     /// another filesystem snapshot provider.
     FilesystemSnapshot,
 
@@ -630,7 +630,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum StorageBackend {
-    /// Filesystem snapshot (ZFS, Btrfs, AgentFS, Git).
+    /// Filesystem snapshot (ZFS, Btrfs, AgentHarborFS, Git).
     ///
     /// The same backend is used in every execution context (local host,
     /// long-lived containers, long-lived VMs) because each environment

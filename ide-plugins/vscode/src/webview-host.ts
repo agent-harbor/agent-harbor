@@ -66,14 +66,14 @@ const ALLOWED_REST_METHODS = new Set([
   'listFeedback',
   'respondToFeedback',
   'getTaskMilestones',
-  'createAgentFsShare',
+  'createAgentHarborFsShare',
 ]);
 
-interface AgentFsPreviewRequest {
+interface AgentHarborFsPreviewRequest {
   uri: string;
 }
 
-interface AgentFsPreviewOpener {
+interface AgentHarborFsPreviewOpener {
   openPreview(uri: string): Promise<string>;
 }
 
@@ -169,7 +169,7 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       WorkspaceFoldersVM,
       'focusTaskBranch' | 'focusProtocolTaskBranch' | 'mode'
     >,
-    private readonly agentfs: AgentFsPreviewOpener,
+    private readonly agentharborfs: AgentHarborFsPreviewOpener,
   ) {}
 
   async resolveWebviewView(webviewView: vscode.WebviewView): Promise<void> {
@@ -349,8 +349,8 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
       return this.focusOrOpenTaskBranch(args);
     }
 
-    if (method === 'openAgentFsPreview') {
-      return this.openAgentFsPreview(args);
+    if (method === 'openAgentHarborFsPreview') {
+      return this.openAgentHarborFsPreview(args);
     }
 
     if (method === 'transcribeVoiceAudio') {
@@ -436,14 +436,16 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
         if (!isRecord(item)) {
           return item;
         }
-        if (stringProperty(item, 'agentfsBranchId', 'agentfs_branch_id') !== undefined) {
+        if (
+          stringProperty(item, 'agentharborfsBranchId', 'agentharborfs_branch_id') !== undefined
+        ) {
           return item;
         }
 
         const sessionId = stringProperty(item, 'id');
         const candidates: unknown[] = [];
         if (sessionId !== undefined) {
-          const branches = await client.rest.listAgentFsBranches({ sessionId });
+          const branches = await client.rest.listAgentHarborFsBranches({ sessionId });
           candidates.push(...branches.branches);
         }
 
@@ -454,11 +456,11 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
             if (workspacePath === undefined) {
               return undefined;
             }
-            const branches = await client.rest.listAgentFsBranches({ workspacePath });
+            const branches = await client.rest.listAgentHarborFsBranches({ workspacePath });
             return newestBranch(branches.branches);
           })());
         const branchId = branch === undefined ? undefined : stringProperty(branch, 'id');
-        return branchId === undefined ? item : { ...item, agentfsBranchId: branchId };
+        return branchId === undefined ? item : { ...item, agentharborfsBranchId: branchId };
       }),
     );
 
@@ -514,18 +516,18 @@ export class AgentHarborSidebarProvider implements vscode.WebviewViewProvider, v
     return this.windowBroker.focusOrOpenTaskBranch(payload);
   }
 
-  private async openAgentFsPreview(args: unknown[]): Promise<unknown> {
+  private async openAgentHarborFsPreview(args: unknown[]): Promise<unknown> {
     const [request] = args;
     if (!isRecord(request)) {
-      throw new Error('openAgentFsPreview requires a request object');
+      throw new Error('openAgentHarborFsPreview requires a request object');
     }
     const uri = request['uri'];
-    if (typeof uri !== 'string' || !uri.startsWith('agentfs://')) {
-      throw new Error('openAgentFsPreview requires an agentfs:// URI');
+    if (typeof uri !== 'string' || !uri.startsWith('agentharborfs://')) {
+      throw new Error('openAgentHarborFsPreview requires an agentharborfs:// URI');
     }
-    const payload: AgentFsPreviewRequest = { uri };
-    const opened = await this.agentfs.openPreview(payload.uri);
-    this.output.appendLine(`Agent Harbor opened agentfs preview ${opened}`);
+    const payload: AgentHarborFsPreviewRequest = { uri };
+    const opened = await this.agentharborfs.openPreview(payload.uri);
+    this.output.appendLine(`Agent Harbor opened agentharborfs preview ${opened}`);
     return opened;
   }
 

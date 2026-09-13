@@ -329,14 +329,14 @@ Filesystem components have different lifecycle owners from the daemon:
 - Interpose shims and mapped DLLs remain under their original version root until
   no process maps them.
 
-The test harness should use real AgentFS modes on platforms where CI supports
+The test harness should use real AgentHarborFS modes on platforms where CI supports
 them. Where privileged mounts are unavailable locally, the package-safety test
 still has to run a real process that opens/maps the payload file and proves
 cleanup refuses it.
 
 M4 makes this split executable without overstating platform coverage:
 
-- `e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch` is a real
+- `e2e_hot_upgrade_agentharborfs_fuse_mount_survives_activation_switch` is a real
   local Linux test. It talks to the already-running worktree
   `ah-fs-snapshots-daemon` through `ah-fs-snapshots-daemonctl`, asserts the
   reported FUSE state is `running`, the FUSE host PID is nonzero, and the
@@ -424,7 +424,7 @@ package execution model above.
   the remaining gap.
 - `e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets` stages
   Windows NSIS/MSI package-source resources containing `cli/ah.exe`,
-  `ah_sandbox_interpose_shim.dll`, `agentfs-winfsp-host.exe`, Whisper, and
+  `ah_sandbox_interpose_shim.dll`, `agentharborfs-winfsp-host.exe`, Whisper, and
   Piper assets, then activates N and N+1 into the ProgramData-style store. It
   records live references for a locked CLI, mapped DLL, WinFsp host, Whisper
   model, and Piper model under N, activates N+1, and proves neither installer

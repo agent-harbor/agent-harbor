@@ -43,7 +43,7 @@ jobs:
 
       - name: Build release binaries
         run: |
-          cargo build --release -p ah-cli --features "agentfs zfs git btrfs"
+          cargo build --release -p ah-cli --features "agentharborfs zfs git btrfs"
           cargo build --release -p llm-api-proxy
 
       - name: Run Rust throughput contracts

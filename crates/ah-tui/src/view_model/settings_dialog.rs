@@ -818,7 +818,7 @@ impl SettingsDialogState {
         if let Some(mode) = &settings.agent_working_copy_mode {
             self.agent.working_copy_mode = mode.clone();
         }
-        if let Some(provider) = &settings.agent_fs_snapshots_provider {
+        if let Some(provider) = &settings.agent_harbor_fs_snapshots_provider {
             self.agent.fs_snapshots_provider = provider.clone();
         }
         // Note: tui_style was discontinued and has no effect
@@ -1342,7 +1342,8 @@ impl SettingsDialogState {
         // Apply agent execution defaults from Agent Settings tab
         new_settings.agent_sandbox_profile = Some(self.agent.sandbox_profile.clone());
         new_settings.agent_working_copy_mode = Some(self.agent.working_copy_mode.clone());
-        new_settings.agent_fs_snapshots_provider = Some(self.agent.fs_snapshots_provider.clone());
+        new_settings.agent_harbor_fs_snapshots_provider =
+            Some(self.agent.fs_snapshots_provider.clone());
         // Note: tui_style was discontinued and has no effect
         new_settings.agent_tui_style = None;
         new_settings.agent_output_format = Some(self.agent.output_format.clone());

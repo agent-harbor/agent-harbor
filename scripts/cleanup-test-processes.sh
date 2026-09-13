@@ -285,7 +285,7 @@ proc_source() {
       continue
     fi
     case "$comm" in
-    ah | ah-rest-server | scripted-agent | amp | claude | codex | copilot | gemini | llm-api-proxy | ah-fs-snapshot* | agentfs-daemon | node | wezterm-mux-ser) ;;
+    ah | ah-rest-server | scripted-agent | amp | claude | codex | copilot | gemini | llm-api-proxy | ah-fs-snapshot* | agentharborfs-daemon | node | wezterm-mux-ser) ;;
     *) continue ;;
     esac
 
@@ -733,8 +733,8 @@ collect_test_pids() {
       continue
     fi
 
-    if [[ "$args" == *"agentfs-daemon /tmp/ah-afs-interpose-"* &&
-      "$args" == *" --log-dir /tmp/sandbox-workspace-agentfs-linux-"* ]]; then
+    if [[ "$args" == *"agentharborfs-daemon /tmp/ah-afs-interpose-"* &&
+      "$args" == *" --log-dir /tmp/sandbox-workspace-agentharborfs-linux-"* ]]; then
       emit_candidate_if_owned "$pid" "$proc_source_row" "$args"
       continue
     fi
@@ -848,18 +848,18 @@ cleanup_test_processes_bounded() {
 # no-op and stale test daemons survived every run.
 #
 # That is not cosmetic. Windows refuses to replace a RUNNING executable, so a
-# single `agentfs-winfsp-host.exe` left over from an earlier AgentFS test run
+# single `agentharborfs-winfsp-host.exe` left over from an earlier AgentHarborFS test run
 # makes the very next `just test-rust` die during `build-rust-test-binaries`:
 #
-#     error: failed to remove file `target\debug\agentfs-winfsp-host.exe`
+#     error: failed to remove file `target\debug\agentharborfs-winfsp-host.exe`
 #     Access is denied. (os error 5)
 #
 # which reads like a product failure but is pure leftover state.
 #
-# Killing these is safe: the AgentFS Windows tests lazy auto-spawn a host when
-# none is running (`resolve_agentfs_control_path` in
-# crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs), exactly like the
-# Linux `ensure_test_agentfs_daemon` pattern — so a host removed here is
+# Killing these is safe: the AgentHarborFS Windows tests lazy auto-spawn a host when
+# none is running (`resolve_agentharborfs_control_path` in
+# crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs), exactly like the
+# Linux `ensure_test_agentharborfs_daemon` pattern — so a host removed here is
 # recreated on demand by whichever test needs it.
 #
 # Scoping matches the rest of this script's conservatism: broad stale cleanup
@@ -900,7 +900,7 @@ cleanup_windows_worktree_binaries() {
       $broadSafe = $env:AH_CLEANUP_WIN_BROAD_SAFE -eq "1"
       $comparison = [System.StringComparison]::OrdinalIgnoreCase
       $helperNames = @("ah-rest-server","scripted-agent","amp","claude","codex","copilot","gemini")
-      $names = @("agentfs-winfsp-host","agentfs-daemon","ah","mock_server","ah-admin-api") + $helperNames
+      $names = @("agentharborfs-winfsp-host","agentharborfs-daemon","ah","mock_server","ah-admin-api") + $helperNames
 
       function Test-PathWithin($candidate, $boundary) {
         if (-not $candidate -or -not $boundary) { return $false }

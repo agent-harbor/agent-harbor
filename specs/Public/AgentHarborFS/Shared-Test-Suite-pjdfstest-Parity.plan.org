@@ -1,0 +1,459 @@
+#+TITLE: Shared Test Suite pjdfstest Parity Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: All milestones complete — maintain test parity as new syscalls are added
+  :last_updated: 2026-03-28
+  :current_milestone: M9
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Achieve parity between the AgentHarborFS shared test suite and pjdfstest POSIX compliance coverage
+  :related_specs: [[file:AgentHarborFS.md][AgentHarborFS.md]], [[file:pjdfstest.baseline.json][pjdfstest.baseline.json]]
+  :END:
+
+  The AgentHarborFS shared test suite (=crates/agentharborfs/tests/shared_fs_tests.rs=) runs identical
+  POSIX filesystem tests across all AgentHarborFS transports (Interpose, FUSE, FSKit, WinFSP).
+  Test implementations live in =crates/agentharborfs-test-helper/src/special.rs= (124 functions)
+  with additional helpers in =file_ops.rs=, =dir_ops.rs=, and =attr_ops.rs=.
+
+  pjdfstest is the canonical POSIX filesystem compliance suite (237 test files across 17
+  categories). It was used during FUSE adapter development and validates against a known
+  baseline (=specs/Public/AgentHarborFS/pjdfstest.baseline.json=). Running pjdfstest requires a
+  POSIX mount, sudo, and Perl/TAP, making it impractical for CI on all transports.
+
+  This initiative ports the *coverage gaps* from pjdfstest into the shared test suite so
+  that the same POSIX compliance checks run on every transport without external dependencies.
+
+  The shared test suite already has excellent coverage of happy-path operations and many
+  error conditions. The gaps are primarily in *systematic error-condition testing* — pjdfstest
+  tests the same set of error conditions (ENOTDIR, ENAMETOOLONG, ELOOP, EACCES, EPERM) for
+  every single syscall, while our suite tests them only for a subset of syscalls.
+
+  The following pjdfstest categories are **out of scope** for this initiative:
+  - =chflags= (14 tests) — BSD-specific file flags (SF_IMMUTABLE, etc.), not supported by AgentHarborFS
+  - =granular= (7 tests) — NFSv4 ACL permissions, not applicable
+  - =mknod= (12 tests) — Device file creation, not supported by virtual filesystems
+  - =EFAULT= tests (one per category) — Kernel-level bad-pointer tests, not applicable to user-space FS
+  - =EROFS= tests (one per category) — Read-only filesystem, not a current AgentHarborFS mode
+  - =ENOSPC= tests — Space exhaustion, not applicable to in-memory/overlay filesystems
+  - =ETXTBSY= (open/20) — Executing text file, OS-level concern
+
+* Milestones
+
+** M0: Cross-cutting Path Error Conditions
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest validates three path-related error conditions for *every* path-based syscall.
+   Our suite tests these only for a handful of operations. This milestone adds systematic
+   coverage.
+
+*** Deliverables
+    - [ ] ENOTDIR test: non-directory in path prefix for chmod, chown, link, mkdir, mkfifo, open, rename, rmdir, symlink, truncate, unlink
+    - [ ] ENAMETOOLONG test: component > NAME_MAX for chmod, chown, link, mkdir, mkfifo, open, rename, rmdir, symlink, truncate, unlink
+    - [ ] ENAMETOOLONG test: total path > PATH_MAX for chmod, chown, link, mkdir, open, rename, rmdir, symlink, truncate, unlink
+    - [ ] ELOOP test: symlink loop in path for chmod, chown, link, mkdir, open, rename, rmdir, symlink, truncate, unlink
+
+*** Verification
+    - test_name: test_enotdir_matrix_ops
+      description: ENOTDIR when intermediate path component is a regular file, for all mutating syscalls
+      status: pending
+
+    - test_name: test_enametoolong_matrix_ops
+      description: ENAMETOOLONG for NAME_MAX and PATH_MAX violations across all syscalls
+      status: pending
+
+    - test_name: test_eloop_matrix_ops
+      description: ELOOP from circular symlinks across all path-based syscalls
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+    - crates/agentharborfs/tests/shared_fs_tests.rs - Test runner with transport parametrization
+
+*** Outstanding Tasks
+    - [ ] Existing test_eloop_ops covers open/stat/mkdir — extend to all syscalls or create matrix test
+    - [ ] Existing test_enametoolong_ops covers open/mkdir/symlink — extend to all syscalls
+    - [ ] Existing test_error_path_ops covers ENOTDIR for some ops — extend or create matrix
+
+** M1: Permission Enforcement Matrix (EACCES)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest distinguishes two EACCES scenarios for each syscall:
+   (a) Search permission denied on a path prefix component (e.g. chmod/05, mkdir/05)
+   (b) Write permission denied on the parent directory (e.g. mkdir/06, link/07, unlink/06)
+
+   Our suite tests some EACCES cases in individual error tests (e.g. test_chmod_error_ops,
+   test_mkdir_error_ops) but doesn't systematically test both (a) and (b) for all syscalls.
+
+*** Deliverables
+    - [ ] EACCES (search denied on prefix) for: chmod, chown, link, mkdir, mkfifo, open, rename, rmdir, symlink, truncate, unlink
+    - [ ] EACCES (write denied on parent) for: link, mkdir, mkfifo, open(O_CREAT), rename, rmdir, symlink, unlink
+    - [ ] Extend test_dir_perm_enforce_ops or create new test_eacces_search_matrix_ops
+    - [ ] Extend test_link_perm_error_ops or create new test_eacces_write_matrix_ops
+
+*** Verification
+    - test_name: test_eacces_search_prefix_ops
+      description: EACCES when search permission denied on a path prefix component for all syscalls
+      status: pending
+
+    - test_name: test_eacces_write_parent_ops
+      description: EACCES when write permission denied on parent directory for all mutating syscalls
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+
+** M2: Ownership and Privilege Errors (EPERM)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest validates EPERM for non-owner/non-root callers on chmod (07.t), chown (07.t),
+   and more. Our test_chmod_error_ops and test_chown_ops have partial EPERM coverage, but
+   don't test the full matrix of caller-vs-owner scenarios from pjdfstest.
+
+   Also covers pjdfstest's sticky-bit tests: rename/09-10, rmdir/11, unlink/11 — the
+   containing directory has the sticky bit set and the caller doesn't own the file.
+   Our test_sticky_bit_ops exists but may not cover all operations.
+
+*** Deliverables
+    - [ ] EPERM for chmod by non-owner (pjdfstest chmod/07)
+    - [ ] EPERM for chown by non-owner across chown/fchown/lchown (pjdfstest chown/07)
+    - [ ] EPERM for unlink on directory (pjdfstest unlink/08)
+    - [ ] Sticky bit: rename in sticky dir when caller doesn't own file (pjdfstest rename/09)
+    - [ ] Sticky bit: rename target in sticky dir when caller doesn't own target (pjdfstest rename/10)
+    - [ ] Sticky bit: rmdir in sticky dir when caller doesn't own dir (pjdfstest rmdir/11)
+    - [ ] Sticky bit: unlink in sticky dir when caller doesn't own file (pjdfstest unlink/11)
+    - [ ] EPERM for link to directory (pjdfstest link/11)
+
+*** Verification
+    - test_name: test_eperm_non_owner_matrix_ops
+      description: EPERM when non-owner attempts chmod/chown operations
+      status: pending
+
+    - test_name: test_sticky_bit_matrix_ops
+      description: Sticky bit enforcement across rename, rmdir, and unlink operations
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+
+** M3: Rename Comprehensive Edge Cases
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest has 25 rename tests. Our suite has 12 rename-related functions. The following
+   pjdfstest rename tests have no direct equivalent:
+
+   | pjdfstest    | Description                                          | Our coverage |
+   | rename/13.t  | ENOTDIR: from is dir but to is not                   | Partial in test_rename_file_over_dir_ops |
+   | rename/14.t  | EISDIR: to is dir but from is not                    | test_rename_file_over_dir_ops covers reverse |
+   | rename/18.t  | EINVAL: from is parent directory of to               | Missing |
+   | rename/19.t  | EINVAL/EBUSY: renaming '.' or '..'                   | Missing |
+   | rename/21.t  | Write access to subdirectory required for move       | Missing |
+   | rename/22.t  | rename changes ctime                                 | Partially in test_ctime_update_ops |
+   | rename/23.t  | rename succeeds when to is multiply linked           | Missing |
+   | rename/24.t  | rename of directory updates .. link                  | Missing |
+
+*** Deliverables
+    - [ ] EINVAL when renaming to a subdirectory of from (pjdfstest rename/18)
+    - [ ] EINVAL/EBUSY when renaming '.' or '..' (pjdfstest rename/19)
+    - [ ] Write access requirement for moving subdirectory (pjdfstest rename/21)
+    - [ ] ctime update verification on rename (pjdfstest rename/22)
+    - [ ] Rename succeeds when destination has multiple hard links (pjdfstest rename/23)
+    - [ ] Rename directory updates its .. link to new parent (pjdfstest rename/24)
+    - [ ] EISDIR when to is directory but from is regular file (pjdfstest rename/14)
+
+*** Verification
+    - test_name: test_rename_einval_parent_ops
+      description: EINVAL when source is parent directory of destination
+      status: pending
+
+    - test_name: test_rename_dot_dotdot_ops
+      description: EINVAL or EBUSY when renaming '.' or '..'
+      status: pending
+
+    - test_name: test_rename_dotdot_update_ops
+      description: Rename of directory updates its .. link to reflect new parent
+      status: pending
+
+    - test_name: test_rename_hardlink_dest_ops
+      description: Rename succeeds when destination has multiple hard links
+      status: pending
+
+    - test_name: test_rename_ctime_ops
+      description: Rename updates ctime on both source and destination
+      status: pending
+
+    - test_name: test_rename_subdir_access_ops
+      description: Moving a subdirectory requires write access to it
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+
+** M4: Open Flags and Error Conditions
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest has 26 open tests. Our suite covers the common flags well but is missing
+   several error conditions:
+
+   | pjdfstest   | Description                                           | Our coverage |
+   | open/06.t   | EACCES on read/write without permission               | Partial in test_chmod_perm_ops |
+   | open/07.t   | EACCES when O_TRUNC and write denied                  | Missing |
+   | open/08.t   | EACCES when O_CREAT, file missing, dir write denied   | Missing |
+   | open/09.t   | EPERM when O_CREAT and dir has immutable flag         | N/A (no immutable flag) |
+   | open/10.t   | EPERM when file has immutable flag                    | N/A (no immutable flag) |
+   | open/11.t   | EPERM with append-only flag and O_TRUNC or no O_APPEND| N/A (no append-only flag) |
+   | open/13.t   | EISDIR when opening directory for writing             | test_eisdir_ops covers this |
+   | open/16.t   | ELOOP or error when O_NOFOLLOW and target is symlink  | test_nofollow_ops covers this |
+   | open/17.t   | ENXIO: O_NONBLOCK on FIFO with O_WRONLY and no reader | Missing |
+   | open/22.t   | EEXIST when O_CREAT|O_EXCL and file exists            | test_open_excl_ops covers this |
+   | open/23.t   | EINVAL for illegal O_RDONLY|O_WRONLY|O_RDWR combo     | Missing |
+   | open/24.t   | Large file (> 2GB) support                            | Missing |
+
+*** Deliverables
+    - [ ] EACCES when O_TRUNC specified but write denied (pjdfstest open/07)
+    - [ ] EACCES when O_CREAT, file missing, parent dir write denied (pjdfstest open/08)
+    - [ ] ENXIO when O_NONBLOCK|O_WRONLY on FIFO with no reader (pjdfstest open/17)
+    - [ ] EINVAL for illegal O_RDONLY|O_WRONLY|O_RDWR combination (pjdfstest open/23)
+    - [ ] Large file (> 2GB) open/write/read support (pjdfstest open/24)
+
+*** Verification
+    - test_name: test_open_trunc_eacces_ops
+      description: EACCES when O_TRUNC specified but file is not writable
+      status: pending
+
+    - test_name: test_open_creat_eacces_parent_ops
+      description: EACCES when O_CREAT, file missing, and parent dir denies write
+      status: pending
+
+    - test_name: test_open_fifo_nonblock_ops
+      description: ENXIO on O_NONBLOCK|O_WRONLY open of FIFO with no reader process
+      status: pending
+
+    - test_name: test_open_invalid_flags_ops
+      description: EINVAL for illegal combinations of O_RDONLY, O_WRONLY, O_RDWR
+      status: pending
+
+    - test_name: test_large_file_2gb_ops
+      description: Open, write, and read files larger than 2GB
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+
+** M5: Timestamp Precision and Edge Cases
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest utimensat has 10 tests. Our test_utimensat_ops and test_timestamp_ops provide
+   good coverage but are missing several edge cases.
+
+   | pjdfstest       | Description                               | Our coverage |
+   | utimensat/03.t  | Can update birthtimes                     | Missing |
+   | utimensat/04.t  | Can set mtime < atime or vice versa       | Missing |
+   | utimensat/05.t  | Follows symlinks                          | Missing |
+   | utimensat/08.t  | Subsecond (nanosecond) precision          | Missing |
+   | utimensat/09.t  | Y2038 compliant                           | Missing |
+
+   Also covers pjdfstest's ctime invariant: ctime must NOT be updated on failed operations.
+   This is tested per-syscall in pjdfstest but only partially in our test_ctime_update_ops.
+
+*** Deliverables
+    - [ ] utimensat follows symlinks (pjdfstest utimensat/05)
+    - [ ] mtime < atime and atime < mtime ordering works (pjdfstest utimensat/04)
+    - [ ] Subsecond (nanosecond) timestamp precision (pjdfstest utimensat/08)
+    - [ ] Y2038 compliance — timestamps beyond 2038-01-19 (pjdfstest utimensat/09)
+    - [ ] ctime invariant: not updated on failed chmod/chown/truncate/rename/link/unlink
+
+*** Verification
+    - test_name: test_utimensat_symlink_follow_ops
+      description: utimensat follows symlinks to modify target timestamps
+      status: pending
+
+    - test_name: test_timestamp_ordering_ops
+      description: mtime < atime and atime < mtime are both valid
+      status: pending
+
+    - test_name: test_timestamp_subsecond_ops
+      description: Nanosecond timestamp precision preserved through utimensat
+      status: pending
+
+    - test_name: test_timestamp_y2038_ops
+      description: Timestamps beyond 2038-01-19 are correctly stored and retrieved
+      status: pending
+
+    - test_name: test_ctime_no_update_on_failure_ops
+      description: ctime is not modified when chmod/chown/truncate/rename fails
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+
+** M6: Link Count Limits and Edge Cases
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest link/05 tests EMLINK when hard link count would exceed LINK_MAX.
+   Our test_nlink_count_ops tracks nlink but never tests the limit.
+
+   Also covers link/11 (EPERM when linking to a directory — disallowed by POSIX) and
+   link/14 (EXDEV when source and destination on different filesystems).
+
+*** Deliverables
+    - [ ] EMLINK when creating hard link would exceed LINK_MAX (pjdfstest link/05)
+    - [ ] EPERM when attempting to link to a directory (pjdfstest link/11)
+    - [ ] EXDEV when link source and destination on different filesystems (pjdfstest link/14)
+
+*** Verification
+    - test_name: test_link_emlink_ops
+      description: EMLINK when hard link count would exceed filesystem LINK_MAX
+      status: pending
+
+    - test_name: test_link_to_dir_ops
+      description: EPERM when attempting to create hard link to a directory
+      status: pending
+
+    - test_name: test_link_exdev_ops
+      description: EXDEV when source and destination are on different filesystems
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+
+** M7: mkfifo POSIX Compliance
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest has 13 mkfifo tests. Our test_mkfifo_ops exists but is marked as a known
+   FSKit bug (kernel doesn't route mkfifo to createItem). This milestone ensures full
+   mkfifo coverage across transports that support it (Interpose, FUSE), and documents
+   which transports skip.
+
+   | pjdfstest    | Description                                    | Our coverage |
+   | mkfifo/00.t  | Creates FIFO with correct permissions and IDs  | test_mkfifo_ops (partial) |
+   | mkfifo/01.t  | ENOTDIR in path prefix                         | Missing |
+   | mkfifo/02.t  | ENAMETOOLONG component                         | Missing |
+   | mkfifo/03.t  | ENAMETOOLONG path                              | Missing |
+   | mkfifo/04.t  | ENOENT in path prefix                          | Missing |
+   | mkfifo/05.t  | EACCES search denied on prefix                 | Missing |
+   | mkfifo/06.t  | EACCES write denied on parent                  | Missing |
+   | mkfifo/07.t  | ELOOP in path                                  | Missing |
+   | mkfifo/09.t  | EEXIST when name already exists                | Missing |
+
+*** Deliverables
+    - [ ] mkfifo creates FIFO with correct mode after umask (pjdfstest mkfifo/00)
+    - [ ] mkfifo error conditions: ENOTDIR, ENAMETOOLONG, ENOENT, EACCES, ELOOP, EEXIST
+    - [ ] Mark FSKit transport as known skip for mkfifo tests
+    - [ ] Verify mkfifo works on Interpose and FUSE transports
+
+*** Verification
+    - test_name: test_mkfifo_comprehensive_ops
+      description: mkfifo creates FIFO with correct permissions, uid, gid, and timestamps
+      status: pending
+
+    - test_name: test_mkfifo_error_ops
+      description: mkfifo error conditions (ENOTDIR, ENAMETOOLONG, ENOENT, EACCES, ELOOP, EEXIST)
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+
+** M8: rmdir and unlink Comprehensive Error Matrix
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest has 16 rmdir tests and 15 unlink tests. While our test_rmdir_error_ops and
+   test_unlink_error_ops cover the common cases, several specific error conditions are missing:
+
+   | pjdfstest    | Description                                           | Our coverage |
+   | rmdir/12.t   | EINVAL if last component is '.'; ENOTEMPTY if '..'    | Missing |
+   | rmdir/13.t   | EBUSY if directory is a mount point                   | Missing |
+   | unlink/14.t  | Open file not immediately freed (data accessible)     | test_unlink_open_fd_ops covers this |
+
+*** Deliverables
+    - [ ] rmdir EINVAL when path ends with '.' (pjdfstest rmdir/12)
+    - [ ] rmdir ENOTEMPTY or EEXIST when path ends with '..' (pjdfstest rmdir/12)
+    - [ ] rmdir EBUSY when directory is a mount point (pjdfstest rmdir/13)
+
+*** Verification
+    - test_name: test_rmdir_dot_dotdot_ops
+      description: rmdir returns EINVAL for '.' and ENOTEMPTY for '..'
+      status: pending
+
+    - test_name: test_rmdir_mountpoint_ops
+      description: rmdir returns EBUSY on a directory that is a mount point
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+
+** M9: SUID/SGID Bit Clearing Comprehensive Coverage
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   pjdfstest chmod/12.t has 14 tests for SUID/SGID behavior. Our test_suid_sgid_clear_ops
+   covers basic clearing on write and chown, but doesn't cover:
+   - SUID/SGID clearing behavior across all file types
+   - The distinction between clearing on write vs on chown vs on chmod
+   - Group-execute bit interaction with SGID (mandatory locking vs setgid semantics)
+
+   The pjdfstest baseline shows chmod/12.t failures (tests 3-4, 7-8, 11-12) — these are
+   known FUSE/Linux limitations around SUID clearing on non-root writes.
+
+*** Deliverables
+    - [ ] SUID cleared on write by non-owner for regular files
+    - [ ] SGID cleared on write by non-owner for regular files
+    - [ ] SUID/SGID clearing after chown across all applicable file types
+    - [ ] SGID + no group-execute = mandatory locking indicator (not cleared by write)
+    - [ ] chmod by non-super-user clears SUID if not owner and group changes
+
+*** Verification
+    - test_name: test_suid_sgid_comprehensive_ops
+      description: SUID/SGID clearing across write, chown, and chmod for all applicable scenarios
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+    - crates/agentharborfs-test-helper/src/special.rs - Test implementations
+
+* References
+
+  - [[https://github.com/pjd/pjdfstest][pjdfstest GitHub repository]] — 237 test files across 17 categories
+  - =specs/Public/AgentHarborFS/pjdfstest.baseline.json= — FUSE baseline (14 programs, 2 failures)
+  - =notes/fuse_pjdfs_context.md= — FUSE adapter pjdfstest integration notes
+  - =vendor/fuser/pjdfs.sh= — Docker-based pjdfstest runner

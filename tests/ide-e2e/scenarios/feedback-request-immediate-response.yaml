@@ -160,7 +160,7 @@ editorAssertions:
   branches:
     - id: branch-feedback-immediate
       taskId: ide-task-feedback-immediate
-      mountPath: /agentfs/branches/branch-feedback-immediate
+      mountPath: /agentharborfs/branches/branch-feedback-immediate
       expectedFiles:
         - path: .ah/feedback/immediate-response.txt
           hashAlgorithm: sha256

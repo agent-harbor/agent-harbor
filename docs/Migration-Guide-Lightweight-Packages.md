@@ -112,7 +112,7 @@ Both package types include the same binaries:
 
 ### agent-harbor-fs / agent-harbor-fs-nix
 
-- `agentfs-fuse` - FUSE filesystem host
+- `agentharborfs-fuse` - FUSE filesystem host
 
 ### agent-harbor-cli / agent-harbor-cli-nix
 

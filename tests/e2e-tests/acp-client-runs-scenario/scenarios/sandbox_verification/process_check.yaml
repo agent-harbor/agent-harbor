@@ -11,7 +11,7 @@
 # - SandboxProfile::WithNetwork: Should see LIMITED process list (only sandbox processes)
 # - SandboxProfile::Disabled: Should see FULL system process list
 #
-# Based on T16.7 from scripts/test-agentfs-sandbox.sh:
+# Based on T16.7 from scripts/test-agentharborfs-sandbox.sh:
 # "Process isolation verified - limited process visibility"
 #
 # Cross-platform: uses `ps aux` (Linux/MSYS) with fallback to `tasklist` (Windows).

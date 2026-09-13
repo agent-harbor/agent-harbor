@@ -47,7 +47,7 @@ import { SessionCard } from './SessionCard';
 
 const mockApiClient = vi.hoisted(() => ({
   diffSession: vi.fn(),
-  createAgentFsShare: vi.fn(),
+  createAgentHarborFsShare: vi.fn(),
 }));
 
 vi.mock('../../../lib/api.js', async importOriginal => {

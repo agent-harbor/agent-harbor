@@ -6,7 +6,7 @@
 //! This cdylib is injected into sandboxed processes via `DetourCreateProcessWithDllsW`.
 //! It hooks filesystem, network, and process APIs to enforce sandbox isolation:
 //!
-//! - **Filesystem**: Rewrites paths from host drives to the AgentFS overlay drive
+//! - **Filesystem**: Rewrites paths from host drives to the AgentHarborFS overlay drive
 //! - **Network**: Restricts connections to loopback only (configurable)
 //! - **Process**: Filters process enumeration to cohort PIDs only
 //! - **Kill isolation**: Blocks termination of non-cohort processes

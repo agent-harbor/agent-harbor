@@ -148,12 +148,12 @@ collect_binaries() {
   ah_portable=$(nix build .#ah-portable --print-out-paths --no-link)
   local daemon_portable
   daemon_portable=$(nix build .#ah-fs-snapshots-daemon-portable --print-out-paths --no-link)
-  local agentfs_portable
-  agentfs_portable=$(nix build .#agentfs-fuse-portable --print-out-paths --no-link)
-  local agentfs_daemon_portable
-  agentfs_daemon_portable=$(nix build .#agentfs-daemon-portable --print-out-paths --no-link)
-  local agentfs_interpose_shim_portable
-  agentfs_interpose_shim_portable=$(nix build .#agentfs-interpose-shim-portable --print-out-paths --no-link)
+  local agentharborfs_portable
+  agentharborfs_portable=$(nix build .#agentharborfs-fuse-portable --print-out-paths --no-link)
+  local agentharborfs_daemon_portable
+  agentharborfs_daemon_portable=$(nix build .#agentharborfs-daemon-portable --print-out-paths --no-link)
+  local agentharborfs_interpose_shim_portable
+  agentharborfs_interpose_shim_portable=$(nix build .#agentharborfs-interpose-shim-portable --print-out-paths --no-link)
 
   # LLM API proxy
   local llm_api_proxy_portable
@@ -173,10 +173,10 @@ collect_binaries() {
   # Copy binaries
   cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
   cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
-  cp "${agentfs_portable}/bin/agentfs-fuse" "${staging_dir}/bin/"
-  cp "${agentfs_daemon_portable}/bin/agentfs-daemon" "${staging_dir}/bin/"
+  cp "${agentharborfs_portable}/bin/agentharborfs-fuse" "${staging_dir}/bin/"
+  cp "${agentharborfs_daemon_portable}/bin/agentharborfs-daemon" "${staging_dir}/bin/"
   cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
-  cp "${agentfs_interpose_shim_portable}/lib/libagentfs_interpose_shim.so" "${staging_dir}/lib/"
+  cp "${agentharborfs_interpose_shim_portable}/lib/libagentharborfs_interpose_shim.so" "${staging_dir}/lib/"
 
   # Copy AI tools (ELF binaries)
   cp "${ai_tools_portable}/bin/codex" "${staging_dir}/bin/"
@@ -210,7 +210,7 @@ exec node "$bin_dir/../lib/appium/node_modules/appium/index.js" "$@"
 EOF
   chmod 0755 "${staging_dir}/bin/appium"
 
-  # The AgentFS interpose shim is a versioned library payload. It is loaded
+  # The AgentHarborFS interpose shim is a versioned library payload. It is loaded
   # into sandboxed child processes with LD_PRELOAD and must move through the
   # same activation-store lifecycle as binaries.
 

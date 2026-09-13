@@ -368,7 +368,7 @@ SC9 verification is the in-process integration test
    session id, and HTTP-GETs `/api/v1/sessions/{id}/diff`.
 4. Asserts the response carries the unified diff (proving the REST
    handler routed through the pull-RPC path and **did not** fall back
-   to the host's local AgentFS state).
+   to the host's local AgentHarborFS state).
 
 Run it standalone:
 
@@ -413,7 +413,7 @@ The host's REST handler routed `/sessions/{id}/diff` over the
 in-VM enrollment QUIC channel as a pull-RPC and the in-VM
 `InVmLocalServices::get_session_diff` returned a real `git diff HEAD`
 against the working directory `execute_agent` recorded for the session.
-No fallback to local AgentFS state.
+No fallback to local AgentHarborFS state.
 
 Note that codex without an `OPENAI_API_KEY` will exit before writing
 any files, so to populate a diff for the smoke-test, modify a tracked

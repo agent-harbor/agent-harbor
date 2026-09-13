@@ -26,7 +26,7 @@
 //! grok's FS mutations go through its routed SHELL tool (handled by exec
 //! routing), its provider MITM uses HTTP(S)_PROXY (not connect-redirect), and it
 //! does not sudo — so non-exec in-process interposition is NOT on grok's
-//! critical path. H5 enables the --agentfs overlay / connect-redirect /
+//! critical path. H5 enables the --agentharborfs overlay / connect-redirect /
 //! sudo-broker parity for static agents that DO need them. It is also honest
 //! about the multithreaded-backstop limit: a MISSED non-exec site cannot be
 //! SIGSYS-backstopped on multithreaded runtimes, so non-exec parity depends on
@@ -114,7 +114,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&so)
         .arg(csrc.join("h1_installer.c"))
-        .arg(csrc.join("agentfs_fs_client.c"))
+        .arg(csrc.join("agentharborfs_fs_client.c"))
         .arg(csrc.join("stackable_linux_bodypatch.c"))
         .arg(csrc.join("h1_freestanding.c"))
         .output();
@@ -269,14 +269,17 @@ fn run_patched(fixture: &Path, shim: &Path, env: &[String], nrs: &[u32]) -> Opti
 // 1. FILE REDIRECT
 // ---------------------------------------------------------------------------
 
-/// The REAL AgentFS interpose FS server (in-place remote-session backend): it
+/// The REAL AgentHarborFS interpose FS server (in-place remote-session backend): it
 /// negotiates the FD-less remote handshake, decodes the authoritative
-/// `agentfs-proto` `Request::Fs(FsRequest)` frames the in-tracee client sends,
+/// `agentharborfs-proto` `Request::Fs(FsRequest)` frames the in-tracee client sends,
 /// and executes them as real syscalls rooted under `overlay_root`. So a
 /// forwarded absolute path P lands at `overlay_root/P` — inside the overlay,
 /// never at the host path P.
-fn spawn_real_agentfs_server(sock: &Path, overlay_root: &Path) -> std::thread::JoinHandle<()> {
-    let listener = UnixListener::bind(sock).expect("bind agentfs fs interpose sock");
+fn spawn_real_agentharborfs_server(
+    sock: &Path,
+    overlay_root: &Path,
+) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(sock).expect("bind agentharborfs fs interpose sock");
     let config = Arc::new(InPlaceConfig {
         workdir: overlay_root.to_path_buf(),
         confine: true,
@@ -396,7 +399,7 @@ fn h5_file_write_redirected_to_interpose_server_with_local_passthrough() {
     };
 
     let sock = dir.path().join("fs-interpose.sock");
-    let server = spawn_real_agentfs_server(&sock, &overlay_root);
+    let server = spawn_real_agentharborfs_server(&sock, &overlay_root);
 
     let env = vec![
         format!("PATH={}", std::env::var("PATH").unwrap_or_default()),
@@ -418,7 +421,7 @@ fn h5_file_write_redirected_to_interpose_server_with_local_passthrough() {
     assert_eq!(
         overlay_bytes,
         b"REDIRECTED-BYTES\n",
-        "the redirected write must land as real bytes in the AgentFS overlay at {}; got {:?}",
+        "the redirected write must land as real bytes in the AgentHarborFS overlay at {}; got {:?}",
         overlay_file.display(),
         String::from_utf8_lossy(&overlay_bytes)
     );

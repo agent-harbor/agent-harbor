@@ -747,22 +747,22 @@ fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
 
 fn cow_overlay_provider(original_mode: &str, snapshot_preference: &[String]) -> String {
     if original_mode.contains("fskit") {
-        return "agentfs-fskit".to_string();
+        return "agentharborfs-fskit".to_string();
     }
     if original_mode.contains("interpose") {
-        return "agentfs-interpose".to_string();
+        return "agentharborfs-interpose".to_string();
     }
-    // The legacy `overlay` spelling specifically denotes AgentFS. Only the
+    // The legacy `overlay` spelling specifically denotes AgentHarborFS. Only the
     // explicit cow-overlay mode may opt into a native provider preference.
     if original_mode == "overlay" {
-        return "agentfs".to_string();
+        return "agentharborfs".to_string();
     }
 
     snapshot_preference
         .first()
         .filter(|provider| !provider.trim().is_empty())
         .cloned()
-        .unwrap_or_else(|| "agentfs".to_string())
+        .unwrap_or_else(|| "agentharborfs".to_string())
 }
 
 /// Resolve the shared, daemon-provisioned FSKit mount so a delegated
@@ -771,16 +771,16 @@ fn cow_overlay_provider(original_mode: &str, snapshot_preference: &[String]) -> 
 ///
 /// An owned FSKit mount cannot hand off cleanup ownership across the
 /// launcher/agent process boundary (see
-/// `AgentFsProvider::release_cleanup_ownership`), so `ah branch create` fails
-/// with "this AgentFS session owns process-local resources and cannot be handed
+/// `AgentHarborFsProvider::release_cleanup_ownership`), so `ah branch create` fails
+/// with "this AgentHarborFS session owns process-local resources and cannot be handed
 /// off". The reusable mount, by contrast, is `owns_mount == false` and hands off
 /// cleanly. The agent launcher runs with an isolated `HOME`, so the
 /// `~/.cache/agent-harbor/fskit_mount.current` pointer it would normally resolve
 /// is invisible to it — we resolve it here (in the executor's real `HOME`) and
-/// pin the result via `AGENTFS_FSKIT_MOUNT_POINT`, which is the highest-priority
+/// pin the result via `AGENTHARBORFS_FSKIT_MOUNT_POINT`, which is the highest-priority
 /// discovery source (mirrors the canonical `branch_m14_e2e` handoff test).
 fn resolve_shared_fskit_mount() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("AGENTFS_FSKIT_MOUNT_POINT") {
+    if let Some(explicit) = std::env::var_os("AGENTHARBORFS_FSKIT_MOUNT_POINT") {
         if !explicit.is_empty() {
             return Some(PathBuf::from(explicit));
         }
@@ -790,7 +790,7 @@ fn resolve_shared_fskit_mount() -> Option<PathBuf> {
     ah_fs_snapshots::fskit_mount_paths::resolve_current_mount_point(
         &cache.join("fskit_mount.current"),
         Some(&cache.join("fskit_mount")),
-        // Bounded stat: an unbounded `is_dir()` against a wedged AgentFS FSKit
+        // Bounded stat: an unbounded `is_dir()` against a wedged AgentHarborFS FSKit
         // extension parks this thread in a vnode op that SIGKILL cannot reap. A
         // wedge must degrade to "no shared mount" — the caller then reports the
         // handoff failure — instead of hanging the executor.
@@ -3038,7 +3038,7 @@ impl TaskExecutor {
         let mount_path = &internal_session.session.workspace.mount_path;
         if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
             let provider = match working_copy_mode_str.as_str() {
-                "overlay" => "agentfs".to_string(),
+                "overlay" => "agentharborfs".to_string(),
                 "cow_overlay" | "cow-overlay" => cow_overlay_provider(
                     &working_copy_mode_str,
                     &internal_session.session.workspace.snapshot_preference,
@@ -3327,9 +3327,9 @@ impl TaskExecutor {
         };
 
         // When overlay mode is delegated to the agent (not provisioned by executor),
-        // explicitly select the AgentFS snapshot provider. Without this, auto-detection
-        // would pick ZFS (score 90) over AgentFS (score 80), even though the source
-        // resides inside the AgentFS FUSE mount.
+        // explicitly select the AgentHarborFS snapshot provider. Without this, auto-detection
+        // would pick ZFS (score 90) over AgentHarborFS (score 80), even though the source
+        // resides inside the AgentHarborFS FUSE mount.
         //
         // Transport-specific modes (overlay_fskit, overlay_interpose) use their
         // respective --fs-snapshots variant so the agent fails hard if that specific
@@ -3343,20 +3343,20 @@ impl TaskExecutor {
                 &internal_session.session.workspace.snapshot_preference,
             );
 
-            // FSKit-selecting modes ("agentfs-fskit", or "agentfs" which resolves
+            // FSKit-selecting modes ("agentharborfs-fskit", or "agentharborfs" which resolves
             // to FSKit on macOS) delegate `ah branch create` to the agent. Pin the
             // shared, daemon-provisioned FSKit mount so the agent REUSES it (a
             // handoff-able `owns_mount == false` branch) instead of creating a
             // throwaway *owned* mount it cannot hand off across the launcher/agent
-            // process boundary — see `AgentFsProvider::release_cleanup_ownership`
+            // process boundary — see `AgentHarborFsProvider::release_cleanup_ownership`
             // and `resolve_shared_fskit_mount`. Harmless for interpose (which
             // ignores this env var), so we skip only the explicit interpose case.
-            if fs_snapshots_arg != "agentfs-interpose" {
+            if fs_snapshots_arg != "agentharborfs-interpose" {
                 match resolve_shared_fskit_mount() {
                     Some(mount) => {
-                        env_vars.retain(|(k, _)| k != "AGENTFS_FSKIT_MOUNT_POINT");
+                        env_vars.retain(|(k, _)| k != "AGENTHARBORFS_FSKIT_MOUNT_POINT");
                         env_vars.push((
-                            "AGENTFS_FSKIT_MOUNT_POINT".to_string(),
+                            "AGENTHARBORFS_FSKIT_MOUNT_POINT".to_string(),
                             mount.to_string_lossy().into_owned(),
                         ));
                         info!(
@@ -4039,10 +4039,10 @@ impl TaskExecutor {
     /// - `overlay`: Delegated to the agent process (see below)
     /// - `snapshot`: Create filesystem snapshot via `ah agent workspace prepare`
     ///
-    /// **Overlay mode** is intentionally NOT provisioned by the executor because AgentFS
+    /// **Overlay mode** is intentionally NOT provisioned by the executor because AgentHarborFS
     /// cow-overlay isolation operates at the FUSE/mount-namespace level, not via a
     /// separate directory path. The `exec_path` returned by `ah agent workspace prepare`
-    /// for AgentFS is the *same* as the source path — actual isolation requires the
+    /// for AgentHarborFS is the *same* as the source path — actual isolation requires the
     /// agent's sandbox to bind the process to the FUSE branch. Provisioning here would
     /// create the branch but the agent would then run in-place without binding, causing
     /// writes to leak to the source.
@@ -4462,8 +4462,8 @@ impl TaskExecutor {
         // which returns a separate exec_path and transfers cleanup ownership to
         // this executor:
         //   - git_worktree: creates a git worktree directory
-        //   - overlay: creates an AgentFS branch
-        //   - cow-overlay: creates an AgentFS branch or a native ZFS/Btrfs clone
+        //   - overlay: creates an AgentHarborFS branch
+        //   - cow-overlay: creates an AgentHarborFS branch or a native ZFS/Btrfs clone
         //   - snapshot: ZFS/Btrfs snapshot
         if working_copy_mode.is_empty()
             || working_copy_mode == "in_place"
@@ -4526,10 +4526,10 @@ impl TaskExecutor {
         //
         // Mode-to-provider mapping:
         //   git_worktree → git (Git provider handles worktrees on any filesystem)
-        //   overlay      → agentfs (platform-default AgentFS branch model)
-        //   overlay_*    → the explicitly requested AgentFS transport
+        //   overlay      → agentharborfs (platform-default AgentHarborFS branch model)
+        //   overlay_*    → the explicitly requested AgentHarborFS transport
         //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-        //   cow-overlay  → explicit native preference, otherwise AgentFS
+        //   cow-overlay  → explicit native preference, otherwise AgentHarborFS
         let fs_snapshots = match working_copy_mode.as_str() {
             "git_worktree" => Some("git".to_string()),
             "overlay" | "overlay_fskit" | "overlay-fskit" | "overlay_interpose"
@@ -7821,7 +7821,7 @@ mod tests {
             forked_from_session_id: None,
             forked_from_moment_id: None,
             forked_from_snapshot_id: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
             starting_point_selection_kind: None,
@@ -8204,7 +8204,7 @@ mod tests {
             ("AH_HOME".to_string(), "/isolated/ah-home".to_string()),
             (
                 "AH_FS_SNAPSHOTS_DAEMON_SOCKET".to_string(),
-                "/run/agentfs/privileged.sock".to_string(),
+                "/run/agentharborfs/privileged.sock".to_string(),
             ),
         ];
         let mut command = tokio::process::Command::new("ah");
@@ -8241,7 +8241,7 @@ mod tests {
                 .get_envs()
                 .find(|(name, _)| *name == OsStr::new("AH_FS_SNAPSHOTS_DAEMON_SOCKET"))
                 .and_then(|(_, value)| value),
-            Some(OsStr::new("/run/agentfs/privileged.sock")),
+            Some(OsStr::new("/run/agentharborfs/privileged.sock")),
             "workspace preparation must use the preflighted daemon socket; log: {}",
             log_path.display()
         );
@@ -10153,7 +10153,7 @@ mod tests {
         assert_eq!(
             session_starting_point_selector(&ordinary_snapshot_session),
             None,
-            "ordinary AgentFS base snapshots are not starting-point records"
+            "ordinary AgentHarborFS base snapshots are not starting-point records"
         );
 
         Ok(())
@@ -10282,7 +10282,7 @@ mod tests {
     fn fs_snapshots_launch_arg_is_not_duplicated() {
         let mut args = vec![
             "--fs-snapshots".to_string(),
-            "agentfs".to_string(),
+            "agentharborfs".to_string(),
             "--non-interactive".to_string(),
         ];
 
@@ -10293,7 +10293,7 @@ mod tests {
             fs_snapshots_count, 1,
             "launch args must remain accepted by clap parsers: {args:?}"
         );
-        assert!(args.windows(2).any(|pair| pair == ["--fs-snapshots", "agentfs"]));
+        assert!(args.windows(2).any(|pair| pair == ["--fs-snapshots", "agentharborfs"]));
     }
 
     #[test]
@@ -10304,9 +10304,15 @@ mod tests {
 
         assert_eq!(cow_overlay_provider("cow-overlay", &zfs), "zfs");
         assert_eq!(cow_overlay_provider("cow-overlay", &btrfs), "btrfs");
-        assert_eq!(cow_overlay_provider("cow-overlay", &unspecified), "agentfs");
-        assert_eq!(cow_overlay_provider("overlay", &zfs), "agentfs");
-        assert_eq!(cow_overlay_provider("overlay_fskit", &zfs), "agentfs-fskit");
+        assert_eq!(
+            cow_overlay_provider("cow-overlay", &unspecified),
+            "agentharborfs"
+        );
+        assert_eq!(cow_overlay_provider("overlay", &zfs), "agentharborfs");
+        assert_eq!(
+            cow_overlay_provider("overlay_fskit", &zfs),
+            "agentharborfs-fskit"
+        );
     }
 
     /// Verifies inject_message forwards input to the recorder socket.

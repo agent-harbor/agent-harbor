@@ -401,7 +401,7 @@ session viewer's `Ctrl+Shift+S`, see [`ah-agent-record.md`](ah-agent-record.md))
   action in `color:error`.
 
 > The same data and reclamation operation back the WebUI snapshot management surface; see
-> [`WebUI-PRD.md`](WebUI-PRD.md) (AgentFS Snapshot Browser). The full Analytics screen is
+> [`WebUI-PRD.md`](WebUI-PRD.md) (AgentHarborFS Snapshot Browser). The full Analytics screen is
 > reachable from the dashboard — see [`TUI-PRD.md`](TUI-PRD.md) and
 > [`Session-Analytics.md`](Session-Analytics.md).
 

@@ -714,7 +714,7 @@ fn test_workspace_prepare_disable_provider() {
 /// Verifies that requesting an unavailable fs-snapshot provider
 /// produces a clear error message with fallback suggestions.
 ///
-/// This test uses macOS-only providers (agentfs-interpose, agentfs-fskit)
+/// This test uses macOS-only providers (agentharborfs-interpose, agentharborfs-fskit)
 /// which are always unavailable on Linux, ensuring consistent test behavior.
 ///
 /// @tag fs-snapshot
@@ -726,13 +726,13 @@ fn test_workspace_prepare_unavailable_provider_interpose_shows_fallback_hints() 
     let temp_repo = create_temp_git_repo();
     let repo_path = temp_repo.path().to_path_buf();
 
-    // Request agentfs-interpose provider which is only available on macOS
+    // Request agentharborfs-interpose provider which is only available on macOS
     let output = run_workspace_prepare(
         &[
             "--working-copy",
             "worktree",
             "--fs-snapshots",
-            "agentfs-interpose",
+            "agentharborfs-interpose",
         ],
         Some(&repo_path),
     );
@@ -751,14 +751,14 @@ fn test_workspace_prepare_unavailable_provider_interpose_shows_fallback_hints() 
 
     // Error message should include the provider name
     assert!(
-        stderr.contains("agentfs-interpose"),
+        stderr.contains("agentharborfs-interpose"),
         "Error message should include the provider name. Got: {}",
         stderr
     );
 
     // Error message should preserve the provider's concrete incompatibility reason.
     assert!(
-        stderr.contains("AgentFS provider does not support Worktree working-copy mode yet"),
+        stderr.contains("AgentHarborFS provider does not support Worktree working-copy mode yet"),
         "Error message should include the unsupported worktree-mode reason. Got: {}",
         stderr
     );
@@ -771,7 +771,7 @@ fn test_workspace_prepare_unavailable_provider_interpose_shows_fallback_hints() 
     );
 }
 
-/// Verifies graceful degradation for agentfs-fskit provider on Linux.
+/// Verifies graceful degradation for agentharborfs-fskit provider on Linux.
 ///
 /// This test complements the interpose test to ensure all macOS-only
 /// providers produce helpful error messages when requested on Linux.
@@ -785,13 +785,13 @@ fn test_workspace_prepare_unavailable_provider_fskit_shows_fallback_hints() {
     let temp_repo = create_temp_git_repo();
     let repo_path = temp_repo.path().to_path_buf();
 
-    // Request agentfs-fskit provider which is only available on macOS
+    // Request agentharborfs-fskit provider which is only available on macOS
     let output = run_workspace_prepare(
         &[
             "--working-copy",
             "worktree",
             "--fs-snapshots",
-            "agentfs-fskit",
+            "agentharborfs-fskit",
         ],
         Some(&repo_path),
     );
@@ -810,7 +810,7 @@ fn test_workspace_prepare_unavailable_provider_fskit_shows_fallback_hints() {
 
     // Error message should include the provider name
     assert!(
-        stderr.contains("agentfs-fskit"),
+        stderr.contains("agentharborfs-fskit"),
         "Error message should include the provider name. Got: {}",
         stderr
     );
@@ -847,7 +847,7 @@ fn test_workspace_prepare_unavailable_provider_does_not_hang() {
             "--working-copy",
             "worktree",
             "--fs-snapshots",
-            "agentfs-interpose",
+            "agentharborfs-interpose",
         ],
         Some(&repo_path),
     );

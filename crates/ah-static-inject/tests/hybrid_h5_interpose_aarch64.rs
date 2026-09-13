@@ -1,9 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 // cspell:ignore aarch svc movz nostdlib ffreestanding openat readelf tempdir
-// cspell:ignore ptrace yama musl DT_NEEDED dynsyms passthrough overlayfs agentfs
+// cspell:ignore ptrace yama musl DT_NEEDED dynsyms passthrough overlayfs agentharborfs
 
-//! SBI-A5c-1 proof — in-tracee aarch64 H5 file-interpose + SBI-F1 AgentFS
+//! SBI-A5c-1 proof — in-tracee aarch64 H5 file-interpose + SBI-F1 AgentHarborFS
 //! byte-forwarding, post-DETACH, on static-pie musl FIXTURES. The aarch64
 //! sibling of `hybrid_h5_interpose.rs`'s file-redirect case.
 //!
@@ -14,14 +14,14 @@
 //! relocatable post-`svc` tail):
 //!
 //!   * one path UNDER an env-configured interpose PREFIX  → must be REDIRECTED,
-//!     its bytes landing in the AgentFS overlay via the real `agentfs-proto`
+//!     its bytes landing in the AgentHarborFS overlay via the real `agentharborfs-proto`
 //!     SSZ FsRequest Create/Write/Close wire (NOT on the host FS), and
 //!   * one path OUTSIDE the prefix                        → must PASS THROUGH to
 //!     the local FS unchanged.
 //!
 //! Then: inject the aarch64 hybrid shim → scan the tracee `.text` for `svc`
 //! sites → body-patch the openat/write/close sites with the A64 H5 non-exec hook
-//! → **`PTRACE_DETACH`**. A **real AgentFS interpose FS server** (the in-place
+//! → **`PTRACE_DETACH`**. A **real AgentHarborFS interpose FS server** (the in-place
 //! remote-session backend) serves the forwarded frames under a confined overlay
 //! root, so a forwarded absolute path P lands at `overlay_root/P`.
 //!
@@ -80,7 +80,7 @@ fn find_musl_gcc() -> Option<String> {
     None
 }
 
-/// Build the aarch64 hybrid shim `.so` (installer + AgentFS FsRequest client +
+/// Build the aarch64 hybrid shim `.so` (installer + AgentHarborFS FsRequest client +
 /// vendored A64 bodypatch + freestanding libc shims), `-nostdlib` → zero
 /// DT_NEEDED. Same recipe build.rs uses for `AH_HYBRID_SHIM_SO`.
 fn build_shim(dir: &Path) -> Option<PathBuf> {
@@ -100,7 +100,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&so)
         .arg(csrc.join("h1_installer_aarch64.c"))
-        .arg(csrc.join("agentfs_fs_client_aarch64.c"))
+        .arg(csrc.join("agentharborfs_fs_client_aarch64.c"))
         .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
         .arg(csrc.join("h1_freestanding.c"))
         .output();
@@ -121,7 +121,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Assert the shim is zero-DT_NEEDED / zero-undefined-dynsym even after folding
-/// in the SBI-F1 AgentFS client.
+/// in the SBI-F1 AgentHarborFS client.
 fn assert_shim_self_contained(so: &Path) {
     if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
         let t = String::from_utf8_lossy(&out.stdout);
@@ -194,14 +194,17 @@ fn pipe() -> (OwnedFd, OwnedFd) {
     unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
 }
 
-/// The REAL AgentFS interpose FS server (in-place remote-session backend): it
+/// The REAL AgentHarborFS interpose FS server (in-place remote-session backend): it
 /// negotiates the FD-less remote handshake, decodes the authoritative
-/// `agentfs-proto` `Request::Fs(FsRequest)` frames the in-tracee client sends,
+/// `agentharborfs-proto` `Request::Fs(FsRequest)` frames the in-tracee client sends,
 /// and executes them as real syscalls rooted under `overlay_root`. So a
 /// forwarded absolute path P lands at `overlay_root/P` — inside the overlay,
 /// never at the host path P.
-fn spawn_real_agentfs_server(sock: &Path, overlay_root: &Path) -> std::thread::JoinHandle<()> {
-    let listener = UnixListener::bind(sock).expect("bind agentfs fs interpose sock");
+fn spawn_real_agentharborfs_server(
+    sock: &Path,
+    overlay_root: &Path,
+) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(sock).expect("bind agentharborfs fs interpose sock");
     let config = Arc::new(InPlaceConfig {
         workdir: overlay_root.to_path_buf(),
         confine: true,
@@ -385,7 +388,7 @@ fn a5c_file_write_redirected_to_interpose_server_with_local_passthrough_aarch64(
     };
 
     let sock = dir.path().join("fs-interpose.sock");
-    let server = spawn_real_agentfs_server(&sock, &overlay_root);
+    let server = spawn_real_agentharborfs_server(&sock, &overlay_root);
 
     let env = vec![
         format!("PATH={}", std::env::var("PATH").unwrap_or_default()),
@@ -407,7 +410,7 @@ fn a5c_file_write_redirected_to_interpose_server_with_local_passthrough_aarch64(
     assert_eq!(
         overlay_bytes,
         b"REDIRECTED-BYTES\n",
-        "the redirected write must land as real bytes in the AgentFS overlay at {}; got {:?}",
+        "the redirected write must land as real bytes in the AgentHarborFS overlay at {}; got {:?}",
         overlay_file.display(),
         String::from_utf8_lossy(&overlay_bytes)
     );

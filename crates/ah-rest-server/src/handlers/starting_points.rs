@@ -754,7 +754,7 @@ fn tenant_supplied_build_command_forbidden(
 /// In multi-tenant mode, refuse any `repo_url` that does not name a recognised
 /// remote VCS endpoint. The `HostFsStartingPointProvider` interprets `repo_url`
 /// as a path argument to the configured Layer-1 snapshot provider (Git, Btrfs,
-/// ZFS, AgentFS), which will happily clone/snapshot any host-readable directory
+/// ZFS, AgentHarborFS), which will happily clone/snapshot any host-readable directory
 /// — including another tenant's source tree, the REST daemon's home, or
 /// system configuration. Without scheme validation a tenant could mint a
 /// starting point whose backing snapshot exposes that foreign content under

@@ -4,7 +4,7 @@
  *
  * Snapshot Browser ViewModel
  *
- * Pure helper functions for AgentFS snapshot browser display logic in the WebUI.
+ * Pure helper functions for AgentHarborFS snapshot browser display logic in the WebUI.
  * These functions transform API-level snapshot data into
  * view-ready state without framework dependencies.
  *
@@ -27,7 +27,7 @@ import type {
   FsProviderStatus,
   FsBranch,
   SessionFsSnapshot,
-  AgentFsBranchInfo,
+  AgentHarborFsBranchInfo,
 } from '@agent-harbor/rest-client';
 
 // =============================================================================
@@ -55,7 +55,7 @@ export interface SnapshotTreeNode {
  */
 export function getProviderIcon(provider: FsSnapshotProvider): string {
   switch (provider) {
-    case 'agentfs':
+    case 'agentharborfs':
       return 'layers';
     case 'zfs':
       return 'database';
@@ -74,12 +74,12 @@ export function getProviderIcon(provider: FsSnapshotProvider): string {
  * Returns a human-readable label for a snapshot provider.
  *
  * @param provider - Snapshot provider type
- * @returns Display label (e.g., "AgentFS", "ZFS")
+ * @returns Display label (e.g., "AgentHarborFS", "ZFS")
  */
 export function getProviderLabel(provider: FsSnapshotProvider): string {
   switch (provider) {
-    case 'agentfs':
-      return 'AgentFS';
+    case 'agentharborfs':
+      return 'AgentHarborFS';
     case 'zfs':
       return 'ZFS';
     case 'btrfs':
@@ -197,7 +197,7 @@ export function sessionFsSnapshotsToBrowserSnapshots(
 /**
  * Derive the `SnapshotBrowser` `providerStatus` prop from a session's recorded
  * changes, mirroring the authenticated viewer: the provider is taken from the
- * first recorded change (defaulting to AgentFS), the surface is reported
+ * first recorded change (defaulting to AgentHarborFS), the surface is reported
  * available, and the count prefers the footprint's `snapshotCount` when known.
  */
 export function sessionFsSnapshotsToProviderStatus(
@@ -205,7 +205,7 @@ export function sessionFsSnapshotsToProviderStatus(
   snapshotCount?: number,
 ): FsProviderStatus {
   return {
-    provider: changes[0]?.provider ?? 'agentfs',
+    provider: changes[0]?.provider ?? 'agentharborfs',
     available: true,
     snapshotCount: snapshotCount ?? changes.length,
   };
@@ -217,8 +217,8 @@ export function sessionFsSnapshotsToProviderStatus(
 // =============================================================================
 
 /**
- * Map a single AgentFS branch (`AgentFsBranchInfo`, the shape returned by
- * `GET /branches?sessionId=…` / `apiClient.listAgentFsBranches`) onto the
+ * Map a single AgentHarborFS branch (`AgentHarborFsBranchInfo`, the shape returned by
+ * `GET /branches?sessionId=…` / `apiClient.listAgentHarborFsBranches`) onto the
  * `FsBranch` view model the `SnapshotBrowser`'s side-panel renders.
  *
  * Extracted so the authenticated Task Details viewer and the read-only shared
@@ -228,7 +228,7 @@ export function sessionFsSnapshotsToProviderStatus(
  * committed on the branch yet), otherwise `2` (base + head). The branch name is
  * optional on the wire; the branch id is used as a stable fallback label.
  */
-export function agentFsBranchInfoToBrowserBranch(info: AgentFsBranchInfo): FsBranch {
+export function agentHarborFsBranchInfoToBrowserBranch(info: AgentHarborFsBranchInfo): FsBranch {
   return {
     id: info.id,
     name: info.name ?? info.id,
@@ -239,10 +239,10 @@ export function agentFsBranchInfoToBrowserBranch(info: AgentFsBranchInfo): FsBra
 }
 
 /** Map a branch-list response's branches onto the `SnapshotBrowser` `branches` prop. */
-export function agentFsBranchesToBrowserBranches(
-  branches: readonly AgentFsBranchInfo[],
+export function agentHarborFsBranchesToBrowserBranches(
+  branches: readonly AgentHarborFsBranchInfo[],
 ): FsBranch[] {
-  return branches.map(agentFsBranchInfoToBrowserBranch);
+  return branches.map(agentHarborFsBranchInfoToBrowserBranch);
 }
 
 // =============================================================================

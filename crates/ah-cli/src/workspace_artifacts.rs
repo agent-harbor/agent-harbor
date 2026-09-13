@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Where to look for artifacts this workspace built (the AgentFS daemon, the
+//! Where to look for artifacts this workspace built (the AgentHarborFS daemon, the
 //! interpose and command-trace shims).
 //!
 //! # Why not just `<workspace>/target/<profile>`
@@ -17,7 +17,7 @@
 //! consults only the source tree finds nothing — and when a stale in-tree
 //! `target/` happens to survive an earlier build, it finds the *wrong* thing and
 //! silently launches an obsolete shim. Both failure modes matter here because
-//! `AgentFS.md` forbids degrading to an unhooked passthrough: the CLI must
+//! `AgentHarborFS.md` forbids degrading to an unhooked passthrough: the CLI must
 //! either inject the correct shim or fail loudly.
 //!
 //! Callers keep their own ordering around these roots (system install

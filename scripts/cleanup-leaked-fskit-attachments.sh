@@ -2,14 +2,14 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Sweep leaked AgentFS FSKit disk-image attachments that accumulate when test
+# Sweep leaked AgentHarborFS FSKit disk-image attachments that accumulate when test
 # processes are killed (SIGKILL / timeout / Ctrl-C) before FSKitMode::teardown()
 # runs.
 #
 # Background
 # ----------
 # Every FSKit mount attaches a raw disk image via `hdiutil attach` (see
-# crates/agentfs/src/modes/fskit.rs). Normal teardown detaches it, but a
+# crates/agentharborfs/src/modes/fskit.rs). Normal teardown detaches it, but a
 # hard-killed process leaves the attachment behind - and because the process was
 # killed, the Rust `TempDir` guard never runs either, so the backing image file
 # also survives. macOS `fskitd` leaks one /dev/rdiskN descriptor per attached
@@ -24,7 +24,7 @@
 #
 # Safety
 # ------
-# Only attachments whose backing-image path contains the `agentfs-fskit-`
+# Only attachments whose backing-image path contains the `agentharborfs-fskit-`
 # tempfile prefix are touched - never other disk images (installers, CI DMGs,
 # the reusable APFS/FSKit test images, etc.). It is safe to run at any time, but
 # is intended to run when no FSKit test suite is active (e.g. from
@@ -46,7 +46,7 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 0
 fi
 
-echo "Sweeping leaked AgentFS FSKit attachments..."
+echo "Sweeping leaked AgentHarborFS FSKit attachments..."
 
 # Enumerate (whole-disk-dev<TAB>image-path) for every attached image whose
 # backing path contains the FSKitMode tempfile prefix. Parsing `hdiutil info
@@ -64,7 +64,7 @@ except Exception:
     sys.exit(0)
 for im in info.get("images", []):
     path = im.get("image-path", "") or ""
-    if "agentfs-fskit-" not in path:
+    if "agentharborfs-fskit-" not in path:
         continue
     entities = im.get("system-entities", []) or []
     whole = None
@@ -88,7 +88,7 @@ busy=0
 busy_devs=()
 
 if [[ ${#LEAKED[@]} -gt 0 ]]; then
-  echo "Found ${#LEAKED[@]} leaked agentfs-fskit attachment(s)."
+  echo "Found ${#LEAKED[@]} leaked agentharborfs-fskit attachment(s)."
   for line in "${LEAKED[@]}"; do
     dev="${line%%$'\t'*}"
     path="${line#*$'\t'}"
@@ -107,11 +107,11 @@ if [[ ${#LEAKED[@]} -gt 0 ]]; then
       hdiutil detach -force "$dev" >/dev/null 2>&1; then
       detached=$((detached + 1))
       # Remove the leaked backing-image directory (the TempDir that never
-      # dropped). Guard on the `agentfs-fskit-` prefix so we never rm anything
+      # dropped). Guard on the `agentharborfs-fskit-` prefix so we never rm anything
       # unexpected.
       dir="$(dirname "$path")"
       case "$(basename "$dir")" in
-      agentfs-fskit-*) rm -rf "$dir" 2>/dev/null || true ;;
+      agentharborfs-fskit-*) rm -rf "$dir" 2>/dev/null || true ;;
       esac
     else
       busy=$((busy + 1))
@@ -120,7 +120,7 @@ if [[ ${#LEAKED[@]} -gt 0 ]]; then
   done
   echo "Detached $detached leaked attachment(s); $busy still busy."
 else
-  echo "No leaked agentfs-fskit attachments found."
+  echo "No leaked agentharborfs-fskit attachments found."
 fi
 
 # Reap orphaned `ah-remote-session-daemon` processes (parent reparented to

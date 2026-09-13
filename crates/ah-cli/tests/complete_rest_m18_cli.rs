@@ -13,8 +13,9 @@ use std::{
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateAgentFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, FilterQuery, LogQuery,
-    OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionLiveness, SessionStatus,
+    CreateAgentHarborFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, FilterQuery,
+    LogQuery, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionLiveness,
+    SessionStatus,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -532,7 +533,7 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
     );
 
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: head.id.clone(),
             name: Some("preview".to_string()),
             session_id: Some(session_id.clone()),

@@ -155,14 +155,14 @@ expects.
 
 ### Reused subsystems
 
-| Need                       | Reused component                                                                                                                                                                                   |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Approval request/decision  | `ah-sandbox-supervisor-proto`: `Decision`, `PolicyScope` (extended for sudo).                                                                                                                      |
-| Surfacing approvals        | `ah-notification-routing` (TUI dialog, WebUI inbox, REST), same path as FS access.                                                                                                                 |
-| Privileged execution + TTY | [`ah-fs-snapshots-daemon`](Privileged-Daemon.md) `LaunchAgentfsSandbox` pattern: SCM_RIGHTS FD passing, PTY modes 1/2/3, session-socket signal/resize/exit relay, `SO_PEERCRED`/`getpeereid` auth. |
-| Interception fallback      | `ah-command-trace-shim` passthrough exec-rewrite (`AH_CMDTRACE_*`).                                                                                                                                |
-| CLI flags + config         | `AgentStartArgs` / `CommonAgentFlags`, `ah-config-types::SandboxConfig`, the config precedence loader.                                                                                             |
-| Prompt augmentation        | The agent system-prompt/preamble assembly used for other feature toggles.                                                                                                                          |
+| Need                       | Reused component                                                                                                                                                                                         |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Approval request/decision  | `ah-sandbox-supervisor-proto`: `Decision`, `PolicyScope` (extended for sudo).                                                                                                                            |
+| Surfacing approvals        | `ah-notification-routing` (TUI dialog, WebUI inbox, REST), same path as FS access.                                                                                                                       |
+| Privileged execution + TTY | [`ah-fs-snapshots-daemon`](Privileged-Daemon.md) `LaunchAgentHarborFsSandbox` pattern: SCM_RIGHTS FD passing, PTY modes 1/2/3, session-socket signal/resize/exit relay, `SO_PEERCRED`/`getpeereid` auth. |
+| Interception fallback      | `ah-command-trace-shim` passthrough exec-rewrite (`AH_CMDTRACE_*`).                                                                                                                                      |
+| CLI flags + config         | `AgentStartArgs` / `CommonAgentFlags`, `ah-config-types::SandboxConfig`, the config precedence loader.                                                                                                   |
+| Prompt augmentation        | The agent system-prompt/preamble assembly used for other feature toggles.                                                                                                                                |
 
 ## Enforcement model
 
@@ -388,7 +388,7 @@ The broker mints a random `decision_token`, `RegisterDecisionToken`s it (binding
 it to the canonical command + identity), and only then sends `RunElevated`. The
 daemon validates **and consumes** the token (single-use; see Open Question 2).
 
-Behavior mirrors `LaunchAgentfsSandbox` **without the privilege-drop step**:
+Behavior mirrors `LaunchAgentHarborFsSandbox` **without the privilege-drop step**:
 the daemon does _not_ `setuid` away from root when the target identity is root;
 it runs the command elevated, with the same PTY mode handling (mode 3 preferred:
 the agent-side shim owns the PTY master, the daemon gets the slave FD), the same

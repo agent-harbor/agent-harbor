@@ -25,9 +25,9 @@ static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
 async fn scenario_neovim_remote_branch_import() -> Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
         ci_skip_tracker::skip!(
-            "Neovim remote AgentFS import tests require loaded macFUSE on macOS"
+            "Neovim remote AgentHarborFS import tests require loaded macFUSE on macOS"
         );
     }
     configure_short_socket_dir()?;
@@ -160,7 +160,7 @@ os.exit(0)
         &receiver_client,
         receiver.daemon_base_url(),
         &format!(
-            "/api/v1/agentfs/branches/{}/status",
+            "/api/v1/agentharborfs/branches/{}/status",
             url_escape(&remote.branch_id)
         ),
     )
@@ -239,7 +239,7 @@ async fn create_remote_branch(base_url: &str, name: &str) -> Result<RemoteBranch
         &client,
         base_url,
         &format!(
-            "/api/v1/agentfs/branches/{}/manifest",
+            "/api/v1/agentharborfs/branches/{}/manifest",
             url_escape(&branch_id)
         ),
     )

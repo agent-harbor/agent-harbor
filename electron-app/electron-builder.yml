@@ -65,7 +65,7 @@ mac:
   # replacing its required app-sandbox + fskit.fsmodule entitlements and
   # preventing macOS from activating it. The extension is signed in afterPack.cjs.
   signIgnore:
-    - "AgentFSKitExtension\\.appex"
+    - "AgentHarborFSKitExtension\\.appex"
   # Declare embedded FSKit extension so macOS can discover it
   extendInfo:
     NSSystemExtensionUsageDescription: 'Agent Harbor uses a filesystem extension to provide snapshot-based isolated workspaces'
@@ -166,12 +166,12 @@ mac:
       to: cli/lib
       filter:
         - '**/*'
-  # Bundle FSKit extension for macOS 15.4+ AgentFS support
+  # Bundle FSKit extension for macOS 15.4+ AgentHarborFS support
   # Built by: just build-fskit-extension
   # Goes into Contents/Extensions/ per Apple requirements
   extraFiles:
-    - from: ../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex
-      to: Extensions/AgentFSKitExtension.appex
+    - from: ../adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex
+      to: Extensions/AgentHarborFSKitExtension.appex
       filter:
         - '**/*'
     # LaunchDaemon plist for ah-fs-snapshots-daemon
@@ -235,11 +235,11 @@ win:
   #               and the hook is CommonJS). See
   #               docs/contributors/how-to-set-up-production-code-signing.md.
   #
-  # Bundle CLI binaries for ah webui subprocess, AgentFS WinFSP host, and the
+  # Bundle CLI binaries for ah webui subprocess, AgentHarborFS WinFSP host, and the
   # Windows sandbox interpose shim DLL (required for sandbox sessions per
   # specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components).
   # Built by: cargo build --release --target x86_64-pc-windows-msvc \
-  #   -p ah-cli -p agentfs-winfsp-host -p llm-api-proxy -p ah-sandbox-interpose-shim
+  #   -p ah-cli -p agentharborfs-winfsp-host -p llm-api-proxy -p ah-sandbox-interpose-shim
   extraResources:
     # M3: ah-lib standard library (review agents, skills, agent prompts, workflows)
     - from: ../ah-lib
@@ -254,8 +254,8 @@ win:
       to: cli/llm-api-proxy.exe
       filter:
         - '**/*'
-    - from: ../target/x86_64-pc-windows-msvc/release/agentfs-winfsp-host.exe
-      to: cli/agentfs-winfsp-host.exe
+    - from: ../target/x86_64-pc-windows-msvc/release/agentharborfs-winfsp-host.exe
+      to: cli/agentharborfs-winfsp-host.exe
       filter:
         - '**/*'
     # Sandbox interpose DLL injected into sandboxed processes for filesystem,
@@ -308,7 +308,7 @@ nsis:
   license: ../LICENSE
   runAfterFinish: true
   # Custom NSIS script that checks for the WinFsp driver at install time.
-  # AgentFS on Windows is hosted by WinFsp (see specs/Public/AgentFS/AgentFS-WinFsp-Adapter.md
+  # AgentHarborFS on Windows is hosted by WinFsp (see specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
   # and specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3 Prerequisites).
   # The check is non-fatal — it warns the user and provides the install URL
   # so the GUI still opens and tells the user what to do.
@@ -376,12 +376,12 @@ linux:
       to: cli/llm-api-proxy
       filter:
         - '**/*'
-    - from: ../target/x86_64-unknown-linux-gnu/release/agentfs-fuse
-      to: cli/agentfs-fuse
+    - from: ../target/x86_64-unknown-linux-gnu/release/agentharborfs-fuse
+      to: cli/agentharborfs-fuse
       filter:
         - '**/*'
-    - from: ../target/aarch64-unknown-linux-gnu/release/agentfs-fuse
-      to: cli/agentfs-fuse
+    - from: ../target/aarch64-unknown-linux-gnu/release/agentharborfs-fuse
+      to: cli/agentharborfs-fuse
       filter:
         - '**/*'
     # Sandbox tools: portable helper binaries/libraries used by sandboxed

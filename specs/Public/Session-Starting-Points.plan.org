@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation; complete M7 non-GC backing verification/self-healing and persist durable AgentFS presence control identity for M48; finish M69 provider-native embedded image metadata inspection
+  :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation; complete M7 non-GC backing verification/self-healing and persist durable AgentHarborFS presence control identity for M48; finish M69 provider-native embedded image metadata inspection
   :last_updated: 2026-09-07
   :current_milestone: M64
   :milestone_count: 69
@@ -25,7 +25,7 @@
   Two distinct layers (do not conflate):
   - Layer 1 (low-level FS snapshots): FsSnapshotProvider trait in
     crates/ah-fs-snapshots-traits/src/lib.rs with implementations in
-    crates/ah-fs-snapshots/src/ (ZFS, Btrfs, Git, AgentFS). Pure filesystem
+    crates/ah-fs-snapshots/src/ (ZFS, Btrfs, Git, AgentHarborFS). Pure filesystem
     operations, no knowledge of repos/commits/builds.
   - Layer 2 (high-level starting points): StartingPointProvider in
     crates/ah-starting-point/ now owns the reusable abstraction. The REST
@@ -89,7 +89,7 @@
      sessions in addition to generic remote-administration affordances. Generic
      SSH/WinRM administration is out of scope for starting points. For
      project-bound sessions, the default in-place mode uses the remote real
-     filesystem directly and is not a managed starting point; AgentFS/sandbox
+     filesystem directly and is not a managed starting point; AgentHarborFS/sandbox
      modes need explicit selector boundaries.
 
 ** Newly specified by the 2026-06-30 update
@@ -133,7 +133,7 @@
      documents the Layer 1 / Layer 2 split; `trait_compiles.rs` proves the trait
      compiles.
    - M3 completed: `StartingPointProvider` includes create, capture, delete, and
-     prepare operations; `in_memory_provider.rs`, `agentfs_inmemory_provider.rs`,
+     prepare operations; `in_memory_provider.rs`, `agentharborfs_inmemory_provider.rs`,
      and `host_fs_provider.rs` cover the mutating test-provider behavior.
    - M4 completed: `crates/ah-starting-point/src/host_fs.rs` defines
      `HostFsStartingPointProvider` over `FsSnapshotProvider`; `host_fs_provider.rs`
@@ -196,12 +196,12 @@
      validates relative documentation links.
 
 ** Partial Or Blocked Milestones
-   - M2 partial: `test_support.rs` exposes an AgentFS-backed in-memory provider and
-     `agentfs_inmemory_provider.rs` covers list, dirty create/find, and snapshot
+   - M2 partial: `test_support.rs` exposes an AgentHarborFS-backed in-memory provider and
+     `agentharborfs_inmemory_provider.rs` covers list, dirty create/find, and snapshot
      round-trip; clean clone/build are proven through Git-backed tests in M5 rather
-     than the pure AgentFS in-memory path.
-   - M6 partial: ZFS, Btrfs, and AgentFS provider tests exist in
-     `host_fs_zfs.rs`, `host_fs_btrfs.rs`, and `host_fs_agentfs.rs`, but they
+     than the pure AgentHarborFS in-memory path.
+   - M6 partial: ZFS, Btrfs, and AgentHarborFS provider tests exist in
+     `host_fs_zfs.rs`, `host_fs_btrfs.rs`, and `host_fs_agentharborfs.rs`, but they
      runtime-skip without host support and CI jobs for ZFS/Btrfs were not proven.
    - M7 partial: `ah-local-db` migrations and `StartingPointStore` implement DB
      persistence, tombstones, retention purge, and usage fields with tests, but
@@ -209,7 +209,7 @@
      paths are not fully DB-backed/self-healing. Production `ah gc starting-points`
      now performs provider-native presence reconciliation and tombstones confirmed
      missing filesystem snapshots, but this does not complete non-GC read-path
-     self-healing. AgentFS FSKit snapshots also lack a durable control endpoint for
+     self-healing. AgentHarborFS FSKit snapshots also lack a durable control endpoint for
      presence rediscovery after process restart and therefore fail closed.
    - M8 partial: `TaskExecutor` owns an `ah_starting_point::StartingPointProvider`,
      but `provision_workspace()` still shells through workspace preparation rather
@@ -273,9 +273,9 @@
      tombstone, orphan, stale, corrupted, LRU, quota, and in-use tests. Production
      reconciliation now reconstructs persisted `SnapshotRef` values and uses typed
      `FsSnapshotProvider` presence checks for Git, Btrfs, ZFS, and recoverable
-     AgentFS control planes; image artifacts bypass filesystem verification, and
+     AgentHarborFS control planes; image artifacts bypass filesystem verification, and
      operational uncertainty fails without tombstoning. M48 remains partial because
-     AgentFS FSKit has no durable presence rediscovery endpoint and lifecycle cleanup
+     AgentHarborFS FSKit has no durable presence rediscovery endpoint and lifecycle cleanup
      is not yet unified across every non-GC M7 read path.
      The local `ah gc zfs-snapshots` operator/debugging surface is also
      hardened by default, but remains provider-name inventory cleanup rather
@@ -405,7 +405,7 @@
 *** Implementation Details
      The ah-starting-point crate is designed for standalone testability: it
      depends only on ah-fs-snapshots-traits, ah-domain-types, and ah-repo.
-     This allows integration tests with real Git repos and in-memory AgentFS
+     This allows integration tests with real Git repos and in-memory AgentHarborFS
      without pulling in the REST server or CLI.
 
 *** Key Source Files
@@ -415,21 +415,21 @@
 *** Outstanding Tasks
      - [ ] Update specs/Public/Repository-Layout.md with ah-starting-point crate
 
-** M2: In-Memory Test Provider via AgentFS FsCore
+** M2: In-Memory Test Provider via AgentHarborFS FsCore
     :PROPERTIES:
     :status: partially_completed
     :platforms: all
     :END:
 
     Create a test helper that wires HostFsStartingPointProvider to an
-    AgentFS FsSnapshotProvider backed by AgentFS's in-memory FsCore mode.
+    AgentHarborFS FsSnapshotProvider backed by AgentHarborFS's in-memory FsCore mode.
     This is a real integration — not a mock — exercising the full
     Layer 2 → Layer 1 path with actual snapshot operations, but without
     touching disk. Fast, deterministic, and runnable anywhere.
 
 *** Deliverables
-     - [ ] Instantiate AgentFS FsCore in memory-backed mode
-     - [ ] Wire AgentFsProvider as the FsSnapshotProvider
+     - [ ] Instantiate AgentHarborFS FsCore in memory-backed mode
+     - [ ] Wire AgentHarborFsProvider as the FsSnapshotProvider
      - [ ] Wire HostFsStartingPointProvider on top
      - [ ] Expose a test constructor (e.g. StartingPointProvider::in_memory())
      - [ ] Add to ah-starting-point as #[cfg(test)] or feature-gated test utility
@@ -437,24 +437,24 @@
 *** Verification
      - test_name: test_in_memory_provider_list_empty
        description: Empty provider returns empty list
-       test_type: integration (real in-memory AgentFS FsCore, no disk)
-       mocks: none — uses real AgentFS in-memory mode, not a mock
+       test_type: integration (real in-memory AgentHarborFS FsCore, no disk)
+       mocks: none — uses real AgentHarborFS in-memory mode, not a mock
        status: pending
 
      - test_name: test_in_memory_provider_create_and_find
        description: Creates a starting point and finds it by commit
-       test_type: integration (real in-memory AgentFS FsCore)
+       test_type: integration (real in-memory AgentHarborFS FsCore)
        mocks: none
        status: pending
 
      - test_name: test_in_memory_provider_snapshot_round_trip
        description: Full snapshot → branch → workspace cycle works in memory
-       test_type: integration (real in-memory AgentFS FsCore)
+       test_type: integration (real in-memory AgentHarborFS FsCore)
        mocks: none
        status: pending
 
 *** Implementation Details
-     AgentFS's FsCore supports a fully in-memory mode where all data lives
+     AgentHarborFS's FsCore supports a fully in-memory mode where all data lives
      in RAM. This gives real CoW snapshot semantics without requiring ZFS,
      Btrfs, or even Git on the test host. Living in ah-starting-point means
      these tests run standalone without the REST server or CLI.
@@ -464,8 +464,8 @@
 
 *** Outstanding Tasks
      - [ ] Decide whether M2 still requires clean clone/build coverage through
-           real AgentFS in-memory mode, or explicitly scope M2 to dirty/list/
-           round-trip AgentFS coverage with clean paths owned by M5 Git tests.
+           real AgentHarborFS in-memory mode, or explicitly scope M2 to dirty/list/
+           round-trip AgentHarborFS coverage with clean paths owned by M5 Git tests.
 
 ** M3: Add Mutating Operations to Trait
     :PROPERTIES:
@@ -486,31 +486,31 @@
 *** Verification
      - test_name: test_in_memory_provider_create_clean_clone
        description: Provider creates clean clone with no build artifacts
-       test_type: integration (in-memory AgentFS + temp git repo)
+       test_type: integration (in-memory AgentHarborFS + temp git repo)
        mocks: none
        status: pending
 
      - test_name: test_in_memory_provider_create_clean_build
        description: Provider creates clean build from clean clone
-       test_type: integration (in-memory AgentFS + temp git repo)
+       test_type: integration (in-memory AgentHarborFS + temp git repo)
        mocks: simulated build-command (trivial shell command, e.g. "echo built > flag")
        status: pending
 
      - test_name: test_in_memory_provider_capture_dirty
        description: Provider captures dirty starting point
-       test_type: integration (in-memory AgentFS + temp git repo)
+       test_type: integration (in-memory AgentHarborFS + temp git repo)
        mocks: none
        status: pending
 
      - test_name: test_in_memory_provider_delete
        description: Provider deletes starting point and frees resources
-       test_type: integration (in-memory AgentFS)
+       test_type: integration (in-memory AgentHarborFS)
        mocks: none
        status: pending
 
      - test_name: test_in_memory_provider_prepare_workspace
        description: Provider prepares workspace from starting point
-       test_type: integration (in-memory AgentFS)
+       test_type: integration (in-memory AgentHarborFS)
        mocks: none
        status: pending
 
@@ -546,9 +546,9 @@
 
 *** Verification
      - test_name: test_host_fs_provider_constructs
-       description: Provider can be constructed with in-memory FsSnapshotProvider (via AgentFS FsCore)
-       test_type: integration (real in-memory AgentFS FsCore)
-       mocks: none — uses real AgentFS in-memory mode
+       description: Provider can be constructed with in-memory FsSnapshotProvider (via AgentHarborFS FsCore)
+       test_type: integration (real in-memory AgentHarborFS FsCore)
+       mocks: none — uses real AgentHarborFS in-memory mode
        status: pending
 
      - test_name: test_host_fs_provider_type_mapping
@@ -628,7 +628,7 @@
 
 *** Outstanding Tasks
 
-** M6: HostFsStartingPointProvider with ZFS/Btrfs/AgentFS
+** M6: HostFsStartingPointProvider with ZFS/Btrfs/AgentHarborFS
     :PROPERTIES:
     :status: partially_completed
     :platforms: all
@@ -640,7 +640,7 @@
 *** Deliverables
      - [ ] Add conditional tests for ZFS provider
      - [ ] Add conditional tests for Btrfs provider
-     - [ ] Add conditional tests for AgentFS provider
+     - [ ] Add conditional tests for AgentHarborFS provider
      - [ ] Add CI job for ZFS tests (using ZFS test pool)
      - [ ] Add CI job for Btrfs tests (using Btrfs loopback)
 
@@ -659,9 +659,9 @@
        mocks: none
        status: pending
 
-     - test_name: test_host_fs_provider_agentfs
+     - test_name: test_host_fs_provider_agentharborfs
        file: crates/ah-starting-point/tests/host_fs.rs
-       description: Provider works with AgentFS backend (conditional)
+       description: Provider works with AgentHarborFS backend (conditional)
        test_type: platform-conditional integration (requires FUSE)
        mocks: none
        status: pending
@@ -676,7 +676,7 @@
      - [ ] Set up CI environment with ZFS test pool
      - [ ] Set up CI environment with Btrfs loopback device
      - [ ] Add explicit CI/reporting that distinguishes runtime-skipped
-           provider tests from passed ZFS/Btrfs/AgentFS validation.
+           provider tests from passed ZFS/Btrfs/AgentHarborFS validation.
 
 ** M7: Add StartingPoint Persistence to Local DB
     :PROPERTIES:
@@ -686,7 +686,7 @@
 
     Store StartingPoint metadata in the local SQLite database for persistence
     across process restarts. The database is a secondary index over the
-    filesystem provider (ZFS/Btrfs/AgentFS/Git) which remains the source of
+    filesystem provider (ZFS/Btrfs/AgentHarborFS/Git) which remains the source of
     truth for actual snapshot data. Backing snapshots may disappear at any
     time (manual deletion, crash, external ZFS destroy, disk failure), so
     all code that reads starting point records MUST handle missing backing
@@ -776,7 +776,7 @@
      default. The production GC sweep uses this contract and tombstones only
      confirmed Missing results. This advances M7 through the GC reconciliation
      path only; list/find/get/prepare_workspace and other non-GC reads still need
-     consistent DB-backed verification, and AgentFS FSKit cannot be authoritatively
+     consistent DB-backed verification, and AgentHarborFS FSKit cannot be authoritatively
      rediscovered after restart until its durable control identity is persisted.
 
 *** Key Source Files
@@ -830,7 +830,7 @@
      - test_name: test_rest_executor_provision_via_provider
        description: TaskExecutor delegates workspace provisioning to StartingPointProvider
        test_type: integration (REST server + in-memory StartingPointProvider)
-       mocks: none — uses real in-memory StartingPointProvider (via AgentFS FsCore)
+       mocks: none — uses real in-memory StartingPointProvider (via AgentHarborFS FsCore)
        status: pending
 
 *** Implementation Details
@@ -2083,7 +2083,7 @@
 
 *** Deliverables
      - [ ] Configure REST access point auto-start after VM provisioning
-     - [ ] Verify StartingPointProvider works inside VM filesystem (ZFS/Btrfs/AgentFS)
+     - [ ] Verify StartingPointProvider works inside VM filesystem (ZFS/Btrfs/AgentHarborFS)
      - [ ] Expose REST API port from VM to host (SSH tunnel or direct)
      - [ ] Health check via ah health --self-check inside VM
      - [ ] Works with any VmOrchestrator backend (Lima, QEMU, Hyper-V)
@@ -2908,7 +2908,7 @@
        evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
 
      - test_name: snapshot_presence_socket_exchange_times_out_when_daemon_is_unresponsive
-       description: AgentFS presence uses bounded client reads and writes, so a live but unresponsive persisted Unix socket returns an operational error promptly rather than hanging or reporting Missing
+       description: AgentHarborFS presence uses bounded client reads and writes, so a live but unresponsive persisted Unix socket returns an operational error promptly rather than hanging or reporting Missing
        test_type: package regression (real UnixListener + direct short client timeout)
        mocks: Unresponsive local UnixListener; no process environment mutation
        status: passed
@@ -2998,7 +2998,7 @@
      - Git verifies the exact persisted shadow repository and retained ref/commit
        with option-safe Git arguments. Btrfs verifies the exact persisted path
        and subvolume identity. ZFS validates persisted provider identity and uses
-       the daemon's authoritative snapshot list. AgentFS uses persisted socket or
+       the daemon's authoritative snapshot list. AgentHarborFS uses persisted socket or
        mount control metadata and `snapshot_list` where recoverable, otherwise Err.
      - `GcStartingPointsArgs::run_with_db` now uses the production provider
        verifier. Image-backed records remain outside filesystem reconciliation,
@@ -3009,7 +3009,7 @@
        tests with 0 nextest skips. This includes Git exact-ref and
        option/symlink/legacy-parent/dangling-parent cases, Btrfs
        missing/symlink/malformed/legacy-parent/dangling-parent cases, ZFS
-       identity/daemon-error cases, the AgentFS durable-control recovery gap,
+       identity/daemon-error cases, the AgentHarborFS durable-control recovery gap,
        and `snapshot_presence_socket_exchange_times_out_when_daemon_is_unresponsive`.
      - `just test-rust-package-focused ah-starting-point stub_snapshot_presence_is_configurable`:
        1 passed (configurable Present/Missing/Error stub behavior).
@@ -3054,7 +3054,7 @@
            that checks backing snapshots through FsSnapshotProvider.
      - [ ] Keep DB tombstone/purge behavior and filesystem snapshot cleanup
            in sync when records or backing snapshots disappear.
-     - [ ] Persist a durable AgentFS FSKit control identity so a fresh process
+     - [ ] Persist a durable AgentHarborFS FSKit control identity so a fresh process
            can distinguish Present from Missing instead of returning Err.
      - [ ] Complete M7's provider verification and self-healing on non-GC
            list/find/get/prepare_workspace read paths.
@@ -3486,7 +3486,7 @@
        broadly with 24 failed tests, 1 timeout, and 11 skips; the failures were
        classified as unrelated daemon, browser/Electron, Nix packaging,
        hot-upgrade documentation, remote sandbox, shared credentials, and
-       AgentFS/snapshot integration issues. The only failure in a touched file
+       AgentHarborFS/snapshot integration issues. The only failure in a touched file
        was an existing orchestrator-selection assumption in
        `agent::start::tests::test_create_vm_orchestrator_auto_prefers_lima_for_linux_guest_on_macos`:
        it expected auto-selection to fail off macOS, but this host can create a
@@ -3926,7 +3926,7 @@
        - Partial: selected artifact ids are exposed as `baseSnapshot.contentId` for image-backed selections and in structured logs/errors.
        - Partial: fallback reasons are persisted on sessions and exposed as the optional `startingPointFallbackReason` REST/session metadata field.
        - Completed: REST `Session` and `TaskSessionInfo` now expose optional first-class `startingPointSelection` metadata with `kind`, `startingPointId`, `selectedArtifactIdentity`, and `fallbackReason`, so clients no longer need to decode `baseSnapshot` to read the selected starting point.
-       - Completed: DB-backed sessions restore `startingPointSelection` from persisted `base_snapshot_id`, `starting_point_selection_kind`, `starting_point_artifact_identity`, and `starting_point_fallback_reason` after a cold `DatabaseSessionStore` read; the durable selection-kind discriminator preserves filesystem starting points with no artifact/fallback metadata without confusing ordinary AgentFS snapshots for starting-point selections. Task-session list projections and standalone WebUI Task Details DAG conversion preserve the field.
+       - Completed: DB-backed sessions restore `startingPointSelection` from persisted `base_snapshot_id`, `starting_point_selection_kind`, `starting_point_artifact_identity`, and `starting_point_fallback_reason` after a cold `DatabaseSessionStore` read; the durable selection-kind discriminator preserves filesystem starting points with no artifact/fallback metadata without confusing ordinary AgentHarborFS snapshots for starting-point selections. Task-session list projections and standalone WebUI Task Details DAG conversion preserve the field.
        - Completed: `startingPointSelection.build` now preserves whether legacy launch-time Layer-4 materialization built a new image or reused an exact cache key plus the deterministic materialization key. The VM-session REST handler persists this richer metadata through the session runtime envelope, cold reload accepts it only when it matches the canonical dedicated starting-point columns, and the generated OpenAPI/TypeScript client contract exposes it.
        - Partial: concrete devcontainer/OCI provider-native launches now return a target REST URL and image workspace identity for remote REST handoff. Richer runtime-specific success metadata and non-devcontainer image launch metadata remain outstanding.
      - [ ] Ensure multi-agent tasks share one built artifact and branch into isolated writable workspaces
@@ -3939,8 +3939,8 @@
     Live validation note (2026-07-06): a real
     `ah vm starting-point --from-recipe .ah/vm-recipe-linux.toml --backend qemu --clean --json`
     run booted the AH Linux NixOS QEMU base, mounted the read-only source
-    share, installed host-built `ah` and `agentfs-daemon`, and reached healthy
-    `agentfs-daemon` / `ah-enrollment-daemon` services. Finalization then
+    share, installed host-built `ah` and `agentharborfs-daemon`, and reached healthy
+    `agentharborfs-daemon` / `ah-enrollment-daemon` services. Finalization then
     failed because QEMU `system_powerdown` did not trigger graceful guest
     shutdown, so image capture was correctly refused after forced stop. The AH
     Linux NixOS base now explicitly enables ACPI power-button handling and pins
@@ -5208,7 +5208,7 @@
          through normal target task/session machinery, and then observes
          monitor-driven retained VM/tunnel cleanup.
        - Partial: the AH-bearing NixOS QEMU base image now evaluates through the
-         enrollment-daemon/AgentFS service composition; live QCOW2 build and
+         enrollment-daemon/AgentHarborFS service composition; live QCOW2 build and
          launch validation remain outstanding.
        - Partial: a 2026-08-25 full production QEMU run at
          =073310168a282267fc1035e1b9e474acf72f5a07= booted the real Layer-3
@@ -5930,16 +5930,16 @@
     SSH/WinRM administration as a starting-point workflow. Remote development
     sessions have different semantics from managed VM/container sessions:
     default in-place mode uses the remote real filesystem directly, while
-    `--agentfs` and `--sandbox` can support managed snapshots on the remote
+    `--agentharborfs` and `--sandbox` can support managed snapshots on the remote
     host when explicitly wired.
 
 *** Deliverables
      - [X] Document that generic SSH/WinRM administration is out of scope
      - [X] Document that project-bound remote in-place mode is not a managed dirty starting point
      - [X] Reject unsupported `--starting-point` and `--from-snapshot` combinations in remote in-place mode with clear errors
-     - [X] Define whether `--starting-point dirty` maps to remote AgentFS capture or requires an existing remote snapshot
-       - Decision: explicit remote AgentFS/sandbox selectors are deferred for now; they do not map to remote dirty capture or an existing remote snapshot until remote AgentFS provider support is wired.
-     - [X] Wire remote AgentFS mode to a remote-compatible starting-point provider or explicitly defer with a typed error
+     - [X] Define whether `--starting-point dirty` maps to remote AgentHarborFS capture or requires an existing remote snapshot
+       - Decision: explicit remote AgentHarborFS/sandbox selectors are deferred for now; they do not map to remote dirty capture or an existing remote snapshot until remote AgentHarborFS provider support is wired.
+     - [X] Wire remote AgentHarborFS mode to a remote-compatible starting-point provider or explicitly defer with a typed error
        - Implemented as a typed deferred error with remediation to omit the selector or use local/VM/devcontainer managed starting points.
      - [X] Ensure `ah ssh`, `ah winrm`, and `ah task --remote` share the same selector validation
      - [X] Record selected remote mode and starting-point behavior in AHR/session metadata
@@ -5948,9 +5948,9 @@
 *** Implementation Notes
      M67 is a boundary milestone, not live remote managed starting-point support.
      Default remote in-place mode with no selector continues to mean the existing
-     remote workdir. Remote AgentFS/sandbox mode with no selector is accepted and
+     remote workdir. Remote AgentHarborFS/sandbox mode with no selector is accepted and
      recorded as overlay/no-managed-starting-point metadata. Any explicit
-     selector in remote AgentFS/sandbox mode returns the typed deferred error
+     selector in remote AgentHarborFS/sandbox mode returns the typed deferred error
      until a remote-compatible starting-point provider is implemented.
 
 *** Verification
@@ -5961,15 +5961,15 @@
        status: passed
        evidence: `just test-rust-single test_remote_inplace_rejects_managed_starting_point_selector` passed 1 test, 0 ignored
 
-     - test_name: test_remote_agentfs_starting_point_selector_is_explicit
-       description: Remote AgentFS mode either provisions from a supported starting point or returns a typed unsupported error with remediation
+     - test_name: test_remote_agentharborfs_starting_point_selector_is_explicit
+       description: Remote AgentHarborFS mode either provisions from a supported starting point or returns a typed unsupported error with remediation
        test_type: integration (remote session config validation)
        mocks: none
        status: passed
-       evidence: `just test-rust-single test_remote_agentfs_starting_point_selector_is_explicit` passed 1 test, 0 ignored
+       evidence: `just test-rust-single test_remote_agentharborfs_starting_point_selector_is_explicit` passed 1 test, 0 ignored
 
      - test_name: test_remote_session_metadata_records_starting_point_mode
-       description: AHR/session metadata records in-place vs AgentFS/sandbox mode and the resolved starting-point behavior
+       description: AHR/session metadata records in-place vs AgentHarborFS/sandbox mode and the resolved starting-point behavior
        test_type: integration
        mocks: none
        status: passed
@@ -6030,7 +6030,7 @@
       optional omission to unset variables or genuinely absent files. The
       three Agent Harbor Linux recipes use `${CARGO_TARGET_DIR:-target}` for
       post-warmup `ah` carriers; the Linux VM recipe uses it for
-      `agentfs-daemon` as well.
+      `agentharborfs-daemon` as well.
     - `crates/ah-source-snapshot/src/lib.rs` validates the complete bounded
       commit/tree/blob request stream through Git's documented
       `cat-file --batch-check` protocol. It retains duplicate requests and
@@ -6229,7 +6229,7 @@
     - A production QEMU materialization from `0213b3163c` completed successfully
       before the source-object batching fix. Layer 3 ran the dependency warmup
       for 935577ms and final bootstrap for 1257ms; Layer 4 ran the
-      starting-point stage for 471118ms. The guest `ah` and `agentfs-daemon`
+      starting-point stage for 471118ms. The guest `ah` and `agentharborfs-daemon`
       bytes matched the selected external `CARGO_TARGET_DIR` carriers. Both
       build VMs finalized and were deleted; the final production VM listing was
       empty and GC dry-run reported zero candidates, residue, deletions, or
@@ -6668,7 +6668,7 @@
 
    We use three categories of test doubles (prefer real implementations where feasible):
 
-   1. *In-memory AgentFS FsCore*: Real implementation, not a mock. AgentFS's FsCore
+   1. *In-memory AgentHarborFS FsCore*: Real implementation, not a mock. AgentHarborFS's FsCore
       supports a fully in-memory mode providing real CoW snapshot semantics without
       requiring ZFS, Btrfs, or disk access. Used throughout M2-M5 for the full
       Layer 2 → Layer 1 integration path.
@@ -6695,7 +6695,7 @@
 
 ** Integration Tests
    - HostFsStartingPointProvider with Git backend (always available)
-   - HostFsStartingPointProvider with ZFS/Btrfs/AgentFS (conditional on environment)
+   - HostFsStartingPointProvider with ZFS/Btrfs/AgentHarborFS (conditional on environment)
    - REST server integration with StartingPointProvider
    - CLI command integration tests
 

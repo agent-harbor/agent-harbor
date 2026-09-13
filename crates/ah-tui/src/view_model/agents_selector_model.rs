@@ -2097,7 +2097,7 @@ impl ViewModel {
                 if !value.is_empty() {
                     task_card.info.fs_snapshot_mode = Some(value.to_string());
                 }
-            } else if let Some(provider) = &self.settings.agent_fs_snapshots_provider {
+            } else if let Some(provider) = &self.settings.agent_harbor_fs_snapshots_provider {
                 let value = provider.trim();
                 if !value.is_empty() {
                     task_card.info.fs_snapshot_mode = Some(value.to_string());
@@ -4412,7 +4412,7 @@ impl AdvancedLaunchOptions {
                 .clone()
                 .unwrap_or_else(|| "in-place".to_string()),
             fs_snapshots: settings
-                .agent_fs_snapshots_provider
+                .agent_harbor_fs_snapshots_provider
                 .clone()
                 .unwrap_or_else(|| "disable".to_string()),
             ..Self::default()
@@ -6218,7 +6218,7 @@ impl ViewModel {
                                                 "auto".to_string(),
                                                 "zfs".to_string(),
                                                 "btrfs".to_string(),
-                                                "agentfs".to_string(),
+                                                "agentharborfs".to_string(),
                                                 "git".to_string(),
                                                 "disable".to_string(),
                                             ],
@@ -12379,7 +12379,7 @@ fn create_task_card_from_execution(
     if let Some(mode) = &settings.agent_working_copy_mode {
         info.working_copy_mode = Some(mode.clone());
     }
-    if let Some(fs) = &settings.agent_fs_snapshots_provider {
+    if let Some(fs) = &settings.agent_harbor_fs_snapshots_provider {
         info.fs_snapshot_mode = Some(fs.clone());
     }
 

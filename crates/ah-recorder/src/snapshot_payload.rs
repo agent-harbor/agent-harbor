@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! AgentFS snapshot payload helpers for AHR export/import.
+//! AgentHarborFS snapshot payload helpers for AHR export/import.
 //!
 //! These routines keep the snapshot-carrying extension separate from terminal
 //! replay. M33 full-snapshot export can reuse the same manifest/blob/index
@@ -12,7 +12,7 @@ use crate::{
     format::{RecSnapshotBlob, RecSnapshotIndex, RecSnapshotManifest},
     now_ns,
 };
-use ah_rest_api_contract::AgentFsManifestResponse;
+use ah_rest_api_contract::AgentHarborFsManifestResponse;
 use anyhow::{Context, Result, bail};
 use std::{
     collections::BTreeMap,
@@ -21,7 +21,7 @@ use std::{
     path::Path,
 };
 
-/// One carried AgentFS blob after AHR decoding.
+/// One carried AgentHarborFS blob after AHR decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotBlobPayload {
     pub algorithm: String,
@@ -32,7 +32,7 @@ pub struct SnapshotBlobPayload {
 /// Snapshot payload extracted from an AHR file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AhrSnapshotPayload {
-    pub manifest: AgentFsManifestResponse,
+    pub manifest: AgentHarborFsManifestResponse,
     pub blobs: BTreeMap<String, SnapshotBlobPayload>,
     pub index: SnapshotPayloadIndex,
     pub read_evidence: SnapshotPayloadReadEvidence,
@@ -53,7 +53,7 @@ pub struct SnapshotPayloadReadEvidence {
     pub linear_blob_reads: u64,
 }
 
-/// Streaming writer for one AgentFS snapshot payload in an AHR file.
+/// Streaming writer for one AgentHarborFS snapshot payload in an AHR file.
 ///
 /// The writer flushes the manifest and each blob in its own AHR block. Blob
 /// payload bytes are consumed one blob at a time, and the final
@@ -85,12 +85,12 @@ impl SnapshotPayloadWriter {
         })
     }
 
-    pub fn append_manifest(&mut self, manifest: &AgentFsManifestResponse) -> Result<()> {
+    pub fn append_manifest(&mut self, manifest: &AgentHarborFsManifestResponse) -> Result<()> {
         if self.manifest_written {
             bail!("snapshot manifest has already been written to this payload");
         }
-        let manifest_json =
-            serde_json::to_vec(manifest).context("failed to encode AgentFS manifest for AHR")?;
+        let manifest_json = serde_json::to_vec(manifest)
+            .context("failed to encode AgentHarborFS manifest for AHR")?;
         self.writer
             .append_record_sync(Record::SnapshotManifest(RecSnapshotManifest::new(
                 self.ts_ns,
@@ -151,7 +151,7 @@ impl SnapshotPayloadWriter {
 /// Append one manifest plus selected CAS blobs to an AHR file.
 pub fn append_snapshot_payload(
     path: &Path,
-    manifest: &AgentFsManifestResponse,
+    manifest: &AgentHarborFsManifestResponse,
     blobs: Vec<SnapshotBlobPayload>,
 ) -> Result<SnapshotPayloadIndex> {
     let mut writer = if path.exists() && path.metadata().map(|meta| meta.len()).unwrap_or(0) > 0 {
@@ -170,7 +170,7 @@ pub fn append_snapshot_payload(
 /// collecting all blob payloads before the first write.
 pub fn append_snapshot_payload_streaming<I>(
     path: &Path,
-    manifest: &AgentFsManifestResponse,
+    manifest: &AgentHarborFsManifestResponse,
     blobs: I,
 ) -> Result<SnapshotPayloadIndex>
 where
@@ -220,8 +220,9 @@ impl AhrSnapshotPayloadReader {
             for record in records {
                 match record {
                     Record::SnapshotManifest(record) => {
-                        let decoded: AgentFsManifestResponse = serde_json::from_slice(&record.json)
-                            .context("failed to decode AgentFS manifest from AHR")?;
+                        let decoded: AgentHarborFsManifestResponse =
+                            serde_json::from_slice(&record.json)
+                                .context("failed to decode AgentHarborFS manifest from AHR")?;
                         manifest = Some(decoded);
                     }
                     Record::SnapshotBlob(_record) => {
@@ -396,19 +397,19 @@ fn decode_blob_record(record: RecSnapshotBlob) -> Result<SnapshotBlobPayload> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_rest_api_contract::{AgentFsManifestEntry, AgentFsManifestEntryKind};
+    use ah_rest_api_contract::{AgentHarborFsManifestEntry, AgentHarborFsManifestEntryKind};
 
-    fn manifest() -> AgentFsManifestResponse {
-        AgentFsManifestResponse {
+    fn manifest() -> AgentHarborFsManifestResponse {
+        AgentHarborFsManifestResponse {
             version: 1,
             source_kind: "branch".to_string(),
             source_id: "branch-1".to_string(),
             snapshot_id: "snapshot-1".to_string(),
             algorithm: "b3".to_string(),
             manifest_hash: "manifest-hash".to_string(),
-            entries: vec![AgentFsManifestEntry {
+            entries: vec![AgentHarborFsManifestEntry {
                 path: "src/lib.rs".to_string(),
-                kind: AgentFsManifestEntryKind::File,
+                kind: AgentHarborFsManifestEntryKind::File,
                 hash: "abc123".to_string(),
                 size: 5,
                 mode: 0o100644,

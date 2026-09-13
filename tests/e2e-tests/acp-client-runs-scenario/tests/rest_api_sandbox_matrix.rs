@@ -163,8 +163,8 @@
 //! # 1. Create test filesystems (requires root for ZFS/Btrfs):
 //! just create-test-filesystems
 //!
-//! # 2. Start AgentFS daemon (for overlay mode):
-//! just run-agentfs-daemon
+//! # 2. Start AgentHarborFS daemon (for overlay mode):
+//! just run-agentharborfs-daemon
 //!
 //! # 3. Run tests with real agents:
 //! cargo nextest run -p acp-client-runs-scenario \
@@ -180,7 +180,7 @@
 //! ## Current Limitations
 //!
 //! 1. **ZFS/Btrfs require root** - Snapshot tests only run with root privileges
-//! 2. **AgentFS requires daemon** - Overlay tests require running agentfs-daemon
+//! 2. **AgentHarborFS requires daemon** - Overlay tests require running agentharborfs-daemon
 //! 3. **Real agents need LLM API Proxy** - Non-MockAgent tests spawn the proxy
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
@@ -1250,7 +1250,7 @@ async fn test_report_matrix_capabilities() {
 /// Run a matrix test across multiple working_copy_mode + sandbox combinations.
 ///
 /// Tests all available working copy modes against sandbox configurations:
-/// - working_copy_mode: in_place, git_worktree, overlay (if AgentFS available), snapshot (if ZFS/Btrfs)
+/// - working_copy_mode: in_place, git_worktree, overlay (if AgentHarborFS available), snapshot (if ZFS/Btrfs)
 /// - sandbox: disabled, network_isolated
 ///
 /// Each cell verifies:
@@ -1400,15 +1400,15 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     }
 
     // Add overlay mode only when a launched process can actually cwd into an
-    // AgentFS FUSE branch directory. `agentfs_ready` is a weaker signal — it
-    // is true as soon as the AgentFS mount is discoverable — but the
+    // AgentHarborFS FUSE branch directory. `agentharborfs_ready` is a weaker signal — it
+    // is true as soon as the AgentHarborFS mount is discoverable — but the
     // `overlay` working-copy mode requires more than mount discoverability: a
     // subprocess must be spawnable with `<branch>/<repo>` as its cwd. On
-    // Windows the AgentFS mount root itself is owned by the WinFsp host and
+    // Windows the AgentHarborFS mount root itself is owned by the WinFsp host and
     // is not writable to arbitrary callers, so the probe workspace cannot be
     // created and the overlay-cwd launch would fail with `os error 5 (Access
     // is denied)`. `is_mode_available("overlay")` gates on the stronger
-    // `agentfs_overlay_cwd_ready` signal (`test_filesystem_detection.rs:972`),
+    // `agentharborfs_overlay_cwd_ready` signal (`test_filesystem_detection.rs:972`),
     // which is the same predicate the fs-detection unit tests use.
     if caps.is_mode_available("overlay") {
         configs.push(TestConfig {
@@ -1416,7 +1416,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             working_copy_mode: "overlay",
             sandbox: None,
             expect_marker_in_source: false, // isolated in overlay
-            test_root_override: caps.agentfs_mount.clone(),
+            test_root_override: caps.agentharborfs_mount.clone(),
             snapshot_preference: Vec::new(),
         });
 
@@ -1426,7 +1426,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 working_copy_mode: "overlay",
                 sandbox: SandboxProfile::NetworkIsolated.to_config(),
                 expect_marker_in_source: false,
-                test_root_override: caps.agentfs_mount.clone(),
+                test_root_override: caps.agentharborfs_mount.clone(),
                 snapshot_preference: Vec::new(),
             });
         }
@@ -1454,7 +1454,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     //   auto | cow-overlay | worktree | in-place
     //
     // "snapshot" is NOT a valid working_copy_mode. The snapshot provider is
-    // controlled by `--fs-snapshots <auto|zfs|btrfs|agentfs|git|disable>`.
+    // controlled by `--fs-snapshots <auto|zfs|btrfs|agentharborfs|git|disable>`.
     //
     // The correct way to express "use ZFS/Btrfs for isolation" is:
     //   --working-copy cow-overlay --fs-snapshots auto
@@ -1518,7 +1518,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
 
     let mut results: Vec<MatrixTestResult> = vec![];
     // Keep RAII guards for workspaces that must live on a provider-specific
-    // filesystem. Fixed names under a persistent AgentFS/ZFS test root survive
+    // filesystem. Fixed names under a persistent AgentHarborFS/ZFS test root survive
     // early returns and collide with retries; TempDir gives every matrix cell a
     // fresh path and removes it even when a later assertion fails.
     let mut test_root_workspaces: Vec<TempDir> = vec![];
@@ -2199,9 +2199,9 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
                 continue;
             }
         } else if mode == "overlay" {
-            let Some(mount) = caps.agentfs_mount.as_deref() else {
+            let Some(mount) = caps.agentharborfs_mount.as_deref() else {
                 diagnostics.push(format!(
-                    "mode={mode} status=failed error=AgentFS overlay mount disappeared after capability detection"
+                    "mode={mode} status=failed error=AgentHarborFS overlay mount disappeared after capability detection"
                 ));
                 write_rest_matrix_log(&log_path, &diagnostics)?;
                 failed += 1;

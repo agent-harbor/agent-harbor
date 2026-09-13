@@ -187,8 +187,8 @@ strip = true
 optional = true
 
 [[layer4.stage.host_file]]
-source = "${CARGO_TARGET_DIR:-target}/debug/agentfs-daemon"
-dest = "/tmp/ah-vm-build/host-agentfs-daemon"
+source = "${CARGO_TARGET_DIR:-target}/debug/agentharborfs-daemon"
+dest = "/tmp/ah-vm-build/host-agentharborfs-daemon"
 mode = "0755"
 strip = true
 optional = true

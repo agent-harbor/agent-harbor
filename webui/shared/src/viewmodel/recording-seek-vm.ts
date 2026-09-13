@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Session-Sharing M16: follower **seek control** + moment↔AgentFS-snapshot
+ * Session-Sharing M16: follower **seek control** + moment↔AgentHarborFS-snapshot
  * correlation ViewModel for the read-only WebUI viewer.
  *
  * Pure, framework-agnostic mapping/resolution helpers that bring the read-only
@@ -12,7 +12,7 @@
  *
  *   - map the M13 `RecordingMomentIndex` onto the generic
  *     `SessionTimelineScrubber` timeline model (incl. the FS correlation), and
- *   - resolve the AgentFS filesystem snapshot a follower should browse/diff for
+ *   - resolve the AgentHarborFS filesystem snapshot a follower should browse/diff for
  *     a scrubbed moment — exact PTY-anchor correlation first, otherwise the
  *     nearest by |anchor byte| then |timestamp|.
  *
@@ -71,7 +71,7 @@ export function momentIndexToTimeline(
 }
 
 /**
- * Resolve the AgentFS filesystem-snapshot id a follower should browse/diff for
+ * Resolve the AgentHarborFS filesystem-snapshot id a follower should browse/diff for
  * `target` (Session-Sharing M16). Mirrors the native viewer:
  *   1. an exact PTY-anchor correlation wins;
  *   2. otherwise the nearest correlated moment by |anchor byte|, breaking ties
@@ -132,7 +132,7 @@ export interface SeekResult {
   anchorByte: number;
   /** The moment now highlighted on the scrubber. */
   currentMomentId?: string;
-  /** The AgentFS snapshot a follower can browse/diff at this moment, if any. */
+  /** The AgentHarborFS snapshot a follower can browse/diff at this moment, if any. */
   fsSnapshotId?: string;
   /** The correlated snapshot to diff against (the previous correlation), if any. */
   fsDiffBase?: string;

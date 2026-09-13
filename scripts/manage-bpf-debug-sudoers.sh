@@ -5,7 +5,7 @@
 # Manage a per-worktree sudoers drop-in granting passwordless sudo on a
 # narrow set of BPF / kernel-tracing tools (`bpftrace`, `perf`, `bpftool`,
 # `bcc-tools`, `cat /proc/<pid>/...`) so an AI coding agent can attach
-# kernel probes to the running `agentfs-fuse-host` without the user
+# kernel probes to the running `agentharborfs-fuse-host` without the user
 # typing their password for every probe attach.
 #
 # Mirrors `manage-agent-iteration-sudoers.sh` — same worktree-scoped
@@ -124,7 +124,7 @@ enable)
 #
 # Grants $USER_NAME passwordless sudo for a narrow set of BPF /
 # kernel-tracing tools so an AI coding agent can attach probes to the
-# running agentfs-fuse-host process without re-authenticating for
+# running agentharborfs-fuse-host process without re-authenticating for
 # every probe attach.  The granted commands are limited to read-only
 # /proc inspection (cat, ls, dmesg) and BPF / tracing tools that
 # require root or CAP_BPF.  No general-purpose privilege escalation.

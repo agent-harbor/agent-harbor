@@ -4,7 +4,7 @@
 //! Dependency wiring for the REST server
 
 use crate::{
-    agentfs_snapshots::AgentFsSnapshotService,
+    agentharborfs_snapshots::AgentHarborFsSnapshotService,
     ahr_events::{self, AhrEventWriterRegistry},
     config::ServerConfig,
     executor::TaskExecutor,
@@ -1254,7 +1254,7 @@ impl DefaultServerDependencies {
         // For now, use the baked-in default catalog; once remote discovery is wired,
         // this can be constructed from configuration.
         let agent_catalog = Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog());
-        let agentfs_snapshots = Arc::new(AgentFsSnapshotService::for_config(&config)?);
+        let agentharborfs_snapshots = Arc::new(AgentHarborFsSnapshotService::for_config(&config)?);
 
         // Build the bot-manager primitives (master KEK, per-tenant DEK
         // manager, and the DB-backed channel store).
@@ -1424,7 +1424,7 @@ impl DefaultServerDependencies {
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: session_store_trait,
             background_session_store: background_session_store_trait,
-            agentfs_snapshots,
+            agentharborfs_snapshots,
             task_controller,
             agent_catalog,
             mock_control_state: None,

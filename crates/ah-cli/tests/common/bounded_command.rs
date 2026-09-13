@@ -7,11 +7,11 @@
 //!
 //! `std::process::Command::output()` waits for the child **forever**. That is
 //! fine when the child always terminates, but `ah agent sandbox` talks to a
-//! shared AgentFS mount, and a mount whose filesystem host has stopped
+//! shared AgentHarborFS mount, and a mount whose filesystem host has stopped
 //! answering blocks its clients inside the kernel with no timeout of their own.
 //! When that happened the test inherited the hang: nextest's per-test
 //! `terminate-after` was the only thing that ended it, so ~20 cases in
-//! `sandbox_workspace_agentfs_windows` each burned a full 720-second budget and
+//! `sandbox_workspace_agentharborfs_windows` each burned a full 720-second budget and
 //! reported an anonymous `TIMEOUT` with no output — four hours of a twelve-hour
 //! suite, and not one byte of evidence about what they were waiting on.
 //!
@@ -89,10 +89,10 @@ pub fn output_within(mut cmd: Command, timeout: Duration) -> BoundedOutput {
         panic!(
             "child did not exit within {timeout:?} (waited {:?}) and was killed.\n\
              command: {rendered}\n\
-             This is almost always a wedged AgentFS mount: the child is blocked in the \
+             This is almost always a wedged AgentHarborFS mount: the child is blocked in the \
              filesystem driver because the host serving \
-             `%LOCALAPPDATA%\\AgentHarbor\\agentfs` stopped answering. Check for a stale \
-             or suspended `agentfs-winfsp-host.exe`.\n\
+             `%LOCALAPPDATA%\\AgentHarbor\\agentharborfs` stopped answering. Check for a stale \
+             or suspended `agentharborfs-winfsp-host.exe`.\n\
              --- stdout so far ---\n{stdout}\n--- stderr so far ---\n{stderr}",
             started.elapsed(),
         );

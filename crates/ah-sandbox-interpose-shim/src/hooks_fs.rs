@@ -4,7 +4,7 @@
 //! Filesystem API hooks for the sandbox interpose shim.
 //!
 //! Hooks Win32 and NT file APIs to rewrite paths from host drives to the
-//! overlay drive where AgentFS provides copy-on-write isolation.
+//! overlay drive where AgentHarborFS provides copy-on-write isolation.
 //!
 //! When dynamic approval is enabled (M3), each filesystem access is checked
 //! against the supervisor before proceeding. If the supervisor denies access,

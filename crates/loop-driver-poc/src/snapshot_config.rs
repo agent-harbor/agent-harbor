@@ -12,7 +12,7 @@
 //! Following the Agent-Time-Travel spec, snapshots are created:
 //! - Before each terminal command execution (at tool boundaries)
 //! - With max frequency controls to avoid thrashing during rapid events
-//! - Provider preference: ZFS -> Btrfs -> AgentFS -> Git
+//! - Provider preference: ZFS -> Btrfs -> AgentHarborFS -> Git
 //!
 //! # Example
 //!
@@ -124,7 +124,7 @@ fn parse_provider_kind(value: &str) -> Option<SnapshotProviderKind> {
         "Auto" => Some(SnapshotProviderKind::Auto),
         "Zfs" => Some(SnapshotProviderKind::Zfs),
         "Btrfs" => Some(SnapshotProviderKind::Btrfs),
-        "AgentFs" => Some(SnapshotProviderKind::AgentFs),
+        "AgentHarborFs" => Some(SnapshotProviderKind::AgentHarborFs),
         "Git" => Some(SnapshotProviderKind::Git),
         "Disable" => Some(SnapshotProviderKind::Disable),
         _ => None,
@@ -226,7 +226,7 @@ impl SnapshotManager {
                 })?,
             SnapshotProviderKind::Zfs
             | SnapshotProviderKind::Btrfs
-            | SnapshotProviderKind::AgentFs
+            | SnapshotProviderKind::AgentHarborFs
             | SnapshotProviderKind::Git => {
                 // For specific providers, we still use provider_for which will return
                 // the best matching provider. We then check if it matches the requested kind.

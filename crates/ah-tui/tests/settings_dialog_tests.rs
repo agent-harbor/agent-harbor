@@ -515,9 +515,9 @@ fn test_apply_changes_updates_agent_settings_fields() {
         "agent_working_copy_mode should reflect dialog changes (log: {log_hint})",
     );
     assert_eq!(
-        updated.agent_fs_snapshots_provider.as_deref(),
+        updated.agent_harbor_fs_snapshots_provider.as_deref(),
         Some("zfs"),
-        "agent_fs_snapshots_provider should reflect dialog changes (log: {log_hint})",
+        "agent_harbor_fs_snapshots_provider should reflect dialog changes (log: {log_hint})",
     );
     // Note: tui_style was discontinued and is no longer in the dialog
     assert_eq!(

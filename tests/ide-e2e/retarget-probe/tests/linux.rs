@@ -231,7 +231,7 @@ fn verify_retarget_behavior_linux_doc() {
         .parent()
         .expect("repo root")
         .to_path_buf();
-    let doc = root.join("specs/Public/AgentFS/Retarget-Behavior-Linux.md");
+    let doc = root.join("specs/Public/AgentHarborFS/Retarget-Behavior-Linux.md");
     let doc_text =
         fs::read_to_string(&doc).unwrap_or_else(|err| panic!("read {}: {err}", doc.display()));
     assert!(doc_text.contains("M34 status: blocked"));
@@ -249,7 +249,7 @@ fn verify_retarget_behavior_linux_doc() {
         let text =
             fs::read_to_string(root.join(prd)).unwrap_or_else(|err| panic!("read {prd}: {err}"));
         assert!(
-            text.contains("../AgentFS/Retarget-Behavior-Linux.md"),
+            text.contains("../AgentHarborFS/Retarget-Behavior-Linux.md"),
             "{prd} must cite the Linux characterization report"
         );
     }

@@ -105,7 +105,7 @@ fn assert_static_pie(bin: &Path) {
     }
 }
 
-/// Build the aarch64 hybrid shim `.so` (h1_installer + agentfs client + vendored
+/// Build the aarch64 hybrid shim `.so` (h1_installer + agentharborfs client + vendored
 /// A64 bodypatch + h3_backstop + freestanding libc shims), `-nostdlib` → zero
 /// DT_NEEDED / zero undefined dynsym, ET_DYN. Same recipe build.rs uses for
 /// `AH_HYBRID_SHIM_SO`; the h3_backstop provides `ah_h3_arm_req` + the untraced
@@ -127,7 +127,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&so)
         .arg(csrc.join("h1_installer_aarch64.c"))
-        .arg(csrc.join("agentfs_fs_client_aarch64.c"))
+        .arg(csrc.join("agentharborfs_fs_client_aarch64.c"))
         .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
         .arg(csrc.join("h3_backstop_aarch64.c"))
         .arg(csrc.join("h1_freestanding.c"))

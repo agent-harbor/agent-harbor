@@ -4,7 +4,7 @@
 //! Regression tests for the **per-process device map's object lifetime**.
 //!
 //! The Windows sandbox's drive-shaped branch layout
-//! (`specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+//! (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
 //! § "Drive-Shaped Branch Layout") depends on a private NT object
 //! directory holding one drive-letter symbolic link per redirected
 //! drive, installed on the child via
@@ -24,7 +24,7 @@
 //! the real host volume.  The sandbox reported a device map it did not
 //! actually have.
 //!
-//! These tests are hermetic: they need no WinFsp mount, no AgentFS
+//! These tests are hermetic: they need no WinFsp mount, no AgentHarborFS
 //! daemon and no interpose shim.  They redirect an unused drive letter
 //! to a plain temp directory and check that a real child process sees
 //! it.
@@ -86,7 +86,7 @@ fn device_map_symlink_is_still_named_after_apply_returns() {
         // `writeln!` to stdout rather than `eprintln!`: clippy.toml disallows
         // `std::io::_eprint` repo-wide (see specs/Public/Logging-Guidelines.md);
         // this mirrors the `[skip]` convention in
-        // crates/agentfs-daemon/tests/windows_fd_open.rs.
+        // crates/agentharborfs-daemon/tests/windows_fd_open.rs.
         let _ = writeln!(
             std::io::stdout(),
             "[skip] no unused drive letter available on this host"
@@ -96,7 +96,7 @@ fn device_map_symlink_is_still_named_after_apply_returns() {
     let drive = format!("{letter}:");
     let directory =
         sandbox_device_map_directory(&unique_session_id("named")).expect("device map directory");
-    let target = r"\Device\AgentFsDeviceMapLifetimeProbe";
+    let target = r"\Device\AgentHarborFsDeviceMapLifetimeProbe";
 
     let mut child = spawn_idle_child();
     let plan = DeviceMapLaunchPlan {
@@ -121,7 +121,7 @@ fn device_map_symlink_is_still_named_after_apply_returns() {
              a child whose device map is empty resolves every drive letter through the \
              shadow directory to the REAL host volume, which silently disables the \
              sandbox's drive-shaped branch layout (see \
-             specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md \
+             specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md \
              § \"Drive-Shaped Branch Layout\")."
         )
     });
@@ -157,7 +157,7 @@ fn concurrent_sandboxes_get_independent_device_maps() {
         // `writeln!` to stdout rather than `eprintln!`: clippy.toml disallows
         // `std::io::_eprint` repo-wide (see specs/Public/Logging-Guidelines.md);
         // this mirrors the `[skip]` convention in
-        // crates/agentfs-daemon/tests/windows_fd_open.rs.
+        // crates/agentharborfs-daemon/tests/windows_fd_open.rs.
         let _ = writeln!(
             std::io::stdout(),
             "[skip] no unused drive letter available on this host"
@@ -177,24 +177,24 @@ fn concurrent_sandboxes_get_independent_device_maps() {
         editor_pid: child_a.id(),
         directory: dir_a.clone(),
         drive: drive.clone(),
-        target: r"\Device\AgentFsProbeA".to_string(),
+        target: r"\Device\AgentHarborFsProbeA".to_string(),
     })
     .expect("apply a");
     let (_rb, guard_b) = device_map_per_process::apply_launch_device_map(&DeviceMapLaunchPlan {
         editor_pid: child_b.id(),
         directory: dir_b.clone(),
         drive: drive.clone(),
-        target: r"\Device\AgentFsProbeB".to_string(),
+        target: r"\Device\AgentHarborFsProbeB".to_string(),
     })
     .expect("apply b");
 
     assert_eq!(
         read_drive_symlink_target(&dir_a, &drive).expect("read a"),
-        r"\Device\AgentFsProbeA"
+        r"\Device\AgentHarborFsProbeA"
     );
     assert_eq!(
         read_drive_symlink_target(&dir_b, &drive).expect("read b"),
-        r"\Device\AgentFsProbeB"
+        r"\Device\AgentHarborFsProbeB"
     );
 
     // Tearing down sandbox A must not disturb sandbox B.
@@ -202,7 +202,7 @@ fn concurrent_sandboxes_get_independent_device_maps() {
     assert!(read_drive_symlink_target(&dir_a, &drive).is_err());
     assert_eq!(
         read_drive_symlink_target(&dir_b, &drive).expect("read b after a torn down"),
-        r"\Device\AgentFsProbeB"
+        r"\Device\AgentHarborFsProbeB"
     );
 
     drop(guard_b);
@@ -218,7 +218,7 @@ fn concurrent_sandboxes_get_independent_device_maps() {
 /// actually SEE the redirected drive.
 ///
 /// This is the behavioral form of the regression above and needs no
-/// AgentFS plumbing: `Q:` is redirected to a plain temp directory that
+/// AgentHarborFS plumbing: `Q:` is redirected to a plain temp directory that
 /// contains `sentinel.txt`, and the child is asked to read it through
 /// the redirected letter.  With an inert device map `Q:` does not exist
 /// in the child at all and `cmd /c type` exits non-zero.
@@ -228,7 +228,7 @@ fn launched_child_sees_the_redirected_drive() {
         // `writeln!` to stdout rather than `eprintln!`: clippy.toml disallows
         // `std::io::_eprint` repo-wide (see specs/Public/Logging-Guidelines.md);
         // this mirrors the `[skip]` convention in
-        // crates/agentfs-daemon/tests/windows_fd_open.rs.
+        // crates/agentharborfs-daemon/tests/windows_fd_open.rs.
         let _ = writeln!(
             std::io::stdout(),
             "[skip] no unused drive letter available on this host"

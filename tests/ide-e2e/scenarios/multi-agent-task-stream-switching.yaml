@@ -296,7 +296,7 @@ editorAssertions:
   branches:
     - id: branch-stream-implementer
       taskId: ide-task-stream-switching
-      mountPath: /agentfs/branches/branch-stream-implementer
+      mountPath: /agentharborfs/branches/branch-stream-implementer
       expectedFiles:
         - path: src/plan.ts
           hashAlgorithm: sha256
@@ -305,7 +305,7 @@ editorAssertions:
           contentSha256: 7bc7cca30d683d7d57e11837bb1cc5c5deb4f5123206fca2c51e77baa73c502c
     - id: branch-stream-reviewer
       taskId: ide-task-stream-switching
-      mountPath: /agentfs/branches/branch-stream-reviewer
+      mountPath: /agentharborfs/branches/branch-stream-reviewer
       expectedFiles:
         - path: review/notes.txt
           hashAlgorithm: sha256

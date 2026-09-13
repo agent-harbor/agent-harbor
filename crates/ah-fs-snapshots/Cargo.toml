@@ -17,10 +17,10 @@ btrfs = []
 
 [dependencies]
 
-agentfs-core = { workspace = true }
-agentfs-daemon = { workspace = true }
-agentfs-e2e-tests = { workspace = true }
-agentfs-proto = { workspace = true }
+agentharborfs-core = { workspace = true }
+agentharborfs-daemon = { workspace = true }
+agentharborfs-e2e-tests = { workspace = true }
+agentharborfs-proto = { workspace = true }
 ah-domain-types = { workspace = true }
 # The daemon crate's `types` module (ZFS lifecycle protocol constants) is
 # cross-platform (not cfg-gated); `resource_provider::zfs_identity` — which is
@@ -93,9 +93,9 @@ fs-snapshots-test-harness = { workspace = true, features = [
 ] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-agentfs = { workspace = true }
-agentfs-client = { workspace = true }
-agentfs-e2e-tests = { workspace = true }
+agentharborfs = { workspace = true }
+agentharborfs-client = { workspace = true }
+agentharborfs-e2e-tests = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [

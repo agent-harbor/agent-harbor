@@ -125,7 +125,7 @@ Each function is called with (NEW-TASK-ID MANIFEST).")
                                  (agent-harbor-workspace--get "id" branch))
                           :test #'equal)))
       (agent-harbor-workspace--latest-branch session-ids)
-      (signal 'user-error (list (format "No AgentFS branch found for task %s" task-id)))))
+      (signal 'user-error (list (format "No AgentHarborFS branch found for task %s" task-id)))))
 
 (defun agent-harbor-workspace--manifest-changes (manifest)
   "Return change entries from MANIFEST."

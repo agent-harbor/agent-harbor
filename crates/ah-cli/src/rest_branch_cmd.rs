@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! REST-backed AgentFS branch commands.
+//! REST-backed AgentHarborFS branch commands.
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,8 @@ use ah_local_db::{
     HookConsentStore, ResourceIntentState, ResourceIntentStore, ResourceProvider as LedgerProvider,
 };
 use ah_rest_api_contract::{
-    CreateAgentFsBranchRequest, CreateAgentFsShareRequest, ListAgentFsBranchesQuery,
+    CreateAgentHarborFsBranchRequest, CreateAgentHarborFsShareRequest,
+    ListAgentHarborFsBranchesQuery,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
@@ -48,9 +49,9 @@ pub struct RestBranchArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum RestBranchCommands {
-    /// List task-management AgentFS branches.
+    /// List task-management AgentHarborFS branches.
     List(RestBranchListArgs),
-    /// Create a task-management AgentFS branch from a snapshot.
+    /// Create a task-management AgentHarborFS branch from a snapshot.
     Create(RestBranchCreateArgs),
     /// Show branch metadata.
     Show(RestBranchShowArgs),
@@ -103,7 +104,7 @@ pub struct RestBranchCreateArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
     /// Branch from a specific snapshot/starting-point instead of the live
-    /// working copy. With `--remote-server`, this is the AgentFS snapshot id and
+    /// working copy. With `--remote-server`, this is the AgentHarborFS snapshot id and
     /// routes to `POST /api/v1/branches`; locally it selects a starting point
     /// (`clean`, `dirty`, or a starting-point id).
     #[arg(long = "from-snapshot")]
@@ -378,7 +379,7 @@ impl RestBranchListArgs {
         let target = self.rest.client(config)?;
         let response = target
             .rest_client()
-            .list_agentfs_branches(Some(&ListAgentFsBranchesQuery {
+            .list_agentharborfs_branches(Some(&ListAgentHarborFsBranchesQuery {
                 workspace_path: self.workspace_path,
                 session_id: self.session_id,
             }))
@@ -396,7 +397,7 @@ impl RestBranchListArgs {
 
 impl RestBranchCreateArgs {
     async fn run(self, config_result: &ConfigResult, json: bool) -> Result<()> {
-        // Route to the REST AgentFS branch-from-snapshot endpoint only when an
+        // Route to the REST AgentHarborFS branch-from-snapshot endpoint only when an
         // explicit `--remote-server` target is given (per CLI.md: "when
         // --remote-server is given, against a server's /api/v1/branches
         // endpoints"). Otherwise this is the provider-agnostic local
@@ -407,7 +408,7 @@ impl RestBranchCreateArgs {
         self.run_local(config_result, json).await
     }
 
-    /// REST path: `POST /api/v1/branches` (create a task-management AgentFS
+    /// REST path: `POST /api/v1/branches` (create a task-management AgentHarborFS
     /// branch from a snapshot). Preserves the pre-M17 behavior.
     async fn run_remote(self, config: &Config, json: bool) -> Result<()> {
         let from_snapshot = self.from_snapshot.clone().ok_or_else(|| {
@@ -416,7 +417,7 @@ impl RestBranchCreateArgs {
         let target = self.rest.client(config)?;
         let response = target
             .rest_client()
-            .create_agentfs_branch(&CreateAgentFsBranchRequest {
+            .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
                 from_snapshot,
                 name: self.name,
                 session_id: self.session_id,
@@ -469,12 +470,12 @@ impl RestBranchCreateArgs {
         // available to both hooks and the JSON contract.
         let branch_id = crate::agent::branch::new_branch_owner_id();
 
-        // Decide the effective provider BEFORE allocating, so an AgentFS branch
+        // Decide the effective provider BEFORE allocating, so an AgentHarborFS branch
         // can record its obligation through the M13/M16 ledger path with genuine
         // record-before-allocate ordering.
         let working_copy = self.working_copy.unwrap_or(WorkingCopyMode::Isolated);
         let fs_snapshots = self.fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
-        let uses_agentfs = create_uses_agentfs(fs_snapshots, working_copy, &source_dir);
+        let uses_agentharborfs = create_uses_agentharborfs(fs_snapshots, working_copy, &source_dir);
         let session_owned = std::env::var_os("AH_BRANCH_EPHEMERAL_OWNER").is_some();
 
         let prepare_args = WorkspacePrepareArgs {
@@ -502,9 +503,9 @@ impl RestBranchCreateArgs {
         }
 
         // --- allocation ---
-        let (mut output, owns_zfs_workspace) = if uses_agentfs {
+        let (mut output, owns_zfs_workspace) = if uses_agentharborfs {
             (
-                provision_agentfs_branch_with_obligation(&branch_id, prepare_args).await?,
+                provision_agentharborfs_branch_with_obligation(&branch_id, prepare_args).await?,
                 false,
             )
         } else {
@@ -1123,10 +1124,10 @@ fn apply_branch_env(command: &mut Command, ctx: &BranchHookEnv<'_>) {
     }
 }
 
-/// Whether `ah branch create` will end up using the AgentFS provider, computed
+/// Whether `ah branch create` will end up using the AgentHarborFS provider, computed
 /// without touching/mutating the filesystem so the obligation can be recorded
 /// before allocation.
-fn create_uses_agentfs(
+fn create_uses_agentharborfs(
     fs_snapshots: FsSnapshotsType,
     working_copy: WorkingCopyMode,
     source_dir: &Path,
@@ -1138,23 +1139,23 @@ fn create_uses_agentfs(
     );
     matches!(
         effective,
-        FsSnapshotsType::Agentfs
-            | FsSnapshotsType::AgentfsFuse
-            | FsSnapshotsType::AgentfsInterpose
-            | FsSnapshotsType::AgentfsFskit
+        FsSnapshotsType::AgentHarborFs
+            | FsSnapshotsType::AgentHarborFsFuse
+            | FsSnapshotsType::AgentHarborFsInterpose
+            | FsSnapshotsType::AgentHarborFsFskit
     )
 }
 
-/// Provision an AgentFS-backed branch, recording the R1/R2 obligation through
-/// the M13/M16 resource-intent ledger (the `AgentfsBranch` bucket) with genuine
+/// Provision an AgentHarborFS-backed branch, recording the R1/R2 obligation through
+/// the M13/M16 resource-intent ledger (the `AgentHarborFsBranch` bucket) with genuine
 /// record-before-allocate ordering: the intent is committed first, then the
 /// workspace is prepared inside the provision closure, and the prepared
 /// `cleanup_token` (or `exec_path`) is written back as the resource identity.
 ///
-/// NOTE: durable-ledger recording for the *non-AgentFS* providers (git/zfs/
+/// NOTE: durable-ledger recording for the *non-AgentHarborFS* providers (git/zfs/
 /// Other providers retain their cleanup-token contract. ZFS write-ahead is
 /// handled by `WorkspacePrepareArgs::prepare_with_zfs_intent` (M19).
-async fn provision_agentfs_branch_with_obligation(
+async fn provision_agentharborfs_branch_with_obligation(
     owner_id: &str,
     prepare_args: WorkspacePrepareArgs,
 ) -> Result<WorkspacePrepareOutput> {
@@ -1247,7 +1248,7 @@ fn emit_branch_create_output(output: &WorkspacePrepareOutput, json: bool) -> Res
 impl RestBranchShowArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
         let target = self.rest.client(config)?;
-        let response = target.rest_client().get_agentfs_branch(&self.branch_id).await?;
+        let response = target.rest_client().get_agentharborfs_branch(&self.branch_id).await?;
         if json {
             print_json(&response)
         } else {
@@ -1259,7 +1260,7 @@ impl RestBranchShowArgs {
 impl RestBranchDeleteArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
         let target = self.rest.client(config)?;
-        let response = target.rest_client().delete_agentfs_branch(&self.branch_id).await?;
+        let response = target.rest_client().delete_agentharborfs_branch(&self.branch_id).await?;
         if json {
             print_json(&response)
         } else {
@@ -1271,7 +1272,7 @@ impl RestBranchDeleteArgs {
 impl RestBranchDiffArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
         let target = self.rest.client(config)?;
-        let response = target.rest_client().diff_agentfs_branch(&self.branch_id).await?;
+        let response = target.rest_client().diff_agentharborfs_branch(&self.branch_id).await?;
         if json {
             print_json(&response)
         } else {
@@ -1313,7 +1314,7 @@ impl RestBranchShareArgs {
         let target = self.rest.client(config)?;
         let response = target
             .rest_client()
-            .create_agentfs_share(&CreateAgentFsShareRequest {
+            .create_agentharborfs_share(&CreateAgentHarborFsShareRequest {
                 identifier: self.branch_id,
                 scope: "branch".to_string(),
                 ttl: expires,
@@ -1877,7 +1878,7 @@ mod tests {
         let ctx = BranchHookEnv {
             branch_id: "branch-env",
             exec_path: Some(&exec_path),
-            provider: "agentfs",
+            provider: "agentharborfs",
             task_id: Some("task-7"),
         };
         let mut command = Command::new("true");
@@ -1900,7 +1901,7 @@ mod tests {
         );
         assert_eq!(
             envs.get("AH_BRANCH_PROVIDER"),
-            Some(&Some("agentfs".to_string()))
+            Some(&Some("agentharborfs".to_string()))
         );
         assert_eq!(
             envs.get("AH_BRANCH_TASK_ID"),

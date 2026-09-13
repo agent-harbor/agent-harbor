@@ -374,7 +374,7 @@ describe('test_task_diff_types', () => {
   });
 });
 
-describe('test_agentfs_snapshot_types', () => {
+describe('test_agentharborfs_snapshot_types', () => {
   it('SnapshotMetadata has correct structure', () => {
     const snapshot: SnapshotMetadata = {
       id: '00000000000000000000000000000001',

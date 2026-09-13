@@ -49,7 +49,7 @@
    | REQ-PC4  | Embedded webui static files        | Required for ~ah webui~ command to work standalone  |
    | REQ-PC5  | Shell completions (bash/zsh/fish)  | Developer experience                                |
    | REQ-PC6  | GUI application                    | Desktop users (native SwiftUI on macOS)             |
-   | REQ-PC7  | FSKit extension (macOS)            | AgentFS filesystem exposed via FSKit on macOS 15.4+ |
+   | REQ-PC7  | FSKit extension (macOS)            | AgentHarborFS filesystem exposed via FSKit on macOS 15.4+ |
 
 ** macOS-Specific Requirements
 
@@ -715,11 +715,11 @@
 
    Define and implement the complete build pipeline for creating the macOS app bundle
    with all components: native SwiftUI host app, CLI binaries, and the FSKit extension
-   (~AgentFSKitExtension.appex~). The host app is built with SwiftPM/xcodebuild
+   (~AgentHarborFSKitExtension.appex~). The host app is built with SwiftPM/xcodebuild
    and includes the FSKit extension in ~Contents/Extensions/~.
 
    The interpose shim approach (~DYLD_INSERT_LIBRARIES~ + sandbox-tools) has been
-   superseded by the FSKit transport for macOS 15.4+. The AgentFS filesystem is
+   superseded by the FSKit transport for macOS 15.4+. The AgentHarborFS filesystem is
    now exposed as a native FSKit Unary File System extension, eliminating the need
    for bundled Unix tools.
 
@@ -729,7 +729,7 @@
     - [x] Create ~scripts/build-macos-bundle.sh~ orchestrating the full pipeline
     - [x] Build ~ah~ CLI for target architecture (aarch64 or x86_64)
     - [x] Build ~ah-fs-snapshots-daemon~ for target architecture
-    - [x] Build AgentHarbor.app + AgentFSKitExtension.appex via SwiftPM or xcodebuild
+    - [x] Build AgentHarbor.app + AgentHarborFSKitExtension.appex via SwiftPM or xcodebuild
     - [x] Implement inside-out code signing in the build script
     - [x] Create Justfile targets: ~just build-macos-bundle~
     - [x] Document the complete build pipeline in ~docs/macOS-Build-Pipeline.md~
@@ -748,7 +748,7 @@
 
     - test_name: verify_fskit_extension_in_correct_location
       file: scripts/verify-macos-bundle.sh
-      description: AgentFSKitExtension.appex is in Contents/Extensions/
+      description: AgentHarborFSKitExtension.appex is in Contents/Extensions/
       status: passing
 
     - test_name: verify_fskit_extension_entitlements
@@ -767,7 +767,7 @@
 
     1. *Build webui* - Compiles the SolidStart CSR application (~webui/app~)
     2. *Build CLI binaries* - Compiles ~ah~ and ~ah-fs-snapshots-daemon~ for target arch
-    3. *Build FSKit extension* - Builds ~AgentFSKitExtension.appex~ via existing targets
+    3. *Build FSKit extension* - Builds ~AgentHarborFSKitExtension.appex~ via existing targets
     4. *Build host app* - Builds ~AgentHarbor~ SwiftUI application via SwiftPM
     5. *Assemble bundle* - Creates app bundle structure, copies all components
     6. *Code sign* - Signs inside-out (CLI binaries, extension, then host app)
@@ -789,7 +789,7 @@
     Do NOT use ~--deep~. Sign each component explicitly, innermost first:
 
     1. Sign CLI binaries in ~Resources/cli/~
-    2. Sign ~AgentFSKitExtension.appex~ with FSKit entitlements
+    2. Sign ~AgentHarborFSKitExtension.appex~ with FSKit entitlements
     3. Sign ~AgentHarbor.app~ with host app entitlements
 
     *Final app bundle structure:*
@@ -800,7 +800,7 @@
         MacOS/
           AgentHarbor                   # SwiftUI host app
         Extensions/
-          AgentFSKitExtension.appex     # FSKit filesystem extension
+          AgentHarborFSKitExtension.appex     # FSKit filesystem extension
         Resources/
           cli/
             ah                          # CLI binary (arch-specific)
@@ -815,7 +815,7 @@
     - docs/macOS-Build-Pipeline.md - Complete build pipeline documentation
     - apps/macos/AgentHarbor/ - SwiftPM package and build directory
     - apps/macos/AgentHarbor/project.yml - XcodeGen project configuration
-    - adapters/macos/xcode/AgentFSKitExtension/ - FSKit extension source
+    - adapters/macos/xcode/AgentHarborFSKitExtension/ - FSKit extension source
     - Justfile - Build targets (~build-macos-bundle~, ~verify-macos-bundle~)
 
 ** M7: macOS DMG Assembly and Distribution
@@ -873,7 +873,7 @@
         MacOS/
           AgentHarbor                   # SwiftUI host app
         Extensions/
-          AgentFSKitExtension.appex     # FSKit filesystem extension
+          AgentHarborFSKitExtension.appex     # FSKit filesystem extension
         Resources/
           cli/
             ah                          # CLI binary (arch-specific)
@@ -1071,7 +1071,7 @@
    via Developer ID (outside the App Store). This is a prerequisite for M8
    production signing.
 
-   The FSKit extension (~AgentFSKitExtension.appex~) is already built as part of
+   The FSKit extension (~AgentHarborFSKitExtension.appex~) is already built as part of
    the AgentHarbor SwiftPM package (M6). This milestone focuses on the Apple
    approval process and provisioning profile creation for production distribution.
 
@@ -1080,7 +1080,7 @@
 *** Deliverables
     - [ ] Verify ~com.apple.developer.fskit.fsmodule~ is available for Developer ID distribution
     - [ ] Request ~com.apple.developer.system-extension.install~ entitlement (restricted)
-    - [ ] Create Developer ID provisioning profile for AgentFSKitExtension
+    - [ ] Create Developer ID provisioning profile for AgentHarborFSKitExtension
     - [ ] Create Developer ID provisioning profile for AgentHarbor host app
     - [ ] Embed provisioning profiles in production builds
     - [ ] Document the approval process for future reference
@@ -1257,7 +1257,7 @@
     *macOS job (runs-on: self-hosted, nix-darwin):*
     1. Import Developer ID certificate from GitHub Secrets into temporary keychain
     2. Install provisioning profiles
-    3. Build AgentHarbor.app + AgentFSKitExtension.appex
+    3. Build AgentHarbor.app + AgentHarborFSKitExtension.appex
     4. Create and sign DMG
     5. Notarize and staple notarization ticket
     6. Package CLI tarball with shell completions
@@ -1315,7 +1315,7 @@
 *** Deliverables
     - [ ] W1: Windows development environment bootstrap (see Windows.Release.status.md)
     - [ ] W2: Cross-compilation and toolchain feasibility study
-    - [ ] W3: Windows packaging (CLI, AgentFS with WinFsp, Electron)
+    - [ ] W3: Windows packaging (CLI, AgentHarborFS with WinFsp, Electron)
     - [ ] W4: End-to-end validation (automated + manual)
 
 *** Verification
@@ -1331,12 +1331,12 @@
     See [[file:Windows.Release.status.md][Windows.Release.status.md]] for detailed implementation plan covering:
     - Development environment setup (PowerShell + winget/choco)
     - Cross-compilation from Linux/macOS vs native Windows builds
-    - WinFsp integration for AgentFS
+    - WinFsp integration for AgentHarborFS
     - Electron packaging with Windows-specific installers
     - Code signing with Authenticode
 
     *Key challenges:*
-    - AgentFS: Requires WinFsp (Windows File System Proxy) instead of FUSE
+    - AgentHarborFS: Requires WinFsp (Windows File System Proxy) instead of FUSE
     - Code signing: Requires EV certificate or cloud HSM for SmartScreen reputation
 
 *** Key Source Files
@@ -1364,7 +1364,7 @@
 
     | Package           | Description                                  | Contents                            |
     |-------------------+----------------------------------------------+-------------------------------------|
-    | ~agent-harbor-fs~ | FUSE filesystem host                         | agentfs-fuse (self-contained)       |
+    | ~agent-harbor-fs~ | FUSE filesystem host                         | agentharborfs-fuse (self-contained)       |
     | ~agent-harbor-cli~| CLI tools                                    | ah, ah-fs-snapshots-daemon, sandbox-tools |
     | ~agent-harbor~    | Complete CLI suite (combined package)        | Everything from fs + cli            |
     | ~agent-harbor-gui~| Desktop GUI (Electron, separate build)       | Electron app                        |
@@ -1380,7 +1380,7 @@
     - Desktop GUI: Install ~agent-harbor-gui~ (with or without CLI)
 
 *** Deliverables
-    - [x] Create standalone FUSE host binary (~agentfs-fuse~) from ~agentfs-fuse-host~ crate
+    - [x] Create standalone FUSE host binary (~agentharborfs-fuse~) from ~agentharborfs-fuse-host~ crate
     - [x] Update Nix packaging to produce separate derivations for each package
     - [x] Create ~agent-harbor-fs~ package with bundled fuse3
     - [x] Create ~agent-harbor-cli~ package (self-contained)
@@ -1400,7 +1400,7 @@
 
     - test_name: verify_fs_binary_exists
       file: scripts/verify-deb-install.sh (test_fs_package), scripts/verify-rpm-install.sh (test_fs_package)
-      description: agentfs-fuse --version and --help return valid output
+      description: agentharborfs-fuse --version and --help return valid output
       container: ubuntu:24.04, fedora:40
       status: passing
 
@@ -1411,7 +1411,7 @@
         apt-get install -y fuse3
         dpkg -i /pkg/agent-harbor-fs.deb
         mkdir /tmp/test-mount
-        agentfs-fuse mount /tmp/test-mount --branch test &
+        agentharborfs-fuse mount /tmp/test-mount --branch test &
         sleep 2
         mountpoint -q /tmp/test-mount
         fusermount -u /tmp/test-mount
@@ -1431,7 +1431,7 @@
 
     - test_name: verify_combined_package
       file: scripts/verify-deb-install.sh (test_combined_package), scripts/verify-rpm-install.sh (test_combined_package)
-      description: agent-harbor (combined) package includes both agentfs-fuse and ah binaries
+      description: agent-harbor (combined) package includes both agentharborfs-fuse and ah binaries
       container: ubuntu:24.04, fedora:40
       status: passing
 
@@ -1519,7 +1519,7 @@
       script: |
         dpkg -i /pkg/agent-harbor-fs.deb /pkg/agent-harbor-cli.deb
         ah workspace create --name integration-test
-        agentfs-fuse mount /tmp/ws --workspace integration-test &
+        agentharborfs-fuse mount /tmp/ws --workspace integration-test &
         sleep 2
         echo "test" > /tmp/ws/file.txt
         test -f /tmp/ws/file.txt
@@ -1554,7 +1554,7 @@
 
     *1. Binary Builds (Rust):*
     Individual binaries are built with ~rustPlatform.buildRustPackage~:
-    - ~agentfs-fuse-binary~: The FUSE filesystem host
+    - ~agentharborfs-fuse-binary~: The FUSE filesystem host
     - ~ah-binary~: The main CLI tool
     - ~ah-fs-snapshot-daemon-binary~: The snapshot daemon
 
@@ -1567,7 +1567,7 @@
     # agent-harbor-fs: Just the FUSE filesystem host
     agent-harbor-fs = pkgs.symlinkJoin {
       name = "agent-harbor-fs";
-      paths = [ agentfs-fuse-binary ];
+      paths = [ agentharborfs-fuse-binary ];
       passthru.runtimeDependencies = [ pkgs.fuse3 ];
     };
 
@@ -1591,7 +1591,7 @@
 
     *3. Bundler Output:*
     When using NixOS bundlers, each package becomes self-contained:
-    - ~nix bundle .#agent-harbor-fs~ -> Bundles agentfs-fuse with all Nix store deps
+    - ~nix bundle .#agent-harbor-fs~ -> Bundles agentharborfs-fuse with all Nix store deps
     - ~nix bundle .#agent-harbor-cli~ -> Bundles ah, daemon, sandbox-tools, and all deps
     - ~nix bundle .#agent-harbor~ -> Bundles everything
 
@@ -1608,7 +1608,7 @@
 
 *** Key Source Files
     - nix/packages.nix - Package derivations (lines 138-269)
-    - bins/agentfs-fuse/ - FUSE host binary source
+    - bins/agentharborfs-fuse/ - FUSE host binary source
     - bins/ah-cli/ - CLI binary source
     - bins/ah-fs-snapshots-daemon/ - Snapshot daemon source
     - scripts/build-apt-repo.sh - APT repository builder
@@ -1829,8 +1829,8 @@
     | Static musl       | Fully static binary with musl libc                       | Blocked by libseccomp dependency |
 
 *** Deliverables
-    - [x] agentfs-fuse portable binary (simple patchelf approach)
-    - [x] Verification script (~scripts/verify-portable-agentfs-fuse.sh~)
+    - [x] agentharborfs-fuse portable binary (simple patchelf approach)
+    - [x] Verification script (~scripts/verify-portable-agentharborfs-fuse.sh~)
     - [x] Documentation (~docs/Linux-Binary-Portability.md~)
     - [x] Switch reqwest to rustls (eliminate OpenSSL dependency)
     - [x] ah CLI with bundled libraries approach
@@ -1838,13 +1838,13 @@
     - [x] Update release workflow to build portable variants
 
 *** Verification
-    - test_name: verify_portable_agentfs_fuse_no_nix_deps
-      file: scripts/verify-portable-agentfs-fuse.sh
+    - test_name: verify_portable_agentharborfs_fuse_no_nix_deps
+      file: scripts/verify-portable-agentharborfs-fuse.sh
       description: Binary has no /nix/store references in ldd output
       status: passing
 
-    - test_name: verify_portable_agentfs_fuse_runs_ubuntu
-      file: scripts/verify-portable-agentfs-fuse.sh
+    - test_name: verify_portable_agentharborfs_fuse_runs_ubuntu
+      file: scripts/verify-portable-agentharborfs-fuse.sh
       description: Binary runs --version and --help in Ubuntu 24.04 container
       status: passing
 
@@ -1877,8 +1877,8 @@
     *Package structures:*
 
     #+begin_example
-    agentfs-fuse-portable/
-      bin/agentfs-fuse          # Patched to use system linker
+    agentharborfs-fuse-portable/
+      bin/agentharborfs-fuse          # Patched to use system linker
 
     ah-portable/
       bin/ah                    # Patched binary with rpath to ../lib
@@ -1893,8 +1893,8 @@
 
     Each portable package is created using ~pkgs.runCommand~ with patchelf:
 
-    1. *agentfs-fuse-portable* (lines 404-423): Simple patchelf approach since
-       agentfs-fuse only depends on glibc/libgcc_s.
+    1. *agentharborfs-fuse-portable* (lines 404-423): Simple patchelf approach since
+       agentharborfs-fuse only depends on glibc/libgcc_s.
 
     2. *ah-portable* (lines 442-468): Bundled libraries approach:
        - Uses ~ah-binary-unwrapped~ to avoid Nix wrapper scripts
@@ -1909,8 +1909,8 @@
     The release workflow builds all portable binaries (lines 124-137):
 
     #+begin_src yaml
-    - name: Build portable agentfs-fuse binary
-      run: nix develop -c just build-portable-agentfs-fuse
+    - name: Build portable agentharborfs-fuse binary
+      run: nix develop -c just build-portable-agentharborfs-fuse
 
     - name: Build portable ah CLI binary
       run: nix develop -c just build-portable-ah
@@ -1920,7 +1920,7 @@
 
     - name: Verify portable binaries
       run: |
-        nix develop -c just verify-portable-agentfs-fuse
+        nix develop -c just verify-portable-agentharborfs-fuse
         nix develop -c just verify-portable-ah
         nix develop -c just verify-portable-ah-fs-snapshots-daemon
     #+end_src
@@ -1931,7 +1931,7 @@
     agent-harbor-portable-<version>-x86_64-linux.tar.gz
       agent-harbor-portable-x86_64-linux/
         bin/ah
-        bin/agentfs-fuse
+        bin/agentharborfs-fuse
         bin/ah-fs-snapshots-daemon
         lib/libseccomp.so.2
     #+end_example
@@ -1946,12 +1946,12 @@
 
     #+begin_src bash
     # Build all portable binaries
-    just build-portable-agentfs-fuse
+    just build-portable-agentharborfs-fuse
     just build-portable-ah
     just build-portable-ah-fs-snapshots-daemon
 
     # Verify in Ubuntu containers
-    just verify-portable-agentfs-fuse
+    just verify-portable-agentharborfs-fuse
     just verify-portable-ah
     just verify-portable-ah-fs-snapshots-daemon
     #+end_src
@@ -1964,10 +1964,10 @@
 
 *** Key Source Files
     - nix/packages.nix - Portable binary derivations (lines 397-510):
-      - ~agentfs-fuse-portable~ (lines 404-423)
+      - ~agentharborfs-fuse-portable~ (lines 404-423)
       - ~ah-portable~ (lines 442-468)
       - ~ah-fs-snapshots-daemon-portable~ (lines 484-510)
-    - scripts/verify-portable-agentfs-fuse.sh - Container-based verification (177 lines)
+    - scripts/verify-portable-agentharborfs-fuse.sh - Container-based verification (177 lines)
     - scripts/verify-portable-ah.sh - Container-based verification (200 lines)
     - scripts/verify-portable-ah-fs-snapshots-daemon.sh - Container-based verification (201 lines)
     - .github/workflows/release.yml - Build steps (lines 124-200), tarball creation (lines 146-169)
@@ -1998,18 +1998,18 @@
 *** Deliverables
 
     - [x] Fix musl compatibility issues in Rust code
-      - FICLONE ioctl type cast (agentfs-core/src/vfs.rs)
+      - FICLONE ioctl type cast (agentharborfs-core/src/vfs.rs)
       - SECCOMP_IOCTL_NOTIF_ADDFD type cast (sandbox-seccomp/src/notify.rs)
-      - AGENTFS_IOCTL_CMD type casts (multiple files)
+      - AGENTHARBORFS_IOCTL_CMD type casts (multiple files)
       - TIOCSCTTY type cast (ah-recorder/src/pty_utils.rs)
       - msghdr struct initialization using mem::zeroed()
       - msg_controllen/cmsg_len type casts using ~as _~
     - [x] Add pkgsStatic-based derivations to nix/packages.nix
       - ~ah-musl~ - Fully static ah CLI (16 MB)
-      - ~agentfs-fuse-musl~ - Musl-based FUSE binary (partial static)
+      - ~agentharborfs-fuse-musl~ - Musl-based FUSE binary (partial static)
     - [x] Add Justfile targets for musl builds
       - ~just build-musl-ah~
-      - ~just build-musl-agentfs-fuse~
+      - ~just build-musl-agentharborfs-fuse~
       - ~just build-musl-all~
       - ~just verify-musl-alpine~
     - [x] Update comparison script (scripts/compare-portable-builds.sh)
@@ -2068,7 +2068,7 @@
     #+begin_src bash
     # Build musl static binaries
     just build-musl-ah
-    just build-musl-agentfs-fuse
+    just build-musl-agentharborfs-fuse
 
     # Verify on Alpine Linux
     just verify-musl-alpine result-ah-musl
@@ -2079,13 +2079,13 @@
 
 *** Key Source Files
     - nix/packages.nix - Musl derivations using pkgsStatic
-    - crates/agentfs-core/src/vfs.rs - FICLONE ioctl fix
+    - crates/agentharborfs-core/src/vfs.rs - FICLONE ioctl fix
     - crates/sandbox-seccomp/src/notify.rs - SECCOMP ioctl fix
-    - crates/agentfs-daemon/src/daemon.rs - msghdr/cmsg type fixes
+    - crates/agentharborfs-daemon/src/daemon.rs - msghdr/cmsg type fixes
     - crates/ah-recorder/src/pty_utils.rs - msghdr/TIOCSCTTY fixes
-    - crates/ah-fs-snapshots/src/agentfs.rs - AGENTFS ioctl fix
-    - crates/ah-cli/src/transport.rs - AGENTFS ioctl fix
-    - crates/agentfs-control-cli/src/main.rs - AGENTFS ioctl fix
+    - crates/ah-fs-snapshots/src/agentharborfs.rs - AGENTHARBORFS ioctl fix
+    - crates/ah-cli/src/transport.rs - AGENTHARBORFS ioctl fix
+    - crates/agentharborfs-control-cli/src/main.rs - AGENTHARBORFS ioctl fix
     - Justfile - Musl build and verification targets
     - scripts/compare-portable-builds.sh - Updated with musl support
 
@@ -2661,7 +2661,7 @@
 
    *Already implemented:*
    - ~electron-builder.yml~ macOS targets: DMG, PKG, universal builds
-   - FSKit extension bundled via ~extraFiles~ → ~Contents/Extensions/AgentFSKitExtension.appex~
+   - FSKit extension bundled via ~extraFiles~ → ~Contents/Extensions/AgentHarborFSKitExtension.appex~
    - ~ah~ CLI binaries (arm64, x64) via ~extraResources~ → ~Contents/Resources/cli/~
    - ~x64ArchFiles~ pattern prevents lipo merge of native binaries
    - ~entitlements.mac.plist~ with FSKit, system-extension, and Electron-specific entitlements
@@ -2735,7 +2735,7 @@
 
     Also add these to ~x64ArchFiles~ to prevent lipo merge:
     #+begin_src yaml
-    x64ArchFiles: '**/{AgentFSKitExtension,ah-*,ah,codex*,claude-code-acp*}'
+    x64ArchFiles: '**/{AgentHarborFSKitExtension,ah-*,ah,codex*,claude-code-acp*}'
     #+end_src
 
     *CLI symlink in Electron:*
@@ -2991,7 +2991,7 @@
      - [ ] Create ~scripts/verify-macos-bundle-deps.sh~ that scans all Mach-O binaries in the bundle
      - [ ] Check ~Contents/MacOS/*~ (Electron main process)
      - [ ] Check ~Contents/Resources/cli/*~ (ah, codex, codex-acp, claude-code-acp)
-     - [ ] Check ~Contents/Extensions/AgentFSKitExtension.appex/Contents/MacOS/*~
+     - [ ] Check ~Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/MacOS/*~
      - [ ] Check ~Contents/Resources/sandbox-tools/**~ (once bundled via M24)
      - [ ] For universal (fat) binaries, verify each architecture slice via ~lipo -thin~ + ~otool -L~
      - [ ] Integrate into ~just verify-macos-bundle~ and CI release pipeline
@@ -3024,7 +3024,7 @@
 
     - test_name: verify_macos_fskit_extension_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
-      description: otool -L on AgentFSKitExtension binary shows no /nix/store paths
+      description: otool -L on AgentHarborFSKitExtension binary shows no /nix/store paths
       status: passing
 
     - test_name: verify_macos_sandbox_tools_no_nix_deps

@@ -645,7 +645,7 @@ The session creation flow on managed executor images is:
 On macOS and Windows, Agent Harbor creates a dedicated OS user account (`agent-harbor`) during initial setup. This account is used for all isolated agent desktop sessions. The setup process:
 
 1. **Account creation**: Automated via `sysadminctl` (macOS) or `New-LocalUser` (Windows). Requires admin/elevated privileges — the user is prompted once during setup.
-2. **AgentFS access**: The `agent-harbor` account is granted filesystem permissions to access AgentFS branches created for development tasks, enabling the agent to work on the same codebase across sessions.
+2. **AgentHarborFS access**: The `agent-harbor` account is granted filesystem permissions to access AgentHarborFS branches created for development tasks, enabling the agent to work on the same codebase across sessions.
 3. **Browser profiles**: See [Agent-Owned Browser Profiles](#agent-owned-browser-profiles) below.
 
 ### Agent-Owned Browser Profiles
@@ -820,14 +820,14 @@ The MCP server manages the Appium lifecycle:
 4. Execute the requested operations.
 5. Return results to the agent.
 
-#### AgentFS Access
+#### AgentHarborFS Access
 
-When the agent-harbor account is used for isolated sessions, it must have access to the AgentFS branches created for development tasks. This is configured during account setup:
+When the agent-harbor account is used for isolated sessions, it must have access to the AgentHarborFS branches created for development tasks. This is configured during account setup:
 
-- The `agent-harbor` user is added to a shared group with read/write access to AgentFS branch directories.
+- The `agent-harbor` user is added to a shared group with read/write access to AgentHarborFS branch directories.
 - On Linux, this uses standard Unix group permissions or ACLs.
 - On macOS and Windows, equivalent group-based access is configured.
-- The agent can check out code, run builds, and test applications within its isolated session while operating on the same AgentFS branches as the main user.
+- The agent can check out code, run builds, and test applications within its isolated session while operating on the same AgentHarborFS branches as the main user.
 
 ### Dependencies and Feature Availability
 

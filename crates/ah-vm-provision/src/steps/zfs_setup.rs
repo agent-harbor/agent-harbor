@@ -39,7 +39,7 @@
 //! - **macOS**: skipped — APFS snapshots are the canonical FsSnapshot
 //!   provider; no ZFS pool expected.
 //! - **Windows**: skipped — ReFS / Storage Spaces is M21+ scope and the
-//!   FsSnapshot story there is "AgentFS overlay" rather than a pool.
+//!   FsSnapshot story there is "AgentHarborFS overlay" rather than a pool.
 
 use crate::config::{ZfsFilesystemKind, ZfsSetupConfig};
 use crate::error::Result;
@@ -136,7 +136,7 @@ impl ProvisionStep for ZfsSetupStep {
     async fn is_satisfied(&self, executor: &dyn RemoteExecutor) -> Result<bool> {
         let os = self.get_os().await.unwrap_or(OperatingSystem::Linux);
         if !matches!(os, OperatingSystem::Linux) {
-            // macOS uses APFS snapshots, Windows uses AgentFS overlay; no
+            // macOS uses APFS snapshots, Windows uses AgentHarborFS overlay; no
             // pool check applies. Treat as satisfied so the standard plan
             // skips this step cleanly.
             return Ok(true);

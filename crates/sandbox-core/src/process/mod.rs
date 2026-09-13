@@ -133,18 +133,18 @@ pub struct ProcessConfig {
     /// Only relevant when net_isolation is true.
     /// Default: false
     pub allow_internet: bool,
-    /// Snapshot overlay mount configuration (for AgentFS, ZFS, Btrfs, Git).
+    /// Snapshot overlay mount configuration (for AgentHarborFS, ZFS, Btrfs, Git).
     /// When set, the snapshot/overlay mount will be bind-mounted to the working directory
     /// to provide filesystem isolation while maintaining path consistency.
-    pub agentfs_overlay: Option<AgentFsOverlayConfig>,
-    /// Host directory containing the AgentFS interpose driver's per-session
-    /// socket (e.g. `$XDG_RUNTIME_DIR/agentfs-interpose-sessions/agentfs-driver-XYZ`).
+    pub agentharborfs_overlay: Option<AgentHarborFsOverlayConfig>,
+    /// Host directory containing the AgentHarborFS interpose driver's per-session
+    /// socket (e.g. `$XDG_RUNTIME_DIR/agentharborfs-interpose-sessions/agentharborfs-driver-XYZ`).
     /// When set, the sandbox preserves this path across any tmpfs shadow
     /// applied to its parent (`/tmp` for the isolated temp filesystem, or
     /// typically `/run` when init_files target `/run/ah/...`), so the
     /// LD_PRELOAD shim inside the sandbox can still reach the unix socket and
     /// forward path syscalls to the daemon.
-    pub agentfs_interpose_runtime_dir: Option<String>,
+    pub agentharborfs_interpose_runtime_dir: Option<String>,
     /// Whether container workloads (e.g., nested Docker, Podman) are allowed.
     /// When `false` (default), `/dev/fuse` is hidden in addition to the always-prohibited
     /// devices (Docker sockets, `/dev/mem`, `/dev/kmem`, `/dev/port`).
@@ -410,17 +410,17 @@ pub(crate) fn raise_net_admin_ambient() -> std::io::Result<()> {
 /// Configuration for snapshot overlay bind-mount integration.
 ///
 /// This enables the bind-mount approach for filesystem isolation across all snapshot
-/// providers (AgentFS, ZFS, Btrfs, Git). When the working directory is outside the
+/// providers (AgentHarborFS, ZFS, Btrfs, Git). When the working directory is outside the
 /// snapshot mount, the sandbox creates a bind mount from the snapshot to the original
 /// working directory path in a private mount namespace. This ensures path consistency -
 /// users see their original project paths (e.g., /home/user/project) instead of
 /// temporary mount points (e.g., /tmp/ah_zfs_mount_*).
 ///
-/// Originally designed for AgentFS (F18 of FUSE.status.md), this approach is now
+/// Originally designed for AgentHarborFS (F18 of FUSE.status.md), this approach is now
 /// used universally for all snapshot providers.
 #[derive(Debug, Clone)]
-pub struct AgentFsOverlayConfig {
-    /// Path to the snapshot/overlay mount (e.g., "/tmp/agentfs" or "/tmp/ah_zfs_mount_*")
+pub struct AgentHarborFsOverlayConfig {
+    /// Path to the snapshot/overlay mount (e.g., "/tmp/agentharborfs" or "/tmp/ah_zfs_mount_*")
     pub fuse_mount_path: String,
     /// Path to the branch/snapshot view within the mount (usually same as mount path)
     pub branch_view_path: String,
@@ -432,8 +432,9 @@ fn path_is_under_tmp(path: &str) -> bool {
     path == "/tmp" || path.starts_with("/tmp/")
 }
 
-fn agentfs_overlay_target_is_under_tmp(config: &ProcessConfig) -> bool {
-    config.agentfs_overlay.is_some() && config.working_dir.as_deref().is_some_and(path_is_under_tmp)
+fn agentharborfs_overlay_target_is_under_tmp(config: &ProcessConfig) -> bool {
+    config.agentharborfs_overlay.is_some()
+        && config.working_dir.as_deref().is_some_and(path_is_under_tmp)
 }
 
 impl Default for ProcessConfig {
@@ -442,18 +443,18 @@ impl Default for ProcessConfig {
             command: vec!["/bin/sh".to_string()],
             working_dir: None,
             env: Vec::new(),
-            tmpfs_size: None,                    // Uses default "256m" when None
-            net_isolation: true,                 // Network is isolated by default for security
-            allow_internet: false,               // No internet access by default
-            agentfs_overlay: None,               // No AgentFS overlay by default
-            agentfs_interpose_runtime_dir: None, // No interpose runtime dir by default
-            allow_containers: false,             // Container workloads disabled by default
-            init_files: Vec::new(),              // No init files by default
-            egress_allowlist_ips: Vec::new(),    // No per-host egress allowlist by default
-            egress_allowlist_hosts: Vec::new(),  // No DNS-informed allowlist by default (EX8b)
-            dns_upstream: None,                  // Default to slirp's 10.0.2.3:53
-            dns_min_ttl_secs: None,              // Default floor (DEFAULT_DNS_MIN_TTL_SECS)
-            resolver_control_fd: None, // No egress-broker control channel by default (EG0)
+            tmpfs_size: None,            // Uses default "256m" when None
+            net_isolation: true,         // Network is isolated by default for security
+            allow_internet: false,       // No internet access by default
+            agentharborfs_overlay: None, // No AgentHarborFS overlay by default
+            agentharborfs_interpose_runtime_dir: None, // No interpose runtime dir by default
+            allow_containers: false,     // Container workloads disabled by default
+            init_files: Vec::new(),      // No init files by default
+            egress_allowlist_ips: Vec::new(), // No per-host egress allowlist by default
+            egress_allowlist_hosts: Vec::new(), // No DNS-informed allowlist by default (EX8b)
+            dns_upstream: None,          // Default to slirp's 10.0.2.3:53
+            dns_min_ttl_secs: None,      // Default floor (DEFAULT_DNS_MIN_TTL_SECS)
+            resolver_control_fd: None,   // No egress-broker control channel by default (EG0)
         }
     }
 }
@@ -1666,12 +1667,12 @@ impl ProcessManager {
         })?;
         debug!("Successfully mounted /proc");
 
-        // Set up AgentFS overlay bind mount before mounting tmpfs on /tmp.
-        // The AgentFS branch view commonly lives under host /tmp; once it is
+        // Set up AgentHarborFS overlay bind mount before mounting tmpfs on /tmp.
+        // The AgentHarborFS branch view commonly lives under host /tmp; once it is
         // bind-mounted onto the sandbox working directory, the mount remains
         // reachable even if the source path is later hidden by the isolated
         // /tmp tmpfs.
-        self.mount_agentfs_overlay()?;
+        self.mount_agentharborfs_overlay()?;
 
         // Mount a fresh tmpfs over /tmp to isolate temporary files from the host.
         // CRITICAL: Skip this if any sandbox-visible bind mount target is under
@@ -1683,18 +1684,18 @@ impl ProcessManager {
             .map(|fs| fs.bind_mounts.iter().any(|(_, target)| target.starts_with("/tmp/")))
             .unwrap_or(false);
 
-        let has_tmp_agentfs_target = agentfs_overlay_target_is_under_tmp(&self.config);
+        let has_tmp_agentharborfs_target = agentharborfs_overlay_target_is_under_tmp(&self.config);
 
-        let tmp_interpose_preserve = if has_tmp_bind_mounts || has_tmp_agentfs_target {
+        let tmp_interpose_preserve = if has_tmp_bind_mounts || has_tmp_agentharborfs_target {
             None
         } else {
-            self.preserve_tmp_agentfs_interpose_runtime()?
+            self.preserve_tmp_agentharborfs_interpose_runtime()?
         };
 
-        if has_tmp_bind_mounts || has_tmp_agentfs_target {
-            if has_tmp_agentfs_target {
+        if has_tmp_bind_mounts || has_tmp_agentharborfs_target {
+            if has_tmp_agentharborfs_target {
                 debug!(
-                    "Skipping tmpfs mount on /tmp because AgentFS overlay target is under /tmp: {}",
+                    "Skipping tmpfs mount on /tmp because AgentHarborFS overlay target is under /tmp: {}",
                     self.config.working_dir.as_deref().unwrap_or("<unset>")
                 );
             } else {
@@ -1761,8 +1762,8 @@ impl ProcessManager {
         // root which is unmapped. To make these writes succeed AND keep
         // host-visible entries under that ancestor (NixOS's
         // `/run/current-system/sw/bin` for PATH lookup, `/run/systemd/...`
-        // for the `/etc/resolv.conf` DNS chain, the AgentFS FUSE mount
-        // under `$XDG_RUNTIME_DIR/agentfs-*`) reachable inside the sandbox,
+        // for the `/etc/resolv.conf` DNS chain, the AgentHarborFS FUSE mount
+        // under `$XDG_RUNTIME_DIR/agentharborfs-*`) reachable inside the sandbox,
         // we:
         //
         //   1. Snapshot the host-side state of each ancestor: capture
@@ -1783,7 +1784,7 @@ impl ProcessManager {
         //
         // Earlier revisions either skipped step 1 (leaving NixOS PATH
         // and DNS broken inside the sandbox — observed in `just bench-nim`
-        // under `--fs-snapshots agentfs`) or used overlayfs (which fails
+        // under `--fs-snapshots agentharborfs`) or used overlayfs (which fails
         // with EINVAL on `/run` because the lower contains
         // ramfs/tmpfs/fuse submounts).
         if !self.config.init_files.is_empty() {
@@ -1905,7 +1906,7 @@ impl ProcessManager {
             // Restore directories via recursive bind — MS_MOVE on a
             // rescue mount only relocates the top-level vfsmount, so
             // any submounts under it (e.g. the per-user tmpfs at
-            // `/run/user/<uid>` containing the AgentFS FUSE mount)
+            // `/run/user/<uid>` containing the AgentHarborFS FUSE mount)
             // would be left behind at the rescue path and the original
             // location would appear empty. `MS_BIND | MS_REC` from the
             // already-mirrored rescue projects the full subtree back.
@@ -1957,7 +1958,7 @@ impl ProcessManager {
         Ok(())
     }
 
-    /// Preserve an AgentFS interpose runtime under `/tmp` across the isolated
+    /// Preserve an AgentHarborFS interpose runtime under `/tmp` across the isolated
     /// `/tmp` tmpfs mount.
     ///
     /// The interpose daemon exposes a Unix socket from its runtime directory.
@@ -1965,12 +1966,12 @@ impl ProcessManager {
     /// `/tmp` would hide the socket from the LD_PRELOAD shim.  Rescue the
     /// runtime with a recursive bind before `/tmp` is shadowed; the caller
     /// moves it back to the same path after the tmpfs is mounted.
-    fn preserve_tmp_agentfs_interpose_runtime(
+    fn preserve_tmp_agentharborfs_interpose_runtime(
         &self,
     ) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
         let Some(runtime_dir) = self
             .config
-            .agentfs_interpose_runtime_dir
+            .agentharborfs_interpose_runtime_dir
             .as_deref()
             .map(std::path::PathBuf::from)
         else {
@@ -1982,7 +1983,7 @@ impl ProcessManager {
         }
         if !runtime_dir.exists() {
             return Err(Error::Execution(format!(
-                "AgentFS interpose runtime directory does not exist: {}",
+                "AgentHarborFS interpose runtime directory does not exist: {}",
                 runtime_dir.display()
             )));
         }
@@ -1990,14 +1991,14 @@ impl ProcessManager {
         let basename = runtime_dir
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("agentfs-interpose");
+            .unwrap_or("agentharborfs-interpose");
         let rescue = self
             .tmp_preserve_rescue_root()?
             .join(format!(".ah-preserve-{basename}-{}", std::process::id()));
         if rescue.exists() {
             std::fs::remove_dir_all(&rescue).map_err(|err| {
                 Error::Execution(format!(
-                    "Failed to clear stale AgentFS interpose preserve dir {}: {}",
+                    "Failed to clear stale AgentHarborFS interpose preserve dir {}: {}",
                     rescue.display(),
                     err
                 ))
@@ -2005,7 +2006,7 @@ impl ProcessManager {
         }
         std::fs::create_dir_all(&rescue).map_err(|err| {
             Error::Execution(format!(
-                "Failed to create AgentFS interpose preserve dir {}: {}",
+                "Failed to create AgentHarborFS interpose preserve dir {}: {}",
                 rescue.display(),
                 err
             ))
@@ -2021,7 +2022,7 @@ impl ProcessManager {
         .map_err(|err| {
             let _ = std::fs::remove_dir_all(&rescue);
             Error::Execution(format!(
-                "Failed to preserve AgentFS interpose runtime {} before mounting isolated /tmp: {}",
+                "Failed to preserve AgentHarborFS interpose runtime {} before mounting isolated /tmp: {}",
                 runtime_dir.display(),
                 err
             ))
@@ -2038,7 +2039,7 @@ impl ProcessManager {
             }
         }
         Err(Error::Execution(
-            "No usable non-/tmp directory is available to preserve AgentFS interpose runtime"
+            "No usable non-/tmp directory is available to preserve AgentHarborFS interpose runtime"
                 .to_string(),
         ))
     }
@@ -2050,7 +2051,7 @@ impl ProcessManager {
     ) -> Result<()> {
         std::fs::create_dir_all(original).map_err(|err| {
             Error::Execution(format!(
-                "Failed to recreate AgentFS interpose runtime mountpoint {} after isolated /tmp: {}",
+                "Failed to recreate AgentHarborFS interpose runtime mountpoint {} after isolated /tmp: {}",
                 original.display(),
                 err
             ))
@@ -2064,7 +2065,7 @@ impl ProcessManager {
         )
         .map_err(|err| {
             Error::Execution(format!(
-                "Failed to restore AgentFS interpose runtime {} after isolated /tmp: {}",
+                "Failed to restore AgentHarborFS interpose runtime {} after isolated /tmp: {}",
                 original.display(),
                 err
             ))
@@ -2081,7 +2082,7 @@ impl ProcessManager {
     /// The tmpfs size is configurable via `ProcessConfig::tmpfs_size`. The default
     /// is "256m" (256 megabytes). Set to "0" to disable /tmp isolation entirely.
     ///
-    /// Note: AgentFS overlay sources under `/tmp` must be bind-mounted before
+    /// Note: AgentHarborFS overlay sources under `/tmp` must be bind-mounted before
     /// this call so the source path can be hidden by the tmpfs without making
     /// the sandbox workspace inaccessible.
     fn mount_isolated_tmp(&self) -> Result<()> {
@@ -2421,15 +2422,15 @@ impl ProcessManager {
         Ok(())
     }
 
-    /// Mount AgentFS overlay via bind mount if configured.
+    /// Mount AgentHarborFS overlay via bind mount if configured.
     ///
-    /// This implements the "bind-mount approach" for AgentFS isolation as described
+    /// This implements the "bind-mount approach" for AgentHarborFS isolation as described
     /// in F18 of FUSE.status.md. When the working directory is outside the FUSE mount:
     ///
-    /// 1. The FUSE mount at `fuse_mount_path` serves the AgentFS overlay view
+    /// 1. The FUSE mount at `fuse_mount_path` serves the AgentHarborFS overlay view
     /// 2. A bind mount from `branch_view_path` (within the FUSE mount) is created
     ///    at the working directory
-    /// 3. The sandbox sees the AgentFS overlay at the original working directory path
+    /// 3. The sandbox sees the AgentHarborFS overlay at the original working directory path
     /// 4. When the sandbox's mount namespace is destroyed, the bind mount is gone
     ///    and the host sees the original unchanged directory
     ///
@@ -2442,13 +2443,13 @@ impl ProcessManager {
     /// - The FUSE mount path doesn't exist
     /// - The branch view path doesn't exist
     /// - The bind mount fails
-    fn mount_agentfs_overlay(&self) -> Result<()> {
+    fn mount_agentharborfs_overlay(&self) -> Result<()> {
         use std::path::Path;
 
-        let agentfs_config = match &self.config.agentfs_overlay {
+        let agentharborfs_config = match &self.config.agentharborfs_overlay {
             Some(config) => config,
             None => {
-                // No AgentFS overlay configured, nothing to do
+                // No AgentHarborFS overlay configured, nothing to do
                 return Ok(());
             }
         };
@@ -2456,45 +2457,45 @@ impl ProcessManager {
         let working_dir = match &self.config.working_dir {
             Some(dir) => dir,
             None => {
-                debug!("AgentFS overlay configured but no working directory set, skipping");
+                debug!("AgentHarborFS overlay configured but no working directory set, skipping");
                 return Ok(());
             }
         };
 
-        let fuse_mount = Path::new(&agentfs_config.fuse_mount_path);
-        let branch_view = Path::new(&agentfs_config.branch_view_path);
+        let fuse_mount = Path::new(&agentharborfs_config.fuse_mount_path);
+        let branch_view = Path::new(&agentharborfs_config.branch_view_path);
         let target = Path::new(working_dir);
 
         // Validate paths exist
         if !fuse_mount.exists() {
             warn!(
-                "AgentFS FUSE mount path does not exist: {}",
-                agentfs_config.fuse_mount_path
+                "AgentHarborFS FUSE mount path does not exist: {}",
+                agentharborfs_config.fuse_mount_path
             );
             return Err(Error::Execution(format!(
-                "AgentFS FUSE mount path does not exist: {}",
-                agentfs_config.fuse_mount_path
+                "AgentHarborFS FUSE mount path does not exist: {}",
+                agentharborfs_config.fuse_mount_path
             )));
         }
 
         if !branch_view.exists() {
             warn!(
-                "AgentFS branch view path does not exist: {}",
-                agentfs_config.branch_view_path
+                "AgentHarborFS branch view path does not exist: {}",
+                agentharborfs_config.branch_view_path
             );
             return Err(Error::Execution(format!(
-                "AgentFS branch view path does not exist: {}",
-                agentfs_config.branch_view_path
+                "AgentHarborFS branch view path does not exist: {}",
+                agentharborfs_config.branch_view_path
             )));
         }
 
         // Check if working directory is already under the FUSE mount
         // In this case, we don't need a bind mount - the process is already
-        // accessing the AgentFS overlay directly
+        // accessing the AgentHarborFS overlay directly
         if target.starts_with(fuse_mount) {
             debug!(
-                "Working directory {} is already under AgentFS mount {}, skipping bind mount",
-                working_dir, agentfs_config.fuse_mount_path
+                "Working directory {} is already under AgentHarborFS mount {}, skipping bind mount",
+                working_dir, agentharborfs_config.fuse_mount_path
             );
             return Ok(());
         }
@@ -2509,12 +2510,12 @@ impl ProcessManager {
         }
 
         // Perform the bind mount
-        // This makes the AgentFS overlay visible at the working directory path
+        // This makes the AgentHarborFS overlay visible at the working directory path
         info!(
-            "Bind-mounting AgentFS overlay: {} -> {}{}",
-            agentfs_config.branch_view_path,
+            "Bind-mounting AgentHarborFS overlay: {} -> {}{}",
+            agentharborfs_config.branch_view_path,
             working_dir,
-            agentfs_config
+            agentharborfs_config
                 .branch_id
                 .as_ref()
                 .map(|id| format!(" (branch: {})", id))
@@ -2522,7 +2523,7 @@ impl ProcessManager {
         );
 
         mount(
-            Some(branch_view.to_str().unwrap_or(&agentfs_config.branch_view_path)),
+            Some(branch_view.to_str().unwrap_or(&agentharborfs_config.branch_view_path)),
             working_dir.as_str(),
             None::<&str>,
             MsFlags::MS_BIND,
@@ -2530,14 +2531,14 @@ impl ProcessManager {
         )
         .map_err(|e| {
             error!(
-                "Failed to bind-mount AgentFS overlay {} -> {}: {}",
-                agentfs_config.branch_view_path, working_dir, e
+                "Failed to bind-mount AgentHarborFS overlay {} -> {}: {}",
+                agentharborfs_config.branch_view_path, working_dir, e
             );
-            Error::Execution(format!("Failed to bind-mount AgentFS overlay: {}", e))
+            Error::Execution(format!("Failed to bind-mount AgentHarborFS overlay: {}", e))
         })?;
 
         debug!(
-            "Successfully bind-mounted AgentFS overlay at {}",
+            "Successfully bind-mounted AgentHarborFS overlay at {}",
             working_dir
         );
         Ok(())
@@ -2575,7 +2576,7 @@ impl ProcessManager {
             // Use metadata() instead of exists() so we can surface the
             // *actual* error reason (EACCES vs ENOENT vs EIO).  An
             // EACCES reported as "does not exist" wasted significant
-            // diagnostic time on bench-all's ah-agentfs-fuse leg.
+            // diagnostic time on bench-all's ah-agentharborfs-fuse leg.
             if let Err(e) = std::fs::metadata(source_path) {
                 warn!(
                     "Bind mount source {} not accessible: {}, skipping",
@@ -3235,8 +3236,8 @@ mod tests {
             tmpfs_size: Some("512m".to_string()), // Test custom tmpfs size
             net_isolation: true,                  // Test network isolation enabled
             allow_internet: false,                // Test no internet access
-            agentfs_overlay: None,                // Test no AgentFS overlay
-            agentfs_interpose_runtime_dir: None,
+            agentharborfs_overlay: None,          // Test no AgentHarborFS overlay
+            agentharborfs_interpose_runtime_dir: None,
             allow_containers: false, // Test containers disabled
             init_files: vec![],
             egress_allowlist_ips: vec![],
@@ -3251,13 +3252,13 @@ mod tests {
         assert_eq!(manager.config().tmpfs_size, config.tmpfs_size);
         assert!(manager.config().net_isolation);
         assert!(!manager.config().allow_internet);
-        assert!(manager.config().agentfs_overlay.is_none());
+        assert!(manager.config().agentharborfs_overlay.is_none());
     }
 
-    /// Verifies that AgentFsOverlayConfig is correctly stored in ProcessConfig
+    /// Verifies that AgentHarborFsOverlayConfig is correctly stored in ProcessConfig
     /// and all overlay fields (fuse mount path, branch view path, branch ID) are accessible.
     #[test]
-    fn test_agentfs_overlay_config() {
+    fn test_agentharborfs_overlay_config() {
         let config = ProcessConfig {
             command: vec!["echo".to_string(), "test".to_string()],
             working_dir: Some("/home/user/repo".to_string()),
@@ -3266,12 +3267,12 @@ mod tests {
             net_isolation: true,
             allow_internet: false,
             allow_containers: false,
-            agentfs_overlay: Some(AgentFsOverlayConfig {
-                fuse_mount_path: "/tmp/agentfs".to_string(),
-                branch_view_path: "/tmp/agentfs".to_string(),
+            agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
+                fuse_mount_path: "/tmp/agentharborfs".to_string(),
+                branch_view_path: "/tmp/agentharborfs".to_string(),
                 branch_id: Some("test-branch-123".to_string()),
             }),
-            agentfs_interpose_runtime_dir: None,
+            agentharborfs_interpose_runtime_dir: None,
             init_files: vec![],
             egress_allowlist_ips: vec![],
             egress_allowlist_hosts: vec![],
@@ -3280,14 +3281,14 @@ mod tests {
             resolver_control_fd: None,
         };
         let manager = ProcessManager::with_config(config);
-        let overlay = manager.config().agentfs_overlay.as_ref().unwrap();
-        assert_eq!(overlay.fuse_mount_path, "/tmp/agentfs");
-        assert_eq!(overlay.branch_view_path, "/tmp/agentfs");
+        let overlay = manager.config().agentharborfs_overlay.as_ref().unwrap();
+        assert_eq!(overlay.fuse_mount_path, "/tmp/agentharborfs");
+        assert_eq!(overlay.branch_view_path, "/tmp/agentharborfs");
         assert_eq!(overlay.branch_id, Some("test-branch-123".to_string()));
     }
 
     #[test]
-    fn agentfs_source_under_tmp_does_not_disable_tmp_isolation() {
+    fn agentharborfs_source_under_tmp_does_not_disable_tmp_isolation() {
         let config = ProcessConfig {
             command: vec!["echo".to_string(), "test".to_string()],
             working_dir: Some("/home/user/repo".to_string()),
@@ -3296,12 +3297,12 @@ mod tests {
             net_isolation: true,
             allow_internet: false,
             allow_containers: false,
-            agentfs_overlay: Some(AgentFsOverlayConfig {
+            agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
                 fuse_mount_path: "/tmp/ah-afs-interpose/backstore".to_string(),
                 branch_view_path: "/tmp/ah-afs-interpose/backstore".to_string(),
                 branch_id: None,
             }),
-            agentfs_interpose_runtime_dir: None,
+            agentharborfs_interpose_runtime_dir: None,
             init_files: vec![],
             egress_allowlist_ips: vec![],
             egress_allowlist_hosts: vec![],
@@ -3311,13 +3312,13 @@ mod tests {
         };
 
         assert!(
-            !agentfs_overlay_target_is_under_tmp(&config),
-            "host-side AgentFS source paths under /tmp are safe after the bind mount is established"
+            !agentharborfs_overlay_target_is_under_tmp(&config),
+            "host-side AgentHarborFS source paths under /tmp are safe after the bind mount is established"
         );
     }
 
     #[test]
-    fn agentfs_target_under_tmp_disables_tmp_isolation() {
+    fn agentharborfs_target_under_tmp_disables_tmp_isolation() {
         let config = ProcessConfig {
             command: vec!["echo".to_string(), "test".to_string()],
             working_dir: Some("/tmp/repo".to_string()),
@@ -3326,12 +3327,12 @@ mod tests {
             net_isolation: true,
             allow_internet: false,
             allow_containers: false,
-            agentfs_overlay: Some(AgentFsOverlayConfig {
-                fuse_mount_path: "/run/user/1000/agentfs/backstore".to_string(),
-                branch_view_path: "/run/user/1000/agentfs/backstore".to_string(),
+            agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
+                fuse_mount_path: "/run/user/1000/agentharborfs/backstore".to_string(),
+                branch_view_path: "/run/user/1000/agentharborfs/backstore".to_string(),
                 branch_id: None,
             }),
-            agentfs_interpose_runtime_dir: None,
+            agentharborfs_interpose_runtime_dir: None,
             init_files: vec![],
             egress_allowlist_ips: vec![],
             egress_allowlist_hosts: vec![],
@@ -3341,7 +3342,7 @@ mod tests {
         };
 
         assert!(
-            agentfs_overlay_target_is_under_tmp(&config),
+            agentharborfs_overlay_target_is_under_tmp(&config),
             "mounting tmpfs on /tmp would hide a sandbox working directory under /tmp"
         );
     }

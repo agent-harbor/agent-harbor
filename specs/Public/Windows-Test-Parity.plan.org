@@ -38,16 +38,16 @@
     - Gated Unix-only integration tests that were failing to compile on Windows:
       `crates/libah-expected-events-notifier/tests/ffi_tests.rs`,
       `crates/ah-cli/tests/show_sandbox_execution.rs`,
-      `crates/ah-cli/tests/sandbox_workspace_agentfs.rs`.
+      `crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs`.
     - Fixed Windows PATH handling in `tests/e2e-tests/task-executor-integration/src/wrapper.rs`.
-    - Added non-macOS stubs in `crates/agentfs-fskit-bridge/src/lib.rs` to avoid missing FSKit/agentfs-ffi symbols.
+    - Added non-macOS stubs in `crates/agentharborfs-fskit-bridge/src/lib.rs` to avoid missing FSKit/agentharborfs-ffi symbols.
     - Fixed Windows DIY sync to treat multi-line `cargo-nextest --version` output correctly (preventing
       unnecessary re-installs), and gated ZFS/Btrfs snapshot integration tests by platform.
     - Gated ACP live integration tests (`acp-client-runs-scenario`) to Unix because they use Tokio UDS
       types and IPC stream splitting not available on Windows.
     - Gated the `ah-harness-vm` Darwin lifecycle test to macOS because it depends on the darwin VM module.
-    - Gated `agentfs-core` unit tests to Unix because they rely on libc file-descriptor APIs.
-    - Full workspace build now fails in `agentfs-core` tests due to missing libc on Windows; gating is in
+    - Gated `agentharborfs-core` unit tests to Unix because they rely on libc file-descriptor APIs.
+    - Full workspace build now fails in `agentharborfs-core` tests due to missing libc on Windows; gating is in
       progress, and another full build is pending to find the next blocker.
 
 *** Key Source Files
@@ -55,16 +55,16 @@
     - .config/nextest.toml - Nextest profiles and test groups.
     - env.ps1 - Windows deterministic environment setup (clang-cl selection).
     - scripts/windows-devenv/env.sh - Bash env wrapper (clang-cl selection).
-    - crates/agentfs-fskit-bridge/src/lib.rs - Non-macOS FFI stubs for FSKit bridge.
+    - crates/agentharborfs-fskit-bridge/src/lib.rs - Non-macOS FFI stubs for FSKit bridge.
     - crates/libah-expected-events-notifier/tests/ffi_tests.rs - Unix-only FFI socket tests.
     - crates/ah-cli/tests/show_sandbox_execution.rs - Unix-only sandbox replay test.
-    - crates/ah-cli/tests/sandbox_workspace_agentfs.rs - macOS/AgentFS sandbox integration tests.
+    - crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs - macOS/AgentHarborFS sandbox integration tests.
     - tests/e2e-tests/task-executor-integration/src/wrapper.rs - PATH handling fix for Windows.
 
 *** Outstanding Tasks
     - [ ] Re-run the workspace build long enough to capture the next Windows-only build error.
     - [ ] Audit remaining unix-only tests/crates that still compile on Windows and decide stub vs. platform implementation.
-    - [ ] Decide whether to keep FSKit/AgentFS macOS crates as stubs on Windows or exclude them from Windows CI.
+    - [ ] Decide whether to keep FSKit/AgentHarborFS macOS crates as stubs on Windows or exclude them from Windows CI.
 
 ** M1: Enable Full Workspace Test Execution on Windows
    :PROPERTIES:

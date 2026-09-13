@@ -122,7 +122,7 @@ model = "base"
 cache_dir = "/tmp/agent-harbor-l3-whisper-cache"
 language = "auto"
 prompt = "Prefer Agent Harbor project terms."
-context_hints = ["AgentFS", "ACP bridge"]
+context_hints = ["AgentHarborFS", "ACP bridge"]
 "#,
     )
     .expect("whisper-local config parses");
@@ -136,7 +136,7 @@ context_hints = ["AgentFS", "ACP bridge"]
         options.prompt.as_deref(),
         Some("Prefer Agent Harbor project terms.")
     );
-    assert_eq!(options.context_hints, ["AgentFS", "ACP bridge"]);
+    assert_eq!(options.context_hints, ["AgentHarborFS", "ACP bridge"]);
     assert!(
         options
             .cache_dir

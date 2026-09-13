@@ -385,7 +385,7 @@ mod tests {
             // "exit code: 2" on Windows. Accept both spellings of the SAME
             // status rather than asserting one platform's wording — the
             // contract is that the distinct code survives, and
-            // `agentfs-e2e-tests/src/lib.rs` already pins statuses this way.
+            // `agentharborfs-e2e-tests/src/lib.rs` already pins statuses this way.
             error_text.contains("exit status: 2") || error_text.contains("exit code: 2"),
             "preflight must preserve the distinct checker status; log={}",
             test_log.display()

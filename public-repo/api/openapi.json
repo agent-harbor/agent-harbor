@@ -206,9 +206,9 @@
           }
         }
       },
-      "AgentFsAhrExportQuery": {
+      "AgentHarborFsAhrExportQuery": {
         "type": "object",
-        "description": "Query parameters for `GET /api/v1/agentfs/{branches|snapshots}/{id}/ahr`.",
+        "description": "Query parameters for `GET /api/v1/agentharborfs/{branches|snapshots}/{id}/ahr`.",
         "properties": {
           "includeSnapshot": {
             "oneOf": [
@@ -216,7 +216,7 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/AgentFsAhrIncludeSnapshot",
+                "$ref": "#/components/schemas/AgentHarborFsAhrIncludeSnapshot",
                 "description": "Snapshot payload mode. Defaults to `full`."
               }
             ]
@@ -230,15 +230,15 @@
           }
         }
       },
-      "AgentFsAhrIncludeSnapshot": {
+      "AgentHarborFsAhrIncludeSnapshot": {
         "type": "string",
-        "description": "Snapshot payload mode for AgentFS AHR export endpoints.",
+        "description": "Snapshot payload mode for AgentHarborFS AHR export endpoints.",
         "enum": [
           "full",
           "slim"
         ]
       },
-      "AgentFsBranchDiffResponse": {
+      "AgentHarborFsBranchDiffResponse": {
         "type": "object",
         "description": "Response for `GET /api/v1/branches/{id}/diff`.",
         "required": [
@@ -284,7 +284,7 @@
             "description": "Short stat summary."
           },
           "subject": {
-            "$ref": "#/components/schemas/AgentFsBranchReference",
+            "$ref": "#/components/schemas/AgentHarborFsBranchReference",
             "description": "Branch whose base/head snapshots were diffed."
           },
           "to": {
@@ -293,9 +293,9 @@
           }
         }
       },
-      "AgentFsBranchInfo": {
+      "AgentHarborFsBranchInfo": {
         "type": "object",
-        "description": "Metadata for a task-management AgentFS branch.",
+        "description": "Metadata for a task-management AgentHarborFS branch.",
         "required": [
           "id",
           "workspacePath",
@@ -320,7 +320,7 @@
           },
           "id": {
             "type": "string",
-            "description": "Local AgentFS branch ID."
+            "description": "Local AgentHarborFS branch ID."
           },
           "name": {
             "type": [
@@ -347,9 +347,9 @@
           }
         }
       },
-      "AgentFsBranchReference": {
+      "AgentHarborFsBranchReference": {
         "type": "object",
-        "description": "AgentFS branch reference used in branch-derived responses.",
+        "description": "AgentHarborFS branch reference used in branch-derived responses.",
         "required": [
           "kind",
           "id"
@@ -357,7 +357,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Local AgentFS branch ID."
+            "description": "Local AgentHarborFS branch ID."
           },
           "kind": {
             "type": "string",
@@ -365,9 +365,9 @@
           }
         }
       },
-      "AgentFsBranchStatusResponse": {
+      "AgentHarborFsBranchStatusResponse": {
         "type": "object",
-        "description": "Response for `GET /api/v1/agentfs/branches/{id}/status`.",
+        "description": "Response for `GET /api/v1/agentharborfs/branches/{id}/status`.",
         "required": [
           "branchId",
           "headSnapshotId",
@@ -382,7 +382,7 @@
             "type": "string"
           },
           "fetch": {
-            "$ref": "#/components/schemas/AgentFsFetchStatus"
+            "$ref": "#/components/schemas/AgentHarborFsFetchStatus"
           },
           "forkedFrom": {
             "type": [
@@ -400,12 +400,12 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/AgentFsImportEvidence"
+                "$ref": "#/components/schemas/AgentHarborFsImportEvidence"
               }
             ]
           },
           "materialization": {
-            "$ref": "#/components/schemas/AgentFsMaterializationStatus"
+            "$ref": "#/components/schemas/AgentHarborFsMaterializationStatus"
           },
           "mutationMode": {
             "type": "string",
@@ -420,7 +420,7 @@
           }
         }
       },
-      "AgentFsFetchStatus": {
+      "AgentHarborFsFetchStatus": {
         "type": "object",
         "description": "Current branch blob-fetch state.",
         "required": [
@@ -460,7 +460,7 @@
           }
         }
       },
-      "AgentFsImportErrorEvidence": {
+      "AgentHarborFsImportErrorEvidence": {
         "type": "object",
         "description": "Structured import error evidence.",
         "required": [
@@ -494,7 +494,7 @@
           }
         }
       },
-      "AgentFsImportEvidence": {
+      "AgentHarborFsImportEvidence": {
         "type": "object",
         "description": "Structured import evidence exposed through imported branch status.",
         "required": [
@@ -510,7 +510,7 @@
           "errors": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/AgentFsImportErrorEvidence"
+              "$ref": "#/components/schemas/AgentHarborFsImportErrorEvidence"
             }
           },
           "importId": {
@@ -547,22 +547,22 @@
           "verifiedBlobs": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/AgentFsVerifiedBlobEvidence"
+              "$ref": "#/components/schemas/AgentHarborFsVerifiedBlobEvidence"
             }
           }
         }
       },
-      "AgentFsImportMaterializationMode": {
+      "AgentHarborFsImportMaterializationMode": {
         "type": "string",
-        "description": "Materialization strategy for `POST /api/v1/agentfs/imports`.",
+        "description": "Materialization strategy for `POST /api/v1/agentharborfs/imports`.",
         "enum": [
           "lazy",
           "full-ahr"
         ]
       },
-      "AgentFsManifestEntry": {
+      "AgentHarborFsManifestEntry": {
         "type": "object",
-        "description": "One inode entry in an AgentFS sync manifest.",
+        "description": "One inode entry in an AgentHarborFS sync manifest.",
         "required": [
           "path",
           "kind",
@@ -585,7 +585,7 @@
             "description": "BLAKE3 content hash for files/symlinks; directory-data hash for directories."
           },
           "kind": {
-            "$ref": "#/components/schemas/AgentFsManifestEntryKind",
+            "$ref": "#/components/schemas/AgentHarborFsManifestEntryKind",
             "description": "File, directory, or symlink."
           },
           "mode": {
@@ -622,18 +622,18 @@
           }
         }
       },
-      "AgentFsManifestEntryKind": {
+      "AgentHarborFsManifestEntryKind": {
         "type": "string",
-        "description": "Filesystem object kind returned by AgentFS sync manifests.",
+        "description": "Filesystem object kind returned by AgentHarborFS sync manifests.",
         "enum": [
           "file",
           "directory",
           "symlink"
         ]
       },
-      "AgentFsManifestQuery": {
+      "AgentHarborFsManifestQuery": {
         "type": "object",
-        "description": "Query parameters for AgentFS manifest endpoints.",
+        "description": "Query parameters for AgentHarborFS manifest endpoints.",
         "properties": {
           "cursor": {
             "type": [
@@ -666,9 +666,9 @@
           }
         }
       },
-      "AgentFsManifestResponse": {
+      "AgentHarborFsManifestResponse": {
         "type": "object",
-        "description": "Response for AgentFS branch/snapshot manifest endpoints.",
+        "description": "Response for AgentHarborFS branch/snapshot manifest endpoints.",
         "required": [
           "version",
           "sourceKind",
@@ -686,7 +686,7 @@
           "entries": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/AgentFsManifestEntry"
+              "$ref": "#/components/schemas/AgentHarborFsManifestEntry"
             },
             "description": "Entries in this page."
           },
@@ -726,7 +726,7 @@
           }
         }
       },
-      "AgentFsMaterializationStatus": {
+      "AgentHarborFsMaterializationStatus": {
         "type": "object",
         "description": "Current branch materialization state.",
         "required": [
@@ -760,9 +760,9 @@
           }
         }
       },
-      "AgentFsPrefetchRequest": {
+      "AgentHarborFsPrefetchRequest": {
         "type": "object",
-        "description": "Request for `POST /api/v1/agentfs/branches/{id}/prefetch`.",
+        "description": "Request for `POST /api/v1/agentharborfs/branches/{id}/prefetch`.",
         "properties": {
           "globs": {
             "type": [
@@ -791,9 +791,9 @@
           }
         }
       },
-      "AgentFsPrefetchResponse": {
+      "AgentHarborFsPrefetchResponse": {
         "type": "object",
-        "description": "Response for `POST /api/v1/agentfs/branches/{id}/prefetch`.",
+        "description": "Response for `POST /api/v1/agentharborfs/branches/{id}/prefetch`.",
         "required": [
           "branchId",
           "requestedBlobs",
@@ -824,7 +824,7 @@
           }
         }
       },
-      "AgentFsVerifiedBlobEvidence": {
+      "AgentHarborFsVerifiedBlobEvidence": {
         "type": "object",
         "description": "Per-blob verification evidence for imported content.",
         "required": [
@@ -1832,7 +1832,7 @@
           }
         }
       },
-      "CreateAgentFsBranchRequest": {
+      "CreateAgentHarborFsBranchRequest": {
         "type": "object",
         "description": "Request body for `POST /api/v1/branches`.",
         "required": [
@@ -1859,9 +1859,9 @@
           }
         }
       },
-      "CreateAgentFsImportRequest": {
+      "CreateAgentHarborFsImportRequest": {
         "type": "object",
-        "description": "Request for `POST /api/v1/agentfs/imports`.",
+        "description": "Request for `POST /api/v1/agentharborfs/imports`.",
         "required": [
           "url"
         ],
@@ -1872,7 +1872,7 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/AgentFsImportMaterializationMode",
+                "$ref": "#/components/schemas/AgentHarborFsImportMaterializationMode",
                 "description": "Optional materialization mode. Omitted requests preserve the original\nlazy manifest/blob-fetch behavior."
               }
             ]
@@ -1888,9 +1888,9 @@
           }
         }
       },
-      "CreateAgentFsImportResponse": {
+      "CreateAgentHarborFsImportResponse": {
         "type": "object",
-        "description": "Response for `POST /api/v1/agentfs/imports`.",
+        "description": "Response for `POST /api/v1/agentharborfs/imports`.",
         "required": [
           "importId",
           "branchId",
@@ -2540,7 +2540,7 @@
               },
               {
                 "$ref": "#/components/schemas/SandboxConfig",
-                "description": "Sandbox configuration for the task execution.\n\nControls the security sandbox environment in which the agent executes.\nThis includes network access, filesystem isolation, container/VM support,\nresource limits (PIDs, memory, CPU), and path restrictions.\n\nWhen provided with omitted fields, the daemon resolves production defaults\nat task creation time against executor host capacity:\n- Network: disabled (loopback only)\n- Mode: dynamic (interactive path approval)\n- Debugging: enabled for sandbox processes\n- Containers/VMs: enabled\n- Resource limits: pids=1024, memory-max=80% of host physical memory,\n  memory-high=50% of memory-max, cpu=80% of one core\n\n# Filesystem path classes\n\n`rw-paths`, `overlay-paths`, and `blacklist-paths` correspond\n1:1 to the CLI flags `--mount-rw`, `--overlay`, and\n`--blacklist` documented in\n[`CLI.md`](specs/Public/CLI.md#filesystem-path-classes).  They\ncompile into a per-session AgentFS `PathPolicyConfig` (per\n`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2)\nclassifying every filesystem access as one of:\n\n| Field            | Class                  | Read | Write | Persists past teardown |\n| ---------------- | ---------------------- | ---- | ----- | ---------------------- |\n| `rw-paths`       | Persistent carve-out   | yes  | yes   | **yes**                |\n| `overlay-paths`  | Overlay-backed cache   | yes  | yes (session-local) | no                     |\n| `blacklist-paths`| Blacklisted            | no   | no    | n/a                    |\n\nThe workspace itself is always full-overlay CoW.  Paths not in\nany class fall under the platform's default-outside policy\n(typically `read-only`).\n\nExample:\n```json\n{\n  \"sandbox\": {\n    \"allow-network\": true,\n    \"mode\": \"static\",\n    \"containers\": true,\n    \"rw-paths\": [\"/var/agent-harbor/persistent-build-out\"],\n    \"overlay-paths\": [\"~/.cargo\", \"~/.npm\"],\n    \"blacklist-paths\": [\"~/.ssh\", \"~/.gnupg\", \"~/Documents/secrets\"],\n    \"limits\": {\n      \"pids-max\": 2048,\n      \"memory-max\": \"4G\"\n    }\n  }\n}\n```"
+                "description": "Sandbox configuration for the task execution.\n\nControls the security sandbox environment in which the agent executes.\nThis includes network access, filesystem isolation, container/VM support,\nresource limits (PIDs, memory, CPU), and path restrictions.\n\nWhen provided with omitted fields, the daemon resolves production defaults\nat task creation time against executor host capacity:\n- Network: disabled (loopback only)\n- Mode: dynamic (interactive path approval)\n- Debugging: enabled for sandbox processes\n- Containers/VMs: enabled\n- Resource limits: pids=1024, memory-max=80% of host physical memory,\n  memory-high=50% of memory-max, cpu=80% of one core\n\n# Filesystem path classes\n\n`rw-paths`, `overlay-paths`, and `blacklist-paths` correspond\n1:1 to the CLI flags `--mount-rw`, `--overlay`, and\n`--blacklist` documented in\n[`CLI.md`](specs/Public/CLI.md#filesystem-path-classes).  They\ncompile into a per-session AgentHarborFS `PathPolicyConfig` (per\n`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2)\nclassifying every filesystem access as one of:\n\n| Field            | Class                  | Read | Write | Persists past teardown |\n| ---------------- | ---------------------- | ---- | ----- | ---------------------- |\n| `rw-paths`       | Persistent carve-out   | yes  | yes   | **yes**                |\n| `overlay-paths`  | Overlay-backed cache   | yes  | yes (session-local) | no                     |\n| `blacklist-paths`| Blacklisted            | no   | no    | n/a                    |\n\nThe workspace itself is always full-overlay CoW.  Paths not in\nany class fall under the platform's default-outside policy\n(typically `read-only`).\n\nExample:\n```json\n{\n  \"sandbox\": {\n    \"allow-network\": true,\n    \"mode\": \"static\",\n    \"containers\": true,\n    \"rw-paths\": [\"/var/agent-harbor/persistent-build-out\"],\n    \"overlay-paths\": [\"~/.cargo\", \"~/.npm\"],\n    \"blacklist-paths\": [\"~/.ssh\", \"~/.gnupg\", \"~/Documents/secrets\"],\n    \"limits\": {\n      \"pids-max\": 2048,\n      \"memory-max\": \"4G\"\n    }\n  }\n}\n```"
               }
             ]
           },
@@ -2699,7 +2699,7 @@
           }
         }
       },
-      "DeleteAgentFsBranchResponse": {
+      "DeleteAgentHarborFsBranchResponse": {
         "type": "object",
         "description": "Response for `DELETE /api/v1/branches/{id}`.",
         "required": [
@@ -2715,9 +2715,9 @@
           }
         }
       },
-      "DeleteAgentFsImportResponse": {
+      "DeleteAgentHarborFsImportResponse": {
         "type": "object",
-        "description": "Response for `DELETE /api/v1/agentfs/imports/{id}`.",
+        "description": "Response for `DELETE /api/v1/agentharborfs/imports/{id}`.",
         "required": [
           "importId",
           "branchId",
@@ -4882,7 +4882,7 @@
           }
         }
       },
-      "ListAgentFsBranchesQuery": {
+      "ListAgentHarborFsBranchesQuery": {
         "type": "object",
         "description": "Query parameters for `GET /api/v1/branches`.",
         "properties": {
@@ -4902,7 +4902,7 @@
           }
         }
       },
-      "ListAgentFsBranchesResponse": {
+      "ListAgentHarborFsBranchesResponse": {
         "type": "object",
         "description": "Response for `GET /api/v1/branches`.",
         "required": [
@@ -4912,7 +4912,7 @@
           "branches": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/AgentFsBranchInfo"
+              "$ref": "#/components/schemas/AgentHarborFsBranchInfo"
             }
           }
         }
@@ -6742,7 +6742,7 @@
               "string",
               "null"
             ],
-            "description": "Session-Sharing M16: the AgentFS filesystem-snapshot id this terminal\nmoment is correlated with, when the recorder captured an AgentFS snapshot\nat this PTY byte anchor (in-VM path). A follower seeking this moment can\nbrowse the tree or diff at that moment via the `/sessions/{id}/snapshots`\nand `/diff` endpoints against this id. It is `None` for moments without\nan FS correlation (e.g. host/leader terminal-only snapshots); the\nfollower then resolves the nearest by timestamp/anchor. Backward\ncompatible: older recordings and older servers simply omit it."
+            "description": "Session-Sharing M16: the AgentHarborFS filesystem-snapshot id this terminal\nmoment is correlated with, when the recorder captured an AgentHarborFS snapshot\nat this PTY byte anchor (in-VM path). A follower seeking this moment can\nbrowse the tree or diff at that moment via the `/sessions/{id}/snapshots`\nand `/diff` endpoints against this id. It is `None` for moments without\nan FS correlation (e.g. host/leader terminal-only snapshots); the\nfollower then resolves the nearest by timestamp/anchor. Backward\ncompatible: older recordings and older servers simply omit it."
           },
           "id": {
             "type": "string",
@@ -7856,12 +7856,12 @@
           "agent": {
             "$ref": "#/components/schemas/AgentChoice"
           },
-          "agentfsBranchId": {
+          "agentharborfsBranchId": {
             "type": [
               "string",
               "null"
             ],
-            "description": "AgentFS branch backing this session's writable fork workspace."
+            "description": "AgentHarborFS branch backing this session's writable fork workspace."
           },
           "baseSnapshot": {
             "oneOf": [
@@ -7900,7 +7900,7 @@
               },
               {
                 "$ref": "#/components/schemas/SessionForkPoint",
-                "description": "Durable fork point metadata for sessions created by branching from a\npersisted timeline moment or AgentFS snapshot."
+                "description": "Durable fork point metadata for sessions created by branching from a\npersisted timeline moment or AgentHarborFS snapshot."
               }
             ]
           },
@@ -7911,7 +7911,7 @@
               },
               {
                 "$ref": "#/components/schemas/SnapshotReference",
-                "description": "Current head snapshot for the backing AgentFS branch when known."
+                "description": "Current head snapshot for the backing AgentHarborFS branch when known."
               }
             ]
           },
@@ -8310,7 +8310,7 @@
               "string",
               "null"
             ],
-            "description": "Persisted AgentFS snapshot ID or `ah1s:` content identifier to fork from."
+            "description": "Persisted AgentHarborFS snapshot ID or `ah1s:` content identifier to fork from."
           },
           "tier": {
             "type": [
@@ -8341,7 +8341,7 @@
           },
           "branchId": {
             "type": "string",
-            "description": "AgentFS branch backing the child session."
+            "description": "AgentHarborFS branch backing the child session."
           },
           "headSnapshot": {
             "$ref": "#/components/schemas/SnapshotReference",
@@ -8385,7 +8385,7 @@
           },
           "snapshotId": {
             "type": "string",
-            "description": "Persisted AgentFS snapshot used as the fork source."
+            "description": "Persisted AgentHarborFS snapshot used as the fork source."
           },
           "status": {
             "$ref": "#/components/schemas/SessionStatus",
@@ -10193,7 +10193,7 @@
               "string",
               "null"
             ],
-            "description": "AgentFS branch created for the child session's writable workspace."
+            "description": "AgentHarborFS branch created for the child session's writable workspace."
           },
           "momentId": {
             "type": [
@@ -10208,7 +10208,7 @@
           },
           "snapshot": {
             "$ref": "#/components/schemas/SnapshotReference",
-            "description": "Persisted AgentFS snapshot that defines the fork point."
+            "description": "Persisted AgentHarborFS snapshot that defines the fork point."
           }
         }
       },
@@ -10256,7 +10256,7 @@
           },
           "id": {
             "type": "string",
-            "description": "Stable external snapshot ID. This is the AgentFS snapshot ID."
+            "description": "Stable external snapshot ID. This is the AgentHarborFS snapshot ID."
           },
           "kind": {
             "type": [
@@ -10295,7 +10295,7 @@
           },
           "provider": {
             "type": "string",
-            "description": "Snapshot provider that owns this snapshot's storage: one of\n`zfs`, `btrfs`, `agentfs`, `agentfs-interpose`, `git`, or the\nsession's configured provider string."
+            "description": "Snapshot provider that owns this snapshot's storage: one of\n`zfs`, `btrfs`, `agentharborfs`, `agentharborfs-interpose`, `git`, or the\nsession's configured provider string."
           },
           "reclaimableBytes": {
             "type": [
@@ -10303,7 +10303,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Bytes actually freed if this snapshot is reclaimed. Present only\nwhen the provider can attribute exclusive/CoW-shared bytes (ZFS,\nbtrfs-with-quotas); `null` for nominal-only or not-reportable\nproviders (git, AgentFS interpose).",
+            "description": "Bytes actually freed if this snapshot is reclaimed. Present only\nwhen the provider can attribute exclusive/CoW-shared bytes (ZFS,\nbtrfs-with-quotas); `null` for nominal-only or not-reportable\nproviders (git, AgentHarborFS interpose).",
             "minimum": 0
           },
           "reportability": {
@@ -10349,7 +10349,7 @@
           },
           "id": {
             "type": "string",
-            "description": "Local AgentFS snapshot ID."
+            "description": "Local AgentHarborFS snapshot ID."
           },
           "mount": {
             "type": [
@@ -10757,7 +10757,7 @@
               "string",
               "null"
             ],
-            "description": "Associated AgentFS snapshot ID, if any."
+            "description": "Associated AgentHarborFS snapshot ID, if any."
           },
           "id": {
             "type": "string",
@@ -12037,7 +12037,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "Snapshot provider used (e.g., \"agentfs\", \"zfs\", \"btrfs\", \"git\")"
+            "description": "Snapshot provider used (e.g., \"agentharborfs\", \"zfs\", \"btrfs\", \"git\")"
           },
           "status": {
             "$ref": "#/components/schemas/WorkspaceStatus",
@@ -12374,7 +12374,7 @@
       },
       "SnapshotMetadata": {
         "type": "object",
-        "description": "Metadata for a task-management AgentFS snapshot.",
+        "description": "Metadata for a task-management AgentHarborFS snapshot.",
         "required": [
           "id",
           "contentId",
@@ -12407,7 +12407,7 @@
           },
           "id": {
             "type": "string",
-            "description": "Local AgentFS snapshot ID."
+            "description": "Local AgentHarborFS snapshot ID."
           },
           "name": {
             "type": [
@@ -12454,7 +12454,7 @@
           },
           "id": {
             "type": "string",
-            "description": "Local AgentFS snapshot ID."
+            "description": "Local AgentHarborFS snapshot ID."
           },
           "kind": {
             "type": "string",
@@ -13298,12 +13298,12 @@
             ],
             "description": "Agent software used for this task session, when known."
           },
-          "agentfsBranchId": {
+          "agentharborfsBranchId": {
             "type": [
               "string",
               "null"
             ],
-            "description": "AgentFS branch backing this session's writable fork workspace."
+            "description": "AgentHarborFS branch backing this session's writable fork workspace."
           },
           "baseSnapshot": {
             "oneOf": [
@@ -13337,7 +13337,7 @@
               },
               {
                 "$ref": "#/components/schemas/SessionForkPoint",
-                "description": "Durable fork point metadata for sessions created by branching from a\npersisted timeline moment or AgentFS snapshot."
+                "description": "Durable fork point metadata for sessions created by branching from a\npersisted timeline moment or AgentHarborFS snapshot."
               }
             ]
           },
@@ -13348,7 +13348,7 @@
               },
               {
                 "$ref": "#/components/schemas/SnapshotReference",
-                "description": "Current head snapshot for the backing AgentFS branch when known."
+                "description": "Current head snapshot for the backing AgentHarborFS branch when known."
               }
             ]
           },

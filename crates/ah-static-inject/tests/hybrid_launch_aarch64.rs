@@ -90,7 +90,7 @@ fn resolve_sh() -> String {
     "/bin/sh".to_string()
 }
 
-/// Build the aarch64 hybrid shim `.so` (installer + AgentFS FsRequest client +
+/// Build the aarch64 hybrid shim `.so` (installer + AgentHarborFS FsRequest client +
 /// vendored A64 bodypatch + seccomp backstop + freestanding libc shims),
 /// `-nostdlib` → zero DT_NEEDED. The SAME recipe `build.rs` uses for
 /// `AH_HYBRID_SHIM_SO`; we build it here and point `AH_HYBRID_SHIM_SO` at it so
@@ -112,7 +112,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&so)
         .arg(csrc.join("h1_installer_aarch64.c"))
-        .arg(csrc.join("agentfs_fs_client_aarch64.c"))
+        .arg(csrc.join("agentharborfs_fs_client_aarch64.c"))
         .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
         .arg(csrc.join("h3_backstop_aarch64.c"))
         .arg(csrc.join("h1_freestanding.c"))
@@ -134,7 +134,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Assert the shim is zero-DT_NEEDED / zero-undefined-dynsym even with the
-/// seccomp backstop + AgentFS client folded in.
+/// seccomp backstop + AgentHarborFS client folded in.
 fn assert_shim_self_contained(so: &Path) {
     if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
         let t = String::from_utf8_lossy(&out.stdout);

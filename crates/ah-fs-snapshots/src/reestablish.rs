@@ -609,7 +609,7 @@ mod tests {
         }
         fn disc(branch: &str) -> DiscoveredResource {
             DiscoveredResource {
-                kind: ResourceProviderKind::AgentfsFskit,
+                kind: ResourceProviderKind::AgentHarborFsFskit,
                 resource_kind: "attachment".to_string(),
                 identity: format!("disk-{branch}"),
                 owning_branch_id: Some(branch.to_string()),
@@ -625,14 +625,14 @@ mod tests {
     #[async_trait::async_trait]
     impl ResourceProvider for FakeReestablishProvider {
         fn kind(&self) -> ResourceProviderKind {
-            ResourceProviderKind::AgentfsFskit
+            ResourceProviderKind::AgentHarborFsFskit
         }
         fn plan(&self, branch_id: &str) -> ResourcePlan {
             ResourcePlan {
                 branch_id: branch_id.to_string(),
-                kind: ResourceProviderKind::AgentfsFskit,
+                kind: ResourceProviderKind::AgentHarborFsFskit,
                 resource_kind: "attachment".to_string(),
-                planned_name: format!("/data/agentfs-fskit-{branch_id}/backing.img"),
+                planned_name: format!("/data/agentharborfs-fskit-{branch_id}/backing.img"),
                 idempotency_token: format!("fskit:{branch_id}"),
             }
         }
@@ -642,7 +642,7 @@ mod tests {
             owner: &OwnerTags,
         ) -> ProviderResult<ResourceHandle> {
             Ok(ResourceHandle {
-                kind: ResourceProviderKind::AgentfsFskit,
+                kind: ResourceProviderKind::AgentHarborFsFskit,
                 resource_kind: "attachment".to_string(),
                 identity: format!("disk-{}", plan.branch_id),
                 token: plan.idempotency_token.clone(),
@@ -706,9 +706,9 @@ mod tests {
         store.ensure_branch(branch).await.expect("ensure branch");
         let plan = ResourceIntentPlan {
             branch_id: branch.to_string(),
-            provider: LedgerProvider::AgentfsFskit,
+            provider: LedgerProvider::AgentHarborFsFskit,
             resource_kind: "attachment".to_string(),
-            planned_name: format!("/data/agentfs-fskit-{branch}/backing.img"),
+            planned_name: format!("/data/agentharborfs-fskit-{branch}/backing.img"),
             idempotency_token: format!("fskit:{branch}"),
         };
         let identity = format!("disk-{branch}");

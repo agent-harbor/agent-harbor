@@ -39,7 +39,7 @@ interface SnapshotReference {
   contentId: string;
 }
 
-interface AgentFsPreviewState {
+interface AgentHarborFsPreviewState {
   active?: {
     uri: string;
     branchId: string;
@@ -56,7 +56,7 @@ interface AgentFsPreviewState {
   lastError?: string;
 }
 
-interface AgentFsBranchFileDocument {
+interface AgentHarborFsBranchFileDocument {
   text: string;
   status: number;
   branchId?: string;
@@ -69,7 +69,7 @@ interface WorkbenchUiState {
   tabAriaLabels: string[];
   editorText: string;
   codeLensText: string;
-  agentFsAriaLabels: string[];
+  agentHarborFsAriaLabels: string[];
 }
 
 async function postJson<T>(pathname: string, body: unknown): Promise<T> {
@@ -118,7 +118,7 @@ function encodeBranchFilePath(filePath: string): string {
 async function readBranchFile(
   branchId: string,
   filePath: string,
-): Promise<AgentFsBranchFileDocument> {
+): Promise<AgentHarborFsBranchFileDocument> {
   const response = await fetch(
     `${daemonBaseUrl()}/api/v1/branches/${encodeURIComponent(branchId)}/files/${encodeBranchFilePath(
       filePath,
@@ -140,11 +140,11 @@ async function readBranchFile(
   };
 }
 
-async function agentFsState(): Promise<AgentFsPreviewState> {
+async function agentHarborFsState(): Promise<AgentHarborFsPreviewState> {
   return browser.executeWorkbench(async vscode => {
     return (await vscode.commands.executeCommand(
-      'agentHarbor.test.agentfs.state',
-    )) as AgentFsPreviewState;
+      'agentHarbor.test.agentharborfs.state',
+    )) as AgentHarborFsPreviewState;
   });
 }
 
@@ -188,16 +188,16 @@ async function workbenchUiState(): Promise<WorkbenchUiState> {
         const value = compact(element.textContent);
         return (
           className.toLowerCase().includes('codelens') ||
-          (value.includes('AgentFS preview') && value.length < 500)
+          (value.includes('AgentHarborFS preview') && value.length < 500)
         );
       })
       .map(element => compact(element.textContent))
       .filter(Boolean)
       .join('\n');
-    const agentFsAriaLabels = attr('[aria-label]', 'aria-label').filter(
+    const agentHarborFsAriaLabels = attr('[aria-label]', 'aria-label').filter(
       label =>
-        label.includes('agentfs://') ||
-        label.includes('AgentFS preview') ||
+        label.includes('agentharborfs://') ||
+        label.includes('AgentHarborFS preview') ||
         label.includes('read-only'),
     );
 
@@ -206,7 +206,7 @@ async function workbenchUiState(): Promise<WorkbenchUiState> {
       tabAriaLabels: attr('.tabs-container .tab, [role="tab"]', 'aria-label'),
       editorText: text('.monaco-editor .view-line').join('\n').slice(0, 5000),
       codeLensText,
-      agentFsAriaLabels,
+      agentHarborFsAriaLabels,
     };
   });
 }
@@ -246,7 +246,7 @@ async function editorUriState(): Promise<EditorUriState> {
   });
 }
 
-async function readAgentFsDirectoryEntries(
+async function readAgentHarborFsDirectoryEntries(
   uri: string,
 ): Promise<Array<{ name: string; type: 'directory' | 'file' | 'unknown' }>> {
   return browser.executeWorkbench(async (vscode, uriString) => {
@@ -263,14 +263,14 @@ async function readAgentFsDirectoryEntries(
   }, uri);
 }
 
-async function readAgentFsDocument(uri: string): Promise<string> {
+async function readAgentHarborFsDocument(uri: string): Promise<string> {
   return browser.executeWorkbench(async (vscode, uriString) => {
     const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(uriString));
     return document.getText();
   }, uri);
 }
 
-async function assertAgentFsWriteRejected(uri: string): Promise<string> {
+async function assertAgentHarborFsWriteRejected(uri: string): Promise<string> {
   return browser.executeWorkbench(async (vscode, uriString) => {
     return Promise.race([
       (async () => {
@@ -292,7 +292,7 @@ function sha256(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
 
-describe('Agent Harbor cross-task agentfs preview', () => {
+describe('Agent Harbor cross-task agentharborfs preview', () => {
   let focusedTask: PostedScenarioTask | undefined;
   let sourceTask: PostedScenarioTask | undefined;
 
@@ -358,21 +358,23 @@ describe('Agent Harbor cross-task agentfs preview', () => {
     await waitForTaskActivity(focusedTask.taskId, 25_000);
     await waitForTaskActivity(sourceTask.taskId, 25_000);
 
-    const cardPreviewUri = `agentfs://${crossTaskScenario.previewBranchName}/${crossTaskScenario.previewPath}`;
-    const normalizedPreviewUri = `agentfs://${branch.id}/${crossTaskScenario.previewPath}`;
+    const cardPreviewUri = `agentharborfs://${crossTaskScenario.previewBranchName}/${crossTaskScenario.previewPath}`;
+    const normalizedPreviewUri = `agentharborfs://${branch.id}/${crossTaskScenario.previewPath}`;
     const before = await waitFor(
       async () => {
         const state = await sidebar.state();
-        const previewCard = state.timelineCards.find(card => card.agentFsUri === cardPreviewUri);
+        const previewCard = state.timelineCards.find(
+          card => card.agentHarborFsUri === cardPreviewUri,
+        );
         return state.selectedTaskId === crossTaskScenario.focusedTaskId && previewCard
           ? { state, previewCard }
           : undefined;
       },
       20_000,
-      'focused sidebar timeline to include source task agentfs preview card',
+      'focused sidebar timeline to include source task agentharborfs preview card',
     );
 
-    await sidebar.clickTimelineCardByAgentFsUri(cardPreviewUri);
+    await sidebar.clickTimelineCardByAgentHarborFsUri(cardPreviewUri);
     let previewOpenDiagnostic = '';
     const opened = await waitFor(
       async () => {
@@ -382,24 +384,24 @@ describe('Agent Harbor cross-task agentfs preview', () => {
           sidebar.state(),
           workbenchUiState(),
         ]);
-        const agentFsPreviewState = await agentFsState();
+        const agentHarborFsPreviewState = await agentHarborFsState();
         previewOpenDiagnostic = JSON.stringify({
           activeEditorUri: uri,
           editorState,
           uiState,
-          agentFsPreviewState,
+          agentHarborFsPreviewState,
           sidebarError: sidebarState.error,
-          lastAgentFsPreviewUri: sidebarState.lastAgentFsPreviewUri,
-          lastAgentFsPreviewStatus: sidebarState.lastAgentFsPreviewStatus,
-          lastAgentFsPreviewError: sidebarState.lastAgentFsPreviewError,
+          lastAgentHarborFsPreviewUri: sidebarState.lastAgentHarborFsPreviewUri,
+          lastAgentHarborFsPreviewStatus: sidebarState.lastAgentHarborFsPreviewStatus,
+          lastAgentHarborFsPreviewError: sidebarState.lastAgentHarborFsPreviewError,
         });
         if (
           uri === normalizedPreviewUri ||
           editorState.visibleTextEditorUris.includes(normalizedPreviewUri) ||
           editorState.tabUris.includes(normalizedPreviewUri) ||
-          (sidebarState.lastAgentFsPreviewStatus === 'opened' &&
+          (sidebarState.lastAgentHarborFsPreviewStatus === 'opened' &&
             uiState.tabLabels.includes(crossTaskScenario.previewPath) &&
-            [uiState.codeLensText, ...uiState.agentFsAriaLabels]
+            [uiState.codeLensText, ...uiState.agentHarborFsAriaLabels]
               .join('\n')
               .includes(`${branch.id}/${crossTaskScenario.previewPath}`))
         ) {
@@ -408,37 +410,39 @@ describe('Agent Harbor cross-task agentfs preview', () => {
         throw new Error(previewOpenDiagnostic);
       },
       10_000,
-      'agentfs preview editor to open',
+      'agentharborfs preview editor to open',
     );
 
-    const previewText = await readAgentFsDocument(opened);
+    const previewText = await readAgentHarborFsDocument(opened);
     const daemonFile = await readBranchFile(branch.id, crossTaskScenario.previewPath);
-    const branchRootEntries = await readAgentFsDirectoryEntries(`agentfs://${branch.id}/`);
-    const agentFsRootEntries = await readAgentFsDirectoryEntries('agentfs:/');
-    const writeError = await assertAgentFsWriteRejected(opened);
+    const branchRootEntries = await readAgentHarborFsDirectoryEntries(
+      `agentharborfs://${branch.id}/`,
+    );
+    const agentHarborFsRootEntries = await readAgentHarborFsDirectoryEntries('agentharborfs:/');
+    const writeError = await assertAgentHarborFsWriteRejected(opened);
     const codeLensState = await waitFor(
       async () => {
         const state = await workbenchUiState();
-        const renderedWarning = [state.codeLensText, ...state.agentFsAriaLabels].join('\n');
+        const renderedWarning = [state.codeLensText, ...state.agentHarborFsAriaLabels].join('\n');
         return renderedWarning.includes('read-only') && renderedWarning.includes(branch.id)
           ? state
           : undefined;
       },
       10_000,
-      'agentfs preview CodeLens warning rendered in the active editor UI',
+      'agentharborfs preview CodeLens warning rendered in the active editor UI',
     );
-    const previewState = await agentFsState();
+    const previewState = await agentHarborFsState();
     const after = await sidebar.state();
 
     expect(before.state.selectedTaskId).toBe(crossTaskScenario.focusedTaskId);
     expect(before.previewCard.sessionId.length).toBeGreaterThan(0);
     expect(opened).toBe(normalizedPreviewUri);
-    expect([codeLensState.codeLensText, ...codeLensState.agentFsAriaLabels].join('\n')).toContain(
-      'read-only',
-    );
-    expect([codeLensState.codeLensText, ...codeLensState.agentFsAriaLabels].join('\n')).toContain(
-      branch.id,
-    );
+    expect(
+      [codeLensState.codeLensText, ...codeLensState.agentHarborFsAriaLabels].join('\n'),
+    ).toContain('read-only');
+    expect(
+      [codeLensState.codeLensText, ...codeLensState.agentHarborFsAriaLabels].join('\n'),
+    ).toContain(branch.id);
     expect(writeError.toLowerCase()).toMatch(/permission|read-only/);
     expect(after.selectedTaskId).toBe(crossTaskScenario.focusedTaskId);
     expect(previewText).toBe(daemonFile.text);
@@ -450,7 +454,7 @@ describe('Agent Harbor cross-task agentfs preview', () => {
       name: crossTaskScenario.previewPath,
       type: 'file',
     });
-    expect(agentFsRootEntries).toContainEqual({ name: branch.id, type: 'directory' });
+    expect(agentHarborFsRootEntries).toContainEqual({ name: branch.id, type: 'directory' });
 
     await writeEvidence('m22_vscode_cross_task_preview', {
       focusedTask: {
@@ -472,7 +476,7 @@ describe('Agent Harbor cross-task agentfs preview', () => {
       previewState,
       codeLensState,
       branchRootEntries,
-      agentFsRootEntries,
+      agentHarborFsRootEntries,
       daemonFile,
       previewHash: sha256(previewText),
       writeError,

@@ -112,10 +112,10 @@ pub async fn run_self_test() -> SelfTestReport {
 
     info!("Starting Agent Harbor self-test");
 
-    // 1. Test core binaries (ah, ah-fs-snapshots-daemon, agentfs-fuse)
+    // 1. Test core binaries (ah, ah-fs-snapshots-daemon, agentharborfs-fuse)
     tests.push(test_binary_execution("ah", &["--version"]).await);
     tests.push(test_binary_execution("ah-fs-snapshots-daemon", &["--help"]).await);
-    tests.push(test_binary_execution("agentfs-fuse", &["--help"]).await);
+    tests.push(test_binary_execution("agentharborfs-fuse", &["--help"]).await);
 
     // 2. Test AI coding agents (codex, codex-acp, claude-code-acp)
     tests.push(test_binary_execution("codex", &["--version"]).await);

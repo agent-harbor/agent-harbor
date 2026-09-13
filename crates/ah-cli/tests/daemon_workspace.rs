@@ -314,7 +314,7 @@ fn init_git_repo(path: &std::path::Path) {
 /// N4f: two parallel `prepare_workspace` calls against the same repo
 /// produce two distinct local workspace paths. We use `WorkingCopyMode::Worktree`
 /// with `--fs-snapshots=git` so the test doesn't depend on host-level
-/// snapshot capabilities (ZFS, btrfs, AgentFS) — git worktree is
+/// snapshot capabilities (ZFS, btrfs, AgentHarborFS) — git worktree is
 /// available everywhere git is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]

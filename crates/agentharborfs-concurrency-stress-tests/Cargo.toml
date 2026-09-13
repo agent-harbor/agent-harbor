@@ -1,0 +1,33 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentharborfs-concurrency-stress-tests"
+description = "Concurrency and stress test suite for AgentHarborFS daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+agentharborfs = { workspace = true }
+agentharborfs-client = { workspace = true }
+agentharborfs-core = { workspace = true }
+ah-fs-snapshots = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
+ah-test-paths = { workspace = true }
+anyhow = { workspace = true }
+proptest = "1.5"
+rand = { version = "0.8", features = ["std", "small_rng"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+ci-skip-tracker = { workspace = true }
+serial_test = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+ah-fs-snapshots-daemon = { workspace = true }

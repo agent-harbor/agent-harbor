@@ -17,7 +17,7 @@ use fs_snapshots_test_harness::{btrfs_available, btrfs_is_root};
 use fs_snapshots_test_harness::{zfs_available, zfs_is_root};
 
 #[cfg(target_os = "macos")]
-fn configure_agentfs_env(
+fn configure_agentharborfs_env(
     command: &mut StdCommand,
     driver_path: &std::path::Path,
 ) -> tempfile::TempDir {
@@ -26,22 +26,22 @@ fn configure_agentfs_env(
 
     // Query the daemon for the interpose socket path BEFORE spawning the subprocess.
     // This is critical: the interpose shim (loaded via DYLD_INSERT_LIBRARIES) needs
-    // AGENTFS_INTERPOSE_SOCKET to be set at process startup. If it's not set, the shim
+    // AGENTHARBORFS_INTERPOSE_SOCKET to be set at process startup. If it's not set, the shim
     // falls back to native syscalls (violating the "no fallback" invariant in the spec).
     let client = DaemonClient::new();
-    if let Ok(status) = client.status_agentfs_interpose() {
+    if let Ok(status) = client.status_agentharborfs_interpose() {
         let socket_path = String::from_utf8_lossy(&status.socket_path);
         if !socket_path.is_empty() {
             info!(
                 socket = %socket_path,
-                "Setting AGENTFS_INTERPOSE_SOCKET for subprocess from daemon status"
+                "Setting AGENTHARBORFS_INTERPOSE_SOCKET for subprocess from daemon status"
             );
-            command.env("AGENTFS_INTERPOSE_SOCKET", socket_path.as_ref());
+            command.env("AGENTHARBORFS_INTERPOSE_SOCKET", socket_path.as_ref());
         }
         // Also set the runtime dir if available
         let runtime_dir = String::from_utf8_lossy(&status.runtime_dir);
         if !runtime_dir.is_empty() {
-            command.env("AGENTFS_INTERPOSE_RUNTIME_DIR", runtime_dir.as_ref());
+            command.env("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", runtime_dir.as_ref());
         }
         // Pass the repo root so the driver can create temp directories inside the workspace.
         // This is required because under interpose mode, ALL filesystem operations are
@@ -50,9 +50,9 @@ fn configure_agentfs_env(
         if !repo_root.is_empty() {
             info!(
                 repo_root = %repo_root,
-                "Setting AGENTFS_INTERPOSE_REPO_ROOT for subprocess from daemon status"
+                "Setting AGENTHARBORFS_INTERPOSE_REPO_ROOT for subprocess from daemon status"
             );
-            command.env("AGENTFS_INTERPOSE_REPO_ROOT", repo_root.as_ref());
+            command.env("AGENTHARBORFS_INTERPOSE_REPO_ROOT", repo_root.as_ref());
         }
     } else {
         warn!(
@@ -61,13 +61,13 @@ fn configure_agentfs_env(
     }
 
     command.env(
-        "AGENTFS_INTERPOSE_EXE",
+        "AGENTHARBORFS_INTERPOSE_EXE",
         driver_path.canonicalize().unwrap_or_else(|_| driver_path.to_path_buf()),
     );
-    command.env("AGENTFS_INTERPOSE_PRELOADED", "1");
+    command.env("AGENTHARBORFS_INTERPOSE_PRELOADED", "1");
     // Return a temp dir for compatibility, but it's not used for socket setup anymore
     tempfile::Builder::new()
-        .prefix("agentfs-driver-")
+        .prefix("agentharborfs-driver-")
         .tempdir()
         .expect("failed to create temporary directory")
 }
@@ -324,28 +324,28 @@ fn test_btrfs_provider_matrix() {
     );
 }
 
-/// Tests AgentFS provider matrix via harness driver on macOS.
+/// Tests AgentHarborFS provider matrix via harness driver on macOS.
 #[cfg(target_os = "macos")]
-#[serial_test::file_serial(agentfs)]
+#[serial_test::file_serial(agentharborfs)]
 #[test]
-fn test_agentfs_provider_matrix() {
+fn test_agentharborfs_provider_matrix() {
     // Check if daemon socket exists before running test
     use ah_fs_snapshots_daemon::client::DaemonClient;
     let client = DaemonClient::new();
     if !client.socket_exists() {
         tracing::info!(
-            "Skipping AgentFS provider matrix test: daemon socket not available. Start daemon with: just start-ah-fs-snapshots-daemon"
+            "Skipping AgentHarborFS provider matrix test: daemon socket not available. Start daemon with: just start-ah-fs-snapshots-daemon"
         );
         return;
     }
 
     // Check if interpose mode is fully functional (not just daemon running)
-    match client.status_agentfs_interpose() {
+    match client.status_agentharborfs_interpose() {
         Ok(status) => {
             let socket_path = String::from_utf8_lossy(&status.socket_path);
             if socket_path.is_empty() {
                 tracing::info!(
-                    "Skipping AgentFS provider matrix test: interpose socket path not configured. The daemon may not have an active branch bound."
+                    "Skipping AgentHarborFS provider matrix test: interpose socket path not configured. The daemon may not have an active branch bound."
                 );
                 return;
             }
@@ -355,7 +355,7 @@ fn test_agentfs_provider_matrix() {
             let socket_file = std::path::Path::new(socket_path.as_ref());
             if !socket_file.exists() {
                 tracing::info!(
-                    "Skipping AgentFS provider matrix test: interpose socket file does not exist at {}. The interpose daemon may have crashed or been cleaned up.",
+                    "Skipping AgentHarborFS provider matrix test: interpose socket file does not exist at {}. The interpose daemon may have crashed or been cleaned up.",
                     socket_path
                 );
                 return;
@@ -368,7 +368,7 @@ fn test_agentfs_provider_matrix() {
                 }
                 Err(e) => {
                     tracing::info!(
-                        "Skipping AgentFS provider matrix test: interpose socket at {} exists but cannot connect: {}. The interpose daemon may have crashed or been cleaned up.",
+                        "Skipping AgentHarborFS provider matrix test: interpose socket at {} exists but cannot connect: {}. The interpose daemon may have crashed or been cleaned up.",
                         socket_path,
                         e
                     );
@@ -378,7 +378,7 @@ fn test_agentfs_provider_matrix() {
         }
         Err(e) => {
             tracing::info!(
-                "Skipping AgentFS provider matrix test: could not query interpose status: {}",
+                "Skipping AgentHarborFS provider matrix test: could not query interpose status: {}",
                 e
             );
             return;
@@ -392,16 +392,16 @@ fn test_agentfs_provider_matrix() {
     command
         .arg("provider-matrix")
         .arg("--provider")
-        .arg("agentfs")
+        .arg("agentharborfs")
         .env("DYLD_INSERT_LIBRARIES", shim_path);
-    let _socket_dir = configure_agentfs_env(&mut command, driver.as_path());
+    let _socket_dir = configure_agentharborfs_env(&mut command, driver.as_path());
     let output = command
         .output()
-        .expect("failed to execute fs-snapshots harness provider-matrix agentfs scenario");
+        .expect("failed to execute fs-snapshots harness provider-matrix agentharborfs scenario");
 
     assert!(
         output.status.success(),
-        "provider-matrix agentfs scenario exited with status {:?}\nSTDOUT:\n{}\nSTDERR:\n{}",
+        "provider-matrix agentharborfs scenario exited with status {:?}\nSTDOUT:\n{}\nSTDERR:\n{}",
         output.status.code(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -409,28 +409,28 @@ fn test_agentfs_provider_matrix() {
 
     let stdout = String::from_utf8(output.stdout).expect("stdout not valid utf-8");
     assert!(
-        stdout.contains("AgentFS provider matrix completed successfully"),
-        "expected agentfs matrix success message in stdout, got:\n{}",
+        stdout.contains("AgentHarborFS provider matrix completed successfully"),
+        "expected agentharborfs matrix success message in stdout, got:\n{}",
         stdout
     );
 }
 
-/// Tests AgentFS provider matrix via harness driver on Windows through WinFSP control path.
+/// Tests AgentHarborFS provider matrix via harness driver on Windows through WinFSP control path.
 #[cfg(target_os = "windows")]
 #[test]
-fn test_agentfs_provider_matrix_windows() {
+fn test_agentharborfs_provider_matrix_windows() {
     use std::path::PathBuf;
 
     let cwd = std::env::current_dir().expect("current_dir");
-    let control_path = std::env::var("AGENTFS_CONTROL_PATH")
+    let control_path = std::env::var("AGENTHARBORFS_CONTROL_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| cwd.join(".agentfs").join("control"));
+        .unwrap_or_else(|_| cwd.join(".agentharborfs").join("control"));
 
     if !control_path.exists() {
         let _ = writeln!(
             io::stdout(),
-            "Skipping AgentFS provider matrix test on Windows: control file missing at {}. \
-Set AGENTFS_CONTROL_PATH to a WinFSP mount control path.",
+            "Skipping AgentHarborFS provider matrix test on Windows: control file missing at {}. \
+Set AGENTHARBORFS_CONTROL_PATH to a WinFSP mount control path.",
             control_path.display()
         );
         return;
@@ -441,7 +441,7 @@ Set AGENTFS_CONTROL_PATH to a WinFSP mount control path.",
         Err(err) => {
             let _ = writeln!(
                 io::stdout(),
-                "Skipping AgentFS provider matrix test on Windows: {}",
+                "Skipping AgentHarborFS provider matrix test on Windows: {}",
                 err
             );
             return;
@@ -450,15 +450,15 @@ Set AGENTFS_CONTROL_PATH to a WinFSP mount control path.",
     let output = StdCommand::new(driver)
         .arg("provider-matrix")
         .arg("--provider")
-        .arg("agentfs")
-        .env("AGENTFS_TRANSPORT", "fuse")
-        .env("AGENTFS_CONTROL_PATH", control_path.as_os_str())
+        .arg("agentharborfs")
+        .env("AGENTHARBORFS_TRANSPORT", "fuse")
+        .env("AGENTHARBORFS_CONTROL_PATH", control_path.as_os_str())
         .output()
-        .expect("failed to execute fs-snapshots harness provider-matrix agentfs scenario");
+        .expect("failed to execute fs-snapshots harness provider-matrix agentharborfs scenario");
 
     assert!(
         output.status.success(),
-        "provider-matrix agentfs scenario on Windows exited with status {:?}\nSTDOUT:\n{}\nSTDERR:\n{}",
+        "provider-matrix agentharborfs scenario on Windows exited with status {:?}\nSTDOUT:\n{}\nSTDERR:\n{}",
         output.status.code(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -466,8 +466,8 @@ Set AGENTFS_CONTROL_PATH to a WinFSP mount control path.",
 
     let stdout = String::from_utf8(output.stdout).expect("stdout not valid utf-8");
     assert!(
-        stdout.contains("AgentFS provider matrix completed successfully"),
-        "expected agentfs matrix success message in stdout, got:\n{}",
+        stdout.contains("AgentHarborFS provider matrix completed successfully"),
+        "expected agentharborfs matrix success message in stdout, got:\n{}",
         stdout
     );
 }

@@ -3533,7 +3533,7 @@ pub async fn handle_executor_connection(
     database: Option<Arc<Database>>,
     // SC22 D1: optional static-route registry. When set, this is the
     // same `StaticExecutorRouter` instance the REST stack consults to
-    // decide between local AgentFS dispatch and executor pull-RPC
+    // decide between local AgentHarborFS dispatch and executor pull-RPC
     // dispatch; on disconnect we drop every route that targeted this
     // executor so the next dispatch attempt routes-fresh through the
     // launch endpoint instead of pulling against a torn-down QUIC
@@ -4037,7 +4037,7 @@ pub async fn handle_executor_connection(
     // dispatched here keep a dangling `ExecutorPullClient` Arc that
     // wraps a torn-down QUIC connection, and the next REST pull-RPC
     // (`GET /sessions/{id}/diff`, `…/branches`, etc.) fails late
-    // instead of falling back to local AgentFS or surfacing
+    // instead of falling back to local AgentHarborFS or surfacing
     // `503 executor_unreachable` immediately.
     if let Some(router) = executor_router.as_ref() {
         let removed = router.forget_routes_for_executor(&executor_id).await;

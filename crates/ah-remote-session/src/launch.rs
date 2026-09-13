@@ -29,7 +29,7 @@ pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct LaunchedDaemon {
     /// PID of the detached daemon process on the remote host.
     pub pid: u32,
-    /// Remote AgentFS (filesystem) socket path.
+    /// Remote AgentHarborFS (filesystem) socket path.
     pub fs_socket: PathBuf,
     /// Remote command-exec socket path.
     pub command_exec_socket: PathBuf,
@@ -280,7 +280,7 @@ mod tests {
             command_exec_socket: "/scratch/command-exec.sock".into(),
             idle_timeout_secs: Some(crate::DEFAULT_MANAGED_IDLE_TIMEOUT_SECS),
             fs_shim_path: shim.map(|s| s.to_string()),
-            mode: "agentfs".into(),
+            mode: "agentharborfs".into(),
             workdir: None,
             command_exec_nonce: None,
             ready_timeout: DEFAULT_READY_TIMEOUT,
@@ -296,11 +296,11 @@ mod tests {
     #[test]
     fn daemon_command_includes_fs_shim_path_when_set() {
         let cmd = build_daemon_command(
-            &opts_with_shim(Some("/scratch/agentfs-interpose-shim")),
+            &opts_with_shim(Some("/scratch/agentharborfs-interpose-shim")),
             crate::DEFAULT_MANAGED_IDLE_TIMEOUT_SECS,
         );
         assert!(
-            cmd.contains("--fs-shim-path '/scratch/agentfs-interpose-shim'"),
+            cmd.contains("--fs-shim-path '/scratch/agentharborfs-interpose-shim'"),
             "daemon command must wire the deployed shim via --fs-shim-path; got: {cmd}"
         );
         // Sanity: the FS + command-exec sockets are still wired.

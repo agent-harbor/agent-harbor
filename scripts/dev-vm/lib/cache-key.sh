@@ -69,7 +69,7 @@ cache_key_stage2() {
   justfile_relevant=$(grep -nE '^(build-fskit|deploy-fskit|start-ah-fs|create-test-filesystems|build-rust-test-binaries)' "$REPO_ROOT/Justfile" 2>/dev/null |
     shasum -a 256 | awk '{print $1}')
   local swift_hash
-  swift_hash=$(find "$REPO_ROOT/adapters/macos/xcode/AgentFSKitExtension" \
+  swift_hash=$(find "$REPO_ROOT/adapters/macos/xcode/AgentHarborFSKitExtension" \
     "$REPO_ROOT/apps/macos/AgentHarbor" \
     -type f \( -name '*.swift' -o -name '*.entitlements' -o -name '*.plist' \) 2>/dev/null |
     sort | xargs cat 2>/dev/null |

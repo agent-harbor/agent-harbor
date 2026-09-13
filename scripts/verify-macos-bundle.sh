@@ -138,7 +138,7 @@ test_bundle_structure() {
 test_fskit_extension_location() {
   blue "Checking FSKit extension location..."
 
-  local extension_path="$BUNDLE_PATH/Contents/Extensions/AgentFSKitExtension.appex"
+  local extension_path="$BUNDLE_PATH/Contents/Extensions/AgentHarborFSKitExtension.appex"
 
   if [[ -d "$extension_path" ]]; then
     pass "FSKit extension in Contents/Extensions/"
@@ -148,7 +148,7 @@ test_fskit_extension_location() {
   fi
 
   # Verify it's NOT in PlugIns (common mistake)
-  if [[ -d "$BUNDLE_PATH/Contents/PlugIns/AgentFSKitExtension.appex" ]]; then
+  if [[ -d "$BUNDLE_PATH/Contents/PlugIns/AgentHarborFSKitExtension.appex" ]]; then
     fail "No extension in PlugIns/" "FSKit extensions must be in Extensions/, not PlugIns/"
   else
     pass "No extension in PlugIns/"
@@ -156,7 +156,7 @@ test_fskit_extension_location() {
 
   # Check extension has required structure
   local ext_required=(
-    "Contents/MacOS/AgentFSKitExtension"
+    "Contents/MacOS/AgentHarborFSKitExtension"
     "Contents/Info.plist"
   )
 
@@ -224,7 +224,7 @@ test_code_signatures() {
   blue "Checking code signatures..."
 
   # Check extension signature first (must be signed before host)
-  local extension_path="$BUNDLE_PATH/Contents/Extensions/AgentFSKitExtension.appex"
+  local extension_path="$BUNDLE_PATH/Contents/Extensions/AgentHarborFSKitExtension.appex"
 
   if [[ -d "$extension_path" ]]; then
     if codesign -vvv "$extension_path" 2>&1 | grep -q "valid on disk"; then
@@ -273,7 +273,7 @@ test_code_signatures() {
 test_entitlements() {
   blue "Checking entitlements..."
 
-  local extension_path="$BUNDLE_PATH/Contents/Extensions/AgentFSKitExtension.appex"
+  local extension_path="$BUNDLE_PATH/Contents/Extensions/AgentHarborFSKitExtension.appex"
 
   if [[ ! -d "$extension_path" ]]; then
     fail "Extension entitlements check" "Extension not found"

@@ -22,7 +22,7 @@ const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
 const JSON_END: &str = "\nAH_JSON_END";
 const FOCUSED_PROMPT: &str = "You are an Implementation Agent. Write the focused task README.";
 const SOURCE_PROMPT: &str =
-    "You are a Review Agent. Preview agentfs://branches/branch-preview-task/config.txt.";
+    "You are a Review Agent. Preview agentharborfs://branches/branch-preview-task/config.txt.";
 const FOCUSED_ASSERTION_ID: &str = "ide-task-preview-focused";
 const SOURCE_ASSERTION_ID: &str = "ide-task-preview-source";
 const PREVIEW_BRANCH_NAME: &str = "branch-preview-task";
@@ -82,7 +82,7 @@ async fn scenario_neovim_cross_task_preview() -> Result<()> {
     )
     .await?;
 
-    let requested_uri = format!("agentfs://{}/{PREVIEW_PATH}", branch.id);
+    let requested_uri = format!("agentharborfs://{}/{PREVIEW_PATH}", branch.id);
     let daemon_bytes = read_branch_file(&harness, &branch.id, PREVIEW_PATH).await?;
     assert_eq!(sha256_hex(&daemon_bytes), EXPECTED_SHA256);
     wait_for_task_history_text(
@@ -309,7 +309,7 @@ fn assert_neovim_mode_state(
             assert!(
                 opened["banner"].as_str().unwrap_or_default().contains("read-only")
                     && opened["banner"].as_str().unwrap_or_default().contains(&branch.id),
-                "extmark/banner state should warn about the read-only AgentFS preview: {state}"
+                "extmark/banner state should warn about the read-only AgentHarborFS preview: {state}"
             );
         }
         "switch" => {
@@ -407,7 +407,7 @@ fn assert_neovim_warmup_preview_state(
         "{mode} warmup preview should resolve the source branch id: {state}"
     );
     assert!(
-        warmup["banner"].as_str().unwrap_or_default().contains("AgentFS preview"),
+        warmup["banner"].as_str().unwrap_or_default().contains("AgentHarborFS preview"),
         "{mode} warmup preview should install the preview banner/extmark: {state}"
     );
     assert_eq!(

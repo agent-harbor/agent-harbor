@@ -54,15 +54,15 @@ use crate::{btrfs_available, btrfs_is_root};
 use ah_fs_snapshots::BtrfsProvider;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use ah_fs_snapshots::AgentFsProvider;
-// `AgentFsMode` selection is only referenced by the Linux/macOS matrix
-// (interpose / fuse dispatch). Windows uses a dedicated `AgentFsMode::Auto`
+use ah_fs_snapshots::AgentHarborFsProvider;
+// `AgentHarborFsMode` selection is only referenced by the Linux/macOS matrix
+// (interpose / fuse dispatch). Windows uses a dedicated `AgentHarborFsMode::Auto`
 // path that constructs the provider without inspecting the enum value.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use ah_fs_snapshots::AgentFsMode;
+use ah_fs_snapshots::AgentHarborFsMode;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::agentfs;
+use crate::agentharborfs;
 
 // Used by macOS-only matrix code at line 355 and by a Linux+macOS unit test;
 // in the Linux lib build (without `#[test]`) the call at 355 is gated out, so
@@ -70,14 +70,14 @@ use crate::agentfs;
 // without losing the helper.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
-fn agentfs_mode_for_transport(transport: agentfs::Transport) -> AgentFsMode {
+fn agentharborfs_mode_for_transport(transport: agentharborfs::Transport) -> AgentHarborFsMode {
     match transport {
-        agentfs::Transport::Fuse => AgentFsMode::Fuse,
-        agentfs::Transport::Interpose => AgentFsMode::Interpose,
-        agentfs::Transport::FSKit => AgentFsMode::FSKit,
+        agentharborfs::Transport::Fuse => AgentHarborFsMode::Fuse,
+        agentharborfs::Transport::Interpose => AgentHarborFsMode::Interpose,
+        agentharborfs::Transport::FSKit => AgentHarborFsMode::FSKit,
         // WinFSP is handled by a dedicated Windows code path rather than the
-        // AgentFsProvider mode enum used by Unix transports.
-        agentfs::Transport::WinFsp => AgentFsMode::Auto,
+        // AgentHarborFsProvider mode enum used by Unix transports.
+        agentharborfs::Transport::WinFsp => AgentHarborFsMode::Auto,
     }
 }
 
@@ -143,7 +143,7 @@ impl<P: FsSnapshotProvider + ?Sized> Drop for SnapshotCleanupGuard<'_, P> {
 }
 
 fn snapshot_cleanup_is_supported(snapshot: &ah_fs_snapshots_traits::SnapshotRef) -> bool {
-    // Btrfs and ZFS implement FsSnapshotProvider::delete_snapshot. AgentFS
+    // Btrfs and ZFS implement FsSnapshotProvider::delete_snapshot. AgentHarborFS
     // creates durable core snapshots, but its provider/control protocol does
     // not yet expose individual snapshot deletion; calling the trait default
     // would turn every successful matrix run into an error. Git snapshots are
@@ -371,16 +371,16 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
             Ok(())
         }
 
-        "agentfs" => {
+        "agentharborfs" => {
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             {
                 // Check if we're running in FUSE mode (transport=fuse)
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
-                    let transport = agentfs::requested_transport();
-                    if matches!(transport, agentfs::Transport::Fuse) {
+                    let transport = agentharborfs::requested_transport();
+                    if matches!(transport, agentharborfs::Transport::Fuse) {
                         // FUSE mode: repo must be inside the FUSE mount point
-                        agentfs_provider_matrix_fuse()
+                        agentharborfs_provider_matrix_fuse()
                     } else {
                         // Interpose mode: temp directories must be inside the workspace because
                         // the interpose shim intercepts ALL filesystem operations and restricts
@@ -390,9 +390,9 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                             // Check if we have the repo root from the daemon (set by the test harness).
                             // If so, create temp directories inside the workspace.
                             let temp_dir = match transport {
-                                agentfs::Transport::Interpose => {
+                                agentharborfs::Transport::Interpose => {
                                     if let Ok(repo_root) =
-                                        std::env::var("AGENTFS_INTERPOSE_REPO_ROOT")
+                                        std::env::var("AGENTHARBORFS_INTERPOSE_REPO_ROOT")
                                     {
                                         let workspace_tmp =
                                             std::path::Path::new(&repo_root).join("tmp");
@@ -400,39 +400,39 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                                         std::fs::create_dir_all(&workspace_tmp)
                                             .context("failed to create workspace tmp directory")?;
                                         tempfile::Builder::new()
-                                            .prefix("agentfs-matrix-")
+                                            .prefix("agentharborfs-matrix-")
                                             .tempdir_in(&workspace_tmp)
                                             .context(
-                                                "failed to create AgentFS matrix repository in workspace",
+                                                "failed to create AgentHarborFS matrix repository in workspace",
                                             )?
                                     } else {
                                         // Fallback to system temp (this will fail under interpose mode but
                                         // might work in standalone scenarios without the shim active).
-                                        tempfile::tempdir()
-                                            .context("failed to create AgentFS matrix repository")?
+                                        tempfile::tempdir().context(
+                                            "failed to create AgentHarborFS matrix repository",
+                                        )?
                                     }
                                 }
-                                agentfs::Transport::FSKit | agentfs::Transport::WinFsp => {
-                                    tempfile::tempdir()
-                                        .context("failed to create AgentFS matrix repository")?
-                                }
-                                agentfs::Transport::Fuse => unreachable!("handled above"),
+                                agentharborfs::Transport::FSKit
+                                | agentharborfs::Transport::WinFsp => tempfile::tempdir()
+                                    .context("failed to create AgentHarborFS matrix repository")?,
+                                agentharborfs::Transport::Fuse => unreachable!("handled above"),
                             };
                             populate_test_repo(temp_dir.path())?;
 
-                            let provider_mode = agentfs_mode_for_transport(transport);
+                            let provider_mode = agentharborfs_mode_for_transport(transport);
                             tracing::info!(
                                 transport = ?transport,
                                 mode = ?provider_mode,
-                                "AgentFS provider matrix selected transport mode"
+                                "AgentHarborFS provider matrix selected transport mode"
                             );
-                            let provider = AgentFsProvider::with_mode(provider_mode);
+                            let provider = AgentHarborFsProvider::with_mode(provider_mode);
 
                             // Run full matrix test. Scoped export is now automatic via META_EXPORT_SCOPE
                             // metadata set in snapshot_now, which tells mount_readonly to export only
                             // the workspace subtree instead of the entire repo.
                             let outcome = run_matrix_common(
-                                "AgentFS",
+                                "AgentHarborFS",
                                 &provider,
                                 temp_dir.path(),
                                 WorkingCopyMode::CowOverlay,
@@ -441,14 +441,14 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
 
                             // FSKit transport involves disk image creation + kernel mount,
                             // which is inherently slower than interpose (IPC to existing daemon).
-                            let creation_budget = if matches!(transport, agentfs::Transport::FSKit)
-                            {
-                                Duration::from_secs(10)
-                            } else {
-                                Duration::from_secs(5)
-                            };
+                            let creation_budget =
+                                if matches!(transport, agentharborfs::Transport::FSKit) {
+                                    Duration::from_secs(10)
+                                } else {
+                                    Duration::from_secs(5)
+                                };
                             verify_performance(
-                                "AgentFS",
+                                "AgentHarborFS",
                                 &outcome,
                                 creation_budget,
                                 Duration::from_secs(5),
@@ -456,22 +456,22 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
 
                             // Run additional tests
                             run_concurrency_test(
-                                "AgentFS",
+                                "AgentHarborFS",
                                 outcome.repo_path.as_path(),
                                 WorkingCopyMode::CowOverlay,
                                 3,
-                                move || AgentFsProvider::with_mode(provider_mode),
+                                move || AgentHarborFsProvider::with_mode(provider_mode),
                             )?;
                             run_error_handling_test(
-                                "AgentFS",
+                                "AgentHarborFS",
                                 WorkingCopyMode::CowOverlay,
-                                move || AgentFsProvider::with_mode(provider_mode),
+                                move || AgentHarborFsProvider::with_mode(provider_mode),
                             )?;
                             run_branch_reuse_error_test(
-                                "AgentFS",
+                                "AgentHarborFS",
                                 outcome.repo_path.as_path(),
                                 WorkingCopyMode::CowOverlay,
-                                move || AgentFsProvider::with_mode(provider_mode),
+                                move || AgentHarborFsProvider::with_mode(provider_mode),
                             )?;
 
                             // Prevent TempDir's Drop from calling remove_dir_all through the
@@ -486,20 +486,20 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                         #[cfg(target_os = "linux")]
                         {
                             // Linux non-FUSE: use the FUSE harness anyway for consistency
-                            agentfs_provider_matrix_fuse()
+                            agentharborfs_provider_matrix_fuse()
                         }
                     }
                 }
 
                 #[cfg(target_os = "windows")]
                 {
-                    agentfs_provider_matrix_winfsp()
+                    agentharborfs_provider_matrix_winfsp()
                 }
             }
 
             #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
-                tracing::info!("AgentFS provider matrix is only supported on this platform");
+                tracing::info!("AgentHarborFS provider matrix is only supported on this platform");
                 Ok(())
             }
         }
@@ -507,21 +507,21 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
     }
 }
 
-/// AgentFS provider matrix for WinFSP mode (Windows).
-/// Requires AGENTFS control path to point at a live WinFSP mount control file.
+/// AgentHarborFS provider matrix for WinFSP mode (Windows).
+/// Requires AGENTHARBORFS control path to point at a live WinFSP mount control file.
 #[cfg(target_os = "windows")]
-fn agentfs_provider_matrix_winfsp() -> Result<()> {
+fn agentharborfs_provider_matrix_winfsp() -> Result<()> {
     use ah_fs_snapshots::FsSnapshotProvider;
 
     let cwd = std::env::current_dir().context("failed to resolve current directory")?;
-    let control_path = std::env::var("AGENTFS_CONTROL_PATH")
+    let control_path = std::env::var("AGENTHARBORFS_CONTROL_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| cwd.join(".agentfs").join("control"));
+        .unwrap_or_else(|_| cwd.join(".agentharborfs").join("control"));
 
     if !control_path.exists() {
         tracing::info!(
             control = %control_path.display(),
-            "Skipping AgentFS WinFSP provider matrix: control file is missing"
+            "Skipping AgentHarborFS WinFSP provider matrix: control file is missing"
         );
         return Ok(());
     }
@@ -531,17 +531,17 @@ fn agentfs_provider_matrix_winfsp() -> Result<()> {
         None => {
             tracing::info!(
                 control = %control_path.display(),
-                "Skipping AgentFS WinFSP provider matrix: invalid control file layout"
+                "Skipping AgentHarborFS WinFSP provider matrix: invalid control file layout"
             );
             return Ok(());
         }
     };
 
     // On WinFSP mounts the root may be read-only for directory creation.
-    // Keep the test repository on host FS and reach AgentFS through the explicit control path.
-    let repo = tempfile::tempdir().context("failed to create AgentFS WinFSP matrix repo")?;
+    // Keep the test repository on host FS and reach AgentHarborFS through the explicit control path.
+    let repo = tempfile::tempdir().context("failed to create AgentHarborFS WinFSP matrix repo")?;
     populate_test_repo(repo.path())?;
-    let provider = AgentFsProvider::new();
+    let provider = AgentHarborFsProvider::new();
     let workspace = provider.prepare_writable_workspace_with_socket(
         repo.path(),
         WorkingCopyMode::CowOverlay,
@@ -579,7 +579,7 @@ fn agentfs_provider_matrix_winfsp() -> Result<()> {
     let canary_at_host = repo.path().join(&canary_rel);
     ensure!(
         !canary_at_host.exists(),
-        "WinFSP AgentFS overlay leaked write to host source repo: \
+        "WinFSP AgentHarborFS overlay leaked write to host source repo: \
          canary written through {} appeared at host path {}. \
          The advertised `CowOverlay` mode is currently passthrough.",
         canary_in_workspace.display(),
@@ -587,11 +587,11 @@ fn agentfs_provider_matrix_winfsp() -> Result<()> {
     );
 
     let snapshot = provider
-        .snapshot_now(&workspace, Some("agentfs-matrix"))
-        .context("failed to snapshot AgentFS WinFSP workspace")?;
+        .snapshot_now(&workspace, Some("agentharborfs-matrix"))
+        .context("failed to snapshot AgentHarborFS WinFSP workspace")?;
     let readonly = provider
         .mount_readonly(&snapshot)
-        .context("failed to mount AgentFS WinFSP snapshot readonly")?;
+        .context("failed to mount AgentHarborFS WinFSP snapshot readonly")?;
     ensure!(
         readonly.exists(),
         "readonly export path does not exist: {}",
@@ -599,7 +599,7 @@ fn agentfs_provider_matrix_winfsp() -> Result<()> {
     );
     let branch = provider
         .branch_from_snapshot(&snapshot, WorkingCopyMode::CowOverlay)
-        .context("failed to branch from AgentFS snapshot")?;
+        .context("failed to branch from AgentHarborFS snapshot")?;
     ensure!(
         branch.exec_path.exists(),
         "branch workspace path does not exist: {}",
@@ -616,7 +616,7 @@ fn agentfs_provider_matrix_winfsp() -> Result<()> {
         );
     }
 
-    tracing::info!("AgentFS provider matrix completed successfully");
+    tracing::info!("AgentHarborFS provider matrix completed successfully");
 
     Ok(())
 }
@@ -702,69 +702,71 @@ fn provider_matrix_git() -> Result<MatrixOutcome> {
     )
 }
 
-/// AgentFS provider matrix for FUSE mode (Linux and macOS).
+/// AgentHarborFS provider matrix for FUSE mode (Linux and macOS).
 /// Creates the test repo inside the FUSE mount point.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn agentfs_provider_matrix_fuse() -> Result<()> {
+fn agentharborfs_provider_matrix_fuse() -> Result<()> {
     use std::env;
 
-    let harness = match agentfs::FuseHarness::new() {
+    let harness = match agentharborfs::FuseHarness::new() {
         Ok(harness) => harness,
         Err(err) => {
-            tracing::info!("Skipping AgentFS FUSE provider matrix: {err}");
+            tracing::info!("Skipping AgentHarborFS FUSE provider matrix: {err}");
             return Ok(());
         }
     };
-    let repo = match harness.prepare_repo("agentfs-matrix") {
+    let repo = match harness.prepare_repo("agentharborfs-matrix") {
         Ok(repo) => repo,
         Err(err) => {
-            tracing::info!("Skipping AgentFS FUSE provider matrix: unable to create repo ({err})");
+            tracing::info!(
+                "Skipping AgentHarborFS FUSE provider matrix: unable to create repo ({err})"
+            );
             return Ok(());
         }
     };
     tracing::info!(
         repo = %repo.path().display(),
-        backstore = env::var("AGENTFS_FUSE_BACKSTORE").ok(),
-        "AgentFS FUSE matrix workspace prepared"
+        backstore = env::var("AGENTHARBORFS_FUSE_BACKSTORE").ok(),
+        "AgentHarborFS FUSE matrix workspace prepared"
     );
     populate_test_repo(repo.path())?;
 
     // Use FUSE mode explicitly since we're in the FUSE code path.
-    // AgentFsProvider::new() defaults to Auto which becomes Interpose on macOS.
-    let provider = AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
+    // AgentHarborFsProvider::new() defaults to Auto which becomes Interpose on macOS.
+    let provider = AgentHarborFsProvider::with_mode(ah_fs_snapshots::AgentHarborFsMode::Fuse);
     let outcome = run_matrix_common(
-        "AgentFS",
+        "AgentHarborFS",
         &provider,
         repo.path(),
         WorkingCopyMode::CowOverlay,
         Some(WorkingCopyMode::CowOverlay),
     )?;
     verify_performance(
-        "AgentFS",
+        "AgentHarborFS",
         &outcome,
         Duration::from_secs_f32(5.0),
         Duration::from_secs_f32(5.0),
     )?;
     // Use FUSE mode factory for all tests in the FUSE path
-    fn fuse_provider_factory() -> AgentFsProvider {
-        AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse)
+    fn fuse_provider_factory() -> AgentHarborFsProvider {
+        AgentHarborFsProvider::with_mode(ah_fs_snapshots::AgentHarborFsMode::Fuse)
     }
     run_concurrency_test(
-        "AgentFS",
+        "AgentHarborFS",
         outcome.repo_path.as_path(),
         WorkingCopyMode::CowOverlay,
         3,
         fuse_provider_factory,
     )?;
     run_error_handling_test(
-        "AgentFS",
+        "AgentHarborFS",
         WorkingCopyMode::CowOverlay,
         fuse_provider_factory,
     )?;
-    // AgentFS branch reuse is tested via the CLI in test-agentfs-sandbox.sh (T16.3)
-    // The AgentFsProvider.prepare_writable_workspace_with_branch is called there
+    // AgentHarborFS branch reuse is tested via the CLI in test-agentharborfs-sandbox.sh (T16.3)
+    // The AgentHarborFsProvider.prepare_writable_workspace_with_branch is called there
     run_branch_reuse_error_test(
-        "AgentFS",
+        "AgentHarborFS",
         outcome.repo_path.as_path(),
         WorkingCopyMode::CowOverlay,
         fuse_provider_factory,
@@ -799,7 +801,7 @@ where
 
     let marker_name = format!("{}_matrix_marker.txt", provider_name.to_lowercase());
     let marker_content = format!("Matrix marker generated by {}", provider_name);
-    let base_repo_marker_path = std::env::var_os("AGENTFS_INTERPOSE_BACKSTORE_ROOT")
+    let base_repo_marker_path = std::env::var_os("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| repo_path.to_path_buf())
@@ -831,9 +833,9 @@ where
     );
     if std::env::var("FS_SNAPSHOTS_HARNESS_DEBUG").is_ok() {
         tracing::info!(
-            "{} matrix env AGENTFS_INTERPOSE_SOCKET={:?}",
+            "{} matrix env AGENTHARBORFS_INTERPOSE_SOCKET={:?}",
             provider_name,
-            std::env::var_os("AGENTFS_INTERPOSE_SOCKET")
+            std::env::var_os("AGENTHARBORFS_INTERPOSE_SOCKET")
         );
     }
     ensure!(
@@ -869,7 +871,7 @@ where
         tracing::info!(
             provider = provider_name,
             marker_path = %marker_path.display(),
-            "skipping base repository marker check because this harness did not expose a distinct AgentFS backstore path"
+            "skipping base repository marker check because this harness did not expose a distinct AgentHarborFS backstore path"
         );
     } else {
         match base_repo_marker_before {
@@ -913,7 +915,7 @@ where
     tracing::info!("{} matrix snapshot created: {}", provider_name, snapshot.id);
     // ZFS and Btrfs snapshots must stay owned by this scope until their
     // descendants are gone. Git has no individually reclaimable snapshot, and
-    // AgentFS does not currently expose individual deletion through this trait.
+    // AgentHarborFS does not currently expose individual deletion through this trait.
     let snapshot_cleanup = snapshot_cleanup_is_supported(&snapshot)
         .then(|| SnapshotCleanupGuard::new(provider, provider_name, snapshot.clone()));
     tracing::info!(
@@ -2263,7 +2265,10 @@ mod tests {
                 "{provider:?} must be explicitly reclaimed"
             );
         }
-        for provider in [SnapshotProviderKind::AgentFs, SnapshotProviderKind::Git] {
+        for provider in [
+            SnapshotProviderKind::AgentHarborFs,
+            SnapshotProviderKind::Git,
+        ] {
             assert!(
                 !snapshot_cleanup_is_supported(&test_snapshot(provider.clone())),
                 "{provider:?} has no FsSnapshotProvider::delete_snapshot implementation"
@@ -2314,20 +2319,21 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn agentfs_transport_selection_uses_explicit_provider_modes() {
-        let mut log = TestLog::new("agentfs_transport_selection_uses_explicit_provider_modes");
+    fn agentharborfs_transport_selection_uses_explicit_provider_modes() {
+        let mut log =
+            TestLog::new("agentharborfs_transport_selection_uses_explicit_provider_modes");
         log.record("test started");
         assert_eq!(
-            agentfs_mode_for_transport(agentfs::Transport::Interpose),
-            AgentFsMode::Interpose
+            agentharborfs_mode_for_transport(agentharborfs::Transport::Interpose),
+            AgentHarborFsMode::Interpose
         );
         assert_eq!(
-            agentfs_mode_for_transport(agentfs::Transport::Fuse),
-            AgentFsMode::Fuse
+            agentharborfs_mode_for_transport(agentharborfs::Transport::Fuse),
+            AgentHarborFsMode::Fuse
         );
         assert_eq!(
-            agentfs_mode_for_transport(agentfs::Transport::FSKit),
-            AgentFsMode::FSKit
+            agentharborfs_mode_for_transport(agentharborfs::Transport::FSKit),
+            AgentHarborFsMode::FSKit
         );
         log.record("transport modes verified");
     }

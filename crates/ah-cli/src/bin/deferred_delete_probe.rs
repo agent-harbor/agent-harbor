@@ -13,7 +13,7 @@
 //! NT delete-on-close semantics across a `DuplicateHandle`d HANDLE.
 //!
 //! The probe is launched from inside an `ah agent sandbox
-//! --fs-snapshots agentfs-interpose` child by the integration test
+//! --fs-snapshots agentharborfs-interpose` child by the integration test
 //! `e2e_windows_sandbox_interpose_deferred_delete_on_close`, so the
 //! shim's hooks (CreateFileW, DuplicateHandle, SetFileInformationByHandle,
 //! CloseHandle, NtClose) are all active for the helper's calls.

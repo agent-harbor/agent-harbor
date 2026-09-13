@@ -61,7 +61,7 @@ pub fn resolve_wezterm_socket_path() -> Option<String> {
 /// socket is overridden. The Xvfb harness therefore supplies a private root
 /// through `WEZTERM_TEST_RUNTIME_ROOT`; every nextest process derives its own
 /// runtime below that root. Applying it only to WezTerm children preserves the
-/// parent's runtime namespace for AgentFS and other services.
+/// parent's runtime namespace for AgentHarborFS and other services.
 fn resolve_wezterm_process_runtime_dir() -> Option<std::path::PathBuf> {
     if let Some(runtime_dir) =
         std::env::var_os("WEZTERM_TEST_RUNTIME_DIR").filter(|value| !value.is_empty())

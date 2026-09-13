@@ -6,9 +6,9 @@
 // nothing here runs on Windows in practice, so gate the whole test
 // target on unix to keep the Windows workspace build green.
 #![cfg(unix)]
-// Windows: the AHR offline-reproduction test imports the branch via the AgentFS
+// Windows: the AHR offline-reproduction test imports the branch via the AgentHarborFS
 // import filesystem mount, which is FUSE/FSKit-based. The server returns 501
-// "AgentFS import filesystem mounts are implemented on Linux and macOS" because
+// "AgentHarborFS import filesystem mounts are implemented on Linux and macOS" because
 // the WinFSP port does not yet cover it, so this suite is gated off on Windows.
 #![cfg(not(target_os = "windows"))]
 
@@ -28,7 +28,7 @@ use ah_cli::{
 };
 use ah_recorder::AhrSnapshotPayloadReader;
 use ah_rest_api_contract::{
-    AgentFsManifestEntryKind, CreateAgentFsBranchRequest, CreateSnapshotRequest,
+    AgentHarborFsManifestEntryKind, CreateAgentHarborFsBranchRequest, CreateSnapshotRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -225,7 +225,7 @@ async fn create_session_branch(
         })
         .await?;
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: snapshot.id,
             session_id: Some(session_id.to_string()),
             name: Some("m33-branch".to_string()),
@@ -285,8 +285,10 @@ fn collect_relative_paths_inner(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_ahr_full_offline_reproduction() -> anyhow::Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
-        ci_skip_tracker::skip!("AgentFS AHR import mount tests require loaded macFUSE on macOS");
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "AgentHarborFS AHR import mount tests require loaded macFUSE on macOS"
+        );
     }
 
     let mut log = TestLog::new("offline-reproduction");
@@ -299,7 +301,10 @@ async fn e2e_ahr_full_offline_reproduction() -> anyhow::Result<()> {
     let session_id = "m33-full-offline-reproduction";
     let workspace = create_full_workspace(temp.path())?;
     let branch_id = create_session_branch(&source_client, &workspace, session_id).await?;
-    let manifest = source_client.get_agentfs_branch_manifest(&branch_id, None).await?.manifest;
+    let manifest = source_client
+        .get_agentharborfs_branch_manifest(&branch_id, None)
+        .await?
+        .manifest;
 
     let full_ahr = temp.path().join("full.ahr");
     let slim_ahr = temp.path().join("slim.ahr");
@@ -345,7 +350,7 @@ async fn e2e_ahr_full_offline_reproduction() -> anyhow::Result<()> {
 
     source_server.stop().await;
 
-    let imported = receiver_client.create_agentfs_ahr_import(fs::read(&full_ahr)?).await?;
+    let imported = receiver_client.create_agentharborfs_ahr_import(fs::read(&full_ahr)?).await?;
     let mount_path = PathBuf::from(&imported.mount_path);
     let mounted_paths = collect_relative_paths(&mount_path)?;
     for entry in &manifest.entries {
@@ -357,14 +362,14 @@ async fn e2e_ahr_full_offline_reproduction() -> anyhow::Result<()> {
         let source_path = workspace.join(&entry.path);
         let mounted_path = mount_path.join(&entry.path);
         match entry.kind {
-            AgentFsManifestEntryKind::Directory => {
+            AgentHarborFsManifestEntryKind::Directory => {
                 assert!(
                     mounted_path.is_dir(),
                     "{} should be a directory",
                     entry.path
                 );
             }
-            AgentFsManifestEntryKind::File => {
+            AgentHarborFsManifestEntryKind::File => {
                 assert_eq!(
                     fs::read(&mounted_path)?,
                     fs::read(&source_path)?,
@@ -372,7 +377,7 @@ async fn e2e_ahr_full_offline_reproduction() -> anyhow::Result<()> {
                     entry.path
                 );
             }
-            AgentFsManifestEntryKind::Symlink => {
+            AgentHarborFsManifestEntryKind::Symlink => {
                 #[cfg(unix)]
                 assert_eq!(
                     fs::read_link(&mounted_path)?,
@@ -384,7 +389,7 @@ async fn e2e_ahr_full_offline_reproduction() -> anyhow::Result<()> {
         }
     }
 
-    let status = receiver_client.get_agentfs_branch_status(&imported.branch_id).await?;
+    let status = receiver_client.get_agentharborfs_branch_status(&imported.branch_id).await?;
     let evidence = status.import.expect("AHR import evidence");
     assert_eq!(evidence.source_blob_requests, 0);
     assert_eq!(evidence.errors, Vec::new());
@@ -408,7 +413,7 @@ async fn e2e_ahr_full_offline_reproduction() -> anyhow::Result<()> {
         mount_path.display(),
         full_payload.index.entries.len()
     ));
-    receiver_client.delete_agentfs_import(&imported.import_id).await?;
+    receiver_client.delete_agentharborfs_import(&imported.import_id).await?;
     receiver_server.stop().await;
     Ok(())
 }

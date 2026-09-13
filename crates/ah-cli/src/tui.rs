@@ -107,31 +107,31 @@ pub enum FsSnapshotsType {
     Zfs,
     /// Btrfs filesystem snapshots
     Btrfs,
-    /// AgentFS overlay filesystem (auto-selects best mode for
+    /// AgentHarborFS overlay filesystem (auto-selects best mode for
     /// platform: FSKit on macOS 15.4+, WinFSP on Windows, FUSE on
     /// Linux).
-    Agentfs,
-    /// AgentFS using the kernel-mount overlay backend: libfuse on
+    AgentHarborFs,
+    /// AgentHarborFS using the kernel-mount overlay backend: libfuse on
     /// Linux, macFUSE on macOS, **WinFSP on Windows**.  The
-    /// `agentfs-winfsp` spelling is accepted as a Windows-friendly
+    /// `agentharborfs-winfsp` spelling is accepted as a Windows-friendly
     /// alias and decodes to this variant.
     ///
     /// The alias attribute is NOT `cfg_attr`-gated: `clap::ValueEnum`
     /// is derived unconditionally above and this crate has no `clap`
     /// Cargo feature, so a `#[cfg_attr(feature = "clap", ...)]` gate
     /// compiled the alias away entirely and
-    /// `--fs-snapshots agentfs-winfsp` was rejected with "invalid
+    /// `--fs-snapshots agentharborfs-winfsp` was rejected with "invalid
     /// value" despite being the documented Windows spelling (and the
-    /// name of the `sandbox-agentfs-winfsp` bench-nim cells).
-    #[value(alias = "agentfs-winfsp")]
-    AgentfsFuse,
-    /// AgentFS using interpose / library injection (macOS and Linux;
+    /// name of the `sandbox-agentharborfs-winfsp` bench-nim cells).
+    #[value(alias = "agentharborfs-winfsp")]
+    AgentHarborFsFuse,
+    /// AgentHarborFS using interpose / library injection (macOS and Linux;
     /// Detours-based DLL injection on Windows is implemented but
     /// has materially higher per-syscall cost than WinFSP — prefer
-    /// `agentfs-winfsp` on Windows).
-    AgentfsInterpose,
-    /// AgentFS using FSKit (macOS 15.4+ only, Apple's native filesystem framework)
-    AgentfsFskit,
+    /// `agentharborfs-winfsp` on Windows).
+    AgentHarborFsInterpose,
+    /// AgentHarborFS using FSKit (macOS 15.4+ only, Apple's native filesystem framework)
+    AgentHarborFsFskit,
     /// Git shadow commits
     Git,
     /// Disable filesystem snapshots
@@ -145,23 +145,23 @@ impl FsSnapshotsType {
             FsSnapshotsType::Auto => "auto",
             FsSnapshotsType::Zfs => "zfs",
             FsSnapshotsType::Btrfs => "btrfs",
-            FsSnapshotsType::Agentfs => "agentfs",
-            FsSnapshotsType::AgentfsFuse => "agentfs-fuse",
-            FsSnapshotsType::AgentfsInterpose => "agentfs-interpose",
-            FsSnapshotsType::AgentfsFskit => "agentfs-fskit",
+            FsSnapshotsType::AgentHarborFs => "agentharborfs",
+            FsSnapshotsType::AgentHarborFsFuse => "agentharborfs-fuse",
+            FsSnapshotsType::AgentHarborFsInterpose => "agentharborfs-interpose",
+            FsSnapshotsType::AgentHarborFsFskit => "agentharborfs-fskit",
             FsSnapshotsType::Git => "git",
             FsSnapshotsType::Disable => "disable",
         }
     }
 
-    /// Check if this is any AgentFS variant
-    pub fn is_agentfs(&self) -> bool {
+    /// Check if this is any AgentHarborFS variant
+    pub fn is_agentharborfs(&self) -> bool {
         matches!(
             self,
-            FsSnapshotsType::Agentfs
-                | FsSnapshotsType::AgentfsFuse
-                | FsSnapshotsType::AgentfsInterpose
-                | FsSnapshotsType::AgentfsFskit
+            FsSnapshotsType::AgentHarborFs
+                | FsSnapshotsType::AgentHarborFsFuse
+                | FsSnapshotsType::AgentHarborFsInterpose
+                | FsSnapshotsType::AgentHarborFsFskit
         )
     }
 }

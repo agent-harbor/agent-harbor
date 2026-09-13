@@ -11,7 +11,7 @@
 //! # Why this exists
 //!
 //! Running `just test-all` on the macOS host hangs the machine — heavy
-//! parallel cargo builds, FUSE-heavy AgentFS tests, and electron e2e load
+//! parallel cargo builds, FUSE-heavy AgentHarborFS tests, and electron e2e load
 //! collectively exhaust the host's resources. The campaign-level fix is to
 //! never run the suite on the host: instead, start a local guest VM recipe,
 //! copy the host's working copy into it over an SSH transport that does not
@@ -165,7 +165,7 @@ pub enum HostFsExposure {
     },
     /// Host directory is shared writable into the guest. **The safety
     /// guard refuses this mode.** A runaway FUSE test, an
-    /// over-aggressive `cargo clean`, or a panicked AgentFS daemon
+    /// over-aggressive `cargo clean`, or a panicked AgentHarborFS daemon
     /// could corrupt the host's working copy. There is no scenario
     /// inside the M35 contract that requires this; the harness
     /// terminates with [`TestIsolationError::HostFsWritable`] before
@@ -369,7 +369,7 @@ pub struct TestIsolationConfig {
     /// Defaults to `/home/agent/agent-harbor` (the M34 image's `agent`
     /// account's home).
     pub guest_workspace: PathBuf,
-    /// Cargo test selector — `Some("agentfs")` runs one crate; `None`
+    /// Cargo test selector — `Some("agentharborfs")` runs one crate; `None`
     /// runs the Rust workspace through `cargo nextest` inside the guest.
     pub crate_selector: Option<String>,
     /// Additional `cargo nextest run` arguments supplied after the CLI's `--`
@@ -4569,13 +4569,13 @@ mod unit_tests {
     #[test]
     fn guest_test_command_single_crate() {
         let ws = tmp_workspace();
-        let config = TestIsolationConfig::new(ws.path()).with_crate("agentfs");
+        let config = TestIsolationConfig::new(ws.path()).with_crate("agentharborfs");
         let cmd = config.guest_test_command();
         assert_eq!(
             cmd.first().map(String::as_str),
             Some("scripts/run-test-suite.sh")
         );
-        assert!(cmd.windows(2).any(|w| w == ["-p", "agentfs"]));
+        assert!(cmd.windows(2).any(|w| w == ["-p", "agentharborfs"]));
         assert!(!cmd.iter().any(|s| s == "--workspace"));
     }
 
@@ -4583,7 +4583,7 @@ mod unit_tests {
     fn guest_test_command_preserves_exact_structured_nextest_argv() {
         let ws = tmp_workspace();
         let config = TestIsolationConfig::new(ws.path())
-            .with_crate("agentfs-fuse-host")
+            .with_crate("agentharborfs-fuse-host")
             .with_nextest_args([
                 "--features",
                 "fuse",
@@ -4605,7 +4605,7 @@ mod unit_tests {
                 "--message-format",
                 "libtest-json",
                 "-p",
-                "agentfs-fuse-host",
+                "agentharborfs-fuse-host",
                 "--features",
                 "fuse",
                 "--test",
@@ -4623,7 +4623,7 @@ mod unit_tests {
         let ws = tmp_workspace();
         for argument in ["--profile=ci", "-Pci", "--message-format-version=0.1"] {
             let config = TestIsolationConfig::new(ws.path())
-                .with_crate("agentfs-fuse-host")
+                .with_crate("agentharborfs-fuse-host")
                 .with_nextest_args([argument]);
             let error = TestIsolationPlan::validate(config)
                 .expect_err(&format!("{argument} override must fail"));
@@ -4640,13 +4640,13 @@ mod unit_tests {
     fn validate_rejects_ambiguous_duplicate_package_selection() {
         let ws = tmp_workspace();
         for arguments in [
-            vec!["-p", "agentfs-core"],
+            vec!["-p", "agentharborfs-core"],
             vec!["--all"],
-            vec!["--exclude=agentfs-core"],
+            vec!["--exclude=agentharborfs-core"],
         ] {
             let rejected = arguments[0];
             let config = TestIsolationConfig::new(ws.path())
-                .with_crate("agentfs-fuse-host")
+                .with_crate("agentharborfs-fuse-host")
                 .with_nextest_args(arguments);
             let error = TestIsolationPlan::validate(config)
                 .expect_err(&format!("duplicate selector {rejected} must fail"));
@@ -4663,7 +4663,7 @@ mod unit_tests {
     fn validate_allows_test_binary_arguments_after_nested_separator() {
         let ws = tmp_workspace();
         let config = TestIsolationConfig::new(ws.path())
-            .with_crate("agentfs-fuse-host")
+            .with_crate("agentharborfs-fuse-host")
             .with_nextest_args(["--", "--profile", "literal-test-value"]);
 
         TestIsolationPlan::validate(config)

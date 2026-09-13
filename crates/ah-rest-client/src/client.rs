@@ -42,7 +42,7 @@ pub struct ConversationExportDocument {
 
 /// Raw branch-head file bytes returned by `GET /api/v1/branches/{id}/files/{path}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentFsBranchFileDocument {
+pub struct AgentHarborFsBranchFileDocument {
     pub bytes: Vec<u8>,
     pub status: StatusCode,
     pub content_type: Option<String>,
@@ -54,9 +54,9 @@ pub struct AgentFsBranchFileDocument {
     pub path: Option<String>,
 }
 
-/// Raw AgentFS CAS blob returned by `GET /api/v1/agentfs/blobs/{algo}/{hash}`.
+/// Raw AgentHarborFS CAS blob returned by `GET /api/v1/agentharborfs/blobs/{algo}/{hash}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentFsBlobDocument {
+pub struct AgentHarborFsBlobDocument {
     pub bytes: Vec<u8>,
     pub status: StatusCode,
     pub content_type: Option<String>,
@@ -65,16 +65,16 @@ pub struct AgentFsBlobDocument {
     pub hash: Option<String>,
 }
 
-/// AgentFS manifest plus response headers.
+/// AgentHarborFS manifest plus response headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentFsManifestDocument {
-    pub manifest: AgentFsManifestResponse,
+pub struct AgentHarborFsManifestDocument {
+    pub manifest: AgentHarborFsManifestResponse,
     pub etag: Option<String>,
 }
 
-/// Snapshot-carrying AgentFS AHR bytes returned by export endpoints.
+/// Snapshot-carrying AgentHarborFS AHR bytes returned by export endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentFsAhrDocument {
+pub struct AgentHarborFsAhrDocument {
     pub bytes: Vec<u8>,
     pub status: StatusCode,
     pub content_type: Option<String>,
@@ -279,7 +279,7 @@ impl RestClient {
         self.delete(&url).await
     }
 
-    /// List task-management AgentFS snapshots.
+    /// List task-management AgentHarborFS snapshots.
     pub async fn list_snapshots(
         &self,
         query: Option<&ListSnapshotsQuery>,
@@ -296,7 +296,7 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
-    /// Create a task-management AgentFS snapshot.
+    /// Create a task-management AgentHarborFS snapshot.
     pub async fn create_snapshot(
         &self,
         request: &CreateSnapshotRequest,
@@ -304,13 +304,13 @@ impl RestClient {
         self.post("/api/v1/snapshots", request).await
     }
 
-    /// Fetch task-management AgentFS snapshot metadata by local or content ID.
+    /// Fetch task-management AgentHarborFS snapshot metadata by local or content ID.
     pub async fn get_snapshot(&self, id: &str) -> RestClientResult<SnapshotMetadata> {
         let url = format!("/api/v1/snapshots/{}", id);
         self.get(&url).await
     }
 
-    /// Delete a task-management AgentFS snapshot by local or content ID.
+    /// Delete a task-management AgentHarborFS snapshot by local or content ID.
     pub async fn delete_snapshot(&self, id: &str) -> RestClientResult<DeleteSnapshotResponse> {
         let url = format!("/api/v1/snapshots/{}", id);
         self.delete(&url).await
@@ -327,11 +327,11 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
-    /// List task-management AgentFS branches.
-    pub async fn list_agentfs_branches(
+    /// List task-management AgentHarborFS branches.
+    pub async fn list_agentharborfs_branches(
         &self,
-        query: Option<&ListAgentFsBranchesQuery>,
-    ) -> RestClientResult<ListAgentFsBranchesResponse> {
+        query: Option<&ListAgentHarborFsBranchesQuery>,
+    ) -> RestClientResult<ListAgentHarborFsBranchesResponse> {
         let mut url = self.base_url.join("/api/v1/branches")?;
 
         if let Some(query) = query {
@@ -344,47 +344,53 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
-    /// Create a task-management AgentFS branch from a snapshot.
-    pub async fn create_agentfs_branch(
+    /// Create a task-management AgentHarborFS branch from a snapshot.
+    pub async fn create_agentharborfs_branch(
         &self,
-        request: &CreateAgentFsBranchRequest,
-    ) -> RestClientResult<AgentFsBranchInfo> {
+        request: &CreateAgentHarborFsBranchRequest,
+    ) -> RestClientResult<AgentHarborFsBranchInfo> {
         self.post("/api/v1/branches", request).await
     }
 
-    /// Fetch task-management AgentFS branch metadata.
-    pub async fn get_agentfs_branch(&self, id: &str) -> RestClientResult<AgentFsBranchInfo> {
+    /// Fetch task-management AgentHarborFS branch metadata.
+    pub async fn get_agentharborfs_branch(
+        &self,
+        id: &str,
+    ) -> RestClientResult<AgentHarborFsBranchInfo> {
         let url = format!("/api/v1/branches/{}", id);
         self.get(&url).await
     }
 
-    /// Delete task-management AgentFS branch metadata.
-    pub async fn delete_agentfs_branch(
+    /// Delete task-management AgentHarborFS branch metadata.
+    pub async fn delete_agentharborfs_branch(
         &self,
         id: &str,
-    ) -> RestClientResult<DeleteAgentFsBranchResponse> {
+    ) -> RestClientResult<DeleteAgentHarborFsBranchResponse> {
         let url = format!("/api/v1/branches/{}", id);
         self.delete(&url).await
     }
 
-    /// Diff a task-management AgentFS branch from its base snapshot to its head snapshot.
-    pub async fn diff_agentfs_branch(
+    /// Diff a task-management AgentHarborFS branch from its base snapshot to its head snapshot.
+    pub async fn diff_agentharborfs_branch(
         &self,
         id: &str,
-    ) -> RestClientResult<AgentFsBranchDiffResponse> {
+    ) -> RestClientResult<AgentHarborFsBranchDiffResponse> {
         let url = format!("/api/v1/branches/{}/diff", id);
         self.get(&url).await
     }
 
     /// Read a CAS blob by BLAKE3 hash.
-    pub async fn read_agentfs_blob(
+    pub async fn read_agentharborfs_blob(
         &self,
         algorithm: &str,
         hash: &str,
-    ) -> RestClientResult<AgentFsBlobDocument> {
+    ) -> RestClientResult<AgentHarborFsBlobDocument> {
         let url = self
             .base_url
-            .join(&format!("/api/v1/agentfs/blobs/{}/{}", algorithm, hash))?
+            .join(&format!(
+                "/api/v1/agentharborfs/blobs/{}/{}",
+                algorithm, hash
+            ))?
             .to_string();
         let mut request = self.http_client.get(&url);
         let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
@@ -398,82 +404,88 @@ impl RestClient {
 
         let headers = response.headers().clone();
         let bytes = response.bytes().await?.to_vec();
-        Ok(AgentFsBlobDocument {
+        Ok(AgentHarborFsBlobDocument {
             bytes,
             status,
             content_type: header_to_string(&headers, CONTENT_TYPE.as_str()),
             content_length: header_to_string(&headers, CONTENT_LENGTH.as_str())
                 .and_then(|value| value.parse().ok()),
-            algorithm: header_to_string(&headers, "X-AH-AgentFS-Algorithm"),
-            hash: header_to_string(&headers, "X-AH-AgentFS-Hash"),
+            algorithm: header_to_string(&headers, "X-AH-AgentHarborFS-Algorithm"),
+            hash: header_to_string(&headers, "X-AH-AgentHarborFS-Hash"),
         })
     }
 
-    /// Fetch a branch-head AgentFS manifest.
-    pub async fn get_agentfs_branch_manifest(
+    /// Fetch a branch-head AgentHarborFS manifest.
+    pub async fn get_agentharborfs_branch_manifest(
         &self,
         id: &str,
-        query: Option<&AgentFsManifestQuery>,
-    ) -> RestClientResult<AgentFsManifestDocument> {
-        let url =
-            self.agentfs_manifest_url(&format!("/api/v1/agentfs/branches/{id}/manifest"), query)?;
-        self.get_agentfs_manifest(url.as_ref()).await
+        query: Option<&AgentHarborFsManifestQuery>,
+    ) -> RestClientResult<AgentHarborFsManifestDocument> {
+        let url = self.agentharborfs_manifest_url(
+            &format!("/api/v1/agentharborfs/branches/{id}/manifest"),
+            query,
+        )?;
+        self.get_agentharborfs_manifest(url.as_ref()).await
     }
 
-    /// Fetch a snapshot AgentFS manifest.
-    pub async fn get_agentfs_snapshot_manifest(
+    /// Fetch a snapshot AgentHarborFS manifest.
+    pub async fn get_agentharborfs_snapshot_manifest(
         &self,
         id: &str,
-        query: Option<&AgentFsManifestQuery>,
-    ) -> RestClientResult<AgentFsManifestDocument> {
-        let url =
-            self.agentfs_manifest_url(&format!("/api/v1/agentfs/snapshots/{id}/manifest"), query)?;
-        self.get_agentfs_manifest(url.as_ref()).await
+        query: Option<&AgentHarborFsManifestQuery>,
+    ) -> RestClientResult<AgentHarborFsManifestDocument> {
+        let url = self.agentharborfs_manifest_url(
+            &format!("/api/v1/agentharborfs/snapshots/{id}/manifest"),
+            query,
+        )?;
+        self.get_agentharborfs_manifest(url.as_ref()).await
     }
 
     /// Download a branch-head snapshot-carrying AHR from the daemon.
-    pub async fn download_agentfs_branch_ahr(
+    pub async fn download_agentharborfs_branch_ahr(
         &self,
         id: &str,
-        query: Option<&AgentFsAhrExportQuery>,
-    ) -> RestClientResult<AgentFsAhrDocument> {
-        let url = self.agentfs_ahr_url(&format!("/api/v1/agentfs/branches/{id}/ahr"), query)?;
-        self.get_agentfs_ahr(url.as_ref()).await
+        query: Option<&AgentHarborFsAhrExportQuery>,
+    ) -> RestClientResult<AgentHarborFsAhrDocument> {
+        let url =
+            self.agentharborfs_ahr_url(&format!("/api/v1/agentharborfs/branches/{id}/ahr"), query)?;
+        self.get_agentharborfs_ahr(url.as_ref()).await
     }
 
     /// Download a snapshot-carrying AHR from the daemon.
-    pub async fn download_agentfs_snapshot_ahr(
+    pub async fn download_agentharborfs_snapshot_ahr(
         &self,
         id: &str,
-        query: Option<&AgentFsAhrExportQuery>,
-    ) -> RestClientResult<AgentFsAhrDocument> {
-        let url = self.agentfs_ahr_url(&format!("/api/v1/agentfs/snapshots/{id}/ahr"), query)?;
-        self.get_agentfs_ahr(url.as_ref()).await
+        query: Option<&AgentHarborFsAhrExportQuery>,
+    ) -> RestClientResult<AgentHarborFsAhrDocument> {
+        let url = self
+            .agentharborfs_ahr_url(&format!("/api/v1/agentharborfs/snapshots/{id}/ahr"), query)?;
+        self.get_agentharborfs_ahr(url.as_ref()).await
     }
 
     /// Fetch local materialization/fetch status for a branch.
-    pub async fn get_agentfs_branch_status(
+    pub async fn get_agentharborfs_branch_status(
         &self,
         id: &str,
-    ) -> RestClientResult<AgentFsBranchStatusResponse> {
-        let url = format!("/api/v1/agentfs/branches/{}/status", id);
+    ) -> RestClientResult<AgentHarborFsBranchStatusResponse> {
+        let url = format!("/api/v1/agentharborfs/branches/{}/status", id);
         self.get(&url).await
     }
 
-    /// Import a remote AgentFS branch URL into a local filesystem mount.
-    pub async fn create_agentfs_import(
+    /// Import a remote AgentHarborFS branch URL into a local filesystem mount.
+    pub async fn create_agentharborfs_import(
         &self,
-        request: &CreateAgentFsImportRequest,
-    ) -> RestClientResult<CreateAgentFsImportResponse> {
-        self.post("/api/v1/agentfs/imports", request).await
+        request: &CreateAgentHarborFsImportRequest,
+    ) -> RestClientResult<CreateAgentHarborFsImportResponse> {
+        self.post("/api/v1/agentharborfs/imports", request).await
     }
 
-    /// Import an AHR file carrying an AgentFS snapshot payload.
-    pub async fn create_agentfs_ahr_import(
+    /// Import an AHR file carrying an AgentHarborFS snapshot payload.
+    pub async fn create_agentharborfs_ahr_import(
         &self,
         bytes: Vec<u8>,
-    ) -> RestClientResult<CreateAgentFsImportResponse> {
-        let url = self.base_url.join("/api/v1/agentfs/imports/ahr")?;
+    ) -> RestClientResult<CreateAgentHarborFsImportResponse> {
+        let url = self.base_url.join("/api/v1/agentharborfs/imports/ahr")?;
         let mut request = self
             .http_client
             .post(url)
@@ -485,42 +497,42 @@ impl RestClient {
         if !response.status().is_success() {
             return Err(response_to_client_error(response).await);
         }
-        Ok(response.json::<CreateAgentFsImportResponse>().await?)
+        Ok(response.json::<CreateAgentHarborFsImportResponse>().await?)
     }
 
-    /// Delete a local AgentFS import.
-    pub async fn delete_agentfs_import(
+    /// Delete a local AgentHarborFS import.
+    pub async fn delete_agentharborfs_import(
         &self,
         import_id: &str,
-    ) -> RestClientResult<DeleteAgentFsImportResponse> {
-        let url = format!("/api/v1/agentfs/imports/{}", import_id);
+    ) -> RestClientResult<DeleteAgentHarborFsImportResponse> {
+        let url = format!("/api/v1/agentharborfs/imports/{}", import_id);
         self.delete(&url).await
     }
 
     /// Prefetch imported branch blobs.
-    pub async fn prefetch_agentfs_branch(
+    pub async fn prefetch_agentharborfs_branch(
         &self,
         branch_id: &str,
-        request: &AgentFsPrefetchRequest,
-    ) -> RestClientResult<AgentFsPrefetchResponse> {
-        let url = format!("/api/v1/agentfs/branches/{}/prefetch", branch_id);
+        request: &AgentHarborFsPrefetchRequest,
+    ) -> RestClientResult<AgentHarborFsPrefetchResponse> {
+        let url = format!("/api/v1/agentharborfs/branches/{}/prefetch", branch_id);
         self.post(&url, request).await
     }
 
-    /// Issue a short-lived AgentFS share capability token.
-    pub async fn create_agentfs_share(
+    /// Issue a short-lived AgentHarborFS share capability token.
+    pub async fn create_agentharborfs_share(
         &self,
-        request: &CreateAgentFsShareRequest,
-    ) -> RestClientResult<CreateAgentFsShareResponse> {
-        self.post("/api/v1/agentfs/share", request).await
+        request: &CreateAgentHarborFsShareRequest,
+    ) -> RestClientResult<CreateAgentHarborFsShareResponse> {
+        self.post("/api/v1/agentharborfs/share", request).await
     }
 
-    /// Revoke an AgentFS share capability token by revocation ID.
-    pub async fn delete_agentfs_share(
+    /// Revoke an AgentHarborFS share capability token by revocation ID.
+    pub async fn delete_agentharborfs_share(
         &self,
         token_id: &str,
-    ) -> RestClientResult<DeleteAgentFsShareResponse> {
-        let url = format!("/api/v1/agentfs/share/{}", token_id);
+    ) -> RestClientResult<DeleteAgentHarborFsShareResponse> {
+        let url = format!("/api/v1/agentharborfs/share/{}", token_id);
         self.delete(&url).await
     }
 
@@ -811,7 +823,7 @@ impl RestClient {
         Ok(headers)
     }
 
-    /// Diff a session through its AgentFS snapshot anchors.
+    /// Diff a session through its AgentHarborFS snapshot anchors.
     pub async fn diff_session(&self, session_id: &str) -> RestClientResult<SessionDiffResponse> {
         let url = format!("/api/v1/sessions/{}/diff", session_id);
         self.get(&url).await
@@ -958,7 +970,7 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
-    /// Diff one file through a session's AgentFS snapshot anchors.
+    /// Diff one file through a session's AgentHarborFS snapshot anchors.
     pub async fn diff_session_file(
         &self,
         session_id: &str,
@@ -979,7 +991,7 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
-    /// Branch a session from a persisted AgentFS snapshot or minimal moment ID.
+    /// Branch a session from a persisted AgentHarborFS snapshot or minimal moment ID.
     pub async fn branch_session(
         &self,
         session_id: &str,
@@ -1146,22 +1158,22 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
-    /// Read bytes from the selected AgentFS branch head snapshot.
-    pub async fn read_agentfs_branch_file(
+    /// Read bytes from the selected AgentHarborFS branch head snapshot.
+    pub async fn read_agentharborfs_branch_file(
         &self,
         id: &str,
         path: &str,
-    ) -> RestClientResult<AgentFsBranchFileDocument> {
-        self.read_agentfs_branch_file_with_range(id, path, None).await
+    ) -> RestClientResult<AgentHarborFsBranchFileDocument> {
+        self.read_agentharborfs_branch_file_with_range(id, path, None).await
     }
 
-    /// Read bytes from the selected AgentFS branch head snapshot with an optional Range header.
-    pub async fn read_agentfs_branch_file_with_range(
+    /// Read bytes from the selected AgentHarborFS branch head snapshot with an optional Range header.
+    pub async fn read_agentharborfs_branch_file_with_range(
         &self,
         id: &str,
         path: &str,
         range: Option<&str>,
-    ) -> RestClientResult<AgentFsBranchFileDocument> {
+    ) -> RestClientResult<AgentHarborFsBranchFileDocument> {
         let encoded_path = encode_file_path(path);
         let url = self
             .base_url
@@ -1189,7 +1201,7 @@ impl RestClient {
 
         let headers = response.headers().clone();
         let bytes = response.bytes().await?.to_vec();
-        Ok(AgentFsBranchFileDocument {
+        Ok(AgentHarborFsBranchFileDocument {
             bytes,
             status,
             content_type: header_to_string(&headers, CONTENT_TYPE.as_str()),
@@ -1203,8 +1215,8 @@ impl RestClient {
         })
     }
 
-    /// Create or replace bytes in a task-management AgentFS branch head.
-    pub async fn write_agentfs_branch_file(
+    /// Create or replace bytes in a task-management AgentHarborFS branch head.
+    pub async fn write_agentharborfs_branch_file(
         &self,
         id: &str,
         path: &str,
@@ -1230,8 +1242,8 @@ impl RestClient {
         Ok(response.json::<BranchFsMutationResponse>().await?)
     }
 
-    /// Create a directory in a task-management AgentFS branch head.
-    pub async fn create_agentfs_branch_directory(
+    /// Create a directory in a task-management AgentHarborFS branch head.
+    pub async fn create_agentharborfs_branch_directory(
         &self,
         id: &str,
         path: &str,
@@ -1255,8 +1267,8 @@ impl RestClient {
         Ok(response.json::<BranchFsMutationResponse>().await?)
     }
 
-    /// Delete a file or empty directory from a task-management AgentFS branch head.
-    pub async fn delete_agentfs_branch_path(
+    /// Delete a file or empty directory from a task-management AgentHarborFS branch head.
+    pub async fn delete_agentharborfs_branch_path(
         &self,
         id: &str,
         path: &str,
@@ -1277,8 +1289,8 @@ impl RestClient {
         Ok(response.json::<BranchFsMutationResponse>().await?)
     }
 
-    /// Move or rename a file or directory in a task-management AgentFS branch head.
-    pub async fn move_agentfs_branch_path(
+    /// Move or rename a file or directory in a task-management AgentHarborFS branch head.
+    pub async fn move_agentharborfs_branch_path(
         &self,
         id: &str,
         request_body: &BranchFsMoveRequest,
@@ -2150,10 +2162,10 @@ impl RestClient {
         self.handle_response(response).await
     }
 
-    fn agentfs_manifest_url(
+    fn agentharborfs_manifest_url(
         &self,
         path: &str,
-        query: Option<&AgentFsManifestQuery>,
+        query: Option<&AgentHarborFsManifestQuery>,
     ) -> RestClientResult<Url> {
         let mut url = self.base_url.join(path)?;
         if let Some(query) = query {
@@ -2165,10 +2177,10 @@ impl RestClient {
         Ok(url)
     }
 
-    fn agentfs_ahr_url(
+    fn agentharborfs_ahr_url(
         &self,
         path: &str,
-        query: Option<&AgentFsAhrExportQuery>,
+        query: Option<&AgentHarborFsAhrExportQuery>,
     ) -> RestClientResult<Url> {
         let mut url = self.base_url.join(path)?;
         if let Some(query) = query {
@@ -2180,7 +2192,10 @@ impl RestClient {
         Ok(url)
     }
 
-    async fn get_agentfs_manifest(&self, url: &str) -> RestClientResult<AgentFsManifestDocument> {
+    async fn get_agentharborfs_manifest(
+        &self,
+        url: &str,
+    ) -> RestClientResult<AgentHarborFsManifestDocument> {
         let mut request = self.http_client.get(url);
         let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
         request = request.headers(auth_headers);
@@ -2192,14 +2207,14 @@ impl RestClient {
         }
 
         let headers = response.headers().clone();
-        let manifest = response.json::<AgentFsManifestResponse>().await?;
-        Ok(AgentFsManifestDocument {
+        let manifest = response.json::<AgentHarborFsManifestResponse>().await?;
+        Ok(AgentHarborFsManifestDocument {
             manifest,
             etag: header_to_string(&headers, ETAG.as_str()),
         })
     }
 
-    async fn get_agentfs_ahr(&self, url: &str) -> RestClientResult<AgentFsAhrDocument> {
+    async fn get_agentharborfs_ahr(&self, url: &str) -> RestClientResult<AgentHarborFsAhrDocument> {
         let mut request = self.http_client.get(url).header("Accept", AHR_CONTENT_TYPE);
         let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
         request = request.headers(auth_headers);
@@ -2212,21 +2227,21 @@ impl RestClient {
 
         let headers = response.headers().clone();
         let bytes = response.bytes().await?.to_vec();
-        Ok(AgentFsAhrDocument {
+        Ok(AgentHarborFsAhrDocument {
             bytes,
             status,
             content_type: header_to_string(&headers, CONTENT_TYPE.as_str()),
             content_length: header_to_string(&headers, CONTENT_LENGTH.as_str())
                 .and_then(|value| value.parse().ok()),
             etag: header_to_string(&headers, ETAG.as_str()),
-            source_kind: header_to_string(&headers, "X-AH-AgentFS-Source-Kind"),
-            source_id: header_to_string(&headers, "X-AH-AgentFS-Source-Id"),
-            snapshot_id: header_to_string(&headers, "X-AH-AgentFS-Snapshot-Id"),
-            manifest_hash: header_to_string(&headers, "X-AH-AgentFS-Manifest-Hash"),
-            include_snapshot: header_to_string(&headers, "X-AH-AgentFS-Include-Snapshot"),
-            carried_blobs: header_to_string(&headers, "X-AH-AgentFS-Carried-Blobs")
+            source_kind: header_to_string(&headers, "X-AH-AgentHarborFS-Source-Kind"),
+            source_id: header_to_string(&headers, "X-AH-AgentHarborFS-Source-Id"),
+            snapshot_id: header_to_string(&headers, "X-AH-AgentHarborFS-Snapshot-Id"),
+            manifest_hash: header_to_string(&headers, "X-AH-AgentHarborFS-Manifest-Hash"),
+            include_snapshot: header_to_string(&headers, "X-AH-AgentHarborFS-Include-Snapshot"),
+            carried_blobs: header_to_string(&headers, "X-AH-AgentHarborFS-Carried-Blobs")
                 .and_then(|value| value.parse().ok()),
-            carried_bytes: header_to_string(&headers, "X-AH-AgentFS-Carried-Bytes")
+            carried_bytes: header_to_string(&headers, "X-AH-AgentHarborFS-Carried-Bytes")
                 .and_then(|value| value.parse().ok()),
         })
     }
@@ -2728,7 +2743,7 @@ mod tests {
         let client = RestClient::from_url(&base_url, AuthConfig::default()).unwrap();
 
         let document = client
-            .read_agentfs_branch_file_with_range(
+            .read_agentharborfs_branch_file_with_range(
                 "branch-client",
                 "dir/with space.txt",
                 Some("bytes=2-4"),
@@ -2746,7 +2761,7 @@ mod tests {
         assert_eq!(document.path.as_deref(), Some("dir/with space.txt"));
 
         let unsatisfiable = client
-            .read_agentfs_branch_file_with_range(
+            .read_agentharborfs_branch_file_with_range(
                 "branch-client",
                 "dir/with space.txt",
                 Some("bytes=99-100"),

@@ -238,14 +238,14 @@ impl PtyRunningAgent {
         // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b)
         let supervise = static_supervise_wrap(command.as_ref(), args, &redirect, child_slave_raw);
 
-        // SBI-M4b sibling — AgentFS static-binary LEAK guard. When the agent is
-        // LD_PRELOAD-immune and an agentfs-interpose preload was injected for it,
+        // SBI-M4b sibling — AgentHarborFS static-binary LEAK guard. When the agent is
+        // LD_PRELOAD-immune and an agentharborfs-interpose preload was injected for it,
         // that preload is a NO-OP and the agent's file writes would silently leak
         // to the host FS. Either translate to the in-tracee H5 file interpose
         // (hybrid) or fail loud (never leak). Dynamic agents → `None`, unchanged.
         // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b sibling)
-        let agentfs_guard = agentfs_static_preload_guard(command.as_ref(), extra_env);
-        if let Some(guard) = &agentfs_guard {
+        let agentharborfs_guard = agentharborfs_static_preload_guard(command.as_ref(), extra_env);
+        if let Some(guard) = &agentharborfs_guard {
             if let Some(msg) = &guard.error {
                 return Err(anyhow::anyhow!("{msg}"));
             }
@@ -270,11 +270,12 @@ impl PtyRunningAgent {
         // already carries so an FS-interpose shim (if present) is preserved.
         // (For the static-supervise path the `LD_PRELOAD` shim is harmless: the
         // static agent ignores it; the routing comes from the supervisor.)
-        // Apply the AgentFS static guard: skip the no-op preload / stale
-        // AGENTFS_* markers it flagged for removal, and add the translated H5
-        // in-tracee interpose env. For dynamic agents `agentfs_guard` is `None`
+        // Apply the AgentHarborFS static guard: skip the no-op preload / stale
+        // AGENTHARBORFS_* markers it flagged for removal, and add the translated H5
+        // in-tracee interpose env. For dynamic agents `agentharborfs_guard` is `None`
         // and this loop is byte-identical to before.
-        let (guard_remove, guard_add): (&[String], &[(String, String)]) = match &agentfs_guard {
+        let (guard_remove, guard_add): (&[String], &[(String, String)]) = match &agentharborfs_guard
+        {
             Some(g) => (&g.remove_keys, &g.add_env),
             None => (&[], &[]),
         };
@@ -966,7 +967,7 @@ fn static_supervise_wrap(
 /// default `supervisor`). The pre-promotion `AH_STATIC_INTERCEPT` name is kept
 /// as a one-line back-compat fallback (deprecated; never released).
 ///
-/// Only callers (`static_supervise_wrap`, `agentfs_static_preload_guard`) live
+/// Only callers (`static_supervise_wrap`, `agentharborfs_static_preload_guard`) live
 /// behind `#[cfg(unix)]`; gate the helper the same way.
 #[cfg(unix)]
 fn static_intercept_subcommand() -> &'static str {
@@ -980,11 +981,11 @@ fn static_intercept_subcommand() -> &'static str {
     }
 }
 
-/// SBI-M4b sibling: the AgentFS-interpose static-binary LEAK guard.
+/// SBI-M4b sibling: the AgentHarborFS-interpose static-binary LEAK guard.
 ///
-/// The `--fs-snapshots agentfs-interpose` / `ah task --remote` paths inject
-/// `LD_PRELOAD=<agentfs-interpose-shim>` (+ `AGENTFS_INTERPOSE_SOCKET`) into the
-/// agent so its file syscalls are interposed and forwarded to the AgentFS /
+/// The `--fs-snapshots agentharborfs-interpose` / `ah task --remote` paths inject
+/// `LD_PRELOAD=<agentharborfs-interpose-shim>` (+ `AGENTHARBORFS_INTERPOSE_SOCKET`) into the
+/// agent so its file syscalls are interposed and forwarded to the AgentHarborFS /
 /// remote-FS daemon instead of hitting the host FS (see
 /// `ah-cli/src/remote.rs::remote_agent_env` and `ah-cli/src/sandbox.rs`). But
 /// LD_PRELOAD is a no-op on an LD_PRELOAD-immune (no-`PT_INTERP`,
@@ -992,29 +993,29 @@ fn static_intercept_subcommand() -> &'static str {
 /// silently never loads and the static agent's writes LEAK to the host FS while
 /// the harness believes interposition is active.
 ///
-/// This inspects `extra_env` for that agentfs preload entry and, ONLY when the
+/// This inspects `extra_env` for that agentharborfs preload entry and, ONLY when the
 /// resolved agent binary is LD_PRELOAD-immune (mirroring
 /// `static_supervise_wrap`'s gate so dynamic agents are byte-identical),
-/// returns an [`AgentfsStaticGuard`] describing what to do instead of silently
+/// returns an [`AgentHarborFsStaticGuard`] describing what to do instead of silently
 /// leaking:
 ///
 /// * **hybrid method selected** (`AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`):
-///   the no-op preload is dropped and the AgentFS socket is translated into the
+///   the no-op preload is dropped and the AgentHarborFS socket is translated into the
 ///   in-tracee H5 file-interpose env (`AH_H5_FS_INTERPOSE_SOCKET` +
 ///   `AH_H5_FS_INTERPOSE_PREFIX`) so the hybrid launcher's body-patched
 ///   openat/unlinkat/renameat/mkdirat sites forward mutations to the same
 ///   endpoint from in-process (see `hybrid_launcher::run_hybrid_launch`).
-/// * **otherwise** (supervisor default / no hybrid): [`AgentfsStaticGuard::error`]
+/// * **otherwise** (supervisor default / no hybrid): [`AgentHarborFsStaticGuard::error`]
 ///   is set — the caller MUST fail loud rather than run the agent with a
 ///   silently-ignored preload (never leak).
 ///
-/// Returns `None` for a dynamic agent, or when no agentfs preload is present
+/// Returns `None` for a dynamic agent, or when no agentharborfs preload is present
 /// (nothing to guard) — both keep the byte-identical existing behavior.
 #[cfg(unix)]
 #[derive(Debug, Default)]
-pub struct AgentfsStaticGuard {
+pub struct AgentHarborFsStaticGuard {
     /// Env entries to REMOVE from `extra_env` (the no-op preload + the remote
-    /// AGENTFS_* markers the shim would have consumed).
+    /// AGENTHARBORFS_* markers the shim would have consumed).
     pub remove_keys: Vec<String>,
     /// Env entries to ADD (the translated H5 in-tracee interpose config).
     pub add_env: Vec<(String, String)>,
@@ -1025,25 +1026,25 @@ pub struct AgentfsStaticGuard {
 }
 
 #[cfg(unix)]
-pub fn agentfs_static_preload_guard(
+pub fn agentharborfs_static_preload_guard(
     program: &std::ffi::OsStr,
     extra_env: &[(String, String)],
-) -> Option<AgentfsStaticGuard> {
+) -> Option<AgentHarborFsStaticGuard> {
     let preload_var = native_preload_var();
 
-    // Is an AgentFS-interpose preload present in the per-agent env? The socket
+    // Is an AgentHarborFS-interpose preload present in the per-agent env? The socket
     // is the authoritative signal that interposition is EXPECTED for this agent
-    // (`remote_agent_env` / sandbox both set `AGENTFS_INTERPOSE_SOCKET`).
-    let agentfs_socket = extra_env
+    // (`remote_agent_env` / sandbox both set `AGENTHARBORFS_INTERPOSE_SOCKET`).
+    let agentharborfs_socket = extra_env
         .iter()
-        .find(|(k, _)| k == "AGENTFS_INTERPOSE_SOCKET")
+        .find(|(k, _)| k == "AGENTHARBORFS_INTERPOSE_SOCKET")
         .map(|(_, v)| v.clone());
-    let has_agentfs_preload = extra_env
-        .iter()
-        .any(|(k, v)| k == preload_var && v.to_ascii_lowercase().contains("agentfs_interpose"));
-    let agentfs_socket = match (agentfs_socket, has_agentfs_preload) {
+    let has_agentharborfs_preload = extra_env.iter().any(|(k, v)| {
+        k == preload_var && v.to_ascii_lowercase().contains("agentharborfs_interpose")
+    });
+    let agentharborfs_socket = match (agentharborfs_socket, has_agentharborfs_preload) {
         (Some(sock), _) if !sock.is_empty() => sock,
-        // No agentfs interpose configured for this agent → nothing to guard.
+        // No agentharborfs interpose configured for this agent → nothing to guard.
         _ => return None,
     };
 
@@ -1060,20 +1061,22 @@ pub fn agentfs_static_preload_guard(
         .map(|(k, _)| k.clone())
         .filter(|k| {
             k == preload_var
-                || k == "AGENTFS_INTERPOSE_SOCKET"
-                || k == "AGENTFS_INTERPOSE_REMOTE"
-                || k == "AGENTFS_INTERPOSE_ALLOWLIST"
+                || k == "AGENTHARBORFS_INTERPOSE_SOCKET"
+                || k == "AGENTHARBORFS_INTERPOSE_REMOTE"
+                || k == "AGENTHARBORFS_INTERPOSE_ALLOWLIST"
         })
         .collect();
 
     // The interpose PREFIX confines which paths the in-tracee H5 policy
-    // redirects. `remote_agent_env` uses `AGENTFS_INTERPOSE_ALLOWLIST=*` (all
+    // redirects. `remote_agent_env` uses `AGENTHARBORFS_INTERPOSE_ALLOWLIST=*` (all
     // paths); the H5 policy needs a concrete prefix, so prefer an explicit
     // workspace root if one was provided, else fall back to "/" (all absolute
     // paths) to preserve the allowlist=* intent.
     let prefix = extra_env
         .iter()
-        .find(|(k, _)| k == "AGENTFS_INTERPOSE_WORKSPACE_ROOT" || k == "AH_H5_FS_INTERPOSE_PREFIX")
+        .find(|(k, _)| {
+            k == "AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT" || k == "AH_H5_FS_INTERPOSE_PREFIX"
+        })
         .map(|(_, v)| v.clone())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "/".to_string());
@@ -1082,10 +1085,13 @@ pub fn agentfs_static_preload_guard(
         // Route the static agent's file mutations to the SAME endpoint via the
         // in-tracee H5 body-patch. The hybrid launcher reads these from the
         // inherited env.
-        Some(AgentfsStaticGuard {
+        Some(AgentHarborFsStaticGuard {
             remove_keys,
             add_env: vec![
-                ("AH_H5_FS_INTERPOSE_SOCKET".to_string(), agentfs_socket),
+                (
+                    "AH_H5_FS_INTERPOSE_SOCKET".to_string(),
+                    agentharborfs_socket,
+                ),
                 ("AH_H5_FS_INTERPOSE_PREFIX".to_string(), prefix),
             ],
             error: None,
@@ -1094,17 +1100,17 @@ pub fn agentfs_static_preload_guard(
         // Supervisor default (or any non-hybrid method): the exec-only ptrace
         // supervisor cannot interpose file syscalls in-process, and the preload
         // is a no-op on a static binary. Refuse rather than leak to the host.
-        Some(AgentfsStaticGuard {
+        Some(AgentHarborFsStaticGuard {
             remove_keys,
             add_env: Vec::new(),
             error: Some(format!(
-                "AgentFS file-interposition (AGENTFS_INTERPOSE_SOCKET set) was requested for a \
+                "AgentHarborFS file-interposition (AGENTHARBORFS_INTERPOSE_SOCKET set) was requested for a \
                  static / LD_PRELOAD-immune agent ({program:?}), but LD_PRELOAD cannot load the \
-                 agentfs-interpose shim into it — its file writes would LEAK to the host FS. \
+                 agentharborfs-interpose shim into it — its file writes would LEAK to the host FS. \
                  The exec-only static supervisor cannot interpose file syscalls in-process. \
                  Re-run with `--static-syscall-interception-method hybrid` (or \
                  `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`) so the in-tracee H5 file \
-                 policy forwards the agent's file mutations to the AgentFS endpoint."
+                 policy forwards the agent's file mutations to the AgentHarborFS endpoint."
             )),
         })
     }
@@ -1600,14 +1606,14 @@ mod tests {
         assert!(!agent.is_running().await);
     }
 
-    // --- SBI-M4b sibling: AgentFS static-binary LEAK guard ------------------
+    // --- SBI-M4b sibling: AgentHarborFS static-binary LEAK guard ------------------
 
-    /// A DYNAMIC agent (this test binary HAS a PT_INTERP) with an agentfs
+    /// A DYNAMIC agent (this test binary HAS a PT_INTERP) with an agentharborfs
     /// interpose preload set → the guard returns `None` (byte-identical: the
     /// no-op-vs-real distinction only matters for LD_PRELOAD-immune agents).
     #[cfg(unix)]
     #[test]
-    fn agentfs_guard_dynamic_agent_is_unchanged() {
+    fn agentharborfs_guard_dynamic_agent_is_unchanged() {
         let self_exe = std::env::current_exe().expect("current exe");
         // Sanity: the test runner IS dynamically linked (has PT_INTERP).
         assert!(
@@ -1617,35 +1623,38 @@ mod tests {
         let extra_env = vec![
             (
                 native_preload_var().to_string(),
-                "/lib/libagentfs_interpose_shim.so".to_string(),
+                "/lib/libagentharborfs_interpose_shim.so".to_string(),
             ),
             (
-                "AGENTFS_INTERPOSE_SOCKET".to_string(),
+                "AGENTHARBORFS_INTERPOSE_SOCKET".to_string(),
                 "/tmp/fs.sock".to_string(),
             ),
-            ("AGENTFS_INTERPOSE_REMOTE".to_string(), "1".to_string()),
+            (
+                "AGENTHARBORFS_INTERPOSE_REMOTE".to_string(),
+                "1".to_string(),
+            ),
         ];
-        let guard = agentfs_static_preload_guard(self_exe.as_os_str(), &extra_env);
+        let guard = agentharborfs_static_preload_guard(self_exe.as_os_str(), &extra_env);
         assert!(
             guard.is_none(),
-            "dynamic agent must NOT be guarded (byte-identical agentfs path)"
+            "dynamic agent must NOT be guarded (byte-identical agentharborfs path)"
         );
     }
 
-    /// No agentfs preload configured for the agent → nothing to guard, even if
+    /// No agentharborfs preload configured for the agent → nothing to guard, even if
     /// the target were static. Returns `None`.
     #[cfg(unix)]
     #[test]
-    fn agentfs_guard_absent_when_no_interpose_env() {
+    fn agentharborfs_guard_absent_when_no_interpose_env() {
         let self_exe = std::env::current_exe().expect("current exe");
-        // Command-trace-only env (no AGENTFS_INTERPOSE_SOCKET) → no guard.
+        // Command-trace-only env (no AGENTHARBORFS_INTERPOSE_SOCKET) → no guard.
         let extra_env = vec![(
             "AH_REMOTE_COMMAND_EXEC_SOCKET".to_string(),
             "/tmp/cmd.sock".to_string(),
         )];
         assert!(
-            agentfs_static_preload_guard(self_exe.as_os_str(), &extra_env).is_none(),
-            "no agentfs interpose env → no guard"
+            agentharborfs_static_preload_guard(self_exe.as_os_str(), &extra_env).is_none(),
+            "no agentharborfs interpose env → no guard"
         );
     }
 

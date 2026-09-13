@@ -208,7 +208,7 @@ stage_identity() {
       "$PROJECT_ROOT/.ah-layer3-dependency-context.json" \
       "$PROJECT_ROOT/.ah-layer3-checkout-materialized" \
       /tmp/ah-vm-build/host-ah \
-      /tmp/ah-vm-build/host-agentfs-daemon \
+      /tmp/ah-vm-build/host-agentharborfs-daemon \
       "${AH_WORKSPACE_DELTA_FILE:-/tmp/ah-vm-build/workspace-delta/dirty.json}"; do
       if [[ -L "$input" ]]; then
         echo "recipe stage identity input must not be a symbolic link: $input" >&2
@@ -326,12 +326,12 @@ require_bootstrap_state() {
       [[ -x /usr/local/bin/ah ]] || return 1
       "$CMP_BIN" -s -- /tmp/ah-vm-build/host-ah /usr/local/bin/ah || return 1
     fi
-    if [[ -L /tmp/ah-vm-build/host-agentfs-daemon ]]; then
+    if [[ -L /tmp/ah-vm-build/host-agentharborfs-daemon ]]; then
       return 1
     fi
-    if [[ "$STAGE_NAME" == "agent-harbor-linux-vm-bootstrap" && -f /tmp/ah-vm-build/host-agentfs-daemon ]]; then
-      [[ -x /usr/local/bin/agentfs-daemon ]] || return 1
-      "$CMP_BIN" -s -- /tmp/ah-vm-build/host-agentfs-daemon /usr/local/bin/agentfs-daemon || return 1
+    if [[ "$STAGE_NAME" == "agent-harbor-linux-vm-bootstrap" && -f /tmp/ah-vm-build/host-agentharborfs-daemon ]]; then
+      [[ -x /usr/local/bin/agentharborfs-daemon ]] || return 1
+      "$CMP_BIN" -s -- /tmp/ah-vm-build/host-agentharborfs-daemon /usr/local/bin/agentharborfs-daemon || return 1
     fi
     ;;
   esac

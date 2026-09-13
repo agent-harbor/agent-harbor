@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Build an `agentfs_core::PathPolicyConfig` from the sandbox CLI flags
+//! Build an `agentharborfs_core::PathPolicyConfig` from the sandbox CLI flags
 //! (`--mount-rw`, `--overlay`, `--blacklist`) plus per-platform
 //! defaults for sensitive paths and well-known package-manager caches.
 //!
@@ -9,7 +9,7 @@
 //! src/cache_paths.rs` — that crate's Windows-specific cache database
 //! gets registered here alongside Linux and macOS analogues, and the
 //! builder folds the three into a single `PathPolicyConfig` that the
-//! AgentFS branch consults at every VFS access.
+//! AgentHarborFS branch consults at every VFS access.
 //!
 //! Output classes vs spec §5.2:
 //!
@@ -28,11 +28,11 @@
 //! demand, while an overlay-backed cache passes pre-existing host data
 //! through on first read.  The classifier distinguishes them via the
 //! distinct `workspace_roots` / `overlay_paths` fields (see
-//! `agentfs_core::vfs::FsCore::classify_path`).
+//! `agentharborfs_core::vfs::FsCore::classify_path`).
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use agentfs_core::config::{OutsideWorkspacePolicy, PathPolicyConfig};
+use agentharborfs_core::config::{OutsideWorkspacePolicy, PathPolicyConfig};
 use std::path::PathBuf;
 
 /// Build a [`PathPolicyConfig`] for a sandbox session.

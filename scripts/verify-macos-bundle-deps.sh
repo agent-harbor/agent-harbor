@@ -30,7 +30,7 @@
 # likely locations for Nix-leaked paths):
 #   - Contents/MacOS/*                    (Electron main process)
 #   - Contents/Resources/cli/*            (ah, codex, codex-acp, claude-code-acp)
-#   - Contents/Extensions/AgentFSKitExtension.appex/Contents/MacOS/*
+#   - Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/MacOS/*
 #   - Contents/Resources/sandbox-tools/bin/* and .../lib/*
 #   - Contents/Frameworks/**              (Electron framework binaries)
 #
@@ -170,7 +170,7 @@ report_expected_directories() {
   local expected_dirs=(
     "Contents/MacOS"
     "Contents/Resources/cli"
-    "Contents/Extensions/AgentFSKitExtension.appex/Contents/MacOS"
+    "Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/MacOS"
     "Contents/Resources/sandbox-tools/bin"
     "Contents/Resources/sandbox-tools/lib"
     "Contents/Frameworks"

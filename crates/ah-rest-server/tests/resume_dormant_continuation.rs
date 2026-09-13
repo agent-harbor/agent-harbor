@@ -62,11 +62,11 @@ impl TempWorkspaceProvider {
 
 impl FsSnapshotProvider for TempWorkspaceProvider {
     fn kind(&self) -> SnapshotProviderKind {
-        SnapshotProviderKind::AgentFs
+        SnapshotProviderKind::AgentHarborFs
     }
     fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
         ProviderCapabilities {
-            kind: SnapshotProviderKind::AgentFs,
+            kind: SnapshotProviderKind::AgentHarborFs,
             score: 100,
             supports_cow_overlay: true,
             notes: vec![],
@@ -82,7 +82,7 @@ impl FsSnapshotProvider for TempWorkspaceProvider {
         Ok(PreparedWorkspace {
             exec_path: self.root.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "temp-token".to_string(),
         })
     }
@@ -94,7 +94,7 @@ impl FsSnapshotProvider for TempWorkspaceProvider {
         Ok(SnapshotRef {
             id: "temp-snap".to_string(),
             label: label.map(String::from),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: std::collections::HashMap::new(),
         })
     }
@@ -110,7 +110,7 @@ impl FsSnapshotProvider for TempWorkspaceProvider {
         Ok(PreparedWorkspace {
             exec_path: self.root.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "temp-token".to_string(),
         })
     }

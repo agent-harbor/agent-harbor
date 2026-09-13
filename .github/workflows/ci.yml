@@ -15,7 +15,7 @@
 #                          # test-ah-lib / test-workflow-sdk / test-sdk /
 #                          # test-milestones-file / test-loop-driver)
 #   just build-sbx-helper-release # Build release binary
-#   just build-agentfs-rust-libs # Build AgentFS Rust libraries (macOS only)
+#   just build-agentharborfs-rust-libs # Build AgentHarborFS Rust libraries (macOS only)
 #   just test-agent-harbor   # Build and validate macOS AgentHarbor app (macOS only)
 
 name: CI
@@ -82,7 +82,7 @@ jobs:
 
       # Binary size tracking - build release binaries and track sizes over time
       - name: Build release binaries
-        run: cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+        run: cargo build --release -p ah-cli -p agentharborfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
 
       - name: Collect binary size metrics
         run: ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
@@ -804,26 +804,26 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-rust-test-binaries"
 
-      # Start agentfs-winfsp-host on drive Z: and export AGENTFS_CONTROL_PATH
-      # so the windows_sandbox_agentfs_interpose_* integration tests in
-      # crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs actually
-      # exercise (instead of printing "[skip] AgentFS WinFsp mount not
-      # available — set AGENTFS_CONTROL_PATH or start `agentfs-winfsp-host
+      # Start agentharborfs-winfsp-host on drive Z: and export AGENTHARBORFS_CONTROL_PATH
+      # so the windows_sandbox_agentharborfs_interpose_* integration tests in
+      # crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs actually
+      # exercise (instead of printing "[skip] AgentHarborFS WinFsp mount not
+      # available — set AGENTHARBORFS_CONTROL_PATH or start `agentharborfs-winfsp-host
       # Z:`"). WinFsp itself is installed by the DIY bootstrap step above
       # (scripts/windows-devenv/windows-diy-sync.ps1 installs the pinned
       # DIY_WINFSP_VERSION MSI), so no separate MSI install is needed here.
-      - name: Mount AgentFS WinFsp host (drive Z:)
+      - name: Mount AgentHarborFS WinFsp host (drive Z:)
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentfs-winfsp-host-ci.ps1 -DriveLetter Z:
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
 
       - name: Run Rust tests (shard ${{ matrix.shard }}/3)
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just test-rust-shard ${{ matrix.shard }} 3"
 
-      - name: Unmount AgentFS WinFsp host
+      - name: Unmount AgentHarborFS WinFsp host
         if: always()
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-agentfs-winfsp-host-ci.ps1
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-agentharborfs-winfsp-host-ci.ps1
 
       - name: Upload test results
         if: always()
@@ -833,8 +833,8 @@ jobs:
           path: |
             target/nextest/default/junit.xml
             .ci-skipped-tests/
-            target/agentfs-winfsp-host.ci.log
-            target/agentfs-winfsp-host.ci.log.err
+            target/agentharborfs-winfsp-host.ci.log
+            target/agentharborfs-winfsp-host.ci.log.err
           if-no-files-found: ignore
           include-hidden-files: true
 

@@ -980,12 +980,12 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert!(
         stage.host_files.iter().any(|host_file| {
-            host_file.source == "${CARGO_TARGET_DIR:-target}/debug/agentfs-daemon"
-                && host_file.dest == "/tmp/ah-vm-build/host-agentfs-daemon"
+            host_file.source == "${CARGO_TARGET_DIR:-target}/debug/agentharborfs-daemon"
+                && host_file.dest == "/tmp/ah-vm-build/host-agentharborfs-daemon"
                 && host_file.strip
                 && host_file.optional
         }),
-        "Linux VM recipe must optionally inject a stripped host-built agentfs-daemon \
+        "Linux VM recipe must optionally inject a stripped host-built agentharborfs-daemon \
          so stale Layer-2 systemd units can be repaired without rebuilding the base image"
     );
     assert_eq!(
@@ -1120,7 +1120,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     assert!(
         script.contains("ah_linux_vm_systemd_override_root")
             && script.contains("ah_linux_vm_install_local_ah_systemd_overrides")
-            && script.contains("ah_linux_vm_install_agentfs_daemon_systemd_override")
+            && script.contains("ah_linux_vm_install_agentharborfs_daemon_systemd_override")
             && script.contains("local build_policy=\"${1:-build}\"")
             && script.contains("deferring in-VM build until after nix develop warmup")
             && script.contains("/etc/systemd/system.control")
@@ -1128,17 +1128,17 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("/run/systemd/system")
             && script.contains("$override_root/ah-bootstrap-from-carrier.service.d")
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
-            && script.contains("$override_root/agentfs-daemon.service.d")
-            && script.contains("ExecStart=/usr/local/bin/agentfs-daemon")
+            && script.contains("$override_root/agentharborfs-daemon.service.d")
+            && script.contains("ExecStart=/usr/local/bin/agentharborfs-daemon")
             && script.contains("ExecStartPre=/run/current-system/sw/bin/sh -c")
-            && script.contains("/run/current-system/sw/bin/rm -f /var/lib/agentfs-daemon/agentfs.sock")
+            && script.contains("/run/current-system/sw/bin/rm -f /var/lib/agentharborfs-daemon/agentharborfs.sock")
             && script.contains("UMask=0007")
-            && script.contains("agentfs_group=ah-enroll-client")
-            && script.contains("-m 2750 /var/lib/agentfs-daemon")
-            && script.contains("enable --now agentfs-daemon.service")
-            && script.contains("sudo -n test -S /var/lib/agentfs-daemon/agentfs.sock")
-            && script.contains("sudo -n -u ah-enroll test -w /var/lib/agentfs-daemon/agentfs.sock")
-            && script.contains("deferring strict agentfs-daemon verification until after nix develop warmup")
+            && script.contains("agentharborfs_group=ah-enroll-client")
+            && script.contains("-m 2750 /var/lib/agentharborfs-daemon")
+            && script.contains("enable --now agentharborfs-daemon.service")
+            && script.contains("sudo -n test -S /var/lib/agentharborfs-daemon/agentharborfs.sock")
+            && script.contains("sudo -n -u ah-enroll test -w /var/lib/agentharborfs-daemon/agentharborfs.sock")
+            && script.contains("deferring strict agentharborfs-daemon verification until after nix develop warmup")
             && script.contains("After=cloud-config.service")
             && script.contains("Wants=cloud-config.service")
             && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
@@ -1148,7 +1148,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("ReadWritePaths=/var/lib/ah /var/lib/cloud")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never")
             && script.contains("Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin")
-            && script.contains("Environment=AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock")
+            && script.contains("Environment=AGENTHARBORFS_INTERPOSE_SOCKET=/var/lib/agentharborfs-daemon/agentharborfs.sock")
             && script.contains("Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell")
             && script.contains("Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell")
             && script.contains("Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop")
@@ -1166,32 +1166,32 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("AmbientCapabilities=CAP_CHOWN")
             && script.contains("/etc/sudoers.d/ah-enroll-local-ah")
             && script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-            && script.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES")
+            && script.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES")
             && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *"),
         "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge authorized and usable"
     );
-    let early_agentfs_repair = script
-        .find("ah_linux_vm_install_agentfs_daemon_systemd_override no-build")
-        .expect("Linux VM bootstrap must repair agentfs-daemon before expensive nix warmup");
+    let early_agentharborfs_repair = script
+        .find("ah_linux_vm_install_agentharborfs_daemon_systemd_override no-build")
+        .expect("Linux VM bootstrap must repair agentharborfs-daemon before expensive nix warmup");
     let warm_nix_develop = script
         .find("    ah_project_warm_nix_develop \"$PROJECT_ROOT\"")
         .expect("Linux VM bootstrap must warm the configured nix devshell");
-    let fallback_agentfs_repair = script
-        .rfind("    ah_linux_vm_install_agentfs_daemon_systemd_override\n")
+    let fallback_agentharborfs_repair = script
+        .rfind("    ah_linux_vm_install_agentharborfs_daemon_systemd_override\n")
         .expect(
-            "Linux VM bootstrap must keep the build-capable agentfs-daemon repair after nix warmup",
+            "Linux VM bootstrap must keep the build-capable agentharborfs-daemon repair after nix warmup",
         );
     assert!(
-        early_agentfs_repair < warm_nix_develop,
-        "Linux VM bootstrap must repair stale agentfs-daemon.service before nix develop warmup so the service does not crash-loop during slow image materialization"
+        early_agentharborfs_repair < warm_nix_develop,
+        "Linux VM bootstrap must repair stale agentharborfs-daemon.service before nix develop warmup so the service does not crash-loop during slow image materialization"
     );
     assert!(
-        warm_nix_develop < fallback_agentfs_repair,
-        "Linux VM bootstrap must keep a build-capable agentfs-daemon repair after nix develop warmup when no host binary was injected"
+        warm_nix_develop < fallback_agentharborfs_repair,
+        "Linux VM bootstrap must keep a build-capable agentharborfs-daemon repair after nix develop warmup when no host binary was injected"
     );
     assert!(
-        !script.contains("/etc/systemd/system/agentfs-daemon.service.d"),
-        "agentfs-daemon repair must use the writable systemd override-root fallback; \
+        !script.contains("/etc/systemd/system/agentharborfs-daemon.service.d"),
+        "agentharborfs-daemon repair must use the writable systemd override-root fallback; \
          /etc/systemd/system is read-only in the Linux VM image-build stage"
     );
 }
@@ -1263,8 +1263,8 @@ fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Res
                 ),
                 (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
                 (
-                    "${CARGO_TARGET_DIR:-target}/debug/agentfs-daemon",
-                    "/tmp/ah-vm-build/host-agentfs-daemon",
+                    "${CARGO_TARGET_DIR:-target}/debug/agentharborfs-daemon",
+                    "/tmp/ah-vm-build/host-agentharborfs-daemon",
                 ),
             ],
         ),
@@ -2715,7 +2715,7 @@ ah_project_checkout_from_source() {
   printf 'checkout:%s:%s\n' "$1" "$2" >>"$AH_TEST_CALL_LOG"
   return 97
 }
-ah_project_install_agentfs_interpose_shim() { :; }
+ah_project_install_agentharborfs_interpose_shim() { :; }
 "#,
         )?;
         fs::write(
@@ -2796,7 +2796,7 @@ ah_project_checkout_from_source() {
   printf 'checkout:%s:%s\n' "$1" "$2" >>"$AH_TEST_CALL_LOG"
   return 97
 }
-ah_project_install_agentfs_interpose_shim() { :; }
+ah_project_install_agentharborfs_interpose_shim() { :; }
 ah_project_can_sudo() { return 1; }
 "#,
                 )?;
@@ -2907,7 +2907,7 @@ ah_project_checkout_from_source() {
   printf 'checkout:%s:%s\n' "$1" "$2" >>"$AH_TEST_CALL_LOG"
   return 97
 }
-ah_project_install_agentfs_interpose_shim() { :; }
+ah_project_install_agentharborfs_interpose_shim() { :; }
 ah_project_can_sudo() { return 1; }
 "#,
         )?;
@@ -3248,7 +3248,7 @@ fn devcontainer_finalizer_accepts_explicit_in_place_without_provider_materializa
             br#"ah_project_checkout_from_source() {
   printf 'checkout:%s:%s:%s\n' "$1" "$2" "$3" >>"$AH_TEST_CALL_LOG"
 }
-ah_project_install_agentfs_interpose_shim() { :; }
+ah_project_install_agentharborfs_interpose_shim() { :; }
 ah_project_can_sudo() { return 1; }
 "#,
         )?;
@@ -4249,7 +4249,7 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             bootstrap_script.contains("/etc/sudoers.d/ah-enroll-local-ah")
                 && bootstrap_script.contains("/usr/local/bin/ah --log-file /dev/null server drop-privs-exec *")
                 && bootstrap_script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-                && bootstrap_script.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+                && bootstrap_script.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
             "devcontainer bootstrap must grant the narrow drop-privs bridge for the host-built ah binary"
         );
         assert!(
@@ -9050,7 +9050,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             && nix_module.contains("/usr/local/bin/ah --log-file /dev/null server drop-privs-exec *")
             && nix_module.contains("NoNewPrivileges = false")
             && nix_module.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-            && nix_module.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+            && nix_module.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
     assert!(
@@ -9143,15 +9143,15 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          devshell warmup substitutes cached dependencies instead of building them from source"
     );
     assert!(
-        nix_base.contains("package = pkgs.agentfs-daemon;")
-            && !nix_base.contains("package = pkgs.agentfs-daemon or ahPackage;"),
-        "NixOS VM base must use the split agentfs-daemon package and must not fall back \
-         to the CLI package, which does not provide bin/agentfs-daemon"
+        nix_base.contains("package = pkgs.agentharborfs-daemon;")
+            && !nix_base.contains("package = pkgs.agentharborfs-daemon or ahPackage;"),
+        "NixOS VM base must use the split agentharborfs-daemon package and must not fall back \
+         to the CLI package, which does not provide bin/agentharborfs-daemon"
     );
     assert!(
-        nix_base.contains("pkgs.agentfs-interpose-shim"),
-        "NixOS VM base must install the AgentFS interpose shim package so in-VM \
-         AgentFS sessions can preload file-I/O interception without source-tree repair"
+        nix_base.contains("pkgs.agentharborfs-interpose-shim"),
+        "NixOS VM base must install the AgentHarborFS interpose shim package so in-VM \
+         AgentHarborFS sessions can preload file-I/O interception without source-tree repair"
     );
     assert!(
         nix_base.contains("--idle-shutdown never"),
@@ -9159,55 +9159,57 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          owns session cleanup and long-running reviews must not lose their control stream"
     );
     assert!(
-        nix_base
-            .contains("systemd.services.ah-enrollment-daemon.environment.AGENTFS_INTERPOSE_SOCKET")
-            && nix_base.contains("config.services.agentfs-daemon.socketPath"),
-        "NixOS VM base must pass the AgentFS daemon socket into ah-enrollment-daemon so VM sessions can prepare AgentFS branches"
+        nix_base.contains(
+            "systemd.services.ah-enrollment-daemon.environment.AGENTHARBORFS_INTERPOSE_SOCKET"
+        ) && nix_base.contains("config.services.agentharborfs-daemon.socketPath"),
+        "NixOS VM base must pass the AgentHarborFS daemon socket into ah-enrollment-daemon so VM sessions can prepare AgentHarborFS branches"
     );
     let packages_nix =
         fs::read_to_string(repo.join("nix/packages.nix")).expect("read packages.nix");
     assert!(
-        packages_nix.contains("agentfs-interpose-shim-portable")
-            && packages_nix.contains("agentfs-daemon-portable")
-            && packages_nix.contains("agentfs-interpose-shim-binary")
-            && packages_nix.contains("agentfs-daemon-binary"),
-        "Nix package outputs must expose both Nix-native and portable AgentFS daemon/shim \
+        packages_nix.contains("agentharborfs-interpose-shim-portable")
+            && packages_nix.contains("agentharborfs-daemon-portable")
+            && packages_nix.contains("agentharborfs-interpose-shim-binary")
+            && packages_nix.contains("agentharborfs-daemon-binary"),
+        "Nix package outputs must expose both Nix-native and portable AgentHarborFS daemon/shim \
          artifacts for VM images, devcontainers, nFPM packages, and portable tarballs"
     );
     let sc27_base_images =
         fs::read_to_string(repo.join("nix/sc27-base-images.nix")).expect("read SC27 image wiring");
     assert!(
-        sc27_base_images.contains("agentfs-daemon = self'.packages.agentfs-daemon;")
-            && sc27_base_images
-                .contains("agentfs-interpose-shim = self'.packages.agentfs-interpose-shim;"),
-        "SC27 NixOS image overlay must provide split AgentFS daemon and shim packages so \
-         in-VM AgentFS services have executable/control-plane and preload payloads"
+        sc27_base_images.contains("agentharborfs-daemon = self'.packages.agentharborfs-daemon;")
+            && sc27_base_images.contains(
+                "agentharborfs-interpose-shim = self'.packages.agentharborfs-interpose-shim;"
+            ),
+        "SC27 NixOS image overlay must provide split AgentHarborFS daemon and shim packages so \
+         in-VM AgentHarborFS services have executable/control-plane and preload payloads"
     );
-    let agentfs_module = fs::read_to_string(repo.join("nix/nixos-modules/agentfs-daemon.nix"))
-        .expect("read AgentFS daemon module");
+    let agentharborfs_module =
+        fs::read_to_string(repo.join("nix/nixos-modules/agentharborfs-daemon.nix"))
+            .expect("read AgentHarborFS daemon module");
     assert!(
-        agentfs_module.contains("requires a package providing bin/agentfs-daemon")
-            && !agentfs_module.contains("pkgs.agent-harbor or pkgs.ah"),
-        "AgentFS daemon NixOS module must fail loudly when the daemon package is missing \
+        agentharborfs_module.contains("requires a package providing bin/agentharborfs-daemon")
+            && !agentharborfs_module.contains("pkgs.agent-harbor or pkgs.ah"),
+        "AgentHarborFS daemon NixOS module must fail loudly when the daemon package is missing \
          instead of silently selecting an AH CLI package"
     );
     assert!(
-        agentfs_module.contains(
-            "unitConfig.ConditionPathIsExecutable = \"${cfg.package}/bin/agentfs-daemon\";"
+        agentharborfs_module.contains(
+            "unitConfig.ConditionPathIsExecutable = \"${cfg.package}/bin/agentharborfs-daemon\";"
         ),
-        "AgentFS daemon NixOS service must skip cleanly when a cached base image carries \
+        "AgentHarborFS daemon NixOS service must skip cleanly when a cached base image carries \
          a stale daemon store path instead of restart-looping before project bootstrap can repair it"
     );
     assert!(
-        agentfs_module.contains("socketGroup = lib.mkOption")
-            && agentfs_module.contains("default = \"ah-enroll-client\"")
-            && agentfs_module.contains(
-                "\"d /var/lib/agentfs-daemon                 2750 root ${cfg.socketGroup} -\""
+        agentharborfs_module.contains("socketGroup = lib.mkOption")
+            && agentharborfs_module.contains("default = \"ah-enroll-client\"")
+            && agentharborfs_module.contains(
+                "\"d /var/lib/agentharborfs-daemon                 2750 root ${cfg.socketGroup} -\""
             )
-            && agentfs_module.contains("ExecStartPre = [")
-            && agentfs_module.contains("-${pkgs.coreutils}/bin/rm -f ${cfg.socketPath}")
-            && agentfs_module.contains("UMask = \"0007\""),
-        "AgentFS daemon NixOS service must create and repair a group-reachable socket \
+            && agentharborfs_module.contains("ExecStartPre = [")
+            && agentharborfs_module.contains("-${pkgs.coreutils}/bin/rm -f ${cfg.socketPath}")
+            && agentharborfs_module.contains("UMask = \"0007\""),
+        "AgentHarborFS daemon NixOS service must create and repair a group-reachable socket \
          directory with a cooperative umask so in-VM enrollment clients can connect \
          without falling back to raw workspace execution"
     );
@@ -9244,14 +9246,14 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS devcontainer sudoers must preserve the agent devshell runtime env through the drop-privs bridge"
     );
     assert!(
-        sc28.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
-        "NixOS devcontainer sudoers must preserve AgentFS interpose branch and preload env through the drop-privs bridge"
+        sc28.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+        "NixOS devcontainer sudoers must preserve AgentHarborFS interpose branch and preload env through the drop-privs bridge"
     );
     assert!(
-        sc28.contains("agentfsInterposeShimPackage")
-            && sc28.contains("agentfs-interpose-shim-binary"),
-        "NixOS devcontainer images must include the AgentFS interpose shim package so \
-         containerized sessions can preload AgentFS branches without host filesystem access"
+        sc28.contains("agentharborfsInterposeShimPackage")
+            && sc28.contains("agentharborfs-interpose-shim-binary"),
+        "NixOS devcontainer images must include the AgentHarborFS interpose shim package so \
+         containerized sessions can preload AgentHarborFS branches without host filesystem access"
     );
     assert!(
         sc28.contains("includeNixDB = true;"),
@@ -9346,7 +9348,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             ) && text.contains(
                 "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *"
             ) && text.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-                && text.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+                && text.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
             "{dockerfile} must grant only the internal drop-privs helper to ah-enroll"
         );
     }
@@ -9358,9 +9360,9 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         let text = fs::read_to_string(repo.join(dockerfile))
             .unwrap_or_else(|error| panic!("read {dockerfile}: {error}"));
         assert!(
-            text.contains("AH_AGENTFS_INTERPOSE_SHIM_PATH")
-                && text.contains("install-agentfs-interpose-shim.sh"),
-            "{dockerfile} must accept and install a build-time AgentFS interpose shim \
+            text.contains("AH_AGENTHARBORFS_INTERPOSE_SHIM_PATH")
+                && text.contains("install-agentharborfs-interpose-shim.sh"),
+            "{dockerfile} must accept and install a build-time AgentHarborFS interpose shim \
              instead of requiring write access to the host source tree"
         );
     }
@@ -9368,10 +9370,10 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         fs::read_to_string(repo.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"))
             .expect("read shared project bootstrap helper");
     assert!(
-        project_common.contains("ah_project_install_agentfs_interpose_shim")
-            && project_common.contains("AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH")
-            && project_common.contains("/usr/local/lib/libagentfs_interpose_shim.so"),
-        "shared VM/devcontainer project bootstrap must install a provided AgentFS interpose \
+        project_common.contains("ah_project_install_agentharborfs_interpose_shim")
+            && project_common.contains("AH_HOST_AGENTHARBORFS_INTERPOSE_SHIM_PATH")
+            && project_common.contains("/usr/local/lib/libagentharborfs_interpose_shim.so"),
+        "shared VM/devcontainer project bootstrap must install a provided AgentHarborFS interpose \
          shim at the runtime path used by in-guest ah launches"
     );
     for bootstrap in [
@@ -9381,9 +9383,9 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         let text = fs::read_to_string(repo.join(bootstrap))
             .unwrap_or_else(|error| panic!("read {bootstrap}: {error}"));
         assert!(
-            text.contains("ah_project_install_agentfs_interpose_shim \"$SOURCE_ROOT\""),
-            "{bootstrap} must install the AgentFS interpose shim before sessions prepare \
-             AgentFS branches"
+            text.contains("ah_project_install_agentharborfs_interpose_shim \"$SOURCE_ROOT\""),
+            "{bootstrap} must install the AgentHarborFS interpose shim before sessions prepare \
+             AgentHarborFS branches"
         );
     }
     let linux_vm_bootstrap =
@@ -9410,7 +9412,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/bin/ah --log-file /dev/null server drop-privs-exec *")
             && postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *")
             && postinstall.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-            && postinstall.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+            && postinstall.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
         "Linux postinstall must install the same narrow drop-privs sudoers bridge"
     );
 
@@ -9669,7 +9671,7 @@ fn devcontainer_tini_entrypoint_drops_root_before_enrollment_agent() {
         .env("NIX_CONFIG", "experimental-features = nix-command flakes")
         .env("AH_NIX_DEVSHELL", "ci")
         .env("AH_AGENT_NIX_DEVELOP", "always")
-        .env("AGENTFS_INTERPOSE_SOCKET", "/run/agentfs.sock")
+        .env("AGENTHARBORFS_INTERPOSE_SOCKET", "/run/agentharborfs.sock")
         .env("AH_EXTRAS_BUNDLE_BASE64", "extras")
         .output()
         .expect("execute extracted tini entrypoint");
@@ -9701,7 +9703,7 @@ fn devcontainer_tini_entrypoint_drops_root_before_enrollment_agent() {
         "NIX_CONFIG=experimental-features = nix-command flakes".to_string(),
         "AH_NIX_DEVSHELL=ci".to_string(),
         "AH_AGENT_NIX_DEVELOP=always".to_string(),
-        "AGENTFS_INTERPOSE_SOCKET=/run/agentfs.sock".to_string(),
+        "AGENTHARBORFS_INTERPOSE_SOCKET=/run/agentharborfs.sock".to_string(),
         "AH_EXTRAS_BUNDLE_BASE64=extras".to_string(),
         "/usr/local/bin/ah".to_string(),
         "server".to_string(),

@@ -1267,13 +1267,13 @@ struct AgentHomeSessionPruneReport {
 ///
 /// The patterns correspond to different snapshot providers:
 /// - `git-worktrees/` - Git worktree-based isolation
-/// - `agentfs/` - AgentFS FUSE-based isolation
+/// - `agentharborfs/` - AgentHarborFS FUSE-based isolation
 /// - `zfs/` - ZFS snapshot-based isolation (cache path)
 /// - `btrfs/` - Btrfs snapshot-based isolation
 /// - `ah-zfs-clones/` - ZFS clone mountpoints (see `zfs.rs` mount_root at `/tmp/ah-zfs-clones/`)
 const ISOLATION_PATH_PATTERNS: &[&str] = &[
     "/.cache/ah/git-worktrees/",
-    "/.cache/ah/agentfs/",
+    "/.cache/ah/agentharborfs/",
     "/.cache/ah/zfs/",
     "/.cache/ah/btrfs/",
     "/tmp/ah-zfs-clones/",
@@ -1282,7 +1282,7 @@ const ISOLATION_PATH_PATTERNS: &[&str] = &[
 /// Checks if a path is already within an Agent Harbor isolated workspace.
 ///
 /// This function detects whether the given path is under one of the Agent Harbor
-/// isolation directories (e.g., `~/.cache/ah/git-worktrees/`, `~/.cache/ah/agentfs/`).
+/// isolation directories (e.g., `~/.cache/ah/git-worktrees/`, `~/.cache/ah/agentharborfs/`).
 /// When running inside an already-isolated workspace, additional workspace preparation
 /// should be skipped to prevent double-isolation and ensure nested agent invocations
 /// work correctly.
@@ -1900,7 +1900,7 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")
         || key.starts_with("AH_H5_FS_INTERPOSE_")
-        || key.starts_with("AGENTFS_INTERPOSE_")
+        || key.starts_with("AGENTHARBORFS_INTERPOSE_")
 }
 
 /// Build the complete environment for an untrusted local-sandbox agent.
@@ -2504,7 +2504,7 @@ impl AgentStartArgs {
             "git" => ah_fs_snapshots::SnapshotProviderKind::Git,
             "zfs" => ah_fs_snapshots::SnapshotProviderKind::Zfs,
             "btrfs" => ah_fs_snapshots::SnapshotProviderKind::Btrfs,
-            "agentfs" => ah_fs_snapshots::SnapshotProviderKind::AgentFs,
+            "agentharborfs" => ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs,
             "disable" => ah_fs_snapshots::SnapshotProviderKind::Disable,
             _ => {
                 tracing::warn!(
@@ -4064,31 +4064,31 @@ impl AgentStartArgs {
             "Agent workspace prepared"
         );
 
-        // When using agentfs-interpose workspace, inject the interpose shim so
-        // the agent's file I/O goes through the AgentFS overlay.
+        // When using agentharborfs-interpose workspace, inject the interpose shim so
+        // the agent's file I/O goes through the AgentHarborFS overlay.
         if let Some(ref workspace) = prepared_workspace {
-            if workspace.provider == ah_fs_snapshots::SnapshotProviderKind::AgentFs
+            if workspace.provider == ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs
                 && matches!(
                     self.fs_snapshots,
-                    crate::tui::FsSnapshotsType::AgentfsInterpose
-                        | crate::tui::FsSnapshotsType::Agentfs
+                    crate::tui::FsSnapshotsType::AgentHarborFsInterpose
+                        | crate::tui::FsSnapshotsType::AgentHarborFs
                 )
             {
-                if let Some(shim_path) = crate::sandbox::find_agentfs_interpose_shim() {
+                if let Some(shim_path) = crate::sandbox::find_agentharborfs_interpose_shim() {
                     let preload_var = if cfg!(target_os = "macos") {
                         "DYLD_INSERT_LIBRARIES"
                     } else {
                         "LD_PRELOAD"
                     };
 
-                    // SBI-M4b sibling — AgentFS static-binary LEAK guard. The
-                    // agentfs-interpose shim rides LD_PRELOAD, which is a NO-OP on
+                    // SBI-M4b sibling — AgentHarborFS static-binary LEAK guard. The
+                    // agentharborfs-interpose shim rides LD_PRELOAD, which is a NO-OP on
                     // an LD_PRELOAD-immune (static / static-pie / Go, no PT_INTERP)
                     // agent such as grok — so injecting it here would silently let
                     // the agent's file writes LEAK to the host FS while the harness
                     // believes the overlay is active. Mirror the SBI-M4b gate: when
                     // the resolved agent binary is immune, DO NOT inject the no-op
-                    // preload and either (hybrid) hand the AgentFS socket to the
+                    // preload and either (hybrid) hand the AgentHarborFS socket to the
                     // in-tracee H5 file interpose, or fail loud (never leak).
                     // Dynamic agents fall straight through — byte-identical.
                     // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b sibling)
@@ -4105,7 +4105,7 @@ impl AgentStartArgs {
                     if static_immune {
                         // The interpose socket the shim would have used; hand it to
                         // the in-tracee H5 file policy under hybrid, else fail loud.
-                        let interpose_socket = std::env::var("AGENTFS_INTERPOSE_SOCKET")
+                        let interpose_socket = std::env::var("AGENTHARBORFS_INTERPOSE_SOCKET")
                             .ok()
                             .filter(|v| !v.is_empty());
                         let method = std::env::var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD")
@@ -4113,51 +4113,52 @@ impl AgentStartArgs {
                             .or_else(|| std::env::var("AH_STATIC_INTERCEPT").ok());
                         if method.as_deref() == Some("hybrid") {
                             if let Some(sock) = interpose_socket {
-                                let prefix = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
-                                    .ok()
-                                    .filter(|v| !v.is_empty())
-                                    .unwrap_or_else(|| "/".to_string());
+                                let prefix =
+                                    std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT")
+                                        .ok()
+                                        .filter(|v| !v.is_empty())
+                                        .unwrap_or_else(|| "/".to_string());
                                 std::env::set_var("AH_H5_FS_INTERPOSE_SOCKET", &sock);
                                 std::env::set_var("AH_H5_FS_INTERPOSE_PREFIX", &prefix);
                                 tracing::info!(
-                                    target: "ah::agent::agentfs",
+                                    target: "ah::agent::agentharborfs",
                                     socket = %sock,
                                     prefix = %prefix,
-                                    "AgentFS interpose: static agent — routing file mutations \
+                                    "AgentHarborFS interpose: static agent — routing file mutations \
                                      to the in-tracee H5 policy (hybrid) instead of the no-op \
                                      LD_PRELOAD shim"
                                 );
                             } else {
                                 tracing::warn!(
-                                    target: "ah::agent::agentfs",
-                                    "AgentFS interpose requested for a static agent under hybrid, \
-                                     but AGENTFS_INTERPOSE_SOCKET is unset — no endpoint to \
+                                    target: "ah::agent::agentharborfs",
+                                    "AgentHarborFS interpose requested for a static agent under hybrid, \
+                                     but AGENTHARBORFS_INTERPOSE_SOCKET is unset — no endpoint to \
                                      forward to; skipping the no-op preload"
                                 );
                             }
                         } else {
                             anyhow::bail!(
-                                "AgentFS file-interposition (--fs-snapshots agentfs-interpose) was \
+                                "AgentHarborFS file-interposition (--fs-snapshots agentharborfs-interpose) was \
                                  requested for a static / LD_PRELOAD-immune agent ({agent_software:?}), \
-                                 but the agentfs-interpose shim rides LD_PRELOAD and cannot load into \
+                                 but the agentharborfs-interpose shim rides LD_PRELOAD and cannot load into \
                                  it — the agent's file writes would LEAK to the host FS. Re-run with \
                                  `--static-syscall-interception-method hybrid` so the in-tracee H5 \
-                                 file policy forwards the agent's file mutations to the AgentFS \
+                                 file policy forwards the agent's file mutations to the AgentHarborFS \
                                  overlay endpoint."
                             );
                         }
                     } else {
                         std::env::set_var(preload_var, prepend_path_var(preload_var, &shim_path));
                         tracing::info!(
-                            target: "ah::agent::agentfs",
+                            target: "ah::agent::agentharborfs",
                             shim = %shim_path.display(),
-                            "Injecting AgentFS interpose shim via {preload_var}"
+                            "Injecting AgentHarborFS interpose shim via {preload_var}"
                         );
                     }
                 } else {
                     tracing::warn!(
-                        "AgentFS interpose shim not found; file I/O interposition disabled. \
-                         Build with: cargo build -p agentfs-interpose-shim"
+                        "AgentHarborFS interpose shim not found; file I/O interposition disabled. \
+                         Build with: cargo build -p agentharborfs-interpose-shim"
                     );
                 }
             }
@@ -4801,8 +4802,8 @@ impl AgentStartArgs {
                     // Restricted sessions also use slirp, but only when an
                     // enforceable deny-by-default LLM/broker policy is present.
                     allow_internet: egress_plan.allow_internet,
-                    agentfs_overlay: None, // AgentFS bind-mount not configured for agent start
-                    agentfs_interpose_runtime_dir: None,
+                    agentharborfs_overlay: None, // AgentHarborFS bind-mount not configured for agent start
+                    agentharborfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
                     init_files: vec![],
                     // IP-literal endpoints cannot populate the DNS-informed
@@ -5051,7 +5052,7 @@ impl AgentStartArgs {
                         // enforced. Running anyway would advertise an
                         // isolation property the sandbox does not provide,
                         // which is a security hole rather than a degraded
-                        // mode — so fail loud, exactly as the AgentFS
+                        // mode — so fail loud, exactly as the AgentHarborFS
                         // interpose path does when its shim is missing.
                         return Err(anyhow::anyhow!(
                             "network isolation is required for this session (--allow-network \
@@ -6888,7 +6889,7 @@ impl AgentStartArgs {
             let command_redirect = command_redirect_from_config(&config);
             // Seed the shim merge from the value ALREADY pending on the agent
             // config (NOT `ah`'s process env): for a remote session
-            // `remote_agent_env` has set `LD_PRELOAD=<agentfs-interpose-shim>` on
+            // `remote_agent_env` has set `LD_PRELOAD=<agentharborfs-interpose-shim>` on
             // the config, and the agent must carry BOTH the FS-interpose and
             // command-trace shims. Seeding from the process env (empty) would
             // overwrite the FS shim and the agent's file edits would leak to the
@@ -7012,7 +7013,7 @@ impl AgentStartArgs {
         }
 
         // Set snapshot command to use full path to ah agent fs snapshot.
-        // Suppress stderr so that provider-unavailable errors (e.g. no AgentFS daemon,
+        // Suppress stderr so that provider-unavailable errors (e.g. no AgentHarborFS daemon,
         // no btrfs/zfs backing) don't pollute the agent's terminal output when the hook
         // fires but no snapshot provider is configured.
         if let Ok(ah_path) = ah_full_path() {
@@ -11934,7 +11935,7 @@ fn prepend_path_var(var: &str, shim_path: &Path) -> String {
 /// config** rather than `ah`'s own process env.
 ///
 /// This is the remote-session-correct merge: a remote `ah ssh` / `ah task
-/// --remote` launch sets `LD_PRELOAD=<agentfs-interpose-shim>` on the agent
+/// --remote` launch sets `LD_PRELOAD=<agentharborfs-interpose-shim>` on the agent
 /// config (via `remote_agent_env`, flowing in as `--agent-flags`), and the
 /// command-trace block must then *prepend* the command-trace shim so the agent
 /// loads BOTH libraries. Reading `std::env::var(var)` (as `prepend_path_var`
@@ -12257,7 +12258,7 @@ mod tests {
 
     /// SSH-Remote-Sessions gap #1: the command-trace shim injection must merge
     /// with the `LD_PRELOAD` ALREADY pending on the agent config (e.g. the
-    /// AgentFS FS-interpose shim set by `remote::remote_agent_env`), NOT with
+    /// AgentHarborFS FS-interpose shim set by `remote::remote_agent_env`), NOT with
     /// `ah`'s own (empty) process env. Both shims must end up colon-joined so the
     /// agent's file ops AND its launched commands are interposed. The regression
     /// this guards: reading `std::env::var("LD_PRELOAD")` and then
@@ -12268,7 +12269,7 @@ mod tests {
     /// @spec specs/Public/SSH-Remote-Sessions.md
     #[test]
     fn prepend_path_var_in_config_merges_with_pending_fs_shim() {
-        let fs_shim = "/lib/libagentfs_interpose_shim.so";
+        let fs_shim = "/lib/libagentharborfs_interpose_shim.so";
         let cmdtrace_shim = Path::new("/lib/libah_command_trace_shim.so");
 
         // The agent config already carries the FS-interpose shim (as
@@ -18133,7 +18134,7 @@ trust_level = "trusted"
     /// Verifies that workspace preparation detects already-isolated paths.
     ///
     /// When the current directory is under one of the Agent Harbor isolation
-    /// directories (~/.cache/ah/git-worktrees/, ~/.cache/ah/agentfs/, etc.),
+    /// directories (~/.cache/ah/git-worktrees/, ~/.cache/ah/agentharborfs/, etc.),
     /// workspace preparation should be skipped to prevent double-isolation.
     /// This is critical for nested agent invocations where an outer agent
     /// spawns an inner agent - the inner agent should not attempt to create
@@ -18162,29 +18163,30 @@ trust_level = "trusted"
         );
     }
 
-    /// Verifies detection of AgentFS isolation paths.
+    /// Verifies detection of AgentHarborFS isolation paths.
     ///
-    /// AgentFS is a FUSE-based filesystem that provides copy-on-write
-    /// semantics for agent workspaces. Paths under ~/.cache/ah/agentfs/
+    /// AgentHarborFS is a FUSE-based filesystem that provides copy-on-write
+    /// semantics for agent workspaces. Paths under ~/.cache/ah/agentharborfs/
     /// should be recognized as already isolated.
     ///
     /// @tag workspace
     /// @tag unit
     #[test]
-    fn test_is_already_isolated_workspace_detects_agentfs() {
+    fn test_is_already_isolated_workspace_detects_agentharborfs() {
         use std::path::Path;
 
-        let agentfs_path = Path::new("/home/user/.cache/ah/agentfs/session-456/project");
+        let agentharborfs_path =
+            Path::new("/home/user/.cache/ah/agentharborfs/session-456/project");
         assert!(
-            super::is_already_isolated_workspace(agentfs_path),
-            "Path within agentfs should be detected as isolated"
+            super::is_already_isolated_workspace(agentharborfs_path),
+            "Path within agentharborfs should be detected as isolated"
         );
 
-        let agentfs_nested =
-            Path::new("/home/user/.cache/ah/agentfs/session-456/project/deep/nested/file.rs");
+        let agentharborfs_nested =
+            Path::new("/home/user/.cache/ah/agentharborfs/session-456/project/deep/nested/file.rs");
         assert!(
-            super::is_already_isolated_workspace(agentfs_nested),
-            "Deeply nested path within agentfs should be detected as isolated"
+            super::is_already_isolated_workspace(agentharborfs_nested),
+            "Deeply nested path within agentharborfs should be detected as isolated"
         );
     }
 
@@ -18310,8 +18312,8 @@ trust_level = "trusted"
         );
 
         // Partial pattern match - missing trailing slash in directory name
-        // This path contains "agentfs" as a file/directory name, not the pattern
-        let partial_match = Path::new("/home/user/.cache/ah/agentfs-backup");
+        // This path contains "agentharborfs" as a file/directory name, not the pattern
+        let partial_match = Path::new("/home/user/.cache/ah/agentharborfs-backup");
         assert!(
             !super::is_already_isolated_workspace(partial_match),
             "Partial pattern without trailing slash should NOT be detected as isolated"
@@ -18357,7 +18359,7 @@ trust_level = "trusted"
         );
 
         // macOS-style home directory
-        let macos_path = Path::new("/Users/bob/.cache/ah/agentfs/project");
+        let macos_path = Path::new("/Users/bob/.cache/ah/agentharborfs/project");
         assert!(
             super::is_already_isolated_workspace(macos_path),
             "macOS-style path should be detected as isolated"
@@ -18395,8 +18397,8 @@ trust_level = "trusted"
             "git-worktrees pattern should be defined"
         );
         assert!(
-            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/agentfs/"),
-            "agentfs pattern should be defined"
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/agentharborfs/"),
+            "agentharborfs pattern should be defined"
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/zfs/"),

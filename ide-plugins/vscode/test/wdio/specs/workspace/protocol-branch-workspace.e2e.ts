@@ -11,14 +11,14 @@ import { browser, expect } from '@wdio/globals';
 import { writeEvidence } from '../../helpers/artifacts';
 import {
   allSidebarTaskHistory,
-  createAgentFsBranch,
+  createAgentHarborFsBranch,
   createSnapshot,
   daemonBaseUrl,
   getTaskSessions,
   postSingleTaskScenario,
   waitFor,
   waitForTaskActivity,
-  type AgentFsBranchInfo,
+  type AgentHarborFsBranchInfo,
   type PostedScenarioTask,
 } from '../../helpers/scenario';
 import { AgentHarborSidebar } from '../../helpers/webview';
@@ -279,10 +279,10 @@ async function taskBranchId(taskAssertionId: string): Promise<string> {
       const directBranchId = sidebar.sessions
         .map(session => {
           const record = session as typeof session & {
-            agentfsBranchId?: string;
-            agentfs_branch_id?: string;
+            agentharborfsBranchId?: string;
+            agentharborfs_branch_id?: string;
           };
-          return record.agentfsBranchId ?? record.agentfs_branch_id;
+          return record.agentharborfsBranchId ?? record.agentharborfs_branch_id;
         })
         .find((value): value is string => typeof value === 'string' && value.length > 0);
       if (directBranchId !== undefined) {
@@ -309,11 +309,14 @@ async function taskBranchId(taskAssertionId: string): Promise<string> {
       return undefined;
     },
     15_000,
-    `task ${taskAssertionId} to expose an AgentFS branch id`,
+    `task ${taskAssertionId} to expose an AgentHarborFS branch id`,
   );
 }
 
-async function seedTaskBranch(task: PostedScenarioTask, name: string): Promise<AgentFsBranchInfo> {
+async function seedTaskBranch(
+  task: PostedScenarioTask,
+  name: string,
+): Promise<AgentHarborFsBranchInfo> {
   const sessionId = task.response.session_ids[0];
   if (sessionId === undefined) {
     throw new Error(`task ${task.taskId} did not create a root session`);
@@ -323,7 +326,7 @@ async function seedTaskBranch(task: PostedScenarioTask, name: string): Promise<A
     sessionId,
     name: `${name}-base`,
   });
-  return createAgentFsBranch({
+  return createAgentHarborFsBranch({
     fromSnapshot: base.id,
     name,
     sessionId,
@@ -405,11 +408,15 @@ describe('Agent Harbor BranchFS protocol workspace mode', () => {
     );
     expect(focusEvidence.mode).toBe('protocol-branch-workspace');
     expect(focusEvidence.result.branchId).toBe(secondBranchId);
-    expect(focusEvidence.result.folderUri).toBe(`agentfs://branches/${secondBranchId}/`);
+    expect(focusEvidence.result.folderUri).toBe(`agentharborfs://branches/${secondBranchId}/`);
     expect(focusEvidence.result.action).toContain('protocol-folder');
-    expect(focusEvidence.workspaceFolderUris).toContain(`agentfs://branches/${secondBranchId}/`);
-    expect(updateEvidence.uri).toBe(`agentfs://branches/${secondBranchId}/`);
-    expect(updateEvidence.workspaceFolderUris).toContain(`agentfs://branches/${secondBranchId}/`);
+    expect(focusEvidence.workspaceFolderUris).toContain(
+      `agentharborfs://branches/${secondBranchId}/`,
+    );
+    expect(updateEvidence.uri).toBe(`agentharborfs://branches/${secondBranchId}/`);
+    expect(updateEvidence.workspaceFolderUris).toContain(
+      `agentharborfs://branches/${secondBranchId}/`,
+    );
 
     const forbiddenRetargetEvidence = (await readExtensionEvidence()).filter(
       evidence =>

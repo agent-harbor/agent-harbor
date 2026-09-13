@@ -41,15 +41,15 @@ targets:
           SWIFT_OPTIMIZATION_LEVEL: -O
           SWIFT_COMPILATION_MODE: wholemodule
     dependencies:
-      - target: AgentFSKitExtension
+      - target: AgentHarborFSKitExtension
         embed: true
         codeSign: false
 
-  AgentFSKitExtension:
+  AgentHarborFSKitExtension:
     type: extensionkit-extension
     platform: macOS
     sources:
-      - path: ../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension
+      - path: ../../../adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension
         excludes:
           - Info.plist
           - '*.entitlements'
@@ -58,18 +58,20 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.agentharbor.AgentHarbor.AgentHarborFS
-        CODE_SIGN_ENTITLEMENTS: ../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements
+        CODE_SIGN_ENTITLEMENTS: ../../../adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements
         LIBRARY_SEARCH_PATHS:
-          ['$(PROJECT_DIR)/../../../adapters/macos/xcode/AgentFSKitExtension/libs']
+          ['$(PROJECT_DIR)/../../../adapters/macos/xcode/AgentHarborFSKitExtension/libs']
         MACOSX_DEPLOYMENT_TARGET: 15.4
         ENABLE_HARDENED_RUNTIME: true
         SWIFT_OBJC_INTEROP_MODE: objcxx
         SWIFT_INCLUDE_PATHS:
-          ['$(PROJECT_DIR)/../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension']
-        OTHER_LDFLAGS: ['-lagentfs_fskit_unified']
+          [
+            '$(PROJECT_DIR)/../../../adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension',
+          ]
+        OTHER_LDFLAGS: ['-lagentharborfs_fskit_unified']
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: 22N368X833
-        INFOPLIST_FILE: ../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/Info.plist
+        INFOPLIST_FILE: ../../../adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/Info.plist
     dependencies:
       - framework: FSKit.framework
         embed: false
@@ -79,7 +81,7 @@ schemes:
     build:
       targets:
         AgentHarbor: all
-        AgentFSKitExtension: all
+        AgentHarborFSKitExtension: all
     run:
       config: Debug
     archive:

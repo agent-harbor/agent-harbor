@@ -6979,7 +6979,7 @@ fn validate_or_apply_reviewer_fix_artifacts(
 /// `base_commit` is the snapshot HEAD recorded at workspace-prepare time
 /// (see `read_workspace_head`). When it is `None` we cannot enforce the
 /// guard (no git provider, or the prepare step failed to record the commit)
-/// — fall back to a no-op so non-git working-copy modes (e.g. agentfs CoW
+/// — fall back to a no-op so non-git working-copy modes (e.g. agentharborfs CoW
 /// without an attached git branch) keep working.
 ///
 /// Returns `Ok(())` when:
@@ -8106,7 +8106,7 @@ mod tests {
             parent_session_ids: Vec::new(),
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,

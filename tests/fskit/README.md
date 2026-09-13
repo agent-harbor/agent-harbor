@@ -1,6 +1,6 @@
-# AgentFS FSKit Integration Tests
+# AgentHarborFS FSKit Integration Tests
 
-This directory contains integration tests for the AgentFS FSKit extension on macOS 15.4+.
+This directory contains integration tests for the AgentHarborFS FSKit extension on macOS 15.4+.
 
 ## Prerequisites
 
@@ -19,7 +19,7 @@ This directory contains integration tests for the AgentFS FSKit extension on mac
 
 ### Basic Mount Test
 
-Tests the complete lifecycle of mounting, using, and unmounting an AgentFS filesystem:
+Tests the complete lifecycle of mounting, using, and unmounting an AgentHarborFS filesystem:
 
 ```bash
 ./test_basic_mount.sh
@@ -35,7 +35,7 @@ just test-fskit-basic-mount
 
 1. **Verification**: Confirms the FSKit extension is activated
 2. **Setup**: Creates a dummy disk image and attaches it as a raw block device
-3. **Mount**: Mounts AgentFS on the block device
+3. **Mount**: Mounts AgentHarborFS on the block device
 4. **Operations**: Tests basic filesystem operations:
    - Create directory
    - Create file
@@ -52,7 +52,7 @@ just test-fskit-basic-mount
 
 - **Minimal on success**: Only summary information is printed
 - **Full log on failure**: Complete test log path and size are shown
-- **Log location**: `/tmp/agentfs_fskit_test_<timestamp>.log`
+- **Log location**: `/tmp/agentharborfs_fskit_test_<timestamp>.log`
 
 Each test creates a unique log file to avoid conflicts and preserve full test output for debugging.
 
@@ -62,14 +62,14 @@ Each test creates a unique log file to avoid conflicts and preserve full test ou
 
 ```
 ✅ Test completed successfully!
-Full log available at: /tmp/agentfs_fskit_test_1234567890.log
+Full log available at: /tmp/agentharborfs_fskit_test_1234567890.log
 ```
 
 ### Failure
 
 ```
 ❌ Test failed with exit code 1
-Full log available at: /tmp/agentfs_fskit_test_1234567890.log
+Full log available at: /tmp/agentharborfs_fskit_test_1234567890.log
 Log size: 123 lines
 ```
 
@@ -79,7 +79,7 @@ When a test fails, check the log file for detailed error messages and system log
 
 ### Extension Not Activated
 
-**Error**: `❌ ERROR: AgentFS FSKit extension is not activated`
+**Error**: `❌ ERROR: AgentHarborFS FSKit extension is not activated`
 
 **Solution**: Activate the extension in System Settings (see Prerequisites)
 
@@ -128,13 +128,13 @@ When a test fails, check the log file for detailed error messages and system log
 **Causes**:
 
 - FSVolume operations not properly implemented
-- AgentFS core initialization failed
+- AgentHarborFS core initialization failed
 - File handle management issues
 
 **Solutions**:
 
 1. Check extension logs for errors during operations
-2. Verify AgentFS core is initialized: Look for "AgentFS core initialized successfully" in logs
+2. Verify AgentHarborFS core is initialized: Look for "AgentHarborFS core initialized successfully" in logs
 3. Test operations manually: `mkdir /tmp/AgentHarborFS_Test_*/test` to see detailed errors
 
 ## Debugging
@@ -197,7 +197,7 @@ rmdir /tmp/test_mount
 
 ## Known Limitations
 
-1. **Block Device Required**: FSKit currently requires a block device for mounting, even for in-memory filesystems like AgentFS. The framework does not yet support mounting without a backing device.
+1. **Block Device Required**: FSKit currently requires a block device for mounting, even for in-memory filesystems like AgentHarborFS. The framework does not yet support mounting without a backing device.
 
 2. **Sandboxing**: Programmatic mounting from sandboxed applications is limited. The `mount` command-line tool is currently the primary method.
 

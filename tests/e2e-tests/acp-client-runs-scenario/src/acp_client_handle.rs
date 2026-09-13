@@ -135,7 +135,7 @@ pub struct AcpClientBuilder {
     /// Controls filesystem isolation when executing agent commands:
     /// - "in_place": Direct execution (no isolation)
     /// - "git_worktree": Git worktree isolation
-    /// - "overlay": OverlayFS/AgentFS copy-on-write
+    /// - "overlay": OverlayFS/AgentHarborFS copy-on-write
     /// - "snapshot": ZFS/Btrfs snapshot
     pub working_copy_mode: Option<String>,
 
@@ -258,7 +258,7 @@ impl AcpClientBuilder {
     /// Controls filesystem isolation when executing agent commands:
     /// - "in_place": Direct execution (no isolation)
     /// - "git_worktree": Git worktree isolation
-    /// - "overlay": OverlayFS/AgentFS copy-on-write
+    /// - "overlay": OverlayFS/AgentHarborFS copy-on-write
     /// - "snapshot": ZFS/Btrfs snapshot
     ///
     /// # Example

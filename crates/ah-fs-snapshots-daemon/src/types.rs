@@ -19,15 +19,20 @@ pub enum Request {
     CloneBtrfs((Vec<u8>, Vec<u8>)),    // (source, destination)
     SnapshotBtrfs((Vec<u8>, Vec<u8>)), // (source, destination)
     DeleteBtrfs(Vec<u8>),              // target
-    MountAgentfsFuse(AgentfsFuseMountRequest),
-    UnmountAgentfsFuse(Vec<u8>),
-    StatusAgentfsFuse(Vec<u8>),
-    MountAgentfsInterpose(AgentfsInterposeMountRequest),
-    UnmountAgentfsInterpose(Vec<u8>),
-    StatusAgentfsInterpose(Vec<u8>),
-    MountAgentfsInterposeWithHints((AgentfsInterposeMountRequest, AgentfsInterposeMountHints)),
+    MountAgentHarborFsFuse(AgentHarborFsFuseMountRequest),
+    UnmountAgentHarborFsFuse(Vec<u8>),
+    StatusAgentHarborFsFuse(Vec<u8>),
+    MountAgentHarborFsInterpose(AgentHarborFsInterposeMountRequest),
+    UnmountAgentHarborFsInterpose(Vec<u8>),
+    StatusAgentHarborFsInterpose(Vec<u8>),
+    MountAgentHarborFsInterposeWithHints(
+        (
+            AgentHarborFsInterposeMountRequest,
+            AgentHarborFsInterposeMountHints,
+        ),
+    ),
     /// macOS-only: launch a sandboxed process via the privileged daemon trampoline.
-    LaunchAgentfsSandbox(MacosLaunchRequest),
+    LaunchAgentHarborFsSandbox(MacosLaunchRequest),
     /// Legacy unowned mountpoint mutation. Retained only to decode selector 16;
     /// the daemon rejects it.
     SetMountpointZfs((Vec<u8>, Vec<u8>)),
@@ -63,7 +68,7 @@ pub enum Request {
     RegisterDecisionToken(DecisionTokenRegistration),
     /// Run an approved privileged command as the requested identity (root by
     /// default) WITHOUT the privilege-drop step, reusing the same PTY modes +
-    /// session-socket signal/resize/exit relay as `LaunchAgentfsSandbox`. The
+    /// session-socket signal/resize/exit relay as `LaunchAgentHarborFsSandbox`. The
     /// daemon authorizes via the broker-minted single-use `decision_token`
     /// (NOT raw peer uid), so the broker — not the daemon — owns sudo policy.
     /// Added in Sudo-Broker M7. Lives at the end of the union to preserve
@@ -85,17 +90,17 @@ pub enum Request {
     /// Added for ZFS provider auto-detection. Lives at the end of the union to
     /// preserve byte-stable selectors for earlier variants.
     ValidateZfsDataset(Vec<u8>),
-    /// macOS-only: recover a WEDGED AgentFS FSKit stack — the case `ResetFskit`
+    /// macOS-only: recover a WEDGED AgentHarborFS FSKit stack — the case `ResetFskit`
     /// deliberately refuses (it will not touch a live mount). When the
-    /// `AgentFSKitExtension` deadlocks, its mounts hang unkillably and `fskitd`
+    /// `AgentHarborFSKitExtension` deadlocks, its mounts hang unkillably and `fskitd`
     /// keeps death-monitoring the hung extension, so the only reboot-free
-    /// recovery is: `killall AgentFSKitExtension` (unblocks the stuck in-kernel
+    /// recovery is: `killall AgentHarborFSKitExtension` (unblocks the stuck in-kernel
     /// syscalls — fskitd then clears the registration), force-unmount every
     /// live `AgentHarborFS` mount + detach its device, then run the standard
     /// `fskitd` reset. Needs root, so it lives in the daemon to keep dev
     /// recovery sudo-free. Reuses `Response::Success`/`Error`. Lives at the end
     /// of the union to preserve byte-stable selectors for earlier variants.
-    RecoverAgentfsWedge(RecoverAgentfsWedgeRequest),
+    RecoverAgentHarborFsWedge(RecoverAgentHarborFsWedgeRequest),
     /// Create a ZFS snapshot with AH ownership and lease properties applied by
     /// the same `zfs snapshot` command. Appended to preserve existing union
     /// selectors.
@@ -212,9 +217,9 @@ pub enum Response {
     SuccessWithPath(Vec<u8>),       // path
     SuccessWithList(Vec<u8>),       // JSON-encoded list
     Error(Vec<u8>),                 // message
-    AgentfsFuseStatus(AgentfsFuseStatusData),
-    AgentfsInterposeStatus(AgentfsInterposeStatusData),
-    AgentfsLaunchResult(MacosLaunchResult),
+    AgentHarborFsFuseStatus(AgentHarborFsFuseStatusData),
+    AgentHarborFsInterposeStatus(AgentHarborFsInterposeStatusData),
+    AgentHarborFsLaunchResult(MacosLaunchResult),
     /// Result of `Request::QgroupShowBtrfs`: tuple of (`excl`, `referenced`)
     /// byte counts from the matching qgroup row. Added in Milestone 4
     /// (2026-06-02) — placed at the end of the union to preserve byte-stable
@@ -228,7 +233,7 @@ pub enum Response {
     /// Result of `Request::RunElevated` (Sudo-Broker M7). The spawn outcome:
     /// the child is launched and (when a `session_socket` is provided) its
     /// stdio/exit are relayed over that socket, exactly like
-    /// `AgentfsLaunchResult`. Lives at the end of the union to preserve
+    /// `AgentHarborFsLaunchResult`. Lives at the end of the union to preserve
     /// byte-stable selectors for earlier variants.
     ElevatedResult(ElevatedResult),
 }
@@ -301,12 +306,12 @@ pub struct ResetFskitRequest {
     pub force: bool,
 }
 
-/// Request payload for [`Request::RecoverAgentfsWedge`]. Currently carries no
+/// Request payload for [`Request::RecoverAgentHarborFsWedge`]. Currently carries no
 /// options — recovery is unconditional and always forced (it is the escalation
 /// used precisely when the stack is wedged). A struct (rather than a bare
 /// variant) keeps room for future knobs without breaking the SSZ union layout.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub struct RecoverAgentfsWedgeRequest {}
+pub struct RecoverAgentHarborFsWedgeRequest {}
 
 /// macOS privileged launch request (trampoline).
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -367,7 +372,7 @@ pub struct MacosLaunchResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub struct AgentfsFuseMountRequest {
+pub struct AgentHarborFsFuseMountRequest {
     pub mount_point: Vec<u8>,
     pub uid: u32,
     pub gid: u32,
@@ -376,23 +381,23 @@ pub struct AgentfsFuseMountRequest {
     pub auto_unmount: bool,
     pub writeback_cache: bool,
     pub mount_timeout_ms: u32,
-    pub backstore: AgentfsFuseBackstore,
+    pub backstore: AgentHarborFsFuseBackstore,
     /// Overlay materialization mode for branch creation.
-    /// See AgentFS.md §Overlay Materialization Modes for semantics.
-    pub materialization_mode: AgentfsMaterializationMode,
+    /// See AgentHarborFS.md §Overlay Materialization Modes for semantics.
+    pub materialization_mode: AgentHarborFsMaterializationMode,
 }
 
 /// Overlay materialization mode for branch creation.
 ///
 /// Controls whether the entire lower layer is materialized at branch creation time.
-/// See [AgentFS.md §Overlay Materialization Modes] for detailed semantics.
+/// See [AgentHarborFS.md §Overlay Materialization Modes] for detailed semantics.
 ///
 /// The earlier `CloneEager` variant was folded into `Eager` — `Eager`
 /// now uses reflink/clonefile/block-clone when the backstore filesystem
 /// supports it and falls back to byte-copy otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[ssz(enum_behaviour = "union")]
-pub enum AgentfsMaterializationMode {
+pub enum AgentHarborFsMaterializationMode {
     /// Lazy mode: files remain in lower layer until first write. O(1) branch creation.
     Lazy(Vec<u8>),
     /// Eager mode: copy every file from lower to upper at branch
@@ -401,13 +406,13 @@ pub enum AgentfsMaterializationMode {
     Eager(Vec<u8>),
 }
 
-impl Default for AgentfsMaterializationMode {
+impl Default for AgentHarborFsMaterializationMode {
     fn default() -> Self {
         Self::Lazy(vec![])
     }
 }
 
-impl AgentfsMaterializationMode {
+impl AgentHarborFsMaterializationMode {
     /// Create a Lazy materialization mode (files remain in lower layer until first write).
     #[allow(dead_code)] // Used by daemonctl and test harness
     pub fn lazy() -> Self {
@@ -421,7 +426,7 @@ impl AgentfsMaterializationMode {
         Self::Eager(vec![])
     }
 
-    /// Convert to CLI argument string for passing to agentfs-fuse-host.
+    /// Convert to CLI argument string for passing to agentharborfs-fuse-host.
     pub fn to_cli_arg(&self) -> &'static str {
         match self {
             Self::Lazy(_) => "lazy",
@@ -432,31 +437,31 @@ impl AgentfsMaterializationMode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[ssz(enum_behaviour = "union")]
-pub enum AgentfsFuseBackstore {
+pub enum AgentHarborFsFuseBackstore {
     InMemory(Vec<u8>),
-    HostFs(AgentfsHostFsBackstore),
-    RamDisk(AgentfsRamDiskBackstore),
+    HostFs(AgentHarborFsHostFsBackstore),
+    RamDisk(AgentHarborFsRamDiskBackstore),
 }
 
-impl Default for AgentfsFuseBackstore {
+impl Default for AgentHarborFsFuseBackstore {
     fn default() -> Self {
         Self::InMemory(vec![])
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub struct AgentfsHostFsBackstore {
+pub struct AgentHarborFsHostFsBackstore {
     pub root: Vec<u8>,
     pub prefer_native_snapshots: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub struct AgentfsRamDiskBackstore {
+pub struct AgentHarborFsRamDiskBackstore {
     pub size_mb: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub struct AgentfsFuseStatusData {
+pub struct AgentHarborFsFuseStatusData {
     pub state: u8,
     pub mount_point: Vec<u8>,
     pub pid: u64,
@@ -464,11 +469,11 @@ pub struct AgentfsFuseStatusData {
     pub log_path: Vec<u8>,
     pub runtime_dir: Vec<u8>,
     pub last_error: Vec<u8>,
-    pub backstore: AgentfsFuseBackstore,
+    pub backstore: AgentHarborFsFuseBackstore,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub struct AgentfsInterposeMountRequest {
+pub struct AgentHarborFsInterposeMountRequest {
     pub repo_root: Vec<u8>,
     pub uid: u32,
     pub gid: u32,
@@ -476,13 +481,13 @@ pub struct AgentfsInterposeMountRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-pub struct AgentfsInterposeMountHints {
+pub struct AgentHarborFsInterposeMountHints {
     pub socket_path: Vec<u8>,
     pub runtime_dir: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub struct AgentfsInterposeStatusData {
+pub struct AgentHarborFsInterposeStatusData {
     pub state: u8,
     pub socket_path: Vec<u8>,
     pub pid: u64,
@@ -496,13 +501,13 @@ pub struct AgentfsInterposeStatusData {
     /// workspace path so writes the daemon performs at
     /// `backstore_root/<vfs_path>` are kernel-visible to the
     /// interposed process at `workspace/<vfs_path>` while staying
-    /// invisible on the host.  See AgentFS.md §"Interpose Mode
+    /// invisible on the host.  See AgentHarborFS.md §"Interpose Mode
     /// Critical Requirements" for the isolation contract.
     pub backstore_root: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgentfsFuseState {
+pub enum AgentHarborFsFuseState {
     Unknown = 0,
     Starting = 1,
     Running = 2,
@@ -511,19 +516,19 @@ pub enum AgentfsFuseState {
     Failed = 5,
 }
 
-impl AgentfsFuseState {
+impl AgentHarborFsFuseState {
     pub fn as_code(self) -> u8 {
         self as u8
     }
 
     pub fn from_code(code: u8) -> Self {
         match code {
-            1 => AgentfsFuseState::Starting,
-            2 => AgentfsFuseState::Running,
-            3 => AgentfsFuseState::BackingOff,
-            4 => AgentfsFuseState::Unmounted,
-            5 => AgentfsFuseState::Failed,
-            _ => AgentfsFuseState::Unknown,
+            1 => AgentHarborFsFuseState::Starting,
+            2 => AgentHarborFsFuseState::Running,
+            3 => AgentHarborFsFuseState::BackingOff,
+            4 => AgentHarborFsFuseState::Unmounted,
+            5 => AgentHarborFsFuseState::Failed,
+            _ => AgentHarborFsFuseState::Unknown,
         }
     }
 }
@@ -612,35 +617,35 @@ impl Request {
         Self::DeleteBtrfs(target.into_bytes())
     }
 
-    pub fn mount_agentfs_fuse(request: AgentfsFuseMountRequest) -> Self {
-        Self::MountAgentfsFuse(request)
+    pub fn mount_agentharborfs_fuse(request: AgentHarborFsFuseMountRequest) -> Self {
+        Self::MountAgentHarborFsFuse(request)
     }
 
-    pub fn unmount_agentfs_fuse() -> Self {
-        Self::UnmountAgentfsFuse(vec![])
+    pub fn unmount_agentharborfs_fuse() -> Self {
+        Self::UnmountAgentHarborFsFuse(vec![])
     }
 
-    pub fn status_agentfs_fuse() -> Self {
-        Self::StatusAgentfsFuse(vec![])
+    pub fn status_agentharborfs_fuse() -> Self {
+        Self::StatusAgentHarborFsFuse(vec![])
     }
 
-    pub fn mount_agentfs_interpose(request: AgentfsInterposeMountRequest) -> Self {
-        Self::MountAgentfsInterpose(request)
+    pub fn mount_agentharborfs_interpose(request: AgentHarborFsInterposeMountRequest) -> Self {
+        Self::MountAgentHarborFsInterpose(request)
     }
 
-    pub fn mount_agentfs_interpose_with_hints(
-        request: AgentfsInterposeMountRequest,
-        hints: AgentfsInterposeMountHints,
+    pub fn mount_agentharborfs_interpose_with_hints(
+        request: AgentHarborFsInterposeMountRequest,
+        hints: AgentHarborFsInterposeMountHints,
     ) -> Self {
-        Self::MountAgentfsInterposeWithHints((request, hints))
+        Self::MountAgentHarborFsInterposeWithHints((request, hints))
     }
 
-    pub fn unmount_agentfs_interpose() -> Self {
-        Self::UnmountAgentfsInterpose(vec![])
+    pub fn unmount_agentharborfs_interpose() -> Self {
+        Self::UnmountAgentHarborFsInterpose(vec![])
     }
 
-    pub fn status_agentfs_interpose() -> Self {
-        Self::StatusAgentfsInterpose(vec![])
+    pub fn status_agentharborfs_interpose() -> Self {
+        Self::StatusAgentHarborFsInterpose(vec![])
     }
 
     /// Create a request to set the mountpoint on a ZFS dataset and mount it.
@@ -682,10 +687,10 @@ impl Request {
         Self::ValidateZfsOwnedProtocol(dataset.into_bytes())
     }
 
-    /// Create a request to recover a wedged AgentFS FSKit stack (kill the hung
+    /// Create a request to recover a wedged AgentHarborFS FSKit stack (kill the hung
     /// extension, force-unmount live AgentHarborFS mounts, reset fskitd).
-    pub fn recover_agentfs_wedge() -> Self {
-        Self::RecoverAgentfsWedge(RecoverAgentfsWedgeRequest {})
+    pub fn recover_agentharborfs_wedge() -> Self {
+        Self::RecoverAgentHarborFsWedge(RecoverAgentHarborFsWedgeRequest {})
     }
 }
 
@@ -710,12 +715,12 @@ impl Response {
         Self::Error(message.into_bytes())
     }
 
-    pub fn agentfs_fuse_status(status: AgentfsFuseStatusData) -> Self {
-        Self::AgentfsFuseStatus(status)
+    pub fn agentharborfs_fuse_status(status: AgentHarborFsFuseStatusData) -> Self {
+        Self::AgentHarborFsFuseStatus(status)
     }
 
-    pub fn agentfs_interpose_status(status: AgentfsInterposeStatusData) -> Self {
-        Self::AgentfsInterposeStatus(status)
+    pub fn agentharborfs_interpose_status(status: AgentHarborFsInterposeStatusData) -> Self {
+        Self::AgentHarborFsInterposeStatus(status)
     }
 
     pub fn btrfs_qgroup_usage(excl: u64, referenced: u64) -> Self {
@@ -764,14 +769,14 @@ mod tests {
         }
     }
 
-    /// Request variants up through RecoverAgentfsWedge predate the owned ZFS
+    /// Request variants up through RecoverAgentHarborFsWedge predate the owned ZFS
     /// requests on the current development line. Their union selectors must
     /// remain byte-stable forever.
     #[test]
     fn request_ssz_legacy_selectors_and_lifecycle_roundtrip() {
         let log = test_log();
         let _failure_log = FailureLog(&log);
-        let fuse = AgentfsFuseMountRequest {
+        let fuse = AgentHarborFsFuseMountRequest {
             mount_point: vec![],
             uid: 0,
             gid: 0,
@@ -780,10 +785,10 @@ mod tests {
             auto_unmount: false,
             writeback_cache: false,
             mount_timeout_ms: 0,
-            backstore: AgentfsFuseBackstore::InMemory(vec![]),
-            materialization_mode: AgentfsMaterializationMode::Lazy(vec![]),
+            backstore: AgentHarborFsFuseBackstore::InMemory(vec![]),
+            materialization_mode: AgentHarborFsMaterializationMode::Lazy(vec![]),
         };
-        let interpose = AgentfsInterposeMountRequest {
+        let interpose = AgentHarborFsInterposeMountRequest {
             repo_root: vec![],
             uid: 0,
             gid: 0,
@@ -836,20 +841,20 @@ mod tests {
             (5, Request::CloneBtrfs((vec![], vec![]))),
             (6, Request::SnapshotBtrfs((vec![], vec![]))),
             (7, Request::DeleteBtrfs(vec![])),
-            (8, Request::MountAgentfsFuse(fuse)),
-            (9, Request::UnmountAgentfsFuse(vec![])),
-            (10, Request::StatusAgentfsFuse(vec![])),
-            (11, Request::MountAgentfsInterpose(interpose.clone())),
-            (12, Request::UnmountAgentfsInterpose(vec![])),
-            (13, Request::StatusAgentfsInterpose(vec![])),
+            (8, Request::MountAgentHarborFsFuse(fuse)),
+            (9, Request::UnmountAgentHarborFsFuse(vec![])),
+            (10, Request::StatusAgentHarborFsFuse(vec![])),
+            (11, Request::MountAgentHarborFsInterpose(interpose.clone())),
+            (12, Request::UnmountAgentHarborFsInterpose(vec![])),
+            (13, Request::StatusAgentHarborFsInterpose(vec![])),
             (
                 14,
-                Request::MountAgentfsInterposeWithHints((
+                Request::MountAgentHarborFsInterposeWithHints((
                     interpose,
-                    AgentfsInterposeMountHints::default(),
+                    AgentHarborFsInterposeMountHints::default(),
                 )),
             ),
-            (15, Request::LaunchAgentfsSandbox(macos)),
+            (15, Request::LaunchAgentHarborFsSandbox(macos)),
             (16, Request::SetMountpointZfs((vec![], vec![]))),
             (17, Request::UnmountZfs(vec![])),
             (18, Request::QgroupShowBtrfs(vec![])),
@@ -866,7 +871,7 @@ mod tests {
             (21, Request::RunElevated(elevated)),
             (22, Request::ResetFskit(ResetFskitRequest { force: false })),
             (23, Request::ValidateZfsDataset(vec![])),
-            (24, Request::recover_agentfs_wedge()),
+            (24, Request::recover_agentharborfs_wedge()),
             (29, Request::ValidateZfsOwnedProtocol(vec![])),
             (31, Request::ValidateZfsOwnedCreateProtocol(vec![])),
         ];

@@ -35,12 +35,12 @@ Behavior:
   - Pre-mount for multiple tests to avoid mounting overhead
 
 Examples:
-  $0 /tmp/agentfs                          # Auto-mount and run all tests
-  $0 /tmp/agentfs unlink/                   # Auto-mount and run unlink category
-  $0 /tmp/agentfs unlink/00.t               # Auto-mount and run specific test
-  $0 /tmp/agentfs --all                     # Auto-mount and run all categories
+  $0 /tmp/agentharborfs                          # Auto-mount and run all tests
+  $0 /tmp/agentharborfs unlink/                   # Auto-mount and run unlink category
+  $0 /tmp/agentharborfs unlink/00.t               # Auto-mount and run specific test
+  $0 /tmp/agentharborfs --all                     # Auto-mount and run all categories
   $0 --list                                 # List available categories
-  $0 --auto-setup --build-binaries /tmp/agentfs  # Full suite workflow
+  $0 --auto-setup --build-binaries /tmp/agentharborfs  # Full suite workflow
 EOF
 }
 
@@ -144,7 +144,7 @@ wait_for_mount_state() {
   return 1
 }
 
-mount_agentfs() {
+mount_agentharborfs() {
   local privileged="$1"
   local log_path="${2:-}"
 
@@ -155,20 +155,20 @@ mount_agentfs() {
   fi
 
   if [[ -n "$log_path" ]]; then
-    export AGENTFS_FUSE_LOG_FILE="$log_path"
+    export AGENTHARBORFS_FUSE_LOG_FILE="$log_path"
   else
-    unset AGENTFS_FUSE_LOG_FILE
+    unset AGENTHARBORFS_FUSE_LOG_FILE
   fi
   export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
   if [[ "$privileged" == "sudo" ]]; then
-    if [[ -n "${AGENTFS_FUSE_LOG_FILE:-}" ]]; then
-      sudo env AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_LOG_FILE="$AGENTFS_FUSE_LOG_FILE" \
-        AGENTFS_FUSE_PRIVILEGED=1 just mount-fuse "$mountpoint" >/dev/null 2>&1
+    if [[ -n "${AGENTHARBORFS_FUSE_LOG_FILE:-}" ]]; then
+      sudo env AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_LOG_FILE="$AGENTHARBORFS_FUSE_LOG_FILE" \
+        AGENTHARBORFS_FUSE_PRIVILEGED=1 just mount-fuse "$mountpoint" >/dev/null 2>&1
     else
-      sudo env AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_PRIVILEGED=1 just mount-fuse "$mountpoint" >/dev/null 2>&1
+      sudo env AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_PRIVILEGED=1 just mount-fuse "$mountpoint" >/dev/null 2>&1
     fi
   else
-    AGENTFS_FUSE_ALLOW_OTHER=1 just mount-fuse "$mountpoint" >/dev/null 2>&1
+    AGENTHARBORFS_FUSE_ALLOW_OTHER=1 just mount-fuse "$mountpoint" >/dev/null 2>&1
   fi
   if ! wait_for_mount_state "$mountpoint" "mounted"; then
     echo "Failed to verify mount at $mountpoint; aborting pjdfstest run." >&2
@@ -177,7 +177,7 @@ mount_agentfs() {
   mounted_by_us=true
 }
 
-unmount_agentfs() {
+unmount_agentharborfs() {
   local privileged="$1"
   if mountpoint -q "$mountpoint" 2>/dev/null; then
     if [[ "$privileged" == "sudo" ]]; then
@@ -306,8 +306,8 @@ if detect_privileged_tests "${requested_test_paths[@]}"; then
 
   # Phase 1: User mount for non-privileged tests
   if [[ "$NO_MOUNT_CHECK" != true ]]; then
-    echo "Phase 1: Mounting AgentFS as user for non-privileged tests..."
-    mount_agentfs "user"
+    echo "Phase 1: Mounting AgentHarborFS as user for non-privileged tests..."
+    mount_agentharborfs "user"
   fi
 
   # Separate privileged and non-privileged tests
@@ -370,14 +370,14 @@ if detect_privileged_tests "${requested_test_paths[@]}"; then
 
   # Phase 2: Privileged mount for privileged tests
   if [[ ${#privileged_prove_args[@]} -gt 0 ]]; then
-    echo "Phase 2: Remounting AgentFS with privileges for privileged tests..."
+    echo "Phase 2: Remounting AgentHarborFS with privileges for privileged tests..."
 
     # Always unmount current mount (whether we created it or it was existing)
     was_mounted_by_us="$mounted_by_us"
-    unmount_agentfs "user"
+    unmount_agentharborfs "user"
     mounted_by_us=false
 
-    mount_agentfs "sudo"
+    mount_agentharborfs "sudo"
 
     echo "Running privileged tests..."
     cd "$mountpoint"
@@ -388,13 +388,13 @@ if detect_privileged_tests "${requested_test_paths[@]}"; then
     fi
 
     # Clean up privileged mount
-    unmount_agentfs "sudo"
+    unmount_agentharborfs "sudo"
 
     # If we originally mounted it ourselves, leave it unmounted
     # If it was already mounted, remount as user for consistency
     if [[ "$was_mounted_by_us" == false ]]; then
       echo "Restoring original user mount..."
-      mount_agentfs "user"
+      mount_agentharborfs "user"
     fi
   fi
 
@@ -411,8 +411,8 @@ else
 
   # Mount if needed (using existing logic)
   if [[ "$NO_MOUNT_CHECK" != true ]] && ! mountpoint -q "$mountpoint" 2>/dev/null; then
-    echo "Mounting AgentFS for tests..."
-    mount_agentfs "user"
+    echo "Mounting AgentHarborFS for tests..."
+    mount_agentharborfs "user"
   fi
 
   echo "Running tests..."

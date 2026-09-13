@@ -149,7 +149,7 @@
    :END:
 
 *** Deliverables
-    - [x] Add --fs-snapshots flag to loop-driver-poc (auto|zfs|btrfs|agentfs|git|disable)
+    - [x] Add --fs-snapshots flag to loop-driver-poc (auto|zfs|btrfs|agentharborfs|git|disable)
     - [x] Integrate snapshot creation into terminal/create interception
     - [x] Create snapshot before each terminal command execution
     - [x] Store snapshot IDs in evidence collection
@@ -175,7 +175,7 @@
     The Agent-Time-Travel spec defines FsSnapshot creation policy:
     - Default: Create snapshot at each shell command boundary
     - Max frequency controls to avoid thrashing (--snapshot-min-interval-ms flag)
-    - Provider preference: ZFS → Btrfs → AgentFS → Git
+    - Provider preference: ZFS → Btrfs → AgentHarborFS → Git
 
 ** M4: Agent Process Sandbox Wrapping (Alternative Path)
    :PROPERTIES:

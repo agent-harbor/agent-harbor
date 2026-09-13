@@ -3,8 +3,8 @@
 
 //! Integration tests for `ah agent branch` command family.
 //!
-//! CLI parsing tests run without a daemon. AgentFS integration tests
-//! require a running daemon and are gated on the `agentfs` feature.
+//! CLI parsing tests run without a daemon. AgentHarborFS integration tests
+//! require a running daemon and are gated on the `agentharborfs` feature.
 
 use ah_cli::{AgentCommands, Cli, Commands, Parser};
 

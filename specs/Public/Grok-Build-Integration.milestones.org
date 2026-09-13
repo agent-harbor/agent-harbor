@@ -974,7 +974,7 @@
 *** Verification
     - test_name: just lint-rust
       description: Rust clippy passes for all Grok integration crates
-      status: passed 2026-07-03 — =just lint-rust= completed =cargo clippy --workspace --exclude agentfs-fuse-host= clean; only the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning was reported.
+      status: passed 2026-07-03 — =just lint-rust= completed =cargo clippy --workspace --exclude agentharborfs-fuse-host= clean; only the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning was reported.
       file: Justfile
 
     - test_name: just test-rust-package ah-agents

@@ -5,7 +5,7 @@
 //!
 //! [`HostFsStartingPointProvider`] is the primary production implementation
 //! of the [`StartingPointProvider`] trait. It wraps a Layer 1
-//! [`FsSnapshotProvider`] (ZFS, Btrfs, AgentFS, or Git) and adds
+//! [`FsSnapshotProvider`] (ZFS, Btrfs, AgentHarborFS, or Git) and adds
 //! repository + commit + build lifecycle semantics on top.
 //!
 //! # Milestone scope
@@ -433,7 +433,7 @@ impl HostFsState {
 /// A [`StartingPointProvider`] backed by host filesystem snapshots.
 ///
 /// This is the primary production implementation. It wraps a Layer 1
-/// [`FsSnapshotProvider`] (ZFS, Btrfs, AgentFS, or Git) and adds
+/// [`FsSnapshotProvider`] (ZFS, Btrfs, AgentHarborFS, or Git) and adds
 /// repository + commit + build lifecycle semantics.
 ///
 /// Production callers must use [`Self::persistent`] so metadata and cleanup
@@ -1576,7 +1576,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             .with_context(|| format!("failed to create workspace from {repo_url}"))?;
 
         let operation = async {
-            // AgentFS and other CoW providers often prepare a branch that is
+            // AgentHarborFS and other CoW providers often prepare a branch that is
             // already at the requested HEAD. Avoid no-op checkout churn.
             checkout_workspace_commit(&workspace.exec_path, commit)
                 .with_context(|| format!("git checkout failed for commit {commit}"))?;

@@ -2832,7 +2832,7 @@ impl TestHarness {
             .env("AH_CMDTRACE_LOG", "0")
             .env("STACKABLE_HOOKS_LOG", "0")
             // Force git provider for snapshots -- auto-detection on macOS selects
-            // AgentFS/FSKit (score 80) over Git (score 10), but AgentFS requires
+            // AgentHarborFS/FSKit (score 80) over Git (score 10), but AgentHarborFS requires
             // a registered workspace which doesn't exist in tests.
             .env("AH_SNAPSHOT_PROVIDER", "git")
             // Pass the notification socket so the recorder can connect to

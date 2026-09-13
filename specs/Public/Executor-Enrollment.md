@@ -682,7 +682,7 @@ the same one Auto-Daemonization already specifies (`task_manager_sock`
 
 For **pull RPCs** (server-initiated reads of executor-resident data
 like `GetSessionDiff`, `ReadBranchFile`) the daemon dispatches the
-incoming RPC to the right local service: the AgentFS branch service
+incoming RPC to the right local service: the AgentHarborFS branch service
 for branch ops, the recorder for live-tail streams, the running
 session process for live status. Local services expose narrow
 in-process handlers that the daemon's RPC dispatcher invokes; they

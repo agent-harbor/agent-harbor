@@ -4,7 +4,7 @@
 //! Editor-support REST extensions for branch change manifests and dirty-buffer stash.
 
 use crate::error::{ServerError, ServerResult};
-use crate::handlers::agentfs::require_agentfs_branch_access;
+use crate::handlers::agentharborfs::require_agentharborfs_branch_access;
 use crate::handlers::file_content::raw_file_response;
 use crate::state::AppState;
 use ah_local_db::{SessionStore as DbSessionStore, TaskId, TaskStore, TenantContext};
@@ -128,7 +128,7 @@ struct EditorScope {
     workspace_path: Option<PathBuf>,
 }
 
-/// Compute the editor change manifest between two AgentFS branches without retargeting.
+/// Compute the editor change manifest between two AgentHarborFS branches without retargeting.
 pub async fn sandbox_diff(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -136,8 +136,8 @@ pub async fn sandbox_diff(
     Query(query): Query<SandboxDiffQuery>,
 ) -> ServerResult<Json<SandboxRetargetResponse>> {
     resolve_editor_scope(&tenant_ctx, &state, &id).await?;
-    require_agentfs_branch_access(&state, &tenant_ctx, &query.from)?;
-    require_agentfs_branch_access(&state, &tenant_ctx, &query.to)?;
+    require_agentharborfs_branch_access(&state, &tenant_ctx, &query.from)?;
+    require_agentharborfs_branch_access(&state, &tenant_ctx, &query.to)?;
 
     Ok(Json(branch_change_manifest(
         &state,
@@ -363,10 +363,10 @@ fn branch_change_manifest(
     retarget_status: SandboxRetargetStatus,
     retarget_message: Option<String>,
 ) -> ServerResult<SandboxRetargetResponse> {
-    let from_branch = state.agentfs_snapshots.get_branch(from_branch_id)?;
-    let to_branch = state.agentfs_snapshots.get_branch(to_branch_id)?;
+    let from_branch = state.agentharborfs_snapshots.get_branch(from_branch_id)?;
+    let to_branch = state.agentharborfs_snapshots.get_branch(to_branch_id)?;
     let diff = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .diff_snapshots(&to_branch.head_snapshot.id, &from_branch.head_snapshot.id)?;
 
     Ok(SandboxRetargetResponse {

@@ -1,0 +1,33 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentharborfs-bench"
+version = "0.2.0"
+edition = "2021"
+publish = false
+description = "Benchmarks for AgentHarborFS device allocator vs NILFS2-derived B-tree"
+
+[dependencies]
+agentharborfs-core = { path = "../agentharborfs-core" }
+btree-ondisk = "0.16"
+rand = "0.8"
+tempfile = "3"
+# In-process $PATH lookup for the optional `mkcp` (nilfs-utils) probe.
+which = { workspace = true }
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "extent_lookup"
+harness = false
+
+[[bench]]
+name = "allocator_throughput"
+harness = false
+
+# Linux-only benchmark: compare against mounted NILFS2 filesystem
+[[bin]]
+name = "nilfs2-vs-agentharborfs"
+path = "src/nilfs2_vs_agentharborfs.rs"

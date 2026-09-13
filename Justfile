@@ -27,17 +27,17 @@ target_dir := env('CARGO_TARGET_DIR', 'target')
 PRECOMMIT_CMD := "prek"
 PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre-commit-config.yaml" } else { "" }
 
-# Per-platform AgentFS provider list passed to `bench/ah_bench.py --fs`.
-# The CLI flag accepts both the canonical `agentfs-fuse` cross-platform
-# name and the `agentfs-winfsp` Windows-friendly alias (see
+# Per-platform AgentHarborFS provider list passed to `bench/ah_bench.py --fs`.
+# The CLI flag accepts both the canonical `agentharborfs-fuse` cross-platform
+# name and the `agentharborfs-winfsp` Windows-friendly alias (see
 # `ah agent sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
 # decoder).  We emit the Windows alias on Windows so bench reports
 # name the transport users actually see (WinFSP), and the canonical
 # kernel-mount name everywhere else.
 BENCH_FS_PROVIDERS := if os_family() == "windows" {
-  "disable,agentfs-winfsp,agentfs-interpose"
+  "disable,agentharborfs-winfsp,agentharborfs-interpose"
 } else {
-  "disable,agentfs-fuse,agentfs-interpose"
+  "disable,agentharborfs-fuse,agentharborfs-interpose"
 }
 
 # macOS Code Signing Variables
@@ -88,16 +88,16 @@ APPLE_FSKIT_PROVISIONING_PROFILE := env('APPLE_FSKIT_PROVISIONING_PROFILE', 'Age
 # build binary targets, skipping all library targets (including cdylib shims).
 # Always use just `-p <package>` and let cargo build all targets from each package.
 CARGO_BUILD_SBX_HELPER := "-p sbx-helper"
-CARGO_BUILD_AGENTFS_DAEMON := "-p agentfs-daemon"
-CARGO_BUILD_AGENTFS_INTERPOSE_TEST := "-p agentfs-e2e-tests"
-# The WinFSP adapter host. The `agentfs` shared filesystem e2e suite spawns
-# this binary to mount AgentFS on Windows; it must be built before the tests
+CARGO_BUILD_AGENTHARBORFS_DAEMON := "-p agentharborfs-daemon"
+CARGO_BUILD_AGENTHARBORFS_INTERPOSE_TEST := "-p agentharborfs-e2e-tests"
+# The WinFSP adapter host. The `agentharborfs` shared filesystem e2e suite spawns
+# this binary to mount AgentHarborFS on Windows; it must be built before the tests
 # run, otherwise the `Transport::WinFsp` cases skip for lack of a host.
-CARGO_BUILD_AGENTFS_WINFSP_HOST := "-p agentfs-winfsp-host"
+CARGO_BUILD_AGENTHARBORFS_WINFSP_HOST := "-p agentharborfs-winfsp-host"
 CARGO_BUILD_DEBUGGING_ENFORCEMENT := "-p debugging-enforcement"
 CARGO_BUILD_TUI_TESTING := "-p tui-testing"
 CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION := "-p agent-activity-integration"
-CARGO_BUILD_AGENTFS_INTERPOSE_SHIM := "-p agentfs-interpose-shim"
+CARGO_BUILD_AGENTHARBORFS_INTERPOSE_SHIM := "-p agentharborfs-interpose-shim"
 # `ah-sandbox-interpose-shim` is the injected DLL and
 # `ah-sandbox-windows-e2e-tests` carries the `sandbox_test_helper` binary.
 # Both are loaded/spawned by the Windows sandbox e2e tests at runtime, so
@@ -154,21 +154,21 @@ CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
 CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
 CARGO_BUILD_AH_CLI := "-p ah-cli"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
-CARGO_BUILD_AGENTFS_FUSE_HOST := "--package agentfs-fuse-host --features fuse"
-CARGO_RELEASE_BUILD_AGENTFS_FUSE_STRESS := "--package agentfs-fuse-stress --release"
+CARGO_BUILD_AGENTHARBORFS_FUSE_HOST := "--package agentharborfs-fuse-host --features fuse"
+CARGO_RELEASE_BUILD_AGENTHARBORFS_FUSE_STRESS := "--package agentharborfs-fuse-stress --release"
 
 # Combined cargo flags for test binaries
 # This concatenation expresses dependencies between named sets of binaries
 CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_FS_SNAPSHOTS_HARNESS + " " + \
   CARGO_BUILD_SBX_HELPER + " " + \
-  CARGO_BUILD_AGENTFS_DAEMON + " " + \
+  CARGO_BUILD_AGENTHARBORFS_DAEMON + " " + \
   CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON + " " + \
-  CARGO_BUILD_AGENTFS_INTERPOSE_TEST + " " + \
+  CARGO_BUILD_AGENTHARBORFS_INTERPOSE_TEST + " " + \
   CARGO_BUILD_DEBUGGING_ENFORCEMENT + " " + \
   CARGO_BUILD_TUI_TESTING + " " + \
   CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION + " " + \
-  CARGO_BUILD_AGENTFS_INTERPOSE_SHIM + " " + \
+  CARGO_BUILD_AGENTHARBORFS_INTERPOSE_SHIM + " " + \
   CARGO_BUILD_E2E_CALL_REAL_SHIM + " " + \
   CARGO_BUILD_E2E_SHIM_A + " " + \
   CARGO_BUILD_E2E_SHIM_B + " " + \
@@ -192,17 +192,17 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
 
-# Windows builds the AgentFS test surface that applies there: the WinFSP
-# adapter host (mounts AgentFS via WinFSP) plus the interpose test crate.
+# Windows builds the AgentHarborFS test surface that applies there: the WinFSP
+# adapter host (mounts AgentHarborFS via WinFSP) plus the interpose test crate.
 # FUSE-only hosts are still excluded — FUSE is Linux/macOS-only.
 CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_FS_SNAPSHOTS_HARNESS + " " + \
   CARGO_BUILD_SBX_HELPER + " " + \
   CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION + " " + \
-  CARGO_BUILD_AGENTFS_DAEMON + " " + \
-  CARGO_BUILD_AGENTFS_INTERPOSE_TEST + " " + \
-  CARGO_BUILD_AGENTFS_WINFSP_HOST + " " + \
-  CARGO_BUILD_AGENTFS_INTERPOSE_SHIM + " " + \
+  CARGO_BUILD_AGENTHARBORFS_DAEMON + " " + \
+  CARGO_BUILD_AGENTHARBORFS_INTERPOSE_TEST + " " + \
+  CARGO_BUILD_AGENTHARBORFS_WINFSP_HOST + " " + \
+  CARGO_BUILD_AGENTHARBORFS_INTERPOSE_SHIM + " " + \
   CARGO_BUILD_AH_SANDBOX_INTERPOSE_SHIM + " " + \
   CARGO_BUILD_AH_SANDBOX_WINDOWS_E2E + " " + \
   CARGO_BUILD_E2E_CALL_REAL_SHIM + " " + \
@@ -231,20 +231,20 @@ RUST_TEST_EXCLUDES_WINDOWS := \
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
 # macFUSE must be installed separately from https://osxfuse.github.io/ or via Homebrew.
 # If macFUSE is installed, these packages can be tested individually with:
-#   cargo nextest run -p agentfs-fuse
-# IMPORTANT: agentfs-fuse-host must be excluded to prevent nextest from recompiling it
+#   cargo nextest run -p agentharborfs-fuse
+# IMPORTANT: agentharborfs-fuse-host must be excluded to prevent nextest from recompiling it
 # without the `fuse` feature, which would overwrite the binary built by build-fuse-test-binaries.
 RUST_TEST_EXCLUDES_MACOS := \
-  "--exclude agentfs-fuse " + \
-  "--exclude agentfs-fuse-host " + \
-  "--exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots " + \
+  "--exclude agentharborfs-fuse " + \
+  "--exclude agentharborfs-fuse-host " + \
+  "--exclude agentharborfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots " + \
   "--exclude cgroup-enforcement-tests"
 
 # Linux FUSE package exclusions
-# agentfs-fuse-host must be excluded to prevent nextest from recompiling it without
+# agentharborfs-fuse-host must be excluded to prevent nextest from recompiling it without
 # the `fuse` feature, which would overwrite the binary built by build-fuse-test-binaries.
 RUST_TEST_EXCLUDES_LINUX := \
-  "--exclude agentfs-fuse-host"
+  "--exclude agentharborfs-fuse-host"
 
 # Limit parallel build jobs on Windows to avoid rustc/LLVM OOM.
 # Large test binaries (acp-client-runs-scenario, ah-rest-server) can each
@@ -296,9 +296,9 @@ RUST_TEST_UNIT_FILTER := \
   "not (" + \
   "package(acp-client-runs-scenario) " + \
   "| package(agent-activity-integration) " + \
-  "| package(agentfs-backstore-macos) " + \
-  "| package(agentfs-daemon-backstore-integration) " + \
-  "| package(agentfs-e2e-tests) " + \
+  "| package(agentharborfs-backstore-macos) " + \
+  "| package(agentharborfs-daemon-backstore-integration) " + \
+  "| package(agentharborfs-e2e-tests) " + \
   "| package(sandbox-core) " + \
   "| package(ah-agents) & test(/^acp_pool::tests::test_(create|get|multiple|remove)_sessions?$/) " + \
   "| package(ah-cli) & test(/cloud_coding::performance_tests::/) " + \
@@ -372,8 +372,8 @@ ci-webui:
 # Replicate the FUSE harness workflow (Linux only)
 ci-fuse-harness:
     if [ "$(uname -s)" != "Linux" ]; then echo "Skipping FUSE harness: requires Linux"; exit 0; fi
-    cargo build -p agentfs-fuse-host --features fuse
-    cargo build -p agentfs-control-cli
+    cargo build -p agentharborfs-fuse-host --features fuse
+    cargo build -p agentharborfs-control-cli
     export SKIP_FUSE_BUILD=1 SKIP_CONTROL_CLI_BUILD=1
     just test-fuse-mount-cycle
     just test-fuse-mount-failures
@@ -395,7 +395,7 @@ ci-backstore-macos:
     just fmt-rust-check
     just lint-rust
     just check
-    cargo nextest run -p agentfs-backstore-macos
+    cargo nextest run -p agentharborfs-backstore-macos
 
 # ============================================================================
 # Nix Package Installation Testing
@@ -440,10 +440,10 @@ test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
-# AgentFS socket permissions, readiness failures, and process cleanup.
-test-devcontainer-agentfs-entrypoint:
+# AgentHarborFS socket permissions, readiness failures, and process cleanup.
+test-devcontainer-agentharborfs-entrypoint:
     system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
-    {{nix}} build -L ".#checks.${system}.ah-devcontainer-agentfs-entrypoint-test"
+    {{nix}} build -L ".#checks.${system}.ah-devcontainer-agentharborfs-entrypoint-test"
 
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
@@ -479,7 +479,7 @@ test-nix-install-reset:
 #
 # What it does:
 #   1. `nix profile install .#agent-harbor` — builds from local source and
-#      links binaries (ah, ah-fs-snapshots-daemon, agentfs-fuse) into the
+#      links binaries (ah, ah-fs-snapshots-daemon, agentharborfs-fuse) into the
 #      user's Nix profile (~/.nix-profile/bin/).
 #   2. Installs a systemd system unit at /etc/systemd/system/ (via sudo)
 #      pointing ExecStart at the Nix-profile binary. The snapshot daemon
@@ -918,7 +918,7 @@ test-platform-pg *args:
 #
 # THE PROBLEM. The AH test suite (just test-all and any equivalent
 # workspace-wide nextest invocation) is known to lock up macOS hosts.
-# Heavy parallel cargo + FUSE-heavy AgentFS tests + electron e2e load
+# Heavy parallel cargo + FUSE-heavy AgentHarborFS tests + electron e2e load
 # collectively exhaust host resources to the point of unresponsiveness.
 #
 # THE FIX. Run the suite inside a guest VM. The `just test-in-vm` target
@@ -938,8 +938,8 @@ test-platform-pg *args:
 #
 # USAGE:
 #   just test-in-vm            # Rust workspace suite, inside the guest
-#   just test-in-vm agentfs    # one crate, inside the guest
-#   just test-in-vm agentfs-fuse-host -- --features fuse --test cargo_like_concurrency_tests
+#   just test-in-vm agentharborfs    # one crate, inside the guest
+#   just test-in-vm agentharborfs-fuse-host -- --features fuse --test cargo_like_concurrency_tests
 #
 # OUTPUT. The harness pulls the guest's JUnit XML back to
 # `target/nextest/test-in-vm/junit.xml` — the same shape every other
@@ -1020,9 +1020,9 @@ test-in-vm-smoke *args:
 
 # Convenience aliases for the M36 verification probes — each scopes
 # `just test-in-vm` to a single, named crate (matches the M36 verification
-# test_name entries: just test-in-vm-agentfs / just test-in-vm-electron-app).
-test-in-vm-agentfs:
-    just test-in-vm agentfs
+# test_name entries: just test-in-vm-agentharborfs / just test-in-vm-electron-app).
+test-in-vm-agentharborfs:
+    just test-in-vm agentharborfs
 
 test-in-vm-electron-app:
     just test-in-vm electron-app
@@ -1073,7 +1073,7 @@ m15-substrate-down:
     cargo run -q -p ah-m15-substrate --bin ah-m15-substrate -- down
 
 # Bring a macOS Tart VM to a state where the workspace's full test
-# suite can run (FSKit deployed, agentfs-daemon up, helper bins built,
+# suite can run (FSKit deployed, agentharborfs-daemon up, helper bins built,
 # workspace pre-compiled at HEAD). Implements the 3-stage Docker-style
 # cache model documented in `ah-lib/skills/Onboard-Project-VM.md`:
 #
@@ -1119,7 +1119,7 @@ test-all *args:
     =======================================================================
     WARNING: 'just test-all' runs the FULL AH workspace test suite on the
     HOST. This has been known to lock up macOS developer machines (heavy
-    parallel cargo + FUSE-heavy AgentFS tests + electron e2e load).
+    parallel cargo + FUSE-heavy AgentHarborFS tests + electron e2e load).
     The recommended way to run the heavy suite is:
         just test-in-vm-tart       (working today, Tart-based escape hatch)
         just test-in-vm            (NixOS-backed harness; requires a real
@@ -2017,7 +2017,7 @@ check-test-filesystems:
 cleanup-test-filesystems:
     scripts/cleanup-test-filesystems.sh
 
-# Detach leaked agentfs-fskit disk-image attachments (macOS). These accumulate
+# Detach leaked agentharborfs-fskit disk-image attachments (macOS). These accumulate
 # when FSKit test processes are killed before teardown and eventually wedge
 # macOS fskitd (see scripts/cleanup-leaked-fskit-attachments.sh). Safe to run
 # any time; run it after a reboot to reclaim wedged attachments.
@@ -2070,7 +2070,7 @@ clean-restart-ah-fs-snapshots-daemon:
     just stop-ah-fs-snapshots-daemon
     just cleanup-test-filesystems
     # The - prefix below means that errors from these commands are ignored
-    - sudo killall agentfs-daemon
+    - sudo killall agentharborfs-daemon
     - sudo killall ah-fs-snapshots-daemon
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
@@ -2215,12 +2215,12 @@ build-cgroup-test-binaries:
 build-overlay-test-binaries:
     cargo build {{CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS}}
 
-# Build interpose shim test binaries (agentfs-e2e-test-helper)
+# Build interpose shim test binaries (agentharborfs-e2e-test-helper)
 build-interpose-test-binaries:
     cargo build \
-      {{CARGO_BUILD_AGENTFS_INTERPOSE_TEST}} \
-      {{CARGO_BUILD_AGENTFS_DAEMON}} \
-      {{CARGO_BUILD_AGENTFS_INTERPOSE_SHIM}}
+      {{CARGO_BUILD_AGENTHARBORFS_INTERPOSE_TEST}} \
+      {{CARGO_BUILD_AGENTHARBORFS_DAEMON}} \
+      {{CARGO_BUILD_AGENTHARBORFS_INTERPOSE_SHIM}}
 
 # Build stackable-interpose e2e test binaries (test-program, call_real_demo) and shim libraries
 build-stackable-interpose-test-binaries:
@@ -2282,13 +2282,13 @@ build-fuse-test-binaries:
 build-fuse-host:
     ./scripts/build-fuse-host.sh
 
-# Verify this host can run AgentFS-FUSE in passthrough mode.
+# Verify this host can run AgentHarborFS-FUSE in passthrough mode.
 #
 # Passthrough lets the kernel route read(2)/write(2) on a FUSE-served
 # file descriptor directly to a backing file, bypassing the userspace
 # FUSE daemon for hot I/O.  It's the canonical fix for the
 # cross-process read-after-write race that surfaces as flaky
-# `E0463: can't find crate` on the AgentFS bench.  Requires Linux
+# `E0463: can't find crate` on the AgentHarborFS bench.  Requires Linux
 # kernel >= 6.9 with `CONFIG_FUSE_PASSTHROUGH` and the daemon process
 # holding `CAP_SYS_ADMIN` on its `/dev/fuse` fd.
 #
@@ -2329,7 +2329,7 @@ disable-agent-iteration-on-daemon:
 # passwordless sudo for a narrow set of BPF / kernel-tracing tools —
 # `bpftrace`, `perf`, `bpftool`, `trace-cmd`, plus read-only `cat`,
 # `ls`, `dmesg` for `/proc/*` introspection.  Enables an AI coding
-# agent to attach kernel probes to the running `agentfs-fuse-host`
+# agent to attach kernel probes to the running `agentharborfs-fuse-host`
 # without re-authenticating for every probe attach, while keeping the
 # grant scoped to read-only kernel tracing.  See
 # `docs/contributors/how-to-debug-fuse-passthrough.md` for the
@@ -2349,18 +2349,18 @@ disable-bpf-debug-on-daemon:
     @scripts/manage-bpf-debug-sudoers.sh disable
 
 # Run basic filesystem smoke tests against a mounted FUSE filesystem
-# Usage: just test-fuse-basic /mnt/agentfs
-# Note: Mount the filesystem first with: just mount-fuse /mnt/agentfs
+# Usage: just test-fuse-basic /mnt/agentharborfs
+# Note: Mount the filesystem first with: just mount-fuse /mnt/agentharborfs
 test-fuse-basic mountpoint:
     ./scripts/test-fuse-basic.sh "{{mountpoint}}"
 
-# Mount the AgentFS FUSE filesystem at a given mount point
-# Usage: just mount-fuse /tmp/agentfs  (recommended for user mounting)
+# Mount the AgentHarborFS FUSE filesystem at a given mount point
+# Usage: just mount-fuse /tmp/agentharborfs  (recommended for user mounting)
 mount-fuse mountpoint:
     ./scripts/mount-fuse.sh "{{mountpoint}}"
 
-# Unmount the AgentFS FUSE filesystem from a given mount point
-# Usage: just umount-fuse /tmp/agentfs
+# Unmount the AgentHarborFS FUSE filesystem from a given mount point
+# Usage: just umount-fuse /tmp/agentharborfs
 umount-fuse mountpoint:
     ./scripts/umount-fuse.sh "{{mountpoint}}"
 
@@ -2413,7 +2413,7 @@ test-fuse-performance:
     ./scripts/test-fuse-performance.sh
 
 test-fuse-performance-release:
-    FUSE_BUILD_PROFILE=release AGENTFS_FUSE_HOST_BIN="{{target_dir}}/release/agentfs-fuse-host" ./scripts/test-fuse-performance.sh
+    FUSE_BUILD_PROFILE=release AGENTHARBORFS_FUSE_HOST_BIN="{{target_dir}}/release/agentharborfs-fuse-host" ./scripts/test-fuse-performance.sh
 
 # Stress + fault-injection harness (F7)
 test-fuse-stress-contract:
@@ -2447,28 +2447,28 @@ test-fuse-compat:
     ./scripts/test-fuse-compat.sh
 
 # CLI control plane parity harness (F15/T15.1)
-# Requires: AgentFS mounted with --allow-other, or run with sudo
-test-agentfs-cli-parity:
-    ./scripts/test-agentfs-cli-control-plane.sh
+# Requires: AgentHarborFS mounted with --allow-other, or run with sudo
+test-agentharborfs-cli-parity:
+    ./scripts/test-agentharborfs-cli-control-plane.sh
 
 # CLI failure injection harness (F15/T15.2)
 # Tests error handling when daemon stops mid-run or is unavailable
-test-agentfs-cli-failure-injection:
-    ./scripts/test-agentfs-cli-failure-injection.sh
+test-agentharborfs-cli-failure-injection:
+    ./scripts/test-agentharborfs-cli-failure-injection.sh
 
 # CLI SSZ schema validation tests (F15/T15.3)
-# Validates CLI request builders against agentfs-control.request.logical.json
-test-agentfs-cli-schema:
+# Validates CLI request builders against agentharborfs-control.request.logical.json
+test-agentharborfs-cli-schema:
     cargo test -p ah-cli --test cli_request_builders_test
 
 # Run all F15 CLI control plane tests
-test-agentfs-cli-all: test-agentfs-cli-parity test-agentfs-cli-failure-injection test-agentfs-cli-schema
+test-agentharborfs-cli-all: test-agentharborfs-cli-parity test-agentharborfs-cli-failure-injection test-agentharborfs-cli-schema
 
-# F16 AgentFS sandbox integration tests
-# Requires: AgentFS daemon running (just start-ah-fs-snapshots-daemon)
-test-agentfs-sandbox:
+# F16 AgentHarborFS sandbox integration tests
+# Requires: AgentHarborFS daemon running (just start-ah-fs-snapshots-daemon)
+test-agentharborfs-sandbox:
     cargo build -p ah-cli
-    ./scripts/test-agentfs-sandbox.sh
+    ./scripts/test-agentharborfs-sandbox.sh
 
 # macOS Approach 1 E2E tests (requires running daemon)
 test-macos-interpose-e2e:
@@ -2476,41 +2476,41 @@ test-macos-interpose-e2e:
     ./scripts/test-macos-interpose-e2e.sh
 
 # F19 user-mode restart/orphan cleanup harness (no sudo required)
-test-agentfs-user-restart:
-    ./scripts/test-agentfs-user-restart.py
+test-agentharborfs-user-restart:
+    ./scripts/test-agentharborfs-user-restart.py
 
 # Run all F16 sandbox tests
-test-agentfs-sandbox-all: test-agentfs-sandbox
+test-agentharborfs-sandbox-all: test-agentharborfs-sandbox
 
-# Run AgentFS provider tests using FUSE transport (requires macFUSE on macOS)
+# Run AgentHarborFS provider tests using FUSE transport (requires macFUSE on macOS)
 # This runs the provider matrix test in FUSE mode instead of interpose mode.
 # Prerequisites: macFUSE installed (macOS), or libfuse (Linux)
-test-agentfs-fuse: build-fuse-test-binaries
-    AGENTFS_TRANSPORT=fuse cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentfs
+test-agentharborfs-fuse: build-fuse-test-binaries
+    AGENTHARBORFS_TRANSPORT=fuse cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
 
-# Run shared AgentFS integration tests against both Interpose and FUSE backends
+# Run shared AgentHarborFS integration tests against both Interpose and FUSE backends
 # These tests execute filesystem-agnostic test commands (basic-open, directory-ops, etc.)
 # against both transport modes, ensuring consistent behavior across backends.
 # Prerequisites:
-#   - Interpose mode (macOS): agentfs-daemon and libagentfs_interpose_shim.dylib built
-#   - FUSE mode: macFUSE installed and agentfs-fuse-host built with --features fuse
-test-agentfs-shared: build-interpose-test-binaries build-fuse-test-binaries
-    cargo nextest run -p agentfs --test shared_fs_tests
+#   - Interpose mode (macOS): agentharborfs-daemon and libagentharborfs_interpose_shim.dylib built
+#   - FUSE mode: macFUSE installed and agentharborfs-fuse-host built with --features fuse
+test-agentharborfs-shared: build-interpose-test-binaries build-fuse-test-binaries
+    cargo nextest run -p agentharborfs --test shared_fs_tests
 
-# Run AgentFS shared tests with FSKit transport (macOS 15.4+ only, requires FSKit extension)
+# Run AgentHarborFS shared tests with FSKit transport (macOS 15.4+ only, requires FSKit extension)
 # FSKit tests don't need build-fuse-test-binaries or build-interpose-test-binaries
 # because FSKit uses in-process mounting with no daemon or shim
-test-agentfs-fskit:
-    AGENTFS_TRANSPORT=fskit cargo nextest run -p agentfs --test shared_fs_tests
+test-agentharborfs-fskit:
+    AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p agentharborfs --test shared_fs_tests
 
-# Run AgentFS provider tests with FSKit transport (macOS 15.4+ only)
-test-agentfs-fskit-provider:
-    AGENTFS_TRANSPORT=fskit cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentfs
+# Run AgentHarborFS provider tests with FSKit transport (macOS 15.4+ only)
+test-agentharborfs-fskit-provider:
+    AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs
 
-# Run all AgentFS transport-specific tests
-test-agentfs-all-transports: test-agentfs-fuse test-agentfs-shared
+# Run all AgentHarborFS transport-specific tests
+test-agentharborfs-all-transports: test-agentharborfs-fuse test-agentharborfs-shared
     @echo "Note: FSKit tests require macOS 15.4+ with extension enabled."
-    @echo "Run 'just test-agentfs-fskit' separately if FSKit is available."
+    @echo "Run 'just test-agentharborfs-fskit' separately if FSKit is available."
 
 # Run all FUSE tests (requires sudo)
 # This runs all FUSE harness tests and the full pjdfstest suite
@@ -2556,10 +2556,10 @@ list-pjdfstest-categories:
 # Usage: just run-pjdfstest [options] <mountpoint> [test-paths...]
 # Prerequisites: Mount filesystem first with just mount-fuse (or use auto-mount options)
 # Examples:
-#   just run-pjdfstest /tmp/agentfs                    # Run all tests
-#   just run-pjdfstest /tmp/agentfs unlink/            # Run unlink category
-#   just run-pjdfstest -q /tmp/agentfs chmod/ chown/   # Run multiple categories quietly
-#   just run-pjdfstest --auto-mount /tmp/agentfs       # Auto-mount and run all tests
+#   just run-pjdfstest /tmp/agentharborfs                    # Run all tests
+#   just run-pjdfstest /tmp/agentharborfs unlink/            # Run unlink category
+#   just run-pjdfstest -q /tmp/agentharborfs chmod/ chown/   # Run multiple categories quietly
+#   just run-pjdfstest --auto-mount /tmp/agentharborfs       # Auto-mount and run all tests
 run-pjdfstest *all_args:
     #!/usr/bin/env bash
     # Pass all arguments directly to the script (it handles the parsing)
@@ -2570,26 +2570,26 @@ run-pjdfstest *all_args:
 # Run individual test file (auto-mounts if needed, most common for debugging)
 # Usage: just pjdfs-file <test-file> [mountpoint]
 # Example: just pjdfs-file unlink/00.t
-pjdfs-file test_file mountpoint="/tmp/agentfs":
+pjdfs-file test_file mountpoint="/tmp/agentharborfs":
     ./scripts/run-pjdfstest.sh "{{mountpoint}}" "{{test_file}}"
 
 # Run test category (auto-mounts if needed, for category-level debugging)
 # Usage: just pjdfs-cat <category> [mountpoint]
 # Example: just pjdfs-cat unlink
-pjdfs-cat category mountpoint="/tmp/agentfs":
+pjdfs-cat category mountpoint="/tmp/agentharborfs":
     ./scripts/run-pjdfstest.sh "{{mountpoint}}" "{{category}}/"
 
-# Dedicated harness that sets up pjdfstest, mounts AgentFS, runs the
+# Dedicated harness that sets up pjdfstest, mounts AgentHarborFS, runs the
 # entire suite with logging/JSON summary, and unmounts on completion.
-# Usage: just test-pjdfstest-full [/tmp/agentfs]
-test-pjdfstest-full mountpoint="/tmp/agentfs":
+# Usage: just test-pjdfstest-full [/tmp/agentharborfs]
+test-pjdfstest-full mountpoint="/tmp/agentharborfs":
     ./scripts/test-pjdfstest-full.sh "{{mountpoint}}"
 
 # Run complete pjdfstest workflow: setup (if needed), mount, test, unmount
 # Usage: just test-pjdfstest-suite [mountpoint]
-#   mountpoint: Mount point for the filesystem (default: /tmp/agentfs)
+#   mountpoint: Mount point for the filesystem (default: /tmp/agentharborfs)
 # This runs the full pjdfstest suite (all test categories)
-test-pjdfstest-suite mountpoint="/tmp/agentfs":
+test-pjdfstest-suite mountpoint="/tmp/agentharborfs":
     ./scripts/run-pjdfstest.sh --auto-setup --auto-mount --build-binaries "{{mountpoint}}"
 
 # Build all TUI test binaries needed for TUI testing
@@ -3467,27 +3467,27 @@ manual-test-electron-production:
 # macOS / Xcode Targets
 # ====================
 
-# Build the AgentFSKitExtension from adapters directory (release mode)
-build-agentfs-extension:
-    cd adapters/macos/xcode/AgentFSKitExtension && ./build.sh
+# Build the AgentHarborFSKitExtension from adapters directory (release mode)
+build-agentharborfs-extension:
+    cd adapters/macos/xcode/AgentHarborFSKitExtension && ./build.sh
 
-# Build the AgentFSKitExtension in debug mode
-build-agentfs-extension-debug:
-    cd adapters/macos/xcode/AgentFSKitExtension && CONFIGURATION=debug ./build.sh
+# Build the AgentHarborFSKitExtension in debug mode
+build-agentharborfs-extension-debug:
+    cd adapters/macos/xcode/AgentHarborFSKitExtension && CONFIGURATION=debug ./build.sh
 
-# Build the AgentFSKitExtension in release mode
-build-agentfs-extension-release:
-    cd adapters/macos/xcode/AgentFSKitExtension && CONFIGURATION=release ./build.sh
+# Build the AgentHarborFSKitExtension in release mode
+build-agentharborfs-extension-release:
+    cd adapters/macos/xcode/AgentHarborFSKitExtension && CONFIGURATION=release ./build.sh
 
-# Build the AgentFSKitExtension as universal binary (arm64 + x86_64)
+# Build the AgentHarborFSKitExtension as universal binary (arm64 + x86_64)
 # Required for macOS Electron universal builds
-build-agentfs-extension-universal:
-    cd adapters/macos/xcode/AgentFSKitExtension && ARCH=universal CONFIGURATION=release ./build.sh
+build-agentharborfs-extension-universal:
+    cd adapters/macos/xcode/AgentHarborFSKitExtension && ARCH=universal CONFIGURATION=release ./build.sh
 
-# Build the AgentHarbor Xcode project (includes embedded AgentFSKitExtension)
+# Build the AgentHarbor Xcode project (includes embedded AgentHarborFSKitExtension)
 build-agent-harbor-xcode:
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with proper code signing..."
-    just build-agentfs-extension-debug
+    just build-agentharborfs-extension-debug
     cd apps/macos/AgentHarbor && (test -d AgentHarbor.xcodeproj || (echo "❌ Xcode project not found at apps/macos/AgentHarbor/AgentHarbor.xcodeproj" && echo "💡 Run 'just setup-agent-harbor-xcode' to create it" && exit 1))
     @echo "🔐 Building with Manual signing and provisioning profile..."
     cd apps/macos/AgentHarbor && xcodebuild build \
@@ -3513,7 +3513,7 @@ setup-agent-harbor-xcode:
 
 # Build the FSKit test host app (debug build for development)
 build-fskit-test-host:
-    just build-agentfs-extension-debug
+    just build-agentharborfs-extension-debug
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (debug)..."
     ./scripts/system-swift-build.sh apps/macos/AgentHarbor --configuration debug
     @echo "📦 Creating proper app bundle structure..."
@@ -3524,7 +3524,7 @@ build-fskit-test-host:
     cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/MacOS/"
     @echo "📦 Copying extension to app bundle..."
     # FSKit extensions should be in Extensions/, not PlugIns/
-    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Extensions/"
+    cp -R "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
     sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarborFSKitTestHost/g' \
@@ -3540,11 +3540,11 @@ build-fskit-test-host:
     else \
         echo "🔐 Signing extension bundle..."; \
         codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
-            --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+            --entitlements "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
             --timestamp \
             --options runtime \
             --deep \
-            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentHarborFSKitExtension.appex"; \
         echo "🔐 Signing app bundle..."; \
         codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
             --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
@@ -3558,7 +3558,7 @@ build-fskit-test-host:
 
 # Build the complete AgentHarborFSKitTestHost macOS app (release build)
 build-fskit-test-host-release:
-    just build-agentfs-extension-release
+    just build-agentharborfs-extension-release
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (release)..."
     ./scripts/system-swift-build.sh apps/macos/AgentHarbor --configuration release
     @echo "📦 Creating proper app bundle structure..."
@@ -3569,7 +3569,7 @@ build-fskit-test-host-release:
     cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS/"
     @echo "📦 Copying extension to app bundle..."
     # FSKit extensions should be in Extensions/, not PlugIns/
-    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
+    cp -R "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
     sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
@@ -3585,11 +3585,11 @@ build-fskit-test-host-release:
     else \
         echo "🔐 Signing extension bundle..."; \
         codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
-            --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+            --entitlements "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
             --timestamp \
             --options runtime \
             --deep \
-            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentHarborFSKitExtension.appex"; \
         echo "🔐 Signing app bundle..."; \
         codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
             --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
@@ -3603,7 +3603,7 @@ build-fskit-test-host-release:
 
 # Build AgentHarborFSKitTestHost (release) with ad-hoc signing for local development
 build-fskit-test-host-release-adhoc:
-    just build-agentfs-extension-release
+    just build-agentharborfs-extension-release
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (release)..."
     ./scripts/system-swift-build.sh apps/macos/AgentHarbor --configuration release
     @echo "📦 Creating proper app bundle structure..."
@@ -3613,7 +3613,7 @@ build-fskit-test-host-release-adhoc:
     @echo "📝 Copying executable to app bundle..."
     cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS/"
     @echo "📦 Copying extension to app bundle..."
-    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
+    cp -R "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
     sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
@@ -3621,9 +3621,9 @@ build-fskit-test-host-release-adhoc:
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
     @echo "🔐 Signing extension bundle with ad-hoc signature (local development)..."
     codesign --force --sign - \
-        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+        --entitlements "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
         --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentHarborFSKitExtension.appex"
     @echo "🔐 Signing app bundle with ad-hoc signature..."
     codesign --force --sign - \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
@@ -3635,7 +3635,7 @@ build-fskit-test-host-release-adhoc:
 
 # Build AgentHarborFSKitTestHost (release) with Apple Development signing and provisioning profile for FSKit development
 build-fskit-test-host-release-dev:
-    just build-agentfs-extension-release
+    just build-agentharborfs-extension-release
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (release)..."
     ./scripts/system-swift-build.sh apps/macos/AgentHarbor --configuration release
     @echo "📦 Creating proper app bundle structure..."
@@ -3645,7 +3645,7 @@ build-fskit-test-host-release-dev:
     @echo "📝 Copying executable to app bundle..."
     cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS/"
     @echo "📦 Copying extension to app bundle..."
-    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
+    cp -R "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
     sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
@@ -3654,18 +3654,18 @@ build-fskit-test-host-release-dev:
     @echo "📦 Embedding provisioning profile..."
     @./scripts/find-provisioning-profile.sh --copy-to "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/embedded.provisionprofile" {{ APPLE_PROVISIONING_PROFILE }}
     @echo "📦 Embedding FSKit extension provisioning profile..."
-    @./scripts/find-provisioning-profile.sh --copy-to "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile" {{ APPLE_FSKIT_PROVISIONING_PROFILE }}
+    @./scripts/find-provisioning-profile.sh --copy-to "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/embedded.provisionprofile" {{ APPLE_FSKIT_PROVISIONING_PROFILE }}
     @echo "🧹 Removing existing signature from extension..."
-    @codesign --remove-signature "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex" || true
+    @codesign --remove-signature "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentHarborFSKitExtension.appex" || true
     @echo "🔐 Signing extension binary (inside-out)..."
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --options runtime \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/MacOS/AgentFSKitExtension"
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/MacOS/AgentHarborFSKitExtension"
     @echo "🔐 Signing extension bundle..."
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
-        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+        --entitlements "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
         --options runtime \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentHarborFSKitExtension.appex"
     @echo "🔐 Signing app bundle with Apple Development certificate..."
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
@@ -3828,17 +3828,17 @@ verify-fskit-extension:
         echo "   Run: just deploy-fskit-extension"; \
         exit 1; \
     fi
-    @if [ ! -d "/Applications/Agent Harbor.app/Contents/Extensions/AgentFSKitExtension.appex" ]; then \
-        echo "❌ AgentFSKitExtension.appex not found in app bundle"; \
+    @if [ ! -d "/Applications/Agent Harbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex" ]; then \
+        echo "❌ AgentHarborFSKitExtension.appex not found in app bundle"; \
         echo "   Extension path: /Applications/Agent Harbor.app/Contents/Extensions/"; \
         echo "   Run: just deploy-fskit-extension"; \
         exit 1; \
     fi
     @echo "✅ Agent Harbor.app installed at: /Applications/Agent Harbor.app"
-    @echo "✅ FSKit extension bundle found at: /Applications/Agent Harbor.app/Contents/Extensions/AgentFSKitExtension.appex"
+    @echo "✅ FSKit extension bundle found at: /Applications/Agent Harbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex"
     @echo ""
     @echo "🔍 Checking extension registration with system..."
-    @pluginkit -m -v 2>/dev/null | grep -A 3 "AgentFSKitExtension" || \
+    @pluginkit -m -v 2>/dev/null | grep -A 3 "AgentHarborFSKitExtension" || \
         echo "⚠️  Extension not yet registered with system (may need activation in System Settings)"
     @echo ""
     @echo "💡 To activate: just open-fskit-settings"
@@ -4060,11 +4060,11 @@ repomix-tui *args:
         {{args}}
 
 
-# AgentFS include patterns as a multiline string
-REPOMIX_AGENTFS_PATTERNS := replace("""
-specs/Public/AgentFS/**
+# AgentHarborFS include patterns as a multiline string
+REPOMIX_AGENTHARBORFS_PATTERNS := replace("""
+specs/Public/AgentHarborFS/**
 resources/fskit/**
-crates/agentfs-*/**
+crates/agentharborfs-*/**
 apps/macos/AgentHarbor/**
 adapters/**
 crates/ah-cli/src/agent/fs.rs
@@ -4073,30 +4073,30 @@ tests/tools/e2e_macos_fskit/**
 """, "\n", ",")
 
 # FUSE adapter include patterns as a multiline string
-REPOMIX_AGENTFS_FUSE_PATTERNS := replace("""
-specs/Public/AgentFS/**
+REPOMIX_AGENTHARBORFS_FUSE_PATTERNS := replace("""
+specs/Public/AgentHarborFS/**
 specs/Research/Compiling-and-Testing-FUSE-File-Systems.md
-crates/agentfs-core/**
-crates/agentfs-proto/**
-crates/agentfs-fuse-host/**
+crates/agentharborfs-core/**
+crates/agentharborfs-proto/**
+crates/agentharborfs-fuse-host/**
 crates/ah-cli/src/agent/fs.rs
 crates/ah-cli/src/agent/mod.rs
-tests/agentfs-daemon-backstore-integration/**
+tests/agentharborfs-daemon-backstore-integration/**
 Justfile
 flake.nix
 .github/workflows/ci.yml
 """, "\n", ",")
 
-# AgentFS interpose-specific include patterns as a multiline string
-REPOMIX_AGENTFS_INTERPOSE_PATTERNS := replace("""
-specs/Public/AgentFS/AgentFS.md
-specs/Public/AgentFS/AgentFS-Core.md
-specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md
-specs/Public/AgentFS/macOS-FS-Hooks.md
-crates/agentfs-core/**
-crates/agentfs-proto/**
-crates/agentfs-interpose-shim/**
-crates/agentfs-e2e-tests/**
+# AgentHarborFS interpose-specific include patterns as a multiline string
+REPOMIX_AGENTHARBORFS_INTERPOSE_PATTERNS := replace("""
+specs/Public/AgentHarborFS/AgentHarborFS.md
+specs/Public/AgentHarborFS/AgentHarborFS-Core.md
+specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
+specs/Public/AgentHarborFS/macOS-FS-Hooks.md
+crates/agentharborfs-core/**
+crates/agentharborfs-proto/**
+crates/agentharborfs-interpose-shim/**
+crates/agentharborfs-e2e-tests/**
 """, "\n", ",")
 
 # Cloud/Browser automation include patterns as a multiline string
@@ -4106,48 +4106,48 @@ specs/Public/Browser-Automation/**
 specs/Public/Cloud-Automation.status.md
 """, "\n", ",")
 
-# AgentFS specs-only include patterns as a multiline string
-REPOMIX_AGENTFS_SPECS_PATTERNS := replace("""
-specs/Public/AgentFS/**
+# AgentHarborFS specs-only include patterns as a multiline string
+REPOMIX_AGENTHARBORFS_SPECS_PATTERNS := replace("""
+specs/Public/AgentHarborFS/**
 specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
-specs/Public/Schemas/agentfs-control.request.schema.json
-specs/Public/Schemas/agentfs-control.response.schema.json
+specs/Public/Schemas/agentharborfs-control.request.schema.json
+specs/Public/Schemas/agentharborfs-control.response.schema.json
 """, "\n", ",")
 
-# Create repomix bundle of AgentFS-related specs only (no implementation code)
-repomix-agentfs-specs *args:
-    @echo "📦 Creating AgentFS specs repomix snapshot..."
+# Create repomix bundle of AgentHarborFS-related specs only (no implementation code)
+repomix-agentharborfs-specs *args:
+    @echo "📦 Creating AgentHarborFS specs repomix snapshot..."
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix \
         . \
-        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-AgentFS-Specs.md \
+        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-AgentHarborFS-Specs.md \
         --style markdown \
-        --header-text "AgentFS Specifications and Related Documentation" \
-        --include "{{REPOMIX_AGENTFS_SPECS_PATTERNS}}" \
+        --header-text "AgentHarborFS Specifications and Related Documentation" \
+        --include "{{REPOMIX_AGENTHARBORFS_SPECS_PATTERNS}}" \
         {{args}}
 
-# Create a repomix snapshot of all AgentFS-related files (specs and implementation)
-repomix-agentfs *args:
-    @echo "📦 Creating AgentFS repomix snapshot..."
+# Create a repomix snapshot of all AgentHarborFS-related files (specs and implementation)
+repomix-agentharborfs *args:
+    @echo "📦 Creating AgentHarborFS repomix snapshot..."
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix \
         . \
-        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-AgentFS.md \
+        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-AgentHarborFS.md \
         --style markdown \
-        --header-text "AgentFS Complete Implementation and Specification" \
-        --include "{{REPOMIX_AGENTFS_PATTERNS}}" \
+        --header-text "AgentHarborFS Complete Implementation and Specification" \
+        --include "{{REPOMIX_AGENTHARBORFS_PATTERNS}}" \
         {{args}}
 
-# Create repomix bundle of AgentFS interpose-specific files (core, proto, shim, server)
-repomix-agentfs-interpose:
-    @echo "📦 Creating AgentFS interpose repomix snapshot..."
+# Create repomix bundle of AgentHarborFS interpose-specific files (core, proto, shim, server)
+repomix-agentharborfs-interpose:
+    @echo "📦 Creating AgentHarborFS interpose repomix snapshot..."
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix \
         . \
-        --output {{REPOMIX_OUT_DIR}}/AgentFS-Interpose.md \
+        --output {{REPOMIX_OUT_DIR}}/AgentHarborFS-Interpose.md \
         --style markdown \
-        --header-text "AgentFS Interpose Implementation (Core, Proto, Shim, Server)" \
-        --include "{{REPOMIX_AGENTFS_INTERPOSE_PATTERNS}}"
+        --header-text "AgentHarborFS Interpose Implementation (Core, Proto, Shim, Server)" \
+        --include "{{REPOMIX_AGENTHARBORFS_INTERPOSE_PATTERNS}}"
 
 # Create repomix bundle of browser automation plans/specs
 repomix-cloud-automation *args:
@@ -4217,15 +4217,15 @@ repomix-llm-api-proxy *args:
         {{args}}
 
 # Create repomix bundle of all FUSE adapter-related files (specs + implementation)
-repomix-agentfs-fuse *args:
-    @echo "📦 Creating AgentFS FUSE adapter repomix snapshot..."
+repomix-agentharborfs-fuse *args:
+    @echo "📦 Creating AgentHarborFS FUSE adapter repomix snapshot..."
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix \
         . \
-        --output {{REPOMIX_OUT_DIR}}/AgentFS-FUSE-Adapter.md \
+        --output {{REPOMIX_OUT_DIR}}/AgentHarborFS-FUSE-Adapter.md \
         --style markdown \
-        --header-text "AgentFS FUSE Adapter: Complete Implementation and Specification" \
-        --include "{{REPOMIX_AGENTFS_FUSE_PATTERNS}}" \
+        --header-text "AgentHarborFS FUSE Adapter: Complete Implementation and Specification" \
+        --include "{{REPOMIX_AGENTHARBORFS_FUSE_PATTERNS}}" \
         {{args}}
 
 # Run overlay tests with E2E enforcement verification
@@ -4608,13 +4608,13 @@ specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
 specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md
 specs/Public/Sandboxing/Local-Sandboxing-on-macOS.md
 specs/Public/Sandboxing/Privileged-Daemon.md
-specs/Public/AgentFS/AgentFS.md
-specs/Public/AgentFS/AgentFS-Core.md
-specs/Public/AgentFS/AgentFS-Permissions.md
-specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md
-specs/Public/AgentFS/macOS-FS-Hooks.md
-specs/Public/AgentFS/Windows-FS-Hooks.md
-specs/Public/AgentFS/AgentFS-WinFsp-Adapter.md
+specs/Public/AgentHarborFS/AgentHarborFS.md
+specs/Public/AgentHarborFS/AgentHarborFS-Core.md
+specs/Public/AgentHarborFS/AgentHarborFS-Permissions.md
+specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
+specs/Public/AgentHarborFS/macOS-FS-Hooks.md
+specs/Public/AgentHarborFS/Windows-FS-Hooks.md
+specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
 """, "\n", ",")
 
 # Create repomix bundle of sandbox-related specs
@@ -5186,7 +5186,7 @@ test-milestones-file:
 # inside `test-all`:
 #
 #  - `test-all` opens with a five-second "this can lock up your machine"
-#    warning that exists for the Rust/AgentFS/electron load. These suites are
+#    warning that exists for the Rust/AgentHarborFS/electron load. These suites are
 #    minutes of Node at most, and nothing here mounts a filesystem or spawns a
 #    linker, so `just test-typescript` gives you the cheap half with no warning
 #    and no sleep. The guard on the Rust path is untouched.
@@ -5242,7 +5242,7 @@ run-loop-driver *args:
 # M13/M18: Linux Package Split and Naming
 # ----------------------------------------
 # Packages are split into modular components:
-#   - agent-harbor-fs:  AgentFS filesystem components
+#   - agent-harbor-fs:  AgentHarborFS filesystem components
 #   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, AI tools
 #   - agent-harbor:     Meta package with all components
 #
@@ -5796,13 +5796,13 @@ collect-package-sizes:
 # Build release binaries and collect their sizes
 # Combines build and metrics collection for convenience
 build-and-measure-binaries:
-    cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+    cargo build --release -p ah-cli -p agentharborfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
     ./scripts/collect-size-metrics.sh --binaries
 
 # ============================================================================
-# Portable agentfs-fuse Binary
+# Portable agentharborfs-fuse Binary
 # ============================================================================
-# Build a standalone agentfs-fuse binary that works on any x86_64 Linux system
+# Build a standalone agentharborfs-fuse binary that works on any x86_64 Linux system
 # without requiring the Nix store. The binary is patched to use the system
 # dynamic linker (/lib64/ld-linux-x86-64.so.2) and has no Nix store rpath.
 #
@@ -5810,23 +5810,23 @@ build-and-measure-binaries:
 # are present on all standard Linux distributions.
 #
 # Usage:
-#   just build-portable-agentfs-fuse
-#   ./result/bin/agentfs-fuse --version
+#   just build-portable-agentharborfs-fuse
+#   ./result/bin/agentharborfs-fuse --version
 #
 # Verification:
-#   just verify-portable-agentfs-fuse
+#   just verify-portable-agentharborfs-fuse
 #   # Tests the binary in an Ubuntu container without Nix
 
-# Build portable agentfs-fuse binary via Nix (Linux only)
-build-portable-agentfs-fuse:
-    {{nix}} build .#agentfs-fuse-portable -o result-agentfs-fuse-portable
-    @echo "Portable agentfs-fuse binary built: result-agentfs-fuse-portable/bin/agentfs-fuse"
-    @echo "Test with: ./result-agentfs-fuse-portable/bin/agentfs-fuse --version"
+# Build portable agentharborfs-fuse binary via Nix (Linux only)
+build-portable-agentharborfs-fuse:
+    {{nix}} build .#agentharborfs-fuse-portable -o result-agentharborfs-fuse-portable
+    @echo "Portable agentharborfs-fuse binary built: result-agentharborfs-fuse-portable/bin/agentharborfs-fuse"
+    @echo "Test with: ./result-agentharborfs-fuse-portable/bin/agentharborfs-fuse --version"
 
-# Verify portable agentfs-fuse binary works on Ubuntu (without Nix)
+# Verify portable agentharborfs-fuse binary works on Ubuntu (without Nix)
 # Runs verification in an Ubuntu 24.04 container to ensure portability
-verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
-    ./scripts/verify-portable-agentfs-fuse.sh "{{binary_path}}"
+verify-portable-agentharborfs-fuse binary_path="result-agentharborfs-fuse-portable":
+    ./scripts/verify-portable-agentharborfs-fuse.sh "{{binary_path}}"
 
 # ============================================================================
 # Portable ah CLI Binary
@@ -5896,15 +5896,15 @@ build-portable-ah-fs-snapshots-daemon:
 verify-portable-ah-fs-snapshots-daemon binary_path="result-ah-fs-snapshots-daemon-portable":
     ./scripts/verify-portable-ah-fs-snapshots-daemon.sh "{{binary_path}}"
 
-# Build portable agentfs-daemon binary for native Linux packages and tarballs
-build-portable-agentfs-daemon:
-    {{nix}} build .#agentfs-daemon-portable -o result-agentfs-daemon-portable
-    @echo "Portable agentfs-daemon binary built: result-agentfs-daemon-portable/bin/agentfs-daemon"
+# Build portable agentharborfs-daemon binary for native Linux packages and tarballs
+build-portable-agentharborfs-daemon:
+    {{nix}} build .#agentharborfs-daemon-portable -o result-agentharborfs-daemon-portable
+    @echo "Portable agentharborfs-daemon binary built: result-agentharborfs-daemon-portable/bin/agentharborfs-daemon"
 
-# Build portable AgentFS interpose shim shared library for native Linux packages and tarballs
-build-portable-agentfs-interpose-shim:
-    {{nix}} build .#agentfs-interpose-shim-portable -o result-agentfs-interpose-shim-portable
-    @echo "Portable AgentFS interpose shim built: result-agentfs-interpose-shim-portable/lib/libagentfs_interpose_shim.so"
+# Build portable AgentHarborFS interpose shim shared library for native Linux packages and tarballs
+build-portable-agentharborfs-interpose-shim:
+    {{nix}} build .#agentharborfs-interpose-shim-portable -o result-agentharborfs-interpose-shim-portable
+    @echo "Portable AgentHarborFS interpose shim built: result-agentharborfs-interpose-shim-portable/lib/libagentharborfs_interpose_shim.so"
 
 # ============================================================================
 # Portable AI Tools (M16/M17)
@@ -5942,7 +5942,7 @@ verify-portable-all-distros:
     @echo "Testing all portable binaries on multiple distributions..."
     @echo ""
     @echo "=== Agent Harbor Core Binaries ==="
-    ./scripts/verify-portable-agentfs-fuse.sh
+    ./scripts/verify-portable-agentharborfs-fuse.sh
     ./scripts/verify-portable-ah.sh
     ./scripts/verify-portable-ah-fs-snapshots-daemon.sh
     @echo ""
@@ -5996,12 +5996,12 @@ verify-package-deps-verbose package_path:
 #   - Some features may not work (e.g., NSS for DNS resolution)
 #   - Longer build times
 
-# Build musl-static agentfs-fuse binary
-build-musl-agentfs-fuse:
-    {{nix}} build .#agentfs-fuse-musl -o result-agentfs-fuse-musl
-    @echo "Musl static agentfs-fuse built: result-agentfs-fuse-musl/bin/agentfs-fuse"
-    @file result-agentfs-fuse-musl/bin/agentfs-fuse
-    @ls -lh result-agentfs-fuse-musl/bin/agentfs-fuse
+# Build musl-static agentharborfs-fuse binary
+build-musl-agentharborfs-fuse:
+    {{nix}} build .#agentharborfs-fuse-musl -o result-agentharborfs-fuse-musl
+    @echo "Musl static agentharborfs-fuse built: result-agentharborfs-fuse-musl/bin/agentharborfs-fuse"
+    @file result-agentharborfs-fuse-musl/bin/agentharborfs-fuse
+    @ls -lh result-agentharborfs-fuse-musl/bin/agentharborfs-fuse
 
 # Build musl-static ah CLI binary
 build-musl-ah:
@@ -6011,7 +6011,7 @@ build-musl-ah:
     @ls -lh result-ah-musl/bin/ah
 
 # Build all musl static binaries
-build-musl-all: build-musl-agentfs-fuse build-musl-ah
+build-musl-all: build-musl-agentharborfs-fuse build-musl-ah
     @echo "All musl static binaries built."
 
 # Verify musl binary works on Alpine (minimal musl-based distro)
@@ -6030,7 +6030,7 @@ verify-musl-alpine binary_path="result-ah-musl":
             ldd /test/bin/bin/* 2>&1 || echo "(static binary - no dependencies)" && \
             echo "" && \
             echo "Executing binary..." && \
-            /test/bin/bin/ah --version 2>&1 || /test/bin/bin/agentfs-fuse --version 2>&1 || echo "Execution test complete" \
+            /test/bin/bin/ah --version 2>&1 || /test/bin/bin/agentharborfs-fuse --version 2>&1 || echo "Execution test complete" \
         '
 
 # Compare portable build sizes (glibc patchelf vs musl static)
@@ -6301,7 +6301,7 @@ build-cli-linux-arm64:
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/
 #   - ah.exe                           (CLI with embedded webui + voice)
-#   - agentfs-winfsp-host.exe          (AgentFS WinFsp adapter host)
+#   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 # The interpose DLL is required for sandbox sessions per
@@ -6314,7 +6314,7 @@ build-cli-linux-arm64:
 # `--features` only applies to ah-cli; the other three packages have no such
 # feature, and cargo applies the flag to the package that defines it.
 build-cli-windows-x64:
-    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
 
 # ============================================================================
 # Electron Windows Desktop Application
@@ -6324,7 +6324,7 @@ build-cli-windows-x64:
 #
 # The Electron app bundles:
 #   - ah.exe (for spawning `ah webui` subprocess; voice features compiled in)
-#   - agentfs-winfsp-host.exe (WinFSP host)
+#   - agentharborfs-winfsp-host.exe (WinFSP host)
 #   - Voice runtime: Whisper GGML model + Piper TTS runtime/voice (see below)
 #
 # Prerequisites:
@@ -6413,13 +6413,13 @@ build-onnxruntime-portable-darwin:
 #   - The ah CLI binary (for spawning `ah webui` subprocess)
 #   - AI coding agent binaries (codex, codex-acp, claude-code-acp)
 #   - Portable sandbox-tools (non-SIP GNU binaries for interpose shims)
-#   - The AgentFSKitExtension.appex (FSKit extension for AgentFS)
+#   - The AgentHarborFSKitExtension.appex (FSKit extension for AgentHarborFS)
 #
 # Prerequisites:
 #   - Build CLI binaries:      just build-cli-darwin-universal
 #   - Build AI agents:         just build-ai-agents-darwin
 #   - Build sandbox tools:     just build-sandbox-tools-darwin
-#   - Build FSKit extension:   just build-agentfs-extension-release
+#   - Build FSKit extension:   just build-agentharborfs-extension-release
 
 # Build Electron app for macOS (arch-specific — DMG and PKG)
 # Builds for the current machine's architecture (arm64 or x64).
@@ -6434,7 +6434,7 @@ build-electron-macos: check-macos-codesign electron-build-webui build-cli-darwin
         exit 1; \
     fi
     @echo "Building FSKit extension..."
-    just build-agentfs-extension-universal
+    just build-agentharborfs-extension-universal
     @echo "Building Electron app for macOS..."
     cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --mac
@@ -6447,7 +6447,7 @@ build-electron-macos-dmg: check-macos-codesign electron-build-webui build-cli-da
         exit 1; \
     fi
     @echo "Building FSKit extension..."
-    just build-agentfs-extension-universal
+    just build-agentharborfs-extension-universal
     @echo "Building Electron DMG for macOS..."
     cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --mac dmg
@@ -6460,7 +6460,7 @@ build-electron-macos-pkg: check-macos-codesign electron-build-webui build-cli-da
         exit 1; \
     fi
     @echo "Building FSKit extension..."
-    just build-agentfs-extension-universal
+    just build-agentharborfs-extension-universal
     @echo "Building Electron PKG for macOS..."
     cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --mac pkg
@@ -6485,7 +6485,7 @@ build-electron-macos-skip-cli: check-macos-codesign electron-build-webui
     @echo "Checking for portable onnxruntime closure..."
     @test -f nix-out/onnxruntime/lib/libonnxruntime.1.24.4.dylib || (echo "Missing: nix-out/onnxruntime/lib - run 'just build-onnxruntime-portable-darwin'" && exit 1)
     @echo "Checking for FSKit extension..."
-    @test -d adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex || (echo "Missing: AgentFSKitExtension.appex - run 'just build-agentfs-extension-release'" && exit 1)
+    @test -d adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex || (echo "Missing: AgentHarborFSKitExtension.appex - run 'just build-agentharborfs-extension-release'" && exit 1)
     @echo "Building Electron app for macOS..."
     cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --mac
@@ -6693,11 +6693,11 @@ test-unified-voice-audio *args:
 test-complete-rest-e2e *args:
     AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e --test complete_rest_harness {{args}}
 
-# Make sure the persistent AgentFS-FUSE test mount the bench harness
+# Make sure the persistent AgentHarborFS-FUSE test mount the bench harness
 # expects (`~/.cache/agent-harbor/fuse_mount`) is mounted via the daemon.
 # The bench's `_find_fuse_mount` falls back to that path when the daemon's
-# default mount point doesn't have a `.agentfs/control` shim, so without
-# this step the `ah-agentfs-fuse` config can't probe the FUSE host and
+# default mount point doesn't have a `.agentharborfs/control` shim, so without
+# this step the `ah-agentharborfs-fuse` config can't probe the FUSE host and
 # fails with EACCES on the workspace's chdir.  Idempotent: a no-op if
 # the mount is already healthy at that path.
 bench-ah-mount-fuse:
@@ -6711,7 +6711,7 @@ bench-ah-mount-fuse:
 # the one daemon you actually have running.
 bench-ah-env:
     @echo 'Run the bench with this prefix to reach the running daemon:'
-    @echo '  AH_DEV_MODE= AH_FS_SNAPSHOTS_DAEMON_SOCKET=/run/user/$$(id -u)/agentfsd/ah-fs-snapshots-daemon \'
+    @echo '  AH_DEV_MODE= AH_FS_SNAPSHOTS_DAEMON_SOCKET=/run/user/$$(id -u)/agentharborfsd/ah-fs-snapshots-daemon \'
     @echo '    just bench-ah-ci [args]'
 
 # Run CI-tier benchmarks (~2 min): lua, synthetic-read, synthetic-write
@@ -6728,7 +6728,7 @@ bench-ah-full *args:
 
 # Run a custom script across a test matrix on a project repo
 # Example: just bench-ah-run my_script.sh --projects lua
-# Example: just bench-ah-run my_script.sh --projects lua --sandbox yes --fs zfs,agentfs-fuse
+# Example: just bench-ah-run my_script.sh --projects lua --sandbox yes --fs zfs,agentharborfs-fuse
 # Example: just bench-ah-run my_script.sh --projects lua --sandbox no
 bench-ah-run script *args:
     python3 bench/ah_bench.py --run-script {{script}} {{args}}
@@ -6738,17 +6738,17 @@ bench-ah *args:
     python3 bench/ah_bench.py {{args}}
 
 # Self-hosting benchmark: build + test agent-harbor itself across configs.
-# Verifies that AH's sandbox/AgentFS doesn't introduce compatibility issues
+# Verifies that AH's sandbox/AgentHarborFS doesn't introduce compatibility issues
 # when running over the in-tree codebase. Tests two focused crates:
 #   - ah-config-types  (75 tests, fast)
-#   - agentfs-core --lib (178 tests, exercises filesystem code)
+#   - agentharborfs-core --lib (178 tests, exercises filesystem code)
 # Skips configs that need the privileged ah-fs-snapshots-daemon (zfs, btrfs,
-# agentfs-interpose) — start that with `just start-ah-fs-snapshots-daemon`
+# agentharborfs-interpose) — start that with `just start-ah-fs-snapshots-daemon`
 # beforehand to include them via the wrapper bench-ah-self-host-all.
 bench-ah-self-host *args:
     python3 bench/ah_bench.py \
-      --projects agent-harbor-config,agent-harbor-agentfs-core \
-      --configs in-place,vanilla,ah-in-place,ah-git,ah-agentfs-fuse \
+      --projects agent-harbor-config,agent-harbor-agentharborfs-core \
+      --configs in-place,vanilla,ah-in-place,ah-git,ah-agentharborfs-fuse \
       --runs 3 --warmup 1 \
       --html agent-harbor-bench-report.html \
       --output agent-harbor-bench.json \
@@ -6756,10 +6756,10 @@ bench-ah-self-host *args:
       {{args}}
 
 # Self-hosting benchmark including daemon-backed providers (zfs, btrfs,
-# agentfs-interpose). Requires the ah-fs-snapshots-daemon to be running.
+# agentharborfs-interpose). Requires the ah-fs-snapshots-daemon to be running.
 bench-ah-self-host-all *args:
     python3 bench/ah_bench.py \
-      --projects agent-harbor-config,agent-harbor-agentfs-core \
+      --projects agent-harbor-config,agent-harbor-agentharborfs-core \
       --runs 3 --warmup 1 \
       --html agent-harbor-bench-report.html \
       --output agent-harbor-bench.json \
@@ -6773,28 +6773,28 @@ bench-ah-self-host-all *args:
 #
 #   • vanilla            — git worktree, no Agent Harbor at all
 #   • sandbox-only       — AH sandbox, snapshots disabled (no FS overlay)
-#   • sandbox-agentfs    — AH sandbox + AgentFS FUSE/WinFsp mount; ×2 cells
+#   • sandbox-agentharborfs    — AH sandbox + AgentHarborFS FUSE/WinFsp mount; ×2 cells
 #                          via --snapshot-modes:
 #                          snap=none  — overlay active, but no per-phase
 #                                       ah_snapshot calls
 #                          snap=taken — same as above, plus an
 #                                       `ah agent fs snapshot` after each
 #                                       phase of the build script
-#   • sandbox-agentfs-interpose — AH sandbox + AgentFS in interpose mode
+#   • sandbox-agentharborfs-interpose — AH sandbox + AgentHarborFS in interpose mode
 #                                 (LD_PRELOAD on Linux, Detours DLL
 #                                 injection on Windows via
-#                                 agentfs-interpose-shim; same ×2 with
+#                                 agentharborfs-interpose-shim; same ×2 with
 #                                 snapshot modes as the FUSE arm).
 #
 # Together these answer: (a) what does the AH sandbox cost over a clean
-# worktree, (b) what does the FUSE-style AgentFS cost on top of the bare
-# sandbox, (c) what does the interpose-style AgentFS cost, and (d) what
-# does taking a per-phase snapshot cost on top of either AgentFS mode.
+# worktree, (b) what does the FUSE-style AgentHarborFS cost on top of the bare
+# sandbox, (c) what does the interpose-style AgentHarborFS cost, and (d) what
+# does taking a per-phase snapshot cost on top of either AgentHarborFS mode.
 
 # Print the per-provider availability matrix for the current host so you
 # can see which cells `just bench-nim` can run, which are normal platform
 # skips, and which missing runtime prerequisites will block the recipe.
-# Useful for diagnosing a missing zfs/agentfs-fuse/agentfs-fskit cell on a
+# Useful for diagnosing a missing zfs/agentharborfs-fuse/agentharborfs-fskit cell on a
 # fresh dev machine.
 bench-providers:
     python3 bench/ah_bench.py --list-providers
@@ -6883,7 +6883,7 @@ bench-builtin: bench-nim bench-llvm-subset bench-chromium
 # Required once per Git Bash install (re-run after scoop/winget upgrades).
 # MUST be invoked from a fresh cmd.exe with no bash sessions alive;
 # the script will refuse otherwise. See
-# specs/Public/AgentFS/Cygwin-Binary-Rebasing.md for the why.
+# specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md for the why.
 [windows]
 winfsp-rebaseall:
     cmd /c scripts\winfsp-rebaseall.bat
@@ -6896,17 +6896,17 @@ winfsp-rebase-check:
     bash scripts/winfsp-rebase-check.sh
 
 # Full self-host bench: compile the entire workspace and run all rust tests
-# (`just test-rust`) under vanilla worktree vs. AgentFS-FUSE. The daemon
+# (`just test-rust`) under vanilla worktree vs. AgentHarborFS-FUSE. The daemon
 # should be running with a backstore sized for the full target/ tree —
 # typically the hostfs backstore (spills writes to disk):
 #
-#     AGENTFS_FUSE_BACKSTORE=hostfs just clean-restart-ah-fs-snapshots-daemon
+#     AGENTHARBORFS_FUSE_BACKSTORE=hostfs just clean-restart-ah-fs-snapshots-daemon
 #
 # Expect 30–60 minutes per cold run.
 bench-ah-self-host-full *args:
     python3 bench/ah_bench.py \
       --projects agent-harbor-full \
-      --configs vanilla,ah-agentfs-fuse \
+      --configs vanilla,ah-agentharborfs-fuse \
       --runs 1 --warmup 0 \
       --html agent-harbor-full-bench-report.html \
       --output agent-harbor-full-bench.json \

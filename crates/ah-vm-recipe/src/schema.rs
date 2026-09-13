@@ -1572,7 +1572,7 @@ cache_key_inputs = [
   "yarn.lock",
   "scripts/dev-vm/stages/agent-harbor-bootstrap.sh",
   "scripts/dev-vm/stages/agent-harbor-project-common.sh",
-  "crates/agentfs-fskit-extension/**",
+  "crates/agentharborfs-fskit-extension/**",
 ]
 
 [stage.env]

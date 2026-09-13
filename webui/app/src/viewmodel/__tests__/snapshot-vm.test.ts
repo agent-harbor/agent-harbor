@@ -13,7 +13,7 @@ import type {
   FsSnapshot,
   FsProviderStatus,
   SessionFsSnapshot,
-  AgentFsBranchInfo,
+  AgentHarborFsBranchInfo,
 } from '@agent-harbor/rest-client';
 import {
   getProviderIcon,
@@ -26,8 +26,8 @@ import {
   sessionFsSnapshotToBrowserSnapshot,
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
-  agentFsBranchInfoToBrowserBranch,
-  agentFsBranchesToBrowserBranches,
+  agentHarborFsBranchInfoToBrowserBranch,
+  agentHarborFsBranchesToBrowserBranches,
 } from '../snapshot-vm';
 
 // =============================================================================
@@ -39,7 +39,7 @@ function createSnapshot(overrides: Partial<FsSnapshot> = {}): FsSnapshot {
     id: 'snap-1',
     sessionId: 'session-1',
     label: 'Initial',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: '2026-04-16T12:00:00Z',
     isBranchPoint: false,
     ...overrides,
@@ -48,7 +48,7 @@ function createSnapshot(overrides: Partial<FsSnapshot> = {}): FsSnapshot {
 
 function createProviderStatus(overrides: Partial<FsProviderStatus> = {}): FsProviderStatus {
   return {
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     available: true,
     snapshotCount: 6,
     ...overrides,
@@ -60,8 +60,8 @@ function createProviderStatus(overrides: Partial<FsProviderStatus> = {}): FsProv
 // =============================================================================
 
 describe('getProviderIcon', () => {
-  it('returns icon for agentfs', () => {
-    expect(getProviderIcon('agentfs')).toBe('layers');
+  it('returns icon for agentharborfs', () => {
+    expect(getProviderIcon('agentharborfs')).toBe('layers');
   });
 
   it('returns icon for zfs', () => {
@@ -90,8 +90,8 @@ describe('getProviderIcon', () => {
 // =============================================================================
 
 describe('getProviderLabel', () => {
-  it('returns label for agentfs', () => {
-    expect(getProviderLabel('agentfs')).toBe('AgentFS');
+  it('returns label for agentharborfs', () => {
+    expect(getProviderLabel('agentharborfs')).toBe('AgentHarborFS');
   });
 
   it('returns label for zfs', () => {
@@ -346,7 +346,7 @@ function createRecordedChange(overrides: Partial<SessionFsSnapshot> = {}): Sessi
     id: 'change-1',
     ts: 1_700_000_000,
     label: 'wrote src/main.rs',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     snapshot: {
       id: 'ref-1',
       contentId: 'content-1',
@@ -370,7 +370,7 @@ describe('sessionFsSnapshotToBrowserSnapshot', () => {
       id: 'fs-A',
       sessionId: 'session-42',
       label: 'wrote src/main.rs',
-      provider: 'agentfs',
+      provider: 'agentharborfs',
       createdAt: '2026-04-16T12:00:00Z',
       size: 8192,
       isBranchPoint: false,
@@ -411,9 +411,9 @@ describe('sessionFsSnapshotsToProviderStatus', () => {
     });
   });
 
-  it('falls back to the change count and AgentFS when unknown', () => {
+  it('falls back to the change count and AgentHarborFS when unknown', () => {
     expect(sessionFsSnapshotsToProviderStatus([])).toEqual({
-      provider: 'agentfs',
+      provider: 'agentharborfs',
       available: true,
       snapshotCount: 0,
     });
@@ -425,7 +425,9 @@ describe('sessionFsSnapshotsToProviderStatus', () => {
 // authenticated and read-only viewers)
 // =============================================================================
 
-function createBranchInfo(overrides: Partial<AgentFsBranchInfo> = {}): AgentFsBranchInfo {
+function createBranchInfo(
+  overrides: Partial<AgentHarborFsBranchInfo> = {},
+): AgentHarborFsBranchInfo {
   return {
     id: 'branch-1',
     name: 'experiment/alt-auth',
@@ -439,9 +441,9 @@ function createBranchInfo(overrides: Partial<AgentFsBranchInfo> = {}): AgentFsBr
   };
 }
 
-describe('agentFsBranchInfoToBrowserBranch', () => {
-  it('maps an AgentFsBranchInfo onto the SnapshotBrowser FsBranch view model', () => {
-    const branch = agentFsBranchInfoToBrowserBranch(createBranchInfo());
+describe('agentHarborFsBranchInfoToBrowserBranch', () => {
+  it('maps an AgentHarborFsBranchInfo onto the SnapshotBrowser FsBranch view model', () => {
+    const branch = agentHarborFsBranchInfoToBrowserBranch(createBranchInfo());
 
     expect(branch).toEqual({
       id: 'branch-1',
@@ -455,12 +457,12 @@ describe('agentFsBranchInfoToBrowserBranch', () => {
   it('falls back to the branch id when the wire name is absent', () => {
     const { name: _name, ...nameless } = createBranchInfo({ id: 'br-x' });
     void _name;
-    const branch = agentFsBranchInfoToBrowserBranch(nameless);
+    const branch = agentHarborFsBranchInfoToBrowserBranch(nameless);
     expect(branch.name).toBe('br-x');
   });
 
   it('derives snapshotCount = 1 when the head equals the base', () => {
-    const branch = agentFsBranchInfoToBrowserBranch(
+    const branch = agentHarborFsBranchInfoToBrowserBranch(
       createBranchInfo({
         baseSnapshot: { kind: 'snapshot', id: 'same', contentId: 'c' },
         headSnapshot: { kind: 'snapshot', id: 'same', contentId: 'c' },
@@ -470,9 +472,9 @@ describe('agentFsBranchInfoToBrowserBranch', () => {
   });
 });
 
-describe('agentFsBranchesToBrowserBranches', () => {
-  it('maps a listAgentFsBranches response branch list, preserving order', () => {
-    const mapped = agentFsBranchesToBrowserBranches([
+describe('agentHarborFsBranchesToBrowserBranches', () => {
+  it('maps a listAgentHarborFsBranches response branch list, preserving order', () => {
+    const mapped = agentHarborFsBranchesToBrowserBranches([
       createBranchInfo({ id: 'a', name: 'main' }),
       createBranchInfo({ id: 'b', name: 'feature' }),
     ]);
@@ -482,6 +484,6 @@ describe('agentFsBranchesToBrowserBranches', () => {
   });
 
   it('maps an empty list to an empty array', () => {
-    expect(agentFsBranchesToBrowserBranches([])).toEqual([]);
+    expect(agentHarborFsBranchesToBrowserBranches([])).toEqual([]);
   });
 });

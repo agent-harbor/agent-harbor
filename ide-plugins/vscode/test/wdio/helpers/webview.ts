@@ -43,15 +43,15 @@ export interface TimelineCardSnapshot {
   type: string;
   sessionId: string;
   text: string;
-  agentFsUri: string;
+  agentHarborFsUri: string;
 }
 
 export interface SidebarSnapshot {
   mode: string;
   error: string;
-  lastAgentFsPreviewUri: string;
-  lastAgentFsPreviewStatus: string;
-  lastAgentFsPreviewError: string;
+  lastAgentHarborFsPreviewUri: string;
+  lastAgentHarborFsPreviewStatus: string;
+  lastAgentHarborFsPreviewError: string;
   taskIds: string[];
   selectedTaskId: string;
   selectedSessionId: string;
@@ -242,11 +242,13 @@ export class AgentHarborSidebar {
     );
   }
 
-  async clickTimelineCardByAgentFsUri(uri: string): Promise<void> {
+  async clickTimelineCardByAgentHarborFsUri(uri: string): Promise<void> {
     await this.inWebview(async () => {
       const clicked = await browser.execute(targetUri => {
         const cards = Array.from(document.querySelectorAll('[data-testid="activity-card"]'));
-        const card = cards.find(element => element.getAttribute('data-agentfs-uri') === targetUri);
+        const card = cards.find(
+          element => element.getAttribute('data-agentharborfs-uri') === targetUri,
+        );
         if (!(card instanceof HTMLElement)) {
           return false;
         }
@@ -255,13 +257,13 @@ export class AgentHarborSidebar {
         return true;
       }, uri);
       if (!clicked) {
-        throw new Error(`timeline card with agentfs URI not found: ${uri}`);
+        throw new Error(`timeline card with agentharborfs URI not found: ${uri}`);
       }
     });
-    await browser.waitUntil(async () => (await this.state()).lastAgentFsPreviewUri === uri, {
+    await browser.waitUntil(async () => (await this.state()).lastAgentHarborFsPreviewUri === uri, {
       timeout: 5000,
       interval: 100,
-      timeoutMsg: `timeline card click did not request agentfs URI: ${uri}`,
+      timeoutMsg: `timeline card click did not request agentharborfs URI: ${uri}`,
     });
   }
 
@@ -425,9 +427,12 @@ export class AgentHarborSidebar {
         return {
           mode: root?.getAttribute('data-sidebar-mode') ?? '',
           error: root?.getAttribute('data-agent-harbor-error') ?? '',
-          lastAgentFsPreviewUri: root?.getAttribute('data-agentfs-last-preview-uri') ?? '',
-          lastAgentFsPreviewStatus: root?.getAttribute('data-agentfs-last-preview-status') ?? '',
-          lastAgentFsPreviewError: root?.getAttribute('data-agentfs-last-preview-error') ?? '',
+          lastAgentHarborFsPreviewUri:
+            root?.getAttribute('data-agentharborfs-last-preview-uri') ?? '',
+          lastAgentHarborFsPreviewStatus:
+            root?.getAttribute('data-agentharborfs-last-preview-status') ?? '',
+          lastAgentHarborFsPreviewError:
+            root?.getAttribute('data-agentharborfs-last-preview-error') ?? '',
           taskIds: rows.map(row => row.getAttribute('data-task-id') ?? ''),
           pendingFeedbackTaskIds: rows
             .filter(row => row.getAttribute('data-feedback-state') === 'pending')
@@ -440,7 +445,7 @@ export class AgentHarborSidebar {
             id: card.getAttribute('data-card-id') ?? '',
             type: card.getAttribute('data-card-type') ?? '',
             sessionId: card.getAttribute('data-session-id') ?? '',
-            agentFsUri: card.getAttribute('data-agentfs-uri') ?? '',
+            agentHarborFsUri: card.getAttribute('data-agentharborfs-uri') ?? '',
             text: card.textContent?.replace(/\s+/g, ' ').trim() ?? '',
           })),
           modifiedFiles: files.map(file => file.getAttribute('data-file-path') ?? ''),

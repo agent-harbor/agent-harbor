@@ -1215,7 +1215,7 @@ Recommended layout:
 %ProgramData%\Agent Harbor\versions\<version>\ # per-machine activation
   resources\cli\ah.exe
   resources\cli\llm-api-proxy.exe
-  resources\cli\agentfs-winfsp-host.exe
+  resources\cli\agentharborfs-winfsp-host.exe
   resources\cli\ah_sandbox_interpose_shim.dll
 %ProgramData%\Agent Harbor\current.json
 <install dir>\ah.exe                           # stable launcher

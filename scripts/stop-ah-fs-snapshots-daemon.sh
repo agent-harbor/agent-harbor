@@ -2,7 +2,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Stop the AgentFS snapshots daemon for the current worktree.
+# Stop the AgentHarborFS snapshots daemon for the current worktree.
 #
 # This script uses worktree-isolated socket paths to ensure only the daemon
 # for the current worktree is stopped, not daemons from other worktrees.
@@ -40,7 +40,7 @@ else
   else
     RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$REAL_UID}"
   fi
-  SOCKET_PATH="$RUNTIME_BASE/agentfsd/ah-fs-snapshots-daemon"
+  SOCKET_PATH="$RUNTIME_BASE/agentharborfsd/ah-fs-snapshots-daemon"
 fi
 
 # Check if daemon is running.
@@ -70,7 +70,7 @@ ensure_sudo() {
     return 0
   fi
 
-  echo "sudo authentication required to stop the AgentFS snapshots daemon..."
+  echo "sudo authentication required to stop the AgentHarborFS snapshots daemon..."
   sudo -v || {
     echo "sudo auth failed; cannot stop daemon"
     exit 1

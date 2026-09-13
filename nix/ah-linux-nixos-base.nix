@@ -51,9 +51,9 @@ let
   # The unified `agent-harbor` package contains `ah`, the FUSE host,
   # AI tools, sandbox-tools etc. Falling back to `pkgs.ah` keeps this
   # module composable in test contexts that overlay a minimal `ah`
-  # binary (the SC15 harness's `common.nix` does this). The AgentFS daemon
+  # binary (the SC15 harness's `common.nix` does this). The AgentHarborFS daemon
   # is intentionally resolved separately below; a CLI package is not a valid
-  # substitute for `bin/agentfs-daemon`.
+  # substitute for `bin/agentharborfs-daemon`.
   ahPackage = pkgs.agent-harbor or pkgs.ah;
 
   # ------------------------------------------------------------------
@@ -93,7 +93,7 @@ in
 {
   imports = [
     ./nixos-modules/ah-enrollment-daemon.nix
-    ./nixos-modules/agentfs-daemon.nix
+    ./nixos-modules/agentharborfs-daemon.nix
   ];
 
   # --------------------------------------------------------------------
@@ -221,7 +221,7 @@ in
   # --------------------------------------------------------------------
   environment.systemPackages = [
     ahPackage
-    pkgs.agentfs-interpose-shim
+    pkgs.agentharborfs-interpose-shim
     pkgs.curl
     pkgs.git
     pkgs.jq
@@ -297,26 +297,26 @@ in
   '';
 
   # --------------------------------------------------------------------
-  # SC31 — In-VM AgentFS control-plane daemon.
+  # SC31 — In-VM AgentHarborFS control-plane daemon.
   #
-  # Brings up `agentfs-daemon` at boot on
-  # `/var/lib/agentfs-daemon/agentfs.sock` so the in-VM
+  # Brings up `agentharborfs-daemon` at boot on
+  # `/var/lib/agentharborfs-daemon/agentharborfs.sock` so the in-VM
   # `InVmLocalServices::execute_agent` can spawn the agent process under
-  # a copy-on-write AgentFS branch (closes the SC30 "in-VM AgentFS gap").
+  # a copy-on-write AgentHarborFS branch (closes the SC30 "in-VM AgentHarborFS gap").
   # Also enables FUSE kernel-module support + installs the fuse3
   # runtime userland.
-  services.agentfs-daemon = {
+  services.agentharborfs-daemon = {
     enable = true;
-    package = pkgs.agentfs-daemon;
+    package = pkgs.agentharborfs-daemon;
   };
 
-  # AgentFS mounts use `allow_other` so the enrollment daemon and the
+  # AgentHarborFS mounts use `allow_other` so the enrollment daemon and the
   # unprivileged agent can share a branch.  fuse(8) rejects that mount option
   # unless the guest explicitly enables it in /etc/fuse.conf.
   programs.fuse.userAllowOther = true;
 
-  systemd.services.ah-enrollment-daemon.environment.AGENTFS_INTERPOSE_SOCKET =
-    config.services.agentfs-daemon.socketPath;
+  systemd.services.ah-enrollment-daemon.environment.AGENTHARBORFS_INTERPOSE_SOCKET =
+    config.services.agentharborfs-daemon.socketPath;
 
   # The dormant-module's default state dir is
   # `/var/lib/agent-harbor/enrollment-daemon`; the SC27 brief asks for

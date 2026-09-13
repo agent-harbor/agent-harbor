@@ -205,7 +205,7 @@ fn init_git_repo(path: &Path) -> Result<()> {
 
 /// Return an overlay working-copy mode available to the REST harness.
 ///
-/// Generic `overlay` maps to the AgentFS daemon transport. On modern macOS
+/// Generic `overlay` maps to the AgentHarborFS daemon transport. On modern macOS
 /// package runs may only have FSKit available, so tests that validate REST
 /// overlay wiring must use the explicit transport-specific mode.
 fn available_rest_overlay_mode() -> Option<&'static str> {
@@ -570,19 +570,19 @@ async fn test_read_through_visibility() -> Result<()> {
 ///
 /// # Requirements
 ///
-/// Requires at least one ready CoW transport (AgentFS, FSKit, interpose, ZFS,
+/// Requires at least one ready CoW transport (AgentHarborFS, FSKit, interpose, ZFS,
 /// or Btrfs).
 #[tokio::test]
 async fn test_overlay_mode_cow() -> Result<()> {
     init_tracing();
     if cfg!(windows) {
-        ci_skip_tracker::skip!("Requires AgentFS overlay (Linux/macOS)");
+        ci_skip_tracker::skip!("Requires AgentHarborFS overlay (Linux/macOS)");
     }
 
     // Fail fast if no overlay transport is available
     let overlay_mode = available_rest_overlay_mode().unwrap_or_else(|| {
         panic!(
-            "REST overlay mode not available. Start AgentFS (`just start-ah-fs-snapshots-daemon`) \
+            "REST overlay mode not available. Start AgentHarborFS (`just start-ah-fs-snapshots-daemon`) \
              or enable a supported native overlay transport, then re-run the tests."
         )
     });

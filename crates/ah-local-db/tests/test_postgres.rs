@@ -753,7 +753,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
             forked_from_session_id: None,
             forked_from_moment_id: None,
             forked_from_snapshot_id: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
             starting_point_selection_kind: None,

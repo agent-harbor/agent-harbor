@@ -1,13 +1,13 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The AgentFS-FSKit resource provider (macOS) — Task-Resource-Management M2
-//! and AgentFS/FsKit-Resource-Management.md §1.
+//! The AgentHarborFS-FSKit resource provider (macOS) — Task-Resource-Management M2
+//! and AgentHarborFS/FsKit-Resource-Management.md §1.
 //!
 //! # Identity mechanism (R3)
 //!
 //! - **Owning branch (R3.1)** is the backing-image path component
-//!   `agentfs-fskit-<branch>`: production per-branch images live in a tempdir
+//!   `agentharborfs-fskit-<branch>`: production per-branch images live in a tempdir
 //!   named for the branch. [`fskit_owning_branch_from_path`] recovers it.
 //! - **`ah-owner` (R3.2)** is the backing image living under the AH cache dir
 //!   (`…/.cache/agent-harbor/…`) — the scope inventory filters on.
@@ -40,7 +40,7 @@ use super::{
 
 /// The tempdir prefix that carries the owning-branch id in an FSKit backing
 /// path (R3.1).
-pub const FSKIT_BACKING_PREFIX: &str = "agentfs-fskit-";
+pub const FSKIT_BACKING_PREFIX: &str = "agentharborfs-fskit-";
 /// The AH cache-dir marker that scopes an FSKit backing image to this
 /// deployment (R3.2).
 pub const AH_CACHE_MARKER: &str = "/.cache/agent-harbor/";
@@ -90,7 +90,7 @@ fn is_whole_disk(dev: &str) -> bool {
 }
 
 /// Recover the owning-branch id from an FSKit backing path (R3.1): the path
-/// component after the `agentfs-fskit-` prefix.
+/// component after the `agentharborfs-fskit-` prefix.
 pub fn fskit_owning_branch_from_path(image_path: &str) -> Option<String> {
     image_path
         .split('/')
@@ -219,7 +219,7 @@ fn ah_cache_dir() -> Option<std::path::PathBuf> {
     dirs::cache_dir().map(|c| c.join("agent-harbor"))
 }
 
-/// The AgentFS-FSKit resource provider.
+/// The AgentHarborFS-FSKit resource provider.
 pub struct FskitResourceProvider {
     runner: Arc<dyn CommandRunner>,
 }
@@ -263,7 +263,7 @@ impl FskitResourceProvider {
                 let creation_time =
                     std::fs::metadata(&att.image_path).and_then(|m| m.modified()).ok();
                 DiscoveredResource {
-                    kind: ResourceProviderKind::AgentfsFskit,
+                    kind: ResourceProviderKind::AgentHarborFsFskit,
                     resource_kind: "attachment".to_string(),
                     identity,
                     owning_branch_id: att.owning_branch_id,
@@ -284,7 +284,7 @@ impl FskitResourceProvider {
 #[async_trait::async_trait]
 impl ResourceProvider for FskitResourceProvider {
     fn kind(&self) -> ResourceProviderKind {
-        ResourceProviderKind::AgentfsFskit
+        ResourceProviderKind::AgentHarborFsFskit
     }
 
     fn plan(&self, branch_id: &str) -> ResourcePlan {
@@ -294,7 +294,7 @@ impl ResourceProvider for FskitResourceProvider {
         let planned = base.join(format!("{FSKIT_BACKING_PREFIX}{branch_id}")).join("backing.img");
         ResourcePlan {
             branch_id: branch_id.to_string(),
-            kind: ResourceProviderKind::AgentfsFskit,
+            kind: ResourceProviderKind::AgentHarborFsFskit,
             resource_kind: "attachment".to_string(),
             planned_name: planned.to_string_lossy().into_owned(),
             idempotency_token: format!("fskit:attachment:{branch_id}"),
@@ -312,7 +312,7 @@ impl ResourceProvider for FskitResourceProvider {
             .find(|r| r.owning_branch_id.as_deref() == Some(plan.branch_id.as_str()))
         {
             return Ok(ResourceHandle {
-                kind: ResourceProviderKind::AgentfsFskit,
+                kind: ResourceProviderKind::AgentHarborFsFskit,
                 resource_kind: "attachment".to_string(),
                 identity: found.identity.clone(),
                 token: plan.idempotency_token.clone(),
@@ -337,7 +337,7 @@ impl ResourceProvider for FskitResourceProvider {
         let identity =
             parse_hdiutil_attach_dev(&out.stdout).unwrap_or_else(|| plan.planned_name.clone());
         Ok(ResourceHandle {
-            kind: ResourceProviderKind::AgentfsFskit,
+            kind: ResourceProviderKind::AgentHarborFsFskit,
             resource_kind: "attachment".to_string(),
             identity,
             token: plan.idempotency_token.clone(),
@@ -497,7 +497,7 @@ mod tests {
 	<array>
 		<dict>
 			<key>image-path</key>
-			<string>/Users/dev/.cache/agent-harbor/agentfs-fskit-ah_42_1700000000_7/backing.img</string>
+			<string>/Users/dev/.cache/agent-harbor/agentharborfs-fskit-ah_42_1700000000_7/backing.img</string>
 			<key>system-entities</key>
 			<array>
 				<dict>
@@ -541,7 +541,7 @@ mod tests {
         let att = &attachments[0];
         assert_eq!(
             att.image_path,
-            "/Users/dev/.cache/agent-harbor/agentfs-fskit-ah_42_1700000000_7/backing.img"
+            "/Users/dev/.cache/agent-harbor/agentharborfs-fskit-ah_42_1700000000_7/backing.img"
         );
         // The whole-disk device (not the s1 slice) is selected for detach.
         assert_eq!(att.dev_entry.as_deref(), Some("/dev/disk7"));
@@ -562,14 +562,14 @@ mod tests {
             discovered[0].owning_branch_id.as_deref(),
             Some("ah_42_1700000000_7")
         );
-        assert_eq!(discovered[0].kind, ResourceProviderKind::AgentfsFskit);
+        assert_eq!(discovered[0].kind, ResourceProviderKind::AgentHarborFsFskit);
     }
 
     #[test]
     fn owning_branch_from_path_extracts_the_tempdir_id() {
         assert_eq!(
             fskit_owning_branch_from_path(
-                "/x/.cache/agent-harbor/agentfs-fskit-branch_9/backing.img"
+                "/x/.cache/agent-harbor/agentharborfs-fskit-branch_9/backing.img"
             )
             .as_deref(),
             Some("branch_9")
@@ -627,7 +627,7 @@ mod tests {
         let runner = Arc::new(AbsentHdiutil(Mutex::new(Vec::new())));
         let provider = FskitResourceProvider::with_runner(runner);
         let target = DiscoveredResource {
-            kind: ResourceProviderKind::AgentfsFskit,
+            kind: ResourceProviderKind::AgentHarborFsFskit,
             resource_kind: "attachment".to_string(),
             identity: "/dev/disk9".to_string(),
             owning_branch_id: Some("b".to_string()),

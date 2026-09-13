@@ -19,8 +19,8 @@ CACHE_DIR="$HOME/.cache/agent-harbor"
 # backing files. The FSKit extension may create these through the Rust core
 # without an explicit device path; keeping them under target/ makes crashed
 # test runs cheap to clean and isolates parallel worktrees.
-AGENTFS_BUMP_BACKING_DIR="${AGENTFS_BUMP_BACKING_DIR:-$REPO_ROOT/target/agentfs-bump-backstores}"
-export AGENTFS_BUMP_BACKING_DIR
+AGENTHARBORFS_BUMP_BACKING_DIR="${AGENTHARBORFS_BUMP_BACKING_DIR:-$REPO_ROOT/target/agentharborfs-bump-backstores}"
+export AGENTHARBORFS_BUMP_BACKING_DIR
 
 # Backing file size for test filesystems (default: 8GB).
 # Increase if benchmarking large projects (CPython, rustc).
@@ -57,17 +57,17 @@ BTRFS_LOOP="/dev/loop99" # Use a high number to avoid conflicts
 APFS_FILE="$CACHE_DIR/apfs_backing.sparseimage"
 APFS_VOLNAME="AH_test_apfs"
 
-# FSKit/AgentFS configuration (macOS only) — InMemory backstore
+# FSKit/AgentHarborFS configuration (macOS only) — InMemory backstore
 FSKIT_FILE="$CACHE_DIR/fskit_backing.dmg"
 FSKIT_DEVICE_FILE="$CACHE_DIR/fskit_device.txt" # Stores the disk device path
 FSKIT_FS_TYPE="AgentHarborFS"                   # Must match FSShortName in Info.plist
 
-# FUSE/AgentFS mount (persistent agentfs-fuse-host process)
+# FUSE/AgentHarborFS mount (persistent agentharborfs-fuse-host process)
 FUSE_MOUNT_POINT="$CACHE_DIR/fuse_mount"
 FUSE_PID_FILE="$CACHE_DIR/fuse_host.pid"
 FUSE_CONFIG_FILE="$CACHE_DIR/fuse_config.json"
 
-# FSKit/AgentFS BumpAllocator mount (kernel-assisted I/O)
+# FSKit/AgentHarborFS BumpAllocator mount (kernel-assisted I/O)
 # Larger backing image since BumpAllocator stores file content on the device.
 FSKIT_BUMP_FILE="$CACHE_DIR/fskit_bump_backing.dmg"
 FSKIT_BUMP_DEVICE_FILE="$CACHE_DIR/fskit_bump_device.txt"
@@ -76,7 +76,7 @@ FSKIT_BUMP_DEVICE_FILE="$CACHE_DIR/fskit_bump_device.txt"
 #
 # The `livefsd` registry is keyed by the `mountedOn` PATH, so a phantom
 # registration left at a FIXED path blocks any future mount there (LiveFS 516;
-# see specs/Public/AgentFS/FsKit-Resource-Management.md §3.2). The reusable
+# see specs/Public/AgentHarborFS/FsKit-Resource-Management.md §3.2). The reusable
 # test/dev mounts historically lived at the fixed `fskit_mount` /
 # `fskit_bump_mount` paths and so were the usual victims.
 #
@@ -129,7 +129,7 @@ resolve_fskit_mount_point() {
 FSKIT_MOUNT_POINT="$(resolve_fskit_mount_point "$FSKIT_MOUNT_POINTER" "$FSKIT_MOUNT_POINT_LEGACY")"
 FSKIT_BUMP_MOUNT_POINT="$(resolve_fskit_mount_point "$FSKIT_BUMP_MOUNT_POINTER" "$FSKIT_BUMP_MOUNT_POINT_LEGACY")"
 
-# WinFsp/AgentFS configuration (Windows only)
+# WinFsp/AgentHarborFS configuration (Windows only)
 WIN_TEST_DRIVE="${AH_WIN_TEST_DRIVE:-T:}"
 WIN_WINFSP_PID_FILE="$CACHE_DIR/winfsp-host.pid"
 
@@ -196,7 +196,7 @@ ah_get_daemon_socket_path() {
 
   local runtime_base suffix socket_base
   runtime_base="$(ah_get_runtime_base)"
-  socket_base="$runtime_base/agentfsd"
+  socket_base="$runtime_base/agentharborfsd"
   suffix="$(ah_get_worktree_suffix)"
 
   if [ -n "$suffix" ]; then
@@ -209,8 +209,8 @@ ah_get_daemon_socket_path() {
 # Get the FUSE mount point (respects AH_DEV_MODE and env overrides)
 ah_get_fuse_mount_point() {
   # Check for explicit override first
-  if [ -n "${AGENTFS_FUSE_MOUNT_POINT:-}" ]; then
-    echo "$AGENTFS_FUSE_MOUNT_POINT"
+  if [ -n "${AGENTHARBORFS_FUSE_MOUNT_POINT:-}" ]; then
+    echo "$AGENTHARBORFS_FUSE_MOUNT_POINT"
     return
   fi
 
@@ -219,10 +219,10 @@ ah_get_fuse_mount_point() {
   suffix="$(ah_get_worktree_suffix)"
 
   if [ "$os_name" = "Darwin" ]; then
-    mount_prefix="/tmp/agentfs-fuse"
+    mount_prefix="/tmp/agentharborfs-fuse"
   else
     runtime_base="$(ah_get_runtime_base)"
-    mount_prefix="$runtime_base/agentfs"
+    mount_prefix="$runtime_base/agentharborfs"
   fi
 
   if [ -n "$suffix" ]; then

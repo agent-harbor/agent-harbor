@@ -188,7 +188,7 @@ in
     # explicit opt-in; if the user flipped `cfg.enable = true` we add
     # `multi-user.target` so a `nixos-rebuild switch` brings the unit up.
     security.sudo.extraConfig = ''
-      Defaults:${cfg.user} env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
+      Defaults:${cfg.user} env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTHARBORFS_INTERPOSE_SOCKET AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"
       ${cfg.user} ALL=(root) NOPASSWD: SETENV: ${cfg.package}/bin/ah --log-file /dev/null server drop-privs-exec *
       ${cfg.user} ALL=(root) NOPASSWD: SETENV: /run/current-system/sw/bin/ah --log-file /dev/null server drop-privs-exec *
       ${cfg.user} ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *

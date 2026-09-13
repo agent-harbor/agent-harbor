@@ -6,7 +6,7 @@
 import path from 'node:path';
 
 import type {
-  AgentFsBranchInfo,
+  AgentHarborFsBranchInfo,
   ListSessionFilesResponse,
   Session,
   SessionFileMetadata,
@@ -149,7 +149,7 @@ function decodePathSegments(value: string): string {
 }
 
 function protocolBranchId(uri: vscode.Uri): string | undefined {
-  if (uri.scheme !== 'agentfs' || decodeURIComponent(uri.authority) !== 'branches') {
+  if (uri.scheme !== 'agentharborfs' || decodeURIComponent(uri.authority) !== 'branches') {
     return undefined;
   }
   const [branchId] = decodePathSegments(uri.path).split('/').filter(Boolean);
@@ -191,12 +191,14 @@ function workspaceMountPath(session: Session): string | undefined {
 
 function sessionBranchId(session: Session): string | undefined {
   return (
-    session.agentfsBranchId ??
-    (session as Session & { agentfs_branch_id?: string }).agentfs_branch_id
+    session.agentharborfsBranchId ??
+    (session as Session & { agentharborfs_branch_id?: string }).agentharborfs_branch_id
   );
 }
 
-function newestAgentFsBranch(branches: AgentFsBranchInfo[]): AgentFsBranchInfo | undefined {
+function newestAgentHarborFsBranch(
+  branches: AgentHarborFsBranchInfo[],
+): AgentHarborFsBranchInfo | undefined {
   return [...branches].sort((left, right) => {
     return (
       right.updatedAt.localeCompare(left.updatedAt) ||
@@ -252,7 +254,7 @@ function taskIdentityForSession(session: Session, byId: Map<string, Session>): T
 }
 
 function relativePathFromUri(rootPath: string, uri: vscode.Uri): string | undefined {
-  if (uri.scheme === 'agentfs') {
+  if (uri.scheme === 'agentharborfs') {
     const root = vscode.Uri.parse(rootPath);
     const rootBranchId = protocolBranchId(root);
     const uriBranchId = protocolBranchId(uri);
@@ -299,7 +301,7 @@ function originalResourceUri(
     path: file.oldPath ?? file.path,
   });
   return vscode.Uri.parse(
-    `agentfs://branch-bases/${encodeURIComponent(branchId)}/${encodePathSegments(
+    `agentharborfs://branch-bases/${encodeURIComponent(branchId)}/${encodePathSegments(
       file.oldPath ?? file.path,
     )}?${query.toString()}`,
   );
@@ -649,18 +651,18 @@ export class AgentHarborScmController implements vscode.Disposable {
     if (summaryBranchId !== undefined) {
       return summaryBranchId;
     }
-    const sessionBranches = await client.rest.listAgentFsBranches({ sessionId: session.id });
-    const sessionBranch = newestAgentFsBranch(sessionBranches.branches);
+    const sessionBranches = await client.rest.listAgentHarborFsBranches({ sessionId: session.id });
+    const sessionBranch = newestAgentHarborFsBranch(sessionBranches.branches);
     if (sessionBranch !== undefined) {
       return sessionBranch.id;
     }
     if (context.protocolBranchId !== undefined) {
       return context.protocolBranchId;
     }
-    const workspaceBranches = await client.rest.listAgentFsBranches({
+    const workspaceBranches = await client.rest.listAgentHarborFsBranches({
       workspacePath: context.rootPath,
     });
-    return newestAgentFsBranch(workspaceBranches.branches)?.id;
+    return newestAgentHarborFsBranch(workspaceBranches.branches)?.id;
   }
 
   private applyState(state: FocusedScmState): void {

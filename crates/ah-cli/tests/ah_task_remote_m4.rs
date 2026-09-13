@@ -162,7 +162,7 @@ async fn ah_task_remote_end_to_end_linux() {
     let mut session = open_session(&sshd, host).await;
 
     // The agent env must wire both shims at the *forwarded* sockets.
-    let shim = PathBuf::from("/lib/libagentfs_interpose_shim.so"); // placeholder path; only its presence matters for the env shape
+    let shim = PathBuf::from("/lib/libagentharborfs_interpose_shim.so"); // placeholder path; only its presence matters for the env shape
     // Sourced from the single `CommandRedirect` decision, exactly as
     // `ah task --remote` builds it in `open_remote_session_and_env`.
     let redirect = ah_running_agent::CommandRedirect::Remote {
@@ -176,8 +176,8 @@ async fn ah_task_remote_end_to_end_linux() {
         "env must point the recorder at the forwarded command-exec socket"
     );
     assert!(
-        env.iter().any(|(k, v)| k == "AGENTFS_INTERPOSE_REMOTE" && v == "1"),
-        "env must select FD-less remote AgentFS mode"
+        env.iter().any(|(k, v)| k == "AGENTHARBORFS_INTERPOSE_REMOTE" && v == "1"),
+        "env must select FD-less remote AgentHarborFS mode"
     );
 
     // A unique remote file the scripted command writes (in /tmp on the remote,

@@ -2616,8 +2616,8 @@ fn format_session_detail(session: &Session) -> String {
     if let Some(continues) = &session.continues_from {
         out.push_str(&format!("Continues: {}\n", continues));
     }
-    if let Some(agentfs) = &session.agentfs_branch_id {
-        out.push_str(&format!("AgentFS:   branch {}\n", agentfs));
+    if let Some(agentharborfs) = &session.agentharborfs_branch_id {
+        out.push_str(&format!("AgentHarborFS:   branch {}\n", agentharborfs));
     }
     if let Some(base) = &session.base_snapshot {
         out.push_str(&format!("Base snap: {}\n", base.id));
@@ -2802,7 +2802,7 @@ mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
-                snapshot_provider: "agentfs".to_string(),
+                snapshot_provider: "agentharborfs".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/var/ah/workspaces/demo".to_string(),
                 host: Some("executor-7".to_string()),
@@ -2823,7 +2823,7 @@ mod tests {
             parent_session_ids: vec![],
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: Some("branch-42".to_string()),
+            agentharborfs_branch_id: Some("branch-42".to_string()),
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,
@@ -2854,14 +2854,14 @@ mod tests {
 
         // Workspace, vcs, and links must all be present.
         assert!(rendered.contains("/var/ah/workspaces/demo"));
-        assert!(rendered.contains("agentfs"));
+        assert!(rendered.contains("agentharborfs"));
         assert!(rendered.contains("feature/parser"));
         assert!(rendered.contains("deadbeef"));
         assert!(rendered.contains("https://github.com/demo/repo"));
         assert!(rendered.contains("/api/v1/sessions/demo-repo/feature/events"));
         assert!(rendered.contains("/api/v1/sessions/demo-repo/feature/logs"));
 
-        // Tenant/project/host/agentfs branch — all metadata the REST payload
+        // Tenant/project/host/agentharborfs branch — all metadata the REST payload
         // already carries.
         assert!(rendered.contains("tenant-alpha"));
         assert!(rendered.contains("proj-1"));
@@ -3009,7 +3009,7 @@ mod tests {
                 id: "snap-1".to_string(),
                 ts: 6.5,
                 label: "auto".to_string(),
-                provider: "agentfs".to_string(),
+                provider: "agentharborfs".to_string(),
                 snapshot: SessionFsSnapshotRef {
                     id: "snap-1".to_string(),
                     content_id: "ah1s:abc".to_string(),
@@ -3052,7 +3052,7 @@ mod tests {
 
         // Snapshot label, provider, size and branchability surface.
         assert!(rendered.contains("auto"));
-        assert!(rendered.contains("agentfs"));
+        assert!(rendered.contains("agentharborfs"));
         assert!(rendered.contains("4096"));
         assert!(rendered.contains("branchable=true"));
 

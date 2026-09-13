@@ -70,12 +70,12 @@ mod tests {
 
     impl FsSnapshotProvider for RegistryTestProvider {
         fn kind(&self) -> SnapshotProviderKind {
-            SnapshotProviderKind::AgentFs
+            SnapshotProviderKind::AgentHarborFs
         }
 
         fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
             ProviderCapabilities {
-                kind: SnapshotProviderKind::AgentFs,
+                kind: SnapshotProviderKind::AgentHarborFs,
                 score: 1,
                 supports_cow_overlay: true,
                 notes: vec!["registry test provider".to_string()],
@@ -91,7 +91,7 @@ mod tests {
             Ok(PreparedWorkspace {
                 exec_path: PathBuf::from("/tmp/registry-test"),
                 working_copy: WorkingCopyMode::CowOverlay,
-                provider: SnapshotProviderKind::AgentFs,
+                provider: SnapshotProviderKind::AgentHarborFs,
                 cleanup_token: "registry-test".to_string(),
             })
         }
@@ -104,7 +104,7 @@ mod tests {
             Ok(SnapshotRef {
                 id: "registry-test-snapshot".to_string(),
                 label: None,
-                provider: SnapshotProviderKind::AgentFs,
+                provider: SnapshotProviderKind::AgentHarborFs,
                 meta: HashMap::new(),
             })
         }

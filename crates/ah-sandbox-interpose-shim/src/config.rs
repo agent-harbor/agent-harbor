@@ -31,7 +31,7 @@ pub enum NetPolicy {
 /// Configuration for the sandbox interpose shim, read from environment variables.
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
-    /// Drive letter where the AgentFS branch is mapped (e.g., `S:`).
+    /// Drive letter where the AgentHarborFS branch is mapped (e.g., `S:`).
     pub overlay_drive: String,
     /// Unique session ID for cohort tracking.
     pub session_id: String,

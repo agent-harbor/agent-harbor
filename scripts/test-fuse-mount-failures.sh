@@ -47,17 +47,17 @@ verify_failure() {
 log "Starting mount failure scenarios"
 
 # Scenario A: mount point path already exists as a regular file
-non_dir_path="$(mktemp /tmp/agentfs-failure-file.XXXXXX)"
+non_dir_path="$(mktemp /tmp/agentharborfs-failure-file.XXXXXX)"
 verify_failure \
   "non-directory mount point" \
-  "AGENTFS_FUSE_ALLOW_OTHER=1 '$SCRIPT_DIR/mount-fuse.sh' '$non_dir_path'" \
+  "AGENTHARBORFS_FUSE_ALLOW_OTHER=1 '$SCRIPT_DIR/mount-fuse.sh' '$non_dir_path'" \
   "rm -f '$non_dir_path'"
 
 # Scenario B: mount point located under /root (permission denied)
-protected_path="/root/agentfs-failure-$TIMESTAMP"
+protected_path="/root/agentharborfs-failure-$TIMESTAMP"
 verify_failure \
   "permission denied mount point" \
-  "AGENTFS_FUSE_ALLOW_OTHER=1 '$SCRIPT_DIR/mount-fuse.sh' '$protected_path'" \
+  "AGENTHARBORFS_FUSE_ALLOW_OTHER=1 '$SCRIPT_DIR/mount-fuse.sh' '$protected_path'" \
   ""
 
 log "Mount failure scenarios complete. Logs: $RUN_DIR"

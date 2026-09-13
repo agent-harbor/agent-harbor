@@ -15,7 +15,7 @@ default = []
 linux = []
 
 [dependencies]
-agentfs-core = { workspace = true }
+agentharborfs-core = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 serde = { workspace = true }

@@ -961,9 +961,9 @@ pub async fn task_history_observing(
                     roles_by_session.insert(id.to_owned(), role.to_owned());
                 }
             }
-            if let Some(branch) = session["agentfsBranchId"]
+            if let Some(branch) = session["agentharborfsBranchId"]
                 .as_str()
-                .or_else(|| session["agentfs_branch_id"].as_str())
+                .or_else(|| session["agentharborfs_branch_id"].as_str())
             {
                 branch_ids.insert(branch.to_owned());
             }
@@ -2574,9 +2574,9 @@ fn branch_ids_from_sessions(sessions: &Value) -> HashSet<&str> {
         .into_iter()
         .flatten()
         .filter_map(|session| {
-            session["agentfsBranchId"]
+            session["agentharborfsBranchId"]
                 .as_str()
-                .or_else(|| session["agentfs_branch_id"].as_str())
+                .or_else(|| session["agentharborfs_branch_id"].as_str())
         })
         .collect()
 }

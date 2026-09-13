@@ -2,7 +2,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Restart the AgentFS snapshots daemon (uses sudo).
+# Restart the AgentHarborFS snapshots daemon (uses sudo).
 
 set -euo pipefail
 

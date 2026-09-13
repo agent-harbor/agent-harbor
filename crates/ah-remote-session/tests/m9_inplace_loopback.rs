@@ -24,9 +24,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agentfs_client::{AgentFsClient, ClientConfig};
-use agentfs_proto::messages::{FsRequest, FsResponse};
-use agentfs_proto::{Request, Response};
+use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
+use agentharborfs_proto::messages::{FsRequest, FsResponse};
+use agentharborfs_proto::{Request, Response};
 use ah_recorder::command_exec::{SpawnAck, SpawnRequest};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
@@ -67,19 +67,20 @@ fn require_daemon() -> PathBuf {
     )
 }
 
-/// Connect an FD-less remote AgentFS client to the forwarded FS socket.
-fn fs_client(local_fs: &std::path::Path) -> AgentFsClient {
+/// Connect an FD-less remote AgentHarborFS client to the forwarded FS socket.
+fn fs_client(local_fs: &std::path::Path) -> AgentHarborFsClient {
     let cfg = ClientConfig::builder("m9-inplace-test-shim", "0")
         .feature("remote")
         .read_timeout(Duration::from_secs(10))
         .build()
         .expect("client config");
-    AgentFsClient::connect(local_fs, &cfg).expect("FD-less remote handshake on in-place FS socket")
+    AgentHarborFsClient::connect(local_fs, &cfg)
+        .expect("FD-less remote handshake on in-place FS socket")
 }
 
 /// Issue a single `FsRequest` over the forwarded FS socket and return the
 /// `FsResponse`.
-fn fs(client: &mut AgentFsClient, req: FsRequest) -> FsResponse {
+fn fs(client: &mut AgentHarborFsClient, req: FsRequest) -> FsResponse {
     match client.send_request(Request::fs(req)).expect("send FsRequest") {
         Response::Fs(inner) => inner,
         other => panic!("expected Response::Fs, got {other:?}"),
@@ -125,7 +126,7 @@ async fn ah_ssh_inplace_agent_edits_real_remote_fs() {
     let local_cmd = session.local_command_exec_socket().to_path_buf();
 
     // === Direction 1: agent forwarded-FS write → real disk + readable by a command ===
-    let agent_payload = b"written-by-agent-fs\n".to_vec();
+    let agent_payload = b"written-by-agent-harbor-fs\n".to_vec();
     {
         let mut client = fs_client(&local_fs);
         let handle = match fs(
@@ -210,7 +211,7 @@ async fn ah_ssh_inplace_agent_edits_real_remote_fs() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
-        produced.contains("written-by-agent-fs") && produced.contains("cmd-done"),
+        produced.contains("written-by-agent-harbor-fs") && produced.contains("cmd-done"),
         "the remote command must read the agent-written file from the SAME real FS; got: {produced:?}"
     );
 

@@ -387,7 +387,7 @@ panel.render = function() end
 
 local sessions = {
   { id = "implementation", status = "running" },
-  { id = "reviewer", status = "completed", agentfsBranchId = "branch-reviewer" },
+  { id = "reviewer", status = "completed", agentharborfsBranchId = "branch-reviewer" },
 }
 local branches = {
   { id = "branch-reviewer", sessionId = "reviewer", workspacePath = "/tmp/branch-reviewer" },

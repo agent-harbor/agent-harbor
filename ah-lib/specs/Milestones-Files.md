@@ -854,7 +854,7 @@ milestone plan legitimately names ahead of time.
 ah milestone create My-Feature
 
 # Create with custom location and milestone count
-ah milestone create --dir specs/Public/AgentFS --milestones 5 Branch-Support
+ah milestone create --dir specs/Public/AgentHarborFS --milestones 5 Branch-Support
 ```
 
 The `ah milestone create` command generates a new `.milestones.org` file with the correct structure: `#+TITLE`, `* Document` with required properties, `* Introduction`, and `* Milestones` with the specified number of milestone stubs.

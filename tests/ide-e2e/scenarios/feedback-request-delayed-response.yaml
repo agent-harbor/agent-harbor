@@ -165,7 +165,7 @@ editorAssertions:
   branches:
     - id: branch-feedback-delayed
       taskId: ide-task-feedback-delayed
-      mountPath: /agentfs/branches/branch-feedback-delayed
+      mountPath: /agentharborfs/branches/branch-feedback-delayed
       expectedFiles:
         - path: .ah/feedback/delayed-response.txt
           hashAlgorithm: sha256

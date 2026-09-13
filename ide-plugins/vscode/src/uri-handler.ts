@@ -4,9 +4,9 @@
  */
 
 import type {
-  AgentFsBranchInfo,
-  CreateAgentFsImportRequest,
-  CreateAgentFsImportResponse,
+  AgentHarborFsBranchInfo,
+  CreateAgentHarborFsImportRequest,
+  CreateAgentHarborFsImportResponse,
   TaskSessionInfo,
 } from '@agent-harbor/rest-client';
 import * as vscode from 'vscode';
@@ -168,21 +168,21 @@ function routeFromExtensionUri(uri: vscode.Uri): AhUriRoute {
 }
 
 function sessionBranchId(session: TaskSessionInfo): string | undefined {
-  const raw = session as TaskSessionInfo & { agentfs_branch_id?: string };
-  return session.agentfsBranchId ?? raw.agentfs_branch_id;
+  const raw = session as TaskSessionInfo & { agentharborfs_branch_id?: string };
+  return session.agentharborfsBranchId ?? raw.agentharborfs_branch_id;
 }
 
-function branchSessionId(branch: AgentFsBranchInfo): string | undefined {
-  const raw = branch as AgentFsBranchInfo & { session_id?: string };
+function branchSessionId(branch: AgentHarborFsBranchInfo): string | undefined {
+  const raw = branch as AgentHarborFsBranchInfo & { session_id?: string };
   return branch.sessionId ?? raw.session_id;
 }
 
-function branchWorkspacePath(branch: AgentFsBranchInfo): string | undefined {
-  const raw = branch as AgentFsBranchInfo & { workspace_path?: string };
+function branchWorkspacePath(branch: AgentHarborFsBranchInfo): string | undefined {
+  const raw = branch as AgentHarborFsBranchInfo & { workspace_path?: string };
   return branch.workspacePath ?? raw.workspace_path;
 }
 
-function newestBranch(branches: AgentFsBranchInfo[]): AgentFsBranchInfo | undefined {
+function newestBranch(branches: AgentHarborFsBranchInfo[]): AgentHarborFsBranchInfo | undefined {
   return [...branches].sort((left, right) => {
     return (
       right.updatedAt.localeCompare(left.updatedAt) ||
@@ -231,12 +231,12 @@ async function sidebarTaskIdForSession(
 async function branchForTask(
   client: AgentHarborDaemonClient,
   taskId: string,
-): Promise<{ branch?: AgentFsBranchInfo; sessionId?: string }> {
+): Promise<{ branch?: AgentHarborFsBranchInfo; sessionId?: string }> {
   const sessions = (await client.rest.getTaskSessions(taskId)).sessions;
-  const branchesBySession = new Map<string, AgentFsBranchInfo[]>();
+  const branchesBySession = new Map<string, AgentHarborFsBranchInfo[]>();
   for (const session of sessions) {
     const sessionId = session.id;
-    const response = await client.rest.listAgentFsBranches({ sessionId });
+    const response = await client.rest.listAgentHarborFsBranches({ sessionId });
     branchesBySession.set(sessionId, response.branches);
   }
 
@@ -247,7 +247,7 @@ async function branchForTask(
     }
     const branch =
       branchesBySession.get(session.id)?.find(candidate => candidate.id === branchId) ??
-      (await client.rest.getAgentFsBranch(branchId));
+      (await client.rest.getAgentHarborFsBranch(branchId));
     if (branch !== undefined) {
       return { branch, sessionId: session.id };
     }
@@ -362,7 +362,7 @@ export class AgentHarborUriHandler implements vscode.UriHandler, vscode.Disposab
       const { branch, sessionId } = await branchForTask(client, route.taskId);
       const rootPath = branch !== undefined ? branchWorkspacePath(branch) : undefined;
       if (rootPath === undefined || rootPath.trim().length === 0) {
-        throw new Error(`task ${route.taskId} does not have a local AgentFS branch path`);
+        throw new Error(`task ${route.taskId} does not have a local AgentHarborFS branch path`);
       }
       await this.sidebar.focusTask(await sidebarTaskIdForSession(client, route.taskId, sessionId));
       await this.windowBroker.focusOrOpenTaskBranch({
@@ -386,7 +386,7 @@ export class AgentHarborUriHandler implements vscode.UriHandler, vscode.Disposab
   ): Promise<AhUriOpenResult> {
     const label = fsRouteLabel(route);
     const sourceUrl = importSourceUrl(route, client.baseUrl);
-    const request: CreateAgentFsImportRequest = {
+    const request: CreateAgentHarborFsImportRequest = {
       url: sourceUrl,
       materializationMode: 'full-ahr',
     };
@@ -407,11 +407,11 @@ export class AgentHarborUriHandler implements vscode.UriHandler, vscode.Disposab
         title: `Fetching ${label}...`,
         cancellable: false,
       },
-      async () => client.rest.createAgentFsImport(request),
+      async () => client.rest.createAgentHarborFsImport(request),
     );
     const rootPath = imported.mountPath;
     if (rootPath.trim().length === 0) {
-      throw new Error(`AgentFS import ${imported.importId} did not return a mount path`);
+      throw new Error(`AgentHarborFS import ${imported.importId} did not return a mount path`);
     }
     await replaceWorkspaceRoot(rootPath, `Agent Harbor ${label}`);
     const lazyFetchEvidence = await importEvidence(client, imported);
@@ -463,10 +463,10 @@ function importSourceUrl(
 
 async function importEvidence(
   client: AgentHarborDaemonClient,
-  imported: CreateAgentFsImportResponse,
+  imported: CreateAgentHarborFsImportResponse,
 ): Promise<unknown> {
   try {
-    const status = await client.rest.getAgentFsBranchStatus(imported.branchId);
+    const status = await client.rest.getAgentHarborFsBranchStatus(imported.branchId);
     return status.import ?? status.fetch;
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
@@ -480,7 +480,7 @@ async function replaceWorkspaceRoot(rootPath: string, name: string): Promise<voi
     name,
   });
   if (!updated) {
-    throw new Error(`failed to open imported AgentFS mount path: ${rootPath}`);
+    throw new Error(`failed to open imported AgentHarborFS mount path: ${rootPath}`);
   }
   if (workspaceContainsRoot(rootPath)) {
     return;
@@ -489,7 +489,7 @@ async function replaceWorkspaceRoot(rootPath: string, name: string): Promise<voi
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => {
       subscription.dispose();
-      reject(new Error(`timed out opening imported AgentFS mount path: ${rootPath}`));
+      reject(new Error(`timed out opening imported AgentHarborFS mount path: ${rootPath}`));
     }, 5000);
 
     const subscription = vscode.workspace.onDidChangeWorkspaceFolders(() => {

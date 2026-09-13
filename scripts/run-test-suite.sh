@@ -56,7 +56,7 @@
 #                           Set to a value like "16G" to enable cgroup limits.
 #                           Set to "none" (or leave unset) to disable cgroup limits.
 #   TMUX_TEST_SOCKET        Override worktree-specific tmux test socket name
-#   AGENTFS_BUMP_BACKING_DIR
+#   AGENTHARBORFS_BUMP_BACKING_DIR
 #                           Set by this wrapper to a worktree-local scratch
 #                           directory for FSKit capacity-mode BumpAllocator
 #                           sparse files.
@@ -246,24 +246,24 @@ cleanup_test_suite() {
 }
 trap cleanup_test_suite EXIT
 
-# ── Worktree-local AgentFS scratch files ──────────────────────────────────
+# ── Worktree-local AgentHarborFS scratch files ──────────────────────────────────
 # Capacity-mode FSKit BumpAllocator mounts create sparse `.raw` files via
-# agentfs-core. When the FSKit extension creates them with the platform temp
+# agentharborfs-core. When the FSKit extension creates them with the platform temp
 # default, macOS places them under the app-extension container's Data/tmp.
 # Crashed or interrupted test runs can leave many large files there, eventually
 # exhausting the host filesystem. Keep new files under the current worktree and
 # delete stale worktree-local plus legacy container files at the start of each
 # test run. Startup cleanup is intentional: it also handles SIGKILL/crash cases
 # where exit traps cannot run.
-cleanup_agentfs_bump_backing_files() {
-  if [[ -n "${AGENTFS_BUMP_BACKING_DIR:-}" ]]; then
-    case "$AGENTFS_BUMP_BACKING_DIR" in
+cleanup_agentharborfs_bump_backing_files() {
+  if [[ -n "${AGENTHARBORFS_BUMP_BACKING_DIR:-}" ]]; then
+    case "$AGENTHARBORFS_BUMP_BACKING_DIR" in
     "$_wt_root"/target/*)
-      rm -rf "$AGENTFS_BUMP_BACKING_DIR"
-      mkdir -p "$AGENTFS_BUMP_BACKING_DIR"
+      rm -rf "$AGENTHARBORFS_BUMP_BACKING_DIR"
+      mkdir -p "$AGENTHARBORFS_BUMP_BACKING_DIR"
       ;;
     *)
-      echo "WARNING: refusing to clean non-worktree AGENTFS_BUMP_BACKING_DIR=$AGENTFS_BUMP_BACKING_DIR" >&2
+      echo "WARNING: refusing to clean non-worktree AGENTHARBORFS_BUMP_BACKING_DIR=$AGENTHARBORFS_BUMP_BACKING_DIR" >&2
       ;;
     esac
   fi
@@ -271,15 +271,15 @@ cleanup_agentfs_bump_backing_files() {
   if [[ "$(uname -s)" == "Darwin" ]]; then
     local legacy_tmp="$HOME/Library/Containers/com.agentharbor.AgentHarbor.AgentHarborFS/Data/tmp"
     if [[ -d "$legacy_tmp" ]]; then
-      find "$legacy_tmp" -maxdepth 1 -name 'agentfs-bump-*.raw' -type f -delete 2>/dev/null || true
+      find "$legacy_tmp" -maxdepth 1 -name 'agentharborfs-bump-*.raw' -type f -delete 2>/dev/null || true
     fi
   fi
 }
 
 if [[ -n "${_wt_root:-}" ]]; then
-  export AGENTFS_BUMP_BACKING_DIR="$_wt_root/target/agentfs-bump-backstores"
-  cleanup_agentfs_bump_backing_files
-  echo "AGENTFS_BUMP_BACKING_DIR=$AGENTFS_BUMP_BACKING_DIR"
+  export AGENTHARBORFS_BUMP_BACKING_DIR="$_wt_root/target/agentharborfs-bump-backstores"
+  cleanup_agentharborfs_bump_backing_files
+  echo "AGENTHARBORFS_BUMP_BACKING_DIR=$AGENTHARBORFS_BUMP_BACKING_DIR"
 fi
 
 # ── Worktree-local test temp files ────────────────────────────────────────
@@ -343,7 +343,7 @@ if [[ -n "${_wt_root:-}" ]]; then
       # runners commonly have a long HOME path, so tempfile-created sockets
       # fail before the test can exercise product behavior. /Users/Shared is
       # short and writable on standard macOS installations without placing the
-      # whole suite below /tmp; AgentFS deliberately routes conventional temp
+      # whole suite below /tmp; AgentHarborFS deliberately routes conventional temp
       # roots outside its logical workspace. Linux keeps using HOME because its
       # full suite can outgrow a rootfs-sized /tmp.
       _test_tmp_base="/Users/Shared"
@@ -451,7 +451,7 @@ export AH_TEST_RESOURCE_GUARD=1
 
 # Enable verbose logging in interpose shims so test failures capture full
 # traces. These are only read at runtime by loaded shims — inert otherwise.
-export AGENTFS_INTERPOSE_LOG=1
+export AGENTHARBORFS_INTERPOSE_LOG=1
 export STACKABLE_HOOKS_LOG=1
 
 # ── Pre-flight: third-party agent CLI executability probes ────────────────
@@ -527,14 +527,14 @@ probe_macfuse_runtime() {
 probe_macfuse_runtime
 
 # ── Pre-flight: Linux FUSE allow_other availability ───────────────────────
-# AgentFS mounts its FUSE filesystem with `allow_other` so sandboxed agent
+# AgentHarborFS mounts its FUSE filesystem with `allow_other` so sandboxed agent
 # processes (which may run under a different uid) can see the mount. On Linux
 # `allow_other` is only honored when the caller is root or `/etc/fuse.conf`
 # enables `user_allow_other`; otherwise `fusermount` refuses the mount with:
 #   "option allow_other only allowed if 'user_allow_other' is set in /etc/fuse.conf"
 #
 # We delegate the actual decision to the in-product probe
-# (`ah health --fuse-preflight`, backed by `agentfs::fuse_preflight`) so the
+# (`ah health --fuse-preflight`, backed by `agentharborfs::fuse_preflight`) so the
 # runner, `ah health`, and the test skip-guards all share one source of truth.
 # If the `ah` binary isn't built yet we fall back to an equivalent bash check.
 # On failure we export AH_TEST_FUSE_UNAVAILABLE so FUSE-dependent tests record
@@ -561,14 +561,14 @@ probe_fuse_allow_other_linux() {
     return 0
   fi
 
-  # Fallback bash-native check mirroring agentfs::fuse_preflight::probe().
+  # Fallback bash-native check mirroring agentharborfs::fuse_preflight::probe().
   if [[ ! -e /dev/fuse ]]; then
     export AH_TEST_FUSE_UNAVAILABLE="/dev/fuse is missing (FUSE kernel module not available)"
     echo "WARN: FUSE pre-flight: /dev/fuse missing; FUSE-dependent tests will skip (tracked)" >&2
     return 0
   fi
   if [[ "$(id -u)" != "0" ]] && ! grep -Eq '^[[:space:]]*user_allow_other\b' /etc/fuse.conf 2>/dev/null; then
-    export AH_TEST_FUSE_UNAVAILABLE="AgentFS mounts use 'allow_other', but 'user_allow_other' is not enabled in /etc/fuse.conf and this process is not root. Remediation: uncomment 'user_allow_other' in /etc/fuse.conf (NixOS: programs.fuse.userAllowOther = true) and rebuild."
+    export AH_TEST_FUSE_UNAVAILABLE="AgentHarborFS mounts use 'allow_other', but 'user_allow_other' is not enabled in /etc/fuse.conf and this process is not root. Remediation: uncomment 'user_allow_other' in /etc/fuse.conf (NixOS: programs.fuse.userAllowOther = true) and rebuild."
     echo "WARN: FUSE pre-flight: user_allow_other not enabled in /etc/fuse.conf; FUSE-dependent tests will skip (tracked)" >&2
   fi
 }

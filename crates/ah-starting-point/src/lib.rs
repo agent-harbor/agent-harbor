@@ -7,7 +7,7 @@
 //! repository-aware build caching, selection, and lifecycle management.
 //! It builds on top of the **Layer 1** `FsSnapshotProvider` trait
 //! (from `ah-fs-snapshots-traits`) which handles raw filesystem snapshot
-//! operations (ZFS, Btrfs, AgentFS, Git).
+//! operations (ZFS, Btrfs, AgentHarborFS, Git).
 //!
 //! # Architecture
 //!
@@ -31,7 +31,7 @@
 //!
 //! This crate depends only on `ah-fs-snapshots-traits`, `ah-domain-types`,
 //! and (in the future) `ah-repo`. Integration tests can use real Git repos
-//! and in-memory AgentFS without pulling in the REST server or CLI.
+//! and in-memory AgentHarborFS without pulling in the REST server or CLI.
 
 pub mod auto_select;
 pub mod branch_maintenance;
@@ -82,4 +82,4 @@ pub use vm_provider::{
 pub use test_support::InMemoryStartingPointProvider;
 
 #[cfg(feature = "test-support")]
-pub use test_support::InMemoryAgentFsProvider;
+pub use test_support::InMemoryAgentHarborFsProvider;

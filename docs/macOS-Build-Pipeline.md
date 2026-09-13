@@ -14,7 +14,7 @@ AgentHarbor.app/
     MacOS/
       AgentHarbor                   # SwiftUI host app executable
     Extensions/
-      AgentFSKitExtension.appex     # FSKit filesystem extension
+      AgentHarborFSKitExtension.appex     # FSKit filesystem extension
     Resources/
       cli/
         ah                          # CLI binary (architecture-specific)
@@ -95,14 +95,14 @@ path before the Rust build; there is no env-var override for the embed.
 
 ### Step 3: Build FSKit Extension
 
-The FSKit extension (`AgentFSKitExtension.appex`) is a separate build that
+The FSKit extension (`AgentHarborFSKitExtension.appex`) is a separate build that
 involves:
 
-1. Building the Rust FFI libraries (`agentfs-ffi`, `agentfs-fskit-bridge`, etc.)
+1. Building the Rust FFI libraries (`agentharborfs-ffi`, `agentharborfs-fskit-bridge`, etc.)
 2. Building the Swift extension that links against these libraries
 
-This step uses the existing `just build-agentfs-extension-debug` or
-`just build-agentfs-extension-release` targets.
+This step uses the existing `just build-agentharborfs-extension-debug` or
+`just build-agentharborfs-extension-release` targets.
 
 ### Step 4: Build Host Application
 
@@ -136,7 +136,7 @@ must be signed before their containing bundle.
 The signing order is:
 
 1. **CLI binaries** (`Resources/cli/ah`, `Resources/cli/ah-fs-snapshots-daemon`)
-2. **FSKit extension** (`Extensions/AgentFSKitExtension.appex`)
+2. **FSKit extension** (`Extensions/AgentHarborFSKitExtension.appex`)
 3. **Host app bundle** (`AgentHarbor.app`)
 
 Each component is signed with:
@@ -185,7 +185,7 @@ for the complete guide.
 
 ### FSKit Extension Entitlements
 
-`adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements`:
+`adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements`:
 
 | Entitlement                             | Purpose                             |
 | --------------------------------------- | ----------------------------------- |
@@ -255,7 +255,7 @@ You need an Apple Development certificate from a team member of Team ID 22N368X8
 The extension build failed. Check:
 
 1. Rust FFI libraries built successfully
-2. The extension exists at `adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex`
+2. The extension exists at `adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex`
 
 ### "Code signature invalid"
 

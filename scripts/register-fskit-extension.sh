@@ -5,7 +5,7 @@
 set -euo pipefail
 
 # Attempt to trigger FSKit extension loading by mounting a minimal dummy device
-# Assumes AgentHarbor.app with AgentFSKitExtension.appex is installed/enabled
+# Assumes AgentHarbor.app with AgentHarborFSKitExtension.appex is installed/enabled
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -23,7 +23,7 @@ mp=$(bash -lc "source '$HELPERS'; create_mount_point mp; echo \$mp")
 echo "Device: $device"
 echo "Mount point: $mp"
 
-if bash -lc "source '$HELPERS'; mount_agentfs '$device' '$mp'"; then
+if bash -lc "source '$HELPERS'; mount_agentharborfs '$device' '$mp'"; then
   echo "Mounted successfully; unmounting..."
   bash -lc "source '$HELPERS'; unmount_device '$mp'" || true
 else

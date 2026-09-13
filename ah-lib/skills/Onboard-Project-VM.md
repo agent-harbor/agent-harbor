@@ -81,7 +81,7 @@ Snapshot creation in Tart: `tart stop <work>` → `tart clone <work> <snapshot-n
 
 - `flake.lock` (if using Nix)
 - Top-level lock files: `Cargo.lock`, `package.json` + `yarn.lock`/`package-lock.json`, `Gemfile.lock`, `go.sum`, etc.
-- Files that drive deployment of system-level extensions: e.g. for AgentFS that's `nix/devshell.nix` + `adapters/macos/xcode/AgentFSKitExtension/**/*.swift` + the relevant `Justfile` lines
+- Files that drive deployment of system-level extensions: e.g. for AgentHarborFS that's `nix/devshell.nix` + `adapters/macos/xcode/AgentHarborFSKitExtension/**/*.swift` + the relevant `Justfile` lines
 - Test-fixture setup scripts (`scripts/create-test-filesystems.sh`, daemon launchers)
 
 **Stage 3 (Starting Point):**
@@ -237,7 +237,7 @@ tart_ssh "$VM_NAME" 'security find-identity -v -p codesigning | grep -q '"$CERT_
 
 # Stage 2 verification
 tart_ssh "$VM_NAME" 'pluginkit -m -p com.apple.fskit.fsmodule | grep -q "'"$EXTENSION_BUNDLE_ID"'" && \
-                     ls ~/agent-harbor/"${CARGO_TARGET_DIR:-target}"/debug/agentfs-e2e-test-helper'
+                     ls ~/agent-harbor/"${CARGO_TARGET_DIR:-target}"/debug/agentharborfs-e2e-test-helper'
 
 # Stage 3 verification (just confirms cargo can find everything)
 tart_ssh "$VM_NAME" 'cd ~/agent-harbor && nix develop --command cargo check --workspace 2>&1 | tail -3'

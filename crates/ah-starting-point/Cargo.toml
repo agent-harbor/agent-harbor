@@ -12,11 +12,11 @@ repository.workspace = true
 
 [features]
 default = ["zfs"]
-test-support = ["dep:agentfs-core", "dep:tempfile"]
+test-support = ["dep:agentharborfs-core", "dep:tempfile"]
 zfs = ["dep:ah-fs-snapshots", "ah-fs-snapshots/zfs"]
 
 [dependencies]
-agentfs-core = { workspace = true, optional = true }
+agentharborfs-core = { workspace = true, optional = true }
 ah-cloud-vm = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
@@ -53,19 +53,19 @@ tokio = { workspace = true, features = ["full"] }
 name = "in_memory_provider"
 required-features = ["test-support"]
 
-# Integration test that exercises the InMemoryAgentFsProvider backed
-# by a real agentfs-core FsCore in InMemory mode.
-# Requires the `test-support` feature for agentfs-core dependency.
+# Integration test that exercises the InMemoryAgentHarborFsProvider backed
+# by a real agentharborfs-core FsCore in InMemory mode.
+# Requires the `test-support` feature for agentharborfs-core dependency.
 # Run with: cargo test -p ah-starting-point --features test-support
 [[test]]
-name = "agentfs_inmemory_provider"
+name = "agentharborfs_inmemory_provider"
 required-features = ["test-support"]
 
 # On non-Unix platforms: only the Git provider is available.
 [target.'cfg(not(unix))'.dev-dependencies]
 ah-fs-snapshots = { workspace = true }
 
-# On Unix (Linux/macOS): enable all provider features (ZFS, Btrfs, AgentFS)
+# On Unix (Linux/macOS): enable all provider features (ZFS, Btrfs, AgentHarborFS)
 # for integration tests. The test code uses runtime availability checks to
 # gracefully skip when the required infrastructure is absent.
 [target.'cfg(unix)'.dev-dependencies]
@@ -105,14 +105,14 @@ name = "host_fs_zfs"
 [[test]]
 name = "host_fs_btrfs"
 
-# Integration test: HostFsStartingPointProvider with AgentFS FUSE backend.
-# Requires a running AgentFS daemon; skips gracefully at runtime.
-# Run with: cargo test -p ah-starting-point --test host_fs_agentfs
+# Integration test: HostFsStartingPointProvider with AgentHarborFS FUSE backend.
+# Requires a running AgentHarborFS daemon; skips gracefully at runtime.
+# Run with: cargo test -p ah-starting-point --test host_fs_agentharborfs
 [[test]]
-name = "host_fs_agentfs"
+name = "host_fs_agentharborfs"
 
 # E2E integration tests for the local-mode starting point workflow.
-# Uses real temp git repos + GitProvider backend (no ZFS/Btrfs/AgentFS needed).
+# Uses real temp git repos + GitProvider backend (no ZFS/Btrfs/AgentHarborFS needed).
 # Run with: cargo test -p ah-starting-point --test e2e_starting_points_local
 [[test]]
 name = "e2e_starting_points_local"

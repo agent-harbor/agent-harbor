@@ -4,7 +4,7 @@
 
 """Agent Harbor E2E Performance Benchmark.
 
-Measures the overhead that Agent Harbor (sandbox, AgentFS, session recording)
+Measures the overhead that Agent Harbor (sandbox, AgentHarborFS, session recording)
 adds on top of vanilla agent execution by driving ``ah agent sandbox`` with
 various filesystem providers and comparing against a plain git-worktree
 baseline.
@@ -70,16 +70,16 @@ class BenchConfig:
     fs_snapshots: str | None  # None → vanilla or in-place
     sandbox: bool = True
     in_place: bool = False
-    # Backstore mode override for AgentFS cells.  `None` means "use
-    # whatever the AgentFS host's default is" (currently HostFs per
+    # Backstore mode override for AgentHarborFS cells.  `None` means "use
+    # whatever the AgentHarborFS host's default is" (currently HostFs per
     # `FsConfig::for_workspace` — see specs/Public/Configuration.md
-    # § "[agentfs]").  Set to `"in-memory"` to compare against the
+    # § "[agentharborfs]").  Set to `"in-memory"` to compare against the
     # historical pre-`for_workspace` behavior.  Set to `"hostfs"` to
-    # be explicit about the new default.  Forwarded to the AgentFS
-    # host via the `AH_AGENTFS_BACKSTORE` env var, which
+    # be explicit about the new default.  Forwarded to the AgentHarborFS
+    # host via the `AH_AGENTHARBORFS_BACKSTORE` env var, which
     # `ensure_process_winfsp_host` translates into a `--backstore`
     # CLI flag.
-    agentfs_backstore: str | None = None
+    agentharborfs_backstore: str | None = None
 
 
 CONFIGS: list[BenchConfig] = [
@@ -104,22 +104,22 @@ CONFIGS: list[BenchConfig] = [
         fs_snapshots="git",
     ),
     BenchConfig(
-        name="ah-agentfs-fuse",
-        description="Agent Harbor sandbox, AgentFS FUSE overlay (HostFs backstore, default)",
-        fs_snapshots="agentfs-fuse",
-        agentfs_backstore="hostfs",
+        name="ah-agentharborfs-fuse",
+        description="Agent Harbor sandbox, AgentHarborFS FUSE overlay (HostFs backstore, default)",
+        fs_snapshots="agentharborfs-fuse",
+        agentharborfs_backstore="hostfs",
     ),
     BenchConfig(
-        name="ah-agentfs-fuse-in-memory",
-        description="Agent Harbor sandbox, AgentFS FUSE overlay (in-memory backstore)",
-        fs_snapshots="agentfs-fuse",
-        agentfs_backstore="in-memory",
+        name="ah-agentharborfs-fuse-in-memory",
+        description="Agent Harbor sandbox, AgentHarborFS FUSE overlay (in-memory backstore)",
+        fs_snapshots="agentharborfs-fuse",
+        agentharborfs_backstore="in-memory",
     ),
     BenchConfig(
-        name="ah-agentfs-interpose",
-        description="Agent Harbor sandbox, AgentFS interpose overlay (HostFs backstore, default)",
-        fs_snapshots="agentfs-interpose",
-        agentfs_backstore="hostfs",
+        name="ah-agentharborfs-interpose",
+        description="Agent Harbor sandbox, AgentHarborFS interpose overlay (HostFs backstore, default)",
+        fs_snapshots="agentharborfs-interpose",
+        agentharborfs_backstore="hostfs",
     ),
     BenchConfig(
         name="ah-zfs",
@@ -257,7 +257,7 @@ def find_binary(name: str, override: str | None = None) -> Path | None:
 
 
 _CARGO_PACKAGES = {"ah": "ah-cli", "llm-api-proxy": "llm-api-proxy"}
-# The `agentfs` feature was removed (eee917fea) — AgentFS support is now
+# The `agentharborfs` feature was removed (eee917fea) — AgentHarborFS support is now
 # unconditional, so no extra cargo features are required to enable it.
 _CARGO_FEATURES: dict[str, list[str]] = {}
 
@@ -287,9 +287,9 @@ def ensure_binary(name: str, override: str | None = None) -> Path:
         extra_pkgs = (
             [
                 "-p",
-                "agentfs-interpose-shim",
+                "agentharborfs-interpose-shim",
                 "-p",
-                "agentfs-daemon",
+                "agentharborfs-daemon",
                 "-p",
                 "ah-fs-snapshots-daemon",
             ]
@@ -297,7 +297,7 @@ def ensure_binary(name: str, override: str | None = None) -> Path:
             else []
         )
         label = f"cargo build --release -p {pkg}" + (
-            " -p agentfs-interpose-shim -p agentfs-daemon -p ah-fs-snapshots-daemon"
+            " -p agentharborfs-interpose-shim -p agentharborfs-daemon -p ah-fs-snapshots-daemon"
             if extra_pkgs
             else ""
         )
@@ -429,7 +429,7 @@ def verify_snapshot_cleanup(ah_binary: Path, repo_dir: Path, config_name: str) -
 
     Returns None if clean, or a description of leaked resources.
     """
-    # Check for leaked AgentFS branches.
+    # Check for leaked AgentHarborFS branches.
     try:
         result = subprocess.run(
             [str(ah_binary), "agent", "fs", "branch", "list", "--json"],
@@ -438,7 +438,7 @@ def verify_snapshot_cleanup(ah_binary: Path, repo_dir: Path, config_name: str) -
         if result.returncode == 0 and result.stdout.strip():
             branches = json.loads(result.stdout)
             if isinstance(branches, list) and len(branches) > 0:
-                return f"leaked {len(branches)} AgentFS branch(es) after {config_name}"
+                return f"leaked {len(branches)} AgentHarborFS branch(es) after {config_name}"
     except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError):
         pass  # Not all providers support branch listing.
     return None
@@ -526,8 +526,8 @@ def check_workspace_clean(
 ) -> str | None:
     """Verify the original workspace gained no modifications during a sandbox run.
 
-    A correctly-isolating sandbox (vanilla worktree, AgentFS Fuse,
-    AgentFS Interpose, ZFS/Btrfs snapshots) must leave the original
+    A correctly-isolating sandbox (vanilla worktree, AgentHarborFS Fuse,
+    AgentHarborFS Interpose, ZFS/Btrfs snapshots) must leave the original
     source repository byte-identical to its pre-run state — modified
     tracked files, new untracked files, AND new files that the
     project's `.gitignore` would normally hide (build artifacts,
@@ -647,7 +647,7 @@ def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None =
         # the first cell to produce a non-functional binary even though
         # every phase reports success (observed as bench-nim's in-place
         # cell exit=1 after all phases completed).
-        # Retry up to 3 times: AgentFS-FUSE occasionally returns ENOTEMPTY
+        # Retry up to 3 times: AgentHarborFS-FUSE occasionally returns ENOTEMPTY
         # for rmdir() after concurrent unlink+readdir, which trips git-clean
         # on the first pass. A re-run reliably finishes the cleanup.
         last_err: subprocess.CalledProcessError | None = None
@@ -792,7 +792,7 @@ def _wait_interpose_unmounted(daemonctl: Path, socket: str, timeout_sec: float =
 
 
 def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> bool:
-    """Pre-spawn the AgentFS interpose daemon once.
+    """Pre-spawn the AgentHarborFS interpose daemon once.
 
     The interpose daemon is a long-lived process managed by the
     ah-fs-snapshots-daemon supervisor. Pre-spawning it avoids a
@@ -889,7 +889,7 @@ def reset_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
         if attempt < 2:
             time.sleep(0.25)
 
-    raise RuntimeError(f"failed to reset AgentFS interpose daemon for {repo_dir}")
+    raise RuntimeError(f"failed to reset AgentHarborFS interpose daemon for {repo_dir}")
 
 
 def warm_project(project: ProjectDef, repo_dir: Path, level: str = "full") -> None:
@@ -1130,8 +1130,8 @@ def _bench_cache_dir(work_dir: Path, project_name: str) -> Path:
     return work_dir / "bench-cache" / project_name
 
 
-def apply_agentfs_backstore_env(config: BenchConfig, env: dict[str, str]) -> None:
-    """Translate ``BenchConfig.agentfs_backstore`` into the host env vars.
+def apply_agentharborfs_backstore_env(config: BenchConfig, env: dict[str, str]) -> None:
+    """Translate ``BenchConfig.agentharborfs_backstore`` into the host env vars.
 
     The cell can request ``hostfs`` or ``in-memory``; the env var is read
     by the AH WinFsp / FUSE host launcher in ``ah-fs-snapshots`` and
@@ -1149,21 +1149,21 @@ def apply_agentfs_backstore_env(config: BenchConfig, env: dict[str, str]) -> Non
 
     Shared by BOTH sandbox entry points.  ``run_custom_script`` (the
     ``--run-script`` path that ``just bench-nim`` uses) previously dropped
-    ``config.agentfs_backstore`` on the floor, so the
-    ``sandbox-agentfs-*-in-memory`` cells silently ran with the host's
+    ``config.agentharborfs_backstore`` on the floor, so the
+    ``sandbox-agentharborfs-*-in-memory`` cells silently ran with the host's
     default HostFs backstore — i.e. they did not test the configuration
     their name and description advertise — and no scripted cell got the
     ``bench-tmp/`` relocation.
     """
-    if not config.agentfs_backstore:
+    if not config.agentharborfs_backstore:
         return
-    env["AH_AGENTFS_BACKSTORE"] = config.agentfs_backstore
-    if config.agentfs_backstore == "hostfs":
-        backstore_root = REPO_ROOT / "bench-tmp" / "agentfs-backstore" / config.name
+    env["AH_AGENTHARBORFS_BACKSTORE"] = config.agentharborfs_backstore
+    if config.agentharborfs_backstore == "hostfs":
+        backstore_root = REPO_ROOT / "bench-tmp" / "agentharborfs-backstore" / config.name
         if backstore_root.exists():
             shutil.rmtree(backstore_root, ignore_errors=True)
         backstore_root.mkdir(parents=True, exist_ok=True)
-        env["AH_AGENTFS_BACKSTORE_ROOT"] = str(backstore_root)
+        env["AH_AGENTHARBORFS_BACKSTORE_ROOT"] = str(backstore_root)
 
 
 def run_ah_sandbox(
@@ -1176,7 +1176,7 @@ def run_ah_sandbox(
     assert config.fs_snapshots is not None
 
     # ah-git creates a worktree (not CoW), so it needs dep setup like vanilla.
-    # CoW providers (zfs, agentfs-*) share the base deps automatically.
+    # CoW providers (zfs, agentharborfs-*) share the base deps automatically.
     needs_dep_setup = config.fs_snapshots == "git" and project.worktree_setup_command
     if needs_dep_setup:
         full_cmd = f"{project.worktree_setup_command} && {project.test_command}"
@@ -1214,7 +1214,7 @@ def run_ah_sandbox(
         if socket:
             env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
 
-    apply_agentfs_backstore_env(config, env)
+    apply_agentharborfs_backstore_env(config, env)
 
     # Capture the pre-run change-set (post-warmup baseline) so the
     # post-run integrity check flags only artifacts the sandboxed run
@@ -1532,10 +1532,10 @@ def run_custom_script(
         if socket:
             env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
     # Same backstore selection the non-scripted sandbox arm applies.
-    # Without this the `sandbox-agentfs-*-in-memory` cells ran with the
-    # host's *default* backstore, and every scripted AgentFS cell wrote
+    # Without this the `sandbox-agentharborfs-*-in-memory` cells ran with the
+    # host's *default* backstore, and every scripted AgentHarborFS cell wrote
     # its upper layer into the measured checkout.
-    apply_agentfs_backstore_env(config, env)
+    apply_agentharborfs_backstore_env(config, env)
 
     try:
         spawn_ns = time.time_ns()
@@ -1833,7 +1833,7 @@ def run_agent_ah(
     # Select working-copy mode based on provider:
     # - disable: in-place (no isolation)
     # - git: worktree (git shadow commits)
-    # - zfs/btrfs/agentfs-*: cow-overlay (CoW snapshots)
+    # - zfs/btrfs/agentharborfs-*: cow-overlay (CoW snapshots)
     if config.fs_snapshots == "disable":
         cmd += ["--working-copy", "in-place"]
     elif config.fs_snapshots == "git":
@@ -2075,12 +2075,12 @@ def build_detailed_json(
                 if r.phase_snap_usage:
                     # Per-phase snapshot-usage figures emitted by the
                     # provider's snapshot_usage probe (Milestone 1 ZFS,
-                    # Milestone 3 AgentFS-FUSE, Milestone 4 btrfs).
+                    # Milestone 3 AgentHarborFS-FUSE, Milestone 4 btrfs).
                     # Each value is {'used': bytes|None, 'referenced':
                     # bytes|None, 'captures_content': bool}; None
                     # marks "not yet reported by this backend" and
                     # `captures_content=False` flags metadata-only
-                    # snapshots (AgentFS interpose) where positive
+                    # snapshots (AgentHarborFS interpose) where positive
                     # byte counts would be misleading.
                     entry["phase_snap_usage"] = r.phase_snap_usage
                 if r.workspace_dirty:
@@ -2513,11 +2513,11 @@ _CONFIG_FS_ROOTS: dict[str, str | None] = {
     "ah-git": None,
     "ah-zfs": "zfs",
     "ah-btrfs": "btrfs",
-    # AgentFS FUSE requires the source repo to reside inside a FUSE mount so
-    # that the sandbox can probe ``.agentfs/control`` to discover the host.
-    "ah-agentfs-fuse": "fuse",
-    "ah-agentfs-fuse-in-memory": "fuse",
-    "ah-agentfs-interpose": None,  # interpose works with any directory (LD_PRELOAD)
+    # AgentHarborFS FUSE requires the source repo to reside inside a FUSE mount so
+    # that the sandbox can probe ``.agentharborfs/control`` to discover the host.
+    "ah-agentharborfs-fuse": "fuse",
+    "ah-agentharborfs-fuse-in-memory": "fuse",
+    "ah-agentharborfs-interpose": None,  # interpose works with any directory (LD_PRELOAD)
 }
 
 
@@ -2539,7 +2539,7 @@ def _detect_test_fs_roots() -> dict[str, Path]:
     if btrfs_path.is_dir():
         roots["btrfs"] = btrfs_path
 
-    # AgentFS FUSE mount — prefer worktree-specific mount from daemonctl
+    # AgentHarborFS FUSE mount — prefer worktree-specific mount from daemonctl
     fuse_path = _find_fuse_mount()
     if fuse_path and fuse_path.is_dir():
         roots["fuse"] = fuse_path
@@ -2589,10 +2589,10 @@ def _find_zfs_test_dataset() -> Path | None:
 
 
 def _find_fuse_mount() -> Path | None:
-    """Find the AgentFS FUSE mount point.
+    """Find the AgentHarborFS FUSE mount point.
 
     Prefers the live mount reported by `daemonctl fuse status` (the daemon
-    can choose a path other than the default — e.g. `/tmp/agentfs` —
+    can choose a path other than the default — e.g. `/tmp/agentharborfs` —
     depending on its config), then falls back to the configured default
     via `print-mount-point`, then to the persistent test mount at
     `~/.cache/agent-harbor/fuse_mount`.
@@ -2613,7 +2613,7 @@ def _find_fuse_mount() -> Path | None:
                 mp = doc.get("mount_point") or ""
                 if mp:
                     path = Path(mp)
-                    if path.is_dir() and (path / ".agentfs" / "control").exists():
+                    if path.is_dir() and (path / ".agentharborfs" / "control").exists():
                         return path
         except (subprocess.TimeoutExpired, Exception):
             pass
@@ -2625,21 +2625,21 @@ def _find_fuse_mount() -> Path | None:
             )
             if result.returncode == 0:
                 path = Path(result.stdout.strip())
-                if path.is_dir() and (path / ".agentfs" / "control").exists():
+                if path.is_dir() and (path / ".agentharborfs" / "control").exists():
                     return path
         except (subprocess.TimeoutExpired, Exception):
             pass
 
     # Fallback: search for worktree-specific mounts in XDG_RUNTIME_DIR.
-    # Linux/macOS only — Windows AgentFS uses WinFsp via ioctl, not a
+    # Linux/macOS only — Windows AgentHarborFS uses WinFsp via ioctl, not a
     # POSIX-style /run/user mount, and `os.getuid()` itself is Unix-only.
     if not IS_WINDOWS:
         import glob
         runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-        for pattern in [f"{runtime}/agentfs-*"]:
+        for pattern in [f"{runtime}/agentharborfs-*"]:
             for p in sorted(glob.glob(pattern)):
                 try:
-                    control = Path(p) / ".agentfs" / "control"
+                    control = Path(p) / ".agentharborfs" / "control"
                     if control.exists():
                         return Path(p)
                 except OSError:
@@ -2650,7 +2650,7 @@ def _find_fuse_mount() -> Path | None:
     # is_dir(), which would crash the entire bench harness.
     try:
         persistent = Path.home() / ".cache/agent-harbor/fuse_mount"
-        if persistent.is_dir() and (persistent / ".agentfs" / "control").exists():
+        if persistent.is_dir() and (persistent / ".agentharborfs" / "control").exists():
             return persistent
     except OSError:
         pass  # Stale FUSE mount; nothing to do here.
@@ -2668,13 +2668,13 @@ def _zfs_available() -> bool:
     return (IS_LINUX or IS_MACOS) and shutil.which("zfs") is not None
 
 
-def _agentfs_fuse_available() -> tuple[bool, str]:
-    """Return (available, reason) for the agentfs-fuse provider.
+def _agentharborfs_fuse_available() -> tuple[bool, str]:
+    """Return (available, reason) for the agentharborfs-fuse provider.
 
     Despite the historical ``-fuse`` suffix the provider is **not**
-    FUSE-specific — it is the "kernel-level overlay" variant of AgentFS,
+    FUSE-specific — it is the "kernel-level overlay" variant of AgentHarborFS,
     backed by a different driver on each OS. See
-    ``specs/Public/AgentFS/AgentFS.md`` § "Conceptual Model" for the
+    ``specs/Public/AgentHarborFS/AgentHarborFS.md`` § "Conceptual Model" for the
     cross-platform table that pairs each kernel overlay with its
     worldview-swap mechanism.
 
@@ -2689,9 +2689,9 @@ def _agentfs_fuse_available() -> tuple[bool, str]:
                  ships ``launcher-{x64,a64}.exe`` plus a registry key
                  at ``HKLM\\SOFTWARE\\WOW6432Node\\WinFsp\\InstallDir``.
                  Worldview-swap: ``subst`` / ``DefineDosDevice``.
-                 ``agentfs-winfsp-host.exe`` is auto-spawned by the
+                 ``agentharborfs-winfsp-host.exe`` is auto-spawned by the
                  provider on demand (see
-                 ``crates/ah-fs-snapshots/src/agentfs.rs``
+                 ``crates/ah-fs-snapshots/src/agentharborfs.rs``
                  ``ensure_process_winfsp_host``) so a pre-mounted drive
                  is NOT a prerequisite — WinFsp being *installed* is
                  the only host-side requirement.
@@ -2711,7 +2711,7 @@ def _agentfs_fuse_available() -> tuple[bool, str]:
                 return True, f"macFUSE installed ({candidate})"
         return False, (
             "macFUSE not installed — install via `brew install --cask macfuse` "
-            "or download from https://osxfuse.github.io/ to enable agentfs-fuse"
+            "or download from https://osxfuse.github.io/ to enable agentharborfs-fuse"
         )
     if IS_WINDOWS:
         # WinFsp's installer drops:
@@ -2729,13 +2729,13 @@ def _agentfs_fuse_available() -> tuple[bool, str]:
         # WinFsp.  Probe the real launcher name + the registry key.
         #
         # NOTE: this probe answers "can the kernel-overlay transport
-        # run at all?" — the `agentfs-fuse` cell *label* is separately
+        # run at all?" — the `agentharborfs-fuse` cell *label* is separately
         # gated out on Windows in `_build_script_matrix` (see
         # `_CELL_NAME_PLATFORM_GATES`) because "FUSE" is a Linux/macOS
         # kernel concept; on Windows the same transport surfaces as
-        # `agentfs-winfsp`. Returning True here still lets a
-        # Windows-labelled `agentfs-winfsp` cell (whose canonical
-        # provider aliases back to `agentfs-fuse`) run.
+        # `agentharborfs-winfsp`. Returning True here still lets a
+        # Windows-labelled `agentharborfs-winfsp` cell (whose canonical
+        # provider aliases back to `agentharborfs-fuse`) run.
         import platform as _platform
         arch_tag = "a64" if _platform.machine().lower() in ("arm64", "aarch64") else "x64"
         launcher_name = f"launcher-{arch_tag}.exe"
@@ -2761,20 +2761,20 @@ def _agentfs_fuse_available() -> tuple[bool, str]:
                 return True, f"WinFsp installed under {base}\\WinFsp"
         return False, (
             "WinFsp not installed — download from https://winfsp.dev/ to "
-            "enable agentfs-fuse on Windows (provider name `agentfs-fuse` is "
+            "enable agentharborfs-fuse on Windows (provider name `agentharborfs-fuse` is "
             "a cross-platform alias that maps to WinFsp on Windows, FUSE on "
             "Linux, macFUSE on macOS)"
         )
-    return False, f"agentfs-fuse not supported on this platform ({platform.system()})"
+    return False, f"agentharborfs-fuse not supported on this platform ({platform.system()})"
 
 
 def _shared_fskit_mount_point() -> Path | None:
     """Resolve the shared FSKit mount the way the provider does, read-only.
 
-    Mirrors ``AgentFsProvider::discover_existing_fskit_mount``
-    (``crates/ah-fs-snapshots/src/agentfs.rs``) candidate order:
+    Mirrors ``AgentHarborFsProvider::discover_existing_fskit_mount``
+    (``crates/ah-fs-snapshots/src/agentharborfs.rs``) candidate order:
 
-      1. ``$AGENTFS_FSKIT_MOUNT_POINT``
+      1. ``$AGENTHARBORFS_FSKIT_MOUNT_POINT``
       2. the current-mount pointer written by ``create-test-filesystems.sh``
          (``~/.cache/agent-harbor/fskit_mount.current``), whose *contents* are
          the real per-mount path
@@ -2787,7 +2787,7 @@ def _shared_fskit_mount_point() -> Path | None:
     deliberately not replicated here because these probes must stay read-only.
     """
     candidates: list[Path] = []
-    env_path = os.environ.get("AGENTFS_FSKIT_MOUNT_POINT", "").strip()
+    env_path = os.environ.get("AGENTHARBORFS_FSKIT_MOUNT_POINT", "").strip()
     if env_path:
         candidates.append(Path(env_path))
     cache = Path.home() / ".cache" / "agent-harbor"
@@ -2810,7 +2810,7 @@ def _shared_fskit_mount_point() -> Path | None:
     return None
 
 
-def _agentfs_fskit_available() -> tuple[bool, str]:
+def _agentharborfs_fskit_available() -> tuple[bool, str]:
     """Return (available, reason) for the FSKit transport.
 
     FSKit is Apple's native filesystem framework, macOS 15.4+ only,
@@ -2846,12 +2846,12 @@ def _agentfs_fskit_available() -> tuple[bool, str]:
             )
         # Registration is necessary but NOT sufficient: `overlay_fskit`
         # provisioning reuses a *shared, already-mounted* volume and fails hard
-        # when there is none. `AgentFsProvider::shared_fskit_mount_usable`
-        # (crates/ah-fs-snapshots/src/agentfs.rs) is the provider-side gate, and
+        # when there is none. `AgentHarborFsProvider::shared_fskit_mount_usable`
+        # (crates/ah-fs-snapshots/src/agentharborfs.rs) is the provider-side gate, and
         # its doc comment is explicit that a host without a usable shared mount
         # must report the mode *unavailable* "rather than attempted and failed".
         #
-        # Without this check the probe reported `agentfs-fskit` as available on a
+        # Without this check the probe reported `agentharborfs-fskit` as available on a
         # host with no shared mount, so the cell ran, provisioning created a
         # throwaway mount it could not hand across the process boundary, and the
         # workload then executed against a bare directory with no source repo —
@@ -2863,7 +2863,7 @@ def _agentfs_fskit_available() -> tuple[bool, str]:
         if mount_point is None:
             return False, (
                 "no usable shared FSKit mount was found (checked "
-                "$AGENTFS_FSKIT_MOUNT_POINT, ~/.cache/agent-harbor/"
+                "$AGENTHARBORFS_FSKIT_MOUNT_POINT, ~/.cache/agent-harbor/"
                 "fskit_mount.current, ~/.cache/agent-harbor/fskit_mount); "
                 "run `just create-test-filesystems` to provision one"
             )
@@ -2877,7 +2877,7 @@ def _agentfs_fskit_available() -> tuple[bool, str]:
         return False, f"FSKit registration probe failed: {e}"
 
 
-def _agentfs_interpose_available() -> tuple[bool, str]:
+def _agentharborfs_interpose_available() -> tuple[bool, str]:
     """Interpose hooks syscalls in-process via a shared-library shim."""
     if IS_LINUX:
         return True, "LD_PRELOAD on Linux"
@@ -2908,15 +2908,15 @@ def _provider_platform_support(name: str) -> tuple[bool, str]:
         if IS_LINUX:
             return True, "Btrfs is supported on Linux"
         return False, f"btrfs is Linux-only (current OS: {platform.system()})"
-    if name == "agentfs-fuse":
+    if name == "agentharborfs-fuse":
         if IS_LINUX or IS_MACOS or IS_WINDOWS:
-            return True, f"AgentFS kernel overlay is supported on {platform.system()}"
-        return False, f"agentfs-fuse not supported on this platform ({platform.system()})"
-    if name == "agentfs-winfsp":
+            return True, f"AgentHarborFS kernel overlay is supported on {platform.system()}"
+        return False, f"agentharborfs-fuse not supported on this platform ({platform.system()})"
+    if name == "agentharborfs-winfsp":
         if IS_WINDOWS:
             return True, "WinFsp transport is supported on Windows"
-        return False, f"agentfs-winfsp is Windows-only (current OS: {platform.system()})"
-    if name == "agentfs-fskit":
+        return False, f"agentharborfs-winfsp is Windows-only (current OS: {platform.system()})"
+    if name == "agentharborfs-fskit":
         if not IS_MACOS:
             return False, f"FSKit is macOS-only (current OS: {platform.system()})"
         try:
@@ -2929,30 +2929,30 @@ def _provider_platform_support(name: str) -> tuple[bool, str]:
             return True, f"FSKit is supported on macOS {version}"
         except (ValueError, IndexError) as e:
             return False, f"could not parse macOS version: {e}"
-    if name == "agentfs-interpose":
+    if name == "agentharborfs-interpose":
         if IS_LINUX or IS_MACOS or IS_WINDOWS:
-            return True, f"AgentFS interpose is supported on {platform.system()}"
+            return True, f"AgentHarborFS interpose is supported on {platform.system()}"
         return False, f"interpose not supported on this platform ({platform.system()})"
-    if name == "agentfs":
+    if name == "agentharborfs":
         for variant in (
-            "agentfs-winfsp",
-            "agentfs-fuse",
-            "agentfs-fskit",
-            "agentfs-interpose",
+            "agentharborfs-winfsp",
+            "agentharborfs-fuse",
+            "agentharborfs-fskit",
+            "agentharborfs-interpose",
         ):
             ok, reason = _provider_platform_support(variant)
             if ok:
                 return True, f"auto-select can use {variant}: {reason}"
-        return False, "no AgentFS transport is supported on this platform"
-    if name == "agentfs-interpose-in-memory":
-        return False, "supervised AgentFS interpose currently supports HostFs backstores only"
+        return False, "no AgentHarborFS transport is supported on this platform"
+    if name == "agentharborfs-interpose-in-memory":
+        return False, "supervised AgentHarborFS interpose currently supports HostFs backstores only"
     for suffix in ("-in-memory", "-hostfs"):
-        if name.endswith(suffix) and name.startswith("agentfs-"):
+        if name.endswith(suffix) and name.startswith("agentharborfs-"):
             base = name[: -len(suffix)]
-            if base == "agentfs-interpose" and suffix == "-in-memory":
+            if base == "agentharborfs-interpose" and suffix == "-in-memory":
                 return (
                     False,
-                    "supervised AgentFS interpose currently supports HostFs backstores only",
+                    "supervised AgentHarborFS interpose currently supports HostFs backstores only",
                 )
             return _provider_platform_support(base)
     return False, f"unknown provider '{name}'"
@@ -2968,7 +2968,7 @@ _TEST_FS_ROOT_DESCRIPTIONS: dict[str, tuple[str, str]] = {
         "run `just create-test-filesystems`, then `just check-test-filesystems`",
     ),
     "fuse": (
-        "live AgentFS mount exposing `.agentfs/control`",
+        "live AgentHarborFS mount exposing `.agentharborfs/control`",
         "run `just bench-ah-mount-fuse`, then `just check-test-filesystems`",
     ),
 }
@@ -2978,7 +2978,7 @@ def _provider_required_fs_key(name: str) -> str | None:
     """Return the dedicated benchmark-root key required by a provider."""
     normalized = name
     for suffix in ("-in-memory", "-hostfs"):
-        if normalized.endswith(suffix) and normalized.startswith("agentfs-"):
+        if normalized.endswith(suffix) and normalized.startswith("agentharborfs-"):
             normalized = normalized[: -len(suffix)]
             break
     normalized = _FS_PROVIDER_ALIASES.get(normalized, normalized)
@@ -2986,7 +2986,7 @@ def _provider_required_fs_key(name: str) -> str | None:
         return "zfs"
     if normalized == "btrfs":
         return "btrfs"
-    if normalized == "agentfs-fuse" and not IS_WINDOWS:
+    if normalized == "agentharborfs-fuse" and not IS_WINDOWS:
         return "fuse"
     return None
 
@@ -3025,9 +3025,9 @@ def _test_fs_root_availability(
                     f"configured Btrfs root {root} is not a usable subvolume "
                     f"({detail}); {setup_hint}"
                 )
-        if fs_key == "fuse" and not (root / ".agentfs" / "control").exists():
+        if fs_key == "fuse" and not (root / ".agentharborfs" / "control").exists():
             return False, (
-                f"AgentFS root {root} does not expose `.agentfs/control`; {setup_hint}"
+                f"AgentHarborFS root {root} does not expose `.agentharborfs/control`; {setup_hint}"
             )
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, f"could not inspect required {description} at {root}: {e}; {setup_hint}"
@@ -3118,7 +3118,7 @@ def _provider_availability(
     base_name = name
     backstore: str | None = None
     for suffix in ("-in-memory", "-hostfs"):
-        if base_name.endswith(suffix) and base_name.startswith("agentfs-"):
+        if base_name.endswith(suffix) and base_name.startswith("agentharborfs-"):
             base_name = base_name[: -len(suffix)]
             backstore = suffix[1:]
             break
@@ -3145,23 +3145,23 @@ def _provider_availability(
                 "`just create-test-filesystems`"
             )
         runtime_reason = "`btrfs` userland is on PATH"
-    elif base_name in ("agentfs-fuse", "agentfs-winfsp"):
-        ok, runtime_reason = _agentfs_fuse_available()
+    elif base_name in ("agentharborfs-fuse", "agentharborfs-winfsp"):
+        ok, runtime_reason = _agentharborfs_fuse_available()
         if not ok:
             return False, runtime_reason
-    elif base_name == "agentfs-fskit":
-        ok, runtime_reason = _agentfs_fskit_available()
+    elif base_name == "agentharborfs-fskit":
+        ok, runtime_reason = _agentharborfs_fskit_available()
         if not ok:
             return False, runtime_reason
-    elif base_name == "agentfs-interpose":
-        ok, runtime_reason = _agentfs_interpose_available()
+    elif base_name == "agentharborfs-interpose":
+        ok, runtime_reason = _agentharborfs_interpose_available()
         if not ok:
             return False, runtime_reason
-    elif base_name == "agentfs":
+    elif base_name == "agentharborfs":
         return False, (
-            "the benchmark requires an explicit AgentFS transport so it can "
+            "the benchmark requires an explicit AgentHarborFS transport so it can "
             "place the source repo on the correct filesystem; choose "
-            "`agentfs-fuse`, `agentfs-fskit`, or `agentfs-interpose`"
+            "`agentharborfs-fuse`, `agentharborfs-fskit`, or `agentharborfs-interpose`"
         )
     else:
         return False, f"unknown provider '{name}'"
@@ -3169,8 +3169,8 @@ def _provider_availability(
     fs_key = _provider_required_fs_key(name)
     if fs_key == "fuse" and system_wide:
         return False, (
-            "`--system-wide` cannot run POSIX agentfs-fuse cells because the "
-            "source repo must live below a root exposing `.agentfs/control`; "
+            "`--system-wide` cannot run POSIX agentharborfs-fuse cells because the "
+            "source repo must live below a root exposing `.agentharborfs/control`; "
             "omit `--system-wide` and run `just bench-ah-mount-fuse`"
         )
     if fs_key is not None and not system_wide:
@@ -3182,7 +3182,7 @@ def _provider_availability(
     elif fs_key is not None:
         runtime_reason = f"{runtime_reason}; using system-wide filesystem"
 
-    if base_name in ("zfs", "btrfs", "agentfs-fuse", "agentfs-interpose"):
+    if base_name in ("zfs", "btrfs", "agentharborfs-fuse", "agentharborfs-interpose"):
         supervisor_ok, supervisor_reason = _snapshot_supervisor_availability()
         if not supervisor_ok:
             return False, supervisor_reason
@@ -3335,16 +3335,16 @@ def _print_provider_availability(
 def _fs_key_for_config(config: BenchConfig) -> str | None:
     """Return the test-filesystem key a config needs, or None for any FS.
 
-    Cross-OS subtlety: ``agentfs-fuse`` on Linux/macOS uses
+    Cross-OS subtlety: ``agentharborfs-fuse`` on Linux/macOS uses
     a "source repo lives inside the FUSE/FSKit mount" launch pattern, so
     those configs need ``test_fs_roots["fuse"]`` to point at the mount.
     On Windows the same provider name uses ``subst`` / ``DefineDosDevice``
     instead — the source repo stays at its normal drive letter and the
     launcher swaps the drive at process-start time
-    (see ``specs/Public/AgentFS/AgentFS.md`` § "Conceptual Model" and the
+    (see ``specs/Public/AgentHarborFS/AgentHarborFS.md`` § "Conceptual Model" and the
     Windows branch of ``prepare_writable_workspace`` in
-    ``crates/ah-fs-snapshots/src/agentfs.rs``). The Windows provider also
-    lazy-spawns ``agentfs-winfsp-host.exe`` via ``ensure_process_winfsp_host``
+    ``crates/ah-fs-snapshots/src/agentharborfs.rs``). The Windows provider also
+    lazy-spawns ``agentharborfs-winfsp-host.exe`` via ``ensure_process_winfsp_host``
     when no mount is detected, so a pre-existing mount is NOT a
     prerequisite. Returning ``"fuse"`` on Windows would incorrectly gate
     these cells out of the matrix; return None instead so the cell runs
@@ -3359,18 +3359,18 @@ def _fs_key_for_config(config: BenchConfig) -> str | None:
         return "zfs"
     if config.fs_snapshots == "btrfs":
         return "btrfs"
-    if config.fs_snapshots == "agentfs-fuse":
+    if config.fs_snapshots == "agentharborfs-fuse":
         if IS_WINDOWS:
             # Windows uses subst, not "repo lives inside the mount"; the
             # provider auto-spawns the WinFsp host on demand. No
             # pre-existing test-FS root required.
             return None
         # POSIX FUSE/FSKit mode requires the source repo to reside inside
-        # the AgentFS mount so the provider can walk up to find
-        # `.agentfs/control` (see FuseWorkspace::discover in
+        # the AgentHarborFS mount so the provider can walk up to find
+        # `.agentharborfs/control` (see FuseWorkspace::discover in
         # crates/ah-fs-snapshots).
         return "fuse"
-    # agentfs-interpose hooks syscalls in the child process and forwards
+    # agentharborfs-interpose hooks syscalls in the child process and forwards
     # them to the daemon — the source repo can live on any filesystem on
     # every supported OS.
     return None
@@ -3475,7 +3475,7 @@ def _ensure_fuse_backstore_for_project(
     mount_cmd = [str(daemonctl), "fuse", "mount", "--mount-point", mp, "--allow-other"]
     if desired == "hostfs":
         # HostFs root under the bench tmp tree so it's cleanable.
-        hostfs_root = REPO_ROOT / "tmp" / "agentfs-hostfs"
+        hostfs_root = REPO_ROOT / "tmp" / "agentharborfs-hostfs"
         hostfs_root.mkdir(parents=True, exist_ok=True)
         mount_cmd += ["--backstore", "hostfs", "--hostfs-root", str(hostfs_root)]
         print(f"  Remounting daemon FUSE with HostFs backstore at {hostfs_root} ...")
@@ -3505,7 +3505,7 @@ def _check_daemon_health(config: BenchConfig, ah_binary: Path) -> None:
     numbers (or hang) — so emit a loud warning the moment we notice. Only
     runs for configs that actually depend on the daemon.
     """
-    if config.fs_snapshots not in ("zfs", "btrfs", "agentfs-fuse", "agentfs-interpose"):
+    if config.fs_snapshots not in ("zfs", "btrfs", "agentharborfs-fuse", "agentharborfs-interpose"):
         return
     daemonctl = ah_binary.parent / "ah-fs-snapshots-daemonctl"
     if not daemonctl.exists():
@@ -3519,7 +3519,7 @@ def _check_daemon_health(config: BenchConfig, ah_binary: Path) -> None:
             print(
                 f"\n    WARNING: ah-fs-snapshots-daemon ping failed after a "
                 f"{config.name} run (rc={r.returncode}). Inspect logs under "
-                f"$XDG_RUNTIME_DIR/agentfsd/*/logs/.", file=sys.stderr,
+                f"$XDG_RUNTIME_DIR/agentharborfsd/*/logs/.", file=sys.stderr,
             )
     except (subprocess.TimeoutExpired, FileNotFoundError):
         print(
@@ -3564,7 +3564,7 @@ def _find_daemon_socket(ah_binary: Path) -> str | None:
     if not IS_WINDOWS:
         import glob
         runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-        for pattern in [f"{runtime}/agentfsd/*/ah-fs-snapshots-daemon", f"{runtime}/agentfsd/ah-fs-snapshots-daemon"]:
+        for pattern in [f"{runtime}/agentharborfsd/*/ah-fs-snapshots-daemon", f"{runtime}/agentharborfsd/ah-fs-snapshots-daemon"]:
             for p in glob.glob(pattern):
                 if Path(p).exists():
                     _DAEMON_SOCKET_CACHE = p
@@ -3592,12 +3592,12 @@ class WarmupVariant:
 
 # Every fs-snapshot provider the bench knows how to drive. `_is_config_available`
 # filters this list per platform at run time, so a single entry like `zfs` covers
-# Linux unconditionally + macOS-when-OpenZFS-is-installed. `agentfs` is the
-# auto-select variant; the explicit `agentfs-fuse`/`agentfs-fskit`/
-# `agentfs-interpose` entries pin a specific transport so a cross-platform
+# Linux unconditionally + macOS-when-OpenZFS-is-installed. `agentharborfs` is the
+# auto-select variant; the explicit `agentharborfs-fuse`/`agentharborfs-fskit`/
+# `agentharborfs-interpose` entries pin a specific transport so a cross-platform
 # matrix run records each transport's overhead separately.
 #
-# `agentfs-winfsp` is the Windows-friendly alias for `agentfs-fuse` — the
+# `agentharborfs-winfsp` is the Windows-friendly alias for `agentharborfs-fuse` — the
 # kernel-mount backend on Windows uses WinFSP (vs libfuse on Linux,
 # macFUSE on macOS).  See `ah agent sandbox --help` and
 # `crates/ah-cli/src/sandbox.rs::FsProviderArg` for the matching decoder.
@@ -3608,12 +3608,12 @@ _ALL_FS_PROVIDERS = [
     "git",
     "zfs",
     "btrfs",
-    "agentfs-fuse",
-    "agentfs-winfsp",
-    "agentfs-fuse-in-memory",
-    "agentfs-winfsp-in-memory",
-    "agentfs-fskit",
-    "agentfs-interpose",
+    "agentharborfs-fuse",
+    "agentharborfs-winfsp",
+    "agentharborfs-fuse-in-memory",
+    "agentharborfs-winfsp-in-memory",
+    "agentharborfs-fskit",
+    "agentharborfs-interpose",
 ]
 
 # Map the Windows alias to the canonical name so the BenchConfig name
@@ -3622,8 +3622,8 @@ _ALL_FS_PROVIDERS = [
 # `_build_script_matrix`'s `name = f"sandbox-{provider}"` so users see
 # "WinFSP" on Windows runs.
 _FS_PROVIDER_ALIASES: dict[str, str] = {
-    "agentfs-winfsp": "agentfs-fuse",
-    "agentfs-winfsp-in-memory": "agentfs-fuse-in-memory",
+    "agentharborfs-winfsp": "agentharborfs-fuse",
+    "agentharborfs-winfsp-in-memory": "agentharborfs-fuse-in-memory",
 }
 
 
@@ -3637,10 +3637,10 @@ def _bench_nim_fs_providers() -> list[str]:
     """
     providers = ["disable", "zfs", "btrfs"]
     if IS_WINDOWS:
-        providers.extend(("agentfs-winfsp", "agentfs-winfsp-in-memory"))
+        providers.extend(("agentharborfs-winfsp", "agentharborfs-winfsp-in-memory"))
     else:
-        providers.extend(("agentfs-fuse", "agentfs-fuse-in-memory"))
-    providers.extend(("agentfs-fskit", "agentfs-interpose"))
+        providers.extend(("agentharborfs-fuse", "agentharborfs-fuse-in-memory"))
+    providers.extend(("agentharborfs-fskit", "agentharborfs-interpose"))
     return providers
 
 
@@ -3649,7 +3649,7 @@ def _bench_nim_fs_providers() -> list[str]:
 # Windows even when the underlying provider probe (WinFsp) would
 # report the transport available — the label promises semantics the
 # transport does not deliver, and cross-platform matrices should
-# advertise the transport by its native label (`agentfs-winfsp`)
+# advertise the transport by its native label (`agentharborfs-winfsp`)
 # there instead. Cells matched here are dropped from
 # `_build_script_matrix` with a printed skip-reason, mirroring the
 # `ci-skip-tracker` "prerequisite genuinely unavailable" pattern
@@ -3660,17 +3660,17 @@ def _bench_nim_fs_providers() -> list[str]:
 # platforms on which the resulting `sandbox-<provider>` cell is
 # gated out, with the reason surfaced to the operator.
 _CELL_NAME_PLATFORM_GATES: dict[str, dict[str, str]] = {
-    "agentfs-fuse": {
+    "agentharborfs-fuse": {
         "Windows": (
             "FUSE is a Linux/macOS kernel concept — Windows has no libfuse. "
-            "Use `--fs agentfs-winfsp` on Windows to run the WinFsp-backed "
+            "Use `--fs agentharborfs-winfsp` on Windows to run the WinFsp-backed "
             "kernel-overlay transport under its native label."
         ),
     },
-    "agentfs-fuse-in-memory": {
+    "agentharborfs-fuse-in-memory": {
         "Windows": (
             "FUSE is a Linux/macOS kernel concept — Windows has no libfuse. "
-            "Use `--fs agentfs-winfsp-in-memory` on Windows to run the "
+            "Use `--fs agentharborfs-winfsp-in-memory` on Windows to run the "
             "WinFsp-backed kernel-overlay transport under its native label."
         ),
     },
@@ -3817,10 +3817,10 @@ def _build_script_matrix(
 
     # Sandboxed configs — one per fs provider.
     #
-    # Supports a backstore-mode suffix on AgentFS providers that can
-    # select a backstore in-process. `agentfs-fuse-in-memory` maps to
-    # `agentfs-fuse` and requests the in-memory backstore via the
-    # `AH_AGENTFS_BACKSTORE` env var. Interpose is excluded because
+    # Supports a backstore-mode suffix on AgentHarborFS providers that can
+    # select a backstore in-process. `agentharborfs-fuse-in-memory` maps to
+    # `agentharborfs-fuse` and requests the in-memory backstore via the
+    # `AH_AGENTHARBORFS_BACKSTORE` env var. Interpose is excluded because
     # the supervised interpose manager launches HostFs unconditionally.
     if sandbox in ("yes", "both"):
         for provider in fs_providers:
@@ -3841,17 +3841,17 @@ def _build_script_matrix(
                 continue
             backstore_override: str | None = None
             real_provider = provider
-            if provider.endswith("-in-memory") and provider.startswith("agentfs-"):
+            if provider.endswith("-in-memory") and provider.startswith("agentharborfs-"):
                 backstore_override = "in-memory"
                 real_provider = provider[: -len("-in-memory")]
-            elif provider.endswith("-hostfs") and provider.startswith("agentfs-"):
+            elif provider.endswith("-hostfs") and provider.startswith("agentharborfs-"):
                 backstore_override = "hostfs"
                 real_provider = provider[: -len("-hostfs")]
-            # Resolve Windows-friendly alias (agentfs-winfsp →
-            # agentfs-fuse) so the ah CLI / daemon receives the
+            # Resolve Windows-friendly alias (agentharborfs-winfsp →
+            # agentharborfs-fuse) so the ah CLI / daemon receives the
             # canonical name they understand.  We keep `name` (the
             # cell label) at the alias so report output reads
-            # "sandbox-agentfs-winfsp" on Windows.
+            # "sandbox-agentharborfs-winfsp" on Windows.
             real_provider = _FS_PROVIDER_ALIASES.get(real_provider, real_provider)
             name = _script_cell_name(provider)
             desc = f"AH sandbox, fs-snapshots={real_provider}"
@@ -3862,7 +3862,7 @@ def _build_script_matrix(
                 description=desc,
                 fs_snapshots=real_provider,
                 sandbox=True,
-                agentfs_backstore=backstore_override,
+                agentharborfs_backstore=backstore_override,
             ))
 
     return configs
@@ -4065,7 +4065,7 @@ def main() -> None:
     parser.add_argument(
         "--fs", default=None,
         help="Comma-separated snapshot providers for --run-script "
-             "(e.g. 'disable,git,zfs,agentfs-fuse'). "
+             "(e.g. 'disable,git,zfs,agentharborfs-fuse'). "
              "Use 'all' for all available, or 'bench-nim' for the exact "
              "platform-native provider axis used by `just bench-nim`. "
              "Default: all.",
@@ -4127,7 +4127,7 @@ def main() -> None:
             "everything else uses the daemon's pre-existing backstore.  "
             "Set `in-memory` or `hostfs` explicitly to force one backstore "
             "for ALL projects in this run.  HostFs persists content blobs "
-            "in `tmp/agentfs-hostfs` and is required when the bench's "
+            "in `tmp/agentharborfs-hostfs` and is required when the bench's "
             "writable workspace exceeds the daemon's `memory.max_bytes_in_memory` "
             "budget (~64 GiB); InMemory is faster for small workloads."
         ),
@@ -4301,7 +4301,7 @@ def main() -> None:
     print(f"Repo cache: {repo_cache}")
 
     # Only PID-owned children below ``tmp/bench-runtime`` are safe to reap at
-    # startup. Fixed paths such as ``tmp/agentfs-hostfs`` can remain mounted
+    # startup. Fixed paths such as ``tmp/agentharborfs-hostfs`` can remain mounted
     # in the long-lived snapshots daemon after the benchmark process exits,
     # and persistent/nested repo caches may belong to another concurrent run.
     # Never recursively sweep those shared paths here; their owning lifecycle
@@ -4492,7 +4492,7 @@ def main() -> None:
                         # Skip the snapshot-taken arm for configs that
                         # cannot meaningfully take snapshots: in-place,
                         # vanilla, and AH-sandbox-with-snapshots-disabled
-                        # all have no AgentFS mount, so AH_BENCH_TAKE_SNAPSHOTS=1
+                        # all have no AgentHarborFS mount, so AH_BENCH_TAKE_SNAPSHOTS=1
                         # is just a wasted no-op. Including them would
                         # double the matrix and dilute the comparison.
                         if snap_name == "taken" and (
@@ -4502,7 +4502,7 @@ def main() -> None:
                         ):
                             continue
 
-                        if config.fs_snapshots == "agentfs-interpose":
+                        if config.fs_snapshots == "agentharborfs-interpose":
                             reset_interpose_daemon(repo_dir, ah_binary)
 
                         result = run_custom_script(
@@ -4548,7 +4548,7 @@ def main() -> None:
 
                         # Reset repo if the run modified it. This covers in-place
                         # configs and sandbox providers that leak changes (e.g.
-                        # sandbox-only, sandbox-git, agentfs-interpose).
+                        # sandbox-only, sandbox-git, agentharborfs-interpose).
                         # The clean step uses --force twice ("-ffdx") so it
                         # recurses into nested git repositories — by default,
                         # `git clean -fdx` SKIPS subdirs that have their own
@@ -4559,7 +4559,7 @@ def main() -> None:
                         # double-force tells git to descend and clean them too.
                         if result.workspace_dirty or config.in_place:
                             _run_quiet(["git", "-C", str(repo_dir), "checkout", ".", "--force"])
-                            # Retry git clean: on AgentFS-FUSE, concurrent
+                            # Retry git clean: on AgentHarborFS-FUSE, concurrent
                             # readdir+unlink during the clean can leave a
                             # directory not-yet-empty for the first rmdir
                             # call (the daemon settles the readdir cache
@@ -4588,7 +4588,7 @@ def main() -> None:
 
         # Print summary table. Compute a baseline (vanilla / snap=none) and
         # show each cell's wall time as both ms and a ratio vs that baseline,
-        # which is the direct answer to "what does AgentFS + snapshots cost
+        # which is the direct answer to "what does AgentHarborFS + snapshots cost
         # me over a clean worktree?"
         print("=== Results ===\n")
         # `Disk` is the working-tree logical size (du -sb at the end
@@ -4598,7 +4598,7 @@ def main() -> None:
         # answer two different questions: Disk is "how big does the
         # workspace look to the app?" and SnapUsed is "how much did
         # the snapshot infrastructure actually persist?". For
-        # metadata-only sessions (AgentFS interpose) and snap=none
+        # metadata-only sessions (AgentHarborFS interpose) and snap=none
         # cells, SnapUsed renders as `--`.
         header = (
             f"{'Project/Warmup/Snap/Config':<60} {'Time':>10} "
@@ -4698,12 +4698,12 @@ def main() -> None:
     for project_name, project in projects.items():
         print(f"=== Project: {project_name} ({project.category}) ===")
 
-        # If this project will exercise agentfs-fuse, ask the daemon to
+        # If this project will exercise agentharborfs-fuse, ask the daemon to
         # remount with the requested backstore now (no sudo needed; the
         # daemon already owns the mount and exposes unmount/mount over
         # its socket).  See `--fuse-backstore` and
         # `_ensure_fuse_backstore_for_project` for the override matrix.
-        if any(c.fs_snapshots == "agentfs-fuse" for c in configs):
+        if any(c.fs_snapshots == "agentharborfs-fuse" for c in configs):
             _ensure_fuse_backstore_for_project(
                 project, ah_binary, override=args.fuse_backstore,
             )
@@ -4761,7 +4761,7 @@ def main() -> None:
                     return run_ah_sandbox(project, repo_dir, config, ah_binary)
 
             # Pre-spawn interpose daemon to avoid cold-start penalty.
-            if config.fs_snapshots == "agentfs-interpose":
+            if config.fs_snapshots == "agentharborfs-interpose":
                 warm_interpose_daemon(repo_dir, ah_binary)
 
             # Warmup runs.
@@ -4907,9 +4907,9 @@ def main() -> None:
 
         for config_name in [
             "in-place", "vanilla", "ah-in-place", "ah-git",
-            "ah-agentfs-fuse", "ah-agentfs-interpose", "ah-zfs", "ah-btrfs",
+            "ah-agentharborfs-fuse", "ah-agentharborfs-interpose", "ah-zfs", "ah-btrfs",
             "agent-vanilla", "agent-ah-in-place", "agent-ah-git",
-            "agent-ah-agentfs-fuse", "agent-ah-agentfs-interpose", "agent-ah-zfs",
+            "agent-ah-agentharborfs-fuse", "agent-ah-agentharborfs-interpose", "agent-ah-zfs",
         ]:
             if config_name not in configs_data:
                 continue

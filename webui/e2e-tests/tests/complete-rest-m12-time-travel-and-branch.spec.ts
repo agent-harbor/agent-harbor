@@ -101,7 +101,7 @@ function sessionBody(id: string, prompt: string, workspacePath: string) {
     endedAt: '2026-05-13T10:05:00Z',
     prompt,
     task: { prompt, attachments: {}, labels: {} },
-    workspace: { snapshotProvider: 'agentfs', mountPath: workspacePath },
+    workspace: { snapshotProvider: 'agentharborfs', mountPath: workspacePath },
     vcs: { repo_url: 'https://github.com/acme/project', branch: 'rest-m12' },
     runtime: { type: 'local' },
     agent: { type: 'claude-code', version: 'latest' },
@@ -184,7 +184,7 @@ test.describe('Complete REST M12 Session Time Travel', () => {
         status: 'completed',
         started_at: '2026-05-13T10:00:00Z',
         ended_at: '2026-05-13T10:05:00Z',
-        workspace: { snapshotProvider: 'agentfs', mountPath: parentWorkspace },
+        workspace: { snapshotProvider: 'agentharborfs', mountPath: parentWorkspace },
       },
     ];
 
@@ -252,10 +252,10 @@ test.describe('Complete REST M12 Session Time Travel', () => {
           snapshot: parsed.baseSnapshot,
           branchId: parsed.branchId,
         },
-        agentfsBranchId: parsed.branchId,
+        agentharborfsBranchId: parsed.branchId,
         baseSnapshot: parsed.baseSnapshot,
         headSnapshot: parsed.headSnapshot,
-        workspace: { snapshotProvider: 'agentfs', mountPath: parsed.workspaceMount },
+        workspace: { snapshotProvider: 'agentharborfs', mountPath: parsed.workspaceMount },
       });
       await route.fulfill({
         status: response.status,

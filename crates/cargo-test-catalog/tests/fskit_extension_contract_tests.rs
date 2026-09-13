@@ -16,9 +16,9 @@ fn fskit_extension_capacity_backstore_honors_explicit_backing_dir() {
     let root = workspace_root();
     let log = log_path(&root, "fskit-extension-backstore-backing-dir");
     let volume_path = root
-        .join("adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFsVolume.swift");
+        .join("adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFsVolume.swift");
     let header_path =
-        root.join("adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitFFI.h");
+        root.join("adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitFFI.h");
 
     let volume = fs::read_to_string(&volume_path).unwrap_or_else(|err| {
         panic_with_log(

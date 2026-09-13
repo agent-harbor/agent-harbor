@@ -48,7 +48,7 @@
 | **ah-vm-provision**             | 159 tests (106 inline + 53 integration), 6.7K LOC                       | `crates/ah-vm-provision/`                                     |
 | **LLM API Proxy**               | 148 tests across 11 test files                                          | `crates/llm-api-proxy/`                                       |
 | **ah-recorder**                 | 139 tests (124 inline + 15 integration), 10.8K LOC                      | `crates/ah-recorder/`                                         |
-| **AgentFS Core**                | 130 inline tests, 15.7K LOC, stress tests present                       | `crates/agentfs-core/`                                        |
+| **AgentHarborFS Core**          | 130 inline tests, 15.7K LOC, stress tests present                       | `crates/agentharborfs-core/`                                  |
 | **ACP Bridge**                  | 108 tests (78 inline + 30 integration), deeply integrated across crates | `crates/ah-acp-bridge/`                                       |
 | **ah-cli**                      | 41 test files, 493+ inline tests                                        | `crates/ah-cli/`                                              |
 | **ah-local-db**                 | 90 tests (78 inline + 12 integration), 7.9K LOC                         | `crates/ah-local-db/`                                         |
@@ -129,7 +129,7 @@
 ### Coverage Gaps to Address
 
 1. Add mocked unit tests for DeepSeek/Kimi/ChatZAI adapters to promote them to Beta
-2. Add integration test directory for `agentfs-core` (currently 130 inline tests, no `tests/` dir)
+2. Add integration test directory for `agentharborfs-core` (currently 130 inline tests, no `tests/` dir)
 3. Expand Electron GUI e2e tests (currently only 5 Playwright spec files)
 4. Add coverage reporting to CI to track maturity over time
 5. Consolidate ACP test coverage across bridge, agents, and rest-server crates
@@ -139,9 +139,9 @@
 ### High-Risk Areas
 
 - **Sandbox/isolation crates**: Critical for security; sandbox-core (58 tests) and sandbox-proto (111 tests) are solid but per-module crates (cgroups, seccomp, net, devices, fs) need deeper investment
-- **AgentFS**: Core infrastructure with 130 inline tests; add integration test directory and ensure stress tests pass consistently
+- **AgentHarborFS**: Core infrastructure with 130 inline tests; add integration test directory and ensure stress tests pass consistently
 - **Credentials handling**: Security-sensitive, verify coverage thoroughly
-- **agentfs-fuse-host**: Only 9 tests for 5.4K LOC - critical FUSE layer needs more coverage
+- **agentharborfs-fuse-host**: Only 9 tests for 5.4K LOC - critical FUSE layer needs more coverage
 
 ---
 
@@ -164,7 +164,7 @@ The following areas warrant deeper investigation:
 - `ah-ssh-bridge` - SSH bridging (19 tests for 902 LOC)
 - `ah-command-trace-shim` - command tracing shim (7 tests, no integration dir)
 - `cloud-providers` - cloud provider abstractions (7 tests, 515 LOC)
-- `agentfs-fuse-host` - FUSE host layer (9 tests for 5.4K LOC - high risk)
+- `agentharborfs-fuse-host` - FUSE host layer (9 tests for 5.4K LOC - high risk)
 - `ah-rest-client` - REST client (19 tests for 868 LOC)
 
 ### Recommended Follow-up
@@ -172,4 +172,4 @@ The following areas warrant deeper investigation:
 1. Run `cargo test --workspace -- --list` to get exact test counts per crate
 2. Integrate code coverage tools (tarpaulin, llvm-cov) into CI
 3. Create a script to auto-generate this report from coverage data
-4. Prioritize `agentfs-fuse-host` test investment given low test density on critical path
+4. Prioritize `agentharborfs-fuse-host` test investment given low test density on critical path

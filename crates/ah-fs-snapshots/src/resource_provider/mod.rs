@@ -5,7 +5,7 @@
 //! Task-Resource-Management M2 (§5) and R3 self-describing discovery (§2).
 //!
 //! Each provider adapts one class of resource on one substrate (ZFS/Btrfs
-//! snapshots+clones, AgentFS-FSKit attachments+mounts, AgentFS-FUSE mounts,
+//! snapshots+clones, AgentHarborFS-FSKit attachments+mounts, AgentHarborFS-FUSE mounts,
 //! devcontainers). The shared reconciler/reaper (M3) and the CLI drive them
 //! through the small [`ResourceProvider`] trait defined here. This module is
 //! only the contract plus the four local implementations and their discovery;
@@ -30,9 +30,9 @@
 //!
 //! | Provider          | Owning-branch id (R3.1)                                   | `ah-owner` marker (R3.2)                          | Inventory source                                        |
 //! | ----------------- | -------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------- |
-//! | AgentFS-FSKit     | backing path component `agentfs-fskit-<branch>`          | backing path under the AH cache dir               | `hdiutil info -plist` + `mount(8)` + livefsd registry   |
+//! | AgentHarborFS-FSKit     | backing path component `agentharborfs-fskit-<branch>`          | backing path under the AH cache dir               | `hdiutil info -plist` + `mount(8)` + livefsd registry   |
 //! | ZFS / Btrfs       | dataset name `…-ah_branch_<branch>` / `@ah_snapshot_<branch>` | `ah:owner=<deployment>` user property         | `zfs list -H -p -o name,ah:branch,ah:owner,creation`    |
-//! | AgentFS-FUSE      | mount path component `agentfs-fuse-<branch>`            | mount path under the AH cache dir                 | mount table (`mount(8)` / `/proc/mounts`)               |
+//! | AgentHarborFS-FUSE      | mount path component `agentharborfs-fuse-<branch>`            | mount path under the AH cache dir                 | mount table (`mount(8)` / `/proc/mounts`)               |
 //! | devcontainer      | container label `ah-branch=<branch>`                    | container label `ah-owner=<deployment>`           | `docker ps --filter label=ah-owner=<deployment>`        |
 //!
 //! Teardown is always **children before parents** (a clone before the snapshot
@@ -45,13 +45,13 @@ use std::time::SystemTime;
 
 use ah_fs_snapshots_traits::{Error, Result};
 
-pub mod agentfs_branch;
+pub mod agentharborfs_branch;
 pub mod devcontainer;
 pub mod fskit;
 pub mod fuse;
 pub mod zfs_identity;
 
-pub use agentfs_branch::{AgentFsBranchProvider, BranchControl, BranchListEntry};
+pub use agentharborfs_branch::{AgentHarborFsBranchProvider, BranchControl, BranchListEntry};
 pub use devcontainer::DevcontainerResourceProvider;
 pub use fskit::FskitResourceProvider;
 pub use fuse::FuseResourceProvider;
@@ -68,20 +68,20 @@ pub const AH_BRANCH_KEY: &str = "ah-branch";
 /// resource maps cleanly onto its intent row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceProviderKind {
-    /// AgentFS on macOS FSKit (disk-image attachments, livefsd registrations).
-    AgentfsFskit,
+    /// AgentHarborFS on macOS FSKit (disk-image attachments, livefsd registrations).
+    AgentHarborFsFskit,
     /// ZFS snapshots and clones.
     Zfs,
     /// Btrfs snapshots and subvolumes.
     Btrfs,
-    /// AgentFS over FUSE.
-    AgentfsFuse,
-    /// A logical AgentFS branch (`<mount>/branches/<id>`) discovered over the
+    /// AgentHarborFS over FUSE.
+    AgentHarborFsFuse,
+    /// A logical AgentHarborFS branch (`<mount>/branches/<id>`) discovered over the
     /// control transport (Task-Resource-Management M16). Distinct from
-    /// [`AgentfsFskit`](Self::AgentfsFskit)/[`AgentfsFuse`](Self::AgentfsFuse):
+    /// [`AgentHarborFsFskit`](Self::AgentHarborFsFskit)/[`AgentHarborFsFuse`](Self::AgentHarborFsFuse):
     /// those inventory *substrate* mounts from host paths; this inventories
-    /// *logical* branches from the AgentFS control protocol.
-    AgentfsBranch,
+    /// *logical* branches from the AgentHarborFS control protocol.
+    AgentHarborFsBranch,
     /// A devcontainer runtime (Docker/OCI).
     Devcontainer,
 }
@@ -90,11 +90,11 @@ impl ResourceProviderKind {
     /// Stable tag, aligned with the M1 ledger's provider tags.
     pub fn as_tag(self) -> &'static str {
         match self {
-            Self::AgentfsFskit => "agentfs-fskit",
+            Self::AgentHarborFsFskit => "agentharborfs-fskit",
             Self::Zfs => "zfs",
             Self::Btrfs => "btrfs",
-            Self::AgentfsFuse => "agentfs-fuse",
-            Self::AgentfsBranch => "agentfs-branch",
+            Self::AgentHarborFsFuse => "agentharborfs-fuse",
+            Self::AgentHarborFsBranch => "agentharborfs-branch",
             Self::Devcontainer => "devcontainer",
         }
     }
@@ -392,7 +392,7 @@ pub trait ResourceProvider: Send + Sync {
     /// For a substrate resource (an FSKit/FUSE mount, a ZFS clone), presence is
     /// **not** owner liveness: the mount can outlive the crashed session that
     /// owns it, and the salvage window must still expire so the reaper reclaims
-    /// it. But a *logical* AgentFS branch has no separate owning session — the
+    /// it. But a *logical* AgentHarborFS branch has no separate owning session — the
     /// branch *is* its own ownership root, so its appearance in the
     /// control-transport branch inventory is exactly the heartbeat that proves
     /// the owner lives. When this returns `true`, the reconciler refreshes the
@@ -504,8 +504,8 @@ pub fn validate_embeddable_branch_id(branch_id: &str) -> Result<()> {
 /// re-establishment pass (M3/M4 wiring). The set is deployment-configurable so
 /// a daemon never shells out to a substrate that is not in use:
 ///
-/// - **AgentFS-FSKit** — macOS only (the FSKit control plane).
-/// - **AgentFS-FUSE** — all Unix hosts (mount-table inventory is cheap and
+/// - **AgentHarborFS-FSKit** — macOS only (the FSKit control plane).
+/// - **AgentHarborFS-FUSE** — all Unix hosts (mount-table inventory is cheap and
 ///   non-destructive on a host with no AH FUSE mounts).
 /// - **ZFS** — always for property-tagged recovery. A configured
 ///   `AH_ZFS_BASE_DATASET` narrows planning and inventory but does not enable
@@ -521,10 +521,10 @@ pub fn local_resource_providers() -> Vec<Box<dyn ResourceProvider>> {
 }
 
 /// Like [`local_resource_providers`], but additionally registers an
-/// [`AgentFsBranchProvider`] when a control-transport [`BranchControl`] is
+/// [`AgentHarborFsBranchProvider`] when a control-transport [`BranchControl`] is
 /// injected (Task-Resource-Management M16).
 ///
-/// The logical-branch provider needs the AgentFS control-transport client to
+/// The logical-branch provider needs the AgentHarborFS control-transport client to
 /// list/delete branches. `ah-fs-snapshots` cannot depend on the crate that owns
 /// that client (`ah-cli`) without a dependency cycle, so ownership is inverted:
 /// the caller that *does* own the transport (the CLI / daemon that constructs
@@ -556,7 +556,7 @@ pub fn local_resource_providers_with_branch_control(
     }
 
     if let Some(control) = branch_control {
-        providers.push(Box::new(AgentFsBranchProvider::new(control)));
+        providers.push(Box::new(AgentHarborFsBranchProvider::new(control)));
     }
 
     providers

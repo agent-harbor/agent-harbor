@@ -95,7 +95,7 @@ function workspaceFolderForPath(branchPath: string): vscode.WorkspaceFolder | un
 }
 
 function branchFsFolderUri(branchId: string): vscode.Uri {
-  return vscode.Uri.parse(`agentfs://branches/${encodeURIComponent(branchId)}/`);
+  return vscode.Uri.parse(`agentharborfs://branches/${encodeURIComponent(branchId)}/`);
 }
 
 function urisEqual(left: vscode.Uri, right: vscode.Uri): boolean {
@@ -107,7 +107,8 @@ function workspaceFolderForUri(uri: vscode.Uri): vscode.WorkspaceFolder | undefi
 }
 
 function firstProtocolFolderIndex(): number | undefined {
-  return vscode.workspace.workspaceFolders?.find(folder => folder.uri.scheme === 'agentfs')?.index;
+  return vscode.workspace.workspaceFolders?.find(folder => folder.uri.scheme === 'agentharborfs')
+    ?.index;
 }
 
 function protocolFileUri(
@@ -122,7 +123,7 @@ function protocolFileUri(
 }
 
 function protocolBranchIdForFolder(folder: vscode.WorkspaceFolder): string | undefined {
-  if (folder.uri.scheme !== 'agentfs' || folder.uri.authority !== 'branches') {
+  if (folder.uri.scheme !== 'agentharborfs' || folder.uri.authority !== 'branches') {
     return undefined;
   }
   const [branchId] = folder.uri.path.split('/').filter(Boolean);
@@ -226,7 +227,7 @@ export class WorkspaceFoldersVM implements vscode.Disposable {
   ): Promise<WorkspaceFolderFocusResult> {
     const branchId = request.branchId?.trim();
     if (!branchId) {
-      throw new Error('Task AgentFS branch id is not available');
+      throw new Error('Task AgentHarborFS branch id is not available');
     }
     const branchPath = request.branchPath.trim();
     if (!branchPath) {

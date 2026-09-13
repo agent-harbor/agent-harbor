@@ -1275,25 +1275,25 @@ fn workspace_terms_suggestions_prioritize_case_sensitive_prefix_matches() {
     // With case-insensitive matching enabled, candidates that match the user's typed casing
     // should sort before those that only match case-insensitively.
     let mut vm = common::build_view_model_with_terms(vec![
-        "AgentFS".to_string(),
-        "agentfs".to_string(),
+        "AgentHarborFS".to_string(),
+        "agentharborfs".to_string(),
         "AgentFile".to_string(),
     ]);
     vm.focus_element = DashboardFocusState::DraftTask(0);
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
 
-    // Typing uppercase 'A' should prioritize "AgentFS".
+    // Typing uppercase 'A' should prioritize "AgentHarborFS".
     vm.handle_char_input('A');
     let menu = vm.autocomplete.menu_state().expect("terms menu should open");
     assert_eq!(
-        menu.results[0].item.label, "AgentFS",
+        menu.results[0].item.label, "AgentHarborFS",
         "uppercase prefix should prioritize candidates that start with uppercase"
     );
 
     // Reset and type lowercase 'a' should prioritize lowercase candidates.
     let mut vm = common::build_view_model_with_terms(vec![
-        "AgentFS".to_string(),
-        "agentfs".to_string(),
+        "AgentHarborFS".to_string(),
+        "agentharborfs".to_string(),
         "AgentFile".to_string(),
     ]);
     vm.focus_element = DashboardFocusState::DraftTask(0);
@@ -1301,14 +1301,14 @@ fn workspace_terms_suggestions_prioritize_case_sensitive_prefix_matches() {
     vm.handle_char_input('a');
     let menu = vm.autocomplete.menu_state().expect("terms menu should open");
     assert_eq!(
-        menu.results[0].item.label, "agentfs",
+        menu.results[0].item.label, "agentharborfs",
         "lowercase prefix should prioritize candidates that start with lowercase"
     );
 }
 
 #[tokio::test]
 async fn workspace_terms_tab_accept_replaces_entire_token_including_case() {
-    let mut vm = common::build_view_model_with_terms(vec!["AgentFS".to_string()]);
+    let mut vm = common::build_view_model_with_terms(vec!["AgentHarborFS".to_string()]);
     vm.focus_element = DashboardFocusState::DraftTask(0);
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
 
@@ -1331,7 +1331,7 @@ async fn workspace_terms_tab_accept_replaces_entire_token_including_case() {
     let card = vm.draft_cards.first().expect("draft card should exist");
     let text = card.description.lines().join("\n");
     assert_eq!(
-        text, "AgentFS",
+        text, "AgentHarborFS",
         "accepting the suggestion should replace the full token (including case)"
     );
 }

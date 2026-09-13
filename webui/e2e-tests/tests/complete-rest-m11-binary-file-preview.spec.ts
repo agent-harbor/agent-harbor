@@ -148,7 +148,7 @@ function sessionBody(
     endedAt: '2026-05-13T10:05:00Z',
     prompt,
     task: { prompt, attachments: {}, labels: {} },
-    workspace: { snapshotProvider: 'agentfs', mountPath: workspacePath },
+    workspace: { snapshotProvider: 'agentharborfs', mountPath: workspacePath },
     vcs: { repo_url: 'https://github.com/acme/project', branch: 'rest-m11' },
     runtime: { type: 'local' },
     agent: { type: 'claude-code', version: 'latest' },
@@ -181,7 +181,7 @@ test.describe('Complete REST M11 Session File Browsing', () => {
         prompt,
         startedAt: '2026-05-13T10:00:00Z',
         endedAt: '2026-05-13T10:05:00Z',
-        workspace: { snapshotProvider: 'agentfs', mountPath: snapshotState.workspace },
+        workspace: { snapshotProvider: 'agentharborfs', mountPath: snapshotState.workspace },
       },
     ];
     await context.setSessionsState(sessions);

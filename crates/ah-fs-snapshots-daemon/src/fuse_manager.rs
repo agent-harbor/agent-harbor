@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use agentfs_core::FsConfig;
-use agentfs_core::config::BackstoreMode;
+use agentharborfs_core::FsConfig;
+use agentharborfs_core::config::BackstoreMode;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant, sleep, timeout};
@@ -23,12 +23,13 @@ use crate::supervisor_process::{
     terminate_and_reap,
 };
 #[cfg(test)]
-use crate::types::AgentfsMaterializationMode;
+use crate::types::AgentHarborFsMaterializationMode;
 use crate::types::{
-    AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
+    AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsFuseState,
+    AgentHarborFsFuseStatusData,
 };
 
-const DEFAULT_HOST_BIN: &str = "agentfs-fuse-host";
+const DEFAULT_HOST_BIN: &str = "agentharborfs-fuse-host";
 const DEFAULT_MOUNT_TIMEOUT_MS: u32 = 15_000;
 const UNMOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -40,8 +41,8 @@ const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 ///
 /// When `RamDisk` backstore is requested on Linux, the daemon provisions a tmpfs
 /// mount (which requires root privileges) and then hands the resulting directory
-/// to `agentfs-fuse-host` as a `HostFs` backstore. This mirrors the macOS pattern
-/// where `ApfsRamDisk` (in `agentfs-backstore-macos`) provisions an APFS ramdisk.
+/// to `agentharborfs-fuse-host` as a `HostFs` backstore. This mirrors the macOS pattern
+/// where `ApfsRamDisk` (in `agentharborfs-backstore-macos`) provisions an APFS ramdisk.
 ///
 /// Normal teardown is explicit and asynchronous. Drop only issues a lazy,
 /// non-waiting detach as a final safety net when the Tokio runtime itself is
@@ -152,14 +153,14 @@ impl Drop for TmpfsMount {
     }
 }
 
-/// Errors emitted by the AgentFS FUSE manager.
+/// Errors emitted by the AgentHarborFS FUSE manager.
 #[derive(Debug, thiserror::Error)]
 pub enum FuseError {
-    #[error("AgentFS FUSE host already mounted elsewhere ({0})")]
+    #[error("AgentHarborFS FUSE host already mounted elsewhere ({0})")]
     AlreadyMounted(String),
     #[error("failed to prepare runtime: {0}")]
     Runtime(String),
-    #[error("failed to spawn agentfs-fuse-host: {0}")]
+    #[error("failed to spawn agentharborfs-fuse-host: {0}")]
     Spawn(String),
     #[error("mount did not become ready within {0:?}")]
     ReadyTimeout(Duration),
@@ -175,7 +176,7 @@ impl FuseError {
     }
 }
 
-pub struct AgentfsFuseManager {
+pub struct AgentHarborFsFuseManager {
     state: Mutex<FuseState>,
     /// Log level string (e.g. "debug", "info") propagated to child processes via RUST_LOG.
     log_level: String,
@@ -185,7 +186,7 @@ struct FuseState {
     mount: Option<Arc<ManagedFuseMount>>,
 }
 
-impl AgentfsFuseManager {
+impl AgentHarborFsFuseManager {
     pub fn new() -> Self {
         Self::with_log_level("info".to_string())
     }
@@ -195,7 +196,7 @@ impl AgentfsFuseManager {
         debug!(
             operation = "fuse_manager_new",
             log_level = %log_level,
-            "Creating new AgentfsFuseManager"
+            "Creating new AgentHarborFsFuseManager"
         );
         let manager = Self {
             state: Mutex::new(FuseState { mount: None }),
@@ -203,15 +204,15 @@ impl AgentfsFuseManager {
         };
         debug!(
             operation = "fuse_manager_created",
-            "AgentfsFuseManager created successfully"
+            "AgentHarborFsFuseManager created successfully"
         );
         manager
     }
 
     pub async fn mount(
         &self,
-        mut request: AgentfsFuseMountRequest,
-    ) -> Result<AgentfsFuseStatusData, FuseError> {
+        mut request: AgentHarborFsFuseMountRequest,
+    ) -> Result<AgentHarborFsFuseStatusData, FuseError> {
         debug!(operation = "fuse_mount_start", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Starting FUSE mount operation");
 
         if request.mount_timeout_ms == 0 {
@@ -237,7 +238,7 @@ impl AgentfsFuseManager {
                 ));
             }
             if existing.matches(&request) {
-                debug!(operation = "fuse_mount_reuse_existing", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Mount request matches existing AgentFS FUSE mount, reusing");
+                debug!(operation = "fuse_mount_reuse_existing", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Mount request matches existing AgentHarborFS FUSE mount, reusing");
                 return Ok(existing.snapshot().await);
             }
 
@@ -256,7 +257,7 @@ impl AgentfsFuseManager {
         // provisioning tmpfs. Once that mount exists, the synchronously
         // created supervisor becomes its sole owner without another await.
         #[cfg(target_os = "linux")]
-        let tmpfs_path = if matches!(&request.backstore, AgentfsFuseBackstore::RamDisk(_)) {
+        let tmpfs_path = if matches!(&request.backstore, AgentHarborFsFuseBackstore::RamDisk(_)) {
             Some(runtime.root.join("tmpfs-backstore"))
         } else {
             None
@@ -278,9 +279,9 @@ impl AgentfsFuseManager {
 
         // On Linux, provision a tmpfs mount when a RamDisk backstore is
         // requested. The tmpfs directory becomes a HostFs root, so
-        // agentfs-core never encounters BackstoreMode::RamDisk.
+        // agentharborfs-core never encounters BackstoreMode::RamDisk.
         #[cfg(target_os = "linux")]
-        let tmpfs_mount = if let (Some(tmpfs_path), AgentfsFuseBackstore::RamDisk(opts)) =
+        let tmpfs_mount = if let (Some(tmpfs_path), AgentHarborFsFuseBackstore::RamDisk(opts)) =
             (tmpfs_path.as_deref(), &request.backstore)
         {
             let mount = TmpfsMount::create(tmpfs_path, opts.size_mb)?;
@@ -325,7 +326,7 @@ impl AgentfsFuseManager {
                 Ok(status)
             }
             Err(err) => {
-                warn!(error = %err, operation = "fuse_mount_startup_failed", mount_point = ?String::from_utf8_lossy(&request.mount_point), "AgentFS FUSE mount failed during start-up; shutting down");
+                warn!(error = %err, operation = "fuse_mount_startup_failed", mount_point = ?String::from_utf8_lossy(&request.mount_point), "AgentHarborFS FUSE mount failed during start-up; shutting down");
                 debug!(operation = "fuse_mount_cleanup_failed", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Cleaning up failed mount");
                 let cleanup_result = mount.shutdown().await;
                 let mut guard = self.state.lock().await;
@@ -359,38 +360,38 @@ impl AgentfsFuseManager {
         Ok(())
     }
 
-    pub async fn status(&self) -> AgentfsFuseStatusData {
+    pub async fn status(&self) -> AgentHarborFsFuseStatusData {
         let guard = self.state.lock().await;
         if let Some(mount) = guard.mount.as_ref() {
             mount.snapshot().await
         } else {
             let runtime_root = runtime_dir_from_env();
-            AgentfsFuseStatusData {
-                state: AgentfsFuseState::Unmounted.as_code(),
+            AgentHarborFsFuseStatusData {
+                state: AgentHarborFsFuseState::Unmounted.as_code(),
                 mount_point: Vec::new(),
                 pid: 0,
                 restart_count: 0,
                 log_path: runtime_root
-                    .join("agentfs-fuse-host.log")
+                    .join("agentharborfs-fuse-host.log")
                     .to_string_lossy()
                     .into_owned()
                     .into_bytes(),
                 runtime_dir: runtime_root.to_string_lossy().into_owned().into_bytes(),
                 last_error: Vec::new(),
-                backstore: AgentfsFuseBackstore::InMemory(Vec::new()),
+                backstore: AgentHarborFsFuseBackstore::InMemory(Vec::new()),
             }
         }
     }
 }
 
-impl Default for AgentfsFuseManager {
+impl Default for AgentHarborFsFuseManager {
     fn default() -> Self {
         Self::new()
     }
 }
 
 struct ManagedFuseMount {
-    spec: AgentfsFuseMountRequest,
+    spec: AgentHarborFsFuseMountRequest,
     runtime: Arc<FuseRuntimePaths>,
     mount_point: PathBuf,
     status: Arc<Mutex<FuseSupervisorSnapshot>>,
@@ -400,7 +401,7 @@ struct ManagedFuseMount {
 
 impl ManagedFuseMount {
     fn start(
-        spec: AgentfsFuseMountRequest,
+        spec: AgentHarborFsFuseMountRequest,
         runtime: Arc<FuseRuntimePaths>,
         fs_config: Arc<FsConfig>,
         log_level: String,
@@ -432,7 +433,7 @@ impl ManagedFuseMount {
         })
     }
 
-    fn matches(&self, other: &AgentfsFuseMountRequest) -> bool {
+    fn matches(&self, other: &AgentHarborFsFuseMountRequest) -> bool {
         &self.spec == other
     }
 
@@ -440,7 +441,7 @@ impl ManagedFuseMount {
         self.mount_point.to_string_lossy().to_string()
     }
 
-    async fn snapshot(&self) -> AgentfsFuseStatusData {
+    async fn snapshot(&self) -> AgentHarborFsFuseStatusData {
         let snapshot = self.status.lock().await.clone();
         snapshot.to_status(&self.spec, &self.runtime)
     }
@@ -448,15 +449,15 @@ impl ManagedFuseMount {
     async fn wait_until_ready(
         self: &Arc<Self>,
         timeout: Duration,
-    ) -> Result<AgentfsFuseStatusData, FuseError> {
+    ) -> Result<AgentHarborFsFuseStatusData, FuseError> {
         let start = Instant::now();
         loop {
             let snapshot = self.status.lock().await.clone();
             match snapshot.state {
-                AgentfsFuseState::Running => {
+                AgentHarborFsFuseState::Running => {
                     return Ok(snapshot.to_status(&self.spec, &self.runtime));
                 }
-                AgentfsFuseState::Failed => {
+                AgentHarborFsFuseState::Failed => {
                     return Err(FuseError::runtime(
                         String::from_utf8_lossy(&snapshot.last_error).to_string(),
                     ));
@@ -495,7 +496,7 @@ impl Drop for ManagedFuseMount {
 
 #[derive(Clone)]
 struct FuseSupervisorSnapshot {
-    state: AgentfsFuseState,
+    state: AgentHarborFsFuseState,
     pid: u64,
     restart_count: u32,
     last_error: Vec<u8>,
@@ -504,7 +505,7 @@ struct FuseSupervisorSnapshot {
 impl FuseSupervisorSnapshot {
     fn new() -> Self {
         Self {
-            state: AgentfsFuseState::Starting,
+            state: AgentHarborFsFuseState::Starting,
             pid: 0,
             restart_count: 0,
             last_error: Vec::new(),
@@ -513,10 +514,10 @@ impl FuseSupervisorSnapshot {
 
     fn to_status(
         &self,
-        spec: &AgentfsFuseMountRequest,
+        spec: &AgentHarborFsFuseMountRequest,
         runtime: &FuseRuntimePaths,
-    ) -> AgentfsFuseStatusData {
-        AgentfsFuseStatusData {
+    ) -> AgentHarborFsFuseStatusData {
+        AgentHarborFsFuseStatusData {
             state: self.state.as_code(),
             mount_point: spec.mount_point.clone(),
             pid: self.pid,
@@ -540,7 +541,7 @@ struct FuseRuntimePaths {
 }
 
 impl FuseRuntimePaths {
-    fn prepare(request: &AgentfsFuseMountRequest) -> Result<Self, FuseError> {
+    fn prepare(request: &AgentHarborFsFuseMountRequest) -> Result<Self, FuseError> {
         let root = runtime_dir_from_env();
         fs::create_dir_all(&root)?;
         #[cfg(unix)]
@@ -567,10 +568,10 @@ impl FuseRuntimePaths {
         let runtime = Self {
             root: root.clone(),
             config_path: root.join("fs-config.json"),
-            pid_path: root.join("agentfs-fuse-host.pid"),
+            pid_path: root.join("agentharborfs-fuse-host.pid"),
             status_path: root.join("status.json"),
             mountpoint_path: root.join("mountpoint"),
-            log_path: root.join("agentfs-fuse-host.log"),
+            log_path: root.join("agentharborfs-fuse-host.log"),
         };
 
         let mount_path = path_from_bytes(&request.mount_point)
@@ -586,7 +587,7 @@ impl FuseRuntimePaths {
         Ok(())
     }
 
-    fn persist_status(&self, status: &AgentfsFuseStatusData) {
+    fn persist_status(&self, status: &AgentHarborFsFuseStatusData) {
         #[allow(unused_mut)]
         let mut last_error = None;
         if !status.last_error.is_empty() {
@@ -594,7 +595,7 @@ impl FuseRuntimePaths {
         }
 
         let doc = serde_json::json!({
-            "state": fuse_state_label(AgentfsFuseState::from_code(status.state)),
+            "state": fuse_state_label(AgentHarborFsFuseState::from_code(status.state)),
             "mount_point": String::from_utf8_lossy(&status.mount_point),
             "pid": status.pid,
             "restart_count": status.restart_count,
@@ -644,13 +645,13 @@ impl FuseRuntimePaths {
 }
 
 fn runtime_dir_from_env() -> PathBuf {
-    std::env::var("AGENTFS_FUSE_RUNTIME_DIR")
+    std::env::var("AGENTHARBORFS_FUSE_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| ah_domain_types::get_default_fuse_runtime_dir())
 }
 
 fn host_bin_from_env() -> PathBuf {
-    std::env::var("AGENTFS_FUSE_HOST_BIN")
+    std::env::var("AGENTHARBORFS_FUSE_HOST_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_HOST_BIN))
 }
@@ -660,36 +661,36 @@ fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
     Ok(PathBuf::from(s))
 }
 
-fn fuse_state_label(state: AgentfsFuseState) -> &'static str {
+fn fuse_state_label(state: AgentHarborFsFuseState) -> &'static str {
     match state {
-        AgentfsFuseState::Starting => "starting",
-        AgentfsFuseState::Running => "running",
-        AgentfsFuseState::BackingOff => "backing_off",
-        AgentfsFuseState::Unmounted => "unmounted",
-        AgentfsFuseState::Failed => "failed",
-        AgentfsFuseState::Unknown => "unknown",
+        AgentHarborFsFuseState::Starting => "starting",
+        AgentHarborFsFuseState::Running => "running",
+        AgentHarborFsFuseState::BackingOff => "backing_off",
+        AgentHarborFsFuseState::Unmounted => "unmounted",
+        AgentHarborFsFuseState::Failed => "failed",
+        AgentHarborFsFuseState::Unknown => "unknown",
     }
 }
 
-fn describe_backstore(backstore: &AgentfsFuseBackstore) -> String {
+fn describe_backstore(backstore: &AgentHarborFsFuseBackstore) -> String {
     match backstore {
-        AgentfsFuseBackstore::InMemory(_) => "InMemory".to_string(),
-        AgentfsFuseBackstore::HostFs(opts) => format!(
+        AgentHarborFsFuseBackstore::InMemory(_) => "InMemory".to_string(),
+        AgentHarborFsFuseBackstore::HostFs(opts) => format!(
             "HostFs(root={}, prefer_native_snapshots={})",
             String::from_utf8_lossy(&opts.root),
             opts.prefer_native_snapshots
         ),
-        AgentfsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
+        AgentHarborFsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
     }
 }
 
-/// Build the `FsConfig` that will be serialized and passed to `agentfs-fuse-host`.
+/// Build the `FsConfig` that will be serialized and passed to `agentharborfs-fuse-host`.
 ///
 /// `tmpfs_root` is set on Linux when a `RamDisk` backstore was requested: the daemon
 /// provisions a tmpfs mount and translates the request into a `HostFs` backstore
-/// pointing at that mount, so `agentfs-core` never sees `BackstoreMode::RamDisk`.
+/// pointing at that mount, so `agentharborfs-core` never sees `BackstoreMode::RamDisk`.
 fn build_fs_config(
-    request: &AgentfsFuseMountRequest,
+    request: &AgentHarborFsFuseMountRequest,
     tmpfs_root: Option<&Path>,
 ) -> Result<FsConfig, FuseError> {
     let mut config = FsConfig::default();
@@ -705,13 +706,13 @@ fn build_fs_config(
     // `E0463: can't find crate` in parallel `cargo build`.  The
     // performance trade-off (one FUSE round-trip per `read(2)` instead
     // of being served from page cache) is bounded for build artifacts,
-    // and `AGENTFS_FUSE_DIRECT_IO=0` (or `direct_io: false` in a JSON
+    // and `AGENTHARBORFS_FUSE_DIRECT_IO=0` (or `direct_io: false` in a JSON
     // config) opts out for read-mostly workloads.
     config.cache.direct_io = true;
     // `enable_passthrough` follows the FsConfig default
     // (`default_enable_passthrough = true` since the per-inode
     // BackingId-sharing fix in commit `087411533` closed the
-    // cross-process EIO race).  Use `AGENTFS_FUSE_PASSTHROUGH=0` on
+    // cross-process EIO race).  Use `AGENTHARBORFS_FUSE_PASSTHROUGH=0` on
     // the adapter's environment as a kill switch for ad-hoc opt-outs.
     config.backstore = backstore_from_request(&request.backstore, tmpfs_root)?;
     // Set default ownership to the requesting user so files are accessible
@@ -723,12 +724,12 @@ fn build_fs_config(
 }
 
 fn backstore_from_request(
-    backstore: &AgentfsFuseBackstore,
+    backstore: &AgentHarborFsFuseBackstore,
     tmpfs_root: Option<&Path>,
 ) -> Result<BackstoreMode, FuseError> {
     match backstore {
-        AgentfsFuseBackstore::InMemory(_) => Ok(BackstoreMode::InMemory),
-        AgentfsFuseBackstore::HostFs(opts) => {
+        AgentHarborFsFuseBackstore::InMemory(_) => Ok(BackstoreMode::InMemory),
+        AgentHarborFsFuseBackstore::HostFs(opts) => {
             let root = path_from_bytes(&opts.root)
                 .map_err(|e| FuseError::runtime(format!("invalid HostFs root: {e}")))?;
             fs::create_dir_all(&root)?;
@@ -737,7 +738,7 @@ fn backstore_from_request(
                 prefer_native_snapshots: opts.prefer_native_snapshots,
             })
         }
-        AgentfsFuseBackstore::RamDisk(_opts) => {
+        AgentHarborFsFuseBackstore::RamDisk(_opts) => {
             // On Linux, the daemon provisions a tmpfs mount and translates RamDisk
             // into a HostFs backstore. On other platforms, the RamDisk mode is
             // passed through for platform-specific handling (e.g. macOS APFS ramdisk).
@@ -756,7 +757,7 @@ fn backstore_from_request(
 }
 
 struct FuseSupervisorContext {
-    request: AgentfsFuseMountRequest,
+    request: AgentHarborFsFuseMountRequest,
     runtime: Arc<FuseRuntimePaths>,
     fs_config: Arc<FsConfig>,
     status: Arc<Mutex<FuseSupervisorSnapshot>>,
@@ -780,7 +781,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
         mut tmpfs_mount,
     } = context;
     let host_bin = host_bin_from_env();
-    let control_path = mount_point.join(".agentfs").join("control");
+    let control_path = mount_point.join(".agentharborfs").join("control");
     let mut backoff = BACKOFF_MIN;
     let mut restart_count = 0u32;
     let mut terminal_error = None;
@@ -794,7 +795,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
             &status,
             &request,
             &runtime,
-            AgentfsFuseState::Starting,
+            AgentHarborFsFuseState::Starting,
             0,
             restart_count,
             None,
@@ -807,7 +808,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                 &status,
                 &request,
                 &runtime,
-                AgentfsFuseState::Failed,
+                AgentHarborFsFuseState::Failed,
                 0,
                 restart_count,
                 Some(error.clone()),
@@ -821,7 +822,9 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
             .persist_config(&fs_config)
             .unwrap_or_else(|e| warn!(error = %e, "failed to rewrite FsConfig before mount"));
 
-        match spawn_agentfs_host(&host_bin, &request, &mount_point, &runtime, &log_level).await {
+        match spawn_agentharborfs_host(&host_bin, &request, &mount_point, &runtime, &log_level)
+            .await
+        {
             Ok((mut child, mut process_group)) => {
                 let pid = u32::try_from(process_group.id()).unwrap_or_default();
                 runtime.persist_pid(pid);
@@ -848,7 +851,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                             &status,
                             &request,
                             &runtime,
-                            AgentfsFuseState::Running,
+                            AgentHarborFsFuseState::Running,
                             pid as u64,
                             restart_count,
                             None,
@@ -856,7 +859,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                         .await;
                     }
                     Err(err) => {
-                        warn!(error = %err, "AgentFS FUSE control plane did not become ready in time");
+                        warn!(error = %err, "AgentHarborFS FUSE control plane did not become ready in time");
                         let cleanup_status = FuseCleanupStatus {
                             status: &status,
                             request: &request,
@@ -881,7 +884,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                             &status,
                             &request,
                             &runtime,
-                            AgentfsFuseState::BackingOff,
+                            AgentHarborFsFuseState::BackingOff,
                             0,
                             restart_count,
                             Some(err.to_string()),
@@ -899,9 +902,9 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                 tokio::select! {
                     status_res = wait_fut => {
                         let exit_msg = match status_res {
-                            Ok(exit) => format!("agentfs-fuse-host exited: {exit}"),
+                            Ok(exit) => format!("agentharborfs-fuse-host exited: {exit}"),
                             Err(err) => {
-                                let error = format!("failed waiting on agentfs-fuse-host: {err}");
+                                let error = format!("failed waiting on agentharborfs-fuse-host: {err}");
                                 terminal_error = Some(error.clone());
                                 error
                             }
@@ -912,7 +915,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                             &status,
                             &request,
                             &runtime,
-                            AgentfsFuseState::BackingOff,
+                            AgentHarborFsFuseState::BackingOff,
                             0,
                             restart_count,
                             Some(exit_msg.clone()),
@@ -939,7 +942,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                             break;
                         }
 
-                        warn!(message = %exit_msg, "agentfs-fuse-host crashed; restarting with backoff");
+                        warn!(message = %exit_msg, "agentharborfs-fuse-host crashed; restarting with backoff");
                         if wait_backoff(backoff, &shutdown).await {
                             break;
                         }
@@ -972,7 +975,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                     &status,
                     &request,
                     &runtime,
-                    AgentfsFuseState::BackingOff,
+                    AgentHarborFsFuseState::BackingOff,
                     0,
                     restart_count,
                     Some(err.to_string()),
@@ -1013,9 +1016,9 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
     runtime.clear_pid();
     runtime.clear_mountpoint();
     let final_state = if terminal_error.is_some() {
-        AgentfsFuseState::Failed
+        AgentHarborFsFuseState::Failed
     } else {
-        AgentfsFuseState::Unmounted
+        AgentHarborFsFuseState::Unmounted
     };
     update_status(
         &status,
@@ -1032,7 +1035,7 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
 /// Status context shared by the retrying cleanup phases of one supervisor.
 struct FuseCleanupStatus<'a> {
     status: &'a Arc<Mutex<FuseSupervisorSnapshot>>,
-    request: &'a AgentfsFuseMountRequest,
+    request: &'a AgentHarborFsFuseMountRequest,
     runtime: &'a Arc<FuseRuntimePaths>,
     restart_count: u32,
 }
@@ -1043,7 +1046,7 @@ impl FuseCleanupStatus<'_> {
             self.status,
             self.request,
             self.runtime,
-            AgentfsFuseState::Failed,
+            AgentHarborFsFuseState::Failed,
             pid,
             self.restart_count,
             Some(message),
@@ -1066,7 +1069,8 @@ async fn terminate_transport_until_reaped(
         match terminate_and_reap(child, process_group, TRANSPORT_TERMINATION_POLICY).await {
             Ok(()) => return,
             Err(error) => {
-                let message = format!("failed to terminate agentfs-fuse-host {context}: {error}");
+                let message =
+                    format!("failed to terminate agentharborfs-fuse-host {context}: {error}");
                 warn!(
                     error = %error,
                     process_group = process_group.id(),
@@ -1088,7 +1092,7 @@ async fn unmount_until_gone(mount_point: &Path, cleanup_status: &FuseCleanupStat
         match try_unmount(mount_point).await {
             Ok(()) => return,
             Err(error) => {
-                let message = format!("failed to unmount AgentFS FUSE mount: {error}");
+                let message = format!("failed to unmount AgentHarborFS FUSE mount: {error}");
                 warn!(error = %error, path = %mount_point.display(), "FUSE unmount remains unresolved; retrying");
                 cleanup_status.report_failure(0, message).await;
                 sleep(CLEANUP_RETRY_DELAY).await;
@@ -1099,9 +1103,9 @@ async fn unmount_until_gone(mount_point: &Path, cleanup_status: &FuseCleanupStat
 
 async fn update_status(
     shared: &Arc<Mutex<FuseSupervisorSnapshot>>,
-    req: &AgentfsFuseMountRequest,
+    req: &AgentHarborFsFuseMountRequest,
     runtime: &Arc<FuseRuntimePaths>,
-    state: AgentfsFuseState,
+    state: AgentHarborFsFuseState,
     pid: u64,
     restart_count: u32,
     last_error: Option<String>,
@@ -1116,9 +1120,9 @@ async fn update_status(
     runtime.persist_status(&snapshot.to_status(req, runtime));
 }
 
-async fn spawn_agentfs_host(
+async fn spawn_agentharborfs_host(
     binary: &Path,
-    request: &AgentfsFuseMountRequest,
+    request: &AgentHarborFsFuseMountRequest,
     mount_point: &Path,
     runtime: &FuseRuntimePaths,
     log_level: &str,
@@ -1126,7 +1130,7 @@ async fn spawn_agentfs_host(
     let mut cmd = Command::new(binary);
     configure_owned_process(&mut cmd);
     // Propagate the daemon's log level so the FUSE host emits debug-level tracing
-    // entries into its log file (agentfs-fuse-host.log in the runtime directory).
+    // entries into its log file (agentharborfs-fuse-host.log in the runtime directory).
     cmd.env("RUST_LOG", log_level);
     cmd.arg("--config").arg(&runtime.config_path);
     if request.allow_other {
@@ -1342,13 +1346,13 @@ async fn spawn_agentfs_host(
         gid = request.gid,
         allow_other = request.allow_other,
         auto_unmount = request.auto_unmount,
-        "spawning agentfs-fuse-host"
+        "spawning agentharborfs-fuse-host"
     );
 
     let child = cmd.spawn().map_err(|err| FuseError::Spawn(err.to_string()))?;
     let process_group = ProcessGroupGuard::for_child(&child).map_err(|error| {
         FuseError::runtime(format!(
-            "failed to retain agentfs-fuse-host process-group ownership: {error}"
+            "failed to retain agentharborfs-fuse-host process-group ownership: {error}"
         ))
     })?;
     Ok((child, process_group))
@@ -1458,7 +1462,7 @@ async fn wait_for_control(
         if std::fs::OpenOptions::new().read(true).open(control_path).is_ok() {
             #[cfg(target_os = "linux")]
             {
-                // A stale regular file can exist at `.agentfs/control` when the previous mount
+                // A stale regular file can exist at `.agentharborfs/control` when the previous mount
                 // disappeared unexpectedly. For non-root, non-allow_root mounts, require an
                 // actual mount point to avoid false readiness.
                 if uid == 0 || allow_root {
@@ -1476,7 +1480,7 @@ async fn wait_for_control(
         }
 
         // When the filesystem is mounted by a non-root UID without `allow_root`, the privileged
-        // supervisor may be unable to probe `.agentfs/control` directly (FUSE can deny requests
+        // supervisor may be unable to probe `.agentharborfs/control` directly (FUSE can deny requests
         // from root unless explicitly allowed). In that configuration, fall back to verifying
         // that the mount point itself is mounted.
         if uid != 0 && !allow_root {
@@ -1707,13 +1711,13 @@ mod tests {
     }
 
     fn make_stub_host_script(dir: &Path) -> PathBuf {
-        let script_path = dir.join("stub-agentfs-fuse-host.sh");
+        let script_path = dir.join("stub-agentharborfs-fuse-host.sh");
         let content = r#"#!/usr/bin/env bash
 set -euo pipefail
 mountpoint="${@: -1}"
-mkdir -p "$mountpoint/.agentfs"
-touch "$mountpoint/.agentfs/control"
-trap 'rm -f "$mountpoint/.agentfs/control"; exit 0' SIGTERM SIGINT
+mkdir -p "$mountpoint/.agentharborfs"
+touch "$mountpoint/.agentharborfs/control"
+trap 'rm -f "$mountpoint/.agentharborfs/control"; exit 0' SIGTERM SIGINT
 while true; do sleep 1; done
 "#;
         fs::write(&script_path, content).unwrap();
@@ -1727,8 +1731,8 @@ while true; do sleep 1; done
         script_path
     }
 
-    fn sample_request(mount_point: &Path) -> AgentfsFuseMountRequest {
-        AgentfsFuseMountRequest {
+    fn sample_request(mount_point: &Path) -> AgentHarborFsFuseMountRequest {
+        AgentHarborFsFuseMountRequest {
             mount_point: mount_point.to_string_lossy().into_owned().into_bytes(),
             uid: 0,
             gid: 0,
@@ -1737,8 +1741,8 @@ while true; do sleep 1; done
             auto_unmount: false,
             writeback_cache: false,
             mount_timeout_ms: 10_000,
-            backstore: AgentfsFuseBackstore::InMemory(Vec::new()),
-            materialization_mode: AgentfsMaterializationMode::default(),
+            backstore: AgentHarborFsFuseBackstore::InMemory(Vec::new()),
+            materialization_mode: AgentHarborFsMaterializationMode::default(),
         }
     }
 
@@ -1750,23 +1754,23 @@ while true; do sleep 1; done
         let mount_dir = tempdir().unwrap();
         let host_stub_dir = tempdir().unwrap();
         let stub_bin = make_stub_host_script(host_stub_dir.path());
-        std::env::set_var("AGENTFS_FUSE_RUNTIME_DIR", runtime_dir.path());
-        std::env::set_var("AGENTFS_FUSE_HOST_BIN", &stub_bin);
+        std::env::set_var("AGENTHARBORFS_FUSE_RUNTIME_DIR", runtime_dir.path());
+        std::env::set_var("AGENTHARBORFS_FUSE_HOST_BIN", &stub_bin);
 
-        let manager = AgentfsFuseManager::new();
+        let manager = AgentHarborFsFuseManager::new();
         let req = sample_request(mount_dir.path());
         let status = manager.mount(req.clone()).await.expect("mount works");
         assert_eq!(
-            AgentfsFuseState::from_code(status.state),
-            AgentfsFuseState::Running
+            AgentHarborFsFuseState::from_code(status.state),
+            AgentHarborFsFuseState::Running
         );
         assert!(status.pid > 0);
 
         manager.unmount().await.expect("unmounted");
         let status = manager.status().await;
         assert_eq!(
-            AgentfsFuseState::from_code(status.state),
-            AgentfsFuseState::Unmounted
+            AgentHarborFsFuseState::from_code(status.state),
+            AgentHarborFsFuseState::Unmounted
         );
     }
 
@@ -1875,9 +1879,9 @@ while true; do sleep 1; done
         fs::write(&regular_file, b"blocks create_dir_all")
             .expect("create regular-file mount ancestor");
         let mount_point = regular_file.join("mount");
-        let _runtime = ScopedEnv::set("AGENTFS_FUSE_RUNTIME_DIR", runtime_dir.path());
+        let _runtime = ScopedEnv::set("AGENTHARBORFS_FUSE_RUNTIME_DIR", runtime_dir.path());
 
-        let manager = AgentfsFuseManager::new();
+        let manager = AgentHarborFsFuseManager::new();
         let mount_result = manager.mount(sample_request(&mount_point)).await;
         let status = manager.status().await;
         let followup_unmount = manager.unmount().await;
@@ -1895,8 +1899,8 @@ while true; do sleep 1; done
             "unexpected mount error: {mount_error}; {failure_context}"
         );
         assert_eq!(
-            AgentfsFuseState::from_code(status.state),
-            AgentfsFuseState::Unmounted,
+            AgentHarborFsFuseState::from_code(status.state),
+            AgentHarborFsFuseState::Unmounted,
             "manager retained an operationally failed but fully cleaned supervisor; {failure_context}"
         );
         assert!(
@@ -1917,22 +1921,22 @@ while true; do sleep 1; done
     async fn default_runtime_dir_linux_uses_xdg_runtime_dir() {
         let _guard = TEST_GUARD.lock().await;
         let runtime_base = tempdir().unwrap();
-        let old_runtime = std::env::var_os("AGENTFS_FUSE_RUNTIME_DIR");
+        let old_runtime = std::env::var_os("AGENTHARBORFS_FUSE_RUNTIME_DIR");
         let old_xdg = std::env::var_os("XDG_RUNTIME_DIR");
         let old_dev_mode = std::env::var_os("AH_DEV_MODE");
 
-        std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR");
+        std::env::remove_var("AGENTHARBORFS_FUSE_RUNTIME_DIR");
         std::env::set_var("XDG_RUNTIME_DIR", runtime_base.path());
         std::env::set_var("AH_DEV_MODE", "0");
 
         assert_eq!(
             runtime_dir_from_env(),
-            runtime_base.path().join("agentfsd").join("fuse-runtime")
+            runtime_base.path().join("agentharborfsd").join("fuse-runtime")
         );
 
         match old_runtime {
-            Some(value) => std::env::set_var("AGENTFS_FUSE_RUNTIME_DIR", value),
-            None => std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR"),
+            Some(value) => std::env::set_var("AGENTHARBORFS_FUSE_RUNTIME_DIR", value),
+            None => std::env::remove_var("AGENTHARBORFS_FUSE_RUNTIME_DIR"),
         }
         match old_xdg {
             Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
@@ -1948,10 +1952,10 @@ while true; do sleep 1; done
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn default_runtime_dir_macos_prod_uses_system_path() {
         let _guard = TEST_GUARD.lock().await;
-        let old_runtime = std::env::var_os("AGENTFS_FUSE_RUNTIME_DIR");
+        let old_runtime = std::env::var_os("AGENTHARBORFS_FUSE_RUNTIME_DIR");
         let old_dev_mode = std::env::var_os("AH_DEV_MODE");
 
-        std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR");
+        std::env::remove_var("AGENTHARBORFS_FUSE_RUNTIME_DIR");
         std::env::set_var("AH_DEV_MODE", "0");
 
         // macOS prod mode = system-wide LaunchDaemon path, which by
@@ -1962,8 +1966,8 @@ while true; do sleep 1; done
         );
 
         match old_runtime {
-            Some(value) => std::env::set_var("AGENTFS_FUSE_RUNTIME_DIR", value),
-            None => std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR"),
+            Some(value) => std::env::set_var("AGENTHARBORFS_FUSE_RUNTIME_DIR", value),
+            None => std::env::remove_var("AGENTHARBORFS_FUSE_RUNTIME_DIR"),
         }
         match old_dev_mode {
             Some(value) => std::env::set_var("AH_DEV_MODE", value),
@@ -1975,10 +1979,10 @@ while true; do sleep 1; done
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn default_runtime_dir_macos_dev_uses_user_cache() {
         let _guard = TEST_GUARD.lock().await;
-        let old_runtime = std::env::var_os("AGENTFS_FUSE_RUNTIME_DIR");
+        let old_runtime = std::env::var_os("AGENTHARBORFS_FUSE_RUNTIME_DIR");
         let old_dev_mode = std::env::var_os("AH_DEV_MODE");
 
-        std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR");
+        std::env::remove_var("AGENTHARBORFS_FUSE_RUNTIME_DIR");
         std::env::set_var("AH_DEV_MODE", "1");
 
         let result = runtime_dir_from_env();
@@ -1996,8 +2000,8 @@ while true; do sleep 1; done
         );
 
         match old_runtime {
-            Some(value) => std::env::set_var("AGENTFS_FUSE_RUNTIME_DIR", value),
-            None => std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR"),
+            Some(value) => std::env::set_var("AGENTHARBORFS_FUSE_RUNTIME_DIR", value),
+            None => std::env::remove_var("AGENTHARBORFS_FUSE_RUNTIME_DIR"),
         }
         match old_dev_mode {
             Some(value) => std::env::set_var("AH_DEV_MODE", value),

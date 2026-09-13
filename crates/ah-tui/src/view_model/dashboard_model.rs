@@ -1539,7 +1539,8 @@ impl ViewModel {
                         if !value.is_empty() {
                             task_card.info.fs_snapshot_mode = Some(value.to_string());
                         }
-                    } else if let Some(provider) = &self.settings.agent_fs_snapshots_provider {
+                    } else if let Some(provider) = &self.settings.agent_harbor_fs_snapshots_provider
+                    {
                         let value = provider.trim();
                         if !value.is_empty() {
                             task_card.info.fs_snapshot_mode = Some(value.to_string());
@@ -7459,7 +7460,7 @@ fn create_task_card_from_execution(
     if let Some(mode) = &settings.agent_working_copy_mode {
         info.working_copy_mode = Some(mode.clone());
     }
-    if let Some(fs) = &settings.agent_fs_snapshots_provider {
+    if let Some(fs) = &settings.agent_harbor_fs_snapshots_provider {
         info.fs_snapshot_mode = Some(fs.clone());
     }
 

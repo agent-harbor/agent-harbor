@@ -19,7 +19,7 @@
   with a resumable uploader, the version-controlled workspace-delta transfer
   (=ah-workspace-delta= + =/api/v1/delta/apply=), and fresh-executor clean-clone
   materialization, plus the content-addressed snapshot store (BLAKE3 =SnapshotId= /
-  =has_blob= / verified fetch in =agentfs-cas= + =agentfs_snapshots=). This initiative composes
+  =has_blob= / verified fetch in =agentharborfs-cas= + =agentharborfs_snapshots=). This initiative composes
   them into a leadership handoff. The "snapshot already here" optimization is a cache hit
   inside the one materialization path — not a separate path and not a new digest. =--executor=
   pins a machine; otherwise the server selects/provisions one, preferring a host that already
@@ -79,7 +79,7 @@
    :END:
 
 *** Deliverables
-    - [X] Capture/publish the leader's fenced filesystem state as a content-addressed snapshot, identified by the EXISTING BLAKE3 =SnapshotId= / =AgentFsSnapshotIdentifier= (no new digest)
+    - [X] Capture/publish the leader's fenced filesystem state as a content-addressed snapshot, identified by the EXISTING BLAKE3 =SnapshotId= / =AgentHarborFsSnapshotIdentifier= (no new digest)
     - [X] On the target, materialize the working tree by REUSING the existing content-addressed import: clean-clone the base commit, then fetch only content not already present (=BlobStore::has_blob= local-hit), verifying everything fetched against its hash; VCS-tracked files only
     - [X] Reuse the VCS workspace-delta path (=ah-workspace-delta= + =/api/v1/delta/apply=) for the delta layers; do NOT add a second sync mechanism
     - [X] Continue the session on the target through the Session resume path; the new agent process becomes the session's live handle, preserving history continuity across the OS boundary

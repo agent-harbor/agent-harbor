@@ -272,7 +272,7 @@ fn create_owned_session_at(
         parent_session_ids: Vec::new(),
         continues_from: None,
         forked_from: None,
-        agentfs_branch_id: None,
+        agentharborfs_branch_id: None,
         base_snapshot: None,
         starting_point_selection: None,
         starting_point_fallback_reason: None,

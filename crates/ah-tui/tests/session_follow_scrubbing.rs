@@ -744,7 +744,7 @@ async fn test_follower_seek_control_scrubs_timeline() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Session-Sharing M16 (part B): a follower resolves the AgentFS filesystem
+/// Session-Sharing M16 (part B): a follower resolves the AgentHarborFS filesystem
 /// snapshot correlated with a terminal moment (exact anchor match), and falls
 /// back to the nearest correlated snapshot for a moment without an exact
 /// correlation — so a follower seeking a moment can browse/diff the tree at that

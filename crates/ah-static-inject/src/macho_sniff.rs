@@ -7,7 +7,7 @@
 
 //! SBI-macOS (Tier 1) — minimal, dependency-free Mach-O sniff used to decide
 //! whether a macOS target binary is **DYLD-injection-immune** — i.e. a
-//! `DYLD_INSERT_LIBRARIES` interpose of the command-trace / AgentFS shim will be
+//! `DYLD_INSERT_LIBRARIES` interpose of the command-trace / AgentHarborFS shim will be
 //! silently ignored — so the caller can fail loud → ACP instead of leaking the
 //! agent's file/command I/O to the host FS.
 //!

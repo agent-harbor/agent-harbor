@@ -7,7 +7,7 @@
  * Proves the read-only WebUI viewer reaches parity with the native follower:
  *   - the M13 moment index maps to the generic scrubber timeline model,
  *     carrying the `fsSnapshotId` correlation;
- *   - moment↔AgentFS-snapshot resolution mirrors the native viewer
+ *   - moment↔AgentHarborFS-snapshot resolution mirrors the native viewer
  *     (`resolve_fs_snapshot_for_moment`): exact anchor first, else nearest;
  *   - a moment click issues the seek RPC (bound at the fetch boundary) and the
  *     folded state carries the seeked grid + the resolved FS snapshot to browse.

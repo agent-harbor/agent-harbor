@@ -56,7 +56,7 @@ import { SPAN_TERMINAL, type LinkSpan } from '@agent-harbor/webui-shared/lib/hit
 import {
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
-  agentFsBranchesToBrowserBranches,
+  agentHarborFsBranchesToBrowserBranches,
 } from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 import { subscribeToSession } from '../../../lib/sse-manager.js';
 
@@ -130,8 +130,8 @@ import type { SessionTimeline as ScrubberTimeline } from '../../../viewmodel/tim
 import type {
   FeedbackResponseItem,
   ConversationExportDownloadFormat,
-  AgentFsBranchInfo,
-  AgentFsBranchDiffResponse,
+  AgentHarborFsBranchInfo,
+  AgentHarborFsBranchDiffResponse,
   SessionDiffResponse,
   SessionFileMetadata,
   SemanticSearchStatusResponse,
@@ -165,7 +165,7 @@ import {
 
 type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
-  | AgentFsBranchDiffResponse
+  | AgentHarborFsBranchDiffResponse
   | SessionDiffResponse;
 type SessionFileDiffState = {
   diff?: string | undefined;
@@ -792,7 +792,7 @@ function TaskDetailsPageInner() {
     async sessionId => {
       if (!sessionId) return null;
       try {
-        return await apiClient.listAgentFsBranches({ sessionId });
+        return await apiClient.listAgentHarborFsBranches({ sessionId });
       } catch {
         return null;
       }
@@ -800,7 +800,9 @@ function TaskDetailsPageInner() {
     clientOnlyResourceOptions,
   );
 
-  const branchOptions = createMemo<AgentFsBranchInfo[]>(() => branchData.latest?.branches ?? []);
+  const branchOptions = createMemo<AgentHarborFsBranchInfo[]>(
+    () => branchData.latest?.branches ?? [],
+  );
 
   const [sessionTimelineData, { refetch: refetchSessionTimeline }] = createResource(
     focusedSessionId,
@@ -962,7 +964,7 @@ function TaskDetailsPageInner() {
         if (!id) return null;
 
         if (kind === 'branch') {
-          return await apiClient.diffAgentFsBranch(id);
+          return await apiClient.diffAgentHarborFsBranch(id);
         }
         return null;
       } catch (error) {
@@ -2035,8 +2037,8 @@ function TaskDetailsPageInner() {
                 policy={sharingPolicy()}
                 client={apiClient}
                 branchShare={{
-                  ...(focusedTaskSession()?.agentfsBranchId
-                    ? { branchId: focusedTaskSession()!.agentfsBranchId }
+                  ...(focusedTaskSession()?.agentharborfsBranchId
+                    ? { branchId: focusedTaskSession()!.agentharborfsBranchId }
                     : {}),
                   ...(focusedTaskSession()?.headSnapshot?.id
                     ? { snapshotId: focusedTaskSession()!.headSnapshot!.id }
@@ -2405,7 +2407,7 @@ function TaskDetailsPageInner() {
           }
         />
 
-        {/* Session-Analytics M4: AgentFS Snapshot Browser recorded-changes
+        {/* Session-Analytics M4: AgentHarborFS Snapshot Browser recorded-changes
             management surface, opened by the "changes recorded" chip. Reclaim
             updates the footprint override so the header chip refreshes live. */}
         <Show when={showSnapshotBrowser()}>
@@ -2430,7 +2432,7 @@ function TaskDetailsPageInner() {
                   recordedChanges(),
                   focusedSessionId() ?? '',
                 )}
-                branches={agentFsBranchesToBrowserBranches(branchOptions())}
+                branches={agentHarborFsBranchesToBrowserBranches(branchOptions())}
                 providerStatus={sessionFsSnapshotsToProviderStatus(
                   recordedChanges(),
                   sessionFootprint()?.snapshotCount,

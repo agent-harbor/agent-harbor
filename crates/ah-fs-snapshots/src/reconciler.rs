@@ -515,10 +515,10 @@ pub fn confirm_absent(identity: &str, post_inventory: &[DiscoveredResource]) -> 
 /// and clones").
 pub(crate) fn ledger_provider(kind: ResourceProviderKind) -> LedgerProvider {
     match kind {
-        ResourceProviderKind::AgentfsFskit => LedgerProvider::AgentfsFskit,
+        ResourceProviderKind::AgentHarborFsFskit => LedgerProvider::AgentHarborFsFskit,
         ResourceProviderKind::Zfs | ResourceProviderKind::Btrfs => LedgerProvider::Zfs,
-        ResourceProviderKind::AgentfsFuse => LedgerProvider::AgentfsFuse,
-        ResourceProviderKind::AgentfsBranch => LedgerProvider::AgentfsBranch,
+        ResourceProviderKind::AgentHarborFsFuse => LedgerProvider::AgentHarborFsFuse,
+        ResourceProviderKind::AgentHarborFsBranch => LedgerProvider::AgentHarborFsBranch,
         ResourceProviderKind::Devcontainer => LedgerProvider::Devcontainer,
     }
 }
@@ -748,7 +748,7 @@ impl Reconciler {
 
         // --- 4b. Owner-liveness refresh for self-owned resources (M16). -------
         // For a provider where inventory presence IS owner liveness (a logical
-        // AgentFS branch has no separate owning session — see
+        // AgentHarborFS branch has no separate owning session — see
         // `ResourceProvider::renews_owner_on_match`), a *matched* resource proves
         // its owning branch is alive. Refresh that branch's `last_seen` and the
         // in-memory `owner_last_seen` BEFORE the reap decision below, so a
@@ -1125,7 +1125,7 @@ mod tests {
 
     fn res(identity: &str, branch: Option<&str>, ct: Option<SystemTime>) -> DiscoveredResource {
         DiscoveredResource {
-            kind: ResourceProviderKind::AgentfsFskit,
+            kind: ResourceProviderKind::AgentHarborFsFskit,
             resource_kind: "attachment".to_string(),
             identity: identity.to_string(),
             owning_branch_id: branch.map(str::to_string),
@@ -1454,7 +1454,7 @@ mod tests {
         store.ensure_branch(branch).await.expect("ensure branch");
         let plan = ResourceIntentPlan {
             branch_id: branch.to_string(),
-            provider: LedgerProvider::AgentfsFskit,
+            provider: LedgerProvider::AgentHarborFsFskit,
             resource_kind: "attachment".to_string(),
             planned_name: format!("plan-{branch}"),
             idempotency_token: token.to_string(),
@@ -2589,7 +2589,7 @@ mod tests {
             res("disk-orphan", None, old),         // leaked, no intent
         ]);
         let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
-            ResourceProviderKind::AgentfsFskit,
+            ResourceProviderKind::AgentHarborFsFskit,
             handle.clone(),
         ))];
         let reconciler = Reconciler::new(cfg());
@@ -2630,7 +2630,7 @@ mod tests {
             res("disk-young", None, young),
         ]);
         let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
-            ResourceProviderKind::AgentfsFskit,
+            ResourceProviderKind::AgentHarborFsFskit,
             handle.clone(),
         ))];
         let reconciler = Reconciler::new(cfg());
@@ -2668,7 +2668,7 @@ mod tests {
 
         let handle = FakeHandle::new(vec![res("disk-orphan", None, old)]);
         let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(
-            FakeProvider::new(ResourceProviderKind::AgentfsFskit, handle.clone())
+            FakeProvider::new(ResourceProviderKind::AgentHarborFsFskit, handle.clone())
                 .degraded("fskitd descriptor exhaustion"),
         )];
         let reconciler = Reconciler::new(cfg());
@@ -2705,7 +2705,7 @@ mod tests {
 
         let handle = FakeHandle::new(vec![res("disk-gone", Some("b-gone"), None)]);
         let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
-            ResourceProviderKind::AgentfsFskit,
+            ResourceProviderKind::AgentHarborFsFskit,
             handle.clone(),
         ))];
         let reconciler = Reconciler::new(cfg());

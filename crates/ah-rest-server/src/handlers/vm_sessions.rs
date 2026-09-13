@@ -176,7 +176,7 @@ pub struct VmSessionLaunchRequest {
     pub acp_agent_cmd: Option<String>,
     /// Snapshot provider requested for the executor-side workspace. `auto`
     /// lets the executor choose its best in-guest provider, which currently
-    /// means trying AgentFS and falling back when the daemon is unavailable.
+    /// means trying AgentHarborFS and falling back when the daemon is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_snapshots: Option<String>,
     /// Base URL the in-VM daemon will dial back to for REST JWT
@@ -1619,7 +1619,7 @@ async fn record_vm_session_state(
                     parent_session_ids: parent_session_ids_for_request(req),
                     continues_from: None,
                     forked_from: None,
-                    agentfs_branch_id: None,
+                    agentharborfs_branch_id: None,
                     base_snapshot: starting_point_base_snapshot_for_request(req),
                     starting_point_selection: req.starting_point_selection.clone(),
                     starting_point_fallback_reason: req
@@ -2344,7 +2344,7 @@ async fn dispatch_execute_agent(
     // SC9: register the session in the executor-session router so subsequent
     // pull-RPC-backed REST endpoints (notably
     // `GET /api/v1/sessions/{id}/diff`) route the request over THIS QUIC
-    // connection instead of falling back to the host's local AgentFS state.
+    // connection instead of falling back to the host's local AgentHarborFS state.
     // The route stays installed while the executor owns the live session. A
     // terminal response captures inspection state before lifecycle teardown
     // removes the route; an earlier disconnect instead surfaces the
@@ -4240,7 +4240,7 @@ mod tests {
     /// session B's freshly-registered alias, breaking executor dispatch for
     /// session B's `/api/v1/sessions/{parent}/diff` reads and forcing them
     /// through the host-local fallback — which can expose the wrong tenant's
-    /// AgentFS state if the host happens to hold a stale local mirror under
+    /// AgentHarborFS state if the host happens to hold a stale local mirror under
     /// the same parent id.
     #[tokio::test]
     async fn redundant_teardown_after_spec_drained_preserves_new_owner_parent_alias() {
@@ -4543,12 +4543,12 @@ mod tests {
             cwd,
             output_files,
             ..
-        } = execute_agent_request_for_launch(&req, "vm-session-agentfs")
+        } = execute_agent_request_for_launch(&req, "vm-session-agentharborfs")
         else {
             panic!("expected ExecuteAgent request");
         };
 
-        assert_eq!(session_id.as_deref(), Some("vm-session-agentfs"));
+        assert_eq!(session_id.as_deref(), Some("vm-session-agentharborfs"));
         assert_eq!(fs_snapshots.as_deref(), Some("auto"));
         assert_eq!(cwd.as_deref(), Some("/home/agent/agent-harbor"));
         assert!(output_files.is_empty());

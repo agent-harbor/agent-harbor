@@ -5,7 +5,7 @@
 //!
 //! These tests exercise the full Layer 2 -> Layer 1 path using real temp git
 //! repositories and the `GitProvider` backend, which is available everywhere
-//! (no ZFS/Btrfs/AgentFS infrastructure required).
+//! (no ZFS/Btrfs/AgentHarborFS infrastructure required).
 //!
 //! # Test matrix
 //!

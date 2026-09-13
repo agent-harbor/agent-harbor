@@ -37,17 +37,17 @@ import type {
   AgentType,
   AcceptInvitationResponse,
   AppendContextFileRequest,
-  AgentFsAhrDocument,
-  AgentFsAhrExportQuery,
-  AgentFsBranchDiffResponse,
-  AgentFsBranchFileDocument,
-  AgentFsBranchInfo,
-  AgentFsBlobDocument,
-  AgentFsManifestQuery,
-  AgentFsManifestResponse,
-  AgentFsBranchStatusResponse,
-  AgentFsPrefetchRequest,
-  AgentFsPrefetchResponse,
+  AgentHarborFsAhrDocument,
+  AgentHarborFsAhrExportQuery,
+  AgentHarborFsBranchDiffResponse,
+  AgentHarborFsBranchFileDocument,
+  AgentHarborFsBranchInfo,
+  AgentHarborFsBlobDocument,
+  AgentHarborFsManifestQuery,
+  AgentHarborFsManifestResponse,
+  AgentHarborFsBranchStatusResponse,
+  AgentHarborFsPrefetchRequest,
+  AgentHarborFsPrefetchResponse,
   BranchFsMoveRequest,
   BranchFsMutationResponse,
   AuthMessageResponse,
@@ -60,18 +60,18 @@ import type {
   CheckoutSessionResponse,
   ConversationExportResponse,
   CreateSnapshotRequest,
-  CreateAgentFsBranchRequest,
-  CreateAgentFsImportRequest,
-  CreateAgentFsImportResponse,
-  CreateAgentFsShareRequest,
-  CreateAgentFsShareResponse,
+  CreateAgentHarborFsBranchRequest,
+  CreateAgentHarborFsImportRequest,
+  CreateAgentHarborFsImportResponse,
+  CreateAgentHarborFsShareRequest,
+  CreateAgentHarborFsShareResponse,
   CreateOrgRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
   DeleteOrgConfirmation,
   DeleteSnapshotResponse,
-  DeleteAgentFsBranchResponse,
-  DeleteAgentFsShareResponse,
+  DeleteAgentHarborFsBranchResponse,
+  DeleteAgentHarborFsShareResponse,
   CreateTaskResponse,
   DraftCreate,
   DraftTask,
@@ -113,8 +113,8 @@ import type {
   InviteMembersRequest,
   ListContextFilesResponse,
   ListSnapshotsQuery,
-  ListAgentFsBranchesQuery,
-  ListAgentFsBranchesResponse,
+  ListAgentHarborFsBranchesQuery,
+  ListAgentHarborFsBranchesResponse,
   ListSessionFilesQuery,
   ListSessionFilesResponse,
   ListSnapshotsResponse,
@@ -508,13 +508,13 @@ function normalizeSession(value: unknown): Session {
     session.forkedFrom = forkedFrom as NonNullable<Session['forkedFrom']>;
   }
 
-  const agentfsBranchId =
-    typeof raw['agentfsBranchId'] === 'string'
-      ? raw['agentfsBranchId']
-      : typeof raw['agentfs_branch_id'] === 'string'
-        ? raw['agentfs_branch_id']
+  const agentharborfsBranchId =
+    typeof raw['agentharborfsBranchId'] === 'string'
+      ? raw['agentharborfsBranchId']
+      : typeof raw['agentharborfs_branch_id'] === 'string'
+        ? raw['agentharborfs_branch_id']
         : undefined;
-  if (agentfsBranchId !== undefined) session.agentfsBranchId = agentfsBranchId;
+  if (agentharborfsBranchId !== undefined) session.agentharborfsBranchId = agentharborfsBranchId;
 
   const baseSnapshot = raw['baseSnapshot'] ?? raw['base_snapshot'];
   if (baseSnapshot !== undefined) {
@@ -643,7 +643,7 @@ function encodeBranchFilePath(path: string): string {
     .join('/');
 }
 
-function agentFsManifestQueryParams(query?: AgentFsManifestQuery): URLSearchParams {
+function agentHarborFsManifestQueryParams(query?: AgentHarborFsManifestQuery): URLSearchParams {
   const params = new URLSearchParams();
   if (query?.prefix) {
     params.set('prefix', query.prefix);
@@ -660,7 +660,7 @@ function agentFsManifestQueryParams(query?: AgentFsManifestQuery): URLSearchPara
   return params;
 }
 
-function agentFsAhrExportQueryParams(query?: AgentFsAhrExportQuery): URLSearchParams {
+function agentHarborFsAhrExportQueryParams(query?: AgentHarborFsAhrExportQuery): URLSearchParams {
   const params = new URLSearchParams();
   if (query?.includeSnapshot) {
     params.set('includeSnapshot', query.includeSnapshot);
@@ -3058,7 +3058,7 @@ export class ApiClient {
   }
 
   /**
-   * Lists task-management AgentFS snapshots.
+   * Lists task-management AgentHarborFS snapshots.
    */
   async listSnapshots(query?: ListSnapshotsQuery): Promise<ListSnapshotsResponse> {
     const params = new URLSearchParams();
@@ -3077,7 +3077,7 @@ export class ApiClient {
   }
 
   /**
-   * Creates a task-management AgentFS snapshot.
+   * Creates a task-management AgentHarborFS snapshot.
    */
   async createSnapshot(request: CreateSnapshotRequest): Promise<SnapshotMetadata> {
     return this.request('/snapshots', {
@@ -3087,14 +3087,14 @@ export class ApiClient {
   }
 
   /**
-   * Gets task-management AgentFS snapshot metadata by local or content ID.
+   * Gets task-management AgentHarborFS snapshot metadata by local or content ID.
    */
   async getSnapshot(id: string): Promise<SnapshotMetadata> {
     return this.request(`/snapshots/${encodeURIComponent(id)}`);
   }
 
   /**
-   * Deletes a task-management AgentFS snapshot by local or content ID.
+   * Deletes a task-management AgentHarborFS snapshot by local or content ID.
    */
   async deleteSnapshot(id: string): Promise<DeleteSnapshotResponse> {
     return this.request(`/snapshots/${encodeURIComponent(id)}`, {
@@ -3111,11 +3111,11 @@ export class ApiClient {
   }
 
   /**
-   * Lists task-management AgentFS branches.
+   * Lists task-management AgentHarborFS branches.
    */
-  async listAgentFsBranches(
-    query?: ListAgentFsBranchesQuery,
-  ): Promise<ListAgentFsBranchesResponse> {
+  async listAgentHarborFsBranches(
+    query?: ListAgentHarborFsBranchesQuery,
+  ): Promise<ListAgentHarborFsBranchesResponse> {
     const params = new URLSearchParams();
     if (query?.workspacePath) {
       params.set('workspacePath', query.workspacePath);
@@ -3129,9 +3129,11 @@ export class ApiClient {
   }
 
   /**
-   * Creates a task-management AgentFS branch from a snapshot.
+   * Creates a task-management AgentHarborFS branch from a snapshot.
    */
-  async createAgentFsBranch(request: CreateAgentFsBranchRequest): Promise<AgentFsBranchInfo> {
+  async createAgentHarborFsBranch(
+    request: CreateAgentHarborFsBranchRequest,
+  ): Promise<AgentHarborFsBranchInfo> {
     return this.request('/branches', {
       method: 'POST',
       body: JSON.stringify(request),
@@ -3139,56 +3141,56 @@ export class ApiClient {
   }
 
   /**
-   * Gets task-management AgentFS branch metadata.
+   * Gets task-management AgentHarborFS branch metadata.
    */
-  async getAgentFsBranch(id: string): Promise<AgentFsBranchInfo> {
+  async getAgentHarborFsBranch(id: string): Promise<AgentHarborFsBranchInfo> {
     return this.request(`/branches/${encodeURIComponent(id)}`);
   }
 
   /**
-   * Deletes task-management AgentFS branch metadata.
+   * Deletes task-management AgentHarborFS branch metadata.
    */
-  async deleteAgentFsBranch(id: string): Promise<DeleteAgentFsBranchResponse> {
+  async deleteAgentHarborFsBranch(id: string): Promise<DeleteAgentHarborFsBranchResponse> {
     return this.request(`/branches/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   }
 
   /**
-   * Diffs a task-management AgentFS branch from base snapshot to head snapshot.
+   * Diffs a task-management AgentHarborFS branch from base snapshot to head snapshot.
    */
-  async diffAgentFsBranch(id: string): Promise<AgentFsBranchDiffResponse> {
+  async diffAgentHarborFsBranch(id: string): Promise<AgentHarborFsBranchDiffResponse> {
     return this.request(`/branches/${encodeURIComponent(id)}/diff`);
   }
 
   /**
-   * Gets local materialization and lazy-fetch status for an AgentFS branch.
+   * Gets local materialization and lazy-fetch status for an AgentHarborFS branch.
    */
-  async getAgentFsBranchStatus(id: string): Promise<AgentFsBranchStatusResponse> {
-    return this.request(`/agentfs/branches/${encodeURIComponent(id)}/status`);
+  async getAgentHarborFsBranchStatus(id: string): Promise<AgentHarborFsBranchStatusResponse> {
+    return this.request(`/agentharborfs/branches/${encodeURIComponent(id)}/status`);
   }
 
   /**
-   * Reads an AgentFS CAS blob by content hash.
+   * Reads an AgentHarborFS CAS blob by content hash.
    */
-  async readAgentFsBlob(
+  async readAgentHarborFsBlob(
     algorithm: string,
     hash: string,
     token?: string,
-  ): Promise<AgentFsBlobDocument> {
+  ): Promise<AgentHarborFsBlobDocument> {
     const params = new URLSearchParams();
     if (token) {
       params.set('token', token);
     }
     const suffix = params.toString();
     const response = await this.fetchResponse(
-      `/agentfs/blobs/${encodeURIComponent(algorithm)}/${encodeURIComponent(hash)}${suffix ? `?${suffix}` : ''}`,
+      `/agentharborfs/blobs/${encodeURIComponent(algorithm)}/${encodeURIComponent(hash)}${suffix ? `?${suffix}` : ''}`,
     );
     if (!response.ok) {
       throw await ApiClientError.fromResponse(response);
     }
 
-    const document: AgentFsBlobDocument = {
+    const document: AgentHarborFsBlobDocument = {
       blob: await response.blob(),
       status: response.status,
       headers: response.headers,
@@ -3197,70 +3199,70 @@ export class ApiClient {
     if (contentType) document.contentType = contentType;
     const contentLength = parseOptionalInteger(response.headers.get('content-length'));
     if (contentLength !== undefined) document.contentLength = contentLength;
-    const responseAlgorithm = response.headers.get('x-ah-agentfs-algorithm');
+    const responseAlgorithm = response.headers.get('x-ah-agentharborfs-algorithm');
     if (responseAlgorithm) document.algorithm = responseAlgorithm;
-    const responseHash = response.headers.get('x-ah-agentfs-hash');
+    const responseHash = response.headers.get('x-ah-agentharborfs-hash');
     if (responseHash) document.hash = responseHash;
     return document;
   }
 
   /**
-   * Reads the paginated AgentFS manifest for a branch head.
+   * Reads the paginated AgentHarborFS manifest for a branch head.
    */
-  async getAgentFsBranchManifest(
+  async getAgentHarborFsBranchManifest(
     id: string,
-    query?: AgentFsManifestQuery,
-  ): Promise<AgentFsManifestResponse> {
-    const params = agentFsManifestQueryParams(query);
+    query?: AgentHarborFsManifestQuery,
+  ): Promise<AgentHarborFsManifestResponse> {
+    const params = agentHarborFsManifestQueryParams(query);
     const suffix = params.toString();
     return this.request(
-      `/agentfs/branches/${encodeURIComponent(id)}/manifest${suffix ? `?${suffix}` : ''}`,
+      `/agentharborfs/branches/${encodeURIComponent(id)}/manifest${suffix ? `?${suffix}` : ''}`,
     );
   }
 
   /**
-   * Reads the paginated AgentFS manifest for an immutable snapshot.
+   * Reads the paginated AgentHarborFS manifest for an immutable snapshot.
    */
-  async getAgentFsSnapshotManifest(
+  async getAgentHarborFsSnapshotManifest(
     id: string,
-    query?: AgentFsManifestQuery,
-  ): Promise<AgentFsManifestResponse> {
-    const params = agentFsManifestQueryParams(query);
+    query?: AgentHarborFsManifestQuery,
+  ): Promise<AgentHarborFsManifestResponse> {
+    const params = agentHarborFsManifestQueryParams(query);
     const suffix = params.toString();
     return this.request(
-      `/agentfs/snapshots/${encodeURIComponent(id)}/manifest${suffix ? `?${suffix}` : ''}`,
+      `/agentharborfs/snapshots/${encodeURIComponent(id)}/manifest${suffix ? `?${suffix}` : ''}`,
     );
   }
 
   /**
    * Downloads a branch-head snapshot-carrying AHR from the daemon.
    */
-  async downloadAgentFsBranchAhr(
+  async downloadAgentHarborFsBranchAhr(
     id: string,
-    query?: AgentFsAhrExportQuery,
-  ): Promise<AgentFsAhrDocument> {
-    const params = agentFsAhrExportQueryParams(query);
+    query?: AgentHarborFsAhrExportQuery,
+  ): Promise<AgentHarborFsAhrDocument> {
+    const params = agentHarborFsAhrExportQueryParams(query);
     const suffix = params.toString();
-    return this.downloadAgentFsAhr(
-      `/agentfs/branches/${encodeURIComponent(id)}/ahr${suffix ? `?${suffix}` : ''}`,
+    return this.downloadAgentHarborFsAhr(
+      `/agentharborfs/branches/${encodeURIComponent(id)}/ahr${suffix ? `?${suffix}` : ''}`,
     );
   }
 
   /**
    * Downloads a snapshot-carrying AHR from the daemon.
    */
-  async downloadAgentFsSnapshotAhr(
+  async downloadAgentHarborFsSnapshotAhr(
     id: string,
-    query?: AgentFsAhrExportQuery,
-  ): Promise<AgentFsAhrDocument> {
-    const params = agentFsAhrExportQueryParams(query);
+    query?: AgentHarborFsAhrExportQuery,
+  ): Promise<AgentHarborFsAhrDocument> {
+    const params = agentHarborFsAhrExportQueryParams(query);
     const suffix = params.toString();
-    return this.downloadAgentFsAhr(
-      `/agentfs/snapshots/${encodeURIComponent(id)}/ahr${suffix ? `?${suffix}` : ''}`,
+    return this.downloadAgentHarborFsAhr(
+      `/agentharborfs/snapshots/${encodeURIComponent(id)}/ahr${suffix ? `?${suffix}` : ''}`,
     );
   }
 
-  private async downloadAgentFsAhr(path: string): Promise<AgentFsAhrDocument> {
+  private async downloadAgentHarborFsAhr(path: string): Promise<AgentHarborFsAhrDocument> {
     const response = await this.fetchResponse(path, {
       headers: { Accept: AHR_CONTENT_TYPE },
     });
@@ -3268,7 +3270,7 @@ export class ApiClient {
       throw await ApiClientError.fromResponse(response);
     }
 
-    const document: AgentFsAhrDocument = {
+    const document: AgentHarborFsAhrDocument = {
       blob: await response.blob(),
       status: response.status,
       headers: response.headers,
@@ -3279,71 +3281,75 @@ export class ApiClient {
     if (contentLength !== undefined) document.contentLength = contentLength;
     const etag = response.headers.get('etag');
     if (etag) document.etag = etag;
-    const sourceKind = response.headers.get('x-ah-agentfs-source-kind');
+    const sourceKind = response.headers.get('x-ah-agentharborfs-source-kind');
     if (sourceKind) document.sourceKind = sourceKind;
-    const sourceId = response.headers.get('x-ah-agentfs-source-id');
+    const sourceId = response.headers.get('x-ah-agentharborfs-source-id');
     if (sourceId) document.sourceId = sourceId;
-    const snapshotId = response.headers.get('x-ah-agentfs-snapshot-id');
+    const snapshotId = response.headers.get('x-ah-agentharborfs-snapshot-id');
     if (snapshotId) document.snapshotId = snapshotId;
-    const manifestHash = response.headers.get('x-ah-agentfs-manifest-hash');
+    const manifestHash = response.headers.get('x-ah-agentharborfs-manifest-hash');
     if (manifestHash) document.manifestHash = manifestHash;
-    const includeSnapshot = response.headers.get('x-ah-agentfs-include-snapshot');
+    const includeSnapshot = response.headers.get('x-ah-agentharborfs-include-snapshot');
     if (includeSnapshot) document.includeSnapshot = includeSnapshot;
-    const carriedBlobs = parseOptionalInteger(response.headers.get('x-ah-agentfs-carried-blobs'));
+    const carriedBlobs = parseOptionalInteger(
+      response.headers.get('x-ah-agentharborfs-carried-blobs'),
+    );
     if (carriedBlobs !== undefined) document.carriedBlobs = carriedBlobs;
-    const carriedBytes = parseOptionalInteger(response.headers.get('x-ah-agentfs-carried-bytes'));
+    const carriedBytes = parseOptionalInteger(
+      response.headers.get('x-ah-agentharborfs-carried-bytes'),
+    );
     if (carriedBytes !== undefined) document.carriedBytes = carriedBytes;
     return document;
   }
 
   /**
-   * Prefetches blobs for an imported AgentFS branch into the local CAS.
+   * Prefetches blobs for an imported AgentHarborFS branch into the local CAS.
    */
-  async prefetchAgentFsBranch(
+  async prefetchAgentHarborFsBranch(
     id: string,
-    request: AgentFsPrefetchRequest,
-  ): Promise<AgentFsPrefetchResponse> {
-    return this.request(`/agentfs/branches/${encodeURIComponent(id)}/prefetch`, {
+    request: AgentHarborFsPrefetchRequest,
+  ): Promise<AgentHarborFsPrefetchResponse> {
+    return this.request(`/agentharborfs/branches/${encodeURIComponent(id)}/prefetch`, {
       method: 'POST',
       body: JSON.stringify(request),
     });
   }
 
   /**
-   * Imports an AgentFS branch or snapshot URL into a local read-only mount.
+   * Imports an AgentHarborFS branch or snapshot URL into a local read-only mount.
    */
-  async createAgentFsImport(
-    request: CreateAgentFsImportRequest,
-  ): Promise<CreateAgentFsImportResponse> {
-    return this.request('/agentfs/imports', {
+  async createAgentHarborFsImport(
+    request: CreateAgentHarborFsImportRequest,
+  ): Promise<CreateAgentHarborFsImportResponse> {
+    return this.request('/agentharborfs/imports', {
       method: 'POST',
       body: JSON.stringify(request),
     });
   }
 
   /**
-   * Issues a short-lived public AgentFS share URL for a branch or snapshot.
+   * Issues a short-lived public AgentHarborFS share URL for a branch or snapshot.
    */
-  async createAgentFsShare(
-    request: CreateAgentFsShareRequest,
-  ): Promise<CreateAgentFsShareResponse> {
-    return this.request('/agentfs/share', {
+  async createAgentHarborFsShare(
+    request: CreateAgentHarborFsShareRequest,
+  ): Promise<CreateAgentHarborFsShareResponse> {
+    return this.request('/agentharborfs/share', {
       method: 'POST',
       body: JSON.stringify(request),
     });
   }
 
   /**
-   * Revokes an AgentFS share capability token by revocation ID.
+   * Revokes an AgentHarborFS share capability token by revocation ID.
    */
-  async deleteAgentFsShare(tokenId: string): Promise<DeleteAgentFsShareResponse> {
-    return this.request(`/agentfs/share/${encodeURIComponent(tokenId)}`, {
+  async deleteAgentHarborFsShare(tokenId: string): Promise<DeleteAgentHarborFsShareResponse> {
+    return this.request(`/agentharborfs/share/${encodeURIComponent(tokenId)}`, {
       method: 'DELETE',
     });
   }
 
   /**
-   * Diffs a session through its AgentFS snapshot anchors.
+   * Diffs a session through its AgentHarborFS snapshot anchors.
    */
   async diffSession(id: string): Promise<SessionDiffResponse> {
     return this.request(`/sessions/${encodeURIComponent(id)}/diff`);
@@ -3540,7 +3546,7 @@ export class ApiClient {
   }
 
   /**
-   * Branches a session from a persisted AgentFS snapshot or minimal moment ID.
+   * Branches a session from a persisted AgentHarborFS snapshot or minimal moment ID.
    */
   async branchSession(id: string, request: SessionBranchRequest): Promise<SessionBranchResponse> {
     return this.request(`/sessions/${encodeURIComponent(id)}/branch`, {
@@ -3823,13 +3829,13 @@ export class ApiClient {
   }
 
   /**
-   * Reads bytes from a task-management AgentFS branch head snapshot.
+   * Reads bytes from a task-management AgentHarborFS branch head snapshot.
    */
-  async readAgentFsBranchFile(
+  async readAgentHarborFsBranchFile(
     id: string,
     path: string,
     range?: string,
-  ): Promise<AgentFsBranchFileDocument> {
+  ): Promise<AgentHarborFsBranchFileDocument> {
     const headers: Record<string, string> = {};
     if (range) {
       headers['Range'] = range;
@@ -3842,7 +3848,7 @@ export class ApiClient {
       throw await ApiClientError.fromResponse(response);
     }
 
-    const document: AgentFsBranchFileDocument = {
+    const document: AgentHarborFsBranchFileDocument = {
       blob: await response.blob(),
       status: response.status,
       headers: response.headers,
@@ -3865,9 +3871,9 @@ export class ApiClient {
   }
 
   /**
-   * Creates or replaces bytes in a task-management AgentFS branch head.
+   * Creates or replaces bytes in a task-management AgentHarborFS branch head.
    */
-  async writeAgentFsBranchFile(
+  async writeAgentHarborFsBranchFile(
     id: string,
     path: string,
     bytes: Blob | ArrayBuffer | Uint8Array | string,
@@ -3888,9 +3894,9 @@ export class ApiClient {
   }
 
   /**
-   * Creates a directory in a task-management AgentFS branch head.
+   * Creates a directory in a task-management AgentHarborFS branch head.
    */
-  async createAgentFsBranchDirectory(
+  async createAgentHarborFsBranchDirectory(
     id: string,
     path: string,
     expectedHead?: string,
@@ -3906,9 +3912,9 @@ export class ApiClient {
   }
 
   /**
-   * Deletes a file or empty directory from a task-management AgentFS branch head.
+   * Deletes a file or empty directory from a task-management AgentHarborFS branch head.
    */
-  async deleteAgentFsBranchPath(
+  async deleteAgentHarborFsBranchPath(
     id: string,
     path: string,
     expectedHead?: string,
@@ -3924,9 +3930,9 @@ export class ApiClient {
   }
 
   /**
-   * Moves or renames a file or directory in a task-management AgentFS branch head.
+   * Moves or renames a file or directory in a task-management AgentHarborFS branch head.
    */
-  async moveAgentFsBranchPath(
+  async moveAgentHarborFsBranchPath(
     id: string,
     request: BranchFsMoveRequest,
     expectedHead?: string,

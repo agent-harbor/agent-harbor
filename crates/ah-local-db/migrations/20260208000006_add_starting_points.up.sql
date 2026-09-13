@@ -1,5 +1,5 @@
 -- Starting points table for session workspace persistence (M7 milestone).
--- This is a secondary index over filesystem snapshot providers (ZFS/Btrfs/AgentFS/Git).
+-- This is a secondary index over filesystem snapshot providers (ZFS/Btrfs/AgentHarborFS/Git).
 -- The provider owns the actual snapshot data; the database stores metadata for fast queries.
 -- All read paths should verify the backing snapshot still exists and tombstone the record
 -- if not (self-healing). The tombstone/purge lifecycle enables graceful cleanup without

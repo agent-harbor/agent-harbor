@@ -13,7 +13,7 @@ last_updated: 2026-07-15
 
 The AH server provisions execution substrate on demand — ephemeral
 cloud VMs (one per session, via the SC13 Cloud-VM-Adapters), devcontainers,
-local VMs, ZFS/Btrfs/AgentFS filesystem resources created for isolated
+local VMs, ZFS/Btrfs/AgentHarborFS filesystem resources created for isolated
 workspaces, and (for k8s/Nomad) pods/jobs. Today the binding between a
 session and the instance it provisioned lives **in memory** and is, per
 [State-Persistence.md](State-Persistence.md), _"volatile by design — lost
@@ -97,18 +97,18 @@ below:
   consume disk indefinitely after a crash. ZFS allocation now stamps five
   ZFS-only durable ownership,
   closure, lease, and lifecycle metadata atomically and provides strict
-  inventory/deletion primitives. However, the normal non-AgentFS production
+  inventory/deletion primitives. However, the normal non-AgentHarborFS production
   `ah branch create` path does not yet commit a matching write-ahead
   `ResourceIntent` before it enters `WorkspacePrepareArgs`; this critical gap is
   recorded below. The separate operator surface, `ah gc zfs-snapshots`, previews
   by default and authorizes `--apply` from locally-set properties, exact clone
   origin/closure identity, lease expiry, and creation age, never from an
   AH-looking name.
-- **AgentFS on macOS FSKit** additionally owns a _shared, crash-fragile control
+- **AgentHarborFS on macOS FSKit** additionally owns a _shared, crash-fragile control
   plane_ (`fskitd`) that one bad teardown can wedge for every mount; its
   resources (disk-image attachments, `livefsd` mount registrations, descriptor
   pins) and the gated reboot-free `recover()` (reset `fskitd`) are specified in
-  [AgentFS/FsKit-Resource-Management.md](AgentFS/FsKit-Resource-Management.md).
+  [AgentHarborFS/FsKit-Resource-Management.md](AgentHarborFS/FsKit-Resource-Management.md).
 
 The local privileged daemon runs the same startup + periodic reconcile against
 local inventory for these providers.
@@ -182,7 +182,7 @@ reconciliation or authority.
 **Production lifecycle.** M19 closes the end-to-end workspace lifecycle around
 the substrate rules above:
 
-1. Every production non-AgentFS ZFS workspace allocation first commits one
+1. Every production non-AgentHarborFS ZFS workspace allocation first commits one
    exact `ResourceIntentPlan`, including ordinary isolated/CoW workspaces,
    restored starting points, branch creation, agent/task/review/sandbox launch,
    session fork, and REST resume. The shared raw `FsSnapshotProvider` allocation
@@ -209,7 +209,7 @@ write-ahead ownership.
 **Production files and call paths.** The M19 implementation spans:
 
 - `crates/ah-cli/src/rest_branch_cmd.rs`: `BranchCreateArgs::run_local` and the
-  non-AgentFS branch lifecycle own durable branch creation and cleanup.
+  non-AgentHarborFS branch lifecycle own durable branch creation and cleanup.
 - `crates/ah-cli/src/agent/workspace.rs`: `WorkspacePrepareArgs::prepare` and
   `WorkspaceCleanupArgs::run` are the shared allocation/cleanup core.
 - `crates/ah-cli/src/agent/start.rs`, `crates/ah-core/src/local_task_manager.rs`,

@@ -57,7 +57,7 @@ OPTIONS:
     --help               Print this help
 
 ARGS:
-    [CRATE]              Single-crate selector (e.g. 'agentfs'); omit to run --workspace
+    [CRATE]              Single-crate selector (e.g. 'agentharborfs'); omit to run --workspace
     [NEXTEST_ARGS...]     Structured cargo-nextest argv after `--` (e.g. --features fuse)
                          Package selection and output/profile overrides are rejected
 

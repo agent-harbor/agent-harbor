@@ -132,7 +132,7 @@ editorAssertions:
   branches:
     - id: branch-checkpoints
       taskId: ide-task-checkpoints
-      mountPath: /agentfs/branches/branch-checkpoints
+      mountPath: /agentharborfs/branches/branch-checkpoints
       expectedFiles:
         - path: .ah/checkpoints/task.txt
           hashAlgorithm: sha256

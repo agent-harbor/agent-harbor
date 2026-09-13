@@ -230,7 +230,7 @@ pub enum Commands {
     ///
     /// `ah ssh user@host[:port]` is the primary remote entry point. By default it
     /// runs in in-place mode (file ops + commands act directly on the remote's
-    /// real filesystem, no sandbox). `--agentfs` selects the AgentFS overlay
+    /// real filesystem, no sandbox). `--agentharborfs` selects the AgentHarborFS overlay
     /// backend; `--sandbox <profile>` selects the sandboxed backend. The retained
     /// `ah task --remote` alias resolves to the same in-place default.
     Ssh(ssh::SshArgs),
@@ -321,9 +321,9 @@ pub enum Commands {
     ShellCompletion(completions::ShellCompletionArgs),
     /// Repository management commands
     Repo(repo::RepoArgs),
-    /// REST AgentFS snapshot commands
+    /// REST AgentHarborFS snapshot commands
     Snapshot(snapshot_cmd::SnapshotArgs),
-    /// REST AgentFS branch commands
+    /// REST AgentHarborFS branch commands
     Branch(rest_branch_cmd::RestBranchArgs),
     /// Human feedback commands
     Feedback(feedback_cmd::FeedbackArgs),
@@ -453,7 +453,7 @@ pub enum AgentCommands {
     Branch(agent::branch::BranchArgs),
     Fs {
         #[command(subcommand)]
-        subcommand: agent::fs::AgentFsCommands,
+        subcommand: agent::fs::AgentHarborFsCommands,
     },
     Workspace(agent::workspace::WorkspaceArgs),
     Sandbox(sandbox::SandboxRunArgs),

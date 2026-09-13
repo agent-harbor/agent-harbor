@@ -1,6 +1,6 @@
 # AH Filesystem Snapshots Daemon
 
-The AH Filesystem Snapshots Daemon is a privileged service that provides filesystem snapshot and mount operations for Agent Harbor. It eliminates the need for users to run `sudo` directly by handling privileged filesystem operations (ZFS snapshots, Btrfs subvolumes, and AgentFS mounts) on behalf of client applications.
+The AH Filesystem Snapshots Daemon is a privileged service that provides filesystem snapshot and mount operations for Agent Harbor. It eliminates the need for users to run `sudo` directly by handling privileged filesystem operations (ZFS snapshots, Btrfs subvolumes, and AgentHarborFS mounts) on behalf of client applications.
 
 The daemon implements the filesystem snapshot provider matrix described in [FS-Snapshots-Overview.md](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md), providing unified abstractions for cross-platform filesystem isolation and time-travel capabilities.
 
@@ -12,7 +12,7 @@ The daemon provides a Unix socket interface for privileged filesystem operations
 
 - **ZFS**: Creates snapshots, clones, and manages ZFS datasets with automatic mountpoint detection
 - **Btrfs**: Creates subvolume snapshots and manages Btrfs filesystem operations
-- **AgentFS**: Manages FUSE mounts on Linux and interposition mounts on macOS
+- **AgentHarborFS**: Manages FUSE mounts on Linux and interposition mounts on macOS
 
 ### Core Operations
 
@@ -23,7 +23,7 @@ The daemon provides a Unix socket interface for privileged filesystem operations
 
 ### Security Model
 
-The daemon is designed to run with elevated privileges and provides controlled access to filesystem operations. In production deployments, socket access should be restricted to users belonging to the `agentfs` group, ensuring only authorized applications can create mounts and snapshots.
+The daemon is designed to run with elevated privileges and provides controlled access to filesystem operations. In production deployments, socket access should be restricted to users belonging to the `agentharborfs` group, ensuring only authorized applications can create mounts and snapshots.
 
 ## Usage
 
@@ -48,7 +48,7 @@ Clients communicate with the daemon using SSZ-encoded messages over Unix domain 
 use ah_fs_snapshots_daemon::client::DaemonClient;
 
 let client = DaemonClient::new()?;
-let status = client.mount_agentfs_interpose(request).await?;
+let status = client.mount_agentharborfs_interpose(request).await?;
 ```
 
 ## Configuration
@@ -61,7 +61,7 @@ let status = client.mount_agentfs_interpose(request).await?;
 
 ### Logging
 
-The daemon supports configurable logging that is inherited by spawned AgentFS daemons:
+The daemon supports configurable logging that is inherited by spawned AgentHarborFS daemons:
 
 ```bash
 # Console logging (default)
@@ -73,26 +73,26 @@ The daemon supports configurable logging that is inherited by spawned AgentFS da
 
 When `--log-to-file` is enabled, logs are written to `~/Library/Logs/ah-fs-snapshots-daemon.log` on macOS or the platform-standard location on other systems.
 
-## AgentFS Daemon Integration
+## AgentHarborFS Daemon Integration
 
-When handling interpose mount requests, the daemon spawns `agentfs-daemon` processes with matching logging configuration:
+When handling interpose mount requests, the daemon spawns `agentharborfs-daemon` processes with matching logging configuration:
 
 ```bash
 # Daemon spawns with inherited logging:
-agentfs-daemon /tmp/agentfs-interpose/agentfs.sock \
+agentharborfs-daemon /tmp/agentharborfs-interpose/agentharborfs.sock \
   --lower-dir /path/to/repo \
   --owner-uid 501 \
   --owner-gid 20 \
   --log-level debug \
-  --log-dir /tmp/agentfs-interpose \
-  --log-file agentfs-daemon.log
+  --log-dir /tmp/agentharborfs-interpose \
+  --log-file agentharborfs-daemon.log
 ```
 
-The AgentFS daemon logging options are:
+The AgentHarborFS daemon logging options are:
 
 - `--log-level`: Matches the main daemon's log level
-- `--log-dir`: Set to the AgentFS runtime directory
-- `--log-file`: Set to `agentfs-daemon.log`
+- `--log-dir`: Set to the AgentHarborFS runtime directory
+- `--log-file`: Set to `agentharborfs-daemon.log`
 
 ## Protocol
 
@@ -111,15 +111,15 @@ The daemon uses SSZ-encoded messages for type-safe client communication over Uni
 - `CloneBtrfs`: Create a Btrfs subvolume snapshot (alias for snapshot)
 - `DeleteBtrfs`: Delete a Btrfs subvolume
 
-### AgentFS Operations
+### AgentHarborFS Operations
 
-- `MountAgentfsFuse`: Mount a FUSE filesystem on Linux
-- `MountAgentfsInterpose`: Mount an interposition filesystem on macOS
-- `MountAgentfsInterposeWithHints`: Mount with explicit socket/runtime paths
-- `UnmountAgentfsFuse`: Unmount a FUSE filesystem
-- `UnmountAgentfsInterpose`: Unmount an interposition filesystem
-- `StatusAgentfsFuse`: Get FUSE mount status
-- `StatusAgentfsInterpose`: Get interposition mount status
+- `MountAgentHarborFsFuse`: Mount a FUSE filesystem on Linux
+- `MountAgentHarborFsInterpose`: Mount an interposition filesystem on macOS
+- `MountAgentHarborFsInterposeWithHints`: Mount with explicit socket/runtime paths
+- `UnmountAgentHarborFsFuse`: Unmount a FUSE filesystem
+- `UnmountAgentHarborFsInterpose`: Unmount an interposition filesystem
+- `StatusAgentHarborFsFuse`: Get FUSE mount status
+- `StatusAgentHarborFsInterpose`: Get interposition mount status
 
 ### Utility
 
@@ -132,8 +132,8 @@ The daemon uses SSZ-encoded messages for type-safe client communication over Uni
 - `SuccessWithPath`: Success with filesystem path information
 - `SuccessWithList`: Success with JSON-encoded list (e.g., snapshot names)
 - `Error`: Operation failed with error message
-- `AgentfsFuseStatus`: Detailed FUSE mount status
-- `AgentfsInterposeStatus`: Detailed interposition mount status
+- `AgentHarborFsFuseStatus`: Detailed FUSE mount status
+- `AgentHarborFsInterposeStatus`: Detailed interposition mount status
 
 ## Privilege Escalation and Security
 
@@ -143,8 +143,8 @@ The daemon's primary purpose is to eliminate the need for users to run `sudo` di
 
 In production environments, the daemon should be configured with restricted socket access:
 
-1. **Group-based access control**: Only users belonging to the `agentfs` group should be able to connect to the daemon socket
-2. **Socket permissions**: The Unix socket should have appropriate permissions (e.g., `srwxrwx---` with group ownership set to `agentfs`)
+1. **Group-based access control**: Only users belonging to the `agentharborfs` group should be able to connect to the daemon socket
+2. **Socket permissions**: The Unix socket should have appropriate permissions (e.g., `srwxrwx---` with group ownership set to `agentharborfs`)
 3. **Process isolation**: The daemon should run as a dedicated system user with minimal privileges beyond filesystem operations
 
 This model ensures that Agent Harbor applications can create isolated workspaces and snapshots without requiring end users to have sudo privileges.
@@ -164,14 +164,14 @@ This daemon implements the filesystem snapshot provider matrix defined in [FS-Sn
 
 - **ZFS Provider**: Native CoW snapshots with automatic mountpoint detection
 - **Btrfs Provider**: Subvolume snapshots with ownership preservation
-- **AgentFS Provider**: Cross-platform user-space filesystem with FUSE (Linux) and interposition (macOS) support
+- **AgentHarborFS Provider**: Cross-platform user-space filesystem with FUSE (Linux) and interposition (macOS) support
 
 The daemon enables the `CowOverlay` working copy mode on Linux through privileged mount operations, while providing `Worktree` and `InPlace` modes as fallbacks.
 
 ## Dependencies
 
 - `ah-logging`: Unified logging infrastructure with file/console output support
-- `agentfs-core`: Core filesystem functionality for AgentFS operations
+- `agentharborfs-core`: Core filesystem functionality for AgentHarborFS operations
 - `tokio`: Async runtime for concurrent client handling
 - `ssz`: Ethereum SSZ serialization for type-safe network messages
 - `libc`: Low-level system calls for privilege detection
@@ -200,7 +200,7 @@ For debugging test failures, enable verbose logging:
 
 ```bash
 # Run daemon with debug logging during tests
-RUST_LOG=debug cargo test -p ah-fs-snapshots --test agentfs_provider
+RUST_LOG=debug cargo test -p ah-fs-snapshots --test agentharborfs_provider
 ```
 
 ## Troubleshooting
@@ -213,7 +213,7 @@ check the following:
 **1. Check the log file for the shutdown reason:**
 
 ```bash
-tail -30 /run/user/$(id -u)/agentfsd/*/logs/ah-fs-snapshots-daemon.log
+tail -30 /run/user/$(id -u)/agentharborfsd/*/logs/ah-fs-snapshots-daemon.log
 ```
 
 Look for the last entries — a graceful shutdown always logs
@@ -223,7 +223,7 @@ If neither is present, the daemon was killed by SIGKILL or crashed.
 **2. Check if the PID file is stale:**
 
 ```bash
-cat /run/user/$(id -u)/agentfsd/*/ah-fs-snapshots-daemon.pid
+cat /run/user/$(id -u)/agentharborfsd/*/ah-fs-snapshots-daemon.pid
 # Compare with:
 pgrep -f ah-fs-snapshots-daemon
 ```
@@ -250,7 +250,7 @@ The daemon installs a custom panic hook that logs panics before aborting.
 Search the log for `DAEMON PANIC`:
 
 ```bash
-grep -i panic /run/user/$(id -u)/agentfsd/*/logs/ah-fs-snapshots-daemon.log
+grep -i panic /run/user/$(id -u)/agentharborfsd/*/logs/ah-fs-snapshots-daemon.log
 ```
 
 If a panic is found, it includes the file:line location and payload —
@@ -260,7 +260,7 @@ this is a bug that should be reported.
 
 ```bash
 # Check socket exists
-ls -la /run/user/$(id -u)/agentfsd/*/ah-fs-snapshots-daemon
+ls -la /run/user/$(id -u)/agentharborfsd/*/ah-fs-snapshots-daemon
 
 # Ping the daemon
 ah-fs-snapshots-daemonctl ping
@@ -280,7 +280,7 @@ just clean-restart-ah-fs-snapshots-daemon
 If a previous daemon instance didn't clean up its socket:
 
 ```bash
-rm /run/user/$(id -u)/agentfsd/*/ah-fs-snapshots-daemon
+rm /run/user/$(id -u)/agentharborfsd/*/ah-fs-snapshots-daemon
 just start-ah-fs-snapshots-daemon
 ```
 
@@ -294,20 +294,20 @@ password:
 just start-ah-fs-snapshots-daemon
 ```
 
-### AgentFS FUSE mount issues
+### AgentHarborFS FUSE mount issues
 
 ```bash
 # Check if FUSE mount is active
-mount | grep agentfs
+mount | grep agentharborfs
 
 # Check FUSE host process
-pgrep -a agentfs-fuse-host
+pgrep -a agentharborfs-fuse-host
 
 # Check FUSE host log
-cat /run/user/$(id -u)/agentfsd/*/fuse-runtime/agentfs-fuse-host.log
+cat /run/user/$(id -u)/agentharborfsd/*/fuse-runtime/agentharborfs-fuse-host.log
 ```
 
-### AgentFS interpose daemon issues
+### AgentHarborFS interpose daemon issues
 
 The interpose daemon is spawned by the supervisor (ah-fs-snapshots-daemon)
 on demand. Check its status:

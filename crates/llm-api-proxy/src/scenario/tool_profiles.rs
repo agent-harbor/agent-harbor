@@ -3473,12 +3473,7 @@ impl DeclaredTools {
         let mut nested_tools = HashMap::new();
         if let Some(tools) = super::declared_tool_definitions(payload) {
             for entry in tools {
-                Self::collect_tool_entry(
-                    entry,
-                    &mut names,
-                    &mut argument_names,
-                    &mut nested_tools,
-                );
+                Self::collect_tool_entry(entry, &mut names, &mut argument_names, &mut nested_tools);
             }
         }
         Self {
@@ -3894,10 +3889,7 @@ impl ToolProfiles {
     /// `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`: both
     /// shapes stay supported, and which one is emitted is decided purely by
     /// what the connected build declared.
-    fn redirect_call_to_nested_host(
-        call: &mut super::ToolCall,
-        declared: &DeclaredTools,
-    ) -> bool {
+    fn redirect_call_to_nested_host(call: &mut super::ToolCall, declared: &DeclaredTools) -> bool {
         if declared.is_empty() {
             return false;
         }
@@ -3929,9 +3921,10 @@ impl ToolProfiles {
         // tool's schema the JavaScript call has to satisfy: the static Codex
         // profile emits `shell_command`'s `command`, while the nested
         // `exec_command` declares `cmd`.
-        if let (Some(from_key), Some(to_key)) =
-            (Self::shell_command_arg_key(&call.name), Self::shell_command_arg_key(&nested))
-        {
+        if let (Some(from_key), Some(to_key)) = (
+            Self::shell_command_arg_key(&call.name),
+            Self::shell_command_arg_key(&nested),
+        ) {
             if from_key != to_key {
                 if let Some(value) = call.args.remove(from_key) {
                     call.args.insert(to_key.to_string(), value);
@@ -5968,8 +5961,7 @@ mod tests {
             !nested.freeform,
             "exec_command takes an object, not a raw string"
         );
-        let mut arguments: Vec<&str> =
-            nested.argument_names.iter().map(String::as_str).collect();
+        let mut arguments: Vec<&str> = nested.argument_names.iter().map(String::as_str).collect();
         arguments.sort_unstable();
         assert_eq!(arguments, ["cmd", "login", "workdir", "yield_time_ms"]);
 

@@ -9,7 +9,7 @@ OS_NAME="$(uname -s)"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 CLI_BIN="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
-MODE="${AGENTFS_CHECK_MODE:-}"
+MODE="${AGENTHARBORFS_CHECK_MODE:-}"
 
 if [ -z "$MODE" ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
@@ -49,7 +49,7 @@ interpose)
   STATUS_JSON="$($CLI_BIN --socket-path "$SOCKET_PATH" interpose status --json --allow-not-ready)"
   ;;
 *)
-  echo "Unknown AGENTFS_CHECK_MODE '$MODE'"
+  echo "Unknown AGENTHARBORFS_CHECK_MODE '$MODE'"
   exit 1
   ;;
 esac
@@ -81,6 +81,6 @@ if data.get('last_error'):
     print(f"  last_error : {data['last_error']}")
 
 if data['state'] != 'running':
-    print("Daemon is not running the requested AgentFS service (state mismatch)")
+    print("Daemon is not running the requested AgentHarborFS service (state mismatch)")
     sys.exit(1)
 PY

@@ -78,8 +78,8 @@ async fn spawn_export_server(
         config: config.clone(),
         session_store: Arc::clone(&store),
         background_session_store: Arc::clone(&store),
-        agentfs_snapshots: Arc::new(
-            ah_rest_server::agentfs_snapshots::AgentFsSnapshotService::new(),
+        agentharborfs_snapshots: Arc::new(
+            ah_rest_server::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
         ),
         task_controller: None,
         agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),

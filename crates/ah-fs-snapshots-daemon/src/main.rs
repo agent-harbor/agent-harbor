@@ -230,7 +230,7 @@ async fn main() -> Result<()> {
     let log_level = args.logging.log_level.unwrap_or(CliLogLevel::Info);
     let log_level_str = log_level.to_string();
     let should_log_to_file = args.logging.log_file.is_some() || args.logging.log_dir.is_some();
-    let (log_dir_for_agentfs, daemon_log_path) = resolve_daemon_logging_paths(&args.logging);
+    let (log_dir_for_agentharborfs, daemon_log_path) = resolve_daemon_logging_paths(&args.logging);
 
     let _logging_guard = if should_log_to_file {
         let level = log_level.into();
@@ -337,7 +337,7 @@ async fn main() -> Result<()> {
     let daemon_state = Arc::new(DaemonState::new_with_options(
         log_level_str,
         should_log_to_file,
-        log_dir_for_agentfs,
+        log_dir_for_agentharborfs,
         args.allowed_zfs_dataset,
         args.allowed_btrfs_path,
         unrestricted,
@@ -627,11 +627,11 @@ async fn run_stdin_mode(state: Arc<DaemonState>, signals: ShutdownSignals) -> Re
     // Both cleanup branches are unconditional. A failed session kill must not
     // prevent managed filesystem transports from receiving their own shutdown.
     let session_result = active_sessions.shutdown(std::time::Duration::from_secs(30)).await;
-    let transport_result = state.shutdown_agentfs_transports().await;
+    let transport_result = state.shutdown_agentharborfs_transports().await;
     let shutdown_result = combine_results(
         session_result,
         transport_result,
-        "stdin active-session and AgentFS transport cleanup",
+        "stdin active-session and AgentHarborFS transport cleanup",
     );
     if let Some(signal) = shutdown_signal {
         if shutdown_result.is_ok() {

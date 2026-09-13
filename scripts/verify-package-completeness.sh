@@ -5,7 +5,7 @@
 # M3: Verify package completeness for Agent Harbor distribution artifacts.
 #
 # Checks that a built package (or directory) contains all expected components:
-#   - Core binaries (ah, agentfs-fuse, agentfs-daemon, ah-fs-snapshots-daemon)
+#   - Core binaries (ah, agentharborfs-fuse, agentharborfs-daemon, ah-fs-snapshots-daemon)
 #   - ah-lib standard library (review agents, skills, agent prompts, workflows)
 #   - Hard dependency declarations (for .deb/.rpm)
 #
@@ -102,8 +102,8 @@ EXPECTED_BINARIES=(
 
 # Optional binaries (present in full packages but not all formats)
 OPTIONAL_BINARIES=(
-  "agentfs-fuse"
-  "agentfs-daemon"
+  "agentharborfs-fuse"
+  "agentharborfs-daemon"
   "ah-fs-snapshots-daemon"
   "llm-api-proxy"
   "appium"

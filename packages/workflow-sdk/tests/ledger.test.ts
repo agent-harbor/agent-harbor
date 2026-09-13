@@ -56,15 +56,15 @@ function ledgerWith(rounds: string[], status = 'in_progress'): string {
 
 * Milestones
 
-** M1: agentfs
+** M1: agentharborfs
    :PROPERTIES:
    :status: ${status}
-   :subsystem: agentfs
+   :subsystem: agentharborfs
    :latest_round: ${rounds.length}
    :END:
 
 *** Deliverables
-    - [ ] Reach convergence for subsystem \`agentfs\`
+    - [ ] Reach convergence for subsystem \`agentharborfs\`
 
 ${rounds.join('\n')}
 *** Outstanding Tasks
@@ -86,7 +86,7 @@ describe('parseRefinementLedger', () => {
     expect(ledger.subsystems).toHaveLength(1);
     const [subsystem] = ledger.subsystems;
     expect(subsystem.milestoneId).toBe('M1');
-    expect(subsystem.bundleName).toBe('agentfs');
+    expect(subsystem.bundleName).toBe('agentharborfs');
     expect(subsystem.status).toBe('in_progress');
     expect(subsystem.rounds.map(r => r.roundNumber)).toEqual([1, 2]);
     expect(subsystem.rounds[0].newMustFixCount).toBe(3);
@@ -122,7 +122,9 @@ describe('parseRefinementLedger', () => {
 
     // A tracked subsystem AFTER the bootstrap milestone still parses.
     const withBoth = `${bootstrapOnly}\n${ledgerWith([round(1)])}`;
-    expect(parseRefinementLedger(withBoth).subsystems.map(s => s.bundleName)).toEqual(['agentfs']);
+    expect(parseRefinementLedger(withBoth).subsystems.map(s => s.bundleName)).toEqual([
+      'agentharborfs',
+    ]);
   });
 });
 
@@ -329,10 +331,10 @@ describe('renderLedgerStatus', () => {
 
 * Milestones
 
-** M1: agentfs
+** M1: agentharborfs
    :PROPERTIES:
    :status: in_progress
-   :subsystem: agentfs
+   :subsystem: agentharborfs
    :latest_round: 1
    :END:
 
@@ -351,7 +353,7 @@ ${[round(1, { mustFix: 2 }), round(2), round(3)].join('\n')}`,
     // ID, Status, Subsystem, NewMustFix, Contradictions, RoundsSinceNewMustFix,
     // Convergence — in that order, with this subsystem's own values. The row
     // still under the gate reports the LAST ROUND's verdict verbatim.
-    expect(rendered).toMatch(/^M1\s+in_progress\s+agentfs\s+1\s+0\s+0\s+needs_changes$/m);
+    expect(rendered).toMatch(/^M1\s+in_progress\s+agentharborfs\s+1\s+0\s+0\s+needs_changes$/m);
     // …and the row the gate passes reports `converged` even though its latest
     // round recorded `pending`, which is the whole reason this dashboard reads
     // the gate rather than the ledger's self-report.
@@ -367,7 +369,7 @@ ${[round(1, { mustFix: 2 }), round(2), round(3)].join('\n')}`,
       parseRefinementLedger(ledgerWith([])),
       'spec',
     );
-    expect(rendered).toMatch(/agentfs\s+-\s+-\s+-\s+pending/);
+    expect(rendered).toMatch(/agentharborfs\s+-\s+-\s+-\s+pending/);
   });
 
   it('narrows the table to the subsystems a selector names', () => {
@@ -375,19 +377,21 @@ ${[round(1, { mustFix: 2 }), round(2), round(3)].join('\n')}`,
       `${ledgerWith([round(1)])}\n** M2: storage\n   :PROPERTIES:\n   :status: in_progress\n   :subsystem: storage\n   :END:\n`,
     );
     expect(renderLedgerStatus('/tmp/l.org', ledger, 'spec')).toContain('storage');
-    expect(renderLedgerStatus('/tmp/l.org', ledger, 'spec', 'agentfs')).not.toContain('storage');
+    expect(renderLedgerStatus('/tmp/l.org', ledger, 'spec', 'agentharborfs')).not.toContain(
+      'storage',
+    );
     expect(renderLedgerStatus('/tmp/l.org', ledger, 'spec', '*')).toContain('storage');
   });
 });
 
 describe('bundleMatchesGlob', () => {
   it('matches an exact name, a `*` wildcard, and nothing else', () => {
-    expect(bundleMatchesGlob('agentfs', 'agentfs')).toBe(true);
-    expect(bundleMatchesGlob('agentfs', 'agentfs-core')).toBe(false);
+    expect(bundleMatchesGlob('agentharborfs', 'agentharborfs')).toBe(true);
+    expect(bundleMatchesGlob('agentharborfs', 'agentharborfs-core')).toBe(false);
     expect(bundleMatchesGlob('*', 'anything')).toBe(true);
-    expect(bundleMatchesGlob('agent*', 'agentfs')).toBe(true);
-    expect(bundleMatchesGlob('*fs', 'agentfs')).toBe(true);
-    expect(bundleMatchesGlob('agent*core', 'agentfs-core')).toBe(true);
+    expect(bundleMatchesGlob('agent*', 'agentharborfs')).toBe(true);
+    expect(bundleMatchesGlob('*fs', 'agentharborfs')).toBe(true);
+    expect(bundleMatchesGlob('agent*core', 'agentharborfs-core')).toBe(true);
     expect(bundleMatchesGlob('agent*core', 'storage')).toBe(false);
   });
 });

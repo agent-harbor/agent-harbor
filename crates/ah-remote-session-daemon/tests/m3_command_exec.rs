@@ -10,7 +10,7 @@
 //! M3 verification tests: remote command execution + `PtySource::Remote`.
 //!
 //! These are **Layer-2** tests: a real `ah-remote-session-daemon` command-exec
-//! service (and, for the FS-sharing test, the embedded AgentFS FS service) runs
+//! service (and, for the FS-sharing test, the embedded AgentHarborFS FS service) runs
 //! over loopback Unix sockets — no SSH — while the *local* passthrough recorder
 //! consumes the remote `PtyEvent` stream via
 //! `PassthroughRecorder::from_remote_command_exec`. The local

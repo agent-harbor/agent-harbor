@@ -34,8 +34,8 @@ CREATE TABLE IF NOT EXISTS resource_intents (
     id                 TEXT NOT NULL PRIMARY KEY,
     -- The owning branch (ownership root); FK enforces branch-before-resource.
     branch_id          TEXT NOT NULL,
-    -- The provider that owns this resource class: 'agentfs-fskit', 'zfs',
-    -- 'agentfs-fuse', 'devcontainer', 'cloud'.
+    -- The provider that owns this resource class: 'agentharborfs-fskit', 'zfs',
+    -- 'agentharborfs-fuse', 'devcontainer', 'cloud'.
     provider           TEXT NOT NULL,
     -- The substrate resource kind (e.g. 'clone', 'snapshot', 'mount',
     -- 'attachment', 'devcontainer', 'instance').

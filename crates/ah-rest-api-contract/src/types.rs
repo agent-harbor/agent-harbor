@@ -2175,7 +2175,7 @@ pub struct CreateTaskRequest {
     /// 1:1 to the CLI flags `--mount-rw`, `--overlay`, and
     /// `--blacklist` documented in
     /// [`CLI.md`](specs/Public/CLI.md#filesystem-path-classes).  They
-    /// compile into a per-session AgentFS `PathPolicyConfig` (per
+    /// compile into a per-session AgentHarborFS `PathPolicyConfig` (per
     /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2)
     /// classifying every filesystem access as one of:
     ///
@@ -2767,20 +2767,20 @@ pub struct Session {
     )]
     pub continues_from: Option<String>,
     /// Durable fork point metadata for sessions created by branching from a
-    /// persisted timeline moment or AgentFS snapshot.
+    /// persisted timeline moment or AgentHarborFS snapshot.
     #[serde(
         rename = "forkedFrom",
         skip_serializing_if = "Option::is_none",
         default
     )]
     pub forked_from: Option<SessionForkPoint>,
-    /// AgentFS branch backing this session's writable fork workspace.
+    /// AgentHarborFS branch backing this session's writable fork workspace.
     #[serde(
-        rename = "agentfsBranchId",
+        rename = "agentharborfsBranchId",
         skip_serializing_if = "Option::is_none",
         default
     )]
-    pub agentfs_branch_id: Option<String>,
+    pub agentharborfs_branch_id: Option<String>,
     /// Snapshot used as this session branch's base filesystem state.
     #[serde(
         rename = "baseSnapshot",
@@ -2804,7 +2804,7 @@ pub struct Session {
         default
     )]
     pub starting_point_fallback_reason: Option<String>,
-    /// Current head snapshot for the backing AgentFS branch when known.
+    /// Current head snapshot for the backing AgentHarborFS branch when known.
     #[serde(
         rename = "headSnapshot",
         skip_serializing_if = "Option::is_none",
@@ -3329,7 +3329,7 @@ pub struct SessionWorkspaceEvent {
         deserialize_with = "session_event_json::deserialize_option_utf8"
     )]
     pub working_copy_mode: Option<Vec<u8>>,
-    /// Snapshot provider used (e.g., "agentfs", "zfs", "btrfs", "git")
+    /// Snapshot provider used (e.g., "agentharborfs", "zfs", "btrfs", "git")
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -7007,20 +7007,20 @@ pub struct TaskSessionInfo {
     )]
     pub continues_from: Option<String>,
     /// Durable fork point metadata for sessions created by branching from a
-    /// persisted timeline moment or AgentFS snapshot.
+    /// persisted timeline moment or AgentHarborFS snapshot.
     #[serde(
         rename = "forkedFrom",
         skip_serializing_if = "Option::is_none",
         default
     )]
     pub forked_from: Option<SessionForkPoint>,
-    /// AgentFS branch backing this session's writable fork workspace.
+    /// AgentHarborFS branch backing this session's writable fork workspace.
     #[serde(
-        rename = "agentfsBranchId",
+        rename = "agentharborfsBranchId",
         skip_serializing_if = "Option::is_none",
         default
     )]
-    pub agentfs_branch_id: Option<String>,
+    pub agentharborfs_branch_id: Option<String>,
     /// Snapshot used as this session branch's base filesystem state.
     #[serde(
         rename = "baseSnapshot",
@@ -7044,7 +7044,7 @@ pub struct TaskSessionInfo {
         default
     )]
     pub starting_point_fallback_reason: Option<String>,
-    /// Current head snapshot for the backing AgentFS branch when known.
+    /// Current head snapshot for the backing AgentHarborFS branch when known.
     #[serde(
         rename = "headSnapshot",
         skip_serializing_if = "Option::is_none",
@@ -8530,7 +8530,7 @@ pub struct TaskDiffResponse {
 }
 
 // =============================================================================
-// AgentFS Snapshot API Types
+// AgentHarborFS Snapshot API Types
 // =============================================================================
 
 /// Query parameters for `GET /api/v1/snapshots`.
@@ -8575,7 +8575,7 @@ pub struct CreateSnapshotRequest {
 pub struct SnapshotReference {
     /// Reference kind. Currently always `snapshot`.
     pub kind: String,
-    /// Local AgentFS snapshot ID.
+    /// Local AgentHarborFS snapshot ID.
     pub id: String,
     /// Content-addressed `ah1s:` identifier for this snapshot.
     pub content_id: String,
@@ -8591,19 +8591,19 @@ pub struct SessionForkPoint {
     /// Minimal timeline moment reference supplied by the client, when used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moment_id: Option<String>,
-    /// Persisted AgentFS snapshot that defines the fork point.
+    /// Persisted AgentHarborFS snapshot that defines the fork point.
     pub snapshot: SnapshotReference,
-    /// AgentFS branch created for the child session's writable workspace.
+    /// AgentHarborFS branch created for the child session's writable workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
 }
 
-/// Metadata for a task-management AgentFS snapshot.
+/// Metadata for a task-management AgentHarborFS snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotMetadata {
-    /// Local AgentFS snapshot ID.
+    /// Local AgentHarborFS snapshot ID.
     pub id: String,
     /// Content-addressed `ah1s:` identifier.
     pub content_id: String,
@@ -8697,14 +8697,14 @@ pub struct SnapshotDiffResponse {
 }
 
 // =============================================================================
-// AgentFS Branch API Types
+// AgentHarborFS Branch API Types
 // =============================================================================
 
 /// Query parameters for `GET /api/v1/branches`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ListAgentFsBranchesQuery {
+pub struct ListAgentHarborFsBranchesQuery {
     /// Optional workspace path filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
@@ -8717,7 +8717,7 @@ pub struct ListAgentFsBranchesQuery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct CreateAgentFsBranchRequest {
+pub struct CreateAgentHarborFsBranchRequest {
     /// Snapshot ID or `ah1s:` content identifier to fork from.
     pub from_snapshot: String,
     /// Optional human-readable branch name.
@@ -8812,7 +8812,7 @@ impl SubSessionAgent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchRequest {
-    /// Persisted AgentFS snapshot ID or `ah1s:` content identifier to fork from.
+    /// Persisted AgentHarborFS snapshot ID or `ah1s:` content identifier to fork from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
     /// Minimal timeline moment ID. The server resolves it to a session snapshot.
@@ -8915,9 +8915,9 @@ pub struct SessionBranchResponse {
     /// Minimal timeline moment reference that resolved to the snapshot, if used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moment_id: Option<String>,
-    /// Persisted AgentFS snapshot used as the fork source.
+    /// Persisted AgentHarborFS snapshot used as the fork source.
     pub snapshot_id: String,
-    /// AgentFS branch backing the child session.
+    /// AgentHarborFS branch backing the child session.
     pub branch_id: String,
     /// Branch base snapshot, equal to `snapshotId` at creation.
     pub base_snapshot: SnapshotReference,
@@ -8962,7 +8962,7 @@ pub struct SessionTimelineRecording {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFsSnapshotRef {
-    /// Local AgentFS snapshot ID.
+    /// Local AgentHarborFS snapshot ID.
     pub id: String,
     /// Content-addressed `ah1s:` identifier.
     pub content_id: String,
@@ -8980,14 +8980,14 @@ pub struct SessionFsSnapshotRef {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFsSnapshot {
-    /// Stable external snapshot ID. This is the AgentFS snapshot ID.
+    /// Stable external snapshot ID. This is the AgentHarborFS snapshot ID.
     pub id: String,
     /// Relative timeline timestamp in seconds.
     pub ts: f64,
     /// Human-readable label.
     pub label: String,
     /// Snapshot provider that owns this snapshot's storage: one of
-    /// `zfs`, `btrfs`, `agentfs`, `agentfs-interpose`, `git`, or the
+    /// `zfs`, `btrfs`, `agentharborfs`, `agentharborfs-interpose`, `git`, or the
     /// session's configured provider string.
     pub provider: String,
     /// Snapshot reference and content metadata.
@@ -8997,7 +8997,7 @@ pub struct SessionFsSnapshot {
     /// Bytes actually freed if this snapshot is reclaimed. Present only
     /// when the provider can attribute exclusive/CoW-shared bytes (ZFS,
     /// btrfs-with-quotas); `null` for nominal-only or not-reportable
-    /// providers (git, AgentFS interpose).
+    /// providers (git, AgentHarborFS interpose).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reclaimable_bytes: Option<u64>,
     /// Reportability of the disk figures: `reclaimable`, `nominalOnly`,
@@ -9053,7 +9053,7 @@ pub struct SessionMoment {
     /// Optional description supplied by the user or inferred from an event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Associated AgentFS snapshot ID, if any.
+    /// Associated AgentHarborFS snapshot ID, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_snapshot_id: Option<String>,
     /// Alias for `fsSnapshotId` used by existing UI code.
@@ -9477,7 +9477,7 @@ pub struct SessionRecordingResponse {
 // terminal snapshot-moments recorded in the session's `recording.ahr` through
 // these RPCs, which the server answers from a locally-held recording (or, from
 // M15 on, by delegating to the session's executor). These types are distinct
-// from the `/timeline` + `/moments` AgentFS filesystem-snapshot surface: they
+// from the `/timeline` + `/moments` AgentHarborFS filesystem-snapshot surface: they
 // carry the terminal byte-anchors and scrollback line indices a viewer's
 // `all_snapshots()` needs, which the filesystem-oriented `SessionMoment`
 // deliberately does not model.
@@ -9510,8 +9510,8 @@ pub struct RecordingMoment {
     pub terminal_line: usize,
     /// Cursor column at snapshot time — matches `ah_recorder::Snapshot::column`.
     pub column: usize,
-    /// Session-Sharing M16: the AgentFS filesystem-snapshot id this terminal
-    /// moment is correlated with, when the recorder captured an AgentFS snapshot
+    /// Session-Sharing M16: the AgentHarborFS filesystem-snapshot id this terminal
+    /// moment is correlated with, when the recorder captured an AgentHarborFS snapshot
     /// at this PTY byte anchor (in-VM path). A follower seeking this moment can
     /// browse the tree or diff at that moment via the `/sessions/{id}/snapshots`
     /// and `/diff` endpoints against this id. It is `None` for moments without
@@ -9522,19 +9522,19 @@ pub struct RecordingMoment {
     pub fs_snapshot_id: Option<String>,
 }
 
-/// Session-Sharing M16: label convention that carries an AgentFS
+/// Session-Sharing M16: label convention that carries an AgentHarborFS
 /// filesystem-snapshot id on a terminal `RecSnapshot` moment.
 ///
 /// The recorder's `RecSnapshot` record only has a numeric `snapshot_id` (an
 /// AHR-local counter) and a free-form `label` string — it has no dedicated slot
-/// for the AgentFS snapshot id (which is a provider string, e.g. a hash or
-/// UUID). So the in-VM emission path (`AgentFsSnapshotTrigger` →
-/// `PassthroughRecorder`) encodes the AgentFS snapshot id into the terminal
+/// for the AgentHarborFS snapshot id (which is a provider string, e.g. a hash or
+/// UUID). So the in-VM emission path (`AgentHarborFsSnapshotTrigger` →
+/// `PassthroughRecorder`) encodes the AgentHarborFS snapshot id into the terminal
 /// moment's label with this prefix, and the M13 moment-index renderer decodes it
 /// back into [`RecordingMoment::fs_snapshot_id`].
-pub const FS_SNAPSHOT_MOMENT_LABEL_PREFIX: &str = "agentfs-snapshot:";
+pub const FS_SNAPSHOT_MOMENT_LABEL_PREFIX: &str = "agentharborfs-snapshot:";
 
-/// Build the terminal-moment label that carries an AgentFS snapshot id
+/// Build the terminal-moment label that carries an AgentHarborFS snapshot id
 /// (Session-Sharing M16). The optional `human` label (e.g. the shim
 /// file-write description) is preserved after a `|` separator so the moment
 /// keeps a readable label too.
@@ -9689,14 +9689,14 @@ pub struct RecordingHistoryResponse {
     pub events: Vec<RecordingHistoryEvent>,
 }
 
-/// AgentFS branch reference used in branch-derived responses.
+/// AgentHarborFS branch reference used in branch-derived responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsBranchReference {
+pub struct AgentHarborFsBranchReference {
     /// Reference kind. Always `branch`.
     pub kind: String,
-    /// Local AgentFS branch ID.
+    /// Local AgentHarborFS branch ID.
     pub id: String,
 }
 
@@ -9711,12 +9711,12 @@ pub struct SessionReference {
     pub id: String,
 }
 
-/// Metadata for a task-management AgentFS branch.
+/// Metadata for a task-management AgentHarborFS branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsBranchInfo {
-    /// Local AgentFS branch ID.
+pub struct AgentHarborFsBranchInfo {
+    /// Local AgentHarborFS branch ID.
     pub id: String,
     /// Optional human-readable branch name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9740,15 +9740,15 @@ pub struct AgentFsBranchInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ListAgentFsBranchesResponse {
-    pub branches: Vec<AgentFsBranchInfo>,
+pub struct ListAgentHarborFsBranchesResponse {
+    pub branches: Vec<AgentHarborFsBranchInfo>,
 }
 
 /// Response for `DELETE /api/v1/branches/{id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct DeleteAgentFsBranchResponse {
+pub struct DeleteAgentHarborFsBranchResponse {
     pub id: String,
     pub deleted: bool,
 }
@@ -9757,9 +9757,9 @@ pub struct DeleteAgentFsBranchResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsBranchDiffResponse {
+pub struct AgentHarborFsBranchDiffResponse {
     /// Branch whose base/head snapshots were diffed.
-    pub subject: AgentFsBranchReference,
+    pub subject: AgentHarborFsBranchReference,
     /// Branch base snapshot.
     pub from: SnapshotReference,
     /// Branch head snapshot.
@@ -9828,11 +9828,11 @@ pub struct BranchFsConflictMetadata {
     pub expected_head: String,
 }
 
-/// Query parameters for AgentFS manifest endpoints.
+/// Query parameters for AgentHarborFS manifest endpoints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsManifestQuery {
+pub struct AgentHarborFsManifestQuery {
     /// Optional relative POSIX path prefix, e.g. `src/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
@@ -9851,11 +9851,11 @@ pub struct AgentFsManifestQuery {
     pub token: Option<String>,
 }
 
-/// Snapshot payload mode for AgentFS AHR export endpoints.
+/// Snapshot payload mode for AgentHarborFS AHR export endpoints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
-pub enum AgentFsAhrIncludeSnapshot {
+pub enum AgentHarborFsAhrIncludeSnapshot {
     /// Carry every non-directory blob from the manifest.
     #[default]
     Full,
@@ -9864,7 +9864,7 @@ pub enum AgentFsAhrIncludeSnapshot {
     Slim,
 }
 
-impl AgentFsAhrIncludeSnapshot {
+impl AgentHarborFsAhrIncludeSnapshot {
     /// Stable query/header value.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -9874,14 +9874,14 @@ impl AgentFsAhrIncludeSnapshot {
     }
 }
 
-/// Query parameters for `GET /api/v1/agentfs/{branches|snapshots}/{id}/ahr`.
+/// Query parameters for `GET /api/v1/agentharborfs/{branches|snapshots}/{id}/ahr`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsAhrExportQuery {
+pub struct AgentHarborFsAhrExportQuery {
     /// Snapshot payload mode. Defaults to `full`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_snapshot: Option<AgentFsAhrIncludeSnapshot>,
+    pub include_snapshot: Option<AgentHarborFsAhrIncludeSnapshot>,
     /// Legacy single-user capability token query parameter.
     ///
     /// Multi-tenant deployments ignore query-string share tokens and require
@@ -9891,31 +9891,31 @@ pub struct AgentFsAhrExportQuery {
     pub token: Option<String>,
 }
 
-impl AgentFsAhrExportQuery {
-    pub fn include_snapshot_mode(&self) -> AgentFsAhrIncludeSnapshot {
+impl AgentHarborFsAhrExportQuery {
+    pub fn include_snapshot_mode(&self) -> AgentHarborFsAhrIncludeSnapshot {
         self.include_snapshot.unwrap_or_default()
     }
 }
 
-/// Filesystem object kind returned by AgentFS sync manifests.
+/// Filesystem object kind returned by AgentHarborFS sync manifests.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub enum AgentFsManifestEntryKind {
+pub enum AgentHarborFsManifestEntryKind {
     File,
     Directory,
     Symlink,
 }
 
-/// One inode entry in an AgentFS sync manifest.
+/// One inode entry in an AgentHarborFS sync manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsManifestEntry {
+pub struct AgentHarborFsManifestEntry {
     /// Relative POSIX path from the snapshot root.
     pub path: String,
     /// File, directory, or symlink.
-    pub kind: AgentFsManifestEntryKind,
+    pub kind: AgentHarborFsManifestEntryKind,
     /// BLAKE3 content hash for files/symlinks; directory-data hash for directories.
     pub hash: String,
     /// Payload size in bytes. Directories report zero.
@@ -9933,11 +9933,11 @@ pub struct AgentFsManifestEntry {
     pub mtime_nanos: Option<i128>,
 }
 
-/// Response for AgentFS branch/snapshot manifest endpoints.
+/// Response for AgentHarborFS branch/snapshot manifest endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsManifestResponse {
+pub struct AgentHarborFsManifestResponse {
     /// Manifest schema version.
     pub version: u32,
     /// Source kind: `branch` or `snapshot`.
@@ -9952,7 +9952,7 @@ pub struct AgentFsManifestResponse {
     pub manifest_hash: String,
     /// Entries in this page.
     #[serde(default)]
-    pub entries: Vec<AgentFsManifestEntry>,
+    pub entries: Vec<AgentHarborFsManifestEntry>,
     /// Number of entries after applying `prefix`, before pagination.
     pub total_entries: usize,
     /// Cursor for the next page, absent when this is the last page.
@@ -9964,7 +9964,7 @@ pub struct AgentFsManifestResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsMaterializationStatus {
+pub struct AgentHarborFsMaterializationStatus {
     pub state: String,
     pub files_total: usize,
     pub files_materialized: usize,
@@ -9976,7 +9976,7 @@ pub struct AgentFsMaterializationStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsFetchStatus {
+pub struct AgentHarborFsFetchStatus {
     pub state: String,
     pub blobs_total: usize,
     pub blobs_fetched: usize,
@@ -9986,11 +9986,11 @@ pub struct AgentFsFetchStatus {
     pub missing_blobs: Vec<String>,
 }
 
-/// Response for `GET /api/v1/agentfs/branches/{id}/status`.
+/// Response for `GET /api/v1/agentharborfs/branches/{id}/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsBranchStatusResponse {
+pub struct AgentHarborFsBranchStatusResponse {
     pub branch_id: String,
     pub head_snapshot_id: String,
     pub source: String,
@@ -10001,17 +10001,17 @@ pub struct AgentFsBranchStatusResponse {
     /// Source branch URL/id when this status represents a forked writable import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
-    pub materialization: AgentFsMaterializationStatus,
-    pub fetch: AgentFsFetchStatus,
+    pub materialization: AgentHarborFsMaterializationStatus,
+    pub fetch: AgentHarborFsFetchStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub import: Option<AgentFsImportEvidence>,
+    pub import: Option<AgentHarborFsImportEvidence>,
 }
 
-/// Materialization strategy for `POST /api/v1/agentfs/imports`.
+/// Materialization strategy for `POST /api/v1/agentharborfs/imports`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub enum AgentFsImportMaterializationMode {
+pub enum AgentHarborFsImportMaterializationMode {
     /// Import the remote manifest now and fetch verified blobs lazily on read.
     #[default]
     Lazy,
@@ -10020,46 +10020,46 @@ pub enum AgentFsImportMaterializationMode {
     FullAhr,
 }
 
-/// Request for `POST /api/v1/agentfs/imports`.
+/// Request for `POST /api/v1/agentharborfs/imports`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct CreateAgentFsImportRequest {
+pub struct CreateAgentHarborFsImportRequest {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     /// Optional materialization mode. Omitted requests preserve the original
     /// lazy manifest/blob-fetch behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub materialization_mode: Option<AgentFsImportMaterializationMode>,
+    pub materialization_mode: Option<AgentHarborFsImportMaterializationMode>,
 }
 
-/// Response for `POST /api/v1/agentfs/imports`.
+/// Response for `POST /api/v1/agentharborfs/imports`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct CreateAgentFsImportResponse {
+pub struct CreateAgentHarborFsImportResponse {
     pub import_id: String,
     pub branch_id: String,
     pub mount_path: String,
     pub source_url: String,
 }
 
-/// Response for `DELETE /api/v1/agentfs/imports/{id}`.
+/// Response for `DELETE /api/v1/agentharborfs/imports/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct DeleteAgentFsImportResponse {
+pub struct DeleteAgentHarborFsImportResponse {
     pub import_id: String,
     pub branch_id: String,
     pub deleted: bool,
 }
 
-/// Request for `POST /api/v1/agentfs/branches/{id}/prefetch`.
+/// Request for `POST /api/v1/agentharborfs/branches/{id}/prefetch`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsPrefetchRequest {
+pub struct AgentHarborFsPrefetchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10068,11 +10068,11 @@ pub struct AgentFsPrefetchRequest {
     pub limit: Option<usize>,
 }
 
-/// Response for `POST /api/v1/agentfs/branches/{id}/prefetch`.
+/// Response for `POST /api/v1/agentharborfs/branches/{id}/prefetch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsPrefetchResponse {
+pub struct AgentHarborFsPrefetchResponse {
     pub branch_id: String,
     pub requested_blobs: usize,
     pub fetched_blobs: usize,
@@ -10080,12 +10080,12 @@ pub struct AgentFsPrefetchResponse {
     pub already_local_blobs: usize,
 }
 
-/// Request for `POST /api/v1/agentfs/share`.
+/// Request for `POST /api/v1/agentharborfs/share`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct CreateAgentFsShareRequest {
-    /// AgentFS branch or snapshot identifier to share.
+pub struct CreateAgentHarborFsShareRequest {
+    /// AgentHarborFS branch or snapshot identifier to share.
     pub identifier: String,
     /// Resource scope, currently `branch` or `snapshot`.
     pub scope: String,
@@ -10093,11 +10093,11 @@ pub struct CreateAgentFsShareRequest {
     pub ttl: String,
 }
 
-/// Response for `POST /api/v1/agentfs/share`.
+/// Response for `POST /api/v1/agentharborfs/share`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct CreateAgentFsShareResponse {
+pub struct CreateAgentHarborFsShareResponse {
     /// Stable revocation identifier. This is not the bearer token.
     pub token_id: String,
     /// Raw bearer token. Redact this in logs.
@@ -10109,17 +10109,17 @@ pub struct CreateAgentFsShareResponse {
     ///
     /// In multi-tenant deployments this URL intentionally omits the raw bearer
     /// token; callers must use the separate `token` field as
-    /// `Authorization: Bearer <token>` when fetching shared AgentFS resources.
+    /// `Authorization: Bearer <token>` when fetching shared AgentHarborFS resources.
     /// Single-user compatibility deployments may still embed the token in the
     /// URL for older local workflows.
     pub url: String,
 }
 
-/// Response for `DELETE /api/v1/agentfs/share/{token_id}`.
+/// Response for `DELETE /api/v1/agentharborfs/share/{token_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct DeleteAgentFsShareResponse {
+pub struct DeleteAgentHarborFsShareResponse {
     pub token_id: String,
     pub revoked: bool,
 }
@@ -10128,7 +10128,7 @@ pub struct DeleteAgentFsShareResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsImportEvidence {
+pub struct AgentHarborFsImportEvidence {
     pub import_id: String,
     pub source_base_url: String,
     pub source_branch_id: String,
@@ -10139,16 +10139,16 @@ pub struct AgentFsImportEvidence {
     pub snapshot_index_entries: usize,
     #[serde(default)]
     pub snapshot_index_blob_reads: u64,
-    pub verified_blobs: Vec<AgentFsVerifiedBlobEvidence>,
+    pub verified_blobs: Vec<AgentHarborFsVerifiedBlobEvidence>,
     #[serde(default)]
-    pub errors: Vec<AgentFsImportErrorEvidence>,
+    pub errors: Vec<AgentHarborFsImportErrorEvidence>,
 }
 
 /// Per-blob verification evidence for imported content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsVerifiedBlobEvidence {
+pub struct AgentHarborFsVerifiedBlobEvidence {
     pub hash: String,
     pub size: u64,
 }
@@ -10157,7 +10157,7 @@ pub struct AgentFsVerifiedBlobEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AgentFsImportErrorEvidence {
+pub struct AgentHarborFsImportErrorEvidence {
     pub kind: String,
     pub path: Option<String>,
     pub expected_hash: Option<String>,

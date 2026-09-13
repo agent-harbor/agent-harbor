@@ -80,7 +80,7 @@
     - Regenerated affected frontend/rest-client outputs and applied formatting
       churn from rustfmt, cargo-sort, and prettier without changing test
       assertions or adding new skips.
-    - Hardened full-suite resource scheduling for shared AgentFS mounts,
+    - Hardened full-suite resource scheduling for shared AgentHarborFS mounts,
       unified E2E orchestrator instances, snapshot-indicator agent runs, and
       manual remote smoke tests so production-like subprocess tests pass under
       realistic workspace-wide load.
@@ -93,7 +93,7 @@
     - Ensured REST matrix harnesses stop in-process servers and child agent
       runners before the next matrix cell while preserving workspaces for
       filesystem assertions.
-    - Gave AgentFS starting-point tests unique FUSE repo directories and a file
+    - Gave AgentHarborFS starting-point tests unique FUSE repo directories and a file
       lock so the running daemon and shared mount can be exercised safely in the
       full suite.
 
@@ -107,7 +107,7 @@
     - .config/nextest.toml - Resource scheduling for full-suite shared-daemon and subprocess-heavy tests.
     - crates/ah-daemon/src/lifecycle.rs - Idle-reset lifecycle test synchronized with accepted handler events.
     - crates/ah-rest-server/src/executor.rs - Terminal-session cleanup removes stale running handles without changing final status.
-    - crates/ah-starting-point/tests/host_fs_agentfs.rs - AgentFS FUSE starting-point tests use isolated repos and a file lock.
+    - crates/ah-starting-point/tests/host_fs_agentharborfs.rs - AgentHarborFS FUSE starting-point tests use isolated repos and a file lock.
     - tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs - REST E2E harness isolates Agent Harbor state and exposes runtime shutdown.
     - tests/e2e-tests/acp-client-runs-scenario/src/sandboxed_matrix_runner.rs - Matrix cells stop REST/runtime processes before verification continues.
     - tests/ide-e2e/vim/tests/multiplexer_dispatch.rs - Zellij Neovim dispatch test runs a controlled headless driver process.
@@ -181,7 +181,7 @@
     has a non-empty upgrade stance, and fails when the table does not name the
     packaging channel that ships the component.
 
-    The first run exposed stale stance coverage for portable `agentfs-fuse`,
+    The first run exposed stale stance coverage for portable `agentharborfs-fuse`,
     portable and Docker `ah-fs-snapshots-daemon`, portable and nFPM bundled AI
     tools, portable sandbox tools, and nFPM Electron assets. `Packaging.md` now
     names those channels explicitly and adds stance rows for package hooks,
@@ -212,7 +212,7 @@
     - crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs - Manifest-driven package stance and spec-linkage tests.
     - packaging/nfpm/agent-harbor.yaml - Native Linux full package manifest.
     - packaging/nfpm/agent-harbor-cli.yaml - Native Linux CLI package manifest.
-    - packaging/nfpm/agent-harbor-fs.yaml - Native Linux AgentFS package manifest.
+    - packaging/nfpm/agent-harbor-fs.yaml - Native Linux AgentHarborFS package manifest.
     - packaging/nfpm/agent-harbor-ai-tools.yaml - Native Linux bundled agent package manifest.
     - packaging/homebrew/agent-harbor.rb - Homebrew formula payload manifest.
     - packaging/homebrew/agent-harbor.rb.cask - Homebrew cask payload manifest.
@@ -422,15 +422,15 @@
    by package activation or cleanup.
 
 *** Deliverables
-    - [X] Add live-reference tracking for AgentFS FUSE and WinFsp hosts.
+    - [X] Add live-reference tracking for AgentHarborFS FUSE and WinFsp hosts.
     - [X] Add cleanup protection for interpose shims and mapped DLLs.
     - [X] Make `ah-fs-snapshots-daemon` package/service upgrade behavior explicit and tested.
     - [X] Stage macOS FSKit extension upgrades without claiming hot swap under active mounts.
 
 *** Verification
-    - test_name: e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch
+    - test_name: e2e_hot_upgrade_agentharborfs_fuse_mount_survives_activation_switch
       file: crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs
-      description: Proves an active Linux AgentFS FUSE mount continues after activation switch and blocks cleanup of its version root.
+      description: Proves an active Linux AgentHarborFS FUSE mount continues after activation switch and blocks cleanup of its version root.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store.
     - test_name: e2e_hot_upgrade_winfsp_host_payload_is_not_overwritten
       file: crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs
@@ -465,7 +465,7 @@
     Linux M4 test asserts the mapped reference exists and does not silently pass
     when `/proc` evidence is missing.
 
-    Linux AgentFS FUSE coverage is a real local mount-survival test against the
+    Linux AgentHarborFS FUSE coverage is a real local mount-survival test against the
     already-running worktree `ah-fs-snapshots-daemon`. The test does not start,
     stop, restart, or unmount the helper. It queries the worktree-specific
     daemon socket through `ah-fs-snapshots-daemonctl`, asserts state `running`,
@@ -652,7 +652,7 @@
     - test_name: just lint-rust
       file: Justfile
       description: Final Rust lint gate after hot-upgrade implementation.
-      status: passed locally 2026-05-24; cargo clippy completed successfully for the workspace excluding agentfs-fuse-host.
+      status: passed locally 2026-05-24; cargo clippy completed successfully for the workspace excluding agentharborfs-fuse-host.
     - test_name: prek run --all-files
       description: Final pre-commit gate after hot-upgrade implementation.
       status: passed locally 2026-05-24 via `prek run --all-files` after staging the intended uncommitted M6 patch for hook validation; all hooks passed.

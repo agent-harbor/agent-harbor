@@ -16,7 +16,7 @@
 //   That would overwrite the extension's FSKit-specific entitlements (app-sandbox,
 //   fskit.fsmodule) with Electron helper entitlements (allow-jit, allow-unsigned-
 //   executable-memory). The signIgnore regex in electron-builder.yml tells
-//   @electron/osx-sign to skip AgentFSKitExtension.appex entirely, preserving
+//   @electron/osx-sign to skip AgentHarborFSKitExtension.appex entirely, preserving
 //   the correct signature we apply here.
 //
 // WHY separate entitlements:
@@ -55,7 +55,12 @@ exports.default = async function afterPack(context) {
   // pass so the rpath we add is covered by the final signature.
   await fixupOnnxRuntimeDylibs(appPath);
 
-  const extensionPath = path.join(appPath, 'Contents', 'Extensions', 'AgentFSKitExtension.appex');
+  const extensionPath = path.join(
+    appPath,
+    'Contents',
+    'Extensions',
+    'AgentHarborFSKitExtension.appex',
+  );
 
   if (!fs.existsSync(extensionPath)) {
     console.log('  No FSKit extension found in bundle, skipping extension signing');
@@ -74,9 +79,9 @@ exports.default = async function afterPack(context) {
     'adapters',
     'macos',
     'xcode',
-    'AgentFSKitExtension',
-    'AgentFSKitExtension',
-    'AgentFSKitExtension.entitlements',
+    'AgentHarborFSKitExtension',
+    'AgentHarborFSKitExtension',
+    'AgentHarborFSKitExtension.entitlements',
   );
 
   const keychain = process.env.CODESIGN_KEYCHAIN || '';
@@ -118,7 +123,12 @@ exports.default = async function afterPack(context) {
   // codesign --deep doesn't properly bind the binary to the bundle's
   // Info.plist for appex bundles, producing a malformed signature where
   // the bundle "Executable" points to Info.plist instead of the Mach-O.
-  const extensionBinary = path.join(extensionPath, 'Contents', 'MacOS', 'AgentFSKitExtension');
+  const extensionBinary = path.join(
+    extensionPath,
+    'Contents',
+    'MacOS',
+    'AgentHarborFSKitExtension',
+  );
 
   console.log('  Signing FSKit extension binary...');
   execFileSync(

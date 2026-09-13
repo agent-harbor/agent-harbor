@@ -4,7 +4,7 @@
 //! Server state management
 
 use crate::{
-    agentfs_snapshots::AgentFsSnapshotManager,
+    agentharborfs_snapshots::AgentHarborFsSnapshotManager,
     ahr_events::AhrEventWriterRegistry,
     branch_maintenance_catalog::DbLayer4ArtifactCatalog,
     branch_maintenance_command_builder::CommandBackedLayer4ArtifactBuilder,
@@ -2267,8 +2267,8 @@ pub struct AppState {
     /// handlers in a real-hosted process.
     pub background_session_store: Arc<dyn SessionStore>,
 
-    /// AgentFS task-management snapshot service.
-    pub agentfs_snapshots: Arc<dyn AgentFsSnapshotManager>,
+    /// AgentHarborFS task-management snapshot service.
+    pub agentharborfs_snapshots: Arc<dyn AgentHarborFsSnapshotManager>,
 
     /// Optional task controller for lifecycle operations
     pub task_controller: Option<Arc<dyn TaskController>>,
@@ -2898,7 +2898,7 @@ pub struct AppState {
     pub executor_presence: std::sync::Arc<crate::executor_presence::ExecutorPresenceRegistry>,
 
     /// Executor-Enrollment M15: optional router that maps a session_id
-    /// to either local AgentFS state or a remote executor + pull-RPC
+    /// to either local AgentHarborFS state or a remote executor + pull-RPC
     /// transport. `None` means "this build has no executor routing
     /// wired" → every session is treated as server-resident (the M14
     /// behavior). Tests inject a [`crate::executor_routing::StaticExecutorRouter`].

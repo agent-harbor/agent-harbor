@@ -255,7 +255,7 @@ fn verify_retarget_behavior_windows_doc() {
         .parent()
         .unwrap_or_else(|| panic!("tests directory has no parent"))
         .to_path_buf();
-    let doc = root.join("specs/Public/AgentFS/Retarget-Behavior-Windows.md");
+    let doc = root.join("specs/Public/AgentHarborFS/Retarget-Behavior-Windows.md");
     let doc_text =
         fs::read_to_string(&doc).unwrap_or_else(|err| panic!("read {}: {err}", doc.display()));
     assert!(doc_text.contains("M35 status: blocked"));
@@ -273,7 +273,7 @@ fn verify_retarget_behavior_windows_doc() {
         let text =
             fs::read_to_string(root.join(prd)).unwrap_or_else(|err| panic!("read {prd}: {err}"));
         assert!(
-            text.contains("../AgentFS/Retarget-Behavior-Windows.md"),
+            text.contains("../AgentHarborFS/Retarget-Behavior-Windows.md"),
             "{prd} must cite the Windows characterization report"
         );
     }

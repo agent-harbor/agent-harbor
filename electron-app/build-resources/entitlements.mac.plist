@@ -12,7 +12,7 @@
 	<true/>
 
 	<!-- FSKit filesystem module capability -->
-	<!-- Required to host the AgentFSKitExtension -->
+	<!-- Required to host the AgentHarborFSKitExtension -->
 	<key>com.apple.developer.fskit.fsmodule</key>
 	<true/>
 

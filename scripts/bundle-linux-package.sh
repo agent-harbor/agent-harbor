@@ -43,7 +43,7 @@
 # M13: Linux Package Split
 # -------------------------
 # As part of M13, the agent-harbor package is split into modular components:
-#   - agent-harbor-fs:  AgentFS filesystem components, depends on fuse3
+#   - agent-harbor-fs:  AgentHarborFS filesystem components, depends on fuse3
 #   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, depends on agent-harbor-fs
 #   - agent-harbor:     Meta package depending on agent-harbor-cli
 #

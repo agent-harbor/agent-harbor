@@ -1252,8 +1252,8 @@ mod session_metadata_tests {
         args.remote_starting_point = Some(
             serde_json::json!({
                 "transport": "ssh",
-                "mode": "agentfs",
-                "server_mode": "agentfs",
+                "mode": "agentharborfs",
+                "server_mode": "agentharborfs",
                 "starting_point": {
                     "managed": false,
                     "selector": null,
@@ -1289,7 +1289,7 @@ mod session_metadata_tests {
         );
         assert_eq!(
             remote["mode"].as_str(),
-            Some("agentfs"),
+            Some("agentharborfs"),
             "payload must record selected remote mode: {payload}; {}",
             log_failure_hint(&log)
         );
@@ -6382,7 +6382,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // trigger snapshots — this filters out git internals, node workers, etc.
     //
     // TODO: Add a has_changes check to skip snapshots when the workspace is
-    // clean. AgentFS can track dirty state internally (cheapest). Git needs
+    // clean. AgentHarborFS can track dirty state internally (cheapest). Git needs
     // `git diff-index --quiet HEAD`. Benchmark in fs-snapshots E2E tests.
     tokio::spawn(async move {
         let mut direct_children = DirectChildTracker::default();

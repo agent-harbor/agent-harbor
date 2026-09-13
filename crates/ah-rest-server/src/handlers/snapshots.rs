@@ -1,15 +1,15 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! AgentFS task-management snapshot REST endpoints.
+//! AgentHarborFS task-management snapshot REST endpoints.
 
 use crate::{
-    agentfs_snapshots::CreateAgentFsSnapshot,
+    agentharborfs_snapshots::CreateAgentHarborFsSnapshot,
     config::DeploymentMode,
     error::{ServerError, ServerResult},
-    handlers::agentfs::{
-        allow_unscoped_agentfs, require_agentfs_branch_reference_access,
-        require_agentfs_snapshot_access, tenant_id_string,
+    handlers::agentharborfs::{
+        allow_unscoped_agentharborfs, require_agentharborfs_branch_reference_access,
+        require_agentharborfs_snapshot_access, tenant_id_string,
     },
     handlers::tasks::validate_workspace_path,
     middleware::tenant::{AuthenticatedTenantPrincipal, request_can_access_team_scope},
@@ -70,10 +70,10 @@ async fn list_snapshots_scoped(
             .map_err(|err| ServerError::BadRequest(format!("Invalid workspace path: {}", err)))?;
     }
 
-    let response = state.agentfs_snapshots.list_snapshots_for_tenant(
+    let response = state.agentharborfs_snapshots.list_snapshots_for_tenant(
         &query,
         &tenant_id_string(tenant_ctx),
-        allow_unscoped_agentfs(state),
+        allow_unscoped_agentharborfs(state),
     )?;
     Ok(redacted_json_response(response, policy))
 }
@@ -98,9 +98,9 @@ pub async fn create_snapshot(
     )
     .await?;
     if let Some(branch_id) = request.branch_id.as_deref() {
-        require_agentfs_branch_reference_access(&state, &tenant_ctx, branch_id)?;
+        require_agentharborfs_branch_reference_access(&state, &tenant_ctx, branch_id)?;
     }
-    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
         workspace_path,
         session_id: request.session_id,
         branch_id: request.branch_id,
@@ -140,9 +140,9 @@ async fn get_snapshot_scoped(
     id: String,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
-    require_agentfs_snapshot_access(state, tenant_ctx, &id)?;
+    require_agentharborfs_snapshot_access(state, tenant_ctx, &id)?;
     Ok(redacted_json_response(
-        state.agentfs_snapshots.get_snapshot(&id)?,
+        state.agentharborfs_snapshots.get_snapshot(&id)?,
         policy,
     ))
 }
@@ -152,8 +152,8 @@ pub async fn delete_snapshot(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<DeleteSnapshotResponse>> {
-    require_agentfs_snapshot_access(&state, &tenant_ctx, &id)?;
-    Ok(Json(state.agentfs_snapshots.delete_snapshot(&id)?))
+    require_agentharborfs_snapshot_access(&state, &tenant_ctx, &id)?;
+    Ok(Json(state.agentharborfs_snapshots.delete_snapshot(&id)?))
 }
 
 pub async fn diff_snapshots(
@@ -190,10 +190,10 @@ async fn diff_snapshots_scoped(
     query: SnapshotDiffQuery,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
-    require_agentfs_snapshot_access(state, tenant_ctx, &id)?;
-    require_agentfs_snapshot_access(state, tenant_ctx, &query.against)?;
+    require_agentharborfs_snapshot_access(state, tenant_ctx, &id)?;
+    require_agentharborfs_snapshot_access(state, tenant_ctx, &query.against)?;
     Ok(redacted_json_response(
-        state.agentfs_snapshots.diff_snapshots(&id, &query.against)?,
+        state.agentharborfs_snapshots.diff_snapshots(&id, &query.against)?,
         policy,
     ))
 }
@@ -223,7 +223,7 @@ async fn resolve_snapshot_workspace(
                 .session_team_scope_for_tenant(
                     session_id,
                     &tenant_id_string(tenant_ctx),
-                    allow_unscoped_agentfs(state),
+                    allow_unscoped_agentharborfs(state),
                 )
                 .await
                 .map_err(|error| {
@@ -240,7 +240,7 @@ async fn resolve_snapshot_workspace(
                 .get_session_for_tenant(
                     session_id,
                     &tenant_id_string(tenant_ctx),
-                    allow_unscoped_agentfs(state),
+                    allow_unscoped_agentharborfs(state),
                 )
                 .await?
             else {

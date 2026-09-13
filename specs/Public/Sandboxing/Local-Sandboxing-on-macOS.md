@@ -2,7 +2,7 @@
 
 - Provide a developer‑illusion environment on macOS: familiar paths, tools, and configs; host build caches usable in place.
 
-- Maintain a hardened posture with no publicly known escape paths (defense‑in‑depth across AgentFS, chroot, Seatbelt, and Endpoint Security).
+- Maintain a hardened posture with no publicly known escape paths (defense‑in‑depth across AgentHarborFS, chroot, Seatbelt, and Endpoint Security).
 
 - Default to a dynamic read allow‑list for filesystem access (block‑until‑approved); offer a static RO/overlay mode for trusted sessions.
 
@@ -12,7 +12,7 @@
 
 — macOS mechanisms —
 
-- Filesystem isolation: FSKit‑backed AgentFS overlay with per‑process branch binding, chroot into the AgentFS root, and Seatbelt (SBPL) profile applied.
+- Filesystem isolation: FSKit‑backed AgentHarborFS overlay with per‑process branch binding, chroot into the AgentHarborFS root, and Seatbelt (SBPL) profile applied.
 
 - Dynamic policy: Endpoint Security (ES) authorization for filesystem opens/execs, signals/trace (debug), and outbound network connects.
 
@@ -26,7 +26,7 @@
 
 - Objective: prevent writes outside approved locations; prevent reads of sensitive data without explicit approval; prevent process and network visibility/collision with the host.
 
-- Defense‑in‑depth: AgentFS (view and write policy), chroot (path confinement), Seatbelt (deny‑by‑default capability surface), and ES (dynamic gating + auditing).
+- Defense‑in‑depth: AgentHarborFS (view and write policy), chroot (path confinement), Seatbelt (deny‑by‑default capability surface), and ES (dynamic gating + auditing).
 
 ---
 
@@ -40,7 +40,7 @@
 
 - Code signing and hardened runtime as required by Apple for system extensions; development provisioning profiles during development.
 
-- FSKit host app + filesystem extension installed (for AgentFS mount control), or equivalent mechanism to mount AgentFS.
+- FSKit host app + filesystem extension installed (for AgentHarborFS mount control), or equivalent mechanism to mount AgentHarborFS.
 
 ---
 
@@ -81,9 +81,9 @@ The Seatbelt (SBPL) profile restricts `process‑info*` and task access operatio
 
 ### 5.1 Baseline
 
-- Present the host filesystem at its usual locations to preserve developer muscle memory, overlaid by AgentFS.
+- Present the host filesystem at its usual locations to preserve developer muscle memory, overlaid by AgentHarborFS.
 
-- Flip the majority of the tree to read‑only within the AgentFS/seatbelt view; writable carve‑outs provided explicitly.
+- Flip the majority of the tree to read‑only within the AgentHarborFS/seatbelt view; writable carve‑outs provided explicitly.
 
 - Writable areas:
   - Project working directory/ies.
@@ -183,9 +183,9 @@ Notes:
 
 #### Chroot privilege requirements
 
-- The `chroot(2)` system call requires `root` privileges on macOS. This affects both the AgentFS interpose and FSKit-based isolation strategies.
+- The `chroot(2)` system call requires `root` privileges on macOS. This affects both the AgentHarborFS interpose and FSKit-based isolation strategies.
 
-- **AgentFS interpose**: Does not strictly require chroot because the interpose library can rewrite all file accesses of the sandboxed process via DYLD injection. However, chroot provides defense-in-depth by ensuring path namespace isolation even if the interpose library is bypassed.
+- **AgentHarborFS interpose**: Does not strictly require chroot because the interpose library can rewrite all file accesses of the sandboxed process via DYLD injection. However, chroot provides defense-in-depth by ensuring path namespace isolation even if the interpose library is bypassed.
 
 - **FSKit-based isolation**: Requires chroot because the overlay filesystem must be mounted in a directory different from the original paths. The FSKit mount presents the overlaid view at a specific mount point, and chroot is necessary to make this view appear at `/` for the sandboxed process.
 
@@ -255,7 +255,7 @@ To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a priv
   - POSIX resource limits for file descriptors, core size, and address space.
   - CPU throttling via process priority/QoS adjustments and periodic supervision.
   - Memory pressure monitoring with soft/hard thresholds; supervisor can terminate on breach.
-  - Optional I/O throttling via controlled access to heavy I/O paths (AgentFS policy) and back‑pressure in the supervisor.
+  - Optional I/O throttling via controlled access to heavy I/O paths (AgentHarborFS policy) and back‑pressure in the supervisor.
 
 - Expose live metrics to the supervisor for observability.
 
@@ -276,7 +276,7 @@ To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a priv
 ```
 ah sandbox [OPTIONS] -- CMD [ARGS...]
 
-DESCRIPTION: Launch a macOS sandboxed session (AgentFS + chroot + Seatbelt + ES) and run CMD.
+DESCRIPTION: Launch a macOS sandboxed session (AgentHarborFS + chroot + Seatbelt + ES) and run CMD.
 
 OPTIONS:
   --mode <dynamic|static>          Dynamic approvals (default) or static RO/overlay mode
@@ -326,7 +326,7 @@ Components
 
 - Privileged daemon (`ah-fs-snapshots-daemon`, runs as `root`): Receives launch requests via Unix domain socket; performs chroot, privilege drop (`setuid`/`setgid`), Seatbelt application, and workload execution. Manages PTY slave FD forwarding (received via `SCM_RIGHTS`), session socket multiplexing, and cleanup of chroot environments.
 
-- FSKit host app + filesystem extension: Provides AgentFS overlay with per‑process branch binding and XPC control. (Future milestone: not yet integrated with daemon.)
+- FSKit host app + filesystem extension: Provides AgentHarborFS overlay with per‑process branch binding and XPC control. (Future milestone: not yet integrated with daemon.)
 
 - Endpoint Security system extension: Subscribes to AUTH_OPEN, AUTH_EXEC, AUTH_SIGNAL, AUTH_TRACE/GET_TASK, AUTH_SOCKET_CONNECT, and AUTH_SOCKET_BIND; enforces policy and communicates with supervisor for approvals. (Future milestone: not yet implemented.)
 
@@ -338,7 +338,7 @@ High‑level flow (current implementation with chroot + Seatbelt)
 
 2. CLI sends a launch request to the privileged daemon via Unix socket, including the PTY slave FD via `SCM_RIGHTS` ancillary data.
 
-3. Daemon (as `root`) prepares the chroot environment: mirrors workspace paths, copies sandbox-tools binaries to `/bin` and `/usr/bin` within chroot, and mirrors the AgentFS interpose socket.
+3. Daemon (as `root`) prepares the chroot environment: mirrors workspace paths, copies sandbox-tools binaries to `/bin` and `/usr/bin` within chroot, and mirrors the AgentHarborFS interpose socket.
 
 4. Daemon calls `chroot(2)`, then drops privileges to the user's UID/GID via `setuid(2)`/`setgid(2)`.
 
@@ -366,11 +366,11 @@ High‑level flow (future with FSKit + ES)
 
 ---
 
-## 16) AgentFS + Seatbelt integration
+## 16) AgentHarborFS + Seatbelt integration
 
-- AgentFS presents a mostly read‑only view with explicit writable carve‑outs; per‑process branches ensure isolation across concurrent sessions.
+- AgentHarborFS presents a mostly read‑only view with explicit writable carve‑outs; per‑process branches ensure isolation across concurrent sessions.
 
-- Launcher applies a minimal SBPL profile (deny by default) with filesystem allowances for AgentFS paths and essential system operations; optional loopback‑only network when egress is disabled.
+- Launcher applies a minimal SBPL profile (deny by default) with filesystem allowances for AgentHarborFS paths and essential system operations; optional loopback‑only network when egress is disabled.
 
 ---
 
@@ -378,7 +378,7 @@ High‑level flow (future with FSKit + ES)
 
 - ES blocks the calling thread for AUTH_OPEN/EXEC.
 
-- Path canonicalization is performed relative to the AgentFS root to defeat symlink/`..` tricks.
+- Path canonicalization is performed relative to the AgentHarborFS root to defeat symlink/`..` tricks.
 
 - Supervisor consults merged policy and LRU caches; unknown paths prompt the user; allow/deny decisions unblock the thread.
 

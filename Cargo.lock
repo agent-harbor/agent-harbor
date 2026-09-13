@@ -24,7 +24,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
- "agentfs",
+ "agentharborfs",
  "ah-agents",
  "ah-analytics",
  "ah-cli",
@@ -278,14 +278,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs"
+name = "agentharborfs"
 version = "0.4.0"
 dependencies = [
- "agentfs-client",
- "agentfs-concurrency-stress-tests",
- "agentfs-core",
- "agentfs-daemon",
- "agentfs-proto",
+ "agentharborfs-client",
+ "agentharborfs-concurrency-stress-tests",
+ "agentharborfs-core",
+ "agentharborfs-daemon",
+ "agentharborfs-proto",
  "ah-fs-snapshots-daemon",
  "ah-ipc",
  "ah-test-paths",
@@ -308,10 +308,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-backstore-macos"
+name = "agentharborfs-backstore-macos"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
+ "agentharborfs-core",
  "criterion",
  "libc",
  "proptest",
@@ -320,10 +320,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-bench"
+name = "agentharborfs-bench"
 version = "0.2.0"
 dependencies = [
- "agentfs-core",
+ "agentharborfs-core",
  "btree-ondisk",
  "criterion",
  "rand 0.8.6",
@@ -332,7 +332,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-cas"
+name = "agentharborfs-cas"
 version = "0.4.0"
 dependencies = [
  "blake3",
@@ -345,11 +345,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-client"
+name = "agentharborfs-client"
 version = "0.4.0"
 dependencies = [
- "agentfs-daemon",
- "agentfs-proto",
+ "agentharborfs-daemon",
+ "agentharborfs-proto",
  "ah-ipc",
  "ah-logging",
  "anyhow",
@@ -358,12 +358,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-concurrency-stress-tests"
+name = "agentharborfs-concurrency-stress-tests"
 version = "0.4.0"
 dependencies = [
- "agentfs",
- "agentfs-client",
- "agentfs-core",
+ "agentharborfs",
+ "agentharborfs-client",
+ "agentharborfs-core",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
@@ -380,10 +380,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-control-cli"
+name = "agentharborfs-control-cli"
 version = "0.4.0"
 dependencies = [
- "agentfs-proto",
+ "agentharborfs-proto",
  "anyhow",
  "clap",
  "ethereum_ssz",
@@ -393,10 +393,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-core"
+name = "agentharborfs-core"
 version = "0.4.0"
 dependencies = [
- "agentfs-proto",
+ "agentharborfs-proto",
  "ahash",
  "anyhow",
  "blake3",
@@ -417,14 +417,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-daemon"
+name = "agentharborfs-daemon"
 version = "0.4.0"
 dependencies = [
- "agentfs-backstore-macos",
- "agentfs-client",
- "agentfs-core",
- "agentfs-e2e-tests",
- "agentfs-proto",
+ "agentharborfs-backstore-macos",
+ "agentharborfs-client",
+ "agentharborfs-core",
+ "agentharborfs-e2e-tests",
+ "agentharborfs-proto",
  "ah-ipc",
  "ah-logging",
  "anyhow",
@@ -448,14 +448,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-daemon-backstore-integration"
+name = "agentharborfs-daemon-backstore-integration"
 version = "0.4.0"
 dependencies = [
- "agentfs-client",
- "agentfs-core",
- "agentfs-daemon",
- "agentfs-e2e-tests",
- "agentfs-proto",
+ "agentharborfs-client",
+ "agentharborfs-core",
+ "agentharborfs-daemon",
+ "agentharborfs-e2e-tests",
+ "agentharborfs-proto",
  "ah-test-paths",
  "anyhow",
  "ethereum_ssz",
@@ -470,14 +470,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-e2e-tests"
+name = "agentharborfs-e2e-tests"
 version = "0.4.0"
 dependencies = [
- "agentfs",
- "agentfs-core",
- "agentfs-daemon",
- "agentfs-proto",
- "agentfs-test-helper",
+ "agentharborfs",
+ "agentharborfs-core",
+ "agentharborfs-daemon",
+ "agentharborfs-proto",
+ "agentharborfs-test-helper",
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-passthrough-protocol",
@@ -503,11 +503,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-ffi"
+name = "agentharborfs-ffi"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
- "agentfs-proto",
+ "agentharborfs-core",
+ "agentharborfs-proto",
  "anyhow",
  "ethereum_ssz",
  "ethereum_ssz_derive",
@@ -520,12 +520,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-fskit-bridge"
+name = "agentharborfs-fskit-bridge"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
- "agentfs-ffi",
- "agentfs-fskit-sys",
+ "agentharborfs-core",
+ "agentharborfs-ffi",
+ "agentharborfs-fskit-sys",
  "cc",
  "hex",
  "libc",
@@ -536,12 +536,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-fskit-host"
+name = "agentharborfs-fskit-host"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
- "agentfs-ffi",
- "agentfs-proto",
+ "agentharborfs-core",
+ "agentharborfs-ffi",
+ "agentharborfs-proto",
  "block",
  "clap",
  "dispatch",
@@ -559,7 +559,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-fskit-sys"
+name = "agentharborfs-fskit-sys"
 version = "0.4.0"
 dependencies = [
  "cc",
@@ -569,20 +569,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-fskit-unified"
+name = "agentharborfs-fskit-unified"
 version = "0.4.0"
 dependencies = [
- "agentfs-ffi",
- "agentfs-fskit-bridge",
- "agentfs-fskit-sys",
+ "agentharborfs-ffi",
+ "agentharborfs-fskit-bridge",
+ "agentharborfs-fskit-sys",
 ]
 
 [[package]]
-name = "agentfs-fuse"
+name = "agentharborfs-fuse"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
- "agentfs-fuse-host",
+ "agentharborfs-core",
+ "agentharborfs-fuse-host",
  "anyhow",
  "clap",
  "fuser",
@@ -593,11 +593,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-fuse-host"
+name = "agentharborfs-fuse-host"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
- "agentfs-proto",
+ "agentharborfs-core",
+ "agentharborfs-proto",
  "ah-fs-snapshots-daemon",
  "ah-test-paths",
  "ahash",
@@ -618,7 +618,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-fuse-stress"
+name = "agentharborfs-fuse-stress"
 version = "0.4.0"
 dependencies = [
  "anyhow",
@@ -636,13 +636,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-interpose-shim"
+name = "agentharborfs-interpose-shim"
 version = "0.4.0"
 dependencies = [
- "agentfs-client",
- "agentfs-core",
- "agentfs-daemon",
- "agentfs-proto",
+ "agentharborfs-client",
+ "agentharborfs-core",
+ "agentharborfs-daemon",
+ "agentharborfs-proto",
  "ah-ipc",
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -663,21 +663,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-interpose-shim32-detect"
+name = "agentharborfs-interpose-shim32-detect"
 version = "0.4.0"
 
 [[package]]
-name = "agentfs-microbench"
+name = "agentharborfs-microbench"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
+ "agentharborfs-core",
  "anyhow",
  "clap",
  "tempfile",
 ]
 
 [[package]]
-name = "agentfs-proto"
+name = "agentharborfs-proto"
 version = "0.4.0"
 dependencies = [
  "ethereum_ssz",
@@ -690,7 +690,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-test-helper"
+name = "agentharborfs-test-helper"
 version = "0.4.0"
 dependencies = [
  "libc",
@@ -699,11 +699,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentfs-winfsp-host"
+name = "agentharborfs-winfsp-host"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
- "agentfs-proto",
+ "agentharborfs-core",
+ "agentharborfs-proto",
  "anyhow",
  "clap",
  "ethereum_ssz",
@@ -1113,9 +1113,9 @@ dependencies = [
  "agent-browser-profiles",
  "agent-browser-profiles-utils",
  "agent-client-protocol",
- "agentfs",
- "agentfs-core",
- "agentfs-proto",
+ "agentharborfs",
+ "agentharborfs-core",
+ "agentharborfs-proto",
  "ah-access-pointd",
  "ah-acp-bridge",
  "ah-activation-store",
@@ -1950,12 +1950,12 @@ dependencies = [
 name = "ah-fs-snapshots"
 version = "0.4.0"
 dependencies = [
- "agentfs",
- "agentfs-client",
- "agentfs-core",
- "agentfs-daemon",
- "agentfs-e2e-tests",
- "agentfs-proto",
+ "agentharborfs",
+ "agentharborfs-client",
+ "agentharborfs-core",
+ "agentharborfs-daemon",
+ "agentharborfs-e2e-tests",
+ "agentharborfs-proto",
  "ah-core",
  "ah-domain-types",
  "ah-fs-snapshots-daemon",
@@ -1991,7 +1991,7 @@ dependencies = [
 name = "ah-fs-snapshots-daemon"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
+ "agentharborfs-core",
  "ah-core",
  "ah-domain-types",
  "ah-logging",
@@ -2689,8 +2689,8 @@ dependencies = [
 name = "ah-remote-session"
 version = "0.4.0"
 dependencies = [
- "agentfs-client",
- "agentfs-proto",
+ "agentharborfs-client",
+ "agentharborfs-proto",
  "ah-domain-types",
  "ah-recorder",
  "ah-remote-exec",
@@ -2707,10 +2707,10 @@ dependencies = [
 name = "ah-remote-session-daemon"
 version = "0.4.0"
 dependencies = [
- "agentfs-client",
- "agentfs-core",
- "agentfs-daemon",
- "agentfs-proto",
+ "agentharborfs-client",
+ "agentharborfs-core",
+ "agentharborfs-daemon",
+ "agentharborfs-proto",
  "ah-core",
  "ah-logging",
  "ah-passthrough-protocol",
@@ -2857,9 +2857,9 @@ version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
- "agentfs",
- "agentfs-cas",
- "agentfs-core",
+ "agentharborfs",
+ "agentharborfs-cas",
+ "agentharborfs-core",
  "ah-access-pointd",
  "ah-acp-bridge",
  "ah-agents",
@@ -3013,7 +3013,7 @@ dependencies = [
 name = "ah-sandbox"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
+ "agentharborfs-core",
  "ah-core",
  "anyhow",
  "async-trait",
@@ -3247,7 +3247,7 @@ dependencies = [
 name = "ah-starting-point"
 version = "0.4.0"
 dependencies = [
- "agentfs-core",
+ "agentharborfs-core",
  "ah-cloud-vm",
  "ah-config-types",
  "ah-domain-types",
@@ -8553,10 +8553,10 @@ dependencies = [
 name = "fs-snapshots-test-harness"
 version = "0.4.0"
 dependencies = [
- "agentfs",
- "agentfs-daemon",
- "agentfs-e2e-tests",
- "agentfs-interpose-shim",
+ "agentharborfs",
+ "agentharborfs-daemon",
+ "agentharborfs-e2e-tests",
+ "agentharborfs-interpose-shim",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",

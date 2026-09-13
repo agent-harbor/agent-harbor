@@ -24,7 +24,7 @@ No production package script is replaced by the test.
 
 The package source payload for each DEB is staged under
 `/usr/lib/agent-harbor/pkg/<version>/`; stable launchers are installed under
-`/usr/bin`. `agent-harbor-fs` provides `agentfs-fuse` and has no activation
+`/usr/bin`. `agent-harbor-fs` provides `agentharborfs-fuse` and has no activation
 postinstall hook. `agent-harbor-cli` depends on `agent-harbor-fs`, provides
 `bin/ah`, and its postinstall can call `ah daemon activate-installed-version`.
 `agent-harbor-ai-tools` provides `codex`, `codex-acp`, `claude-code-acp`, and

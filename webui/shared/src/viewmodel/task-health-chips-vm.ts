@@ -14,7 +14,7 @@
  * - **◳ N changes recorded · S MB** — the session's recorded-change count
  *   (filesystem snapshots, one per top-level tool execution) and the disk they
  *   consume (`specs/Public/Session-Analytics.md`). Clicking it opens the
- *   recorded-changes management surface (the AgentFS Snapshot Browser).
+ *   recorded-changes management surface (the AgentHarborFS Snapshot Browser).
  *
  * This is the WebUI mirror of the TUI `SessionIndicatorsViewModel`
  * (`crates/ah-tui/src/view_model/session_indicators.rs`) and its
@@ -158,7 +158,7 @@ export function haltsPreventedNavIntent(sessionId: string): HealthChipNavIntent 
 
 /**
  * Builds the deep-link intent for the "N changes recorded · S MB" chip: the
- * AgentFS Snapshot Browser recorded-changes management surface, opened as a
+ * AgentHarborFS Snapshot Browser recorded-changes management surface, opened as a
  * panel on the Task Details page for the session.
  */
 export function changesRecordedNavIntent(sessionId: string): HealthChipNavIntent {

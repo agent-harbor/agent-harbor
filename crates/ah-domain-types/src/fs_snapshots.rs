@@ -19,8 +19,8 @@ pub enum SnapshotProviderKind {
     Zfs,
     /// Btrfs snapshot provider.
     Btrfs,
-    /// AgentFS user-space filesystem provider.
-    AgentFs,
+    /// AgentHarborFS user-space filesystem provider.
+    AgentHarborFs,
     /// Git-based snapshot provider.
     Git,
     /// Disable snapshotting entirely.

@@ -9,7 +9,7 @@
 //! and the in-memory test provider. It treats a long-lived VM as a
 //! first-class execution environment: every starting point is materialised
 //! *inside the guest*, using an in-VM `FsSnapshotProvider`
-//! (ZFS / Btrfs / AgentFS / Git) for the underlying snapshot work, and an
+//! (ZFS / Btrfs / AgentHarborFS / Git) for the underlying snapshot work, and an
 //! `ah-vm::VmOrchestrator` for the VM lifecycle (start/stop/exec/snapshot).
 //!
 //! # Lifecycle (per `specs/Public/Session-Starting-Points.md`)
@@ -31,7 +31,7 @@
 //!   ├── VmOrchestrator        (ah-vm; M17)      → host VM lifecycle
 //!   └── FsSnapshotProvider    (ah-fs-snapshots) → in-guest snapshots
 //!                                                  (ZFS / Btrfs /
-//!                                                   AgentFS / Git)
+//!                                                   AgentHarborFS / Git)
 //! ```
 //!
 //! # Linkage to `SessionMoment`s
@@ -50,7 +50,7 @@
 //! backend is made *inside the VM*, not in this layer:
 //! - `ZFS` — primary backend on Alpine+ZFS Linux VMs (per M21).
 //! - `Btrfs` — Linux VMs that ship Btrfs.
-//! - `AgentFS` — cross-OS option (macOS / Windows guests via FSKit/WinFsp).
+//! - `AgentHarborFS` — cross-OS option (macOS / Windows guests via FSKit/WinFsp).
 //! - `Git` — universal fallback when no CoW filesystem is available.
 
 use std::collections::HashMap;
