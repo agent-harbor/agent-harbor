@@ -7343,6 +7343,30 @@ pub async fn prompt_session(
 /// holder for the addressed session. Single-user mode treats the local user as
 /// the operator. The state decision and audit record commit atomically; a
 /// proven-delivered operation is finalized without repeating transport.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions/{session_id}/delivery-operations/{operation_id}/reconcile",
+    params(
+        ("session_id" = String, Path, description = "Session that owns the delivery operation"),
+        ("operation_id" = String, Path, description = "Stable delivery operation identifier")
+    ),
+    request_body = SessionDeliveryReconciliationRequest,
+    responses(
+        (status = 200, description = "Delivery operation reconciled", body = SessionDeliveryReconciliationResponse),
+        (status = 400, description = "Invalid operation identifier or reconciliation evidence"),
+        (status = 401, description = "Authentication required in multi-tenant mode"),
+        (status = 403, description = "Authenticated caller lacks a bound task.steer grant"),
+        (status = 404, description = "Session or session-owned delivery operation not found"),
+        (status = 409, description = "Delivery operation is no longer uncertain"),
+        (status = 500, description = "Durable reconciliation or projection failed"),
+        (status = 501, description = "Durable session delivery inbox is unavailable")
+    ),
+    security(
+        (),
+        ("bearer_jwt" = [])
+    ),
+    tag = "sessions"
+)]
 pub async fn reconcile_session_delivery(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
