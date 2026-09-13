@@ -1771,9 +1771,34 @@ stackable_hooks::hook! {
 /// State a single FindFirst/Next/Close session keeps in the shim. A daemon
 /// dir-handle is the source of truth for traversal; the shim caches the
 /// most-recently-fetched entry batch and an index into it.
+/// One directory entry exactly as the AgentHarborFS daemon reported it.
+///
+/// This used to be a bare `(String, u8)` tuple, which had nowhere to put the
+/// third field the daemon actually sends -- `DirEntry::len`, the size of the
+/// default data stream. The size was therefore dropped in `dir_iter_read`,
+/// and `write_find_data` hard-coded `nFileSize{High,Low} = 0`, so EVERY
+/// `FindFirstFileW`/`FindNextFileW` walk inside the sandbox saw correct names
+/// with zero sizes. Anything that totals sizes straight from the enumeration
+/// -- `cmd /c dir /s`, PowerShell
+/// `Get-ChildItem -Recurse | Measure-Object Length`, Go's `filepath.Walk`,
+/// any `du`-alike that trusts dirent data -- then reported ~0 bytes for a
+/// multi-gigabyte workspace.
+///
+/// A named struct rather than a wider tuple, so the next field the daemon
+/// grows cannot be silently dropped the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FindEntry {
+    /// Entry name, final component only.
+    name: String,
+    /// `DirEntry::kind`: 0 = file, 1 = directory, 2 = symlink.
+    kind: u8,
+    /// `DirEntry::len`: byte length of the default data stream.
+    len: u64,
+}
+
 struct DirIterState {
     daemon_handle: u64,
-    pending: Vec<(String, u8)>,
+    pending: Vec<FindEntry>,
     index: usize,
     mask: String,
     /// Cached path used for the dir_open (kept for diagnostics only).
@@ -1792,10 +1817,26 @@ struct DirIterState {
 static DIR_ITERATORS: Lazy<Mutex<std::collections::HashMap<u64, Box<DirIterState>>>> =
     Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
 
-/// Encode a Vec<u16> into the fixed-size cFileName array.
-fn write_find_data(data: *mut WIN32_FIND_DATAW, name: &str, kind: u8) {
+/// Fill a `WIN32_FIND_DATAW` from a daemon-reported directory entry.
+///
+/// `nFileSizeHigh`/`nFileSizeLow` are the split halves of one 64-bit size,
+/// per
+/// <https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-win32_find_dataw>.
+/// They MUST carry the real length: callers are entitled to total them
+/// without a follow-up `stat`, and many do. Directories report 0, matching
+/// NTFS.
+///
+/// The timestamps are still zeroed, which is a known remaining gap rather
+/// than a choice: the daemon `DirEntry` wire format carries `name`, `kind`
+/// and `len` only, so there is nothing to put in them without a protocol
+/// change. `NtQueryDirectoryFile` -- the other hooked enumeration family --
+/// does carry sizes through (see `nt_hooks.rs`), and Cygwin/MSYS tools reach
+/// sizes via `stat`, which is why this gap went unnoticed.
+fn write_find_data(data: *mut WIN32_FIND_DATAW, entry: &FindEntry) {
     unsafe {
-        let attrs = if kind == 1 {
+        let name = entry.name.as_str();
+        let is_dir = entry.kind == 1;
+        let attrs = if is_dir {
             FILE_ATTRIBUTE_DIRECTORY
         } else {
             FILE_ATTRIBUTE_NORMAL
@@ -1804,8 +1845,9 @@ fn write_find_data(data: *mut WIN32_FIND_DATAW, name: &str, kind: u8) {
         (*data).ftCreationTime = std::mem::zeroed();
         (*data).ftLastAccessTime = std::mem::zeroed();
         (*data).ftLastWriteTime = std::mem::zeroed();
-        (*data).nFileSizeHigh = 0;
-        (*data).nFileSizeLow = 0;
+        let size = if is_dir { 0 } else { entry.len };
+        (*data).nFileSizeHigh = (size >> 32) as u32;
+        (*data).nFileSizeLow = (size & 0xFFFF_FFFF) as u32;
         (*data).dwReserved0 = 0;
         (*data).dwReserved1 = 0;
         // cFileName is [u16; 260]; cAlternateFileName is [u16; 14].
@@ -1919,14 +1961,21 @@ unsafe fn dir_iter_open(abs_path: &str) -> Result<u64, u32> {
 
 /// Read one batch of dir entries.  Same set-error-from-caller contract
 /// as `dir_iter_open`.
-unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<(String, u8)>, u32> {
+unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<FindEntry>, u32> {
     let request = Request::dir_read(daemon_handle);
     match send_daemon_request(request) {
         Some(Ok(Response::DirRead(resp))) => {
             let entries = resp
                 .entries
                 .into_iter()
-                .map(|e| (String::from_utf8_lossy(&e.name).to_string(), e.kind))
+                .map(|e| FindEntry {
+                    name: String::from_utf8_lossy(&e.name).to_string(),
+                    kind: e.kind,
+                    // Carrying `len` is the whole point of `FindEntry`.
+                    // Dropping it here is what zeroed every
+                    // `FindFirstFileW` size.
+                    len: e.len,
+                })
                 .collect();
             Ok(entries)
         }
@@ -1935,8 +1984,11 @@ unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<(String, u8)>, u32> {
     }
 }
 
-fn filter_find_entries(entries: Vec<(String, u8)>, mask: &str) -> Vec<(String, u8)> {
-    entries.into_iter().filter(|(name, _)| matches_find_mask(name, mask)).collect()
+fn filter_find_entries(entries: Vec<FindEntry>, mask: &str) -> Vec<FindEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| matches_find_mask(&entry.name, mask))
+        .collect()
 }
 
 fn find_mask_includes_dot_entries(mask: &str) -> bool {
@@ -1949,7 +2001,7 @@ fn find_mask_includes_dot_entries(mask: &str) -> bool {
 /// entry per `DirRead`, so filtering only the first response would incorrectly
 /// miss matches such as `lib/*.nimble` when `stdlib.nimble` is not the first
 /// child in the directory.
-unsafe fn dir_iter_read_matching(daemon_handle: u64, mask: &str) -> Result<Vec<(String, u8)>, u32> {
+unsafe fn dir_iter_read_matching(daemon_handle: u64, mask: &str) -> Result<Vec<FindEntry>, u32> {
     loop {
         let entries = unsafe { dir_iter_read(daemon_handle)? };
         if entries.is_empty() {
@@ -2037,7 +2089,19 @@ unsafe fn find_first_via_daemon(
         //
         // API reference:
         // https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findfirstfilew
-        let mut with_dot_entries = vec![(".".to_string(), 1), ("..".to_string(), 1)];
+        // `.` and `..` are directories, so size 0 is the correct report.
+        let mut with_dot_entries = vec![
+            FindEntry {
+                name: ".".to_string(),
+                kind: 1,
+                len: 0,
+            },
+            FindEntry {
+                name: "..".to_string(),
+                kind: 1,
+                len: 0,
+            },
+        ];
         with_dot_entries.extend(entries);
         entries = with_dot_entries;
     }
@@ -2063,8 +2127,7 @@ unsafe fn find_first_via_daemon(
         Outcome::Ok,
     );
 
-    let (first_name, first_kind) = (&entries[0].0, entries[0].1);
-    write_find_data(find_data, first_name, first_kind);
+    write_find_data(find_data, &entries[0]);
 
     let state = Box::new(DirIterState {
         daemon_handle,
@@ -2165,10 +2228,10 @@ stackable_hooks::hook! {
             }
         }
 
-        let (name, kind) = (state.pending[state.index].0.clone(), state.pending[state.index].1);
+        let entry = state.pending[state.index].clone();
         state.index += 1;
-        write_find_data(lpFindFileData as *mut WIN32_FIND_DATAW, &name, kind);
-        log_hook_str("FindNextFileW", Some(&name), None, "DirRead", Outcome::Ok);
+        write_find_data(lpFindFileData as *mut WIN32_FIND_DATAW, &entry);
+        log_hook_str("FindNextFileW", Some(&entry.name), None, "DirRead", Outcome::Ok);
         1
     }
 }
@@ -2652,16 +2715,92 @@ mod tests {
         assert!(!find_mask_includes_dot_entries("README.md"));
     }
 
+    /// **Regression gate for zero-sized `FindFirstFileW` results.**
+    ///
+    /// `write_find_data` used to hard-code `nFileSizeHigh = 0` and
+    /// `nFileSizeLow = 0`, and `dir_iter_read` threw away the daemon-reported
+    /// `DirEntry::len` before it could get there. Every
+    /// `FindFirstFileW`/`FindNextFileW` enumeration inside the sandbox
+    /// therefore returned correct names with zero sizes, so any consumer that
+    /// totals sizes from the enumeration alone reported a near-empty
+    /// workspace: a 2.27 GB tree measured as tens of kilobytes.
+    ///
+    /// This checks the 64-bit split explicitly, with a size above 4 GiB, so a
+    /// future change that only populates the low word is caught too.
+    /// `nFileSizeHigh`/`nFileSizeLow` are documented as the halves of one
+    /// 64-bit size:
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-win32_find_dataw>
+    #[test]
+    fn find_data_carries_the_daemon_reported_file_size() {
+        // 5 in the high word, 7 in the low word: exercises both halves
+        // independently, so a change that populates only one is caught.
+        const SIZE: u64 = (5u64 << 32) | 7;
+        let entry = FindEntry {
+            name: "huge.bin".to_string(),
+            kind: 0,
+            len: SIZE,
+        };
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        write_find_data(&mut data as *mut WIN32_FIND_DATAW, &entry);
+
+        let reported = ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64;
+        assert_eq!(
+            reported, SIZE,
+            "FindFirstFileW/FindNextFileW must report the entry size the \
+             daemon sent (DirEntry::len). A zero here makes every tree walk \
+             that totals sizes from the enumeration report a near-empty \
+             workspace."
+        );
+        assert_eq!(
+            data.nFileSizeHigh, 5,
+            "the high word must carry bits 32..64"
+        );
+        assert_eq!(data.nFileSizeLow, 7, "the low word must carry bits 0..32");
+        assert_eq!(data.dwFileAttributes, FILE_ATTRIBUTE_NORMAL);
+    }
+
+    /// Directories report size 0, as NTFS does, regardless of what the daemon
+    /// put in `len` for them.
+    #[test]
+    fn find_data_reports_zero_size_for_directories() {
+        let entry = FindEntry {
+            name: "subdir".to_string(),
+            kind: 1,
+            len: 4096,
+        };
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        write_find_data(&mut data as *mut WIN32_FIND_DATAW, &entry);
+        assert_eq!(data.nFileSizeHigh, 0);
+        assert_eq!(data.nFileSizeLow, 0);
+        assert_eq!(data.dwFileAttributes, FILE_ATTRIBUTE_DIRECTORY);
+    }
+
     #[test]
     fn filter_find_entries_keeps_later_matching_entries() {
         let entries = vec![
-            ("system".to_string(), 1),
-            ("pure".to_string(), 1),
-            ("stdlib.nimble".to_string(), 0),
+            FindEntry {
+                name: "system".to_string(),
+                kind: 1,
+                len: 0,
+            },
+            FindEntry {
+                name: "pure".to_string(),
+                kind: 1,
+                len: 0,
+            },
+            FindEntry {
+                name: "stdlib.nimble".to_string(),
+                kind: 0,
+                len: 1234,
+            },
         ];
         assert_eq!(
             filter_find_entries(entries, "*.nimble"),
-            vec![("stdlib.nimble".to_string(), 0)]
+            vec![FindEntry {
+                name: "stdlib.nimble".to_string(),
+                kind: 0,
+                len: 1234,
+            }]
         );
     }
 
