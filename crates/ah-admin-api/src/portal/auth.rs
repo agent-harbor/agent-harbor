@@ -468,6 +468,42 @@ pub(crate) async fn validate_and_stamp_api_key(
 ) -> Result<bool, AdminApiError> {
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     let mut tx = state.begin_tenant_operation(&credential.org_id).await?;
+    // Lock the key row before reading any lifecycle state on SQLite. WAL
+    // transactions start deferred, so a transaction that reads first and
+    // writes later cannot promote its read snapshot once another connection
+    // has committed. SQLite reports that immediately -- SQLITE_BUSY_SNAPSHOT
+    // (517), or plain SQLITE_BUSY (5) while another connection holds the write
+    // lock -- *without invoking the busy handler*, so `PRAGMA busy_timeout`
+    // does not cover it:
+    // https://www.sqlite.org/isolation.html#isolation_and_concurrency
+    //
+    // Every portal request stamps `last_used_at` on the same `api_keys` row,
+    // and the portal dashboard issues four requests concurrently against one
+    // credential, so this collided on ordinary page loads and answered 500.
+    // This no-op update waits through ordinary writer contention before a read
+    // snapshot exists, matching the lock-first ordering `ah_local_db` uses for
+    // its own read-then-write operations. The hosted path needs no equivalent:
+    // it already takes row locks via the `FOR UPDATE OF k, o` below, and an
+    // extra write here would cost a row version on every authenticated
+    // request.
+    if state.is_local_compatibility() {
+        let lock_sql = state.portable_sql_conn(
+            tx.as_mut(),
+            "UPDATE api_keys SET last_used_at = last_used_at \
+             WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        if sqlx::query(&lock_sql)
+            .bind(&credential.key_id)
+            .bind(&credential.org_id)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            != 1
+        {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+    }
     let mut sql = state.portable_sql_conn(
         tx.as_mut(),
         "SELECT k.key_hash,
