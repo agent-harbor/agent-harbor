@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-06-27
 ---
 
-<!-- cspell:ignore agentfs interpose conpty StreamLocal openpty SCM dyld pwrite pread lseek thrussh ahr cmdtrace -->
+<!-- cspell:ignore agentharborfs interpose conpty StreamLocal openpty SCM dyld pwrite pread lseek thrussh ahr cmdtrace -->
 
 # SSH Remote Sessions
 
@@ -17,7 +17,7 @@ The user-facing command is **`ah ssh user@host …`** (with transport flavours, 
 §1.2); it is the remote counterpart of `ah task`.
 
 The mechanism reuses the **client side** of Agent Harbor's existing interpose
-machinery — the AgentFS interpose shim that intercepts the agent's file syscalls,
+machinery — the AgentHarborFS interpose shim that intercepts the agent's file syscalls,
 and the command-trace shim that intercepts the agent's launched commands — but
 points them at a **remote session daemon** reached over an SSH-tunnelled channel
 instead of a local one. The agent's file ops and commands are forwarded to the
@@ -29,25 +29,25 @@ The key design point is that **the server side is pluggable** (§1.1). By defaul
 the remote daemon runs in **in-place mode**: a custom server that carries the
 forwarded file operations and commands **directly onto the remote's real
 filesystem** — no overlay, no sandbox. The remote's own working tree _is_ the
-workspace, so nothing needs to be synced or populated. The AgentFS-overlay and
+workspace, so nothing needs to be synced or populated. The AgentHarborFS-overlay and
 sandbox behaviors are opt-in knobs layered on top of the same transport.
 
 ### 1.1 Server modes (the pluggable backend)
 
-The client-side interpose protocol (`agentfs-proto`'s handle-based `FsRequest`
+The client-side interpose protocol (`agentharborfs-proto`'s handle-based `FsRequest`
 verbs + the command-exec service) is identical across modes; only the daemon's
 **backend** differs:
 
-| Mode         | Default?               | FS backend                                                                                                        | Command backend                                                                               | Use                                                                     |
-| ------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| **in-place** | ✅ yes                 | forwarded `FsRequest` ops are performed **directly on the remote real filesystem** (real `open`/`read`/`write`/…) | commands run directly on the remote against its real FS                                       | the common case: operate on a checkout that already lives on the remote |
-| **agentfs**  | opt-in (`--agentfs`)   | the embedded AgentFS overlay (`FsCore`) — copy-on-write, snapshots, branches                                      | remote children interpose to the daemon's loopback FS socket so they share the overlay (§4.6) | isolation / snapshotting on the remote                                  |
-| **sandbox**  | opt-in (`--sandbox …`) | agentfs overlay + the platform sandbox profile                                                                    | sandboxed exec                                                                                | confined remote sessions                                                |
+| Mode              | Default?                   | FS backend                                                                                                        | Command backend                                                                               | Use                                                                     |
+| ----------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **in-place**      | ✅ yes                     | forwarded `FsRequest` ops are performed **directly on the remote real filesystem** (real `open`/`read`/`write`/…) | commands run directly on the remote against its real FS                                       | the common case: operate on a checkout that already lives on the remote |
+| **agentharborfs** | opt-in (`--agentharborfs`) | the embedded AgentHarborFS overlay (`FsCore`) — copy-on-write, snapshots, branches                                | remote children interpose to the daemon's loopback FS socket so they share the overlay (§4.6) | isolation / snapshotting on the remote                                  |
+| **sandbox**       | opt-in (`--sandbox …`)     | agentharborfs overlay + the platform sandbox profile                                                              | sandboxed exec                                                                                | confined remote sessions                                                |
 
 In-place mode is the simplest and the default: because both the agent's
 forwarded file ops and the remotely-executed commands hit the **same real remote
 filesystem**, consistency is automatic and no workspace population is required.
-The agentfs/sandbox backends are the M2/M3 overlay path, now reframed as the
+The agentharborfs/sandbox backends are the M2/M3 overlay path, now reframed as the
 opt-in isolated variants.
 
 ### 1.2 Command and transport flavours
@@ -62,7 +62,7 @@ transport/auth and the per-OS injection + PTY backends.
 ### 1.3 v1 scope (decided)
 
 - **Default mode: in-place, no sandbox.** Files and commands are forwarded and
-  applied directly to the remote's real filesystem. `--agentfs` / `--sandbox`
+  applied directly to the remote's real filesystem. `--agentharborfs` / `--sandbox`
   select the overlay/sandboxed backends.
 - **Invocation:** `ah ssh user@host[:port] …` (and `ah winrm …` for Windows).
   `ah task --remote …` is retained as an alias.
@@ -81,8 +81,8 @@ transport/auth and the per-OS injection + PTY backends.
   a remote host, with byte-identical recording (`.ahr`) and follower/session
   behavior to a local interpose session.
 - Reuse the existing SSH machinery (`ah-remote-exec`, `ah-ssh-bridge`), the
-  AgentFS interpose protocol (`agentfs-proto`), the AgentFS daemon
-  (`agentfs-daemon`), and the passthrough recorder (`ah-recorder`) rather than
+  AgentHarborFS interpose protocol (`agentharborfs-proto`), the AgentHarborFS daemon
+  (`agentharborfs-daemon`), and the passthrough recorder (`ah-recorder`) rather than
   building parallel stacks.
 - Support all three SSH-server OSes (Linux, macOS, Windows).
 - Keep the transport free of any inbound network listener on the remote: tunnel
@@ -90,7 +90,7 @@ transport/auth and the per-OS injection + PTY backends.
 
 ### Non-Goals
 
-- **No new wire protocol for the happy path.** We extend `agentfs-proto` and the
+- **No new wire protocol for the happy path.** We extend `agentharborfs-proto` and the
   recorder relay (`TaskManagerMessage`); we do not invent a replacement.
 - **Not the managed-sandbox / enrollment path.** `Managed-Agent-Sandbox-Executor`
   and `Executor-Enrollment` describe provider-owned VMs reached via QUIC/HTTP
@@ -114,7 +114,7 @@ transport/auth and the per-OS injection + PTY backends.
 ah ssh user@host[:port] \
        [--key <path> | --password | --agent] \
        [--workdir <path>] \
-       [--agentfs | --sandbox <profile>] \
+       [--agentharborfs | --sandbox <profile>] \
        [--starting-point <auto|clean|dirty|ID> | --from-snapshot <ID>] \
        --agent claude -- "implement the feature"
 
@@ -128,23 +128,23 @@ ah task --remote user@host  …    # retained alias for `ah ssh`
   remote login directory). `ah winrm` is the Windows/WinRM sibling.
 - Auth flags mirror the transport's `AuthMethod`: key file (default, via `--key`
   or SSH config), password, or agent.
-- **Mode knobs** (opt-in, off by default): `--agentfs` runs the remote daemon
-  with the AgentFS overlay (CoW + snapshots); `--sandbox <profile>` adds the
+- **Mode knobs** (opt-in, off by default): `--agentharborfs` runs the remote daemon
+  with the AgentHarborFS overlay (CoW + snapshots); `--sandbox <profile>` adds the
   platform sandbox. These select the overlay/sandboxed server backends (§1.1).
 - `--workdir <path>` is the remote directory the session operates in (in-place
-  mode) or roots the overlay at (agentfs mode).
+  mode) or roots the overlay at (agentharborfs mode).
 - Starting-point selectors are parsed on `ah ssh`, `ah winrm`, and the retained
   `ah task --remote` alias so all three surfaces share validation:
   - In default in-place mode, omitting a selector means "use the existing remote
     workdir." This is not a managed dirty starting point and does not capture,
     populate, or restore a workspace. Supplying `--starting-point …` or
     `--from-snapshot …` in in-place mode is rejected with a typed error.
-  - In remote `--agentfs` / `--sandbox` mode, omitting a selector is allowed and
+  - In remote `--agentharborfs` / `--sandbox` mode, omitting a selector is allowed and
     recorded as an overlay session with no managed starting point.
-  - Explicit selectors in remote `--agentfs` / `--sandbox` mode are currently
+  - Explicit selectors in remote `--agentharborfs` / `--sandbox` mode are currently
     deferred: the command returns a typed unsupported error with remediation to
     omit the selector for now or use local/VM/devcontainer managed starting
-    points until a remote AgentFS starting-point provider is wired.
+    points until a remote AgentHarborFS starting-point provider is wired.
 - The OS is probed (`uname` / Windows equivalents) to choose the injection
   mechanism, shell, and PTY backend; `--os` overrides the probe.
 
@@ -160,11 +160,11 @@ the same `.ahr` and exposes the same session socket.
   LOCAL machine                                    REMOTE machine (SSH server)
   ───────────────────────────────                  ──────────────────────────────────
   ah task --remote ...                             ah-remote-session-daemon (remote mode)
-    │  spawns agent with both shims                  ├── AgentFS FS service  (agentfs-core)
+    │  spawns agent with both shims                  ├── AgentHarborFS FS service  (agentharborfs-core)
     │                                                ├── command-exec service (ah-recorder PTY)
     ▼                                                └── local UDS (loopback) for remote children
   agent process
-    ├─ agentfs-interpose-shim ──┐                          ▲                 ▲
+    ├─ agentharborfs-interpose-shim ──┐                          ▲                 ▲
     │   (file syscalls)         │ forwarded UDS            │ FS RPC          │ spawn/stream
     └─ ah-command-trace-shim ───┤  (ssh StreamLocal)       │ (FD-less)       │ (PtyEvent)
         (process creation)      └──────── SSH ControlMaster ──────────────────┘
@@ -176,22 +176,22 @@ the same `.ahr` and exposes the same session socket.
 
 Key property: the agent's _own_ file syscalls cross the network (forwarded UDS),
 but processes spawned on the remote run their file syscalls against the remote
-daemon's **loopback** UDS — fast, and crucially the **same AgentFS instance** the
+daemon's **loopback** UDS — fast, and crucially the **same AgentHarborFS instance** the
 agent sees. Consistency is preserved without any network round-trip for
 remote-side I/O.
 
 ### 4.2 Reuse map (what exists vs. what is new)
 
-| Concern                             | Reuse                                                                                                                                                                                   | New work                                                                                                                                                                                 |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SSH connect / auth / multiplexing   | `ah-remote-exec` (`RemoteExecutor`, `SshRemoteExecutor`, `ControlMaster`), `ah-ssh-bridge` (`SshSession::open_tunnel`)                                                                  | A Unix-socket forward helper (OpenSSH `StreamLocalForward`) layered on the existing ControlMaster                                                                                        |
-| Deploy daemon binary                | `ah-remote-exec::copy_to` (SCP), `ah-vm-provision` step pattern                                                                                                                         | A "deploy + launch remote-session daemon" step                                                                                                                                           |
-| FS interpose protocol               | `agentfs-proto` — incl. the already-defined handle-based `FsRequest::{Open,Create,Close,Read,Write,GetAttr,Mkdir,Unlink,ReadDir}` / `FsResponse::{Handle,Data,Written,Attrs,...}` union | Wire `FsRequest::Read/Write` end-to-end (it exists in the proto but is **not** handled in the daemon interpose loop today); a shim "remote mode" that never uses `FdOpen`+SCM_RIGHTS     |
-| FS daemon                           | `agentfs-daemon` (`AgentFsDaemon`, `handle_client_connection`), `agentfs-core` (`FsCore`)                                                                                               | A remote-session daemon binary/mode that bundles the FS service + command-exec service and negotiates a `remote` capability in the handshake                                             |
-| Command interception                | `ah-command-trace-shim` (`PassthroughConfig::rewrite`)                                                                                                                                  | A flag that routes the rewrite to a remote-aware recorder mode (no change to interception itself)                                                                                        |
-| PTY spawn + stream                  | `ah-recorder` (`PtyRecorder`, `PtyEvent`, `PassthroughRecorder`, `PtySource::{Spawned,External}`, `from_pty_master`, `run_external_pty`)                                                | `PtySource::Remote` + `run_remote_pty` that maps a network `PtyEvent` stream into the existing event loop; the remote daemon hosts the _spawn_ side using the same `ah-recorder` backend |
-| Follower / recording / relay        | `ah-core::task_manager_wire::TaskManagerMessage`, `ah-recorder` writer + session socket + backlog                                                                                       | none (downstream unchanged)                                                                                                                                                              |
-| macOS PTY-across-boundary precedent | `ah-fs-snapshots-daemon` stdio-mode-3 PTY forwarding + `TaskManagerMessage` relay                                                                                                       | generalize the pattern from "another local user" to "another host"                                                                                                                       |
+| Concern                             | Reuse                                                                                                                                                                                         | New work                                                                                                                                                                                 |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SSH connect / auth / multiplexing   | `ah-remote-exec` (`RemoteExecutor`, `SshRemoteExecutor`, `ControlMaster`), `ah-ssh-bridge` (`SshSession::open_tunnel`)                                                                        | A Unix-socket forward helper (OpenSSH `StreamLocalForward`) layered on the existing ControlMaster                                                                                        |
+| Deploy daemon binary                | `ah-remote-exec::copy_to` (SCP), `ah-vm-provision` step pattern                                                                                                                               | A "deploy + launch remote-session daemon" step                                                                                                                                           |
+| FS interpose protocol               | `agentharborfs-proto` — incl. the already-defined handle-based `FsRequest::{Open,Create,Close,Read,Write,GetAttr,Mkdir,Unlink,ReadDir}` / `FsResponse::{Handle,Data,Written,Attrs,...}` union | Wire `FsRequest::Read/Write` end-to-end (it exists in the proto but is **not** handled in the daemon interpose loop today); a shim "remote mode" that never uses `FdOpen`+SCM_RIGHTS     |
+| FS daemon                           | `agentharborfs-daemon` (`AgentHarborFsDaemon`, `handle_client_connection`), `agentharborfs-core` (`FsCore`)                                                                                   | A remote-session daemon binary/mode that bundles the FS service + command-exec service and negotiates a `remote` capability in the handshake                                             |
+| Command interception                | `ah-command-trace-shim` (`PassthroughConfig::rewrite`)                                                                                                                                        | A flag that routes the rewrite to a remote-aware recorder mode (no change to interception itself)                                                                                        |
+| PTY spawn + stream                  | `ah-recorder` (`PtyRecorder`, `PtyEvent`, `PassthroughRecorder`, `PtySource::{Spawned,External}`, `from_pty_master`, `run_external_pty`)                                                      | `PtySource::Remote` + `run_remote_pty` that maps a network `PtyEvent` stream into the existing event loop; the remote daemon hosts the _spawn_ side using the same `ah-recorder` backend |
+| Follower / recording / relay        | `ah-core::task_manager_wire::TaskManagerMessage`, `ah-recorder` writer + session socket + backlog                                                                                             | none (downstream unchanged)                                                                                                                                                              |
+| macOS PTY-across-boundary precedent | `ah-fs-snapshots-daemon` stdio-mode-3 PTY forwarding + `TaskManagerMessage` relay                                                                                                             | generalize the pattern from "another local user" to "another host"                                                                                                                       |
 
 ### 4.3 Transport: deploy + SSH socket forwarding
 
@@ -227,7 +227,7 @@ returns the **actual FD** over SCM_RIGHTS, and the shim does subsequent
 
 Remote mode instead:
 
-- The shim, when `AGENTFS_INTERPOSE_REMOTE=1` (new env flag), issues
+- The shim, when `AGENTHARBORFS_INTERPOSE_REMOTE=1` (new env flag), issues
   `FsRequest::Open` and receives an opaque **handle id** (`FsHandleResponse`),
   never an FD.
 - All subsequent `read`/`pread`/`write`/`pwrite`/`lseek`/`close` are forwarded as
@@ -238,9 +238,9 @@ Remote mode instead:
   already round-trip without FDs and are reused unchanged.
 - The shim's mandated invariant ("never silently fall back to real syscalls when
   a daemon socket is configured") is preserved: in remote mode there is _no_
-  local AgentFS mount to fall back to, so any unhandled op is an explicit errno.
+  local AgentHarborFS mount to fall back to, so any unhandled op is an explicit errno.
 
-`FsRequest`/`FsResponse` already exist in `agentfs-proto`; the missing piece is
+`FsRequest`/`FsResponse` already exist in `agentharborfs-proto`; the missing piece is
 (a) the daemon's interpose loop handling them (it currently handles only the
 `FdOpen` path) and (b) the shim emitting them in remote mode.
 
@@ -255,7 +255,7 @@ recorder uses a new `PtySource::Remote` instead of spawning a local PTY:
 - The remote daemon allocates a PTY using the _same_ `ah-recorder` backend
   (`PtyRecorder`/`portable-pty` on Linux/macOS; ConPTY-or-piped on Windows) and
   launches the child **with both shims injected against the daemon's loopback
-  socket**, so the remote child shares the agent's AgentFS view (§4.1).
+  socket**, so the remote child shares the agent's AgentHarborFS view (§4.1).
 - The daemon streams `PtyEvent::{Data,Resize,Exit}` back; the local recorder
   feeds them into the existing event loop (the same loop `run_external_pty`
   drives), writing `.ahr` records and broadcasting to the session socket.
@@ -270,7 +270,7 @@ a uid boundary.
 ### 4.6 Filesystem consistency
 
 The agent's forwarded file ops and any remote command's file ops must observe a
-single AgentFS state. We guarantee this by having the remote daemon serve **one**
+single AgentHarborFS state. We guarantee this by having the remote daemon serve **one**
 `FsCore` instance and wiring remote children to it via the daemon's loopback
 socket with the interpose shim (remote-local, no network). Branch/snapshot
 semantics are the daemon's existing per-session ones; the local agent's
@@ -289,7 +289,7 @@ attach exactly as in a local session. The only difference is the _source_ of the
    (`HandshakeData`) with a `remote` capability/feature flag so the daemon
    advertises FD-less mode and the command-exec service, and rejects mismatched
    shims with a clear error rather than attempting SCM_RIGHTS.
-2. **Wire `FsRequest::Read/Write/Close/Open/...`** through `agentfs-daemon`'s
+2. **Wire `FsRequest::Read/Write/Close/Open/...`** through `agentharborfs-daemon`'s
    `handle_client_connection` interpose path (today only the `FdOpen` family is
    handled there).
 3. **Command-exec service messages.** A small request/response set carried on the
@@ -362,7 +362,7 @@ thousands of files will round-trip each. Mitigations, in priority order:
 4. **Optional local metadata cache (future).** Out of v1 scope (§11).
 
 A measured latency budget and a benchmark (small-file build under remote mode vs.
-local AgentFS) is part of the hardening milestone.
+local AgentHarborFS) is part of the hardening milestone.
 
 ## 9. Failure Modes and Lifecycle
 
@@ -407,9 +407,9 @@ command-only fixtures.
   `StreamLocalForward` setup through the existing `MockRemoteExecutor` /
   `MockSshBridge`; assert the emitted `ssh` argv, forward lifecycle, and teardown
   with no real connection.
-- **Protocol** (`agentfs-proto`): SSZ encode/decode round-trips for the `remote`
+- **Protocol** (`agentharborfs-proto`): SSZ encode/decode round-trips for the `remote`
   handshake capability and the command-exec message set.
-- **FD-less FS handlers** (`agentfs-daemon`): unit-test `FsRequest::{Open,Read,
+- **FD-less FS handlers** (`agentharborfs-daemon`): unit-test `FsRequest::{Open,Read,
 Write,Close,...}` against an in-memory `FsCore` — no shim, no network.
 - **`PtySource::Remote` loop** (`ah-recorder`): drive `run_remote_pty` from an
   in-memory mock command-exec channel emitting `PtyEvent`s; assert `.ahr` records,
@@ -418,8 +418,8 @@ Write,Close,...}` against an in-memory `FsCore` — no shim, no network.
 
 ### Layer 2 — crate-integration (real shim + real daemon)
 
-- **FD-less FS parity, no SSH** (`agentfs-e2e-tests`): start a real
-  `agentfs-daemon`, inject the shim with `AGENTFS_INTERPOSE_REMOTE=1` against a
+- **FD-less FS parity, no SSH** (`agentharborfs-e2e-tests`): start a real
+  `agentharborfs-daemon`, inject the shim with `AGENTHARBORFS_INTERPOSE_REMOTE=1` against a
   _local_ Unix socket, and assert byte-identical results vs. the existing
   FD-passing local mode. Pins the FD-less path without network noise (reuse
   `start_daemon_with_mode` + `execute_test_scenario`).
@@ -482,7 +482,7 @@ passthrough-parity assertion helpers.
   mixed workspaces.
 - **Reconnect/resume** of a remote session after transient disconnect without
   losing recorder state.
-- **Cross-machine branch sharing** (`AgentFS/Cross-Machine-Branch-Sharing.md`) as
+- **Cross-machine branch sharing** (`AgentHarborFS/Cross-Machine-Branch-Sharing.md`) as
   an alternative file-distribution model.
 
 ## 12. Building-Block Reference
@@ -492,9 +492,9 @@ passthrough-parity assertion helpers.
 | SSH exec + auth + multiplexing | `ah-remote-exec` (`src/executor.rs`, `src/ssh.rs`, `src/control_master.rs`, `src/config.rs`) | `RemoteExecutor`, `SshRemoteExecutor`, `ExecOptions`, `RemoteHost`, `AuthMethod`, `ControlMaster`                                    |
 | Pluggable SSH bridge / tunnels | `ah-ssh-bridge` (`src/lib.rs`, `src/real_ssh.rs`)                                            | `SshBridge`, `SshSession::open_tunnel`, `RealSshBridge`                                                                              |
 | Binary deploy over SSH         | `ah-remote-exec::copy_to`; `ah-vm-provision` step pattern                                    | `RemoteExecutor::copy_to`                                                                                                            |
-| FS interpose protocol          | `agentfs-proto` (`src/messages.rs`)                                                          | `Request`/`Response`, `FdOpenRequest`, **`FsRequest`/`FsResponse`** (`FsReadRequest` ~1905, `FsWriteRequest` ~1913), `HandshakeData` |
-| FS daemon                      | `agentfs-daemon` (`src/daemon.rs`, `bin/agentfs-daemon.rs`)                                  | `AgentFsDaemon`, `handle_client_connection`, `ConnectionStream`                                                                      |
-| FS shim                        | `agentfs-interpose-shim` (`src/unix/mod.rs`, `src/windows/`)                                 | `attempt_handshake`, `send_fd_response`; new `AGENTFS_INTERPOSE_REMOTE` mode                                                         |
+| FS interpose protocol          | `agentharborfs-proto` (`src/messages.rs`)                                                    | `Request`/`Response`, `FdOpenRequest`, **`FsRequest`/`FsResponse`** (`FsReadRequest` ~1905, `FsWriteRequest` ~1913), `HandshakeData` |
+| FS daemon                      | `agentharborfs-daemon` (`src/daemon.rs`, `bin/agentharborfs-daemon.rs`)                      | `AgentHarborFsDaemon`, `handle_client_connection`, `ConnectionStream`                                                                |
+| FS shim                        | `agentharborfs-interpose-shim` (`src/unix/mod.rs`, `src/windows/`)                           | `attempt_handshake`, `send_fd_response`; new `AGENTHARBORFS_INTERPOSE_REMOTE` mode                                                   |
 | Command interception           | `ah-command-trace-shim` (`src/passthrough.rs`, `src/posix.rs`)                               | `PassthroughConfig::rewrite`                                                                                                         |
 | PTY spawn + stream             | `ah-recorder` (`src/pty.rs`, `src/passthrough_recorder.rs`)                                  | `PtyRecorder`, `PtyEvent`, `PassthroughRecorder`, `PtySource::{Spawned,External}`, `from_pty_master`, `run_external_pty`             |
 | Follower / relay / recording   | `ah-core` (`src/task_manager_wire.rs`), `ah-recorder` writer                                 | `TaskManagerMessage::{PtyData,PtyResize,PtyExit,InjectInput}`                                                                        |

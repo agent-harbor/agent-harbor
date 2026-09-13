@@ -40,7 +40,7 @@
         # `withSystem` reaches into the perSystem outputs so the image's
         # `pkgs` can be overlaid with the flake-built AH binaries. The bare
         # `inputs.nixpkgs` used to build the nixosSystem has neither `ah` nor
-        # `agentfs-daemon`; both are required by `ah-linux-nixos-base.nix`.
+        # `agentharborfs-daemon`; both are required by `ah-linux-nixos-base.nix`.
         # Providing the split daemon package keeps the base image lean while
         # avoiding a systemd unit that points at a CLI-only package.
         withSystem system (
@@ -55,8 +55,8 @@
                   nixpkgs.overlays = [
                     (_final: _prev: {
                       ah = self'.packages.ah;
-                      agentfs-daemon = self'.packages.agentfs-daemon;
-                      agentfs-interpose-shim = self'.packages.agentfs-interpose-shim;
+                      agentharborfs-daemon = self'.packages.agentharborfs-daemon;
+                      agentharborfs-interpose-shim = self'.packages.agentharborfs-interpose-shim;
                     })
                   ];
                 }

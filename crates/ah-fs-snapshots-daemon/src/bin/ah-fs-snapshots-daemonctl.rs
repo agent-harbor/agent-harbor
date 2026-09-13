@@ -9,11 +9,12 @@ mod unix_only {
     use std::path::PathBuf;
 
     use ah_fs_snapshots_daemon::client::{
-        AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
-        AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
-        AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
-        DaemonClient, get_default_fuse_runtime_dir, get_default_log_dir, get_default_mount_point,
-        get_default_socket_path,
+        AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsFuseState,
+        AgentHarborFsFuseStatusData, AgentHarborFsHostFsBackstore,
+        AgentHarborFsInterposeMountHints, AgentHarborFsInterposeMountRequest,
+        AgentHarborFsInterposeStatusData, AgentHarborFsMaterializationMode,
+        AgentHarborFsRamDiskBackstore, DaemonClient, get_default_fuse_runtime_dir,
+        get_default_log_dir, get_default_mount_point, get_default_socket_path,
     };
     use anyhow::Result;
     use clap::{Parser, Subcommand, ValueEnum};
@@ -48,19 +49,19 @@ mod unix_only {
         PrintFuseRuntimeDir,
         /// Print the default log directory and exit (useful for scripts)
         PrintLogDir,
-        /// Manage the AgentFS FUSE mount lifecycle
+        /// Manage the AgentHarborFS FUSE mount lifecycle
         #[command(subcommand)]
         Fuse(FuseCommand),
-        /// Manage the AgentFS macOS interpose daemon lifecycle
+        /// Manage the AgentHarborFS macOS interpose daemon lifecycle
         #[command(subcommand)]
         Interpose(InterposeCommand),
     }
 
     #[derive(Subcommand, Debug)]
     enum FuseCommand {
-        /// Mount the AgentFS FUSE filesystem via the daemon
+        /// Mount the AgentHarborFS FUSE filesystem via the daemon
         Mount(MountArgs),
-        /// Unmount the AgentFS FUSE filesystem
+        /// Unmount the AgentHarborFS FUSE filesystem
         Unmount,
         /// Show the current mount status
         Status(StatusArgs),
@@ -68,9 +69,9 @@ mod unix_only {
 
     #[derive(Subcommand, Debug)]
     enum InterposeCommand {
-        /// Mount the AgentFS interpose daemon via the supervisor
+        /// Mount the AgentHarborFS interpose daemon via the supervisor
         Mount(InterposeMountArgs),
-        /// Stop the AgentFS interpose daemon
+        /// Stop the AgentHarborFS interpose daemon
         Unmount,
         /// Show the current interpose daemon status
         Status(InterposeStatusArgs),
@@ -79,7 +80,7 @@ mod unix_only {
     #[derive(Parser, Debug)]
     struct MountArgs {
         /// Target mount point
-        #[arg(long, default_value = "/tmp/agentfs")]
+        #[arg(long, default_value = "/tmp/agentharborfs")]
         mount_point: PathBuf,
 
         /// UID that should own the mount point
@@ -106,7 +107,7 @@ mod unix_only {
         #[arg(long)]
         writeback_cache: bool,
 
-        /// Timeout (milliseconds) to wait for .agentfs/control
+        /// Timeout (milliseconds) to wait for .agentharborfs/control
         #[arg(long, default_value_t = 15_000)]
         mount_timeout_ms: u32,
 
@@ -151,10 +152,10 @@ mod unix_only {
     }
 
     impl MaterializationModeKind {
-        fn as_proto(&self) -> AgentfsMaterializationMode {
+        fn as_proto(&self) -> AgentHarborFsMaterializationMode {
             match self {
-                Self::Lazy => AgentfsMaterializationMode::lazy(),
-                Self::Eager => AgentfsMaterializationMode::eager(),
+                Self::Lazy => AgentHarborFsMaterializationMode::lazy(),
+                Self::Eager => AgentHarborFsMaterializationMode::eager(),
             }
         }
     }
@@ -172,7 +173,7 @@ mod unix_only {
 
     #[derive(Parser, Debug)]
     struct InterposeMountArgs {
-        /// Repository root exposed through AgentFS
+        /// Repository root exposed through AgentHarborFS
         #[arg(long, default_value = ".")]
         repo_root: PathBuf,
 
@@ -315,7 +316,7 @@ mod unix_only {
     fn do_mount(client: &DaemonClient, args: MountArgs) -> Result<()> {
         let request = to_mount_request(&args)?;
         let status = client
-            .mount_agentfs_fuse(request)
+            .mount_agentharborfs_fuse(request)
             .map_err(|e| anyhow::anyhow!("daemon mount failed: {e}"))?;
         print_fuse_status(&status, args.json)?;
         Ok(())
@@ -323,20 +324,20 @@ mod unix_only {
 
     fn do_unmount(client: &DaemonClient) -> Result<()> {
         client
-            .unmount_agentfs_fuse()
+            .unmount_agentharborfs_fuse()
             .map_err(|e| anyhow::anyhow!("daemon unmount failed: {e}"))?;
-        writeln!(io::stdout(), "AgentFS FUSE mount unmounted")?;
+        writeln!(io::stdout(), "AgentHarborFS FUSE mount unmounted")?;
         Ok(())
     }
 
     fn do_status(client: &DaemonClient, json: bool, allow_not_ready: bool) -> Result<()> {
         let status = client
-            .status_agentfs_fuse()
+            .status_agentharborfs_fuse()
             .map_err(|e| anyhow::anyhow!("daemon status failed: {e}"))?;
         let state = print_fuse_status(&status, json)?;
-        if state != AgentfsFuseState::Running && !allow_not_ready {
+        if state != AgentHarborFsFuseState::Running && !allow_not_ready {
             anyhow::bail!(
-                "AgentFS FUSE mount is not running (state: {})",
+                "AgentHarborFS FUSE mount is not running (state: {})",
                 state_name(state)
             );
         }
@@ -348,10 +349,10 @@ mod unix_only {
         let hints = to_interpose_hints(&args);
         let status = match hints {
             Some(hints) => client
-                .mount_agentfs_interpose_with_hints(request, hints)
+                .mount_agentharborfs_interpose_with_hints(request, hints)
                 .map_err(|e| anyhow::anyhow!("daemon interpose mount failed: {e}"))?,
             None => client
-                .mount_agentfs_interpose(request)
+                .mount_agentharborfs_interpose(request)
                 .map_err(|e| anyhow::anyhow!("daemon interpose mount failed: {e}"))?,
         };
         print_interpose_status(&status, args.json)?;
@@ -360,33 +361,33 @@ mod unix_only {
 
     fn do_interpose_unmount(client: &DaemonClient) -> Result<()> {
         client
-            .unmount_agentfs_interpose()
+            .unmount_agentharborfs_interpose()
             .map_err(|e| anyhow::anyhow!("daemon interpose unmount failed: {e}"))?;
-        writeln!(io::stdout(), "AgentFS interpose daemon stopped")?;
+        writeln!(io::stdout(), "AgentHarborFS interpose daemon stopped")?;
         Ok(())
     }
 
     fn do_interpose_status(client: &DaemonClient, json: bool, allow_not_ready: bool) -> Result<()> {
         let status = client
-            .status_agentfs_interpose()
+            .status_agentharborfs_interpose()
             .map_err(|e| anyhow::anyhow!("daemon interpose status failed: {e}"))?;
         let state = print_interpose_status(&status, json)?;
-        if state != AgentfsFuseState::Running && !allow_not_ready {
+        if state != AgentHarborFsFuseState::Running && !allow_not_ready {
             anyhow::bail!(
-                "AgentFS interpose daemon is not running (state: {})",
+                "AgentHarborFS interpose daemon is not running (state: {})",
                 state_name(state)
             );
         }
         Ok(())
     }
 
-    fn to_mount_request(args: &MountArgs) -> Result<AgentfsFuseMountRequest> {
+    fn to_mount_request(args: &MountArgs) -> Result<AgentHarborFsFuseMountRequest> {
         let mount_point = args.mount_point.to_string_lossy().into_owned().into_bytes();
         let uid = args.uid.unwrap_or_else(default_uid);
         let gid = args.gid.unwrap_or_else(default_gid);
         let backstore = build_backstore(args)?;
 
-        Ok(AgentfsFuseMountRequest {
+        Ok(AgentHarborFsFuseMountRequest {
             mount_point,
             uid,
             gid,
@@ -400,8 +401,10 @@ mod unix_only {
         })
     }
 
-    fn to_interpose_request(args: &InterposeMountArgs) -> Result<AgentfsInterposeMountRequest> {
-        Ok(AgentfsInterposeMountRequest {
+    fn to_interpose_request(
+        args: &InterposeMountArgs,
+    ) -> Result<AgentHarborFsInterposeMountRequest> {
+        Ok(AgentHarborFsInterposeMountRequest {
             repo_root: args.repo_root.to_string_lossy().into_owned().into_bytes(),
             uid: current_uid(),
             gid: current_gid(),
@@ -409,7 +412,7 @@ mod unix_only {
         })
     }
 
-    fn to_interpose_hints(args: &InterposeMountArgs) -> Option<AgentfsInterposeMountHints> {
+    fn to_interpose_hints(args: &InterposeMountArgs) -> Option<AgentHarborFsInterposeMountHints> {
         let socket_path = args
             .socket_path
             .as_ref()
@@ -424,16 +427,16 @@ mod unix_only {
         if socket_path.is_empty() && runtime_dir.is_empty() {
             None
         } else {
-            Some(AgentfsInterposeMountHints {
+            Some(AgentHarborFsInterposeMountHints {
                 socket_path,
                 runtime_dir,
             })
         }
     }
 
-    fn build_backstore(args: &MountArgs) -> Result<AgentfsFuseBackstore> {
+    fn build_backstore(args: &MountArgs) -> Result<AgentHarborFsFuseBackstore> {
         let backstore = match args.backstore {
-            BackstoreKind::InMemory => AgentfsFuseBackstore::InMemory(Vec::new()),
+            BackstoreKind::InMemory => AgentHarborFsFuseBackstore::InMemory(Vec::new()),
             BackstoreKind::Hostfs => {
                 let root = args
                     .hostfs_root
@@ -444,14 +447,16 @@ mod unix_only {
                     .to_string_lossy()
                     .into_owned()
                     .into_bytes();
-                AgentfsFuseBackstore::HostFs(AgentfsHostFsBackstore {
+                AgentHarborFsFuseBackstore::HostFs(AgentHarborFsHostFsBackstore {
                     root,
                     prefer_native_snapshots: args.hostfs_prefer_native_snapshots,
                 })
             }
-            BackstoreKind::Ramdisk => AgentfsFuseBackstore::RamDisk(AgentfsRamDiskBackstore {
-                size_mb: args.ramdisk_size_mb,
-            }),
+            BackstoreKind::Ramdisk => {
+                AgentHarborFsFuseBackstore::RamDisk(AgentHarborFsRamDiskBackstore {
+                    size_mb: args.ramdisk_size_mb,
+                })
+            }
         };
 
         Ok(backstore)
@@ -478,13 +483,13 @@ mod unix_only {
     }
 
     fn print_fuse_status(
-        status: &AgentfsFuseStatusData,
+        status: &AgentHarborFsFuseStatusData,
         json: bool,
-    ) -> anyhow::Result<AgentfsFuseState> {
-        let state = AgentfsFuseState::from_code(status.state);
+    ) -> anyhow::Result<AgentHarborFsFuseState> {
+        let state = AgentHarborFsFuseState::from_code(status.state);
         let output = StatusPrint {
             state: state_name(state),
-            healthy: state == AgentfsFuseState::Running,
+            healthy: state == AgentHarborFsFuseState::Running,
             mount_point: String::from_utf8_lossy(&status.mount_point).into_owned(),
             pid: status.pid,
             restart_count: status.restart_count,
@@ -523,13 +528,13 @@ mod unix_only {
     }
 
     fn print_interpose_status(
-        status: &AgentfsInterposeStatusData,
+        status: &AgentHarborFsInterposeStatusData,
         json: bool,
-    ) -> anyhow::Result<AgentfsFuseState> {
-        let state = AgentfsFuseState::from_code(status.state);
+    ) -> anyhow::Result<AgentHarborFsFuseState> {
+        let state = AgentHarborFsFuseState::from_code(status.state);
         let output = InterposeStatusPrint {
             state: state_name(state),
-            healthy: state == AgentfsFuseState::Running,
+            healthy: state == AgentHarborFsFuseState::Running,
             socket_path: String::from_utf8_lossy(&status.socket_path).into_owned(),
             pid: status.pid,
             restart_count: status.restart_count,
@@ -547,7 +552,7 @@ mod unix_only {
         if json {
             writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&output)?)?;
         } else {
-            writeln!(io::stdout(), "AgentFS interpose daemon status:")?;
+            writeln!(io::stdout(), "AgentHarborFS interpose daemon status:")?;
             writeln!(io::stdout(), "  state       : {}", output.state)?;
             writeln!(io::stdout(), "  socket_path : {}", output.socket_path)?;
             writeln!(io::stdout(), "  pid         : {}", output.pid)?;
@@ -564,26 +569,26 @@ mod unix_only {
         Ok(state)
     }
 
-    fn state_name(state: AgentfsFuseState) -> &'static str {
+    fn state_name(state: AgentHarborFsFuseState) -> &'static str {
         match state {
-            AgentfsFuseState::Unknown => "unknown",
-            AgentfsFuseState::Starting => "starting",
-            AgentfsFuseState::Running => "running",
-            AgentfsFuseState::BackingOff => "backing_off",
-            AgentfsFuseState::Unmounted => "unmounted",
-            AgentfsFuseState::Failed => "failed",
+            AgentHarborFsFuseState::Unknown => "unknown",
+            AgentHarborFsFuseState::Starting => "starting",
+            AgentHarborFsFuseState::Running => "running",
+            AgentHarborFsFuseState::BackingOff => "backing_off",
+            AgentHarborFsFuseState::Unmounted => "unmounted",
+            AgentHarborFsFuseState::Failed => "failed",
         }
     }
 
-    fn describe_backstore(backstore: &AgentfsFuseBackstore) -> String {
+    fn describe_backstore(backstore: &AgentHarborFsFuseBackstore) -> String {
         match backstore {
-            AgentfsFuseBackstore::InMemory(_) => "InMemory".to_string(),
-            AgentfsFuseBackstore::HostFs(opts) => format!(
+            AgentHarborFsFuseBackstore::InMemory(_) => "InMemory".to_string(),
+            AgentHarborFsFuseBackstore::HostFs(opts) => format!(
                 "HostFs(root={}, prefer_native_snapshots={})",
                 String::from_utf8_lossy(&opts.root),
                 opts.prefer_native_snapshots
             ),
-            AgentfsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
+            AgentHarborFsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
         }
     }
 } // mod unix_only

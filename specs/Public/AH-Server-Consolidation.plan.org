@@ -1458,59 +1458,59 @@
    pipeline. The schema-validation follow-up (host-portable) lives in
    [[file:Accumulated-Followups.md][Accumulated-Followups.md]].
 
-** SC31: In-VM AgentFS + shim-driven snapshot triggers
+** SC31: In-VM AgentHarborFS + shim-driven snapshot triggers
 
-   *Status*: shipped (2026-06-16). Closes the SC30 "in-VM AgentFS
+   *Status*: shipped (2026-06-16). Closes the SC30 "in-VM AgentHarborFS
    gap" called out in =docs/Component-Architecture.md= §9. The
    in-VM agent process now runs under the same
-   AgentFS-branch + worldview-swap + snapshot semantics that local
-   agents get when they're launched with =--fs-snapshots=agentfs*=.
+   AgentHarborFS-branch + worldview-swap + snapshot semantics that local
+   agents get when they're launched with =--fs-snapshots=agentharborfs*=.
 
    *Per-substrate bake* (one commit each on agent-dev):
 
    - =feat(packaging/sc27-base-images/nixos): SC31 — bake
-     agentfs-daemon + FUSE into NixOS VM base= — new
-     =services.agentfs-daemon= NixOS module +
+     agentharborfs-daemon + FUSE into NixOS VM base= — new
+     =services.agentharborfs-daemon= NixOS module +
      =boot.supportedFilesystems=["fuse"]= + systemd unit on
-     =/var/lib/agentfs-daemon/agentfs.sock=.
+     =/var/lib/agentharborfs-daemon/agentharborfs.sock=.
    - =feat(packaging/sc27-base-images/ubuntu): SC31 — install
      agent-harbor-fs + fuse3 in Ubuntu VM base= — Dockerfile
      installs =fuse3=, =agent-harbor-fs= Nix derivation now
-     bundles =agentfs-daemon-binary=, new
-     =agentfs-daemon.service= systemd unit.
+     bundles =agentharborfs-daemon-binary=, new
+     =agentharborfs-daemon.service= systemd unit.
    - =feat(packaging/devcontainers/{nixos,ubuntu,nix-on-ubuntu}-base):
-     SC31 — bake agentfs-daemon into ... devcontainer base= — same
+     SC31 — bake agentharborfs-daemon into ... devcontainer base= — same
      shape applied to the SC28 devcontainer flavours; entrypoint
      shim forks the daemon when the binary is on PATH.
-   - =feat(scripts/dev-vm): SC31 — bake agentfs-daemon + FSKit
-     ext into Tart macOS base= — adds =--agentfs-daemon PATH=
+   - =feat(scripts/dev-vm): SC31 — bake agentharborfs-daemon + FSKit
+     ext into Tart macOS base= — adds =--agentharborfs-daemon PATH=
      option to =build-tart-image.sh= and installs a LaunchDaemon
      plist binding the daemon at boot.
 
    *Dispatcher wiring* (two commits):
 
-   - =feat(ah-cli): SC31 — InVmLocalServices wires AgentFsProvider
+   - =feat(ah-cli): SC31 — InVmLocalServices wires AgentHarborFsProvider
      per ExecuteAgentRequest.fs_snapshots= — adds
-     =parse_agentfs_request=, =prepare_agentfs_session=,
-     =InVmAgentFsSession=, and the =agentfs_sessions= per-session
-     map. When the host request asks for AgentFS, the dispatcher
+     =parse_agentharborfs_request=, =prepare_agentharborfs_session=,
+     =InVmAgentHarborFsSession=, and the =agentharborfs_sessions= per-session
+     map. When the host request asks for AgentHarborFS, the dispatcher
      mints a CoW branch and pivots the agent's cwd to the branch's
      =/branches/<id>/...= exec path. Daemon-absent / FUSE-unmounted
      scenarios fall back to the raw-cwd path with a structured
      warn line.
    - =feat(ah-cli): SC31 — InVmLocalServices LocalServices methods
-     read live AgentFS branch state (closes SC21-D3 stopgap)= —
-     =resolve_branch_cwd= consults =agentfs_sessions= first so
+     read live AgentHarborFS branch state (closes SC21-D3 stopgap)= —
+     =resolve_branch_cwd= consults =agentharborfs_sessions= first so
      =read_branch_file=, =write_branch_file=, =branch_diff= and
      =branch_status= all operate on the CoW overlay when an
-     AgentFS branch is registered.
+     AgentHarborFS branch is registered.
 
    *Snapshot trigger* (one commit):
 
    - =feat(ah-recorder,ah-cli): SC31 — trace-shim FileWritten
-     event fires AgentFS snapshot (closes AHR-Event-Fusion primary
+     event fires AgentHarborFS snapshot (closes AHR-Event-Fusion primary
      trigger)= — new =SnapshotTrigger= trait +
-     =AgentFsSnapshotTrigger= implementation +
+     =AgentHarborFsSnapshotTrigger= implementation +
      =spawn_cmdtrace_server_with_trigger= wires the SC17
      command-trace shim's =FileWrite= events into
      =provider.snapshot_now(...)= so each completed write
@@ -1520,11 +1520,11 @@
    *Tests*. Unit tests in
    =crates/ah-cli/src/server/in_vm_local_services.rs=:
 
-   - =sc31_parse_agentfs_request_recognises_canonical_values= —
+   - =sc31_parse_agentharborfs_request_recognises_canonical_values= —
      pins the =--fs-snapshots= vocabulary.
-   - =sc31_resolve_branch_cwd_prefers_agentfs_session_exec_path=
+   - =sc31_resolve_branch_cwd_prefers_agentharborfs_session_exec_path=
      — locks the branch-aware resolver precedence.
-   - =sc31_prepare_agentfs_session_falls_back_when_daemon_absent=
+   - =sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent=
      — pins the daemon-missing fallback contract.
    - =sc31_cmdtrace_file_write_invokes_snapshot_trigger= — drives
      a real =Request::FileWrite= through the cmdtrace UDS and
@@ -1535,7 +1535,7 @@
    the Darwin host.
 
    *Live verification*: deferred to the SC15 harness re-run
-   with the new agentfs-daemon-baked base images. Same
+   with the new agentharborfs-daemon-baked base images. Same
    no-Linux-build-host caveat as SC27/SC28; see
    [[file:Linux-Build-Host-Required-Work.md][Linux-Build-Host-Required-Work.md]].
 

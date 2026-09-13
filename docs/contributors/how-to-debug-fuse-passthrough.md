@@ -1,6 +1,6 @@
 # How to Debug the FUSE Passthrough Cross-Process EIO Race
 
-This guide is for contributors investigating why the AgentFS-FUSE
+This guide is for contributors investigating why the AgentHarborFS-FUSE
 HostFs backstore reverts to `enable_passthrough = false` by default
 and what it takes to flip it back on safely.
 
@@ -10,14 +10,14 @@ and what it takes to flip it back on safely.
 `synthetic-write`, `synthetic-read` — across the snapshot backends.
 Status on Linux:
 
-| `--fs-snapshots`                            | Status | Notes                                                                                                                                                                                                |
-| ------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah-git`                                    | ✅     | Plain git worktree, no daemon.                                                                                                                                                                       |
-| `ah-zfs`                                    | ✅     | Daemon snapshot of a ZFS dataset.                                                                                                                                                                    |
-| `ah-btrfs`                                  | ✅     | Daemon `btrfs subvolume snapshot`; the daemon then runs `chown` on the clone to the requesting peer's uid (read via `SO_PEERCRED`) so the sandbox's user-namespace UID mapping sees the right owner. |
-| `ah-agentfs-fuse`                           | ✅     | InMemory-backstore FUSE mount via the daemon.                                                                                                                                                        |
-| `ah-agentfs-interpose`                      | ✅     | LD_PRELOAD shim talking to a per-session `agentfs-daemon`.                                                                                                                                           |
-| `ah-agentfs-fuse` with HostFs + passthrough | ✅     | Default-on as of commit `087411533`. Per-inode `Arc<BackingId>` sharing fixes the cross-process EIO race.                                                                                            |
+| `--fs-snapshots`                                  | Status | Notes                                                                                                                                                                                                |
+| ------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah-git`                                          | ✅     | Plain git worktree, no daemon.                                                                                                                                                                       |
+| `ah-zfs`                                          | ✅     | Daemon snapshot of a ZFS dataset.                                                                                                                                                                    |
+| `ah-btrfs`                                        | ✅     | Daemon `btrfs subvolume snapshot`; the daemon then runs `chown` on the clone to the requesting peer's uid (read via `SO_PEERCRED`) so the sandbox's user-namespace UID mapping sees the right owner. |
+| `ah-agentharborfs-fuse`                           | ✅     | InMemory-backstore FUSE mount via the daemon.                                                                                                                                                        |
+| `ah-agentharborfs-interpose`                      | ✅     | LD_PRELOAD shim talking to a per-session `agentharborfs-daemon`.                                                                                                                                     |
+| `ah-agentharborfs-fuse` with HostFs + passthrough | ✅     | Default-on as of commit `087411533`. Per-inode `Arc<BackingId>` sharing fixes the cross-process EIO race.                                                                                            |
 
 The HostFs + passthrough configuration routes every read/write
 straight through the kernel's `FUSE_PASSTHROUGH` to the backing file,
@@ -54,11 +54,11 @@ scripts/ah-fuse-passthrough-repro.sh
 
 ## How to reproduce the race
 
-The integration test `crates/agentfs-fuse-host/tests/daemon_passthrough_tests.rs`
+The integration test `crates/agentharborfs-fuse-host/tests/daemon_passthrough_tests.rs`
 is the canonical reproducer. It stresses a daemon-mediated HostFs mount
 with 32 subprocesses × 50 iterations of write → self-read → sibling-read.
 
-1. Make sure the AgentFS snapshots daemon is running:
+1. Make sure the AgentHarborFS snapshots daemon is running:
 
    ```bash
    just clean-restart-ah-fs-snapshots-daemon
@@ -76,7 +76,7 @@ with 32 subprocesses × 50 iterations of write → self-read → sibling-read.
    ```
 
    Confirm passthrough is on by grepping
-   `/run/user/$UID/agentfsd/fuse-runtime/agentfs-fuse-host.log`
+   `/run/user/$UID/agentharborfsd/fuse-runtime/agentharborfs-fuse-host.log`
    for `enable_passthrough: true` and `Passthrough capability
 negotiated with kernel`.
 
@@ -88,7 +88,7 @@ negotiated with kernel`.
    env -u AH_DEV_MODE \
        AH_DAEMON_PASSTHROUGH_INTEGRATION=1 \
        AH_TEST_RESOURCE_GUARD=1 \
-       cargo test --release -p agentfs-fuse-host --features fuse \
+       cargo test --release -p agentharborfs-fuse-host --features fuse \
                   --test daemon_passthrough_tests -- --nocapture
    ```
 
@@ -205,9 +205,9 @@ underlying kernel-side issue.
 
 ## Lessons that apply to new daemon-backed backends
 
-The fixes we shipped for `ah-agentfs-interpose` — `/dev` carveout,
+The fixes we shipped for `ah-agentharborfs-interpose` — `/dev` carveout,
 runtime dir under `$XDG_RUNTIME_DIR`, `ProcessConfig::
-agentfs_interpose_runtime_dir` so sandbox-core preserves the socket
+agentharborfs_interpose_runtime_dir` so sandbox-core preserves the socket
 dir across the `/run` tmpfs shadow, and a PID-aware shim reconnect
 after `fork(2)` — are likely to be needed by any future daemon-backed
 snapshot mode that exposes a per-session unix socket on Linux. When

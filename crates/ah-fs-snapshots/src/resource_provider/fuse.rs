@@ -1,17 +1,17 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The AgentFS-FUSE resource provider — Task-Resource-Management M2.
+//! The AgentHarborFS-FUSE resource provider — Task-Resource-Management M2.
 //!
 //! # Identity mechanism (R3)
 //!
-//! - **Owning branch (R3.1)** is the mount-path component `agentfs-fuse-<branch>`.
+//! - **Owning branch (R3.1)** is the mount-path component `agentharborfs-fuse-<branch>`.
 //! - **`ah-owner` (R3.2)** is the mount living under the AH cache dir.
 //!
 //! # Inventory source
 //!
 //! The mount table — `mount(8)` on macOS, `/proc/mounts` on Linux — filtered to
-//! AgentFS-FUSE mounts under the AH cache dir. The pure parse
+//! AgentHarborFS-FUSE mounts under the AH cache dir. The pure parse
 //! ([`parse_fuse_mounts`]) turns either table shape into discovered mount
 //! resources; `destroy` unmounts (idempotent when already gone).
 
@@ -26,13 +26,13 @@ use super::{
 };
 
 /// The mount-path prefix that carries the owning-branch id (R3.1).
-pub const FUSE_MOUNT_PREFIX: &str = "agentfs-fuse-";
+pub const FUSE_MOUNT_PREFIX: &str = "agentharborfs-fuse-";
 /// The AH cache-dir marker scoping a FUSE mount to this deployment (R3.2).
 pub const AH_CACHE_MARKER: &str = "/.cache/agent-harbor/";
-/// The FUSE filesystem type substring identifying an AgentFS FUSE mount.
-pub const AGENTFS_FUSE_FSTYPE: &str = "agentfs";
+/// The FUSE filesystem type substring identifying an AgentHarborFS FUSE mount.
+pub const AGENTHARBORFS_FUSE_FSTYPE: &str = "agentharborfs";
 
-/// A parsed AgentFS-FUSE mount.
+/// A parsed AgentHarborFS-FUSE mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuseMount {
     /// The mount point path.
@@ -50,21 +50,21 @@ pub fn fuse_owning_branch_from_path(mount_point: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Parse a mount table into AgentFS-FUSE mounts under the AH cache dir.
+/// Parse a mount table into AgentHarborFS-FUSE mounts under the AH cache dir.
 ///
 /// Handles both shapes:
-/// - macOS `mount(8)`: `agentfs@… on /path (fuse, …)` or `/dev/… on /path (…)`.
+/// - macOS `mount(8)`: `agentharborfs@… on /path (fuse, …)` or `/dev/… on /path (…)`.
 ///   The mount point is the field after `on`.
 /// - Linux `/proc/mounts`: `dev /path fstype opts 0 0`; the mount point is the
 ///   second whitespace field.
 ///
-/// A line is an AgentFS-FUSE mount when it mentions the AgentFS/FUSE fstype and
+/// A line is an AgentHarborFS-FUSE mount when it mentions the AgentHarborFS/FUSE fstype and
 /// its mount point is under `cache_marker`.
 pub fn parse_fuse_mounts(mount_table: &str, cache_marker: &str) -> Vec<FuseMount> {
     let mut mounts = Vec::new();
     for line in mount_table.lines() {
         let lower = line.to_ascii_lowercase();
-        let looks_fuse = lower.contains("fuse") || lower.contains(AGENTFS_FUSE_FSTYPE);
+        let looks_fuse = lower.contains("fuse") || lower.contains(AGENTHARBORFS_FUSE_FSTYPE);
         if !looks_fuse {
             continue;
         }
@@ -91,7 +91,7 @@ pub fn parse_fuse_mounts(mount_table: &str, cache_marker: &str) -> Vec<FuseMount
     mounts
 }
 
-/// The AgentFS-FUSE resource provider.
+/// The AgentHarborFS-FUSE resource provider.
 pub struct FuseResourceProvider {
     runner: Arc<dyn CommandRunner>,
 }
@@ -127,7 +127,7 @@ impl FuseResourceProvider {
                 let creation_time =
                     std::fs::metadata(&m.mount_point).and_then(|md| md.modified()).ok();
                 DiscoveredResource {
-                    kind: ResourceProviderKind::AgentfsFuse,
+                    kind: ResourceProviderKind::AgentHarborFsFuse,
                     resource_kind: "mount".to_string(),
                     identity: m.mount_point,
                     owning_branch_id: m.owning_branch_id,
@@ -154,7 +154,7 @@ impl FuseResourceProvider {
 #[async_trait::async_trait]
 impl ResourceProvider for FuseResourceProvider {
     fn kind(&self) -> ResourceProviderKind {
-        ResourceProviderKind::AgentfsFuse
+        ResourceProviderKind::AgentHarborFsFuse
     }
 
     fn plan(&self, branch_id: &str) -> ResourcePlan {
@@ -164,7 +164,7 @@ impl ResourceProvider for FuseResourceProvider {
         let planned = base.join(format!("{FUSE_MOUNT_PREFIX}{branch_id}"));
         ResourcePlan {
             branch_id: branch_id.to_string(),
-            kind: ResourceProviderKind::AgentfsFuse,
+            kind: ResourceProviderKind::AgentHarborFsFuse,
             resource_kind: "mount".to_string(),
             planned_name: planned.to_string_lossy().into_owned(),
             idempotency_token: format!("fuse:mount:{branch_id}"),
@@ -181,7 +181,7 @@ impl ResourceProvider for FuseResourceProvider {
             .find(|r| r.owning_branch_id.as_deref() == Some(plan.branch_id.as_str()))
         {
             return Ok(ResourceHandle {
-                kind: ResourceProviderKind::AgentfsFuse,
+                kind: ResourceProviderKind::AgentHarborFsFuse,
                 resource_kind: "mount".to_string(),
                 identity: found.identity,
                 token: plan.idempotency_token.clone(),
@@ -190,7 +190,7 @@ impl ResourceProvider for FuseResourceProvider {
             });
         }
         // Ensure the mount point exists (the branch id in the path is the R3
-        // identity); the AgentFS FUSE daemon does the actual mount, driven
+        // identity); the AgentHarborFS FUSE daemon does the actual mount, driven
         // through the privileged daemon in the mount flow. Here we materialize
         // the mount-point directory so the path-based identity is established.
         std::fs::create_dir_all(&plan.planned_name).map_err(|e| {
@@ -200,7 +200,7 @@ impl ResourceProvider for FuseResourceProvider {
             ))
         })?;
         Ok(ResourceHandle {
-            kind: ResourceProviderKind::AgentfsFuse,
+            kind: ResourceProviderKind::AgentHarborFsFuse,
             resource_kind: "mount".to_string(),
             identity: plan.planned_name.clone(),
             token: plan.idempotency_token.clone(),
@@ -247,23 +247,23 @@ mod tests {
 
     #[test]
     fn parses_macos_and_linux_mount_shapes() {
-        let macos = "agentfs@osxfuse0 on /Users/dev/.cache/agent-harbor/agentfs-fuse-b1 (fuse, nodev)\n\
+        let macos = "agentharborfs@osxfuse0 on /Users/dev/.cache/agent-harbor/agentharborfs-fuse-b1 (fuse, nodev)\n\
                      /dev/disk1s1 on / (apfs, local)\n";
         let macos_mounts = parse_fuse_mounts(macos, AH_CACHE_MARKER);
         assert_eq!(macos_mounts.len(), 1);
         assert_eq!(
             macos_mounts[0].mount_point,
-            "/Users/dev/.cache/agent-harbor/agentfs-fuse-b1"
+            "/Users/dev/.cache/agent-harbor/agentharborfs-fuse-b1"
         );
         assert_eq!(macos_mounts[0].owning_branch_id.as_deref(), Some("b1"));
 
-        let linux = "agentfs /home/dev/.cache/agent-harbor/agentfs-fuse-b2 fuse.agentfs rw,nosuid 0 0\n\
+        let linux = "agentharborfs /home/dev/.cache/agent-harbor/agentharborfs-fuse-b2 fuse.agentharborfs rw,nosuid 0 0\n\
                      proc /proc proc rw 0 0\n";
         let linux_mounts = parse_fuse_mounts(linux, AH_CACHE_MARKER);
         assert_eq!(linux_mounts.len(), 1);
         assert_eq!(
             linux_mounts[0].mount_point,
-            "/home/dev/.cache/agent-harbor/agentfs-fuse-b2"
+            "/home/dev/.cache/agent-harbor/agentharborfs-fuse-b2"
         );
         assert_eq!(linux_mounts[0].owning_branch_id.as_deref(), Some("b2"));
     }
@@ -290,9 +290,9 @@ mod tests {
         let provider =
             FuseResourceProvider::with_runner(Arc::new(NotMounted(Mutex::new(Vec::new()))));
         let target = DiscoveredResource {
-            kind: ResourceProviderKind::AgentfsFuse,
+            kind: ResourceProviderKind::AgentHarborFsFuse,
             resource_kind: "mount".to_string(),
-            identity: "/x/.cache/agent-harbor/agentfs-fuse-b".to_string(),
+            identity: "/x/.cache/agent-harbor/agentharborfs-fuse-b".to_string(),
             owning_branch_id: Some("b".to_string()),
             deployment_id: None,
             lease_id: None,

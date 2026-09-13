@@ -34,10 +34,10 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      - name: Build AgentFS FUSE binaries
+      - name: Build AgentHarborFS FUSE binaries
         run: |
-          cargo build -p agentfs-fuse-host --features fuse
-          cargo build -p agentfs-control-cli
+          cargo build -p agentharborfs-fuse-host --features fuse
+          cargo build -p agentharborfs-control-cli
 
       - name: Run mount cycle harness
         run: just test-fuse-mount-cycle

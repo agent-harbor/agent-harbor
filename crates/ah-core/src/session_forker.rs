@@ -1263,7 +1263,7 @@ mod tests {
                 branch_calls: Mutex::new(Vec::new()),
                 workspace_to_return: workspace,
                 should_error: false,
-                kind: SnapshotProviderKind::AgentFs,
+                kind: SnapshotProviderKind::AgentHarborFs,
             }
         }
 
@@ -1461,7 +1461,7 @@ mod tests {
         PreparedWorkspace {
             exec_path: temp_dir,
             working_copy: WorkingCopyMode::CowOverlay,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "mock-cleanup-token".to_string(),
         }
     }
@@ -1471,7 +1471,7 @@ mod tests {
         SnapshotRef {
             id: "test-snapshot-123".to_string(),
             label: Some("Test snapshot".to_string()),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: std::collections::HashMap::new(),
         }
     }
@@ -1801,7 +1801,7 @@ mod tests {
         let workspace = PreparedWorkspace {
             exec_path: temp.path().to_path_buf(),
             working_copy: WorkingCopyMode::CowOverlay,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: format!("test-{}", uuid::Uuid::new_v4()),
         };
         let provider = Arc::new(MockSnapshotProvider::new(workspace));
@@ -1952,7 +1952,7 @@ mod tests {
         let workspace = PreparedWorkspace {
             exec_path: workspace_path.clone(),
             working_copy: WorkingCopyMode::CowOverlay,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "grok-fork-cleanup".to_string(),
         };
         let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
@@ -2192,7 +2192,7 @@ mod tests {
         let workspace = PreparedWorkspace {
             exec_path: workspace_path.clone(),
             working_copy: WorkingCopyMode::CowOverlay,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "gemini-fork-cleanup".to_string(),
         };
         let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
@@ -2564,7 +2564,7 @@ mod tests {
 
         let debug_str = format!("{:?}", forker);
         assert!(debug_str.contains("SessionForker"));
-        assert!(debug_str.contains("AgentFs")); // Provider kind
+        assert!(debug_str.contains("AgentHarborFs")); // Provider kind
         assert!(debug_str.contains("MockAgent")); // Registered writer
     }
 

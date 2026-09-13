@@ -5,7 +5,7 @@
  * Session-Sharing M16: read-only WebUI follower seek control — interaction test.
  *
  * Scrubbing to a moment issues the seek RPC and renders the returned terminal
- * grid; for a moment correlated with an AgentFS filesystem snapshot, the viewer
+ * grid; for a moment correlated with an AgentHarborFS filesystem snapshot, the viewer
  * exposes a browse/diff affordance that targets the correct snapshot id and
  * reuses the shared DiffViewer against the resolved snapshot.
  */
@@ -21,7 +21,7 @@ import type {
 import type {
   ListSessionFsSnapshotsResponse,
   SessionFsSnapshot,
-  ListAgentFsBranchesResponse,
+  ListAgentHarborFsBranchesResponse,
 } from '@agent-harbor/rest-client';
 
 // Milestone test-name anchor. `ah lint --check-tests` matches a Rust-style
@@ -149,7 +149,7 @@ function recordedChange(overrides: Partial<SessionFsSnapshot> = {}): SessionFsSn
     id: 'fs-A',
     ts: T / 1_000_000_000,
     label: 'fs-A change',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     snapshot: {
       id: 'ref-A',
       contentId: 'content-A',
@@ -261,7 +261,7 @@ describe('SharedSessionTimeline — read-only full-tree SnapshotBrowser at a mom
 // `fn <name>(` signature; this Vitest suite implements the WS14 verification:
 //   fn test_webui_follower_browses_branch_side_panel_read_only() {}
 
-const branchList: ListAgentFsBranchesResponse = {
+const branchList: ListAgentHarborFsBranchesResponse = {
   branches: [
     {
       id: 'br-1',
@@ -303,10 +303,12 @@ describe('SharedSessionTimeline — read-only branch side-panel (WS14)', () => {
     const fetchFsSnapshots = vi.fn(
       async (): Promise<ListSessionFsSnapshotsResponse> => fsSnapshotList,
     );
-    const fetchBranches = vi.fn(async (sessionId: string): Promise<ListAgentFsBranchesResponse> => {
-      expect(sessionId).toBe('shared-1');
-      return branchList;
-    });
+    const fetchBranches = vi.fn(
+      async (sessionId: string): Promise<ListAgentHarborFsBranchesResponse> => {
+        expect(sessionId).toBe('shared-1');
+        return branchList;
+      },
+    );
 
     render(() => (
       <SharedSessionTimeline
@@ -347,7 +349,7 @@ describe('SharedSessionTimeline — read-only branch side-panel (WS14)', () => {
     const fetchFsSnapshots = vi.fn(
       async (): Promise<ListSessionFsSnapshotsResponse> => fsSnapshotList,
     );
-    const fetchBranches = vi.fn(async (): Promise<ListAgentFsBranchesResponse> => {
+    const fetchBranches = vi.fn(async (): Promise<ListAgentHarborFsBranchesResponse> => {
       throw new Error('404 Not Found');
     });
 

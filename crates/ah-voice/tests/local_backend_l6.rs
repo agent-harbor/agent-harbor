@@ -48,7 +48,7 @@ impl TestLog {
 async fn fixture_streaming_asr_contract_emits_partial_and_final_events() {
     let mut log = TestLog::new("fixture_streaming_asr_contract_emits_partial_and_final_events");
     let backend = FixtureAsrBackend::with_default_text("first partial")
-        .with_fixture_transcript("manager-turn", "Launch the AgentFS manager call");
+        .with_fixture_transcript("manager-turn", "Launch the AgentHarborFS manager call");
     let mut stream = backend
         .start_stream(AsrStreamOptions {
             language: Some("en".to_string()),
@@ -66,12 +66,12 @@ async fn fixture_streaming_asr_contract_emits_partial_and_final_events() {
 
     assert_eq!(backend.id(), FIXTURE_ASR_ID);
     assert!(
-        matches!(partial_events.as_slice(), [AsrStreamEvent::Partial(event)] if event.transcript.text == "Launch the AgentFS manager call"),
+        matches!(partial_events.as_slice(), [AsrStreamEvent::Partial(event)] if event.transcript.text == "Launch the AgentHarborFS manager call"),
         "expected one partial event, log={}",
         log.path.display()
     );
     assert!(
-        matches!(final_events.as_slice(), [AsrStreamEvent::Final(event)] if event.transcript.text == "Launch the AgentFS manager call"),
+        matches!(final_events.as_slice(), [AsrStreamEvent::Final(event)] if event.transcript.text == "Launch the AgentHarborFS manager call"),
         "expected one final event, log={}",
         log.path.display()
     );

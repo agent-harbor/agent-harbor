@@ -7,7 +7,7 @@
 # exercise the auto-propagation E2E path. The host process has no tracing
 # subscriber initialised, so the shim emits its "loaded" / "hook fired"
 # markers via `eprint!` directly (Windows) or `libc::write(2, ...)` (Unix).
-# Same rationale as agentfs-interpose-shim / ah-command-trace-shim /
+# Same rationale as agentharborfs-interpose-shim / ah-command-trace-shim /
 # ah-sandbox-interpose-shim — override the workspace-level ban on
 # `println!` / `eprintln!` for this DLL-injection shim.
 

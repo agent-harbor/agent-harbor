@@ -2,7 +2,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Start the AgentFS snapshots daemon. Requires sudo for the daemon process and mount.
+# Start the AgentHarborFS snapshots daemon. Requires sudo for the daemon process and mount.
 #
 # Usage:
 #   ./scripts/start-ah-fs-snapshots-daemon.sh [OPTIONS]
@@ -111,10 +111,10 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 # ── FUSE availability detection ──────────────────────────────────────────────
-# macOS mounts the AgentFS dev filesystem via *interpose* (a userspace dylib
-# shim driven by agentfs-daemon), NOT via macFUSE — so the daemon and its
+# macOS mounts the AgentHarborFS dev filesystem via *interpose* (a userspace dylib
+# shim driven by agentharborfs-daemon), NOT via macFUSE — so the daemon and its
 # auto-mount work fine without a loaded macFUSE kernel/system extension. The
-# only piece that needs macFUSE is the optional `agentfs-fuse-host` build (it
+# only piece that needs macFUSE is the optional `agentharborfs-fuse-host` build (it
 # links against fuse.pc), which is used exclusively by the *Linux* FUSE mount
 # path. We therefore source the detector to learn FUSE availability and skip
 # only that build below (see the build block), instead of skipping the whole
@@ -146,9 +146,9 @@ stty sane 2>/dev/null || true
 
 DAEMON_BIN="$TARGET_ROOT/$BUILD_MODE/ah-fs-snapshots-daemon"
 CLI_BIN="$TARGET_ROOT/$BUILD_MODE/ah-fs-snapshots-daemonctl"
-HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$TARGET_ROOT/$BUILD_MODE/agentfs-fuse-host}"
-INTERPOSE_DAEMON_BIN="${AGENTFS_INTERPOSE_DAEMON_BIN:-$TARGET_ROOT/$BUILD_MODE/agentfs-daemon}"
-RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
+HOST_BIN="${AGENTHARBORFS_FUSE_HOST_BIN:-$TARGET_ROOT/$BUILD_MODE/agentharborfs-fuse-host}"
+INTERPOSE_DAEMON_BIN="${AGENTHARBORFS_INTERPOSE_DAEMON_BIN:-$TARGET_ROOT/$BUILD_MODE/agentharborfs-daemon}"
+RUNTIME_INTERPOSE_DIR="${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentharborfs-interpose}"
 
 NEED_SUDO=1
 if [ "$OS_NAME" = "Darwin" ] && [ "$DO_MOUNT" = "0" ]; then
@@ -157,7 +157,7 @@ fi
 
 # ── Sudo ─────────────────────────────────────────────────────────────────────
 if [ "$NEED_SUDO" = "1" ] && ! sudo -n true >/dev/null 2>&1; then
-  echo "sudo authentication required to start the AgentFS snapshots daemon..."
+  echo "sudo authentication required to start the AgentHarborFS snapshots daemon..."
   if ! sudo -v; then
     echo "sudo auth failed; cannot start daemon"
     exit 1
@@ -192,18 +192,18 @@ if [ "$DO_BUILD" = "1" ]; then
     CARGO_PREFIX=(sudo -u "$SUDO_USER" -H -E)
   fi
   "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package ah-fs-snapshots-daemon --bins
-  "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-daemon
+  "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentharborfs-daemon
   # The FUSE host links against macFUSE (fuse.pc) and is only used by the Linux
-  # FUSE mount path; macOS mounts via interpose (agentfs-daemon, built above),
+  # FUSE mount path; macOS mounts via interpose (agentharborfs-daemon, built above),
   # which needs no macFUSE. Skip it on macOS when macFUSE is unavailable so the
   # daemon still builds and starts (and auto-mounts via interpose). Linux is
   # unchanged.
   if [ "$DO_MOUNT" = "1" ]; then
     if [ "$OS_NAME" = "Darwin" ] && [ -n "${AH_TEST_FUSE_UNAVAILABLE:-}" ]; then
-      echo "Skipping agentfs-fuse-host build: ${AH_TEST_FUSE_UNAVAILABLE}"
+      echo "Skipping agentharborfs-fuse-host build: ${AH_TEST_FUSE_UNAVAILABLE}"
       echo "(macOS mounts via interpose; the FUSE host is not required.)"
     else
-      "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-fuse-host --features fuse
+      "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentharborfs-fuse-host --features fuse
     fi
   fi
 fi
@@ -224,8 +224,8 @@ fi
 # These dev scripts must only target the worktree-specific dev daemon.
 SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$CLI_BIN" print-socket-path)"
 
-if [ -n "${AGENTFS_FUSE_RUNTIME_DIR:-}" ]; then
-  FUSE_RUNTIME_DIR="$AGENTFS_FUSE_RUNTIME_DIR"
+if [ -n "${AGENTHARBORFS_FUSE_RUNTIME_DIR:-}" ]; then
+  FUSE_RUNTIME_DIR="$AGENTHARBORFS_FUSE_RUNTIME_DIR"
 else
   FUSE_RUNTIME_DIR="$("$CLI_BIN" print-fuse-runtime-dir)"
 fi
@@ -239,13 +239,13 @@ fi
 mkdir -p "$LOG_DIR"
 
 # Clear previous daemon/interpose logs (they may be root-owned).
-echo "Clearing previous AgentFS daemon logs in $LOG_DIR ..."
+echo "Clearing previous AgentHarborFS daemon logs in $LOG_DIR ..."
 if [ "$NEED_SUDO" = "1" ]; then
   sudo rm -f "$LOG_DIR"/*.log 2>/dev/null || true
-  sudo rm -f "$FUSE_RUNTIME_DIR/agentfs-fuse-host.log" 2>/dev/null || true
+  sudo rm -f "$FUSE_RUNTIME_DIR/agentharborfs-fuse-host.log" 2>/dev/null || true
 else
   rm -f "$LOG_DIR"/*.log 2>/dev/null || true
-  rm -f "$FUSE_RUNTIME_DIR/agentfs-fuse-host.log" 2>/dev/null || true
+  rm -f "$FUSE_RUNTIME_DIR/agentharborfs-fuse-host.log" 2>/dev/null || true
 fi
 
 # Ensure socket directory exists and is private
@@ -334,14 +334,14 @@ if command -v systemd-run >/dev/null 2>&1; then
     --property=TasksMax=infinity \
     --setenv=PATH="$DAEMON_PATH" \
     --setenv=RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
-    --setenv=AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
-    --setenv=AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
-    --setenv=AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
-    --setenv=AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+    --setenv=AGENTHARBORFS_FUSE_HOST_BIN="$HOST_BIN" \
+    --setenv=AGENTHARBORFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+    --setenv=AGENTHARBORFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+    --setenv=AGENTHARBORFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
     --setenv=AH_DEV_MODE="${AH_DEV_MODE:-}" \
-    --setenv=AGENTFS_HOSTFS_HANDLE_CACHE="${AGENTFS_HOSTFS_HANDLE_CACHE:-}" \
-    --setenv=AGENTFS_FUSE_PASSTHROUGH="${AGENTFS_FUSE_PASSTHROUGH:-}" \
-    --setenv=AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
+    --setenv=AGENTHARBORFS_HOSTFS_HANDLE_CACHE="${AGENTHARBORFS_HOSTFS_HANDLE_CACHE:-}" \
+    --setenv=AGENTHARBORFS_FUSE_PASSTHROUGH="${AGENTHARBORFS_FUSE_PASSTHROUGH:-}" \
+    --setenv=AGENTHARBORFS_FUSE_PROFILE_OPS_FILE="${AGENTHARBORFS_FUSE_PROFILE_OPS_FILE:-}" \
     --setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$REAL_UID}" \
     "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
     "${ALLOWED_ZFS_ARGS[@]}" \
@@ -357,11 +357,11 @@ else
         env \
         PATH="$DAEMON_PATH" \
         RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
-        AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
-        AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
-        AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
-        AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
-        AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
+        AGENTHARBORFS_FUSE_HOST_BIN="$HOST_BIN" \
+        AGENTHARBORFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+        AGENTHARBORFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+        AGENTHARBORFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+        AGENTHARBORFS_FUSE_PROFILE_OPS_FILE="${AGENTHARBORFS_FUSE_PROFILE_OPS_FILE:-}" \
         "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
         "${ALLOWED_ZFS_ARGS[@]}" \
         --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
@@ -370,11 +370,11 @@ else
       env \
         PATH="$DAEMON_PATH" \
         RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
-        AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
-        AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
-        AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
-        AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
-        AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
+        AGENTHARBORFS_FUSE_HOST_BIN="$HOST_BIN" \
+        AGENTHARBORFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+        AGENTHARBORFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+        AGENTHARBORFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+        AGENTHARBORFS_FUSE_PROFILE_OPS_FILE="${AGENTHARBORFS_FUSE_PROFILE_OPS_FILE:-}" \
         "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
         "${ALLOWED_ZFS_ARGS[@]}" \
         --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
@@ -385,11 +385,11 @@ else
     sudo -b \
       PATH="$DAEMON_PATH" \
       RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
-      AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
-      AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
-      AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
-      AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
-      AGENTFS_FUSE_PROFILE_OPS_FILE="${AGENTFS_FUSE_PROFILE_OPS_FILE:-}" \
+      AGENTHARBORFS_FUSE_HOST_BIN="$HOST_BIN" \
+      AGENTHARBORFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+      AGENTHARBORFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+      AGENTHARBORFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+      AGENTHARBORFS_FUSE_PROFILE_OPS_FILE="${AGENTHARBORFS_FUSE_PROFILE_OPS_FILE:-}" \
       prlimit --nofile=131072:524288 --as=unlimited \
       choom -n -1000 -- \
       "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level "${AH_DAEMON_LOG_LEVEL:-info}" --log-dir "$LOG_DIR" \
@@ -424,41 +424,41 @@ if [ "$DO_MOUNT" = "0" ]; then
 fi
 
 # Platform detection - choose mount mode (FUSE on Linux, interpose on macOS)
-AUTOMOUNT="${AGENTFS_FUSE_AUTOMOUNT:-1}"
+AUTOMOUNT="${AGENTHARBORFS_FUSE_AUTOMOUNT:-1}"
 
 # Worktree-isolated mount point: compute BEFORE running sudo.
-if [ -n "${AGENTFS_FUSE_MOUNT_POINT:-}" ]; then
-  MOUNT_POINT="$AGENTFS_FUSE_MOUNT_POINT"
+if [ -n "${AGENTHARBORFS_FUSE_MOUNT_POINT:-}" ]; then
+  MOUNT_POINT="$AGENTHARBORFS_FUSE_MOUNT_POINT"
 else
   MOUNT_POINT="$("$CLI_BIN" print-mount-point)"
 fi
 
-RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
+RUNTIME_INTERPOSE_DIR="${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentharborfs-interpose}"
 
 mkdir -p "$(dirname "$MOUNT_POINT")" "$RUNTIME_INTERPOSE_DIR"
 # `allow_other` is required for sandbox tests because the sandbox creates a user
 # namespace with UID remapping. Without `allow_other`, the FUSE kernel module rejects
 # access from the remapped UID. Requires `user_allow_other` in `/etc/fuse.conf`.
 if [ "$OS_NAME" = "Linux" ]; then
-  ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-1}"
+  ALLOW_OTHER="${AGENTHARBORFS_FUSE_ALLOW_OTHER:-1}"
 else
-  ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-0}"
+  ALLOW_OTHER="${AGENTHARBORFS_FUSE_ALLOW_OTHER:-0}"
 fi
-ALLOW_ROOT="${AGENTFS_FUSE_ALLOW_ROOT:-0}"
-AUTO_UNMOUNT="${AGENTFS_FUSE_AUTO_UNMOUNT:-0}"
-WRITEBACK="${AGENTFS_FUSE_WRITEBACK_CACHE:-0}"
-BACKSTORE="${AGENTFS_FUSE_BACKSTORE:-in-memory}"
-HOSTFS_ROOT="${AGENTFS_FUSE_HOSTFS_ROOT:-$REPO_ROOT/tmp/agentfs-hostfs}"
-RAMDISK_MB="${AGENTFS_FUSE_RAMDISK_MB:-2048}"
+ALLOW_ROOT="${AGENTHARBORFS_FUSE_ALLOW_ROOT:-0}"
+AUTO_UNMOUNT="${AGENTHARBORFS_FUSE_AUTO_UNMOUNT:-0}"
+WRITEBACK="${AGENTHARBORFS_FUSE_WRITEBACK_CACHE:-0}"
+BACKSTORE="${AGENTHARBORFS_FUSE_BACKSTORE:-in-memory}"
+HOSTFS_ROOT="${AGENTHARBORFS_FUSE_HOSTFS_ROOT:-$REPO_ROOT/tmp/agentharborfs-hostfs}"
+RAMDISK_MB="${AGENTHARBORFS_FUSE_RAMDISK_MB:-2048}"
 
 if [ "$AUTOMOUNT" = "1" ]; then
   if [ "$OS_NAME" = "Linux" ]; then
     if ! prepare_mount_point_for_mount "$MOUNT_POINT"; then
-      echo "Failed to prepare mount point $MOUNT_POINT for AgentFS FUSE"
+      echo "Failed to prepare mount point $MOUNT_POINT for AgentHarborFS FUSE"
       exit 1
     fi
     [ "$BACKSTORE" = "hostfs" ] && mkdir -p "$HOSTFS_ROOT"
-    echo "Requesting AgentFS FUSE mount at $MOUNT_POINT via daemonctl..."
+    echo "Requesting AgentHarborFS FUSE mount at $MOUNT_POINT via daemonctl..."
     MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" fuse mount --mount-point "$MOUNT_POINT")
     [ "$ALLOW_OTHER" = "1" ] && MOUNT_CMD+=(--allow-other)
     [ "$ALLOW_ROOT" = "1" ] && MOUNT_CMD+=(--allow-root)
@@ -486,8 +486,8 @@ if [ "$AUTOMOUNT" = "1" ]; then
     echo "Ensuring $MOUNT_POINT is owned by $REAL_USER for test runs..."
     sudo chown "$REAL_USER:$REAL_GID" "$MOUNT_POINT" 2>/dev/null || true
   else
-    echo "Requesting AgentFS interpose mount via daemonctl..."
-    MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" interpose mount --runtime-dir "$RUNTIME_INTERPOSE_DIR" --repo-root "${AGENTFS_REPO_ROOT:-$REPO_ROOT}")
+    echo "Requesting AgentHarborFS interpose mount via daemonctl..."
+    MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" interpose mount --runtime-dir "$RUNTIME_INTERPOSE_DIR" --repo-root "${AGENTHARBORFS_REPO_ROOT:-$REPO_ROOT}")
     if ! "${MOUNT_CMD[@]}"; then
       echo "Daemon interpose mount request failed; inspect the logs and rerun manually."
       exit 1

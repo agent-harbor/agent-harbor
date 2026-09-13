@@ -402,8 +402,8 @@ impl WorkspaceCleanupArgs {
                 {
                     anyhow::bail!("Btrfs provider not compiled in");
                 }
-            } else if self.cleanup_token.starts_with("agentfs:") {
-                Box::new(ah_fs_snapshots::AgentFsProvider::new())
+            } else if self.cleanup_token.starts_with("agentharborfs:") {
+                Box::new(ah_fs_snapshots::AgentHarborFsProvider::new())
             } else {
                 ah_fs_snapshots::provider_for(&self.exec_path)
                     .context("Failed to auto-detect provider for cleanup")?
@@ -516,15 +516,19 @@ fn cleanup_provider_for_explicit_request(
                 anyhow::bail!("Btrfs provider not compiled in");
             }
         }
-        FsSnapshotsType::Agentfs | FsSnapshotsType::AgentfsFuse => {
-            Box::new(ah_fs_snapshots::AgentFsProvider::new())
+        FsSnapshotsType::AgentHarborFs | FsSnapshotsType::AgentHarborFsFuse => {
+            Box::new(ah_fs_snapshots::AgentHarborFsProvider::new())
         }
-        FsSnapshotsType::AgentfsInterpose => Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
-            ah_fs_snapshots::AgentFsMode::Interpose,
-        )),
-        FsSnapshotsType::AgentfsFskit => Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
-            ah_fs_snapshots::AgentFsMode::FSKit,
-        )),
+        FsSnapshotsType::AgentHarborFsInterpose => {
+            Box::new(ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                ah_fs_snapshots::AgentHarborFsMode::Interpose,
+            ))
+        }
+        FsSnapshotsType::AgentHarborFsFskit => {
+            Box::new(ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                ah_fs_snapshots::AgentHarborFsMode::FSKit,
+            ))
+        }
     };
 
     Ok(Some(provider))
@@ -821,75 +825,77 @@ impl WorkspacePrepareArgs {
                     );
                 }
             }
-            FsSnapshotsType::Agentfs => {
-                // macOS is included: `AgentFsProvider` resolves `AgentFsMode::Auto`
+            FsSnapshotsType::AgentHarborFs => {
+                // macOS is included: `AgentHarborFsProvider` resolves `AgentHarborFsMode::Auto`
                 // to the production FSKit backend there (see
                 // `prepare_fskit_workspace`), which reuses the live FSKit mount and
                 // creates a logical branch whose writes are CoW-isolated from the
-                // host repo. This is the vehicle M14's host-native AgentFS isolation
+                // host repo. This is the vehicle M14's host-native AgentHarborFS isolation
                 // gate runs on macOS.
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 {
-                    tracing::debug!("Selected AgentFS provider");
-                    Box::new(ah_fs_snapshots::AgentFsProvider::new())
+                    tracing::debug!("Selected AgentHarborFS provider");
+                    Box::new(ah_fs_snapshots::AgentHarborFsProvider::new())
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
                     tracing::error!(
-                        "AgentFS provider not available - requires Linux/macOS/Windows"
+                        "AgentHarborFS provider not available - requires Linux/macOS/Windows"
                     );
                     anyhow::bail!(
-                        "Provider 'agentfs' is only available on Linux/macOS/Windows. \
+                        "Provider 'agentharborfs' is only available on Linux/macOS/Windows. \
                          Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
             }
-            FsSnapshotsType::AgentfsFuse => {
+            FsSnapshotsType::AgentHarborFsFuse => {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 {
-                    tracing::debug!("Selected AgentFS FUSE provider");
-                    Box::new(ah_fs_snapshots::AgentFsProvider::new())
+                    tracing::debug!("Selected AgentHarborFS FUSE provider");
+                    Box::new(ah_fs_snapshots::AgentHarborFsProvider::new())
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                 {
-                    tracing::error!("AgentFS FUSE provider not available - requires Linux/Windows");
+                    tracing::error!(
+                        "AgentHarborFS FUSE provider not available - requires Linux/Windows"
+                    );
                     anyhow::bail!(
-                        "Provider 'agentfs-fuse' is only available on Linux/Windows. \
+                        "Provider 'agentharborfs-fuse' is only available on Linux/Windows. \
                          Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
             }
-            FsSnapshotsType::AgentfsInterpose => {
+            FsSnapshotsType::AgentHarborFsInterpose => {
                 // Interpose mode hooks the process's filesystem syscalls
-                // and forwards them to the AgentFS daemon. On Linux this
+                // and forwards them to the AgentHarborFS daemon. On Linux this
                 // is LD_PRELOAD; on Windows it's a Detours DLL injected
-                // via DetourCreateProcessWithDllsW (agentfs-interpose-shim).
+                // via DetourCreateProcessWithDllsW (agentharborfs-interpose-shim).
                 // macOS has the infrastructure on paper (DYLD_INSERT_LIBRARIES)
                 // but the provider plumbing isn't wired up yet, so we
                 // still bail there.
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 {
                     // macOS interpose is wired up in the provider layer
-                    // (`prepare_writable_workspace` handles `AgentFsMode::Interpose`
+                    // (`prepare_writable_workspace` handles `AgentHarborFsMode::Interpose`
                     // via the ah-fs-snapshots daemon); the original macOS bail
-                    // predates that. Requires a running AgentFS interpose daemon.
-                    tracing::debug!("Selected AgentFS Interpose provider");
-                    Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
-                        ah_fs_snapshots::AgentFsMode::Interpose,
+                    // predates that. Requires a running AgentHarborFS interpose daemon.
+                    tracing::debug!("Selected AgentHarborFS Interpose provider");
+                    Box::new(ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                        ah_fs_snapshots::AgentHarborFsMode::Interpose,
                     ))
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
-                    tracing::error!("AgentFS Interpose unavailable on this platform");
+                    tracing::error!("AgentHarborFS Interpose unavailable on this platform");
                     anyhow::bail!(
-                        "Provider 'agentfs-interpose' is unavailable on this platform. \
+                        "Provider 'agentharborfs-interpose' is unavailable on this platform. \
                          Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
             }
-            FsSnapshotsType::AgentfsFskit => {
+            FsSnapshotsType::AgentHarborFsFskit => {
                 // Explicit FSKit request. The production FSKit backend
-                // (`prepare_fskit_workspace`) is what `AgentFsMode::Auto`
+                // (`prepare_fskit_workspace`) is what `AgentHarborFsMode::Auto`
                 // already selects on macOS, so pin the mode explicitly here
                 // rather than bailing — the original stub predates the FSKit
                 // implementation. Requires macOS 15.4+ with the AgentHarbor
@@ -897,16 +903,16 @@ impl WorkspacePrepareArgs {
                 // error otherwise).
                 #[cfg(target_os = "macos")]
                 {
-                    tracing::debug!("Selected AgentFS FSKit provider");
-                    Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
-                        ah_fs_snapshots::AgentFsMode::FSKit,
+                    tracing::debug!("Selected AgentHarborFS FSKit provider");
+                    Box::new(ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                        ah_fs_snapshots::AgentHarborFsMode::FSKit,
                     ))
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    tracing::error!("AgentFS FSKit is only available on macOS");
+                    tracing::error!("AgentHarborFS FSKit is only available on macOS");
                     anyhow::bail!(
-                        "Provider 'agentfs-fskit' is only available on macOS. \
+                        "Provider 'agentharborfs-fskit' is only available on macOS. \
                          Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
@@ -1282,8 +1288,8 @@ fn provider_for_snapshot_kind(
         ah_fs_snapshots::SnapshotProviderKind::Git => {
             Ok(Box::new(ah_fs_snapshots::GitProvider::new()))
         }
-        ah_fs_snapshots::SnapshotProviderKind::AgentFs => {
-            Ok(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
+        ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs => {
+            Ok(Box::new(ah_fs_snapshots::AgentHarborFsProvider::new()))
         }
         ah_fs_snapshots::SnapshotProviderKind::Zfs => {
             #[cfg(feature = "zfs")]
@@ -1396,7 +1402,7 @@ pub(crate) fn resolve_workspace_prepare_fs_snapshots(
 }
 
 /// Detect the best available CoW-capable provider for the given repo path, in
-/// the spec-mandated preference order (ZFS → Btrfs → AgentFS). Returns `None`
+/// the spec-mandated preference order (ZFS → Btrfs → AgentHarborFS). Returns `None`
 /// when only Git would qualify.
 ///
 /// Implemented by delegating to `ah_fs_snapshots::provider_for` and mapping
@@ -1406,7 +1412,9 @@ pub(crate) fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsTy
     match provider.kind() {
         ah_fs_snapshots::SnapshotProviderKind::Zfs => Some(FsSnapshotsType::Zfs),
         ah_fs_snapshots::SnapshotProviderKind::Btrfs => Some(FsSnapshotsType::Btrfs),
-        ah_fs_snapshots::SnapshotProviderKind::AgentFs => Some(FsSnapshotsType::Agentfs),
+        ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs => {
+            Some(FsSnapshotsType::AgentHarborFs)
+        }
         ah_fs_snapshots::SnapshotProviderKind::Git
         | ah_fs_snapshots::SnapshotProviderKind::Auto
         | ah_fs_snapshots::SnapshotProviderKind::Disable => None,
@@ -2572,7 +2580,7 @@ mod tests {
     fn auto_auto_with_cow_provider_resolves_to_cow_without_diagnostic() {
         // (Auto, Auto) on a host where a CoW-capable provider is detected
         // must resolve to that CoW provider (per spec §"Provider Selection
-        // (Auto)" preference order: ZFS → Btrfs → AgentFS) and emit no
+        // (Auto)" preference order: ZFS → Btrfs → AgentHarborFS) and emit no
         // fallback diagnostic.
         let (resolved, diagnostic) = resolve_workspace_prepare_fs_snapshots(
             FsSnapshotsType::Auto,
@@ -2911,9 +2919,9 @@ mod tests {
     #[test]
     fn generic_explicit_provider_error_keeps_fallback_hint() {
         let err = workspace_prepare_provider_error(
-            &FsSnapshotsType::Agentfs,
+            &FsSnapshotsType::AgentHarborFs,
             WorkingCopyMode::Isolated,
-            &ah_fs_snapshots::Error::provider("AgentFS mount unavailable"),
+            &ah_fs_snapshots::Error::provider("AgentHarborFS mount unavailable"),
         );
         let message = format!("{err:#}");
 
@@ -2924,15 +2932,15 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_provider_honors_explicit_agentfs_interpose_request() {
+    fn cleanup_provider_honors_explicit_agentharborfs_interpose_request() {
         let provider =
-            cleanup_provider_for_explicit_request(Some(FsSnapshotsType::AgentfsInterpose))
+            cleanup_provider_for_explicit_request(Some(FsSnapshotsType::AgentHarborFsInterpose))
                 .expect("provider selection should succeed")
-                .expect("explicit AgentFS interpose request should select a provider");
+                .expect("explicit AgentHarborFS interpose request should select a provider");
 
         assert_eq!(
             provider.kind(),
-            ah_fs_snapshots::SnapshotProviderKind::AgentFs
+            ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs
         );
     }
 

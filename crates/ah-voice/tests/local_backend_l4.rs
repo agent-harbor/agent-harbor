@@ -55,17 +55,20 @@ async fn fixture_tts_contract_persists_valid_wav_artifact() {
     let mut log = TestLog::new("fixture_tts_contract_persists_valid_wav_artifact");
     let backend = FixtureTtsBackend::default();
     let audio = backend
-        .synthesize("Create an AgentFS task", TtsOptions::default())
+        .synthesize("Create an AgentHarborFS task", TtsOptions::default())
         .await
         .expect("fixture TTS synthesizes deterministic WAV");
     let output_dir = tempfile::tempdir().expect("create synthesis artifact dir");
-    let output_path =
-        default_synthesis_artifact_path(output_dir.path(), backend.id(), "Create an AgentFS task");
+    let output_path = default_synthesis_artifact_path(
+        output_dir.path(),
+        backend.id(),
+        "Create an AgentHarborFS task",
+    );
     let artifact = persist_synthesis_artifact(
         &audio,
         &output_path,
-        "Create an AgentFS task",
-        "Create an AgentFS task",
+        "Create an AgentHarborFS task",
+        "Create an AgentHarborFS task",
         Some("fixture-voice".to_string()),
     )
     .expect("persist fixture TTS artifact");

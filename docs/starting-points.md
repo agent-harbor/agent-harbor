@@ -47,7 +47,7 @@ Every new starting point also records a provider-neutral backing artifact. Artif
 
 | Artifact kind         | Backing storage example                                      |
 | --------------------- | ------------------------------------------------------------ |
-| `filesystem-snapshot` | ZFS, Btrfs, AgentFS, or Git snapshot                         |
+| `filesystem-snapshot` | ZFS, Btrfs, AgentHarborFS, or Git snapshot                   |
 | `oci-image`           | OCI image tag or digest                                      |
 | `local-vm-image`      | QCOW2/raw/VHDX or another local VM image reference           |
 | `cloud-vm-image`      | AMI, GCE image, Azure gallery image version, or Glance image |
@@ -553,7 +553,7 @@ The starting points subsystem is organized into two layers:
 |  Pure filesystem snapshot operations (create/restore/delete)  |
 |  Crate: ah-fs-snapshots-traits (trait) + ah-fs-snapshots      |
 +--------------------------------------------------------------+
-|  Filesystem backends: ZFS, Btrfs, AgentFS, Git                |
+|  Filesystem backends: ZFS, Btrfs, AgentHarborFS, Git                |
 +--------------------------------------------------------------+
 ```
 
@@ -566,7 +566,7 @@ with backend implementations in:
 - [`crates/ah-fs-snapshots/src/zfs.rs`](../crates/ah-fs-snapshots/src/zfs.rs) (ZFS)
 - [`crates/ah-fs-snapshots/src/btrfs.rs`](../crates/ah-fs-snapshots/src/btrfs.rs) (Btrfs)
 - [`crates/ah-fs-snapshots/src/git.rs`](../crates/ah-fs-snapshots/src/git.rs) (Git)
-- [`crates/ah-fs-snapshots/src/agentfs.rs`](../crates/ah-fs-snapshots/src/agentfs.rs) (AgentFS)
+- [`crates/ah-fs-snapshots/src/agentharborfs.rs`](../crates/ah-fs-snapshots/src/agentharborfs.rs) (AgentHarborFS)
 - [`crates/ah-fs-snapshots/src/lib.rs`](../crates/ah-fs-snapshots/src/lib.rs) (provider selection)
 
 See also: [FS-Snapshots-Overview](../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md)
@@ -638,7 +638,7 @@ StartingPointProvider (crates/ah-starting-point/src/provider.rs)
   v
 FsSnapshotProvider (crates/ah-fs-snapshots-traits/src/lib.rs)
   |  - Creates/restores/deletes filesystem snapshots
-  |  - Platform-specific implementation (ZFS, Btrfs, Git, AgentFS)
+  |  - Platform-specific implementation (ZFS, Btrfs, Git, AgentHarborFS)
   |
   v
 Filesystem (ZFS dataset, Btrfs subvolume, Git worktree, etc.)

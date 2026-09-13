@@ -87,7 +87,7 @@ export const SessionCard = (props: SessionCardProps) => {
   const shareableScopes = createMemo(() => {
     const current = session();
     return {
-      branch: current.agentfsBranchId,
+      branch: current.agentharborfsBranchId,
       snapshot: current.headSnapshot?.id,
     };
   });
@@ -134,7 +134,7 @@ export const SessionCard = (props: SessionCardProps) => {
   const openShareDialog = () => {
     const scope = defaultShareScope();
     if (scope === null) {
-      addToast('error', 'This task does not have an AgentFS branch or snapshot to share.');
+      addToast('error', 'This task does not have an AgentHarborFS branch or snapshot to share.');
       return;
     }
     setShareDialog({
@@ -161,7 +161,7 @@ export const SessionCard = (props: SessionCardProps) => {
 
     setShareDialog({ ...dialog, isCreating: true, error: undefined, copied: false });
     try {
-      const response = await apiClient.createAgentFsShare({
+      const response = await apiClient.createAgentHarborFsShare({
         identifier,
         scope: dialog.scope,
         ttl: `${dialog.ttlHours}h`,
@@ -212,7 +212,7 @@ export const SessionCard = (props: SessionCardProps) => {
   const isTerminal = createMemo(() => TERMINAL_STATUSES.has(sessionStatus()));
   const hasDiffAnchor = createMemo(() => {
     const current = session();
-    return Boolean(current.agentfsBranchId || current.baseSnapshot || current.headSnapshot);
+    return Boolean(current.agentharborfsBranchId || current.baseSnapshot || current.headSnapshot);
   });
 
   // Fetch diff data for terminal sessions to populate changeSummary

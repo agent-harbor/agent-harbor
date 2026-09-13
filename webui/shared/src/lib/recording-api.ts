@@ -14,7 +14,7 @@
  * `crates/ah-rest-api-contract/src/types.rs` (which serialize `camelCase`).
  *
  * The mirror types include the M16 `fsSnapshotId` correlation field so the
- * read-only viewer can browse/diff the AgentFS filesystem snapshot at a
+ * read-only viewer can browse/diff the AgentHarborFS filesystem snapshot at a
  * scrubbed moment (see `recording-seek-vm.ts`).
  */
 
@@ -25,7 +25,7 @@
 /**
  * A labeled terminal snapshot-moment in a recording (mirror of the Rust
  * `RecordingMoment`). `fsSnapshotId` (M16) correlates the moment with an
- * AgentFS filesystem snapshot when the in-VM recorder captured one at this PTY
+ * AgentHarborFS filesystem snapshot when the in-VM recorder captured one at this PTY
  * byte anchor; it is absent for terminal-only moments.
  */
 export interface RecordingMoment {
@@ -44,8 +44,8 @@ export interface RecordingMoment {
   /** Cursor column at snapshot time. */
   column: number;
   /**
-   * Session-Sharing M16: the correlated AgentFS filesystem-snapshot id, when
-   * the recorder captured an AgentFS snapshot at this PTY anchor. Absent for
+   * Session-Sharing M16: the correlated AgentHarborFS filesystem-snapshot id, when
+   * the recorder captured an AgentHarborFS snapshot at this PTY anchor. Absent for
    * moments without an FS correlation (the follower resolves the nearest).
    */
   fsSnapshotId?: string;

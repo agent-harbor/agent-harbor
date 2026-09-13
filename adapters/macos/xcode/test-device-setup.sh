@@ -2,7 +2,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Block device creation and cleanup utilities for AgentFS testing
+# Block device creation and cleanup utilities for AgentHarborFS testing
 # Provides functions for creating test block devices and cleaning them up
 
 set -e
@@ -79,7 +79,7 @@ create_device() {
   echo -e "${BLUE}Creating ${size_mb}MB dummy block device...${NC}"
 
   # Create unique filename
-  dummy_file="/tmp/agentfs-test-$(date +%s)-$$.img"
+  dummy_file="/tmp/agentharborfs-test-$(date +%s)-$$.img"
 
   # Create dummy file
   if ! mkfile -n "${size_mb}m" "$dummy_file"; then
@@ -127,7 +127,7 @@ create_mount_point() {
   fi
 
   # Create unique mount point
-  mount_point="/tmp/agentfs-mount-$(date +%s)-$$"
+  mount_point="/tmp/agentharborfs-mount-$(date +%s)-$$"
 
   if ! mkdir -p "$mount_point"; then
     echo -e "${RED}Failed to create mount point $mount_point${NC}" >&2
@@ -141,26 +141,26 @@ create_mount_point() {
   eval "$output_var=\"$mount_point\""
 }
 
-# Function to mount a device using AgentFS
-# Usage: mount_agentfs <device_id> <mount_point>
-mount_agentfs() {
+# Function to mount a device using AgentHarborFS
+# Usage: mount_agentharborfs <device_id> <mount_point>
+mount_agentharborfs() {
   local device_id="$1"
   local mount_point="$2"
 
   if [ -z "$device_id" ] || [ -z "$mount_point" ]; then
-    echo -e "${RED}Usage: mount_agentfs <device_id> <mount_point>${NC}" >&2
+    echo -e "${RED}Usage: mount_agentharborfs <device_id> <mount_point>${NC}" >&2
     return 1
   fi
 
-  echo -e "${BLUE}Mounting AgentFS on $device_id at $mount_point...${NC}"
+  echo -e "${BLUE}Mounting AgentHarborFS on $device_id at $mount_point...${NC}"
 
-  if ! sudo -n mount -F -t AgentFS "$device_id" "$mount_point" 2>/dev/null && ! mount -F -t AgentFS "$device_id" "$mount_point" 2>/dev/null; then
+  if ! sudo -n mount -F -t AgentHarborFS "$device_id" "$mount_point" 2>/dev/null && ! mount -F -t AgentHarborFS "$device_id" "$mount_point" 2>/dev/null; then
     echo -e "${YELLOW}Mount failed - this may be expected if FSKit extension is not properly installed${NC}"
     echo -e "${YELLOW}or if running on macOS < 15.4. Check system requirements.${NC}"
     return 1
   fi
 
-  echo -e "${GREEN}AgentFS mounted successfully${NC}"
+  echo -e "${GREEN}AgentHarborFS mounted successfully${NC}"
 }
 
 # Function to unmount a device
@@ -272,7 +272,7 @@ create_multiple_devices() {
 export -f cleanup_devices
 export -f create_device
 export -f create_mount_point
-export -f mount_agentfs
+export -f mount_agentharborfs
 export -f unmount_device
 export -f get_device_info
 export -f list_created_devices

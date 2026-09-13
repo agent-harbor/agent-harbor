@@ -23,7 +23,7 @@ test('e2e_webui_share_button', async ({ page, context, browserName }) => {
       id: 'session-webui-share-1',
       status: 'completed',
       prompt: 'Create a shareable task snapshot',
-      agentfsBranchId: 'branch-webui-1',
+      agentharborfsBranchId: 'branch-webui-1',
       headSnapshot: { kind: 'snapshot', id: 'snapshot-webui-1', contentId: 'ah1s:webui-share' },
       vcs: {
         repo_url: 'https://github.com/test-org/share-ui',
@@ -32,7 +32,7 @@ test('e2e_webui_share_button', async ({ page, context, browserName }) => {
     },
   ]);
 
-  await page.route('**/api/v1/agentfs/share', async route => {
+  await page.route('**/api/v1/agentharborfs/share', async route => {
     const request = route.request();
     expect(request.method()).toBe('POST');
     expect(await request.postDataJSON()).toEqual({
@@ -54,7 +54,7 @@ test('e2e_webui_share_button', async ({ page, context, browserName }) => {
     });
   });
 
-  await page.route('**/api/v1/agentfs/imports', async route => {
+  await page.route('**/api/v1/agentharborfs/imports', async route => {
     const request = route.request();
     expect(request.method()).toBe('POST');
     expect(await request.postDataJSON()).toEqual({ url: shareUrl });
@@ -104,7 +104,7 @@ test('e2e_webui_share_button', async ({ page, context, browserName }) => {
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(shareUrl);
 
     const imported = await page.evaluate(async url => {
-      const response = await fetch('/api/v1/agentfs/imports', {
+      const response = await fetch('/api/v1/agentharborfs/imports', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),

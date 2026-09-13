@@ -128,7 +128,7 @@
       status: pending
 
     - test_name: test_semantic_index_vocabulary
-      description: Index documents containing "AgentFS", "ACP", "sqlite-vec", verify vocabulary() returns them
+      description: Index documents containing "AgentHarborFS", "ACP", "sqlite-vec", verify vocabulary() returns them
       status: pending
 
 *** Implementation Details
@@ -187,7 +187,7 @@
 
 *** Verification
     - test_name: test_hybrid_search_beats_keyword
-      description: Query "how to isolate agent filesystem" against docs about AgentFS and unrelated docs; verify hybrid ranks AgentFS doc higher than keyword-only
+      description: Query "how to isolate agent filesystem" against docs about AgentHarborFS and unrelated docs; verify hybrid ranks AgentHarborFS doc higher than keyword-only
       status: pending
 
     - test_name: test_vector_only_search
@@ -578,13 +578,13 @@
 *** Goal
     - =DomainErrorCorrector= takes raw transcript + vocabulary, returns corrected text.
     - Correction strategies: edit distance, phonetic similarity, compound term recognition.
-    - Examples: "agent office" → "AgentFS", "a seep" → "ACP", "sequel light vec" → "sqlite-vec".
+    - Examples: "agent office" → "AgentHarborFS", "a seep" → "ACP", "sequel light vec" → "sqlite-vec".
 
 *** Deliverables
     - [X] Implement =DomainErrorCorrector= in =ah-voice=
     - [X] Add =strsim= dependency for Levenshtein/Jaro-Winkler distance
     - [X] Implement vocabulary lookup: for each word/bigram in transcript, check if a vocabulary term is within edit distance threshold
-    - [X] Implement compound term recognition: "agent office" → single token "AgentFS" (via known_corrections map for ASR error patterns)
+    - [X] Implement compound term recognition: "agent office" → single token "AgentHarborFS" (via known_corrections map for ASR error patterns)
     - [X] Implement correction confidence scoring: only replace when confidence > threshold
     - [X] Load vocabulary from Semantic Index (via =SemanticIndex::vocabulary()=) (=corrector_from_index= helper behind =semantic-index= feature flag)
     - [X] Add tests with known ASR error patterns from the Voice-Channel.md spec
@@ -642,7 +642,7 @@
       status: pending
 
     - test_name: test_ah_voice_correct
-      description: Run ah voice correct "agent office", verify output contains "AgentFS" (with vocabulary loaded)
+      description: Run ah voice correct "agent office", verify output contains "AgentHarborFS" (with vocabulary loaded)
       status: pending
 
     - test_name: test_ah_task_voice_prompt_file

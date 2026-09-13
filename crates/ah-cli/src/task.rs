@@ -1739,7 +1739,7 @@ impl TaskCreateArgs {
                 forked_from_session_id: None,
                 forked_from_moment_id: None,
                 forked_from_snapshot_id: None,
-                agentfs_branch_id: None,
+                agentharborfs_branch_id: None,
                 base_snapshot_id: None,
                 head_snapshot_id: None,
                 starting_point_selection_kind: None,
@@ -2184,7 +2184,7 @@ impl TaskCreateArgs {
         // Funnel both `ah ssh` and the `ah task --remote` alias through one
         // resolver so the resolved config (transport + host/auth + backend mode)
         // is identical for identical inputs (SSH-Remote-Sessions §1.3). The
-        // backend mode comes from the `--agentfs`/`--sandbox` knobs `ah ssh`
+        // backend mode comes from the `--agentharborfs`/`--sandbox` knobs `ah ssh`
         // populates on `self.remote.mode`; the plain alias leaves it at the
         // in-place default.
         let resolved = remote::resolve_remote_session(
@@ -2225,7 +2225,7 @@ impl TaskCreateArgs {
         if mode.sandbox_not_yet_applied() {
             tracing::warn!(
                 profile = mode.sandbox_profile.as_deref().unwrap_or_default(),
-                "`--sandbox <profile>` selected the AgentFS overlay backend, but \
+                "`--sandbox <profile>` selected the AgentHarborFS overlay backend, but \
                  applying the platform sandbox profile on the remote is not yet \
                  implemented; the session runs in overlay mode WITHOUT the sandbox \
                  profile (remote-side sandbox application is tracked for a later \
@@ -2233,18 +2233,18 @@ impl TaskCreateArgs {
             );
         }
 
-        // The AgentFS interpose shim is required only for the overlay/sandbox
+        // The AgentHarborFS interpose shim is required only for the overlay/sandbox
         // backends (the agent's forwarded file ops share the daemon's FsCore via
         // the deployed shim). In-place mode acts directly on the real remote FS
         // and needs no shim, but the *local* agent still preloads it to forward
         // its own syscalls over the FD-less protocol, so it is required in every
         // remote mode: in remote mode the agent's syscalls have no local mount to
         // fall back to, so a missing shim would silently hit the real local FS.
-        let shim_path = crate::sandbox::find_agentfs_interpose_shim().ok_or_else(|| {
+        let shim_path = crate::sandbox::find_agentharborfs_interpose_shim().ok_or_else(|| {
             anyhow::anyhow!(
-                "AgentFS interpose shim not found; it is required for remote sessions \
+                "AgentHarborFS interpose shim not found; it is required for remote sessions \
                  (`ah ssh` / `ah task --remote`). Build it with \
-                 `just build-interpose-test-binaries` or set AGENTFS_INTERPOSE_SHIM / \
+                 `just build-interpose-test-binaries` or set AGENTHARBORFS_INTERPOSE_SHIM / \
                  install the workspace artifacts."
             )
         })?;
@@ -2290,7 +2290,7 @@ impl TaskCreateArgs {
         // FsCore over the daemon loopback (§4.6).
         let fs_shim_binary = match mode.server_mode {
             ServerMode::InPlace => None,
-            ServerMode::Agentfs => Some(shim_path.clone()),
+            ServerMode::AgentHarborFs => Some(shim_path.clone()),
         };
 
         let session =
@@ -2303,7 +2303,7 @@ impl TaskCreateArgs {
                 // runs detached past this `ah task` invocation). This bounds the
                 // remote daemon; local forward supervision is a separate concern.
                 idle_timeout_secs: Some(REMOTE_SESSION_IDLE_TIMEOUT_SECS),
-                // Default in-place; `--agentfs`/`--sandbox` flip to the overlay.
+                // Default in-place; `--agentharborfs`/`--sandbox` flip to the overlay.
                 mode: mode.server_mode,
                 workdir: target.workdir.as_ref().map(|p| p.display().to_string()),
                 // M11: prefer a local matching binary, fall back to an on-target
@@ -2377,7 +2377,7 @@ impl TaskCreateArgs {
         // not just ZFS: allocating here creates a second session resource
         // outside the manager's lifecycle, and nothing ever releases it.
         // Concretely, the Git provider leaked one detached-HEAD worktree under
-        // `~/.cache/ah/git-worktrees` per `ah task create`, and the AgentFS
+        // `~/.cache/ah/git-worktrees` per `ah task create`, and the AgentHarborFS
         // path can start a daemon and mutate this process's environment as a
         // side effect of "planning". Resolve the provider by capability
         // detection only and keep the selection as a plan marker; the manager
@@ -2435,10 +2435,12 @@ impl TaskCreateArgs {
                 .unwrap_or(SnapshotProviderKind::Auto),
             crate::tui::FsSnapshotsType::Zfs => SnapshotProviderKind::Zfs,
             crate::tui::FsSnapshotsType::Btrfs => SnapshotProviderKind::Btrfs,
-            crate::tui::FsSnapshotsType::Agentfs
-            | crate::tui::FsSnapshotsType::AgentfsFuse
-            | crate::tui::FsSnapshotsType::AgentfsInterpose
-            | crate::tui::FsSnapshotsType::AgentfsFskit => SnapshotProviderKind::AgentFs,
+            crate::tui::FsSnapshotsType::AgentHarborFs
+            | crate::tui::FsSnapshotsType::AgentHarborFsFuse
+            | crate::tui::FsSnapshotsType::AgentHarborFsInterpose
+            | crate::tui::FsSnapshotsType::AgentHarborFsFskit => {
+                SnapshotProviderKind::AgentHarborFs
+            }
             crate::tui::FsSnapshotsType::Git => SnapshotProviderKind::Git,
             crate::tui::FsSnapshotsType::Disable => SnapshotProviderKind::Disable,
         }
@@ -2450,10 +2452,10 @@ impl TaskCreateArgs {
             crate::tui::FsSnapshotsType::Auto => "auto",
             crate::tui::FsSnapshotsType::Zfs => "zfs",
             crate::tui::FsSnapshotsType::Btrfs => "btrfs",
-            crate::tui::FsSnapshotsType::Agentfs => "agentfs",
-            crate::tui::FsSnapshotsType::AgentfsFuse => "agentfs-fuse",
-            crate::tui::FsSnapshotsType::AgentfsInterpose => "agentfs-interpose",
-            crate::tui::FsSnapshotsType::AgentfsFskit => "agentfs-fskit",
+            crate::tui::FsSnapshotsType::AgentHarborFs => "agentharborfs",
+            crate::tui::FsSnapshotsType::AgentHarborFsFuse => "agentharborfs-fuse",
+            crate::tui::FsSnapshotsType::AgentHarborFsInterpose => "agentharborfs-interpose",
+            crate::tui::FsSnapshotsType::AgentHarborFsFskit => "agentharborfs-fskit",
             crate::tui::FsSnapshotsType::Git => "git",
             crate::tui::FsSnapshotsType::Disable => "disable",
         }
@@ -2653,14 +2655,14 @@ impl TaskCreateArgs {
     fn default_voice_correction_options() -> ah_voice::VoiceCorrectionOptions {
         ah_voice::VoiceCorrectionOptions {
             vocabulary: vec![
-                "AgentFS".to_string(),
+                "AgentHarborFS".to_string(),
                 "ACP".to_string(),
                 "MCP".to_string(),
                 "Slint".to_string(),
                 "ZFS".to_string(),
                 "WebUI".to_string(),
             ],
-            known_corrections: vec![("agent office".to_string(), "AgentFS".to_string())],
+            known_corrections: vec![("agent office".to_string(), "AgentHarborFS".to_string())],
         }
     }
 

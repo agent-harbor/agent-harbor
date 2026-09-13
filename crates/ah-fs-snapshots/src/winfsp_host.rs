@@ -1,9 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Windows-only lifecycle helper for `agentfs-winfsp-host.exe`.
+//! Windows-only lifecycle helper for `agentharborfs-winfsp-host.exe`.
 //!
-//! On Windows AgentFS does not have a privileged daemon equivalent —
+//! On Windows AgentHarborFS does not have a privileged daemon equivalent —
 //! instead a per-user WinFsp host process is responsible for keeping the
 //! mount alive. This helper:
 //!
@@ -11,7 +11,7 @@
 //!     `target/debug` (dev fallback);
 //!   * spawns it at the canonical default mount point
 //!     ([`ah_domain_types::get_default_mount_point`]) so callers that
-//!     probe the default `.agentfs\control` path find it;
+//!     probe the default `.agentharborfs\control` path find it;
 //!   * waits up to a configurable deadline for the control file to
 //!     appear before declaring the mount ready, probing through
 //!     [`crate::mount_probe`] so a wedged mount cannot make that
@@ -51,7 +51,7 @@ use anyhow::{Context, Result, bail};
 /// Default deadline before declaring the WinFsp mount unready.  The
 /// underlying FspFileSystemStartDispatcher returns before the kernel
 /// mount is fully visible, so we have to poll.  60 s matches
-/// `scripts/start-agentfs-winfsp-host-ci.ps1`'s `$ReadyTimeoutSeconds`.
+/// `scripts/start-agentharborfs-winfsp-host-ci.ps1`'s `$ReadyTimeoutSeconds`.
 pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Drop-guarded handle to a host running on a **private** mount point.
@@ -90,7 +90,7 @@ pub struct WinFspHost {
 /// parent dies without unwinding either: `Ctrl+C` without a handler, an unhandled
 /// SEH exception, a `cargo nextest` timeout that calls `TerminateProcess`
 /// on the test harness, or a panic in a non-Drop scope all bypass `Drop`.
-/// Each of those left an `agentfs-winfsp-host.exe` running indefinitely
+/// Each of those left an `agentharborfs-winfsp-host.exe` running indefinitely
 /// against the same per-user mount point, which then collided with the
 /// next test run's spawn and held the binary file locked for rebuilds
 /// (the failure that kicked off the user's bug report).
@@ -136,24 +136,24 @@ impl Drop for ChildHandle {
 
 impl WinFspHost {
     /// Spawn the host at the canonical default mount point and wait for
-    /// `<mount_point>\.agentfs\control` to appear.
+    /// `<mount_point>\.agentharborfs\control` to appear.
     ///
     /// The host receives `--workspace-root <ws>` so its
     /// `FsConfig::for_workspace`-derived defaults (HostFs backstore at
-    /// `agentfs_core::config::default_backstore_root(<ws>)` — a per-user
+    /// `agentharborfs_core::config::default_backstore_root(<ws>)` — a per-user
     /// directory OUTSIDE the workspace — overlay enabled,
     /// materialization=Lazy; see `specs/Public/Configuration.md`
-    /// § "[agentfs]") line up with the AH-side workspace.  When
+    /// § "[agentharborfs]") line up with the AH-side workspace.  When
     /// workspace detection fails (no VCS in scope), the host falls back
     /// to its own CWD-based detection.
     ///
     /// Env-var overrides forwarded to the host (intended for the
     /// bench harness; not part of any stable API):
-    /// - `AH_AGENTFS_BACKSTORE` — `hostfs` (default) or `in-memory`
-    /// - `AH_AGENTFS_BACKSTORE_ROOT` — path; only meaningful when
+    /// - `AH_AGENTHARBORFS_BACKSTORE` — `hostfs` (default) or `in-memory`
+    /// - `AH_AGENTHARBORFS_BACKSTORE_ROOT` — path; only meaningful when
     ///   the backstore mode is `hostfs`.  Defaults to
-    ///   `agentfs_core::config::default_backstore_root(<workspace>)`.
-    /// - `AH_AGENTFS_MATERIALIZATION` — `lazy` (default) or `eager`
+    ///   `agentharborfs_core::config::default_backstore_root(<workspace>)`.
+    /// - `AH_AGENTHARBORFS_MATERIALIZATION` — `lazy` (default) or `eager`
     pub fn start_at_default() -> Result<Self> {
         Self::start_at_default_with_workspace(None)
     }
@@ -161,7 +161,7 @@ impl WinFspHost {
     /// Like [`start_at_default`] but pins the host's overlay lower-root to
     /// an explicit `workspace_root` instead of re-deriving it from the
     /// spawning process's CWD via
-    /// [`agentfs_core::workspace::detect_workspace_root`].
+    /// [`agentharborfs_core::workspace::detect_workspace_root`].
     ///
     /// This is the entry point the sandbox launcher uses: it already knows
     /// the exact repository the sandbox will overlay (`repo`), and that
@@ -178,7 +178,7 @@ impl WinFspHost {
     /// stripped by `resolve_winfsp_path` down to `/koch.nim`, so the lower
     /// root MUST equal the workspace itself for read-through to land on the
     /// real file.  See
-    /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+    /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
     /// § "Drive-Shaped Branch Layout".
     pub fn start_at_default_for_workspace(workspace_root: &Path) -> Result<Self> {
         Self::start_at_default_with_workspace(Some(workspace_root))
@@ -259,7 +259,7 @@ impl WinFspHost {
         tracing::debug!(
             mount = %mount_point.display(),
             child_pid,
-            "AgentFS WinFsp host joined the shared mount job"
+            "AgentHarborFS WinFsp host joined the shared mount job"
         );
         Ok(())
     }
@@ -269,16 +269,16 @@ impl WinFspHost {
         &self.mount_point
     }
 
-    /// Resolved control file path (`<mount_point>\.agentfs\control`).
+    /// Resolved control file path (`<mount_point>\.agentharborfs\control`).
     pub fn control_path(&self) -> PathBuf {
-        self.mount_point.join(".agentfs").join("control")
+        self.mount_point.join(".agentharborfs").join("control")
     }
 
     /// Spawn a detached host at the canonical default mount point and wait
     /// until the control file appears, but do NOT hold any handle on the
     /// child — the host outlives every process in the test run.
     ///
-    /// Modeled after Linux's `ensure_test_agentfs_daemon`
+    /// Modeled after Linux's `ensure_test_agentharborfs_daemon`
     /// (`tests/e2e-tests/acp-client-runs-scenario/src/test_filesystem_detection.rs`)
     /// which forks the daemon under `libc::setsid()` so the test runner's
     /// process group teardown does not collect it.  The Windows
@@ -290,8 +290,8 @@ impl WinFspHost {
     /// daemon that must survive nextest's per-test process churn.
     ///
     /// On success the host is reachable at
-    /// `<default_mount>\.agentfs\control`; the caller can either set
-    /// `AGENTFS_CONTROL_PATH` for child processes or just let them probe
+    /// `<default_mount>\.agentharborfs\control`; the caller can either set
+    /// `AGENTHARBORFS_CONTROL_PATH` for child processes or just let them probe
     /// the default location.  When the control file is already present
     /// the function is a no-op — the file existing means a host (this
     /// run's or a previous one's) is already serving the mount, and
@@ -302,7 +302,7 @@ impl WinFspHost {
     /// `just start-ah-fs-snapshots-daemon`'s Linux contract.
     pub fn spawn_detached_for_tests_at_default() -> Result<()> {
         let mount_point = ah_domain_types::get_default_mount_point();
-        let control_path = mount_point.join(".agentfs").join("control");
+        let control_path = mount_point.join(".agentharborfs").join("control");
 
         // The host serving this mount — whether we are about to spawn it or
         // one is already there — must be PERMANENT for the rest of the run.
@@ -315,7 +315,7 @@ impl WinFspHost {
             tracing::warn!(
                 mount = %mount_point.display(),
                 %error,
-                "could not make the shared AgentFS host permanent; \
+                "could not make the shared AgentHarborFS host permanent; \
                  a departing `ah` process may reap the test daemon"
             );
         }
@@ -325,10 +325,10 @@ impl WinFspHost {
         }
 
         // Cross-process serialization: nextest runs each test in its own
-        // process, and several `resolve_agentfs_control_path()` calls
+        // process, and several `resolve_agentharborfs_control_path()` calls
         // race into this function simultaneously.  Exactly the same
         // pattern as `ensure_process_winfsp_host()` and Linux's
-        // `ensure_test_agentfs_daemon()` — lock + re-check, so only
+        // `ensure_test_agentharborfs_daemon()` — lock + re-check, so only
         // the first acquirer spawns; everyone else sees the control
         // file already present after the lock releases.
         let spawn_lock =
@@ -346,7 +346,7 @@ impl WinFspHost {
         // daemon picks up the same `--workspace-root` and bench overrides
         // the per-process host would have.  Detection walks up from CWD;
         // combined with the self-nesting guard in
-        // `agentfs-core/src/vfs.rs::apply_materialization`, an in-tree CWD
+        // `agentharborfs-core/src/vfs.rs::apply_materialization`, an in-tree CWD
         // safely falls back to lazy semantics (no upfront copy of the
         // workspace into its own `.ah/backstore`).
         let extra = default_host_args(None);
@@ -357,7 +357,7 @@ impl WinFspHost {
         tracing::info!(
             mount = %mount_point.display(),
             child_pid,
-            "AgentFS WinFsp host ready (detached for tests)"
+            "AgentHarborFS WinFsp host ready (detached for tests)"
         );
         Ok(())
     }
@@ -376,7 +376,7 @@ impl Drop for WinFspHost {
 /// Which kill-on-close Job Object regime a freshly spawned host joins.
 ///
 /// The regime is the host's lifetime contract, and picking the wrong one is
-/// what produced the `sandbox_workspace_agentfs_windows` hangs: a host serving
+/// what produced the `sandbox_workspace_agentharborfs_windows` hangs: a host serving
 /// a *shared* mount was put in a *private* job, so the first transient
 /// `ah.exe` to exit killed a mount other processes were still using.
 pub(crate) enum HostJob<'a> {
@@ -398,19 +398,19 @@ pub(crate) enum HostJob<'a> {
 /// Generous relative to the work it protects (one `CreateProcessW` plus the
 /// readiness poll), but finite: the previous `fslock` acquisition had no
 /// deadline at all, so one process wedged inside the section stalled every
-/// AgentFS-touching process on the machine until nextest's 12-minute
+/// AgentHarborFS-touching process on the machine until nextest's 12-minute
 /// `terminate-after` killed them one by one with no diagnostic.
 pub(crate) const SPAWN_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Compose the `agentfs-winfsp-host` arguments the default mount point uses.
+/// Compose the `agentharborfs-winfsp-host` arguments the default mount point uses.
 ///
 /// Shared by every spawner of the canonical mount (`start_at_default*`, the
 /// leased shared-mount path, and the detached test daemon) so they cannot
 /// drift apart — they must configure the host identically or a host spawned
 /// by one and reused by another silently has the wrong overlay lower-root.
 ///
-/// Env overrides (`AH_AGENTFS_BACKSTORE`, `AH_AGENTFS_BACKSTORE_ROOT`,
-/// `AH_AGENTFS_MATERIALIZATION`) are intended for the bench harness and are
+/// Env overrides (`AH_AGENTHARBORFS_BACKSTORE`, `AH_AGENTHARBORFS_BACKSTORE_ROOT`,
+/// `AH_AGENTHARBORFS_MATERIALIZATION`) are intended for the bench harness and are
 /// not part of any stable API.
 fn default_host_args(workspace_override: Option<&Path>) -> Vec<OsString> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -420,9 +420,9 @@ fn default_host_args(workspace_override: Option<&Path>) -> Vec<OsString> {
         extra.push(ws.into_os_string());
     }
     for (env_key, flag) in [
-        ("AH_AGENTFS_BACKSTORE", "--backstore"),
-        ("AH_AGENTFS_BACKSTORE_ROOT", "--backstore-root"),
-        ("AH_AGENTFS_MATERIALIZATION", "--materialization-mode"),
+        ("AH_AGENTHARBORFS_BACKSTORE", "--backstore"),
+        ("AH_AGENTHARBORFS_BACKSTORE_ROOT", "--backstore-root"),
+        ("AH_AGENTHARBORFS_MATERIALIZATION", "--materialization-mode"),
     ] {
         if let Ok(v) = std::env::var(env_key) {
             extra.push(OsString::from(flag));
@@ -445,7 +445,7 @@ fn spawn_host_and_wait(
     extra_args: &[OsString],
     job: HostJob<'_>,
 ) -> Result<(u32, Option<usize>)> {
-    let host_exe = locate_host_binary().context("locating agentfs-winfsp-host.exe")?;
+    let host_exe = locate_host_binary().context("locating agentharborfs-winfsp-host.exe")?;
     prepare_mount_point(mount_point)
         .with_context(|| format!("preparing mount point {}", mount_point.display()))?;
 
@@ -476,7 +476,7 @@ fn spawn_host_and_wait(
         let mut tail_lines: Vec<&str> = tail.lines().rev().take(20).collect();
         tail_lines.reverse();
         anyhow::anyhow!(
-            "{e}\nagentfs-winfsp-host stderr (tail) — full log: {}\n{}",
+            "{e}\nagentharborfs-winfsp-host stderr (tail) — full log: {}\n{}",
             log_path.display(),
             tail_lines.join("\n")
         )
@@ -486,7 +486,7 @@ fn spawn_host_and_wait(
         mount = %mount_point.display(),
         host_exe = %host_exe.display(),
         child_pid,
-        "AgentFS WinFsp host ready"
+        "AgentHarborFS WinFsp host ready"
     );
     Ok((child_pid, job_handle))
 }
@@ -494,7 +494,7 @@ fn spawn_host_and_wait(
 /// Bounded existence check for a control file that lives *on* the mount.
 ///
 /// `Path::exists` against a mount whose host has stopped answering never
-/// returns — reproduced by suspending `agentfs-winfsp-host.exe` and watching
+/// returns — reproduced by suspending `agentharborfs-winfsp-host.exe` and watching
 /// a fresh `ah agent sandbox` sit silently past 100 s at exactly this call.
 /// Routing it through [`crate::mount_probe`] converts that into a prompt,
 /// named error. See that module for the full rationale.
@@ -518,19 +518,19 @@ pub(crate) fn probe_control_file(control_path: &Path) -> Result<bool> {
 /// in-branch read misses.  Honoring the explicit `repo` keeps the lower
 /// root equal to the workspace, which is what the branch's stripped
 /// `workspace_prefix` requires for read-through.  See
-/// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+/// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
 fn resolve_host_workspace_root(workspace_override: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     match workspace_override {
         Some(ws) => Some(ws.to_path_buf()),
-        None => agentfs_core::workspace::detect_workspace_root(cwd),
+        None => agentharborfs_core::workspace::detect_workspace_root(cwd),
     }
 }
 
 fn host_log_path(host_exe: &Path) -> PathBuf {
     host_exe
         .parent()
-        .map(|p| p.join("agentfs-winfsp-host.log"))
-        .unwrap_or_else(|| PathBuf::from("agentfs-winfsp-host.log"))
+        .map(|p| p.join("agentharborfs-winfsp-host.log"))
+        .unwrap_or_else(|| PathBuf::from("agentharborfs-winfsp-host.log"))
 }
 
 fn locate_host_binary() -> Result<PathBuf> {
@@ -540,12 +540,12 @@ fn locate_host_binary() -> Result<PathBuf> {
     // release binary on one day and `just build-rust-test-binaries` produced
     // a debug binary another day), unconditionally preferring `release` picks
     // up a stale build relative to the source tree the running ah-fs-snapshots
-    // came from.  Concretely this hid an agentfs-core fix during
+    // came from.  Concretely this hid an agentharborfs-core fix during
     // `just test-rust`: the test binary was rebuilt with the patched
     // `HostFsBackstore::supports_native_snapshots`, but the lazy WinFsp host
-    // it auto-spawned came from the pre-patch `target/release/agentfs-winfsp-host.exe`,
+    // it auto-spawned came from the pre-patch `target/release/agentharborfs-winfsp-host.exe`,
     // and every `e2e_windows_sandbox_interpose_*` test still failed with
-    // `AgentFS control error: Unsupported (errno=5)`.
+    // `AgentHarborFS control error: Unsupported (errno=5)`.
     //
     // `cfg(debug_assertions)` matches Cargo's profile: enabled for
     // `target/debug`, disabled for `target/release` (also disabled for
@@ -583,15 +583,15 @@ fn locate_host_binary() -> Result<PathBuf> {
     };
     for root in &target_roots {
         for profile in profiles {
-            let candidate = root.join(profile).join("agentfs-winfsp-host.exe");
+            let candidate = root.join(profile).join("agentharborfs-winfsp-host.exe");
             if candidate.exists() {
                 return Ok(candidate);
             }
         }
     }
     bail!(
-        "agentfs-winfsp-host.exe not found under any of {:?} (profiles: {profiles:?}). \
-         Build it with: cargo build --release -p agentfs-winfsp-host",
+        "agentharborfs-winfsp-host.exe not found under any of {:?} (profiles: {profiles:?}). \
+         Build it with: cargo build --release -p agentharborfs-winfsp-host",
         target_roots
     )
 }
@@ -614,7 +614,7 @@ fn detect_workspace_root() -> Result<PathBuf> {
 fn locate_winfsp_bin_dir() -> Result<PathBuf> {
     // WinFsp's MSI installs to `%ProgramFiles(x86)%\WinFsp` on x64 and
     // `%ProgramFiles%\WinFsp` on ARM64.  Mirror the lookup in
-    // scripts/start-agentfs-winfsp-host-ci.ps1.
+    // scripts/start-agentharborfs-winfsp-host-ci.ps1.
     let pf_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
     let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
     for base in [pf_x86, pf].into_iter().flatten() {
@@ -815,7 +815,7 @@ fn is_drive_letter(path: &Path) -> bool {
     matches!(bytes, [c, b':'] | [c, b':', b'\\'] | [c, b':', b'/'] if c.is_ascii_alphabetic())
 }
 
-/// Poll for `<mount_point>\.agentfs\control` until it appears, the host dies,
+/// Poll for `<mount_point>\.agentharborfs\control` until it appears, the host dies,
 /// or `timeout` elapses.
 ///
 /// The probe is deliberately NOT a bare `Path::exists`. A poll loop that
@@ -825,7 +825,7 @@ fn is_drive_letter(path: &Path) -> bool {
 /// and the "60 s" wait becomes infinite. Each probe therefore gets its own
 /// slice of the remaining budget via [`crate::mount_probe`].
 fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) -> Result<()> {
-    let control_path = mount_point.join(".agentfs").join("control");
+    let control_path = mount_point.join(".agentharborfs").join("control");
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -843,12 +843,12 @@ fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) 
                 // until the overall deadline — a host that is still starting
                 // up can legitimately stall a probe — but remember the last
                 // diagnostic so the final error explains what happened.
-                tracing::debug!(%probe_timeout, "AgentFS control-file probe stalled");
+                tracing::debug!(%probe_timeout, "AgentHarborFS control-file probe stalled");
             }
         }
         if !is_pid_alive(child_pid) {
             bail!(
-                "agentfs-winfsp-host (pid {}) exited before the control file appeared at {}",
+                "agentharborfs-winfsp-host (pid {}) exited before the control file appeared at {}",
                 child_pid,
                 control_path.display()
             );
@@ -856,9 +856,9 @@ fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) 
         std::thread::sleep(Duration::from_millis(250).min(remaining));
     }
     bail!(
-        "AgentFS WinFsp mount did not become ready within {:?}: control file {} did not appear \
+        "AgentHarborFS WinFsp mount did not become ready within {:?}: control file {} did not appear \
          (host pid {} is still running — it may be wedged; check for a stale \
-         agentfs-winfsp-host.exe holding the mount point)",
+         agentharborfs-winfsp-host.exe holding the mount point)",
         timeout,
         control_path.display(),
         child_pid,
@@ -910,7 +910,7 @@ fn kill_child_silent(pid: u32) -> Result<()> {
 // process.  If the host inherits them, the harness's
 // `communicate()` never sees EOF on the pipes after `ah.exe` exits
 // (the host still holds the write ends), and the entire harness
-// hangs.  The bench's `sandbox-agentfs-interpose` cell exhibited
+// hangs.  The bench's `sandbox-agentharborfs-interpose` cell exhibited
 // this — bash sat with the cell's `cat`-pipe wedged because the
 // long-lived host held its write side.
 //
@@ -1243,7 +1243,7 @@ mod workspace_root_tests {
     use super::resolve_host_workspace_root;
     use std::fs;
 
-    /// Regression for the bench-nim WinFsp cell (`sandbox-agentfs-winfsp-*`):
+    /// Regression for the bench-nim WinFsp cell (`sandbox-agentharborfs-winfsp-*`):
     /// when the sandboxed repo is a single VCS repo nested inside a
     /// directory that itself holds ≥2 sibling VCS roots, CWD-based
     /// `detect_workspace_root` returns the multi-repo *parent*, not the
@@ -1301,10 +1301,10 @@ mod workspace_root_tests {
 /// clean up (bugcheck / hard reset / power loss) the reparse point
 /// survives the reboot and the volume does not, leaving a **dangling
 /// junction** at the canonical mount path
-/// (`%LOCALAPPDATA%\AgentHarbor\agentfs`).
+/// (`%LOCALAPPDATA%\AgentHarbor\agentharborfs`).
 ///
 /// Observed failure before the fix — a single opaque line in
-/// `target/release/agentfs-winfsp-host.log`:
+/// `target/release/agentharborfs-winfsp-host.log`:
 ///
 /// ```text
 /// Error: 0xD000003A
@@ -1312,7 +1312,7 @@ mod workspace_root_tests {
 ///
 /// `0xD000003A` is `HRESULT_FROM_NT(STATUS_OBJECT_PATH_NOT_FOUND)`,
 /// raised by `FspFileSystemSetMountPoint`, and it surfaced to the user
-/// only as "agentfs-winfsp-host (pid N) exited before the control socket
+/// only as "agentharborfs-winfsp-host (pid N) exited before the control socket
 /// was ready".
 #[cfg(all(test, windows))]
 mod stale_mount_point_tests {
@@ -1430,7 +1430,7 @@ mod stale_mount_point_tests {
         assert!(
             std::fs::symlink_metadata(&link).is_ok(),
             "a LIVE reparse point was deleted; that would unmount a filesystem \
-             another agentfs-winfsp-host is currently serving"
+             another agentharborfs-winfsp-host is currently serving"
         );
     }
 

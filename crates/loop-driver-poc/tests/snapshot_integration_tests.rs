@@ -277,7 +277,7 @@ fn test_snapshot_provider_selection() {
         .current_dir(workspace)
         .output();
 
-    // Use Git provider explicitly to avoid AgentFS detection which can hang
+    // Use Git provider explicitly to avoid AgentHarborFS detection which can hang
     // when the daemon is in a contested state during parallel test runs.
     // This test verifies that the Git provider works for git repositories.
     let provider = ah_fs_snapshots::GitProvider::new();
@@ -390,7 +390,7 @@ async fn test_snapshot_creation_with_git_provider() {
 
     // Create snapshot manager with Git provider
     let config =
-        // Use Git provider explicitly to avoid AgentFS detection which can hang
+        // Use Git provider explicitly to avoid AgentHarborFS detection which can hang
         // when the daemon is in a contested state during parallel test runs.
         SnapshotConfig::new(SnapshotProviderKind::Git, workspace.clone()).with_min_interval_ms(0); // Disable rate limiting for tests
 
@@ -489,7 +489,7 @@ async fn test_snapshot_rate_limiting() {
     // a git snapshot can take well over a second, so a 1000ms window would let
     // the "immediate" second call slip past the rate limiter. Use a 60s window
     // that comfortably exceeds the cost of two sequential git snapshots.
-    // Use Git provider explicitly to avoid AgentFS detection which can hang
+    // Use Git provider explicitly to avoid AgentHarborFS detection which can hang
     // when the daemon is in a contested state during parallel test runs.
     let config = SnapshotConfig::new(SnapshotProviderKind::Git, workspace.clone())
         .with_min_interval_ms(60_000);
@@ -523,7 +523,7 @@ async fn test_snapshot_rate_limiting() {
 /// E2E test: Verify workspace can be restored from snapshot after failure.
 ///
 /// This test requires:
-/// - ZFS, Btrfs, or AgentFS filesystem support
+/// - ZFS, Btrfs, or AgentHarborFS filesystem support
 /// - Ability to create and restore from snapshots
 ///
 /// The test:
@@ -539,7 +539,7 @@ async fn test_snapshot_rate_limiting() {
 /// - Snapshot creation fails
 #[tokio::test]
 async fn e2e_snapshot_restore_after_failure() {
-    // This test needs a proper CoW filesystem (ZFS/Btrfs/AgentFS)
+    // This test needs a proper CoW filesystem (ZFS/Btrfs/AgentHarborFS)
     // Git provider doesn't support true restore without worktree management
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -579,12 +579,12 @@ async fn e2e_snapshot_restore_after_failure() {
         .current_dir(&workspace)
         .output();
 
-    // This test requires a CoW filesystem (ZFS/Btrfs/AgentFS) for restore functionality.
+    // This test requires a CoW filesystem (ZFS/Btrfs/AgentHarborFS) for restore functionality.
     // Git provider doesn't support true workspace restore.
     //
-    // To avoid hanging on AgentFS detection during parallel test runs, we first check
+    // To avoid hanging on AgentHarborFS detection during parallel test runs, we first check
     // if the workspace is on a ZFS or Btrfs filesystem. If not, we skip early.
-    // AgentFS detection is skipped because it can hang when the daemon is contested.
+    // AgentHarborFS detection is skipped because it can hang when the daemon is contested.
 
     // Check for Btrfs
     let btrfs_provider = ah_fs_snapshots::BtrfsProvider::new();

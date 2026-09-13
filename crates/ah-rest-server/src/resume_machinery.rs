@@ -886,7 +886,7 @@ fn starting_snapshot_ref(ctx: &ResumeContext) -> SnapshotRef {
     SnapshotRef {
         id: format!("resume-{}", ctx.session_id),
         label: Some(format!("resume snapshot for {}", ctx.session_id)),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: std::collections::HashMap::new(),
     }
 }

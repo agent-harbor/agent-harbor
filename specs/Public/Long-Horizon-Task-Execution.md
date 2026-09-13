@@ -726,7 +726,7 @@ For simple tasks that can be completed in a single session without iteration. Th
 
 - "How does the authentication flow work?"
 - "Where are the database migrations defined?"
-- "What's the purpose of the AgentFS module?"
+- "What's the purpose of the AgentHarborFS module?"
 - "Explain the architecture of the REST API"
 
 ### PLANNING Strategy (the planning **workflow**)
@@ -2195,7 +2195,7 @@ The loop driver supports two execution modes for review agents:
 **Concurrent isolated mode** (default when workspace isolation is selected):
 
 - Uses [FS Snapshot](FS-Snapshots/FS-Snapshots-Overview.md) support such as
-  AgentFS, ZFS, Btrfs, or git worktrees
+  AgentHarborFS, ZFS, Btrfs, or git worktrees
 - Each reviewer gets an isolated prepared workspace
 - All selected reviewers run concurrently by default, capped by the configured
   job count when one is provided
@@ -2799,7 +2799,7 @@ See [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestone
 - **Concurrent reviews**: Isolated review agents run concurrently to minimize milestone boundary latency.
 - **Incremental verification**: Only run changed test suites when possible.
 - **Research caching**: Cache external research results to avoid redundant queries.
-- **FsSnapshot efficiency**: Use CoW providers (ZFS/Btrfs/AgentFS) for fast session forking.
+- **FsSnapshot efficiency**: Use CoW providers (ZFS/Btrfs/AgentHarborFS) for fast session forking.
 
 ## Future Work
 

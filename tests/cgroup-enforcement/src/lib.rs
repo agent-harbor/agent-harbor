@@ -78,7 +78,7 @@ pub fn isolate_irrelevant_instrumentation(command: &mut Command) -> Vec<OsString
         .filter_map(|(key, _)| {
             let name = key.to_string_lossy();
             let irrelevant = name.starts_with("AH_CMDTRACE_")
-                || name.starts_with("AGENTFS_INTERPOSE_")
+                || name.starts_with("AGENTHARBORFS_INTERPOSE_")
                 || name.starts_with("STACKABLE_HOOKS_")
                 || matches!(
                     name.as_ref(),

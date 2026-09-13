@@ -42,9 +42,9 @@ pub mod reestablish;
 /// `ah branch rm` and the unified `ah gc`.
 pub mod cleanup;
 
-mod agentfs;
+mod agentharborfs;
 
-/// Deadline-bounded execution for operations that touch a live AgentFS mount.
+/// Deadline-bounded execution for operations that touch a live AgentHarborFS mount.
 ///
 /// Anything that resolves a path served by a user-mode filesystem host — even
 /// `Path::exists` — blocks forever when that host stops answering. This module
@@ -54,7 +54,7 @@ pub mod mount_probe;
 #[cfg(target_os = "windows")]
 pub mod winfsp_host;
 
-/// Cross-process ownership of the shared per-user AgentFS WinFsp mount.
+/// Cross-process ownership of the shared per-user AgentHarborFS WinFsp mount.
 ///
 /// The mount is shared by every `ah` process on the machine, so its lifetime
 /// cannot belong to whichever transient process happened to spawn it. This
@@ -83,7 +83,7 @@ mod btrfs_stub;
 
 mod git;
 
-pub use agentfs::{AgentFsMode, AgentFsProvider};
+pub use agentharborfs::{AgentHarborFsMode, AgentHarborFsProvider};
 
 #[cfg(all(feature = "zfs", unix))]
 pub use zfs::{
@@ -149,13 +149,13 @@ pub fn provider_for(path: &Path) -> Result<Box<dyn FsSnapshotProvider>> {
     let mut best_provider: Option<Box<dyn FsSnapshotProvider>> = None;
     let mut best_score = 0;
 
-    // Check AgentFS provider
+    // Check AgentHarborFS provider
     {
-        let agentfs_provider = AgentFsProvider::new();
-        let capabilities = agentfs_provider.detect_capabilities(path);
+        let agentharborfs_provider = AgentHarborFsProvider::new();
+        let capabilities = agentharborfs_provider.detect_capabilities(path);
         if capabilities.score > best_score {
             best_score = capabilities.score;
-            best_provider = Some(Box::new(agentfs_provider));
+            best_provider = Some(Box::new(agentharborfs_provider));
         }
     }
 
@@ -234,7 +234,7 @@ pub fn provider_for_kind(
                 ));
             }
         }
-        SnapshotProviderKind::AgentFs => Box::new(AgentFsProvider::new()),
+        SnapshotProviderKind::AgentHarborFs => Box::new(AgentHarborFsProvider::new()),
         SnapshotProviderKind::Git => Box::new(GitProvider::new()),
         SnapshotProviderKind::Disable => {
             return Err(Error::provider("Snapshots are disabled"));
@@ -259,17 +259,17 @@ pub fn provider_for_kind(
     Ok(provider)
 }
 
-/// Check whether a path resides under an AgentFS FUSE mount point.
+/// Check whether a path resides under an AgentHarborFS FUSE mount point.
 ///
-/// AgentFS FUSE mounts live under `/run/user/<uid>/agentfs*` — these are
+/// AgentHarborFS FUSE mounts live under `/run/user/<uid>/agentharborfs*` — these are
 /// user-owned runtime directories, not system directories. The path pattern is:
-///   /run/user/<uid>/agentfs-<worktree-suffix>/...
+///   /run/user/<uid>/agentharborfs-<worktree-suffix>/...
 /// or the simpler:
-///   /run/user/<uid>/agentfs/...
-fn is_agentfs_runtime_path(path: &Path) -> bool {
-    // Expected form: /run/user/<uid>/agentfs*[/...]
+///   /run/user/<uid>/agentharborfs/...
+fn is_agentharborfs_runtime_path(path: &Path) -> bool {
+    // Expected form: /run/user/<uid>/agentharborfs*[/...]
     let components: Vec<_> = path.components().collect();
-    // Need at least: / run user <uid> agentfs*
+    // Need at least: / run user <uid> agentharborfs*
     if components.len() < 5 {
         return false;
     }
@@ -282,7 +282,10 @@ fn is_agentfs_runtime_path(path: &Path) -> bool {
         .as_os_str()
         .to_str()
         .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit()))
-        && components[4].as_os_str().to_str().is_some_and(|s| s.starts_with("agentfs"))
+        && components[4]
+            .as_os_str()
+            .to_str()
+            .is_some_and(|s| s.starts_with("agentharborfs"))
 }
 
 /// Validate a destination path for workspace creation.
@@ -307,7 +310,7 @@ fn validate_destination_path(dest: &Path) -> Result<()> {
     }
 
     // Ensure it's not trying to create in system directories.
-    // Exception: paths under /run/user/<uid>/agentfs* are AgentFS FUSE mount points,
+    // Exception: paths under /run/user/<uid>/agentharborfs* are AgentHarborFS FUSE mount points,
     // which are legitimate user-owned workspace directories — not system directories.
     let invalid_paths = ["/dev", "/proc", "/sys", "/run"];
     for invalid in &invalid_paths {
@@ -320,8 +323,8 @@ fn validate_destination_path(dest: &Path) -> Result<()> {
             if *invalid == "/dev" && dest.starts_with("/dev/shm") {
                 continue;
             }
-            // Allow AgentFS FUSE mount points under /run/user/<uid>/agentfs*
-            if *invalid == "/run" && is_agentfs_runtime_path(dest) {
+            // Allow AgentHarborFS FUSE mount points under /run/user/<uid>/agentharborfs*
+            if *invalid == "/run" && is_agentharborfs_runtime_path(dest) {
                 continue;
             }
             return Err(Error::provider(format!(
@@ -377,33 +380,39 @@ mod tests {
         assert!(validate_destination_path(Path::new("/sys/class")).is_err());
         assert!(validate_destination_path(Path::new("/run/lock")).is_err());
 
-        // Non-agentfs paths under /run are still rejected
+        // Non-agentharborfs paths under /run are still rejected
         assert!(validate_destination_path(Path::new("/run/systemd/private")).is_err());
 
-        // AgentFS exemption is tested via is_agentfs_runtime_path below.
+        // AgentHarborFS exemption is tested via is_agentharborfs_runtime_path below.
         // validate_destination_path also validates parent directory existence,
-        // so testing it with agentfs paths requires a running FUSE mount.
+        // so testing it with agentharborfs paths requires a running FUSE mount.
     }
 
-    /// Verifies that is_agentfs_runtime_path correctly identifies AgentFS mount paths.
+    /// Verifies that is_agentharborfs_runtime_path correctly identifies AgentHarborFS mount paths.
     #[test]
-    fn test_is_agentfs_runtime_path() {
-        // Valid AgentFS paths
-        assert!(is_agentfs_runtime_path(Path::new(
-            "/run/user/1018/agentfs-agent-harbor-2-917dc666/workspace"
+    fn test_is_agentharborfs_runtime_path() {
+        // Valid AgentHarborFS paths
+        assert!(is_agentharborfs_runtime_path(Path::new(
+            "/run/user/1018/agentharborfs-agent-harbor-2-917dc666/workspace"
         )));
-        assert!(is_agentfs_runtime_path(Path::new(
-            "/run/user/1000/agentfs/branches"
+        assert!(is_agentharborfs_runtime_path(Path::new(
+            "/run/user/1000/agentharborfs/branches"
         )));
-        assert!(is_agentfs_runtime_path(Path::new("/run/user/0/agentfs")));
+        assert!(is_agentharborfs_runtime_path(Path::new(
+            "/run/user/0/agentharborfs"
+        )));
 
-        // Not AgentFS paths
-        assert!(!is_agentfs_runtime_path(Path::new("/run/lock")));
-        assert!(!is_agentfs_runtime_path(Path::new("/run/user/1000/dbus")));
-        assert!(!is_agentfs_runtime_path(Path::new("/run/systemd")));
-        assert!(!is_agentfs_runtime_path(Path::new("/tmp/agentfs")));
-        // Too short (only /run/user/<uid>, missing agentfs component)
-        assert!(!is_agentfs_runtime_path(Path::new("/run/user/1000")));
+        // Not AgentHarborFS paths
+        assert!(!is_agentharborfs_runtime_path(Path::new("/run/lock")));
+        assert!(!is_agentharborfs_runtime_path(Path::new(
+            "/run/user/1000/dbus"
+        )));
+        assert!(!is_agentharborfs_runtime_path(Path::new("/run/systemd")));
+        assert!(!is_agentharborfs_runtime_path(Path::new(
+            "/tmp/agentharborfs"
+        )));
+        // Too short (only /run/user/<uid>, missing agentharborfs component)
+        assert!(!is_agentharborfs_runtime_path(Path::new("/run/user/1000")));
     }
 
     /// Verifies that provider selection finds a valid provider for git repos.
@@ -412,7 +421,7 @@ mod tests {
     /// capability scores. The order of preference is typically:
     /// 1. ZFS (if available on ZFS filesystem)
     /// 2. Btrfs (if available on Btrfs filesystem)
-    /// 3. AgentFS
+    /// 3. AgentHarborFS
     /// 4. Git (always available as fallback for git repos)
     #[tokio::test]
     async fn test_provider_selection_git_fallback() {
@@ -447,11 +456,11 @@ mod tests {
 
             // The selected provider should be one of the valid providers.
             // Which one is selected depends on the environment (ZFS/Btrfs filesystem,
-            // AgentFS daemon running, etc.)
+            // AgentHarborFS daemon running, etc.)
             let valid_providers = [
                 SnapshotProviderKind::Zfs,
                 SnapshotProviderKind::Btrfs,
-                SnapshotProviderKind::AgentFs,
+                SnapshotProviderKind::AgentHarborFs,
                 SnapshotProviderKind::Git,
             ];
             assert!(

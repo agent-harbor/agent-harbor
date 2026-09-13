@@ -20,7 +20,7 @@ Test results: not run (docs site build/search tests not yet wired into CI for th
 ### Plan
 
 - [ ] Brand assets & metadata: add favicon, logo, typography (font loading), HTML title/description/OG metadata, theme-color; wire `docsRepositoryBase` in `apps/docs.agent-harbor.com/app/layout.tsx`.
-- [ ] Content & navigation: implement `_meta.json` ordering and section pages per PRD content structure (Introduction, Quick Start, Core Features, TUI, WebUI, AgentFS, CLI Reference, API, Configuration, Guides, Development); add TOCs/breadcrumbs where supported and ensure cross-links to existing repo docs/specs; prefer Nextra defaults where they satisfy needs.
+- [ ] Content & navigation: implement `_meta.json` ordering and section pages per PRD content structure (Introduction, Quick Start, Core Features, TUI, WebUI, AgentHarborFS, CLI Reference, API, Configuration, Guides, Development); add TOCs/breadcrumbs where supported and ensure cross-links to existing repo docs/specs; prefer Nextra defaults where they satisfy needs.
 - [x] Migrate the docs site to TypeScript (typed MDX where possible); keep compatibility with Nextra 4 App Router and search/index build.
 - [x] Linting (ESLint + Prettier): ESLint and Prettier are configured; pre-commit hooks enforce formatting and linting on all files including docs site. ESLint includes TypeScript resolver for `docs/*/tsconfig*.json`.
 - [ ] Add `just docs-site-{dev,build,lint,test}` targets: configure `just` targets to run docs site commands in the Nix shell: `docs-site-dev` (dev server), `docs-site-build` (build with Pagefind), `docs-site-lint` (linting and type-check), `docs-site-test` (tests with per-test logs per repo guidance).

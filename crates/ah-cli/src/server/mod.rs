@@ -133,7 +133,7 @@ pub enum ServerCommands {
     NativeSessionEvents(in_vm_local_services::NativeSessionEventsArgs),
     /// SC33 — Internal helper: collect requested agent output files as JSON.
     /// Invoked by the in-VM enrollment daemon through `drop-privs-exec` so
-    /// AgentFS/FUSE workspace reads happen as the same user that ran the agent.
+    /// AgentHarborFS/FUSE workspace reads happen as the same user that ran the agent.
     #[command(name = "collect-output-files", hide = true)]
     CollectOutputFiles(in_vm_local_services::CollectOutputFilesArgs),
     /// Internal helper: read one workspace file as JSON.

@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Lifecycle helpers for test- and daemon-owned AgentFS transport processes.
+//! Lifecycle helpers for test- and daemon-owned AgentHarborFS transport processes.
 //!
 //! The FUSE and interpose supervisors have the same ownership contract: each
 //! transport starts in a fresh process group, receives a grace period after
@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, sleep, timeout};
 
-/// Production time bounds for stopping an AgentFS transport.
+/// Production time bounds for stopping an AgentHarborFS transport.
 pub(crate) const TRANSPORT_TERMINATION_POLICY: TerminationPolicy = TerminationPolicy::new(
     Duration::from_secs(5),
     Duration::from_secs(1),
@@ -314,7 +314,7 @@ mod tests {
         command
             .arg("-c")
             .arg("trap '' TERM; printf ready > \"$1\"; exec sleep 3600")
-            .arg("agentfs-test-transport")
+            .arg("agentharborfs-test-transport")
             .arg(&ready_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -389,7 +389,7 @@ mod tests {
         command
             .arg("-c")
             .arg("trap '' TERM INT HUP; sleep 3600 & printf '%s\\n' \"$!\" > \"$1\"")
-            .arg("agentfs-test-leader")
+            .arg("agentharborfs-test-leader")
             .arg(&descendant_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

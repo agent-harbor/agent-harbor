@@ -5,7 +5,7 @@
 #
 # Triggered on version tags (v*). Builds and publishes:
 # - Linux: .deb, .rpm, AppImage packages via Nix bundlers
-# - Linux: Portable binaries tarball (ah, agentfs-fuse, ah-fs-snapshots-daemon)
+# - Linux: Portable binaries tarball (ah, agentharborfs-fuse, ah-fs-snapshots-daemon)
 # - Linux: Docker image via Nix dockerTools
 # - macOS: AgentHarbor.app signed with Developer ID, notarized, packaged as DMG
 #
@@ -244,8 +244,8 @@ jobs:
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL
       # statically linked — no external dependencies required.
-      - name: Build portable agentfs-fuse binary
-        run: just build-portable-agentfs-fuse
+      - name: Build portable agentharborfs-fuse binary
+        run: just build-portable-agentharborfs-fuse
 
       - name: Build portable ah CLI binary
         run: just build-portable-ah
@@ -253,15 +253,15 @@ jobs:
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
-      - name: Build portable agentfs-daemon binary
-        run: just build-portable-agentfs-daemon
+      - name: Build portable agentharborfs-daemon binary
+        run: just build-portable-agentharborfs-daemon
 
-      - name: Build portable AgentFS interpose shim
-        run: just build-portable-agentfs-interpose-shim
+      - name: Build portable AgentHarborFS interpose shim
+        run: just build-portable-agentharborfs-interpose-shim
 
       - name: Verify portable binaries
         run: |
-          just verify-portable-agentfs-fuse
+          just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
 
@@ -287,7 +287,7 @@ jobs:
       # The binaries are fully static musl builds — no lib/ directory needed.
       #   agent-harbor-portable-x86_64-linux/
       #     bin/ah
-      #     bin/agentfs-fuse
+      #     bin/agentharborfs-fuse
       #     bin/ah-fs-snapshots-daemon
       #     share/ah-lib/  (M3: standard library)
       # Run tarball creation inside nix develop to ensure tools like `file`
@@ -383,8 +383,8 @@ jobs:
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 
-      - name: Build portable agentfs-fuse binary
-        run: just build-portable-agentfs-fuse
+      - name: Build portable agentharborfs-fuse binary
+        run: just build-portable-agentharborfs-fuse
 
       - name: Build portable ah CLI binary
         run: just build-portable-ah
@@ -392,15 +392,15 @@ jobs:
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
-      - name: Build portable agentfs-daemon binary
-        run: just build-portable-agentfs-daemon
+      - name: Build portable agentharborfs-daemon binary
+        run: just build-portable-agentharborfs-daemon
 
-      - name: Build portable AgentFS interpose shim
-        run: just build-portable-agentfs-interpose-shim
+      - name: Build portable AgentHarborFS interpose shim
+        run: just build-portable-agentharborfs-interpose-shim
 
       - name: Verify portable binaries
         run: |
-          just verify-portable-agentfs-fuse
+          just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
 
@@ -999,7 +999,7 @@ jobs:
       #   - CLI binaries (ah, ah-fs-snapshots-daemon) for both macOS architectures
       #   - AI coding agents (codex, codex-acp, claude-code-acp) for current arch
       #   - Portable sandbox-tools (GNU coreutils, bash, grep, etc.)
-      #   - FSKit extension (AgentFSKitExtension.appex, universal)
+      #   - FSKit extension (AgentHarborFSKitExtension.appex, universal)
       # electron-builder creates the .app bundle (unsigned — we sign with rcodesign next).
       # The --dir flag creates the .app without packaging into DMG/PKG.
       - name: Build Electron App
@@ -1044,8 +1044,8 @@ jobs:
           find_extension_bundle() {
             local app_bundle="$1"
             local candidates=(
-              "$app_bundle/Contents/Extensions/AgentFSKitExtension.appex"
-              "$app_bundle/Contents/PlugIns/AgentFSKitExtension.appex"
+              "$app_bundle/Contents/Extensions/AgentHarborFSKitExtension.appex"
+              "$app_bundle/Contents/PlugIns/AgentHarborFSKitExtension.appex"
             )
 
             local candidate
@@ -1056,14 +1056,14 @@ jobs:
               fi
             done
 
-            echo "::error::AgentFSKitExtension.appex not found in $app_bundle"
-            /usr/bin/find "$app_bundle/Contents" -maxdepth 3 -name 'AgentFSKitExtension.appex' -print || true
+            echo "::error::AgentHarborFSKitExtension.appex not found in $app_bundle"
+            /usr/bin/find "$app_bundle/Contents" -maxdepth 3 -name 'AgentHarborFSKitExtension.appex' -print || true
             return 1
           }
 
           EXTENSION_BUNDLE="$(find_extension_bundle "$APP")"
           # Bundle-relative path to the .appex for rcodesign's scoped settings,
-          # e.g. "Contents/Extensions/AgentFSKitExtension.appex".
+          # e.g. "Contents/Extensions/AgentHarborFSKitExtension.appex".
           EXTENSION_REL="${EXTENSION_BUNDLE#"$APP"/}"
 
           # Sign the whole app with rcodesign (keychain-free, --pem-source). The
@@ -1084,7 +1084,7 @@ jobs:
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
-              --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+              --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
               "$APP"
 
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
@@ -1246,7 +1246,7 @@ jobs:
   #
   # Builds the Windows desktop app via the DIY toolchain (no Nix), producing
   # the NSIS one-click-disabled installer and the MSI. The bundled CLI
-  # payload (ah.exe, llm-api-proxy.exe, agentfs-winfsp-host.exe,
+  # payload (ah.exe, llm-api-proxy.exe, agentharborfs-winfsp-host.exe,
   # ah_sandbox_interpose_shim.dll) is built by `just build-cli-windows-x64`,
   # which `build-electron-windows-x64` depends on.
   #

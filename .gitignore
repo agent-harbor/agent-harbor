@@ -57,11 +57,11 @@ build/
 PlugIns/
 
 # Extension build artifacts
-adapters/macos/xcode/AgentFSKitExtension/build/
-adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex
+adapters/macos/xcode/AgentHarborFSKitExtension/build/
+adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex
 
 # FSKit adapter build artifacts
-adapters/macos/xcode/AgentFSKitExtension/libs/
+adapters/macos/xcode/AgentHarborFSKitExtension/libs/
 adapters/macos/xcode/libs/
 
 # AgentHarbor app build artifacts
@@ -221,11 +221,11 @@ webui/shared/dist/
 _pagefind
 out/
 
-# AgentFS runtime state (created during sandbox execution)
-**/.agentfs-runtime/
+# AgentHarborFS runtime state (created during sandbox execution)
+**/.agentharborfs-runtime/
 
-# AgentFS default backstore + AH per-workspace state (see
-# specs/Public/Configuration.md § "[agentfs]" and the workspace-root
+# AgentHarborFS default backstore + AH per-workspace state (see
+# specs/Public/Configuration.md § "[agentharborfs]" and the workspace-root
 # definition in specs/Public/Glossary.md).  The new default config
 # from `FsConfig::for_workspace` puts HostFs upper-layer writes
 # under `<workspace>/.ah/backstore/`.
@@ -290,13 +290,13 @@ bench-llvm-*.json
 bench-llvm-*.html
 # Bench working tree (worktrees + cargo target output)
 bench-tmp/
-# AgentFS HostFs backstore root used by the self-hosting bench
-/tmp/agentfs-hostfs/
-# Scratch dir used by manual AgentFS interpose repros (see
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` and the
+# AgentHarborFS HostFs backstore root used by the self-hosting bench
+/tmp/agentharborfs-hostfs/
+# Scratch dir used by manual AgentHarborFS interpose repros (see
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs` and the
 # interpose-shim bench-nim debugging session 2026-06-01).
-tmp-agentfs-repro/
-# agentfs-core compiled binaries placed alongside source for local
+tmp-agentharborfs-repro/
+# agentharborfs-core compiled binaries placed alongside source for local
 # testing (bench-nim-bootstrap*.{json,html} are already covered by the
 # bench-nim-*.{json,html} patterns above).
-/crates/agentfs-core/bin/
+/crates/agentharborfs-core/bin/

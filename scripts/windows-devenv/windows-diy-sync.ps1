@@ -1223,7 +1223,7 @@ if (-not (Test-Path $prekExe)) {
   throw "prek.exe not found at $prekExe after prek sync."
 }
 
-# -- WinFsp driver (required for AgentFS WinFsp host) ---------------------
+# -- WinFsp driver (required for AgentHarborFS WinFsp host) ---------------------
 $winfspVersion = $versions["DIY_WINFSP_VERSION"]
 if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
   # WinFsp installs to "Program Files (x86)\WinFsp" on x64 and "Program Files\WinFsp" on ARM64.

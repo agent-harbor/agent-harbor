@@ -117,7 +117,7 @@ editorAssertions:
     - url: agent-harbor://fs/branch/remote-branch-7f3a?host=harbor-east
       importedBranchId: branch-remote-import-local
       host: harbor-east
-      expectedMountPath: /agentfs/branches/branch-remote-import-local
+      expectedMountPath: /agentharborfs/branches/branch-remote-import-local
   activityCards:
     - sequence: 1
       sessionId: ide-session-remote-manager
@@ -138,7 +138,7 @@ editorAssertions:
   branches:
     - id: branch-remote-import-local
       taskId: ide-task-remote-import
-      mountPath: /agentfs/branches/branch-remote-import-local
+      mountPath: /agentharborfs/branches/branch-remote-import-local
       expectedFiles:
         - path: imports/remote.txt
           hashAlgorithm: sha256

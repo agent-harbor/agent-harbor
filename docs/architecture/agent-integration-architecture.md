@@ -324,12 +324,12 @@ Agent Harbor enables "time travel" - seeking to any point in a session and branc
 
 **Snapshot providers** (selected per host capabilities):
 
-| Provider | Platform      | CoW Support         | Notes                   |
-| -------- | ------------- | ------------------- | ----------------------- |
-| ZFS      | Linux         | Native clones       | Instantaneous snapshots |
-| Btrfs    | Linux         | Subvolume snapshots | Constant-time           |
-| AgentFS  | macOS/Windows | FSKit/WinFsp        | User-space CoW overlay  |
-| Git      | All           | Worktrees           | Universal fallback      |
+| Provider      | Platform      | CoW Support         | Notes                   |
+| ------------- | ------------- | ------------------- | ----------------------- |
+| ZFS           | Linux         | Native clones       | Instantaneous snapshots |
+| Btrfs         | Linux         | Subvolume snapshots | Constant-time           |
+| AgentHarborFS | macOS/Windows | FSKit/WinFsp        | User-space CoW overlay  |
+| Git           | All           | Worktrees           | Universal fallback      |
 
 See:
 

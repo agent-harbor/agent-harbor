@@ -50,7 +50,7 @@ initial_pid=$(json_field "$initial_json" pid)
 log_path=$(json_field "$initial_json" log_path)
 mount_point=$(json_field "$initial_json" mount_point)
 
-echo "Killing agentfs-fuse-host PID $initial_pid to verify supervised restart..."
+echo "Killing agentharborfs-fuse-host PID $initial_pid to verify supervised restart..."
 sudo kill -KILL "$initial_pid"
 
 new_pid=""
@@ -61,14 +61,14 @@ for attempt in {1..60}; do
   current_pid=$(json_field "$current_json" pid)
   if [ "$current_state" = "running" ] && [ "$current_pid" != "0" ] && [ "$current_pid" != "$initial_pid" ]; then
     new_pid="$current_pid"
-    echo "Daemon restarted agentfs-fuse-host (new PID $new_pid)"
+    echo "Daemon restarted agentharborfs-fuse-host (new PID $new_pid)"
     echo "Mount point $mount_point is healthy"
     exit 0
   fi
   echo "Attempt $attempt: state=$current_state pid=$current_pid (waiting for restart)"
 done
 
-echo "ERROR: agentfs-fuse-host did not restart within 60 seconds"
+echo "ERROR: agentharborfs-fuse-host did not restart within 60 seconds"
 if [ -n "$log_path" ] && [ -f "$log_path" ]; then
   echo "Last 40 lines from $log_path:"
   tail -n 40 "$log_path"

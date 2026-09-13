@@ -10,7 +10,7 @@
  * --passthrough` form, mirroring the proven x86_64 hybrid.
  *
  * Explicitly OUT OF SCOPE here (kept x86_64-only for now): the H3 seccomp
- * backstop, the H5 file/connect/sudo-broker non-exec policies, and the AgentFS
+ * backstop, the H5 file/connect/sudo-broker non-exec policies, and the AgentHarborFS
  * SSZ client. This file therefore ports ONLY:
  *   - the exec route policy (`ah_h2_exec_policy`): render the command, issue the
  *     AllowlistMatchConsume RPC, and on route re-exec the Route argv; and
@@ -440,8 +440,8 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
  * AArch64 port of ah_h5_file_policy (h1_installer.c). A body-patched
  * file-MUTATING syscall (openat with O_WRONLY/O_CREAT/O_RDWR, mkdirat, unlinkat)
  * whose target path is under an env-configured interpose PREFIX is REDIRECTED to
- * a remote-FS / AgentFS interpose socket (AH_H5_FS_INTERPOSE_SOCKET) over the
- * authoritative agentfs-proto SSZ wire (agentfs_fs_client_aarch64.c), and the
+ * a remote-FS / AgentHarborFS interpose socket (AH_H5_FS_INTERPOSE_SOCKET) over the
+ * authoritative agentharborfs-proto SSZ wire (agentharborfs_fs_client_aarch64.c), and the
  * LOCAL syscall is SKIPPED. A path NOT under the prefix passes through to the
  * local FS. write/read/close on a fd we minted at forwarded-openat time forward
  * the byte lifecycle; every other fd fast-passes.
@@ -470,8 +470,8 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
 #define AH_NR_renameat  38
 #define AH_NR_renameat2 276
 
-/* SBI-F1 AgentFS FsRequest client (agentfs_fs_client_aarch64.c). Forwards the
- * file lifecycle to a REAL AgentFS interpose daemon over the agentfs-proto SSZ
+/* SBI-F1 AgentHarborFS FsRequest client (agentharborfs_fs_client_aarch64.c). Forwards the
+ * file lifecycle to a REAL AgentHarborFS interpose daemon over the agentharborfs-proto SSZ
  * wire. `*skip`/`*rc` mirror ah_h5_ctl. */
 extern void fsc_openat_forward(const char *sock, const char *path, long flags,
                                long *skip, long *rc);
@@ -1157,7 +1157,7 @@ long ah_h1_install(unsigned long req_addr) {
                nr == AH_NR_write || nr == AH_NR_close) {
       /* SBI-F1: read/write/close route to the SAME H5 file policy — it
        * fast-passes any fd not in the synthetic fd→handle table, and forwards
-       * the byte lifecycle (Write/Read/Close over agentfs-proto) for the fds it
+       * the byte lifecycle (Write/Read/Close over agentharborfs-proto) for the fds it
        * minted at a forwarded openat. */
       policy_fn = (unsigned long)(uintptr_t)&ah_h5_file_policy;
       policy_kind = AH_HOOK_H5_NONEXEC;

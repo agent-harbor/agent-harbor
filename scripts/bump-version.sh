@@ -64,7 +64,7 @@ PACKAGE_JSON_FILES=(
 # Info.plist files to update (relative to project root)
 INFO_PLIST_FILES=(
   "apps/macos/AgentHarbor/AgentHarbor/Info.plist"
-  "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/Info.plist"
+  "adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/Info.plist"
 )
 
 usage() {

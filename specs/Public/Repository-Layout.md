@@ -7,7 +7,7 @@ Cross-references: see [CLI.md](CLI.md) for the user-facing command surface, [San
 ### Principles
 
 - Libraries first; binaries are thin entry points.
-- Clear prefixes per domain: `ah-*` (application crates), `agentfs-*` (filesystem), `sandbox-*` (cross-platform sandbox primitives), `ah-sandbox-*` (per-OS sandbox providers), `ah-ampa-*` (Agent Messaging & Presence Adapters), `ah-cloud-*` (cloud-VM adapters), `ah-vault-*` (E2E credential vault), `ah-vm-*` (VM lifecycle / recipes / provisioning), `ah-fleet*` / `ah-followerd` / `ah-access-pointd` (Multi-OS testing fleet), `ah-scheduled-tasks-*` (scheduler), `ah-delegated-agent-*` (Delegated Agent Layer), `ah-command-trace-*` (R9 shim), `ah-mux*` (terminal multiplexer adapters), `ah-rest-*` (REST contract/client/server).
+- Clear prefixes per domain: `ah-*` (application crates), `agentharborfs-*` (filesystem), `sandbox-*` (cross-platform sandbox primitives), `ah-sandbox-*` (per-OS sandbox providers), `ah-ampa-*` (Agent Messaging & Presence Adapters), `ah-cloud-*` (cloud-VM adapters), `ah-vault-*` (E2E credential vault), `ah-vm-*` (VM lifecycle / recipes / provisioning), `ah-fleet*` / `ah-followerd` / `ah-access-pointd` (Multi-OS testing fleet), `ah-scheduled-tasks-*` (scheduler), `ah-delegated-agent-*` (Delegated Agent Layer), `ah-command-trace-*` (R9 shim), `ah-mux*` (terminal multiplexer adapters), `ah-rest-*` (REST contract/client/server).
 - Cross-platform adapters are minimal shims to a shared Rust core.
 - Specs in `specs/` are authoritative; runtime JSON schemas are vendored under `schemas/` for code to consume.
 - Temporary coexistence: legacy Ruby kept intact under `legacy/ruby/` during transition.
@@ -45,7 +45,7 @@ agent-harbor/
 │  ├─ workflows/                 # `/cmd` workflow definitions
 │  ├─ guides/                    # AI-Development-Guide and related authoring guides
 │  └─ specs/                     # Feature-Catalog.md / Milestones-Files.md authoring specs
-├─ schemas/                      # JSON schemas mirrored from specs for runtime use (e.g. agentfs control)
+├─ schemas/                      # JSON schemas mirrored from specs for runtime use (e.g. agentharborfs control)
 ├─ platform/                     # GIT SUBMODULE — commercial layer (private repo)
 │  └─ crates/
 │     ├─ ah-auth/                # OAuth / password / email-verification for the hosted platform
@@ -82,7 +82,7 @@ agent-harbor/
 │  └─ macos/AgentHarbor/         # Native macOS host app (Xcode project) for FSKit system extension
 ├─ adapters/
 │  └─ macos/
-│     ├─ xcode/AgentFSKitExtension/      # FSKit extension Swift source (consumes agentfs-fskit-unified)
+│     ├─ xcode/AgentHarborFSKitExtension/      # FSKit extension Swift source (consumes agentharborfs-fskit-unified)
 │     └─ system-extension-activator/     # Tiny Obj-C helper that triggers system-extension activation
 ├─ js-libs/                      # Published TypeScript libraries
 │  ├─ rest-client/               # `@agent-harbor/rest-client` — TS client for the REST API
@@ -157,7 +157,7 @@ agent-harbor/
 └─ README.md, AGENTS.md, CLAUDE.md, AH-GLOSSARY.md
 ```
 
-A handful of additional top-level directories (`.agentfs-runtime/`, `.agents/`, `.direnv/`, `.claude/`, `.opencode/`, `.playwright-mcp/`, `.tmp/`, `.vale/`, `.yarn/`, `nix-out/`, `nix-shell-tests/`, `repomix/`, `setup-tests/`, `notes/`, `manual-tests/`, `local-docs/`, `bench/`, `agent-requests/`, `agent-harbor-public/`) hold caches, transient state, vendored runtime caches, and curated agent inputs/outputs. They are intentionally omitted from the tree above to keep it readable.
+A handful of additional top-level directories (`.agentharborfs-runtime/`, `.agents/`, `.direnv/`, `.claude/`, `.opencode/`, `.playwright-mcp/`, `.tmp/`, `.vale/`, `.yarn/`, `nix-out/`, `nix-shell-tests/`, `repomix/`, `setup-tests/`, `notes/`, `manual-tests/`, `local-docs/`, `bench/`, `agent-requests/`, `agent-harbor-public/`) hold caches, transient state, vendored runtime caches, and curated agent inputs/outputs. They are intentionally omitted from the tree above to keep it readable.
 
 ### Crate inventory (every workspace crate)
 
@@ -197,7 +197,7 @@ The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/
 #### 3. REST server, REST client, and ACP gateway
 
 - `ah-rest-api-contract` — Schema types + input validation shared between the production server and mock clients.
-- `ah-rest-server` — **Bin + lib** Axum-based REST server. Modules include `acp` (gateway/translator/transport/notify/recorder), `acp_bridge`, `acp_client`, `agentfs_snapshots`, `auth`, `auto_snapshot`, `bot_supervisor`, `channel_inbound`, `chat_rbac`, `conversation_export`, `editor_retarget`, `enrollment` (iid/pickup/svid/tokens), `executor` (incl. `executor_presence`, `executor_routing`), `fleet_assignment`, multiple inbound bridges (`email_inbound`, `github_inbound`, `gitlab_inbound`, `irc_inbound`, `linear_inbound`, `matrix_inbound`, `slack_inbound`, `whatsapp_inbound`, `zulip_inbound`), `group_attention`, `milestone_parser`, `mock_control` (+ store), `mock_dependencies`, `notification_routes`, `quic_recording_ingest`, `sandbox_defaults`, `scheduled_task_system_handlers`, `sdk_auth`, `security_audit`, `service_activator`, `task_socket`, `tray_metrics`, `vm_session_launcher`, `webui_assets`. Handlers cover agentfs, branches, capabilities, chat (install-placement, onboarding, projects, rbac, rooms, test, tools, webhook), context-files, delegated agents (drafts, inbound, quotas, sessions), delta, drafts, editor-support, executors (+ enrollment + features), feedback, file-content, OAuth handlers for all chat platforms, health, hosted-platform, manager-agent + manager-channels + manager-thinking, messages, metrics, milestones, onboard, openapi, platform, projects, recording, repositories, running-agent, scheduled-tasks, sdk, semantic-search, sessions, snapshots, starting-points, tasks, telegram-branded, user, vm-sessions, voice, workspaces. Middleware covers rate-limit + tenant validation.
+- `ah-rest-server` — **Bin + lib** Axum-based REST server. Modules include `acp` (gateway/translator/transport/notify/recorder), `acp_bridge`, `acp_client`, `agentharborfs_snapshots`, `auth`, `auto_snapshot`, `bot_supervisor`, `channel_inbound`, `chat_rbac`, `conversation_export`, `editor_retarget`, `enrollment` (iid/pickup/svid/tokens), `executor` (incl. `executor_presence`, `executor_routing`), `fleet_assignment`, multiple inbound bridges (`email_inbound`, `github_inbound`, `gitlab_inbound`, `irc_inbound`, `linear_inbound`, `matrix_inbound`, `slack_inbound`, `whatsapp_inbound`, `zulip_inbound`), `group_attention`, `milestone_parser`, `mock_control` (+ store), `mock_dependencies`, `notification_routes`, `quic_recording_ingest`, `sandbox_defaults`, `scheduled_task_system_handlers`, `sdk_auth`, `security_audit`, `service_activator`, `task_socket`, `tray_metrics`, `vm_session_launcher`, `webui_assets`. Handlers cover agentharborfs, branches, capabilities, chat (install-placement, onboarding, projects, rbac, rooms, test, tools, webhook), context-files, delegated agents (drafts, inbound, quotas, sessions), delta, drafts, editor-support, executors (+ enrollment + features), feedback, file-content, OAuth handlers for all chat platforms, health, hosted-platform, manager-agent + manager-channels + manager-thinking, messages, metrics, milestones, onboard, openapi, platform, projects, recording, repositories, running-agent, scheduled-tasks, sdk, semantic-search, sessions, snapshots, starting-points, tasks, telegram-branded, user, vm-sessions, voice, workspaces. Middleware covers rate-limit + tenant validation.
 - `ah-rest-client` — REST client for remote mode (used by CLI/TUI/IDE plugins).
 - `ah-rest-client-mock` — Mock REST client backed by scenarios.
 - `ah-rest-mock-client` — Mock REST client implementing the TaskManager trait for testing (separate from the scenario-backed variant).
@@ -225,37 +225,37 @@ The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/
 - `llm-api-proxy` — LLM API proxy library used by the WebUI (API translation, routing, metrics, scenario playback, anti-halting, browser backend).
 - `libah-expected-events-notifier` — C-compatible shared library for sending expected-event notifications to the `llm-api-proxy` socket.
 
-#### 6. AgentFS (filesystem core, transports, hosts, FFI)
+#### 6. AgentHarborFS (filesystem core, transports, hosts, FFI)
 
-- `agentfs-core` — Cross-platform VFS core (CoW, snapshots/branches, locks, xattrs/ADS).
-- `agentfs-cas` — Content-addressed storage + stable sharing identifiers.
-- `agentfs-proto` — Control-plane types + validators.
-- `agentfs-client` — High-level daemon client (handshake/config + control RPCs).
-- `agentfs` — High-level user-facing client with transport abstraction (interpose / FUSE / FSKit / WinFsp).
-- `agentfs-daemon` — **Bin** production filesystem daemon (socket-based backend server, watch service, profiler, macOS-specific support, named-pipe transport, handshake).
-- `agentfs-control-cli` — Lightweight CLI helper for talking to the AgentFS FUSE control file.
-- `agentfs-ffi` — C ABI for FSKit / Swift bridging.
-- `agentfs-fuse` — **Bin** FUSE host (mounts agent workspaces).
-- `agentfs-fuse-host` — Lib implementing the FUSE filesystem (consumed by the bin above).
-- `agentfs-fuse-stress` — FUSE stress workload harness.
-- `agentfs-winfsp-host` — **Bin** WinFsp host on Windows.
-- `agentfs-fskit-sys` — Raw C ABI bindings for the FSKit adapter (macOS).
-- `agentfs-fskit-bridge` — Swift↔Rust bridge for the FSKit extension.
-- `agentfs-fskit-host` — **Bin** FSKit filesystem host.
-- `agentfs-fskit-unified` — Single static library combining all FSKit-related crates (avoids duplicate-symbol issues when linking with Swift Package Manager).
-- `agentfs-backstore-macos` — macOS backstore (APFS snapshots + reflink via external `clonefile` binding).
-- `agentfs-interpose-shim` — DYLD/LD_PRELOAD interpose shim for syscall capture.
-- `agentfs-interpose-shim32-detect` — 32-bit address-detection helper for cross-bitness DLL injection (Windows WOW64 fast-path workaround).
-- `agentfs-test-helper` — Filesystem-agnostic test commands for AgentFS e2e testing.
-- `agentfs-e2e-tests` — End-to-end tests for AgentFS across interpose/FUSE/FSKit/WinFsp transports.
-- `agentfs-concurrency-stress-tests` — Concurrency + stress test suite for the daemon.
-- `agentfs-bench` — **Bin** benchmarks for the AgentFS device allocator (vs NILFS2-derived B-tree).
-- `agentfs-microbench` — **Bin** microbenchmarks for AgentFS hot paths.
+- `agentharborfs-core` — Cross-platform VFS core (CoW, snapshots/branches, locks, xattrs/ADS).
+- `agentharborfs-cas` — Content-addressed storage + stable sharing identifiers.
+- `agentharborfs-proto` — Control-plane types + validators.
+- `agentharborfs-client` — High-level daemon client (handshake/config + control RPCs).
+- `agentharborfs` — High-level user-facing client with transport abstraction (interpose / FUSE / FSKit / WinFsp).
+- `agentharborfs-daemon` — **Bin** production filesystem daemon (socket-based backend server, watch service, profiler, macOS-specific support, named-pipe transport, handshake).
+- `agentharborfs-control-cli` — Lightweight CLI helper for talking to the AgentHarborFS FUSE control file.
+- `agentharborfs-ffi` — C ABI for FSKit / Swift bridging.
+- `agentharborfs-fuse` — **Bin** FUSE host (mounts agent workspaces).
+- `agentharborfs-fuse-host` — Lib implementing the FUSE filesystem (consumed by the bin above).
+- `agentharborfs-fuse-stress` — FUSE stress workload harness.
+- `agentharborfs-winfsp-host` — **Bin** WinFsp host on Windows.
+- `agentharborfs-fskit-sys` — Raw C ABI bindings for the FSKit adapter (macOS).
+- `agentharborfs-fskit-bridge` — Swift↔Rust bridge for the FSKit extension.
+- `agentharborfs-fskit-host` — **Bin** FSKit filesystem host.
+- `agentharborfs-fskit-unified` — Single static library combining all FSKit-related crates (avoids duplicate-symbol issues when linking with Swift Package Manager).
+- `agentharborfs-backstore-macos` — macOS backstore (APFS snapshots + reflink via external `clonefile` binding).
+- `agentharborfs-interpose-shim` — DYLD/LD_PRELOAD interpose shim for syscall capture.
+- `agentharborfs-interpose-shim32-detect` — 32-bit address-detection helper for cross-bitness DLL injection (Windows WOW64 fast-path workaround).
+- `agentharborfs-test-helper` — Filesystem-agnostic test commands for AgentHarborFS e2e testing.
+- `agentharborfs-e2e-tests` — End-to-end tests for AgentHarborFS across interpose/FUSE/FSKit/WinFsp transports.
+- `agentharborfs-concurrency-stress-tests` — Concurrency + stress test suite for the daemon.
+- `agentharborfs-bench` — **Bin** benchmarks for the AgentHarborFS device allocator (vs NILFS2-derived B-tree).
+- `agentharborfs-microbench` — **Bin** microbenchmarks for AgentHarborFS hot paths.
 
 #### 7. Filesystem snapshots (provider abstractions + privileged daemon)
 
 - `ah-fs-snapshots-traits` — Common traits and types for snapshot providers.
-- `ah-fs-snapshots` — Provider abstractions (ZFS, Btrfs, AgentFS, FSKit, git) used by `ah-snapshot-service`.
+- `ah-fs-snapshots` — Provider abstractions (ZFS, Btrfs, AgentHarborFS, FSKit, git) used by `ah-snapshot-service`.
 - `ah-fs-snapshots-daemon` — Privileged daemon handling snapshot operations with proper privilege escalation; sub-modules for FUSE/interpose installation, server, operations, types.
 
 #### 8. Sandbox (cross-platform primitives + per-OS providers)
@@ -280,7 +280,7 @@ Per-OS sandbox providers:
 - `ah-sandbox-interpose-shim` — Windows sandbox interpose DLL (cdylib injected via `DetourCreateProcessWithDllsW`).
 - `ah-sandbox-supervisor-proto` — Shared IPC protocol types for the Windows supervisor and interpose shim.
 - `ah-sandbox-windows-e2e-tests` — **Bin** end-to-end smoke tests for the Windows sandbox.
-- `stackable-hooks` — Process-level interposition helpers with stackable hook dispatch (used by AgentFS and the sandbox).
+- `stackable-hooks` — Process-level interposition helpers with stackable hook dispatch (used by AgentHarborFS and the sandbox).
 
 #### 9. Anti-halting (loop detection, output guard, stall detector, process containment)
 
@@ -399,9 +399,9 @@ Production artifacts produced from this workspace:
 
 - **Native CLI/daemon installs** — `packaging/nfpm/*.yaml` produces `.deb` / `.rpm` packages (`agent-harbor`, `agent-harbor-cli`, `agent-harbor-fs`, `agent-harbor-ai-tools`). `packaging/homebrew/agent-harbor.rb{,.cask}` provides the Homebrew formula. `packaging/portable/ah-launcher` is the portable launcher. `install/install*.sh` covers script-based installs. `packaging/macos/com.agent-harbor.*.plist` are the launchd units for the production daemon. `packaging/systemd/` ships the Linux units. `packaging/linux/postinstall.sh` is the .deb/.rpm post-install hook.
 - **Electron GUI** — `electron-app/` builds via `electron-builder.yml` to a `.pkg` (macOS), MSI (Windows), and `.deb`/`.rpm`/AppImage (Linux). Each bundle embeds the WebUI (`resources/webui/server.js`) and the CLI tools (`resources/cli/`).
-- **macOS host app** — `apps/macos/AgentHarbor/AgentHarbor.xcodeproj` builds a SwiftUI host app under `packaging/dmg/` (.dmg layout). The host app embeds `PlugIns/AgentFSKitExtension.appex/` built from `adapters/macos/xcode/AgentFSKitExtension/` and statically links `agentfs-fskit-unified`.
-- **AgentFS daemon + helpers** — `agentfs-daemon`, `agentfs-fuse`, `agentfs-fskit-host`, `agentfs-winfsp-host`, `ah-fs-snapshots-daemon` are packaged alongside the CLI install.
-- **SC27 cloud-VM base images** — `packaging/sc27-base-images/{nixos,ubuntu}/` produce Tart vmpackages and OCI image families. The Ubuntu build (`Dockerfile`, `Makefile`, systemd units `agentfs-daemon.service`, `ah-bootstrap-from-carrier.service`, `ah-server-enrollment-agent.service`) is the source of the base images consumed by `ah-cloud-bootstrap` (BI1) and validated by `ah-image-credential-guard` (BI4). The NixOS variant is driven from `nix/sc27-base-images.nix`.
+- **macOS host app** — `apps/macos/AgentHarbor/AgentHarbor.xcodeproj` builds a SwiftUI host app under `packaging/dmg/` (.dmg layout). The host app embeds `PlugIns/AgentHarborFSKitExtension.appex/` built from `adapters/macos/xcode/AgentHarborFSKitExtension/` and statically links `agentharborfs-fskit-unified`.
+- **AgentHarborFS daemon + helpers** — `agentharborfs-daemon`, `agentharborfs-fuse`, `agentharborfs-fskit-host`, `agentharborfs-winfsp-host`, `ah-fs-snapshots-daemon` are packaged alongside the CLI install.
+- **SC27 cloud-VM base images** — `packaging/sc27-base-images/{nixos,ubuntu}/` produce Tart vmpackages and OCI image families. The Ubuntu build (`Dockerfile`, `Makefile`, systemd units `agentharborfs-daemon.service`, `ah-bootstrap-from-carrier.service`, `ah-server-enrollment-agent.service`) is the source of the base images consumed by `ah-cloud-bootstrap` (BI1) and validated by `ah-image-credential-guard` (BI4). The NixOS variant is driven from `nix/sc27-base-images.nix`.
 - **SC28 devcontainer base images** — `packaging/devcontainers/{nixos-base,ubuntu-base,nix-on-ubuntu-base,agents-base}/` produce reusable devcontainer images. Each ships its own `vm-recipe.toml`. The `agents-base` image adds AH-specific hooks under `hooks/` (`ah-emit-session-moment.sh`, `claude/`, `codex/`). Flake outputs in `nix/sc28-devcontainer-images.nix`.
 - **AppImage** — `packaging/appimage/` for portable Linux distribution.
 - **NixOS modules** — `nix/nixos-modules/` exposes reusable modules (vm-recipes, test isolation, …) via the flake.
@@ -428,9 +428,9 @@ Production artifacts produced from this workspace:
   - `tests/fleet-e2e/`, `tests/fleet-vm-e2e/` — Fleet orchestration E2E (mock + real VMs).
   - `tests/sc15-incus/` — SC15 incus-based testing of real substrates that run agent sessions (k3s, Nomad, KubeVirt, devcontainer): incus-profiles, nixos-configs, scenarios, scripts, ubuntu-images.
   - `tests/mock-cloud/` — host-process cloud-adapter wire-shape lanes (Moto + wiremock; no Incus): verify each SC13 adapter's create-VM request + BI1 carrier.
-- **AgentFS harnesses**:
-  - `tests/agentfs-daemon-backstore-integration/` — Daemon backstore mode tests.
-  - `tests/fs-snapshots-test-harness/` — Smoke tests for snapshot providers (AgentFS, FSKit, git).
+- **AgentHarborFS harnesses**:
+  - `tests/agentharborfs-daemon-backstore-integration/` — Daemon backstore mode tests.
+  - `tests/fs-snapshots-test-harness/` — Smoke tests for snapshot providers (AgentHarborFS, FSKit, git).
   - `tests/fskit/` — FSKit extension integration tests (shell-based, macOS).
 - **Sandbox / enforcement**: `tests/cgroup-enforcement`, `tests/container-enforcement`, `tests/debugging-enforcement`, `tests/network-enforcement`, `tests/overlay-enforcement`, `tests/vm-enforcement`, `tests/sandbox-integration`.
 - **Anti-halting**: `tests/anti-halting-v1-acceptance/` (M37 v1 acceptance), `tests/agent-matrix/{sandbox-modes,stuck-commands}` (M34), `tests/stuck-binaries/`.
@@ -490,7 +490,7 @@ electron-app/
 
 `apps/macos/AgentHarbor/` is a separate native macOS app required by Apple for system-extension registration. It is **distinct** from the Electron GUI and serves a macOS-only purpose.
 
-- **Extension hosting** — contains and manages the AgentFSKitExtension (and any future system extensions).
+- **Extension hosting** — contains and manages the AgentHarborFSKitExtension (and any future system extensions).
 - **Registration** — handles PlugInKit registration with the macOS System Extensions framework.
 - **Lifecycle management** — loading, unloading, system-approval workflows.
 - **Minimal UI** — status monitoring + approval prompts.
@@ -500,7 +500,7 @@ Build/distribution:
 - Standard `.app` bundle with embedded `appex` (extension) bundles in `PlugIns/`.
 - Requires code signing + notarization for system-extension approval.
 - Universal binary (Intel + Apple Silicon).
-- Extension source lives in `adapters/macos/xcode/AgentFSKitExtension/`; compiled extensions are embedded into the host app's `PlugIns/` directory.
+- Extension source lives in `adapters/macos/xcode/AgentHarborFSKitExtension/`; compiled extensions are embedded into the host app's `PlugIns/` directory.
 - `adapters/macos/system-extension-activator/` is a small Objective-C helper that triggers activation from the command line.
 
 ### WebUI structure
@@ -568,7 +568,7 @@ They are external helpers and may call into Rust binaries as migration proceeds.
 
 ### Testing and CI
 
-- Unit tests live within each crate; cross-crate tests in `tests/` mirror acceptance plans in AgentFS, CLI, fleet, sandbox, anti-halting, and packaging specs.
+- Unit tests live within each crate; cross-crate tests in `tests/` mirror acceptance plans in AgentHarborFS, CLI, fleet, sandbox, anti-halting, and packaging specs.
 - CI fans out per crate (build/test/lint) and runs privileged lanes only where necessary (FUSE / WinFsp / FSKit / sandbox-net / fleet-vm-e2e).
 - `cargo-test-catalog` builds a unified catalog of test metadata across the workspace, consumed by CI shard-distribution and reporting.
 - `ci-skip-tracker` records and surfaces tests intentionally skipped in CI along with reasons.

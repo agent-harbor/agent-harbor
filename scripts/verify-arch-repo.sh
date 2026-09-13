@@ -286,9 +286,9 @@ EOF
                 exit 1
             fi
 
-            # Check for agentfs-fuse if this is the combined package
-            if command -v agentfs-fuse >/dev/null 2>&1; then
-                echo "      agentfs-fuse binary found"
+            # Check for agentharborfs-fuse if this is the combined package
+            if command -v agentharborfs-fuse >/dev/null 2>&1; then
+                echo "      agentharborfs-fuse binary found"
             fi
 
             # Stop the HTTP server

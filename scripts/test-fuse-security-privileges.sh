@@ -13,7 +13,7 @@ SUMMARY_FILE="$RUN_DIR/summary.json"
 RESULTS_TMP="$RUN_DIR/results.tmp"
 LOG_FILE="$RUN_DIR/security-privileges.log"
 SKIP_BUILD="${SKIP_FUSE_BUILD:-}"
-NOBODY_USER="${AGENTFS_FUSE_SECURITY_USER:-nobody}"
+NOBODY_USER="${AGENTHARBORFS_FUSE_SECURITY_USER:-nobody}"
 
 mkdir -p "$RUN_DIR"
 : >"$RESULTS_TMP"
@@ -85,14 +85,14 @@ mount_filesystem() {
   local store="$RUN_DIR/backstore-$label"
   mkdir -p "$store"
   write_config "$cfg" "$root_bypass" "$store"
-  local mnt="/tmp/agentfs-sec-priv-${label}-$TS"
+  local mnt="/tmp/agentharborfs-sec-priv-${label}-$TS"
   cleanup_mount "$mnt"
   mkdir -p "$mnt"
   CURRENT_MOUNT="$mnt"
-  log "Mounting AgentFS ($label) with root_bypass_permissions=$root_bypass"
-  (cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$cfg" just mount-fuse "$mnt") >>"$LOG_FILE" 2>&1
+  log "Mounting AgentHarborFS ($label) with root_bypass_permissions=$root_bypass"
+  (cd "$REPO_ROOT" && AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_CONFIG="$cfg" just mount-fuse "$mnt") >>"$LOG_FILE" 2>&1
   for _ in {1..20}; do
-    if mountpoint -q "$mnt" 2>/dev/null && [[ -d "$mnt/.agentfs" ]]; then
+    if mountpoint -q "$mnt" 2>/dev/null && [[ -d "$mnt/.agentharborfs" ]]; then
       break
     fi
     sleep 0.2
@@ -160,7 +160,7 @@ run_privilege_checks() {
 log "Starting privilege escalation harness at $TS"
 
 if [[ -z "$SKIP_BUILD" ]]; then
-  log "Building agentfs-fuse-host"
+  log "Building agentharborfs-fuse-host"
   (cd "$REPO_ROOT" && just build-fuse-host) >>"$LOG_FILE" 2>&1
 else
   log "SKIP_FUSE_BUILD set; skipping build"

@@ -580,7 +580,10 @@ fn ah_recipe_enabled_features() -> Vec<&'static str> {
         ("zfs", cfg!(feature = "zfs")),
         ("btrfs", cfg!(feature = "btrfs")),
         ("embeddings", cfg!(feature = "embeddings")),
-        ("agentfs-import-fuse", cfg!(feature = "agentfs-import-fuse")),
+        (
+            "agentharborfs-import-fuse",
+            cfg!(feature = "agentharborfs-import-fuse"),
+        ),
         ("test-support", cfg!(feature = "test-support")),
         ("local-whisper", cfg!(feature = "local-whisper")),
         ("cloud-whisper", cfg!(feature = "cloud-whisper")),

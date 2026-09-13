@@ -81,14 +81,14 @@ mount_filesystem() {
   local store="$RUN_DIR/backstore"
   mkdir -p "$store"
   write_config "$cfg" "$store"
-  local mnt="/tmp/agentfs-sec-robustness-$TS"
+  local mnt="/tmp/agentharborfs-sec-robustness-$TS"
   cleanup_mount "$mnt"
   mkdir -p "$mnt"
   CURRENT_MOUNT="$mnt"
-  log "Mounting AgentFS for robustness checks"
-  (cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$cfg" just mount-fuse "$mnt") >>"$LOG_FILE" 2>&1
+  log "Mounting AgentHarborFS for robustness checks"
+  (cd "$REPO_ROOT" && AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_CONFIG="$cfg" just mount-fuse "$mnt") >>"$LOG_FILE" 2>&1
   for _ in {1..20}; do
-    if mountpoint -q "$mnt" 2>/dev/null && [[ -d "$mnt/.agentfs" ]]; then
+    if mountpoint -q "$mnt" 2>/dev/null && [[ -d "$mnt/.agentharborfs" ]]; then
       break
     fi
     sleep 0.2
@@ -186,7 +186,7 @@ PY
 log "Starting robustness harness at $TS"
 
 if [[ -z "$SKIP_BUILD" ]]; then
-  log "Building agentfs-fuse-host"
+  log "Building agentharborfs-fuse-host"
   (cd "$REPO_ROOT" && just build-fuse-host) >>"$LOG_FILE" 2>&1
 else
   log "SKIP_FUSE_BUILD set; skipping build"

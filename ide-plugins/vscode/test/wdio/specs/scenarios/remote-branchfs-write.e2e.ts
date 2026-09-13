@@ -18,7 +18,7 @@ interface SnapshotMetadata {
   id: string;
 }
 
-interface AgentFsBranchInfo {
+interface AgentHarborFsBranchInfo {
   id: string;
 }
 
@@ -29,7 +29,7 @@ interface CreateImportResponse {
   sourceUrl: string;
 }
 
-interface AgentFsBranchStatus {
+interface AgentHarborFsBranchStatus {
   branchId: string;
   headSnapshotId: string;
   writable: boolean;
@@ -68,7 +68,7 @@ async function readText(baseUrl: string, branchId: string, filePath: string): Pr
 async function readBranchFsUri(branchId: string): Promise<string> {
   return browser.executeWorkbench(async (vscode, id) => {
     const bytes = await vscode.workspace.fs.readFile(
-      vscode.Uri.parse(`agentfs://branches/${encodeURIComponent(id)}/imports/remote.txt`),
+      vscode.Uri.parse(`agentharborfs://branches/${encodeURIComponent(id)}/imports/remote.txt`),
     );
     return new TextDecoder().decode(bytes);
   }, branchId);
@@ -76,7 +76,7 @@ async function readBranchFsUri(branchId: string): Promise<string> {
 
 async function createRemoteBranch(source: DaemonHarness): Promise<{
   root: string;
-  branch: AgentFsBranchInfo;
+  branch: AgentHarborFsBranchInfo;
 }> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ah-vscode-m50-remote-source-'));
   await fs.mkdir(path.join(root, 'imports'), { recursive: true });
@@ -86,7 +86,7 @@ async function createRemoteBranch(source: DaemonHarness): Promise<{
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ workspacePath: root, name: 'm50-remote-source' }),
   });
-  const branch = await fetchJson<AgentFsBranchInfo>(source.baseUrl, '/api/v1/branches', {
+  const branch = await fetchJson<AgentHarborFsBranchInfo>(source.baseUrl, '/api/v1/branches', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ fromSnapshot: snapshot.id, name: 'm50-remote-branchfs' }),
@@ -101,7 +101,7 @@ async function importRemoteBranch(
   const url = `agent-harbor://fs/branch/${encodeURIComponent(branchId)}?host=${encodeURIComponent(
     source.baseUrl,
   )}`;
-  return fetchJson<CreateImportResponse>(daemonBaseUrl(), '/api/v1/agentfs/imports', {
+  return fetchJson<CreateImportResponse>(daemonBaseUrl(), '/api/v1/agentharborfs/imports', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ url }),
@@ -110,7 +110,9 @@ async function importRemoteBranch(
 
 async function writeImportedBranchUri(branchId: string): Promise<string> {
   return browser.executeWorkbench(async (vscode, id) => {
-    const uri = vscode.Uri.parse(`agentfs://branches/${encodeURIComponent(id)}/imports/remote.txt`);
+    const uri = vscode.Uri.parse(
+      `agentharborfs://branches/${encodeURIComponent(id)}/imports/remote.txt`,
+    );
     const document = await vscode.workspace.openTextDocument(uri);
     const editor = await vscode.window.showTextDocument(document, { preview: false });
     const fullRange = new vscode.Range(
@@ -170,9 +172,9 @@ describe('Agent Harbor VS Code imported BranchFS write semantics', () => {
       20_000,
       'imported BranchFS file to read through VS Code BranchFS provider',
     );
-    const status = await fetchJson<AgentFsBranchStatus>(
+    const status = await fetchJson<AgentHarborFsBranchStatus>(
       daemonBaseUrl(),
-      `/api/v1/agentfs/branches/${encodeURIComponent(imported.branchId)}/status`,
+      `/api/v1/agentharborfs/branches/${encodeURIComponent(imported.branchId)}/status`,
     );
     const writeError = await writeImportedBranchUri(imported.branchId);
     const sourceAfter = await readText(source.baseUrl, remote.branch.id, 'imports/remote.txt');

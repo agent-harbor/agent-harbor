@@ -3,15 +3,15 @@
 
 //! In-place FS backend for the remote-session daemon (SSH-Remote-Sessions M9).
 //!
-//! This is the **default** server backend (spec §1.1). Where the agentfs
+//! This is the **default** server backend (spec §1.1). Where the agentharborfs
 //! backend serves the handle-based [`FsRequest`] union against an in-memory
-//! [`agentfs_daemon::AgentFsDaemon`] / `FsCore` overlay, the in-place backend
+//! [`agentharborfs_daemon::AgentHarborFsDaemon`] / `FsCore` overlay, the in-place backend
 //! serves the *same* verbs by performing **real filesystem syscalls** on the
 //! remote's real filesystem, with every path resolved (and confined) under a
 //! `--workdir` root.
 //!
 //! The client side is unchanged: the agent runs locally with the FD-less
-//! remote interpose shim (`AGENTFS_INTERPOSE_REMOTE=1`), and forwards
+//! remote interpose shim (`AGENTHARBORFS_INTERPOSE_REMOTE=1`), and forwards
 //! `FsRequest::{Open,Create,Read,Write,Close,GetAttr,Mkdir,Unlink,ReadDir,
 //! Truncate}` to this daemon. Because both the agent's forwarded ops AND the
 //! remotely-executed commands (which run directly on the real FS — no loopback
@@ -52,10 +52,10 @@ use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
-use agentfs_proto::messages::{FsDirEntry, FsRequest, FsResponse};
+use agentharborfs_proto::messages::{FsDirEntry, FsRequest, FsResponse};
 // `Request` and `Response` are only used from the unix-side serve loop.
 #[cfg(unix)]
-use agentfs_proto::messages::{Request, Response};
+use agentharborfs_proto::messages::{Request, Response};
 
 const COMPONENT: &str = "ah-remote-session-daemon::inplace";
 
@@ -279,7 +279,7 @@ pub struct InPlaceConfig {
 /// confined) under `config.workdir`, mutating the per-connection `handles`
 /// table. Returns the [`FsResponse`] to send back to the client.
 ///
-/// This mirrors the verb set of `agentfs_daemon::handle_fs_request` (the M2
+/// This mirrors the verb set of `agentharborfs_daemon::handle_fs_request` (the M2
 /// `FsCore` path) one-for-one, but every operation is a real syscall via
 /// `std::fs` / `FileExt`, and errno is propagated from the OS.
 pub fn handle_inplace_fs_request(
@@ -511,21 +511,21 @@ fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
 }
 
 /// The pluggable FS backend the remote-session daemon serves over the FS
-/// listener (SSH-Remote-Sessions §1.1). `InPlace` is the default; `Agentfs`
-/// keeps the M2/M3 overlay path available behind `--mode agentfs`.
+/// listener (SSH-Remote-Sessions §1.1). `InPlace` is the default; `AgentHarborFs`
+/// keeps the M2/M3 overlay path available behind `--mode agentharborfs`.
 #[derive(Clone)]
 pub enum FsBackend {
     /// In-place: real syscalls on real paths, rooted at `workdir` (the default).
     InPlace(Arc<InPlaceConfig>),
-    /// Agentfs overlay: the embedded `FsCore` (opt-in `--mode agentfs`).
-    Agentfs(Arc<Mutex<agentfs_daemon::AgentFsDaemon>>),
+    /// AgentHarborFs overlay: the embedded `FsCore` (opt-in `--mode agentharborfs`).
+    AgentHarborFs(Arc<Mutex<agentharborfs_daemon::AgentHarborFsDaemon>>),
 }
 
 impl std::fmt::Debug for FsBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FsBackend::InPlace(cfg) => f.debug_tuple("InPlace").field(&cfg.workdir).finish(),
-            FsBackend::Agentfs(_) => f.write_str("Agentfs(..)"),
+            FsBackend::AgentHarborFs(_) => f.write_str("AgentHarborFs(..)"),
         }
     }
 }
@@ -533,7 +533,7 @@ impl std::fmt::Debug for FsBackend {
 /// Serve a single FS-listener connection in **in-place mode**.
 ///
 /// This is the in-place counterpart of
-/// `agentfs_daemon::handle_client_connection_with_options` (the agentfs path).
+/// `agentharborfs_daemon::handle_client_connection_with_options` (the agentharborfs path).
 /// It performs the same FD-less remote handshake negotiation — it requires the
 /// client to advertise the `remote` capability and replies with the
 /// remote/fdless/command-exec ack — then loops serving length-prefixed
@@ -544,14 +544,14 @@ impl std::fmt::Debug for FsBackend {
 /// open file leaks into the long-lived daemon.
 #[cfg(unix)]
 pub fn serve_inplace_fs_connection(mut stream: UnixStream, config: Arc<InPlaceConfig>) {
-    use agentfs_daemon::handshake::{
+    use agentharborfs_daemon::handshake::{
         HandshakeMessage, REMOTE_HANDSHAKE_REJECTION, handshake_advertises_remote,
         remote_handshake_ack,
     };
 
     // --- Handshake phase: read a length-prefixed HandshakeMessage. ---
     let handshake = match read_framed(&mut stream) {
-        Some(buf) => match agentfs_daemon::decode_ssz_message::<HandshakeMessage>(&buf) {
+        Some(buf) => match agentharborfs_daemon::decode_ssz_message::<HandshakeMessage>(&buf) {
             Ok(HandshakeMessage::Handshake(data)) => data,
             _ => return,
         },
@@ -559,7 +559,7 @@ pub fn serve_inplace_fs_connection(mut stream: UnixStream, config: Arc<InPlaceCo
     };
 
     // FD-less remote protocol only: refuse a non-remote client (matches the
-    // agentfs path so a misconfigured shim gets a clear typed rejection).
+    // agentharborfs path so a misconfigured shim gets a clear typed rejection).
     if !handshake_advertises_remote(&handshake) {
         tracing::warn!(
             component = COMPONENT,
@@ -576,7 +576,7 @@ pub fn serve_inplace_fs_connection(mut stream: UnixStream, config: Arc<InPlaceCo
     // --- Request dispatch loop. ---
     let mut handles = InPlaceHandles::new();
     while let Some(buf) = read_framed(&mut stream) {
-        let request = match agentfs_daemon::decode_ssz_message::<Request>(&buf) {
+        let request = match agentharborfs_daemon::decode_ssz_message::<Request>(&buf) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(component = COMPONENT, error = ?e, "failed to decode request");
@@ -628,11 +628,11 @@ fn read_framed(stream: &mut UnixStream) -> Option<Vec<u8>> {
 }
 
 /// Encode and write a length-prefixed [`Response`] in a single `write_all` (so
-/// a reader using one `recvmsg` sees the whole frame), matching the agentfs
+/// a reader using one `recvmsg` sees the whole frame), matching the agentharborfs
 /// path's `send_response` framing. Returns `false` on a write error.
 #[cfg(unix)]
 fn write_response(stream: &mut UnixStream, response: &Response) -> bool {
-    let encoded = agentfs_daemon::encode_ssz_message(response);
+    let encoded = agentharborfs_daemon::encode_ssz_message(response);
     let len_bytes = (encoded.len() as u32).to_le_bytes();
     let mut buf = Vec::with_capacity(4 + encoded.len());
     buf.extend_from_slice(&len_bytes);

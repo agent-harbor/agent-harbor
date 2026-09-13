@@ -236,7 +236,7 @@ editorAssertions:
   branches:
     - id: branch-fleet-m0
       taskId: ide-task-two-milestone-fleet
-      mountPath: /agentfs/branches/branch-fleet-m0
+      mountPath: /agentharborfs/branches/branch-fleet-m0
       expectedFiles:
         - path: src/greeting.txt
           hashAlgorithm: sha256
@@ -245,7 +245,7 @@ editorAssertions:
           contentSha256: 3b6a5e83064c150d750ab23cda5897779da4dd38c898c280b0a4145ba17484dd
     - id: branch-fleet-m1
       taskId: ide-task-two-milestone-fleet
-      mountPath: /agentfs/branches/branch-fleet-m1
+      mountPath: /agentharborfs/branches/branch-fleet-m1
       expectedFiles:
         - path: src/farewell.txt
           hashAlgorithm: sha256

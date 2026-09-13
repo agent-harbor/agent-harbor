@@ -20,10 +20,10 @@ log() {
 }
 
 if [[ -z "$SKIP_BUILD" ]]; then
-  log "Building agentfs-fuse-host (with fuse feature)..."
+  log "Building agentharborfs-fuse-host (with fuse feature)..."
   (
     cd "$REPO_ROOT"
-    cargo build -p agentfs-fuse-host --features fuse
+    cargo build -p agentharborfs-fuse-host --features fuse
   ) >>"$LOG_FILE" 2>&1
 fi
 
@@ -51,10 +51,10 @@ results=()
 run_case() {
   local helper="$1"
   local mount_path
-  mount_path="$(mktemp -d /tmp/agentfs-compat.XXXXXX)"
+  mount_path="$(mktemp -d /tmp/agentharborfs-compat.XXXXXX)"
   log "Mounting with helper candidate $helper at $mount_path"
-  export AGENTFS_FUSE_ALLOW_OTHER=1
-  export AGENTFS_FUSE_LOG_FILE="$RUN_DIR/${helper}.fuse-host.log"
+  export AGENTHARBORFS_FUSE_ALLOW_OTHER=1
+  export AGENTHARBORFS_FUSE_LOG_FILE="$RUN_DIR/${helper}.fuse-host.log"
 
   if ! "$SCRIPT_DIR/mount-fuse.sh" "$mount_path" >>"$LOG_FILE" 2>&1; then
     log "Mount failed via $helper"

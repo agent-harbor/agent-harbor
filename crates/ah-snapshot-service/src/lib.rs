@@ -26,7 +26,7 @@ use ah_fs_snapshots::{
 ///
 /// Uses `/run/ah/sandbox-context` rather than `/tmp/` because the sandbox
 /// may skip the `/tmp` tmpfs mount when bind-mount targets exist under
-/// `/tmp` (e.g. an AgentFS FUSE mount at `/tmp/agentfs`), which would
+/// `/tmp` (e.g. an AgentHarborFS FUSE mount at `/tmp/agentharborfs`), which would
 /// cause the file to leak onto the host filesystem. `/run` is always a
 /// tmpfs on Linux, so the sandbox can mount a fresh per-session tmpfs
 /// over `/run` to make this write succeed without touching host state.
@@ -88,7 +88,7 @@ pub struct SnapshotResult {
     /// Disk-usage figures for the freshly-created snapshot. The bench
     /// harness uses this to attribute per-phase storage cost per
     /// backend; providers that don't yet introspect their snapshots
-    /// (or whose snapshots are metadata-only, e.g. AgentFS interpose)
+    /// (or whose snapshots are metadata-only, e.g. AgentHarborFS interpose)
     /// populate the byte fields with `None` and put an explanatory
     /// string in `notes`.
     pub usage: ah_fs_snapshots::SnapshotUsage,
@@ -130,7 +130,7 @@ pub fn read_sandbox_context() -> Option<SandboxContext> {
         "git" => SnapshotProviderKind::Git,
         "zfs" => SnapshotProviderKind::Zfs,
         "btrfs" => SnapshotProviderKind::Btrfs,
-        "agentfs" => SnapshotProviderKind::AgentFs,
+        "agentharborfs" => SnapshotProviderKind::AgentHarborFs,
         _ => SnapshotProviderKind::Auto,
     };
     // Accept both "cleanup_token" (legacy) and "workspace_token" field names.

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use agentfs_client::{AgentFsClient, ClientConfig};
+use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
 use ah_remote_session_daemon::{READY_LINE_PREFIX, peer_uid_allowed};
 
 const DAEMON_BIN: &str = env!("CARGO_BIN_EXE_ah-remote-session-daemon");
@@ -192,7 +192,7 @@ fn remote_handshake_advertises_remote_capability() {
         .feature("remote")
         .build()
         .expect("build remote client config");
-    let client = AgentFsClient::connect(&daemon.fs_socket, &remote_config)
+    let client = AgentHarborFsClient::connect(&daemon.fs_socket, &remote_config)
         .expect("remote-capable client should connect");
     let ack = String::from_utf8_lossy(client.handshake_ack()).to_string();
     assert!(
@@ -241,7 +241,7 @@ fn remote_handshake_advertises_remote_capability() {
 /// caller) that does NOT advertise the `remote` capability. This mirrors a
 /// legacy local interpose shim connecting to a remote-only daemon.
 fn build_non_remote_handshake() -> Vec<u8> {
-    use agentfs_daemon::{
+    use agentharborfs_daemon::{
         AllowlistInfo, HandshakeData, HandshakeMessage, ProcessInfo, ShimInfo, encode_ssz_message,
     };
 
@@ -315,7 +315,7 @@ fn remote_daemon_peercred_rejects_other_uid() {
         .feature("remote")
         .build()
         .expect("build remote client config");
-    let client = AgentFsClient::connect(&daemon.fs_socket, &remote_config)
+    let client = AgentHarborFsClient::connect(&daemon.fs_socket, &remote_config)
         .expect("same-uid peer should pass the peer-cred gate and complete the handshake");
     let ack = String::from_utf8_lossy(client.handshake_ack()).to_string();
     assert!(

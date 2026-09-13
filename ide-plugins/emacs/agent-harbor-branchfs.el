@@ -162,21 +162,21 @@
   "Return manifest for RESOURCE."
   (pcase (agent-harbor-branchfs--get "kind" resource)
     ('branch
-     (agent-harbor-rest-agentfs-branch-manifest
+     (agent-harbor-rest-agentharborfs-branch-manifest
       (agent-harbor-branchfs--get "id" resource)))
     ('snapshot
-     (agent-harbor-rest-agentfs-snapshot-manifest
+     (agent-harbor-rest-agentharborfs-snapshot-manifest
       (agent-harbor-branchfs--get "id" resource)))
     ('branch-base
-     (agent-harbor-rest-agentfs-snapshot-manifest
+     (agent-harbor-rest-agentharborfs-snapshot-manifest
       (agent-harbor-branchfs--branch-base-snapshot-id
        (agent-harbor-branchfs--get "id" resource))))
     ('share
      (let ((token (agent-harbor-branchfs--get "token" resource))
            (id (agent-harbor-branchfs--get "id" resource)))
        (if (eq (agent-harbor-branchfs--get "sourceKind" resource) 'snapshot)
-           (agent-harbor-rest-agentfs-snapshot-manifest id nil nil nil token)
-         (agent-harbor-rest-agentfs-branch-manifest id nil nil nil token))))
+           (agent-harbor-rest-agentharborfs-snapshot-manifest id nil nil nil token)
+         (agent-harbor-rest-agentharborfs-branch-manifest id nil nil nil token))))
     (_ (signal 'file-error (list "Unsupported BranchFS resource" resource)))))
 
 (defun agent-harbor-branchfs--entry (resource)
@@ -242,12 +242,12 @@
              (when (agent-harbor-branchfs--entry-directory-p entry)
                (signal 'file-error (list "File is a directory" path)))
              (when (agent-harbor-branchfs--get "import" status)
-               (agent-harbor-rest-agentfs-branch-prefetch
+               (agent-harbor-rest-agentharborfs-branch-prefetch
                 (agent-harbor-branchfs--get "id" resource)
                 (list path)
                 nil
                 1))
-             (agent-harbor-rest-agentfs-blob
+             (agent-harbor-rest-agentharborfs-blob
               (or (agent-harbor-branchfs--get "algorithm" manifest) "b3")
               (agent-harbor-branchfs--entry-hash entry))))))
       (_
@@ -259,7 +259,7 @@
            (signal 'file-missing (list "Opening input file" "No such file" path)))
          (when (agent-harbor-branchfs--entry-directory-p entry)
            (signal 'file-error (list "File is a directory" path)))
-         (agent-harbor-rest-agentfs-blob
+         (agent-harbor-rest-agentharborfs-blob
           (or (agent-harbor-branchfs--get "algorithm" manifest) "b3")
           (agent-harbor-branchfs--entry-hash entry)
           (agent-harbor-branchfs--get "token" resource)))))))

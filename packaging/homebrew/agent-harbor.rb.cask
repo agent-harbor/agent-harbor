@@ -34,9 +34,9 @@ cask "agent-harbor" do
          target: "ah"
 
   postflight do
-    ohai "To enable the AgentFS filesystem extension:"
+    ohai "To enable the AgentHarborFS filesystem extension:"
     ohai "  Open System Settings → General → Login Items & Extensions"
-    ohai "  Click ⓘ next to \"File System Extensions\" → Enable \"AgentFSKitExtension\""
+    ohai "  Click ⓘ next to \"File System Extensions\" → Enable \"AgentHarborFSKitExtension\""
   end
 
   zap trash: [

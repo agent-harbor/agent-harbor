@@ -13,13 +13,13 @@
 //! - The git provider reports neither (its default `snapshot_usage`), so
 //!   with a logical-size fallback it is `NominalOnly` and, without one,
 //!   `NotReportable`.
-//! - AgentFS interpose snapshots do not capture content
+//! - AgentHarborFS interpose snapshots do not capture content
 //!   (`captures_content == false`), so they are always `NotReportable`.
 //!
 //! Validates specs/Public/Session-Analytics.md §"Snapshot Disk Accounting
 //! & Reclamation".
 //!
-//! @tag agentfs
+//! @tag agentharborfs
 //! @tag analytics
 //! @spec specs/Public/Session-Analytics.md
 
@@ -163,9 +163,9 @@ fn test_snapshot_reclaimable_bytes_per_provider() {
         },
         false,
     );
-    // AgentFS interpose: metadata-only, captures no content.
+    // AgentHarborFS interpose: metadata-only, captures no content.
     let interpose = FakeProvider::new(
-        SnapshotProviderKind::AgentFs,
+        SnapshotProviderKind::AgentHarborFs,
         SnapshotUsage {
             used_bytes: None,
             referenced_bytes: None,
@@ -215,7 +215,7 @@ fn test_snapshot_reclaimable_bytes_per_provider() {
         "git with no logical size is not reportable"
     );
 
-    // AgentFS interpose is never reportable, even with a fallback size.
+    // AgentHarborFS interpose is never reportable, even with a fallback size.
     let interpose_usage = interpose.snapshot_usage(&snap("s1")).expect("usage");
     assert_eq!(
         interpose_usage.reportability(Some(99_999)),

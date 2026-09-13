@@ -145,19 +145,19 @@ You're on a filesystem without native CoW support.
 # Check what's available
 ah health --json | jq '.fs_provider'
 
-# Use AgentFS or Git fallback
-ah agent start --agent claude --fs-snapshots agentfs --prompt "Task"
+# Use AgentHarborFS or Git fallback
+ah agent start --agent claude --fs-snapshots agentharborfs --prompt "Task"
 ah agent start --agent claude --fs-snapshots git --prompt "Task"
 ```
 
-### AgentFS Mount Fails
+### AgentHarborFS Mount Fails
 
-AgentFS daemon may not be running or lacks permissions.
+AgentHarborFS daemon may not be running or lacks permissions.
 
 **Solution:**
 
 ```bash
-# Check AgentFS status
+# Check AgentHarborFS status
 ah health
 
 # On Linux, ensure FUSE is available

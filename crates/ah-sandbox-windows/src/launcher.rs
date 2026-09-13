@@ -4,7 +4,7 @@
 //! Sandbox launch orchestration for Windows.
 //!
 //! Coordinates the complete sandbox lifecycle:
-//! 1. Start AgentFS WinFSP host
+//! 1. Start AgentHarborFS WinFSP host
 //! 2. Create drive substitution
 //! 3. Create Job Object container
 //! 4. Launch sandboxed process with DLL injection
@@ -56,14 +56,14 @@ pub enum LauncherError {
 /// Configuration for the sandbox launcher.
 #[derive(Debug, Clone)]
 pub struct LauncherConfig {
-    /// Path to the `agentfs-winfsp-host` binary.
+    /// Path to the `agentharborfs-winfsp-host` binary.
     pub winfsp_host_path: std::path::PathBuf,
     /// Path to the `ah-sandbox-interpose-shim.dll`.
     pub interpose_dll_path: std::path::PathBuf,
     /// Drive letter for the WinFSP mount (e.g., `Z:`).
     pub winfsp_drive: String,
-    /// AgentFS configuration path.
-    pub agentfs_config_path: std::path::PathBuf,
+    /// AgentHarborFS configuration path.
+    pub agentharborfs_config_path: std::path::PathBuf,
     /// Branch ID for the overlay (e.g., `0000000000000000`).
     pub branch_id: String,
     /// Job Object resource limits.

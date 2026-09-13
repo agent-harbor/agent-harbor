@@ -16,7 +16,7 @@ LIBS_DIR="$PROJECT_DIR/libs"
 # Target architectures
 ARCHS=("aarch64-apple-darwin" "x86_64-apple-darwin")
 # Build the FFI crate as static library for Swift linking
-STATIC_CRATES=("agentfs-ffi")
+STATIC_CRATES=("agentharborfs-ffi")
 
 # Create directories
 mkdir -p "$BUILD_DIR"
@@ -64,25 +64,25 @@ done
 
 # Copy header files
 echo "Copying header files..."
-HEADER_DIR="$PROJECT_DIR/PlugIns/AgentFSKitExtension.appex"
+HEADER_DIR="$PROJECT_DIR/PlugIns/AgentHarborFSKitExtension.appex"
 mkdir -p "$HEADER_DIR"
 
 # Generate or copy FFI headers
 if command -v cbindgen &>/dev/null; then
   echo "Generating C headers with cbindgen..."
-  cd "$RUST_PROJECT_DIR/crates/agentfs-ffi"
-  cbindgen --config cbindgen.toml --output "$HEADER_DIR/AgentFSKitFFI.h"
+  cd "$RUST_PROJECT_DIR/crates/agentharborfs-ffi"
+  cbindgen --config cbindgen.toml --output "$HEADER_DIR/AgentHarborFSKitFFI.h"
 else
   echo "cbindgen not found, copying existing headers..."
-  cp "$RUST_PROJECT_DIR/crates/agentfs-ffi/c/agentfs_ffi.h" "$HEADER_DIR/AgentFSKitFFI.h" 2>/dev/null || echo "Warning: Could not find FFI header"
+  cp "$RUST_PROJECT_DIR/crates/agentharborfs-ffi/c/agentharborfs_ffi.h" "$HEADER_DIR/AgentHarborFSKitFFI.h" 2>/dev/null || echo "Warning: Could not find FFI header"
 fi
 
 # Generate C headers using cbindgen
 echo "Generating C headers..."
 if command -v cbindgen &>/dev/null; then
-  cd "$RUST_PROJECT_DIR/crates/agentfs-ffi"
-  cbindgen --config cbindgen.toml --output "$PROJECT_DIR/AgentFSKitFFI.h"
-  echo "Generated header: $PROJECT_DIR/AgentFSKitFFI.h"
+  cd "$RUST_PROJECT_DIR/crates/agentharborfs-ffi"
+  cbindgen --config cbindgen.toml --output "$PROJECT_DIR/AgentHarborFSKitFFI.h"
+  echo "Generated header: $PROJECT_DIR/AgentHarborFSKitFFI.h"
 else
   echo "Warning: cbindgen not found, skipping header generation"
 fi

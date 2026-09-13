@@ -4,12 +4,12 @@
 //! T15.3 Schema Validation Tests
 //!
 //! This module validates that the CLI's request builders in `crates/ah-cli/src/transport.rs`
-//! produce SSZ-encoded requests that are compatible with the agentfs-control protocol schema.
-//! These tests ensure that any deviation from `agentfs-control.request.logical.json` fails CI
+//! produce SSZ-encoded requests that are compatible with the agentharborfs-control protocol schema.
+//! These tests ensure that any deviation from `agentharborfs-control.request.logical.json` fails CI
 //! immediately.
 
-use agentfs_proto::messages::InterposeSetGetResponse;
-use agentfs_proto::*;
+use agentharborfs_proto::messages::InterposeSetGetResponse;
+use agentharborfs_proto::*;
 // The ethereum_ssz crate publishes its lib as "ssz", so we can import it as such
 use ssz::{Decode, Encode};
 

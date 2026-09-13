@@ -10,8 +10,8 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Implement the substrate-independent task/branch resource-lifecycle model — persist-intent-before-allocation, self-describing resources for substrate-native discovery, a local reconciler/reaper, and branch persistence + abandonment handling — for every local resource provider (AgentFS-FSKit, ZFS/Btrfs, AgentFS-FUSE, devcontainers), and complete macOS FSKit resource management, so no branch resource leaks across agent/daemon/host crashes and abandoned branches are surfaced to the user.
-  :related_specs: [[file:Task-Resource-Management.md][Task-Resource-Management.md]], [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]], [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:AgentFS/AgentFS-Backing-Storage-Lifecycle.md][AgentFS-Backing-Storage-Lifecycle.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:Notification-Routing.md][Notification-Routing.md]], [[file:../Research/Cloud-VM-Public-Cloud-Mocks.md][Cloud-VM-Public-Cloud-Mocks.md]], [[file:../Research/Cloud-VM-Incus-Test-Harness.md][Cloud-VM-Incus-Test-Harness.md]]
+  :initiative_goals: Implement the substrate-independent task/branch resource-lifecycle model — persist-intent-before-allocation, self-describing resources for substrate-native discovery, a local reconciler/reaper, and branch persistence + abandonment handling — for every local resource provider (AgentHarborFS-FSKit, ZFS/Btrfs, AgentHarborFS-FUSE, devcontainers), and complete macOS FSKit resource management, so no branch resource leaks across agent/daemon/host crashes and abandoned branches are surfaced to the user.
+  :related_specs: [[file:Task-Resource-Management.md][Task-Resource-Management.md]], [[file:AgentHarborFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]], [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md][AgentHarborFS-Backing-Storage-Lifecycle.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:Notification-Routing.md][Notification-Routing.md]], [[file:../Research/Cloud-VM-Public-Cloud-Mocks.md][Cloud-VM-Public-Cloud-Mocks.md]], [[file:../Research/Cloud-VM-Incus-Test-Harness.md][Cloud-VM-Incus-Test-Harness.md]]
   :END:
 
   This campaign takes the model defined in [[file:Task-Resource-Management.md][Task-Resource-Management.md]]
@@ -121,7 +121,7 @@
     ~livefsd~ settings edit) and the AgentHarborFS extension; that induce→reset→
     remount path runs in CI's root test lane. On an unprivileged dev host (where
     the mount tooling in ~ah-cli~ cannot be reused without inverting the
-    ~agentfs → daemon~ dependency), the test instead drives the real
+    ~agentharborfs → daemon~ dependency), the test instead drives the real
     ~handle_reset_fskit~ entry point against the live host and asserts the
     response is consistent with the pure decision (never a false reset); it passes
     in both modes. The gating/detection invariants are additionally covered by the
@@ -138,7 +138,7 @@
       routing.
     - ~crates/ah-fs-snapshots-daemon/src/client.rs~ — ~DaemonClient::reset_fskitd~.
     - ~crates/ah-cli/src/system.rs~ — ~ah system reset-fskitd [--force]~ subcommand.
-    - ~crates/agentfs/src/modes/fskit.rs~ — teardown escalation to the daemon
+    - ~crates/agentharborfs/src/modes/fskit.rs~ — teardown escalation to the daemon
       reset (~escalate_teardown_to_daemon_reset~).
 
 ** M1: Local resource-intent ledger (R1/R2 write-ahead)
@@ -265,16 +265,16 @@
 *** Deliverables
     - [x] ~ResourceProvider~ trait: ~plan~, ~create~, ~inventory~, ~destroy~,
       ~creation_time~, ~health~, and optional ~recover~.
-    - [x] AgentFS-FSKit provider: inventory via ~hdiutil info -plist~ + the mount
+    - [x] AgentHarborFS-FSKit provider: inventory via ~hdiutil info -plist~ + the mount
       table + livefsd registry; identity via cache-dir path + the
-      ~agentfs-fskit-<id>~ prefix; ~recover~ = the M0 daemon reset.
+      ~agentharborfs-fskit-<id>~ prefix; ~recover~ = the M0 daemon reset.
     - [x] ZFS/Btrfs provider: inventory + naming-convention identity
       (~-ah_branch_<id>~ / ~ah_snapshot_<id>~). ZFS additionally requires its
       five ZFS-only ownership properties (~ah:owner~, ~ah:branch~,
       ~ah:lease-id~, ~ah:lease-expires~, ~ah:lifecycle~). The only valid ZFS
       lifecycle values are exactly ~ephemeral-workspace~ and
       ~retained-snapshot~; these properties are not Btrfs metadata.
-    - [x] AgentFS-FUSE and devcontainer providers implement the same contract.
+    - [x] AgentHarborFS-FUSE and devcontainer providers implement the same contract.
     - [x] Documented per-provider identity mechanism table matching the specs.
 
 *** Verification
@@ -327,18 +327,18 @@
 
       | Provider      | Owning branch (R3.1)                                      | ~ah-owner~ (R3.2)                     | Inventory source                                      |
       | ------------- | -------------------------------------------------------- | ------------------------------------- | ----------------------------------------------------- |
-      | AgentFS-FSKit | backing-path component ~agentfs-fskit-<branch>~          | backing image under the AH cache dir  | ~hdiutil info -plist~ (+ ~mount(8)~ + livefsd registry) |
+      | AgentHarborFS-FSKit | backing-path component ~agentharborfs-fskit-<branch>~          | backing image under the AH cache dir  | ~hdiutil info -plist~ (+ ~mount(8)~ + livefsd registry) |
       | ZFS           | name ~…-ah_branch_<branch>~ / ~@ah_snapshot_<branch>~    | five ZFS-only user properties: ~ah:owner~, ~ah:branch~, ~ah:lease-id~, ~ah:lease-expires~, ~ah:lifecycle~ | ~zfs list -H -p -o name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation~ |
       | Btrfs         | name ~…-ah_branch_<branch>~                              | AH-managed path/name boundary; no ZFS user properties | Btrfs subvolume inventory |
-      | AgentFS-FUSE  | mount-path component ~agentfs-fuse-<branch>~            | mount under the AH cache dir          | mount table (~mount(8)~ / ~/proc/mounts~)             |
+      | AgentHarborFS-FUSE  | mount-path component ~agentharborfs-fuse-<branch>~            | mount under the AH cache dir          | mount table (~mount(8)~ / ~/proc/mounts~)             |
       | devcontainer  | container label ~ah-branch=<branch>~                    | container label ~ah-owner=<deployment>~ | ~docker ps --filter label=ah-owner=<deployment>~    |
 
-    - *AgentFS-FSKit (~resource_provider/fskit.rs~).* ~inventory~ parses
+    - *AgentHarborFS-FSKit (~resource_provider/fskit.rs~).* ~inventory~ parses
       ~hdiutil info -plist~ (an XML property list, ~allow_dtd~) directly with
       ~roxmltree~ — a *pure, deterministic* parse that needs no ~plutil~ and no
       live FSKit — extracting each image's ~image-path~ and ~system-entities~
       ~dev-entry~ values, then filters to backing images under the AH cache dir
-      and maps the ~agentfs-fskit-<branch>~ path component to the owning branch
+      and maps the ~agentharborfs-fskit-<branch>~ path component to the owning branch
       id. This catches attachments that are *attached but not mounted* and thus
       invisible to ~mount(8)~ — the leak class R3 must reclaim from the substrate
       alone. ~destroy~ cleanly ~umount~s a mount (never forced — forcing creates
@@ -370,11 +370,11 @@
       "dataset does not exist" is idempotent success only when the closure
       checks allow the operation.
 
-    - *AgentFS-FUSE (~resource_provider/fuse.rs~) and devcontainer
+    - *AgentHarborFS-FUSE (~resource_provider/fuse.rs~) and devcontainer
       (~resource_provider/devcontainer.rs~).* Thinner but real (no
       ~unimplemented!()~). FUSE ~inventory~ parses the mount table (both the
       macOS ~mount(8)~ "~<dev> on <mp> (opts)~" shape and Linux ~/proc/mounts~),
-      filters to ~agentfs-fuse-<branch>~ mounts under the cache dir, and
+      filters to ~agentharborfs-fuse-<branch>~ mounts under the cache dir, and
       ~destroy~ unmounts idempotently. devcontainer ~inventory~ parses
       ~docker ps --filter label=ah-owner=<deployment>~ label columns and
       ~destroy~ runs ~docker rm --force~, idempotent on "No such container".
@@ -405,14 +405,14 @@
       ~order_children_before_parents~ / ~is_absent_error~ /
       ~validate_embeddable_branch_id~, and the identity-mechanism table.
     - ~crates/ah-fs-snapshots/src/resource_provider/fskit.rs~ — the
-      AgentFS-FSKit provider, the ~roxmltree~ ~hdiutil info -plist~ parse, the
-      cache-dir/~agentfs-fskit-<id>~ identity, ~recover~ → M0 daemon reset, and
+      AgentHarborFS-FSKit provider, the ~roxmltree~ ~hdiutil info -plist~ parse, the
+      cache-dir/~agentharborfs-fskit-<id>~ identity, ~recover~ → M0 daemon reset, and
       the FSKit verification test.
     - ~crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs~ — the
       ZFS provider, strict local-property/origin validation, inventory mapping,
       exact closure deletion, and its verification tests.
     - ~crates/ah-fs-snapshots/src/resource_provider/fuse.rs~ /
-      ~devcontainer.rs~ — the AgentFS-FUSE and devcontainer providers.
+      ~devcontainer.rs~ — the AgentHarborFS-FUSE and devcontainer providers.
     - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod resource_provider~.
     - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~roxmltree~ dependency.
     - ~crates/ah-cli/src/gc.rs~ — the separate operator-authorized ZFS GC
@@ -625,7 +625,7 @@
 *** Outstanding Tasks
     - The M3 engine and startup/periodic scheduler are complete for intents that
       actually exist. Production ZFS safety is not complete until M19 wires the
-      normal non-AgentFS branch/session allocation path to a matching pre-create
+      normal non-AgentHarborFS branch/session allocation path to a matching pre-create
       intent and a live owner heartbeat/lease renewal. Without that wiring, the
       raw ~FsSnapshotProvider~ can leave a property-stamped closure with no
       matching intent after a hard crash, and automatic reconciliation will
@@ -728,7 +728,7 @@
       pure ~durable_path_present~; overridden where the durable identity is not
       a path) and ~reestablish(target)~ (re-mount/re-attach, idempotent; default
       ~NoHandleNeeded~ for substrates whose durable data is directly usable,
-      e.g. an auto-mounted dataset). The AgentFS-FSKit provider overrides both:
+      e.g. an auto-mounted dataset). The AgentHarborFS-FSKit provider overrides both:
       ~durable_data_present~ checks the backing image path, and ~reestablish~
       re-runs the idempotent ~hdiutil attach -nomount~ against the durable
       backing image (the same attach ~create~ performs).
@@ -789,7 +789,7 @@
       / ~HandleState~ / ~ReestablishOutcome~ types, the pure
       ~durable_path_present~ helper, and ~local_resource_providers~.
     - ~crates/ah-fs-snapshots/src/resource_provider/fskit.rs~ — the
-      AgentFS-FSKit ~durable_data_present~ + ~reestablish~ overrides (idempotent
+      AgentHarborFS-FSKit ~durable_data_present~ + ~reestablish~ overrides (idempotent
       ~hdiutil attach~ re-attach of the durable backing image).
     - ~crates/ah-cli/src/daemon/runtime.rs~ — the privileged-daemon entry point
       (~run_unified_server~) wiring: opens the daemon DB and invokes
@@ -1085,8 +1085,8 @@
       exercises stale-target and missing-pointer fallbacks against a real tempdir.
     - *Backward compatibility.* Existing consumers keep working unchanged: the Rust
       FSKit provider's ~discover_existing_fskit_mount~ now consults the pointer
-      (after ~AGENTFS_FSKIT_MOUNT_POINT~) before the legacy fixed path;
-      ~crates/agentfs/tests/shared_fs_tests.rs~ resolves the pointer then the
+      (after ~AGENTHARBORFS_FSKIT_MOUNT_POINT~) before the legacy fixed path;
+      ~crates/agentharborfs/tests/shared_fs_tests.rs~ resolves the pointer then the
       legacy path; the shell ~FSKIT_MOUNT_POINT~ / ~FSKIT_BUMP_MOUNT_POINT~
       variables still exist and now resolve through the pointer.
     - *Shell side.* ~scripts/test-filesystems-config.sh~ mirrors the resolver
@@ -1103,9 +1103,9 @@
     - ~crates/ah-fs-snapshots/src/fskit_mount_paths.rs~ — the pure resolver +
       discovery + both M6 verification tests.
     - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod fskit_mount_paths~.
-    - ~crates/ah-fs-snapshots/src/agentfs.rs~ — ~discover_existing_fskit_mount~
+    - ~crates/ah-fs-snapshots/src/agentharborfs.rs~ — ~discover_existing_fskit_mount~
       consults the pointer before the legacy fixed path.
-    - ~crates/agentfs/tests/shared_fs_tests.rs~ — ~preexisting_fskit_mount_point~
+    - ~crates/agentharborfs/tests/shared_fs_tests.rs~ — ~preexisting_fskit_mount_point~
       resolves the pointer then the legacy path.
     - ~scripts/test-filesystems-config.sh~ — shell resolver + base/pointer/legacy
       variables; backward-compatible ~FSKIT_MOUNT_POINT~ / ~FSKIT_BUMP_MOUNT_POINT~.
@@ -1113,8 +1113,8 @@
       pointer write.
     - ~scripts/cleanup-test-filesystems.sh~ — pointer + base-dir cleanup.
     - ~scripts/tests/test-fskit-mount-resolver.sh~ — shell resolver self-test.
-    - ~specs/Public/AgentFS/FsKit-Resource-Management.md~ §3.2,
-      ~specs/Public/AgentFS/AgentFS-Backing-Storage-Lifecycle.md~ §4 —
+    - ~specs/Public/AgentHarborFS/FsKit-Resource-Management.md~ §3.2,
+      ~specs/Public/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md~ §4 —
       dynamic-path resolution documentation.
 
 ** M7: Crash-injection acceptance harness
@@ -2131,8 +2131,8 @@
     §R1–R3 for the branch entry point.
 
     *Historical scope clarification.* M13/M16 close this contract for logical
-    AgentFS branch allocation over the control transport. They do not wrap the
-    provider-agnostic non-AgentFS ~WorkspacePrepareArgs~ path. That production
+    AgentHarborFS branch allocation over the control transport. They do not wrap the
+    provider-agnostic non-AgentHarborFS ~WorkspacePrepareArgs~ path. That production
     ZFS/Btrfs gap is tracked by M19.
 
 *** Deliverables
@@ -2145,7 +2145,7 @@
       allocation through ~ResourceIntentStore::provision~ so intent-before-
       allocation is structurally guaranteed.
     - [x] R2 (record-association / confirm-before-terminal): on successful
-      allocation ~provision~ records the concrete resource handle (the AgentFS
+      allocation ~provision~ records the concrete resource handle (the AgentHarborFS
       branch id) via ~record_identity~; ~delete_branch~ transitions the intent
       to terminating (~terminate_branch_intent~) and only marks it
       ~mark_terminated(confirm_gone=true)~ after a control-transport list-back
@@ -2154,7 +2154,7 @@
       non-terminal so the reaper retries.
     - [x] R3 (self-describing resources) — CLOSED by M16. A logical branch is now
       owner-stamped at create (the owning-branch id rides in the branch name) and
-      surfaced by the control-transport ~AgentFsBranchProvider~ inventory as
+      surfaced by the control-transport ~AgentHarborFsBranchProvider~ inventory as
       ~DiscoveredResource{ owning_branch_id, resource_kind: "branch" }~, so a
       branch SUBSTRATE is matched to its committed intent through
       ~intent_matches_resource~'s owning-branch-id arm — NOT the generic
@@ -2174,21 +2174,21 @@
       (~ah-rest-server/src/handlers/branches.rs~ create/delete) now records the
       obligation SERVER-side against the same DB the reconciler consumes, via the
       helpers in ~ah-rest-server/src/branch_resource_intent.rs~. Both record under
-      the dedicated ~AgentfsBranch~ ledger bucket — the SOUNDNESS FIX for the
+      the dedicated ~AgentHarborFsBranch~ ledger bucket — the SOUNDNESS FIX for the
       previously-held false-discharge bug (recording under the FSKit/FUSE bucket
       left the intent permanently unmatched → never renewed → reaped past salvage
       → ~confirm_absent~ trivially true → falsely discharged while the branch
-      lived). The ~AgentfsBranch~ bucket is instead matched by the
-      control-transport ~AgentFsBranchProvider~ inventory, so the obligation is
+      lived). The ~AgentHarborFsBranch~ bucket is instead matched by the
+      control-transport ~AgentHarborFsBranchProvider~ inventory, so the obligation is
       renewed every scan and only discharged once the branch is actually gone —
       proven by ~e2e_branch_intent_not_false_discharged~ (drives the reconciler
       MANY salvage windows past creation with the branch still listed; the intent
       is never reaped, then discharged only after the branch is truly deleted) and
       ~e2e_server_side_branch_obligation_recorded_and_confirmed~ (the REST create
-      records under ~AgentfsBranch~, NOT FSKit/FUSE, and delete confirms gone via
+      records under ~AgentHarborFsBranch~, NOT FSKit/FUSE, and delete confirms gone via
       the ~get_branch~ list-back before terminal).
     - [x] CONVERGENT DESIGN GAP — CLOSED by M16 via fix option (a): the
-      ~AgentFsBranchProvider~ gives logical branches a first-class
+      ~AgentHarborFsBranchProvider~ gives logical branches a first-class
       control-protocol inventory (registered through
       ~local_resource_providers_with_branch_control~), which closes R3
       owner-stamping AND makes the server-side/in-process obligation recording
@@ -2224,7 +2224,7 @@
    :status: completed
    :depends_on: M13 M15 M16 M17
    :complexity: large
-   :note: macOS lane fully complete — all 5 rungs pass under the DEFAULT (parallel) `cargo test` invocation against real AgentFS (FSKit) branches driven by real tmux, proving host-path CoW invisibility, with mandatory mount/branch teardown (zero net leak, verified before/after). Delivered three production fixes so `ah branch` genuinely provides AgentFS isolation on macOS (workspace-provider macOS routing, FSKit xattr transport at the mount root, sandbox-in-branch stacking). A per-test-process MOUNT_LOCK serializes the two rungs that mutate the shared FSKit mount so the default parallel run is race-free. The Linux (AgentFS-FUSE) and Windows lanes share the SAME test body (detect-and-skip where no AgentFS is mounted) and run in CI — they need those OSes and cannot execute on this macOS workstation.
+   :note: macOS lane fully complete — all 5 rungs pass under the DEFAULT (parallel) `cargo test` invocation against real AgentHarborFS (FSKit) branches driven by real tmux, proving host-path CoW invisibility, with mandatory mount/branch teardown (zero net leak, verified before/after). Delivered three production fixes so `ah branch` genuinely provides AgentHarborFS isolation on macOS (workspace-provider macOS routing, FSKit xattr transport at the mount root, sandbox-in-branch stacking). A per-test-process MOUNT_LOCK serializes the two rungs that mutate the shared FSKit mount so the default parallel run is race-free. The Linux (AgentHarborFS-FUSE) and Windows lanes share the SAME test body (detect-and-skip where no AgentHarborFS is mounted) and run in CI — they need those OSes and cannot execute on this macOS workstation.
    :END:
 
 *** Goal
@@ -2236,40 +2236,40 @@
     branch and drive it over its control socket to produce filesystem side effects;
     prove those effects are visible through branch-state inspection yet INVISIBLE on
     the host filesystem and across sibling branches — the invisibility comes from
-    ~ah branch~'s AgentFS copy-on-write isolation observed ON THE HOST (a real
+    ~ah branch~'s AgentHarborFS copy-on-write isolation observed ON THE HOST (a real
     host-path check finds the branch-made file absent), NOT from any container /
     namespace; interleave in-branch tmux side effects with ~ah branch exec~ side
     effects; then clean up and verify the M13 obligation was in place before
     cleanup and fully discharged after. The SAME suite runs on macOS
-    (AgentFS-FSKit), Linux (AgentFS-FUSE), and Windows.
+    (AgentHarborFS-FSKit), Linux (AgentHarborFS-FUSE), and Windows.
 
 *** Deliverables
     - [x] Multi-branch fixture: create N branches from one workspace; assert each
       gets its own isolated view (own snapshot/mount, own intent row). Local lane:
       N git-worktree branches via ~ah branch create --json~ (distinct exec_path +
-      branch_id each); ledger lane: N ~AgentfsBranch~ intent rows, one per branch.
+      branch_id each); ledger lane: N ~AgentHarborFsBranch~ intent rows, one per branch.
     - [x] In-branch RPC program: launch REAL tmux inside branch A on the HOST, send
       commands over its control socket, and capture the resulting filesystem side
       effects. (tmux is simply a convenient RPC-capable driver — no container is
       involved.) DONE (host-native, macOS FSKit): the isolation rung starts a real
       tmux server on a private control socket with an interactive shell pane whose
-      cwd IS the AgentFS branch view (~<mount>/branches/<id>~), drives it with
+      cwd IS the AgentHarborFS branch view (~<mount>/branches/<id>~), drives it with
       ~tmux send-keys~ to write a marker file, and asserts the pane cwd is the
-      branch view. The write lands via the AgentFS FsCore.
+      branch view. The write lands via the AgentHarborFS FsCore.
     - [x] Visibility asymmetry (the core isolation claim): side effects made inside
       the branch are observable via branch-state inspection but ABSENT from the HOST
       FILESYSTEM and from sibling branch B — via a real host-path existence check,
-      proving ~ah branch~'s AgentFS CoW isolation on the host. DONE against the REAL
-      AgentFS provider (FSKit on macOS): the tmux marker + the ~ah branch create
+      proving ~ah branch~'s AgentHarborFS CoW isolation on the host. DONE against the REAL
+      AgentHarborFS provider (FSKit on macOS): the tmux marker + the ~ah branch create
       --exec~ marker are read back through the branch view (and the branch appears
       in ~ah agent branch list~), yet a host-path existence check finds them ABSENT
       from the source workspace AND from a sibling branch's view — genuine
       copy-on-write invisibility on the host, not workspace-view. Enabled by routing
-      ~ah branch create --fs-snapshots agentfs~ through the FSKit provider on macOS
+      ~ah branch create --fs-snapshots agentharborfs~ through the FSKit provider on macOS
       (previously refused) and by fixing the ~ah agent branch~ FSKit control
       transport (see notes).
     - [x] Interleaving: alternate a REAL tmux side effect (in branch A) with an
-      ~ah branch create --exec~-driven side effect (in a fresh AgentFS branch C);
+      ~ah branch create --exec~-driven side effect (in a fresh AgentHarborFS branch C);
       assert both are visible in THEIR branch views and stay out of the host and
       sibling views.
     - [x] Obligation-before-cleanup: assert (via M13's ledger) that every branch
@@ -2279,22 +2279,22 @@
       ~confirmed_gone~ (incl. a crashed-delete orphan reaped by owning-branch id
       via the shared reconciler), the substrate (control-transport inventory) is
       empty, and the M5/M6 candidate collector reports zero residue afterward. The
-      isolation/stacking rungs additionally tear down every REAL AgentFS branch
+      isolation/stacking rungs additionally tear down every REAL AgentHarborFS branch
       they allocate on success AND failure (a Drop-based ~BranchReaper~), and
-      assert no NEW AgentFS *mount* leaked versus a baseline snapshot — the mount
+      assert no NEW AgentHarborFS *mount* leaked versus a baseline snapshot — the mount
       leak being the failure mode that motivated this campaign.
 
 *** Verification
     - test_name: e2e_branch_side_effects_visible_in_branch_invisible_on_host
-      description: real tmux (driven over its control socket) inside an AgentFS branch, plus ah branch exec side effects, are observable via branch-state inspection but ABSENT from the host filesystem and from sibling branches — host-native (macOS/Linux/Windows), no container
+      description: real tmux (driven over its control socket) inside an AgentHarborFS branch, plus ah branch exec side effects, are observable via branch-state inspection but ABSENT from the host filesystem and from sibling branches — host-native (macOS/Linux/Windows), no container
       status: passing
       file: crates/ah-cli/tests/branch_m14_e2e.rs
-      notes: Ran + passed LIVE on the macOS FSKit workstation against the REAL AgentFS provider (mount /Users/zahary/.cache/agent-harbor/fskit_mount). Creates N=2 AgentFS branches (A,B) via `ah branch create --json --fs-snapshots agentfs --working-copy cow-overlay` (distinct exec_path/branch-id, both listed by `ah agent branch list`), drives REAL tmux over a private control socket in an interactive shell pane whose cwd IS branch A's view to write tmux_rpc_marker.txt, and interleaves an `ah branch create --exec` side effect in a fresh branch C (located by diffing the control-plane inventory). Asserts: both markers readable via their branch views; GENUINELY ABSENT from the source-workspace host path AND from the sibling views (real AgentFS CoW invisibility, host-path existence checks). Every branch is deleted (confirmed gone via list-back) and a Drop-based reaper asserts no NEW AgentFS mount leaked (mount count 2→2, branch count unchanged). Detect-and-skips (logged) where no AgentFS is mounted (Linux/FUSE + Windows CI lanes share this exact body but were NOT run here). Required two bounded production fixes: (1) crates/ah-cli/src/agent/workspace.rs — allow `--fs-snapshots agentfs` on macOS (the AgentFsProvider already resolves to the production FSKit backend; the CLI gate had refused it), and (2) crates/ah-cli/src/transport.rs — `ControlTransport::new` now detects an AgentHarborFS mount via statfs and routes to the FSKit xattr transport (on the mount root, not the read-only .agentfs/control which rejects setxattr), so `ah agent branch list/create/delete --mount` work against a real FSKit mount.
+      notes: Ran + passed LIVE on the macOS FSKit workstation against the REAL AgentHarborFS provider (mount /Users/zahary/.cache/agent-harbor/fskit_mount). Creates N=2 AgentHarborFS branches (A,B) via `ah branch create --json --fs-snapshots agentharborfs --working-copy cow-overlay` (distinct exec_path/branch-id, both listed by `ah agent branch list`), drives REAL tmux over a private control socket in an interactive shell pane whose cwd IS branch A's view to write tmux_rpc_marker.txt, and interleaves an `ah branch create --exec` side effect in a fresh branch C (located by diffing the control-plane inventory). Asserts: both markers readable via their branch views; GENUINELY ABSENT from the source-workspace host path AND from the sibling views (real AgentHarborFS CoW invisibility, host-path existence checks). Every branch is deleted (confirmed gone via list-back) and a Drop-based reaper asserts no NEW AgentHarborFS mount leaked (mount count 2→2, branch count unchanged). Detect-and-skips (logged) where no AgentHarborFS is mounted (Linux/FUSE + Windows CI lanes share this exact body but were NOT run here). Required two bounded production fixes: (1) crates/ah-cli/src/agent/workspace.rs — allow `--fs-snapshots agentharborfs` on macOS (the AgentHarborFsProvider already resolves to the production FSKit backend; the CLI gate had refused it), and (2) crates/ah-cli/src/transport.rs — `ControlTransport::new` now detects an AgentHarborFS mount via statfs and routes to the FSKit xattr transport (on the mount root, not the read-only .agentharborfs/control which rejects setxattr), so `ah agent branch list/create/delete --mount` work against a real FSKit mount.
     - test_name: e2e_branch_cleanup_discharges_obligation_no_residue
       description: After deleting all branches every M13 intent reaches confirmed_gone, the substrate shows no leftover snapshots/mounts/containers, and the leak-scan reports zero residue
       status: passing
       file: crates/ah-cli/tests/branch_m14_e2e.rs
-      notes: Ran + passed locally against a real SQLite ledger + the real AgentFsBranchProvider + Reconciler. 3 clean confirm-before-terminal deletes + 1 crashed-delete orphan reaped by owning-branch id (shared reaper, confirmed_gone via list-back); control-transport inventory empty; all AgentfsBranch intents terminated; `collect_cleanup_candidates` (M5/M6) reports zero residue.
+      notes: Ran + passed locally against a real SQLite ledger + the real AgentHarborFsBranchProvider + Reconciler. 3 clean confirm-before-terminal deletes + 1 crashed-delete orphan reaped by owning-branch id (shared reaper, confirmed_gone via list-back); control-transport inventory empty; all AgentHarborFsBranch intents terminated; `collect_cleanup_candidates` (M5/M6) reports zero residue.
     - test_name: e2e_branch_obligation_present_before_cleanup
       description: While a branch exists its cleanup intent is live and pre-terminal; the obligation is provably recorded before the branch's side effects are observable
       status: passing
@@ -2304,7 +2304,7 @@
       description: A branch composes with ah agent sandbox and ah <agent> — the agent runs inside the branch (writes isolated to the branch view; the sandbox reuses AH_BRANCH_ID with no explicit --branch), proving branch+sandbox+agent stacking (shared with M17)
       status: passing
       file: crates/ah-cli/tests/branch_m14_e2e.rs
-      notes: Ran + passed LIVE on the macOS FSKit workstation against a REAL AgentFS branch. Creates an AgentFS branch, then launches `ah agent sandbox` inside it with the branch env a real `ah branch create --exec` exports (AH_BRANCH_ID + AH_BRANCH_EXEC_PATH, NO explicit --branch). Asserts the sandbox reused the injected AH_BRANCH_ID, the agent GENUINELY ran INSIDE the branch view (its $PWD canonicalizes to the branch view), its write landed in the branch view, and the write is ABSENT on the host workspace. Required a bounded production fix in crates/ah-cli/src/sandbox.rs: when AH_BRANCH_EXEC_PATH names an existing branch view, the sandbox now runs the agent DIRECTLY in that view (chdir + disable nested snapshotting) instead of preparing a SECOND nested workspace — which previously errored ("Git worktree path 'branch-…' does not exist") because the provider tried to resolve the logical `branch-<uuid>` id as a fresh worktree path. This makes the branch↔sandbox resolution honest and does not create/tear down a branch the sandbox doesn't own. Detect-and-skips (logged) where no AgentFS is mounted.
+      notes: Ran + passed LIVE on the macOS FSKit workstation against a REAL AgentHarborFS branch. Creates an AgentHarborFS branch, then launches `ah agent sandbox` inside it with the branch env a real `ah branch create --exec` exports (AH_BRANCH_ID + AH_BRANCH_EXEC_PATH, NO explicit --branch). Asserts the sandbox reused the injected AH_BRANCH_ID, the agent GENUINELY ran INSIDE the branch view (its $PWD canonicalizes to the branch view), its write landed in the branch view, and the write is ABSENT on the host workspace. Required a bounded production fix in crates/ah-cli/src/sandbox.rs: when AH_BRANCH_EXEC_PATH names an existing branch view, the sandbox now runs the agent DIRECTLY in that view (chdir + disable nested snapshotting) instead of preparing a SECOND nested workspace — which previously errored ("Git worktree path 'branch-…' does not exist") because the provider tried to resolve the logical `branch-<uuid>` id as a fresh worktree path. This makes the branch↔sandbox resolution honest and does not create/tear down a branch the sandbox doesn't own. Detect-and-skips (logged) where no AgentHarborFS is mounted.
     - test_name: e2e_branch_pre_post_create_hooks_run_and_gate
       description: With a repo [branch] config, pre-create runs on the host before allocation (a failing pre-create aborts with NO resource/intent) and post-create runs inside the branch after allocation (effect visible only in the branch view); the repo-scope hook is consent-gated and sandbox-confined
       status: passing
@@ -2368,7 +2368,7 @@
       file: crates/ah-m15-substrate/tests/e2e_tart_incus.rs
       notes: Ran LIVE on macOS-via-Tart here (resolved substrate macos-tart-incus, full container cycle passed, zero residue). The Linux-native arm (LinuxIncusSubstrate) shares the identical IncusSubstrate trait body and skips-with-reason where Incus is absent; the Linux live pass is a Linux-CI run.
 
-** M16: AgentFsBranchProvider — convergent R3 owner-stamping + sound server-side obligation
+** M16: AgentHarborFsBranchProvider — convergent R3 owner-stamping + sound server-side obligation
    :PROPERTIES:
    :status: completed
    :depends_on: M2 M3 M13
@@ -2376,7 +2376,7 @@
    :END:
 
 *** Goal
-    Close the CONVERGENT design gap M13 surfaced: an AgentFS *logical* branch
+    Close the CONVERGENT design gap M13 surfaced: an AgentHarborFS *logical* branch
     (~<mount>/branches/<id>~, created over the control transport) has no
     control-protocol inventory, so the substrate reconciler cannot SEE, MATCH, or
     ~confirm_absent~ it. This is the SAME root cause behind (a) R3 owner-stamping
@@ -2387,8 +2387,8 @@
     branch still lives). One provider fixes both.
 
 *** Deliverables
-    - [x] ~AgentFsBranchProvider~ in
-      ~ah-fs-snapshots/src/resource_provider/agentfs_branch.rs~: lists logical
+    - [x] ~AgentHarborFsBranchProvider~ in
+      ~ah-fs-snapshots/src/resource_provider/agentharborfs_branch.rs~: lists logical
       branches via the control transport → ~DiscoveredResource{ owning_branch_id,
       resource_kind: "branch" }~, with ~destroy()~ → branch delete and a REAL
       ~confirm_absent~ (control-transport list-back). Registered via
@@ -2402,9 +2402,9 @@
       the daemon reconciler via ~spawn_local_reconciler~). No new crate edge.
     - [x] Owner-stamp on create: the branch carries its owning-branch id via the
       branch name (~ah-owner=<owner>;<user>~, parsed back by the inventory —
-      ~agentfs-proto BranchInfo~ has no dedicated label field yet) so
+      ~agentharborfs-proto BranchInfo~ has no dedicated label field yet) so
       ~intent_matches_resource~ matches a branch SUBSTRATE by owning-branch id.
-      A dedicated ~AgentfsBranch~ ledger + provider kind (distinct from the
+      A dedicated ~AgentHarborFsBranch~ ledger + provider kind (distinct from the
       FSKit/FUSE substrate buckets) carries the obligation. A new reconciler
       capability ~renews_owner_on_match()~ (defaulted OFF; ON only for the branch
       provider) refreshes the owning branch's ~last_seen~ for a matched branch
@@ -2412,7 +2412,7 @@
       root, so its presence in the inventory is the owner heartbeat.
     - [x] Landed the held server-side transport-parity diff (from ~stash@{0}~,
       re-implemented) in ~ah-rest-server/src/handlers/branches.rs~ +
-      ~branch_resource_intent.rs~, recording obligations under the ~AgentfsBranch~
+      ~branch_resource_intent.rs~, recording obligations under the ~AgentHarborFsBranch~
       bucket — NOT the FSKit/FUSE bucket — so a committed branch intent is matched
       + renewed and never false-discharged; delete confirms gone via the
       ~get_branch~ ⇒ NotFound list-back before terminal.
@@ -2438,7 +2438,7 @@
    :depends_on: M13 M16
    :complexity: large
    :external_prereqs: CLI.md Configuration.md
-   :note: The `[branch]` hook SECURITY items landed (persisted per-command consent keyed by command-text hash + scope; interactive TTY prompt with non-TTY fail-closed; macOS Seatbelt sandbox-confinement of an untrusted post-create; third-party-grant refusal; `ah config --explain-security`). The final M17 unification deliverable — COMPLETE REMOVAL of `ah agent workspace prepare` — is done: the clap subcommand is gone (invoking it is rejected), all three production callers spawn `ah branch create` (agent start, local_task_manager, review), and `ah branch create` reuses the extracted `WorkspacePrepareArgs::prepare` core internally. `ah agent workspace cleanup` is retained as the teardown counterpart. This does not imply R1 coverage for non-AgentFS providers: `run_local` provisions an intent only on the AgentFS branch, while ZFS/Btrfs/Git call `WorkspacePrepareArgs::prepare` directly; M19 owns that gap.
+   :note: The `[branch]` hook SECURITY items landed (persisted per-command consent keyed by command-text hash + scope; interactive TTY prompt with non-TTY fail-closed; macOS Seatbelt sandbox-confinement of an untrusted post-create; third-party-grant refusal; `ah config --explain-security`). The final M17 unification deliverable — COMPLETE REMOVAL of `ah agent workspace prepare` — is done: the clap subcommand is gone (invoking it is rejected), all three production callers spawn `ah branch create` (agent start, local_task_manager, review), and `ah branch create` reuses the extracted `WorkspacePrepareArgs::prepare` core internally. `ah agent workspace cleanup` is retained as the teardown counterpart. This does not imply R1 coverage for non-AgentHarborFS providers: `run_local` provisions an intent only on the AgentHarborFS branch, while ZFS/Btrfs/Git call `WorkspacePrepareArgs::prepare` directly; M19 owns that gap.
    :END:
 
 *** Goal
@@ -2447,7 +2447,7 @@
     prepare~. ~ah branch create~ becomes the script-first provisioning primitive
     (any provider) and runs the new ~[branch]~ lifecycle hooks; every former
     ~workspace prepare~ caller migrates. Durable R1 obligation recording in M17
-    applies to the AgentFS path only; provider-agnostic non-AgentFS coverage is
+    applies to the AgentHarborFS path only; provider-agnostic non-AgentHarborFS coverage is
     pending in M19.
 
 *** Deliverables
@@ -2496,7 +2496,7 @@
       prep; the daemon ~PrepareWorkspace~ RPC path in ah-core ~workspace_prep~;
       ~local_task_manager~; the ah-rest-server executor + mock provisioners) to
       ~ah branch create --json~. ~ah agent workspace cleanup~ retained as the
-      teardown counterpart; ~ah agent branch~ retained as the interactive AgentFS
+      teardown counterpart; ~ah agent branch~ retained as the interactive AgentHarborFS
       variant.
     - [x] Stacking preserved: ~ah branch create --exec~ exports AH_BRANCH_ID /
       AH_BRANCH_EXEC_PATH so a nested ~ah agent sandbox~ auto-detects the branch
@@ -2505,10 +2505,10 @@
 
 *** Verification
     - test_name: e2e_branch_create_matches_removed_prepare_contract
-      description: ah branch create --json emits exec_path/working_copy/provider/cleanup_token/task_branch (plus branch_id) byte-compatible with the removed workspace prepare, across at least git + agentfs providers
+      description: ah branch create --json emits exec_path/working_copy/provider/cleanup_token/task_branch (plus branch_id) byte-compatible with the removed workspace prepare, across at least git + agentharborfs providers
       status: passing
       file: crates/ah-cli/tests/branch_create_m17_tests.rs
-      note: git provider asserted strictly (exact contract key set); agentfs asserted best-effort (contract shape when the provider provisions on the host — agentfs is frequently unavailable on macOS/CI).
+      note: git provider asserted strictly (exact contract key set); agentharborfs asserted best-effort (contract shape when the provider provisions on the host — agentharborfs is frequently unavailable on macOS/CI).
     - test_name: e2e_branch_hooks_run_and_consent_gate
       description: [branch] pre-create runs on host pre-allocation (failure aborts with no intent), post-create runs inside the branch post-allocation; a repo-scope hook is consent-gated and sandbox-confined
       status: passing
@@ -2671,7 +2671,7 @@
 
 *** Goal
     Close I1/I2/I3 on every real production branch/session path that can allocate
-    these ZFS resources, including the provider-agnostic non-AgentFS path. A
+    these ZFS resources, including the provider-agnostic non-AgentHarborFS path. A
     matching M1 intent must exist before ZFS allocation, normal cleanup must
     discharge it only after confirmed absence, and healthy sessions must renew
     liveness for an unbounded lifetime while crashed sessions become reclaimable
@@ -2679,7 +2679,7 @@
 
 *** Deliverables
     - [x] Change ~BranchCreateArgs::run_local~ in
-      ~crates/ah-cli/src/rest_branch_cmd.rs~ so the non-AgentFS branch no longer
+      ~crates/ah-cli/src/rest_branch_cmd.rs~ so the non-AgentHarborFS branch no longer
       calls ~WorkspacePrepareArgs::prepare~ directly. Commit the branch root and
       ZFS ~ResourceIntent~ before any ~prepare_writable_workspace~ or
       ~branch_from_snapshot~ allocation, and pass the exact branch/token identity
@@ -2706,7 +2706,7 @@
 
 *** Verification
     - test_name: production_zfs_intent_precedes_substrate_allocation
-      description: Every production non-AgentFS ZFS path persists a matching durable intent before the first snapshot or clone command
+      description: Every production non-AgentHarborFS ZFS path persists a matching durable intent before the first snapshot or clone command
       status: passing
       file: crates/ah-cli/src/rest_branch_cmd.rs
     - test_name: production_zfs_cleanup_confirms_absence_before_terminal
@@ -2772,7 +2772,7 @@
     manual cleanup are not acceptance evidence.
 
 *** Deliverables
-    - [ ] In a root-capable live-ZFS lane, launch the production non-AgentFS
+    - [ ] In a root-capable live-ZFS lane, launch the production non-AgentHarborFS
       ~ah branch create~ path and deterministically SIGKILL the allocating
       process after the real snapshot/clone closure exists but before cleanup or
       successful handoff.
@@ -2809,5 +2809,5 @@
 
 * References
   - [[file:Task-Resource-Management.md][Task-Resource-Management.md]] — the abstract model this plan implements.
-  - [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]] — the FSKit provider details (M0, M2, M6).
+  - [[file:AgentHarborFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]] — the FSKit provider details (M0, M2, M6).
   - [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] — the cloud/HA instantiation sharing R1–R3.

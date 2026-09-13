@@ -53,7 +53,7 @@ local function session_id(session)
 end
 
 local function session_branch_id(session)
-  return get(session, "agentfsBranchId") or get(session, "agentfs_branch_id")
+  return get(session, "agentharborfsBranchId") or get(session, "agentharborfs_branch_id")
 end
 
 local function branch_id(branch)

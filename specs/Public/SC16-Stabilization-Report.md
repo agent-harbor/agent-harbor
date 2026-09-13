@@ -101,7 +101,7 @@ pre-existing infrastructure categories:
    `daemon_acp`, `daemon_reconnect`, `daemon_rest`, `daemon_footprint`,
    `daemon_upstream`, `acp_*`, `enrollment_*`, `agent_*_parity_test`,
    `standalone_binary_parity_test`, `m13c_tray_feed`,
-   `daemon_deployed_version_activation`, `sandbox_workspace_agentfs_macos`,
+   `daemon_deployed_version_activation`, `sandbox_workspace_agentharborfs_macos`,
    `integration_test_codex_*` suites all spawn the `ah` binary or other
    helpers and contend for sockets, PID files, ports, or the missing
    `target/debug/llm-api-proxy` binary. The `codex_in_place` /
@@ -227,7 +227,7 @@ SC17 shipped the skeleton (CA + shim baked into base images, recorder env-var in
 
 - HTTP UDS endpoint in the recorder accepting `/v1/session-moments` POSTs from the per-agent hooks. The hooks emit, but the recorder's ingestion side is a follow-up (`737edbf93` commit body documents this). Not blocking SC25 because the SC25 hook contract was the deliverable; the recorder-side glue is a separate piece of work scheduled outside the SC1–SC26 closeout window.
 - Full CA-fingerprint audit in `InVmLocalServices::probe_mitm_ca` (read `/usr/local/share/ah-mitm/ca.fingerprint`, hash `/etc/ssl/certs/ca-certificates.crt`, compare). Today the probe only confirms both files exist before activating the MITM path. Same deferral note as SC17's spec body.
-- Snapshot trigger `FileWritten → AgentFS snapshot`: `EventFusionBuffer` supports `SnapshotTriggerSource::Shim`, but wiring shim events into the recorder fusion pipeline is deferred per the SC21 commit body (`74b3ee7b5`).
+- Snapshot trigger `FileWritten → AgentHarborFS snapshot`: `EventFusionBuffer` supports `SnapshotTriggerSource::Shim`, but wiring shim events into the recorder fusion pipeline is deferred per the SC21 commit body (`74b3ee7b5`).
 
 ### Sandbox per-branch PathPolicy (SC22)
 

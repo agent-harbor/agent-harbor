@@ -28,7 +28,7 @@
 # SDKROOT UNSET, and reject any /nix/store answer as a belt-and-braces guard.
 #
 # This logic originated inline in
-# adapters/macos/xcode/AgentFSKitExtension/build.sh, which had it right while the
+# adapters/macos/xcode/AgentHarborFSKitExtension/build.sh, which had it right while the
 # `build-fskit-test-host*` just recipes called a bare `swift build` and failed.
 # Keep it in ONE place so the two cannot drift apart again.
 #

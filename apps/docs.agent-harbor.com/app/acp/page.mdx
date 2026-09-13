@@ -75,7 +75,7 @@ When a client sends `session/new`:
 
 1. Access point selects the downstream agent (by model prefix or default)
 2. Prepares a writable workspace using the filesystem snapshot system:
-   - Provider chosen automatically (ZFS, Btrfs, AgentFS, or Git)
+   - Provider chosen automatically (ZFS, Btrfs, AgentHarborFS, or Git)
    - Working copy mounted so agent sees original repo path (CoW overlay) when supported
    - Cleanup token recorded for teardown
 3. Session state stored: snapshot provider, working copy mode, exec path, cleanup token, sandbox policy

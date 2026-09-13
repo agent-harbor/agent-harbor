@@ -14,7 +14,7 @@ use ah_cli::{
     record_snapshot_cmd::{IncludeSnapshotMode, RecordExportArgs, export_record},
     rest_cli::RestTargetArgs,
 };
-use ah_rest_api_contract::{CreateAgentFsBranchRequest, CreateSnapshotRequest};
+use ah_rest_api_contract::{CreateAgentHarborFsBranchRequest, CreateSnapshotRequest};
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
     Server, ServerConfig, dependencies::DefaultServerDependencies, state::AppState,
@@ -197,7 +197,7 @@ async fn create_session_branch(
         })
         .await?;
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: snapshot.id,
             session_id: Some(session_id.to_string()),
             name: Some("m32-branch".to_string()),
@@ -226,16 +226,18 @@ async fn export_slim(base_url: &str, session_id: &str, out: PathBuf) -> anyhow::
     .await
 }
 
-// Windows: the slim round-trip reads the imported branch through the AgentFS
+// Windows: the slim round-trip reads the imported branch through the AgentHarborFS
 // import filesystem mount, which is FUSE/FSKit-based. The server returns 501
-// "AgentFS import filesystem mounts are implemented on Linux and macOS" because
+// "AgentHarborFS import filesystem mounts are implemented on Linux and macOS" because
 // the WinFSP port does not yet cover it. (`e2e_ahr_slim_size_budget` below only
 // exercises slim export and still runs on Windows.)
 #[cfg(not(target_os = "windows"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_ahr_slim_round_trip() -> anyhow::Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
-        ci_skip_tracker::skip!("AgentFS AHR import mount tests require loaded macFUSE on macOS");
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "AgentHarborFS AHR import mount tests require loaded macFUSE on macOS"
+        );
     }
 
     let mut log = TestLog::new("round-trip");
@@ -251,7 +253,7 @@ async fn e2e_ahr_slim_round_trip() -> anyhow::Result<()> {
     let ahr = temp.path().join("session.ahr");
     export_slim(&source_server.base_url, session_id, ahr.clone()).await?;
 
-    let imported = receiver_client.create_agentfs_ahr_import(fs::read(&ahr)?).await?;
+    let imported = receiver_client.create_agentharborfs_ahr_import(fs::read(&ahr)?).await?;
     let mount_path = PathBuf::from(&imported.mount_path);
     let imported_lib = fs::read(mount_path.join("src/lib.rs"))?;
     let expected_lib = fs::read(workspace.join("src/lib.rs"))?;
@@ -272,7 +274,7 @@ async fn e2e_ahr_slim_round_trip() -> anyhow::Result<()> {
         gitignore_err.raw_os_error().is_some(),
         "excluded .gitignore read should fail through the filesystem, got {gitignore_err:?}"
     );
-    let status = receiver_client.get_agentfs_branch_status(&imported.branch_id).await?;
+    let status = receiver_client.get_agentharborfs_branch_status(&imported.branch_id).await?;
     let evidence = status.import.expect("AHR import evidence");
     assert!(
         evidence.local_blob_hits > 0,
@@ -298,7 +300,7 @@ async fn e2e_ahr_slim_round_trip() -> anyhow::Result<()> {
         branch_id,
         mount_path.display()
     ));
-    receiver_client.delete_agentfs_import(&imported.import_id).await?;
+    receiver_client.delete_agentharborfs_import(&imported.import_id).await?;
     source_server.stop().await;
     receiver_server.stop().await;
     Ok(())

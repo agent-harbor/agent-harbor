@@ -268,9 +268,9 @@ pub async fn cleanup_session_snapshots(session_id: &str, workspace: &Path) -> Re
                 deleted += 1;
             }
             // Git snapshots are commits in a provider-owned shadow repository,
-            // while AgentFS snapshots are reclaimed with their branch. Neither
+            // while AgentHarborFS snapshots are reclaimed with their branch. Neither
             // provider exposes individual deletion through FsSnapshotProvider.
-            SnapshotProviderKind::AgentFs
+            SnapshotProviderKind::AgentHarborFs
             | SnapshotProviderKind::Git
             | SnapshotProviderKind::Auto
             | SnapshotProviderKind::Disable => {}
@@ -376,7 +376,9 @@ fn parse_snapshot_provider(value: &str) -> SnapshotProviderKind {
         "" | "auto" => SnapshotProviderKind::Auto,
         "zfs" => SnapshotProviderKind::Zfs,
         "btrfs" => SnapshotProviderKind::Btrfs,
-        "agentfs" | "agent_fs" | "agent-fs" => SnapshotProviderKind::AgentFs,
+        "agentharborfs" | "agent_harbor_fs" | "agent-harbor-fs" => {
+            SnapshotProviderKind::AgentHarborFs
+        }
         "git" => SnapshotProviderKind::Git,
         "disable" | "none" => SnapshotProviderKind::Disable,
         _ => SnapshotProviderKind::Auto,
@@ -852,7 +854,7 @@ mod tests {
     /// The test explicitly requests `snapshotProvider: "git"`, which
     /// `take_snapshot` honours via its short-circuit for `Git` (it skips
     /// capability detection and uses `GitProvider` directly) — so the test
-    /// works regardless of whether AgentFS is also available on the host.
+    /// works regardless of whether AgentHarborFS is also available on the host.
     #[tokio::test]
     async fn automatic_snapshot_diff_captures_new_untracked_file() {
         let session_id = format!(

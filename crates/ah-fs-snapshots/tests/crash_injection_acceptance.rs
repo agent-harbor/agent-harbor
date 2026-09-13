@@ -262,7 +262,7 @@ fn cfg() -> ReconcileConfig {
 /// creation time.
 fn res(identity: &str, branch: Option<&str>, ct: Option<SystemTime>) -> DiscoveredResource {
     DiscoveredResource {
-        kind: ResourceProviderKind::AgentfsFskit,
+        kind: ResourceProviderKind::AgentHarborFsFskit,
         resource_kind: "attachment".to_string(),
         identity: identity.to_string(),
         owning_branch_id: branch.map(str::to_string),
@@ -281,7 +281,7 @@ async fn seed_running_intent(store: &ResourceIntentStore, branch: &str, identity
     store.ensure_branch(branch).await.expect("ensure branch");
     let plan = ResourceIntentPlan {
         branch_id: branch.to_string(),
-        provider: LedgerProvider::AgentfsFskit,
+        provider: LedgerProvider::AgentHarborFsFskit,
         resource_kind: "attachment".to_string(),
         planned_name: format!("plan-{branch}"),
         idempotency_token: format!("fake:{branch}"),
@@ -336,7 +336,7 @@ async fn e2e_no_leak_on_agent_oom_kill_midbranch() {
     let oom = seed_running_intent(&store, "b-oom", "disk-b-oom").await;
     let live = seed_running_intent(&store, "b-live", "disk-b-live").await;
 
-    let substrate = Substrate::new(ResourceProviderKind::AgentfsFskit);
+    let substrate = Substrate::new(ResourceProviderKind::AgentHarborFsFskit);
     let now = SystemTime::now();
     let ct = Some(now - Duration::from_secs(600));
     substrate.insert(res("disk-b-oom", Some("b-oom"), ct));
@@ -400,7 +400,7 @@ async fn e2e_no_leak_on_crash_after_substrate_create() {
     let path = dir.path().join("m7_crash.sqlite");
     let url = format!("sqlite:{}", path.display());
 
-    let substrate = Substrate::new(ResourceProviderKind::AgentfsFskit);
+    let substrate = Substrate::new(ResourceProviderKind::AgentHarborFsFskit);
     // The substrate-assigned identity differs from the planned name, so the
     // ONLY way to re-associate it is the R3 owning-branch tag (adopt-by-tag).
     let real_identity = "disk-substrate-42";
@@ -415,7 +415,7 @@ async fn e2e_no_leak_on_crash_after_substrate_create() {
         let intent = store
             .commit_intent(&ResourceIntentPlan {
                 branch_id: "b-crash".to_string(),
-                provider: LedgerProvider::AgentfsFskit,
+                provider: LedgerProvider::AgentHarborFsFskit,
                 resource_kind: "attachment".to_string(),
                 planned_name: "plan-b-crash".to_string(),
                 idempotency_token: "fake:b-crash".to_string(),
@@ -490,7 +490,7 @@ async fn e2e_reboot_reestablishes_durable_branch_and_reaps_missing_data() {
     let durable = seed_running_intent(&store, "b-durable", "disk-b-durable").await;
     let lost = seed_running_intent(&store, "b-lost", "disk-b-lost").await;
 
-    let substrate = Substrate::new(ResourceProviderKind::AgentfsFskit);
+    let substrate = Substrate::new(ResourceProviderKind::AgentHarborFsFskit);
     // Before the reboot both handles are up and both have durable data.
     substrate.insert(res("disk-b-durable", Some("b-durable"), None));
     substrate.insert(res("disk-b-lost", Some("b-lost"), None));
@@ -551,7 +551,7 @@ async fn e2e_reboot_reestablishes_durable_branch_and_reaps_missing_data() {
 /// *live* branch's resource, not in the teardown set, must survive untouched.
 #[tokio::test]
 async fn e2e_force_teardown_destroys_children_before_parents_no_leak() {
-    let substrate = Substrate::new(ResourceProviderKind::AgentfsFskit);
+    let substrate = Substrate::new(ResourceProviderKind::AgentHarborFsFskit);
     // The abandoned branch's closure: mount (child, rank 0) → attachment
     // (rank 1) → backing image (parent, rank 2). Plus a live branch's resource.
     let mount = DiscoveredResource {
@@ -624,7 +624,7 @@ async fn e2e_db_restore_quarantine_no_autodelete() {
     // One intent SURVIVED the restore (its resource must be adopted, not touched).
     let survived = seed_running_intent(&store, "b-survived", "disk-b-survived").await;
 
-    let substrate = Substrate::new(ResourceProviderKind::AgentfsFskit);
+    let substrate = Substrate::new(ResourceProviderKind::AgentHarborFsFskit);
     let now = SystemTime::now();
     substrate.insert(res(
         "disk-b-survived",
@@ -680,7 +680,7 @@ async fn e2e_db_restore_quarantine_no_autodelete() {
     // yet NOT deleted: it awaits operator approval.
     let qstore = QuarantineStore::new(db.pool());
     let rec = qstore
-        .get("agentfs-fskit", "disk-restored-new")
+        .get("agentharborfs-fskit", "disk-restored-new")
         .await
         .expect("quarantine get")
         .expect("orphan is durably quarantined");

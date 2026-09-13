@@ -118,7 +118,7 @@ async fn scenario_emacs_checkpoint() -> Result<()> {
     assert_eq!(
         state["response"]["branchId"].as_str(),
         Some(setup.branch_id.as_str()),
-        "checkpoint response should record the AgentFS branch id: {state}"
+        "checkpoint response should record the AgentHarborFS branch id: {state}"
     );
     assert_eq!(
         state["after"]["state"]["snapshot"]["id"].as_str(),
@@ -128,7 +128,7 @@ async fn scenario_emacs_checkpoint() -> Result<()> {
 
     let session = get_json(&harness, &format!("/api/v1/sessions/{}", setup.session_id)).await?;
     assert_eq!(
-        session["agentfsBranchId"].as_str(),
+        session["agentharborfsBranchId"].as_str(),
         Some(setup.branch_id.as_str()),
         "daemon session metadata should record checkpoint branch id: {session}"
     );

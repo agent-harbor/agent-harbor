@@ -150,7 +150,7 @@ describe('ApiClient', () => {
                 commit: null,
               },
               runtime: { type: 'devcontainer' },
-              agentfs_branch_id: 'branch-1',
+              agentharborfs_branch_id: 'branch-1',
               base_snapshot: { kind: 'snapshot', id: 'base', contentId: 'ah1s:b3:base:1' },
               head_snapshot: { kind: 'snapshot', id: 'head', contentId: 'ah1s:b3:head:1' },
               links: {
@@ -182,7 +182,7 @@ describe('ApiClient', () => {
     expect(session?.projectId).toBe('project-1');
     expect(session?.agent.type).toBe('codex');
     expect(session?.agent.version).toBe('5');
-    expect(session?.agentfsBranchId).toBe('branch-1');
+    expect(session?.agentharborfsBranchId).toBe('branch-1');
     expect(session?.baseSnapshot?.id).toBe('base');
     expect(session?.headSnapshot?.id).toBe('head');
   });
@@ -479,12 +479,12 @@ describe('ApiClient', () => {
       endDate: '2026-07-31',
       format: 'csv',
     });
-    await client.readAgentFsBlob('blake3', 'hash-cross', 'share-token');
-    await client.downloadAgentFsBranchAhr('branch-cross', { includeSnapshot: 'full' });
-    await client.downloadAgentFsSnapshotAhr('snapshot-cross', { includeSnapshot: 'slim' });
+    await client.readAgentHarborFsBlob('blake3', 'hash-cross', 'share-token');
+    await client.downloadAgentHarborFsBranchAhr('branch-cross', { includeSnapshot: 'full' });
+    await client.downloadAgentHarborFsSnapshotAhr('snapshot-cross', { includeSnapshot: 'slim' });
     await client.stashSessionBuffer('session-cross-org', 41, 'src/main.rs', 'dirty');
     await client.readStashedSessionBuffer('session-cross-org', 41, 'read-only', 'bytes=0-3');
-    await client.readAgentFsBranchFile('branch-cross', 'src/main.rs', 'bytes=0-3');
+    await client.readAgentHarborFsBranchFile('branch-cross', 'src/main.rs', 'bytes=0-3');
     await client.readSessionFile('session-cross-org', 'src/main.rs', {
       range: 'bytes=0-3',
       snapshotId: 'snapshot-cross',

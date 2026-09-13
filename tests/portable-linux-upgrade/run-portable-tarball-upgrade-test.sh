@@ -64,12 +64,12 @@ collect_portable_binaries() {
     printf 'building portable Nix outputs once for both tarball versions\n'
     ah_portable=$(nix build "$REPO_ROOT#ah-portable" --print-out-paths --no-link)
     daemon_portable=$(nix build "$REPO_ROOT#ah-fs-snapshots-daemon-portable" --print-out-paths --no-link)
-    agentfs_portable=$(nix build "$REPO_ROOT#agentfs-fuse-portable" --print-out-paths --no-link)
+    agentharborfs_portable=$(nix build "$REPO_ROOT#agentharborfs-fuse-portable" --print-out-paths --no-link)
     llm_api_proxy_portable=$(nix build "$REPO_ROOT#llm-api-proxy-portable" --print-out-paths --no-link)
 
     cp "$ah_portable/bin/ah" "$template_dir/bin/"
     cp "$daemon_portable/bin/ah-fs-snapshots-daemon" "$template_dir/bin/"
-    cp "$agentfs_portable/bin/agentfs-fuse" "$template_dir/bin/"
+    cp "$agentharborfs_portable/bin/agentharborfs-fuse" "$template_dir/bin/"
     cp "$llm_api_proxy_portable/bin/llm-api-proxy" "$template_dir/bin/"
     if [ -d "$REPO_ROOT/ah-lib" ]; then
       cp -R "$REPO_ROOT/ah-lib" "$template_dir/share/agent-harbor/"

@@ -13,7 +13,7 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(name = "ah-macos-launcher", about = "macOS sandbox launcher")]
 struct Args {
-    /// Path to use as the new root (already bound to AgentFS mount)
+    /// Path to use as the new root (already bound to AgentHarborFS mount)
     #[arg(long)]
     root: Option<String>,
 

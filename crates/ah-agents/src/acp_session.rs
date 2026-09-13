@@ -262,7 +262,7 @@ process.stdout.write(JSON.stringify({
 //
 // SSH-Remote-Sessions M12 — fs-write/fs-read routing: the ACP `fs/*` handlers
 // run **in the ACP client process** (`ah agent start` → this crate), which does
-// NOT carry the AgentFS interpose `LD_PRELOAD` shim — the shim is forwarded only
+// NOT carry the AgentHarborFS interpose `LD_PRELOAD` shim — the shim is forwarded only
 // to the third-party *agent* subprocess (via `--agent-flags`), never to this
 // writer. So a bare `std::fs::write`/`read` here always lands on the LOCAL disk,
 // even in a remote session. We therefore route file ops to the REMOTE

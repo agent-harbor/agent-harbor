@@ -160,7 +160,7 @@ mod macos {
         }
 
         /// Allow AF_UNIX connect to an exact socket path without enabling broad networking.
-        /// This is required for AgentFS interpose to reach its daemon socket while keeping
+        /// This is required for AgentHarborFS interpose to reach its daemon socket while keeping
         /// the rest of the sandbox network-isolated.
         pub fn allow_unix_socket(mut self, path: impl Into<String>) -> Self {
             self.allow_unix_sockets.push(path.into());

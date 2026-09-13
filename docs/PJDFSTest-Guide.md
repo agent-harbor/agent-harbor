@@ -1,6 +1,6 @@
 # PJDFSTest Guide
 
-This guide covers the essential workflows for running POSIX filesystem tests against AgentFS FUSE. The mount helper now passes `--allow-other` by default so every pjdfstest process (which runs as many different UIDs) can reach the filesystem; export `AGENTFS_FUSE_ALLOW_OTHER=0` before invoking a `just` target if you need to revert to the legacy single-user behavior.
+This guide covers the essential workflows for running POSIX filesystem tests against AgentHarborFS FUSE. The mount helper now passes `--allow-other` by default so every pjdfstest process (which runs as many different UIDs) can reach the filesystem; export `AGENTHARBORFS_FUSE_ALLOW_OTHER=0` before invoking a `just` target if you need to revert to the legacy single-user behavior.
 
 ## Quick Start
 
@@ -14,26 +14,26 @@ This automatically:
 
 - Sets up pjdfstest (if needed)
 - Builds FUSE binaries
-- Mounts AgentFS
+- Mounts AgentHarborFS
 - Runs all 18 test categories
 - Unmounts and cleans up
 
 ### Smart Auto-Mounting
 
-Individual test commands automatically mount AgentFS if the mount point isn't already mounted:
+Individual test commands automatically mount AgentHarborFS if the mount point isn't already mounted:
 
 ```bash
-# Auto-mounts if /tmp/agentfs is not mounted
+# Auto-mounts if /tmp/agentharborfs is not mounted
 just pjdfs-file unlink/00.t
 
-# Uses existing mount if /tmp/agentfs is already mounted
+# Uses existing mount if /tmp/agentharborfs is already mounted
 just pjdfs-file chmod/01.t
 
 # Pre-mount once for multiple tests (avoids mounting overhead)
-just mount-fuse /tmp/agentfs
+just mount-fuse /tmp/agentharborfs
 just pjdfs-file unlink/00.t  # Uses existing mount
 just pjdfs-cat chmod        # Uses existing mount
-just umount-fuse /tmp/agentfs
+just umount-fuse /tmp/agentharborfs
 ```
 
 ### Run Individual Failing Tests
@@ -68,9 +68,9 @@ just pjdfs-cat symlink
 
 ### Privileged Subset (chmod/12.t)
 
-Linux automatically applies `nosuid`/`nodev` to any FUSE mount created by an unprivileged user, so `chmod/12.t` will always fail with `EPERM` before AgentFS can clear SUID bits. The full harness documents this in two phases:
+Linux automatically applies `nosuid`/`nodev` to any FUSE mount created by an unprivileged user, so `chmod/12.t` will always fail with `EPERM` before AgentHarborFS can clear SUID bits. The full harness documents this in two phases:
 
-1. The main run mounts AgentFS normally and skips the SUID-sensitive tests.
+1. The main run mounts AgentHarborFS normally and skips the SUID-sensitive tests.
 2. `scripts/test-pjdfstest-full.sh` then **remounts via `sudo`** (passwordless sudo required) and runs only the files listed in `PJDFSTEST_SUDO_TESTS` (defaults to `chmod/12.t`). The kernel still rejects those operations, but the privileged log captures the expected behavior.
 
 If you need to trace the privileged pass, open `logs/pjdfstest-full-<ts>/fuse-host-priv.log` or rerun just the SUID files with:
@@ -110,7 +110,7 @@ The suite includes 18 test categories:
 2. **Identify failing tests** from the TAP output (look for "not ok" lines)
 3. **Run individual failing tests**: `just pjdfs-file <category>/<test>.t`
 4. **Run failing categories**: `just pjdfs-cat <category>` (if multiple tests in a category fail)
-5. **Fix issues** in AgentFS code
+5. **Fix issues** in AgentHarborFS code
 6. **Re-run failing tests** to verify fixes
 7. **Re-run full suite** to ensure no regressions
 
@@ -150,14 +150,14 @@ With the Branch Directory Architecture, each branch is exposed as a separate dir
 
 ### Running Tests on a Branch Directory
 
-#### 1. Mount AgentFS and Create a Branch
+#### 1. Mount AgentHarborFS and Create a Branch
 
 ```bash
-# Mount AgentFS
-just mount-fuse /tmp/agentfs
+# Mount AgentHarborFS
+just mount-fuse /tmp/agentharborfs
 
 # Create a branch using the control interface
-# This requires the ah-cli tool or agentfs-client
+# This requires the ah-cli tool or agentharborfs-client
 ah agent fs snapshot create --name test-snapshot
 ah agent fs branch create --from test-snapshot --name test-branch
 
@@ -170,13 +170,13 @@ Once you have a branch, you can run pjdfstest on its directory:
 
 ```bash
 # Run the full suite on a branch directory
-just run-pjdfstest /tmp/agentfs/branches/0000000000000001
+just run-pjdfstest /tmp/agentharborfs/branches/0000000000000001
 
 # Run a specific test category on a branch
-just run-pjdfstest /tmp/agentfs/branches/0000000000000001 chmod/
+just run-pjdfstest /tmp/agentharborfs/branches/0000000000000001 chmod/
 
 # Run a specific test file on a branch
-just run-pjdfstest /tmp/agentfs/branches/0000000000000001 chmod/00.t
+just run-pjdfstest /tmp/agentharborfs/branches/0000000000000001 chmod/00.t
 ```
 
 #### 3. Testing Branch Isolation
@@ -189,10 +189,10 @@ ah agent fs branch create --from test-snapshot --name branch-a
 ah agent fs branch create --from test-snapshot --name branch-b
 
 # Run tests on branch-a in one terminal
-just run-pjdfstest /tmp/agentfs/branches/0000000000000001 &
+just run-pjdfstest /tmp/agentharborfs/branches/0000000000000001 &
 
 # Run tests on branch-b in another terminal
-just run-pjdfstest /tmp/agentfs/branches/0000000000000002 &
+just run-pjdfstest /tmp/agentharborfs/branches/0000000000000002 &
 
 # Wait for both to complete
 wait
@@ -219,12 +219,12 @@ ah agent fs branch create --from snap1 --name branch-x
 ah agent fs branch create --from snap1 --name branch-y
 
 # Create the same file in both branches
-touch /tmp/agentfs/branches/0000000000000001/test.txt
-touch /tmp/agentfs/branches/0000000000000002/test.txt
+touch /tmp/agentharborfs/branches/0000000000000001/test.txt
+touch /tmp/agentharborfs/branches/0000000000000002/test.txt
 
 # Check inode numbers - they should be different
-stat -c "%i" /tmp/agentfs/branches/0000000000000001/test.txt
-stat -c "%i" /tmp/agentfs/branches/0000000000000002/test.txt
+stat -c "%i" /tmp/agentharborfs/branches/0000000000000001/test.txt
+stat -c "%i" /tmp/agentharborfs/branches/0000000000000002/test.txt
 
 # Different inodes confirm proper kernel cache isolation
 ```

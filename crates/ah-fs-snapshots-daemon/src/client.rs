@@ -11,11 +11,11 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use crate::types::{
-    AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
-    AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
-    AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
-    DecisionTokenRegistration, ElevatedResult, MacosLaunchRequest, MacosLaunchResult,
-    RunElevatedRequest,
+    AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsFuseState,
+    AgentHarborFsFuseStatusData, AgentHarborFsHostFsBackstore, AgentHarborFsInterposeMountHints,
+    AgentHarborFsInterposeMountRequest, AgentHarborFsInterposeStatusData,
+    AgentHarborFsMaterializationMode, AgentHarborFsRamDiskBackstore, DecisionTokenRegistration,
+    ElevatedResult, MacosLaunchRequest, MacosLaunchResult, RunElevatedRequest,
 };
 use tracing::warn;
 
@@ -40,14 +40,14 @@ pub fn get_default_socket_path() -> String {
     ah_domain_types::get_default_socket_path().to_string_lossy().to_string()
 }
 
-/// Get the platform-specific default mount point for AgentFS FUSE.
+/// Get the platform-specific default mount point for AgentHarborFS FUSE.
 ///
 /// This is a convenience function that delegates to `DaemonPaths::default().mount_point()`.
 ///
 /// In production mode, returns a well-known system path shared across all workspaces.
 /// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
 ///
-/// The path can be overridden via the `AGENTFS_FUSE_MOUNT_POINT` environment variable.
+/// The path can be overridden via the `AGENTHARBORFS_FUSE_MOUNT_POINT` environment variable.
 pub fn get_default_mount_point() -> String {
     ah_domain_types::get_default_mount_point().to_string_lossy().to_string()
 }
@@ -62,7 +62,7 @@ pub fn get_default_mount_point() -> String {
 /// In production mode, returns a well-known system path shared across all workspaces.
 /// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
 ///
-/// The path can be overridden via the `AGENTFS_FUSE_RUNTIME_DIR` environment variable.
+/// The path can be overridden via the `AGENTHARBORFS_FUSE_RUNTIME_DIR` environment variable.
 pub fn get_default_fuse_runtime_dir() -> String {
     ah_domain_types::get_default_fuse_runtime_dir().to_string_lossy().to_string()
 }
@@ -596,7 +596,7 @@ impl DaemonClient {
     /// - `Ok(Some((excl, referenced)))` on success — the unique-to-subvol
     ///   and total-content byte counts.
     /// - `Ok(None)` when qgroups aren't enabled on the parent filesystem.
-    ///   `AgentFsProvider::snapshot_usage` translates this to the
+    ///   `AgentHarborFsProvider::snapshot_usage` translates this to the
     ///   "captures_content=true, used=None, referenced=None, notes=..."
     ///   graceful-degrade shape.
     /// - `Err(_)` for other failures (btrfs not on PATH, parser shape
@@ -690,71 +690,71 @@ impl DaemonClient {
         }
     }
 
-    pub fn mount_agentfs_fuse(
+    pub fn mount_agentharborfs_fuse(
         &self,
-        request: AgentfsFuseMountRequest,
-    ) -> Result<AgentfsFuseStatusData, DaemonError> {
-        match self.send_request(Request::mount_agentfs_fuse(request))? {
-            Response::AgentfsFuseStatus(status) => Ok(status),
+        request: AgentHarborFsFuseMountRequest,
+    ) -> Result<AgentHarborFsFuseStatusData, DaemonError> {
+        match self.send_request(Request::mount_agentharborfs_fuse(request))? {
+            Response::AgentHarborFsFuseStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS FUSE mount".to_string(),
+                "Unexpected response to AgentHarborFS FUSE mount".to_string(),
             )),
         }
     }
 
-    pub fn unmount_agentfs_fuse(&self) -> Result<(), DaemonError> {
-        match self.send_request(Request::unmount_agentfs_fuse())? {
+    pub fn unmount_agentharborfs_fuse(&self) -> Result<(), DaemonError> {
+        match self.send_request(Request::unmount_agentharborfs_fuse())? {
             Response::Success(_) => Ok(()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS FUSE unmount".to_string(),
+                "Unexpected response to AgentHarborFS FUSE unmount".to_string(),
             )),
         }
     }
 
-    pub fn status_agentfs_fuse(&self) -> Result<AgentfsFuseStatusData, DaemonError> {
-        match self.send_request(Request::status_agentfs_fuse())? {
-            Response::AgentfsFuseStatus(status) => Ok(status),
+    pub fn status_agentharborfs_fuse(&self) -> Result<AgentHarborFsFuseStatusData, DaemonError> {
+        match self.send_request(Request::status_agentharborfs_fuse())? {
+            Response::AgentHarborFsFuseStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS FUSE status".to_string(),
+                "Unexpected response to AgentHarborFS FUSE status".to_string(),
             )),
         }
     }
 
-    pub fn mount_agentfs_interpose(
+    pub fn mount_agentharborfs_interpose(
         &self,
-        request: AgentfsInterposeMountRequest,
-    ) -> Result<AgentfsInterposeStatusData, DaemonError> {
-        self.mount_agentfs_interpose_internal(request, None)
+        request: AgentHarborFsInterposeMountRequest,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
+        self.mount_agentharborfs_interpose_internal(request, None)
     }
 
-    pub fn mount_agentfs_interpose_with_hints(
+    pub fn mount_agentharborfs_interpose_with_hints(
         &self,
-        request: AgentfsInterposeMountRequest,
-        hints: AgentfsInterposeMountHints,
-    ) -> Result<AgentfsInterposeStatusData, DaemonError> {
-        self.mount_agentfs_interpose_internal(request, Some(hints))
+        request: AgentHarborFsInterposeMountRequest,
+        hints: AgentHarborFsInterposeMountHints,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
+        self.mount_agentharborfs_interpose_internal(request, Some(hints))
     }
 
-    fn mount_agentfs_interpose_internal(
+    fn mount_agentharborfs_interpose_internal(
         &self,
-        request: AgentfsInterposeMountRequest,
-        hints: Option<AgentfsInterposeMountHints>,
-    ) -> Result<AgentfsInterposeStatusData, DaemonError> {
+        request: AgentHarborFsInterposeMountRequest,
+        hints: Option<AgentHarborFsInterposeMountHints>,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
         if let Some(hints) = hints {
-            match self.send_request(Request::mount_agentfs_interpose_with_hints(
+            match self.send_request(Request::mount_agentharborfs_interpose_with_hints(
                 request.clone(),
                 hints,
             )) {
-                Ok(Response::AgentfsInterposeStatus(status)) => return Ok(status),
+                Ok(Response::AgentHarborFsInterposeStatus(status)) => return Ok(status),
                 Ok(Response::Error(msg)) => {
                     return Err(DaemonError::DaemonError(
                         String::from_utf8_lossy(&msg).to_string(),
@@ -762,7 +762,7 @@ impl DaemonClient {
                 }
                 Ok(_) => {
                     return Err(DaemonError::ProtocolError(
-                        "Unexpected response to AgentFS interpose mount".to_string(),
+                        "Unexpected response to AgentHarborFS interpose mount".to_string(),
                     ));
                 }
                 Err(err @ DaemonError::ProtocolError(_))
@@ -778,70 +778,72 @@ impl DaemonClient {
             }
         }
 
-        match self.send_request(Request::mount_agentfs_interpose(request))? {
-            Response::AgentfsInterposeStatus(status) => Ok(status),
+        match self.send_request(Request::mount_agentharborfs_interpose(request))? {
+            Response::AgentHarborFsInterposeStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS interpose mount".to_string(),
+                "Unexpected response to AgentHarborFS interpose mount".to_string(),
             )),
         }
     }
 
-    pub fn unmount_agentfs_interpose(&self) -> Result<(), DaemonError> {
-        match self.send_request(Request::unmount_agentfs_interpose())? {
+    pub fn unmount_agentharborfs_interpose(&self) -> Result<(), DaemonError> {
+        match self.send_request(Request::unmount_agentharborfs_interpose())? {
             Response::Success(_) => Ok(()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS interpose unmount".to_string(),
+                "Unexpected response to AgentHarborFS interpose unmount".to_string(),
             )),
         }
     }
 
-    pub fn status_agentfs_interpose(&self) -> Result<AgentfsInterposeStatusData, DaemonError> {
-        match self.send_request(Request::status_agentfs_interpose())? {
-            Response::AgentfsInterposeStatus(status) => Ok(status),
+    pub fn status_agentharborfs_interpose(
+        &self,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
+        match self.send_request(Request::status_agentharborfs_interpose())? {
+            Response::AgentHarborFsInterposeStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS interpose status".to_string(),
+                "Unexpected response to AgentHarborFS interpose status".to_string(),
             )),
         }
     }
 
     /// macOS-only: request the daemon to launch a sandboxed process on our behalf.
-    pub fn launch_agentfs_sandbox(
+    pub fn launch_agentharborfs_sandbox(
         &self,
         request: MacosLaunchRequest,
     ) -> Result<MacosLaunchResult, DaemonError> {
-        match self.send_request(Request::LaunchAgentfsSandbox(request))? {
-            Response::AgentfsLaunchResult(result) => Ok(result),
+        match self.send_request(Request::LaunchAgentHarborFsSandbox(request))? {
+            Response::AgentHarborFsLaunchResult(result) => Ok(result),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS macOS launch".to_string(),
+                "Unexpected response to AgentHarborFS macOS launch".to_string(),
             )),
         }
     }
 
     /// macOS-only: request the daemon to launch a sandboxed process on our behalf, passing FDs.
-    pub fn launch_agentfs_sandbox_with_fds(
+    pub fn launch_agentharborfs_sandbox_with_fds(
         &self,
         request: MacosLaunchRequest,
         fds: &[std::os::unix::io::RawFd],
     ) -> Result<MacosLaunchResult, DaemonError> {
-        match self.send_request_with_fds(Request::LaunchAgentfsSandbox(request), fds)? {
-            Response::AgentfsLaunchResult(result) => Ok(result),
+        match self.send_request_with_fds(Request::LaunchAgentHarborFsSandbox(request), fds)? {
+            Response::AgentHarborFsLaunchResult(result) => Ok(result),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS macOS launch".to_string(),
+                "Unexpected response to AgentHarborFS macOS launch".to_string(),
             )),
         }
     }
@@ -907,19 +909,19 @@ impl DaemonClient {
         }
     }
 
-    /// Request the privileged daemon recover a WEDGED AgentFS FSKit stack:
-    /// `killall AgentFSKitExtension`, force-unmount live `AgentHarborFS` mounts
+    /// Request the privileged daemon recover a WEDGED AgentHarborFS FSKit stack:
+    /// `killall AgentHarborFSKitExtension`, force-unmount live `AgentHarborFS` mounts
     /// and detach devices, then reset `fskitd`. macOS-only. This is the escalation
     /// for the deadlock case `reset_fskitd` refuses (a live — actually wedged —
     /// mount is present). Returns the daemon's human-readable step summary.
-    pub fn recover_agentfs_wedge(&self) -> Result<String, DaemonError> {
-        match self.send_request(Request::recover_agentfs_wedge())? {
+    pub fn recover_agentharborfs_wedge(&self) -> Result<String, DaemonError> {
+        match self.send_request(Request::recover_agentharborfs_wedge())? {
             Response::Success(msg) => Ok(String::from_utf8_lossy(&msg).to_string()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to RecoverAgentfsWedge".to_string(),
+                "Unexpected response to RecoverAgentHarborFsWedge".to_string(),
             )),
         }
     }
@@ -1045,8 +1047,8 @@ mod tests {
             Request::ValidateZfsOwnedCreateProtocol(_)
         ));
 
-        let recover_req = Request::recover_agentfs_wedge();
-        assert!(matches!(recover_req, Request::RecoverAgentfsWedge(_)));
+        let recover_req = Request::recover_agentharborfs_wedge();
+        assert!(matches!(recover_req, Request::RecoverAgentHarborFsWedge(_)));
     }
 
     #[test]

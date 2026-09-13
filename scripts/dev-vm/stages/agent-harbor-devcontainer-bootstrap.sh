@@ -389,7 +389,7 @@ if [[ -x "$HOST_AH" ]]; then
   if [[ -d /etc/sudoers.d ]]; then
     sudo -n install -m 0755 -d /etc/sudoers.d
     {
-      echo 'Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
+      echo 'Defaults:ah-enroll env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH PWD AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTHARBORFS_INTERPOSE_SOCKET AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
       echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *'
     } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
     sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah
@@ -399,7 +399,7 @@ if [[ -x "$HOST_AH" ]]; then
 else
   echo "WARN: host-side target/debug/ah missing; keeping base-image binary" >&2
 fi
-ah_project_install_agentfs_interpose_shim "$SOURCE_ROOT"
+ah_project_install_agentharborfs_interpose_shim "$SOURCE_ROOT"
 
 if [[ "$NIX_REQUIRED" == "1" ]]; then
   if ! command -v nix >/dev/null 2>&1; then

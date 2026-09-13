@@ -1048,7 +1048,7 @@ mod tests {
     /// succeed, and the child dies at image load with
     /// `STATUS_DLL_NOT_FOUND` (0xC0000135) because the loader cannot read
     /// its own imports through the redirected drive.  The trigger in the
-    /// field was a forward-slash `AGENTFS_CONTROL_PATH`, whose separators
+    /// field was a forward-slash `AGENTHARBORFS_CONTROL_PATH`, whose separators
     /// propagated through mount root → exec path → branch root.
     #[test]
     fn rejects_nt_target_with_forward_slashes() {
@@ -1090,7 +1090,7 @@ mod tests {
             editor_pid: 1,
             directory: r"\??\ah-sandbox-test".to_string(),
             drive: "W:".to_string(),
-            target: r"\Device\AgentFS-test\branches\branch-b".to_string(),
+            target: r"\Device\AgentHarborFS-test\branches\branch-b".to_string(),
         };
         let err = match retarget_process_device_map(&plan) {
             Ok(report) => panic!("non-Windows retarget unexpectedly succeeded: {report:?}"),
@@ -1138,7 +1138,7 @@ mod tests {
             directory: format!(r"\??\ah-sandbox-shadow-guard-{}", std::process::id()),
             drive: drive.to_string(),
             // Target the drive at its own real root: harmless if it takes
-            // effect, and it keeps the test from depending on AgentFS.
+            // effect, and it keeps the test from depending on AgentHarborFS.
             target: format!(r"\??\{host_root}"),
         };
 

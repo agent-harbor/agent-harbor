@@ -53,7 +53,7 @@ trap 'cleanup_mount "$CURRENT_MOUNT"' EXIT
 wait_for_mount_ready() {
   local mnt="$1"
   for _ in {1..20}; do
-    if mountpoint -q "$mnt" 2>/dev/null && [[ -d "$mnt/.agentfs" ]]; then
+    if mountpoint -q "$mnt" 2>/dev/null && [[ -d "$mnt/.agentharborfs" ]]; then
       return 0
     fi
     sleep 0.2
@@ -63,7 +63,7 @@ wait_for_mount_ready() {
 }
 
 if [[ -z "$SKIP_BUILD" ]]; then
-  log "Building agentfs-fuse-host"
+  log "Building agentharborfs-fuse-host"
   (cd "$REPO_ROOT" && just build-fuse-host) >>"$RUN_DIR/mount-options.log" 2>&1
 else
   log "SKIP_FUSE_BUILD set; skipping build"
@@ -112,11 +112,11 @@ run_allow_other_case() {
   local expected="$2"
   local cfg="$RUN_DIR/allow-config.json"
   write_config "$cfg" 250 250 250 true
-  local mountpoint="/tmp/agentfs-allow-$flag-$TS"
+  local mountpoint="/tmp/agentharborfs-allow-$flag-$TS"
   cleanup_mount "$mountpoint"
   mkdir -p "$mountpoint"
   CURRENT_MOUNT="$mountpoint"
-  (cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER="$flag" AGENTFS_FUSE_CONFIG="$cfg" just mount-fuse "$mountpoint") >>"$RUN_DIR/mount-options.log" 2>&1
+  (cd "$REPO_ROOT" && AGENTHARBORFS_FUSE_ALLOW_OTHER="$flag" AGENTHARBORFS_FUSE_CONFIG="$cfg" just mount-fuse "$mountpoint") >>"$RUN_DIR/mount-options.log" 2>&1
   wait_for_mount_ready "$mountpoint"
   if sudo -u nobody bash -c "ls '$mountpoint' >/dev/null 2>&1"; then
     result="success"
@@ -135,11 +135,11 @@ run_allow_other_case() {
 check_default_permissions_flag() {
   local cfg="$RUN_DIR/default-config.json"
   write_config "$cfg" 250 250 250 true
-  local mountpoint="/tmp/agentfs-defaultperm-$TS"
+  local mountpoint="/tmp/agentharborfs-defaultperm-$TS"
   cleanup_mount "$mountpoint"
   mkdir -p "$mountpoint"
   CURRENT_MOUNT="$mountpoint"
-  (cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$cfg" just mount-fuse "$mountpoint") >>"$RUN_DIR/mount-options.log" 2>&1
+  (cd "$REPO_ROOT" && AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_CONFIG="$cfg" just mount-fuse "$mountpoint") >>"$RUN_DIR/mount-options.log" 2>&1
 
   wait_for_mount_ready "$mountpoint"
   local entry
@@ -180,12 +180,12 @@ check_cache_ttls() {
   local entry_ms=7000
   local neg_ms=9000
   write_config "$cfg" "$attr_ms" "$entry_ms" "$neg_ms" true
-  local mountpoint="/tmp/agentfs-ttl-$TS"
+  local mountpoint="/tmp/agentharborfs-ttl-$TS"
   cleanup_mount "$mountpoint"
   mkdir -p "$mountpoint"
   CURRENT_MOUNT="$mountpoint"
   local host_log="$RUN_DIR/fuse-host-ttl.log"
-  (cd "$REPO_ROOT" && RUST_LOG=info AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$cfg" AGENTFS_FUSE_LOG_FILE="$host_log" just mount-fuse "$mountpoint") >>"$RUN_DIR/mount-options.log" 2>&1
+  (cd "$REPO_ROOT" && RUST_LOG=info AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_CONFIG="$cfg" AGENTHARBORFS_FUSE_LOG_FILE="$host_log" just mount-fuse "$mountpoint") >>"$RUN_DIR/mount-options.log" 2>&1
   wait_for_mount_ready "$mountpoint"
   local cache_line
   cache_line=$(grep "Cache policy" "$host_log" | tail -n1 || true)

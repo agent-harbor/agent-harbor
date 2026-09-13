@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use agentfs_proto::messages::{Request, Response};
+use agentharborfs_proto::messages::{Request, Response};
 use anyhow::{Result, anyhow};
 use ssz::{Decode, Encode};
 #[cfg(unix)]
@@ -23,41 +23,44 @@ fn bytes_to_string(bytes: Vec<u8>) -> Result<String> {
 }
 
 /// Build a snapshot create request
-pub fn build_snapshot_create_request(name: Option<String>) -> agentfs_proto::Request {
-    agentfs_proto::Request::snapshot_create(name, None)
+pub fn build_snapshot_create_request(name: Option<String>) -> agentharborfs_proto::Request {
+    agentharborfs_proto::Request::snapshot_create(name, None)
 }
 
 /// Build a snapshot list request
-pub fn build_snapshot_list_request() -> agentfs_proto::Request {
-    agentfs_proto::Request::snapshot_list()
+pub fn build_snapshot_list_request() -> agentharborfs_proto::Request {
+    agentharborfs_proto::Request::snapshot_list()
 }
 
 /// Build a branch create request
-pub fn build_branch_create_request(from: String, name: Option<String>) -> agentfs_proto::Request {
-    agentfs_proto::Request::branch_create(from, name)
+pub fn build_branch_create_request(
+    from: String,
+    name: Option<String>,
+) -> agentharborfs_proto::Request {
+    agentharborfs_proto::Request::branch_create(from, name)
 }
 
 /// Build a branch list request
-pub fn build_branch_list_request() -> agentfs_proto::Request {
-    agentfs_proto::Request::branch_list()
+pub fn build_branch_list_request() -> agentharborfs_proto::Request {
+    agentharborfs_proto::Request::branch_list()
 }
 
 /// Build a branch delete request
-pub fn build_branch_delete_request(branch: String, force: bool) -> agentfs_proto::Request {
-    agentfs_proto::Request::branch_delete(branch, force)
+pub fn build_branch_delete_request(branch: String, force: bool) -> agentharborfs_proto::Request {
+    agentharborfs_proto::Request::branch_delete(branch, force)
 }
 
 /// Build an interpose get request
-pub fn build_interpose_get_request(key: String) -> agentfs_proto::Request {
-    agentfs_proto::Request::interpose_setget(key, None)
+pub fn build_interpose_get_request(key: String) -> agentharborfs_proto::Request {
+    agentharborfs_proto::Request::interpose_setget(key, None)
 }
 
 /// Build an interpose set request
-pub fn build_interpose_set_request(key: String, value: String) -> agentfs_proto::Request {
-    agentfs_proto::Request::interpose_setget(key, Some(value))
+pub fn build_interpose_set_request(key: String, value: String) -> agentharborfs_proto::Request {
+    agentharborfs_proto::Request::interpose_setget(key, Some(value))
 }
 
-/// Platform-specific transport for communicating with AgentFS adapters
+/// Platform-specific transport for communicating with AgentHarborFS adapters
 #[derive(Clone)]
 pub enum ControlTransport {
     #[cfg(unix)]
@@ -72,7 +75,7 @@ impl ControlTransport {
     pub fn new(mount_point: PathBuf) -> Result<Self> {
         // macOS carries BOTH the FUSE (macFUSE, ioctl on the control file) and
         // the FSKit (native AgentHarborFS, xattr RPC) backends. A live FSKit
-        // mount serves a read-only `.agentfs/control` pseudo-file that cannot be
+        // mount serves a read-only `.agentharborfs/control` pseudo-file that cannot be
         // opened `O_RDWR`, so the FUSE ioctl path fails with EACCES against it.
         // Detect the AgentHarborFS filesystem type and route to the xattr
         // transport so `ah agent branch {list,create,delete}` work against a
@@ -107,7 +110,7 @@ impl ControlTransport {
     }
 
     /// Create an FSKit xattr-based transport (macOS only).
-    /// Uses setxattr/getxattr on `<mount>/.agentfs/control` with the
+    /// Uses setxattr/getxattr on `<mount>/.agentharborfs/control` with the
     /// `user.afs.rpc` extended attribute for SSZ-encoded RPC.
     #[cfg(target_os = "macos")]
     pub fn new_fskit(mount_point: PathBuf) -> Result<Self> {
@@ -134,7 +137,7 @@ impl ControlTransport {
     }
 }
 
-/// Send a control request to the AgentFS adapter
+/// Send a control request to the AgentHarborFS adapter
 pub async fn send_control_request(
     transport: ControlTransport,
     request: Request,
@@ -159,17 +162,17 @@ pub async fn send_control_request(
 async fn send_fuse_control_request(
     mount_point: PathBuf,
     request: Request,
-) -> Result<agentfs_proto::Response> {
+) -> Result<agentharborfs_proto::Response> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::fs;
 
     // Path to the control file
-    let control_path = mount_point.join(".agentfs").join("control");
+    let control_path = mount_point.join(".agentharborfs").join("control");
 
     // Check if control file exists
     if !control_path.exists() {
         return Err(anyhow!(
-            "AgentFS control file not found at {:?}",
+            "AgentHarborFS control file not found at {:?}",
             control_path
         ));
     }
@@ -202,7 +205,7 @@ async fn send_fuse_control_request(
     buffer.resize(4096, 0);
 
     // Define ioctl command (must match FUSE adapter)
-    const AGENTFS_IOCTL_CMD: u32 = 0xD000_4146; // _IOWR('A','F',4096)
+    const AGENTHARBORFS_IOCTL_CMD: u32 = 0xD000_4146; // _IOWR('A','F',4096)
 
     // Use nix crate for ioctl
     let fd = nix::fcntl::open(
@@ -217,7 +220,7 @@ async fn send_fuse_control_request(
     let result = unsafe {
         libc::ioctl(
             fd.as_raw_fd(),
-            AGENTFS_IOCTL_CMD as _,
+            AGENTHARBORFS_IOCTL_CMD as _,
             buffer.as_mut_ptr() as *mut libc::c_void,
         )
     };
@@ -250,22 +253,22 @@ async fn send_fuse_control_request(
 async fn send_fskit_control_request(
     mount_point: PathBuf,
     request: Request,
-) -> Result<agentfs_proto::Response> {
+) -> Result<agentharborfs_proto::Response> {
     use std::ffi::CString;
 
     // The FSKit extension intercepts the `user.afs.rpc` xattr on ANY item and
-    // routes it through the in-process FsCore (see AgentFsVolume.swift). We use
+    // routes it through the in-process FsCore (see AgentHarborFsVolume.swift). We use
     // the mount ROOT directory as the RPC target — matching the working
     // `FSKitControlClient` in `ah-fs-snapshots` — because the synthetic
-    // `.agentfs/control` pseudo-file is read-only and rejects `setxattr`
-    // (EPERM). We still require `.agentfs/control` to exist as the liveness
+    // `.agentharborfs/control` pseudo-file is read-only and rejects `setxattr`
+    // (EPERM). We still require `.agentharborfs/control` to exist as the liveness
     // signal that the volume is mounted.
-    let liveness_marker = mount_point.join(".agentfs").join("control");
+    let liveness_marker = mount_point.join(".agentharborfs").join("control");
     let control_path = mount_point.clone();
 
     if !liveness_marker.exists() {
         return Err(anyhow!(
-            "AgentFS control file not found at {:?}. \
+            "AgentHarborFS control file not found at {:?}. \
              The filesystem must be mounted before issuing control operations.",
             liveness_marker
         ));
@@ -361,7 +364,7 @@ async fn send_fskit_control_request(
 async fn send_winfsp_control_request(
     volume_path: String,
     request: Request,
-) -> Result<agentfs_proto::Response> {
+) -> Result<agentharborfs_proto::Response> {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -375,7 +378,7 @@ async fn send_winfsp_control_request(
     }
 
     let drive = volume_path.trim_end_matches('\\').trim_end_matches(':');
-    let control_path = format!("{}:\\.agentfs\\control", drive);
+    let control_path = format!("{}:\\.agentharborfs\\control", drive);
     let file =
         std::fs::OpenOptions::new()
             .read(true)
@@ -383,7 +386,7 @@ async fn send_winfsp_control_request(
             .open(&control_path)
             .map_err(|err| {
                 anyhow!(
-                    "failed to open AgentFS control file {}: {}",
+                    "failed to open AgentHarborFS control file {}: {}",
                     control_path,
                     err
                 )
@@ -396,12 +399,12 @@ async fn send_winfsp_control_request(
 
     // WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
     // Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
-    const AGENTFS_IOCTL_CMD: u32 = 0x8000_2000;
+    const AGENTHARBORFS_IOCTL_CMD: u32 = 0x8000_2000;
     let mut bytes_returned = 0u32;
     let result = unsafe {
         DeviceIoControl(
             file.as_raw_handle() as HANDLE,
-            AGENTFS_IOCTL_CMD,
+            AGENTHARBORFS_IOCTL_CMD,
             buffer.as_mut_ptr() as *mut core::ffi::c_void,
             buffer.len() as u32,
             buffer.as_mut_ptr() as *mut core::ffi::c_void,

@@ -1,7 +1,7 @@
-        FAIL [   0.063s] ah-fs-snapshots::agentfs_provider agentfs_prepare_snapshot_and_cleanup_cycle
-        FAIL [   0.097s] ah-fs-snapshots::integration test_agentfs_provider_matrix
-        FAIL [   0.070s] ah-fs-snapshots::provider_core_behavior_agentfs provider_core_behavior_agentfs
-        FAIL [   0.195s] fs-snapshots-test-harness::smoke agentfs_provider_matrix_runs_successfully
+        FAIL [   0.063s] ah-fs-snapshots::agentharborfs_provider agentharborfs_prepare_snapshot_and_cleanup_cycle
+        FAIL [   0.097s] ah-fs-snapshots::integration test_agentharborfs_provider_matrix
+        FAIL [   0.070s] ah-fs-snapshots::provider_core_behavior_agentharborfs provider_core_behavior_agentharborfs
+        FAIL [   0.195s] fs-snapshots-test-harness::smoke agentharborfs_provider_matrix_runs_successfully
         FAIL [   0.054s] mock-agent::acp_protocol_verification test_acp_authentication_flow
         FAIL [   0.050s] mock-agent::acp_protocol_verification test_acp_comprehensive_scenario_execution
         FAIL [   0.049s] mock-agent::acp_protocol_verification test_acp_custom_capabilities

@@ -841,7 +841,7 @@ async fn test_devcontainer_windows() {
 ///    since resource limits behave differently between v1 and v2.
 ///    See <https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html>
 ///
-/// 4. **FUSE availability**: Agent Harbor uses FUSE for AgentFS inside
+/// 4. **FUSE availability**: Agent Harbor uses FUSE for AgentHarborFS inside
 ///    containers. The test checks whether `/dev/fuse` exists and is accessible
 ///    inside the container, which requires `--device /dev/fuse` or
 ///    `--cap-add SYS_ADMIN` in the container configuration.
@@ -1007,7 +1007,7 @@ async fn test_devcontainer_linux() {
 
     // --- Linux-specific: FUSE device availability ---
     //
-    // Agent Harbor uses FUSE for AgentFS inside containers. Check whether
+    // Agent Harbor uses FUSE for AgentHarborFS inside containers. Check whether
     // /dev/fuse is accessible. This is informational -- the test does not
     // fail if FUSE is unavailable, since it requires explicit container
     // configuration (--device /dev/fuse or --cap-add SYS_ADMIN).

@@ -1215,7 +1215,7 @@
        2415 tests were not run because the run was stopped). The captured
        blockers were outside this Qwen/proxy/snapshot milestone: existing
        Claude/Codex ACP session-writer and live-client shape failures, OpenCode
-       and Codex live matrix timeouts, AgentFS/FsKit macOS/resource failures
+       and Codex live matrix timeouts, AgentHarborFS/FsKit macOS/resource failures
        including =ENOSPC= under the FsKit cache/mount, docs link validation for
        =docs/starting-points.md=, and terminal multiplexer tests requiring an
        interactive iTerm2/kitty/tmux environment. The only expected-event

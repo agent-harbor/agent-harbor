@@ -28,7 +28,7 @@
 //!
 //! The harness discovers YAML test files from two locations:
 //! 1. `{crate}/tests/catalog/` - Crate-specific tests (e.g., smoke tests for cargo-test-catalog)
-//! 2. `{workspace}/tests/catalog/` - Workspace-wide tests (e.g., AgentFS sandbox integration tests)
+//! 2. `{workspace}/tests/catalog/` - Workspace-wide tests (e.g., AgentHarborFS sandbox integration tests)
 //!
 //! Each `.yml` or `.yaml` file in these directories (recursively) is parsed for test definitions.
 //! Tests from both locations are merged, with duplicate IDs being skipped with a warning.
@@ -126,14 +126,14 @@ fn command_exists(command: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn derive_agentfs_socket_path() -> PathBuf {
-    if let Ok(path) = env::var("AGENTFS_SOCKET") {
+fn derive_agentharborfs_socket_path() -> PathBuf {
+    if let Ok(path) = env::var("AGENTHARBORFS_SOCKET") {
         return PathBuf::from(path);
     }
-    if let Ok(path) = env::var("AGENTFS_FUSE_SOCKET_PATH") {
+    if let Ok(path) = env::var("AGENTHARBORFS_FUSE_SOCKET_PATH") {
         return PathBuf::from(path);
     }
-    if let Ok(path) = env::var("AGENTFS_INTERPOSE_SOCKET") {
+    if let Ok(path) = env::var("AGENTHARBORFS_INTERPOSE_SOCKET") {
         return PathBuf::from(path);
     }
 
@@ -142,25 +142,29 @@ fn derive_agentfs_socket_path() -> PathBuf {
             let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
             format!("{home}/Library/Caches/agent-harbor/run")
         });
-        PathBuf::from(runtime_base).join("agentfs-interpose").join("agentfs.sock")
+        PathBuf::from(runtime_base)
+            .join("agentharborfs-interpose")
+            .join("agentharborfs.sock")
     } else {
         let runtime_base = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
             let uid = env::var("UID").unwrap_or_else(|_| "0".to_string());
             format!("/run/user/{uid}")
         });
-        PathBuf::from(runtime_base).join("agentfsd").join("ah-fs-snapshots-daemon")
+        PathBuf::from(runtime_base)
+            .join("agentharborfsd")
+            .join("ah-fs-snapshots-daemon")
     }
 }
 
 fn check_requirement(requirement: &str) -> Result<(), String> {
     match requirement {
-        "agentfs-daemon" => {
+        "agentharborfs-daemon" => {
             #[cfg(unix)]
             {
-                let socket_path = derive_agentfs_socket_path();
+                let socket_path = derive_agentharborfs_socket_path();
                 if !socket_path.exists() {
                     return Err(format!(
-                        "AgentFS socket missing at {}",
+                        "AgentHarborFS socket missing at {}",
                         socket_path.display()
                     ));
                 }
@@ -171,7 +175,7 @@ fn check_requirement(requirement: &str) -> Result<(), String> {
                         Ok(())
                     }
                     Err(err) => Err(format!(
-                        "AgentFS socket not connectable at {} ({})",
+                        "AgentHarborFS socket not connectable at {} ({})",
                         socket_path.display(),
                         err
                     )),
@@ -180,7 +184,10 @@ fn check_requirement(requirement: &str) -> Result<(), String> {
 
             #[cfg(not(unix))]
             {
-                Err("agentfs-daemon requirement is unsupported on non-Unix platforms".to_string())
+                Err(
+                    "agentharborfs-daemon requirement is unsupported on non-Unix platforms"
+                        .to_string(),
+                )
             }
         }
         "chroot" => {
@@ -245,7 +252,7 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
         }
     }
 
-    fn agentfs_daemon_socket_exists() -> bool {
+    fn agentharborfs_daemon_socket_exists() -> bool {
         // Delegate to the canonical path resolver which handles:
         // - AH_FS_SNAPSHOTS_DAEMON_SOCKET env var override
         // - Platform-specific base directories (XDG_RUNTIME_DIR, ~/Library/Caches, etc.)
@@ -275,9 +282,9 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
     {
         for req in &test_clone.requires {
             match req.trim().to_ascii_lowercase().as_str() {
-                "agentfs-daemon" => {
-                    if !agentfs_daemon_socket_exists() {
-                        ignore_reason = Some("missing agentfs-daemon".to_string());
+                "agentharborfs-daemon" => {
+                    if !agentharborfs_daemon_socket_exists() {
+                        ignore_reason = Some("missing agentharborfs-daemon".to_string());
                         break;
                     }
                 }
@@ -410,7 +417,7 @@ fn find_workspace_root(start: &std::path::Path) -> Option<PathBuf> {
 ///
 /// This function searches for YAML test files in two locations:
 /// 1. `{crate}/tests/catalog/` - Crate-specific tests
-/// 2. `{workspace}/tests/catalog/` - Workspace-wide tests (e.g., AgentFS sandbox tests)
+/// 2. `{workspace}/tests/catalog/` - Workspace-wide tests (e.g., AgentHarborFS sandbox tests)
 ///
 /// Tests from both locations are merged into a single list. If duplicate test IDs
 /// are found across locations, an error is reported.

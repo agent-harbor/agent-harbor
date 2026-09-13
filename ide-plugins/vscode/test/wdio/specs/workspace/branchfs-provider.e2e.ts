@@ -11,23 +11,23 @@ import { browser, expect } from '@wdio/globals';
 
 import { writeEvidence } from '../../helpers/artifacts';
 import {
-  createAgentFsBranch,
+  createAgentHarborFsBranch,
   createSnapshot,
   daemonBaseUrl,
   waitFor,
-  type AgentFsBranchInfo,
+  type AgentHarborFsBranchInfo,
   type SnapshotMetadata,
 } from '../../helpers/scenario';
 import { waitForStatusBarText } from '../../helpers/workbench';
 
-interface AgentFsBranchFile {
+interface AgentHarborFsBranchFile {
   text: string;
   branchId?: string;
   snapshotId?: string;
   path?: string;
 }
 
-interface AgentFsBranchDiff {
+interface AgentHarborFsBranchDiff {
   files: Array<{ path: string; status: string }>;
   filesChanged: number;
 }
@@ -77,7 +77,10 @@ async function fetchJson<T>(pathname: string, init?: RequestInit): Promise<T> {
   return JSON.parse(text) as T;
 }
 
-async function readBranchFile(branchId: string, filePath: string): Promise<AgentFsBranchFile> {
+async function readBranchFile(
+  branchId: string,
+  filePath: string,
+): Promise<AgentHarborFsBranchFile> {
   const response = await fetch(
     `${daemonBaseUrl()}/api/v1/branches/${encodeURIComponent(branchId)}/files/${filePath
       .split('/')
@@ -125,7 +128,7 @@ async function writeBranchFile(
 async function createFixture(name: string): Promise<{
   root: string;
   base: SnapshotMetadata;
-  branch: AgentFsBranchInfo;
+  branch: AgentHarborFsBranchInfo;
 }> {
   const root = await fs.mkdtemp(
     path.join(process.env['AH_VSCODE_E2E_HARNESS_ROOT'] ?? os.tmpdir(), `${name}-`),
@@ -134,7 +137,7 @@ async function createFixture(name: string): Promise<{
   await fs.writeFile(path.join(root, 'src', 'editable.txt'), 'base editable\n');
   await fs.writeFile(path.join(root, 'src', 'readonly.txt'), 'base readonly\n');
   const base = await createSnapshot({ workspacePath: root, name: `${name}-base` });
-  const branch = await createAgentFsBranch({ fromSnapshot: base.id, name });
+  const branch = await createAgentHarborFsBranch({ fromSnapshot: base.id, name });
   return { root, base, branch };
 }
 
@@ -199,7 +202,7 @@ async function registerBranchFsWatcher(
       stateRoot.__agentHarborBranchFsWatchE2e = states;
 
       const token = `watch-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      const root = vscode.Uri.parse(`agentfs://branches/${encodeURIComponent(id)}/`);
+      const root = vscode.Uri.parse(`agentharborfs://branches/${encodeURIComponent(id)}/`);
       const target = vscode.Uri.joinPath(root, ...watchedPath.split('/').filter(Boolean));
       const initialText = new TextDecoder().decode(await vscode.workspace.fs.readFile(target));
       const watcher = vscode.workspace.createFileSystemWatcher(
@@ -250,13 +253,13 @@ async function registerBranchFsWatcher(
         watcher.onDidDelete((uri: { toString(): string }) => record('deleted', uri)),
       ];
       const providerWatch = (await vscode.commands.executeCommand(
-        'agentHarbor.test.agentfs.providerWatch',
+        'agentHarbor.test.agentharborfs.providerWatch',
         target.toString(),
       )) as { uri: string; watched: true };
       states.set(token, { watcher, subscriptions, timeout, promise, events });
       await new Promise(resolve => setTimeout(resolve, 100));
       const diagnostics = (await vscode.commands.executeCommand(
-        'agentHarbor.test.agentfs.state',
+        'agentHarbor.test.agentharborfs.state',
       )) as { watchedUris?: string[] };
       return {
         token,
@@ -326,7 +329,7 @@ async function disposeBranchFsWatchers(): Promise<void> {
         state.watcher.dispose();
       }
       states.clear();
-      await vscode.commands.executeCommand('agentHarbor.test.agentfs.clearProviderWatches');
+      await vscode.commands.executeCommand('agentHarbor.test.agentharborfs.clearProviderWatches');
     })
     .catch(() => {});
 }
@@ -382,7 +385,7 @@ async function workspaceFsError(uri: string, op: 'write' | 'delete'): Promise<st
 
 async function treeOperations(branchId: string): Promise<Record<string, unknown>> {
   return browser.executeWorkbench(async (vscode, id) => {
-    const root = vscode.Uri.parse(`agentfs://branches/${encodeURIComponent(id)}/`);
+    const root = vscode.Uri.parse(`agentharborfs://branches/${encodeURIComponent(id)}/`);
     const dir = vscode.Uri.joinPath(root, 'tree');
     const file = vscode.Uri.joinPath(dir, 'created.txt');
     const renamed = vscode.Uri.joinPath(dir, 'renamed.txt');
@@ -437,7 +440,7 @@ describe('Agent Harbor BranchFS VS Code provider', () => {
     this.timeout(60_000);
     const fixture = await createFixture('m50-branchfs-roundtrip');
     fixtureRoot = fixture.root;
-    const uri = `agentfs://branches/${encodeURIComponent(fixture.branch.id)}/src/editable.txt`;
+    const uri = `agentharborfs://branches/${encodeURIComponent(fixture.branch.id)}/src/editable.txt`;
     const editedText = `saved through VS Code editor ${Date.now()}\n`;
 
     const saved = await openEditAndSave(uri, editedText);
@@ -451,7 +454,7 @@ describe('Agent Harbor BranchFS VS Code provider', () => {
       'BranchFS editor save to reach daemon branch head',
     );
     const freshRead = await readWorkspaceFile(uri);
-    const diff = await fetchJson<AgentFsBranchDiff>(
+    const diff = await fetchJson<AgentHarborFsBranchDiff>(
       `/api/v1/branches/${encodeURIComponent(fixture.branch.id)}/diff`,
     );
 
@@ -472,7 +475,7 @@ describe('Agent Harbor BranchFS VS Code provider', () => {
     this.timeout(90_000);
     const fixture = await createFixture('m50-branchfs-watch');
     fixtureRoot = fixture.root;
-    const uri = `agentfs://branches/${encodeURIComponent(fixture.branch.id)}/src/editable.txt`;
+    const uri = `agentharborfs://branches/${encodeURIComponent(fixture.branch.id)}/src/editable.txt`;
     const externalText = `external watch mutation ${Date.now()}\n`;
 
     expect(await readWorkspaceFile(uri)).toBe('base editable\n');
@@ -511,7 +514,7 @@ describe('Agent Harbor BranchFS VS Code provider', () => {
     fixtureRoot = fixture.root;
 
     const result = await treeOperations(fixture.branch.id);
-    const diff = await fetchJson<AgentFsBranchDiff>(
+    const diff = await fetchJson<AgentHarborFsBranchDiff>(
       `/api/v1/branches/${encodeURIComponent(fixture.branch.id)}/diff`,
     );
 
@@ -531,7 +534,7 @@ describe('Agent Harbor BranchFS VS Code provider', () => {
     this.timeout(60_000);
     const fixture = await createFixture('m50-branchfs-conflict');
     fixtureRoot = fixture.root;
-    const uri = `agentfs://branches/${encodeURIComponent(fixture.branch.id)}/src/editable.txt`;
+    const uri = `agentharborfs://branches/${encodeURIComponent(fixture.branch.id)}/src/editable.txt`;
     const staleText = `stale editor save ${Date.now()}\n`;
     expect(await openWorkspaceDocument(uri)).toBe('base editable\n');
     const externalText = `external winning edit ${Date.now()}\n`;
@@ -558,18 +561,18 @@ describe('Agent Harbor BranchFS VS Code provider', () => {
     this.timeout(60_000);
     const fixture = await createFixture('m50-branchfs-readonly');
     fixtureRoot = fixture.root;
-    const share = await fetchJson<CreateShareResponse>('/api/v1/agentfs/share', {
+    const share = await fetchJson<CreateShareResponse>('/api/v1/agentharborfs/share', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ identifier: fixture.branch.id, scope: 'branch', ttl: '5m' }),
     });
 
-    const snapshotUri = `agentfs://snapshots/${encodeURIComponent(fixture.base.id)}/src/readonly.txt`;
-    const baseUri = `agentfs://branch-bases/${encodeURIComponent(fixture.branch.id)}/src/readonly.txt`;
-    const readonlyBranchUri = `agentfs://branches/${encodeURIComponent(
+    const snapshotUri = `agentharborfs://snapshots/${encodeURIComponent(fixture.base.id)}/src/readonly.txt`;
+    const baseUri = `agentharborfs://branch-bases/${encodeURIComponent(fixture.branch.id)}/src/readonly.txt`;
+    const readonlyBranchUri = `agentharborfs://branches/${encodeURIComponent(
       fixture.branch.id,
     )}/src/readonly.txt?readonly=1`;
-    const shareUri = `agentfs://shares/branch/${encodeURIComponent(
+    const shareUri = `agentharborfs://shares/branch/${encodeURIComponent(
       fixture.branch.id,
     )}/src/readonly.txt?token=${encodeURIComponent(share.token)}`;
 

@@ -1,0 +1,52 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SC31 — Family B systemd unit for the in-VM AgentHarborFS control-plane
+# daemon. Mirrors `nix/nixos-modules/agentharborfs-daemon.nix` (Family A).
+#
+# The daemon listens on /var/lib/agentharborfs-daemon/agentharborfs.sock; the in-VM
+# `ah server enrollment-agent` connects to this socket from
+# `InVmLocalServices::execute_agent` when the host's launch request
+# carries `fs_snapshots=agentharborfs*`.
+
+[Unit]
+Description=AgentHarborFS control-plane daemon (SC31, in-VM)
+Documentation=https://github.com/blocksense-network/agent-harbor
+After=local-fs.target
+Before=ah-server-enrollment-agent.service
+
+[Service]
+Type=simple
+# /usr/bin/agentharborfs-daemon is installed by the agent-harbor-fs sibling
+# Debian package (apt install agent-harbor-fs). The same binary is
+# shipped by the Nix-built `pkgs.agentharborfs-daemon` derivation.
+ExecStart=/usr/bin/agentharborfs-daemon /var/lib/agentharborfs-daemon/agentharborfs.sock \
+    --backstore-mode HostFs \
+    --backstore-root /var/lib/agentharborfs-daemon/backstore
+
+# FUSE mount requires CAP_SYS_ADMIN; keep the unit running as root and
+# do NOT add NoNewPrivileges. The daemon performs its own uid/gid
+# plumbing for branches handed back to the agent process.
+User=root
+Group=root
+
+StateDirectory=agentharborfs-daemon
+StateDirectoryMode=0750
+
+Restart=on-failure
+RestartSec=5
+
+ProtectSystem=strict
+ProtectHome=false
+PrivateTmp=false
+
+ReadWritePaths=/var/lib/agentharborfs-daemon /run
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agentharborfs-daemon
+
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

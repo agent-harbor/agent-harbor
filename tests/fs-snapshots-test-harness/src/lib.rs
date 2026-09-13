@@ -4,13 +4,13 @@
 //! Utilities for launching the filesystem snapshots harness driver and locating
 //! build artefacts used by snapshot providers.  The goal is to provide thin
 //! helpers that tests (from other crates) can call to spawn the external driver
-//! binary that loads the AgentFS interpose shim in a production-like manner.
+//! binary that loads the AgentHarborFS interpose shim in a production-like manner.
 
 use anyhow::{Context as _, Result};
 use std::path::{Path, PathBuf};
 use tracing::{debug, error};
 
-pub mod agentfs;
+pub mod agentharborfs;
 pub mod scenarios;
 
 #[cfg(feature = "zfs")]
@@ -105,13 +105,13 @@ pub fn assert_driver_exists() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Ensure the AgentFS interpose shim library is present (macOS and Linux).
+/// Ensure the AgentHarborFS interpose shim library is present (macOS and Linux).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn assert_interpose_shim_exists() -> Result<PathBuf> {
-    let path = agentfs_e2e_tests::find_shim_path();
+    let path = agentharborfs_e2e_tests::find_shim_path();
     if !Path::new(&path).exists() {
         anyhow::bail!(
-            "AgentFS interpose shim not found at {}. Build the agentfs-interpose-shim crate.",
+            "AgentHarborFS interpose shim not found at {}. Build the agentharborfs-interpose-shim crate.",
             path.display()
         );
     }
@@ -121,7 +121,7 @@ pub fn assert_interpose_shim_exists() -> Result<PathBuf> {
 /// No-op stub for platforms without the interpose shim.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn assert_interpose_shim_exists() -> Result<PathBuf> {
-    anyhow::bail!("AgentFS interpose shim is only available on macOS and Linux");
+    anyhow::bail!("AgentHarborFS interpose shim is only available on macOS and Linux");
 }
 
 /// Helper function to check provider-matrix success and print output when it fails.

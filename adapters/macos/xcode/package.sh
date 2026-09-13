@@ -2,7 +2,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Packaging and signing script for AgentFS macOS app bundle
+# Packaging and signing script for AgentHarborFS macOS app bundle
 # Creates signed and notarized app bundle for distribution
 
 set -e
@@ -56,9 +56,9 @@ fi
 echo "App bundle created successfully at: $APP_BUNDLE"
 
 # Verify the extension is embedded
-EXTENSION_PATH="$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex"
+EXTENSION_PATH="$APP_BUNDLE/Contents/Extensions/AgentHarborFSKitExtension.appex"
 if [ ! -d "$EXTENSION_PATH" ]; then
-  LEGACY_EXTENSION_PATH="$APP_BUNDLE/Contents/PlugIns/AgentFSKitExtension.appex"
+  LEGACY_EXTENSION_PATH="$APP_BUNDLE/Contents/PlugIns/AgentHarborFSKitExtension.appex"
   if [ -d "$LEGACY_EXTENSION_PATH" ]; then
     EXTENSION_PATH="$LEGACY_EXTENSION_PATH"
   else
@@ -72,7 +72,7 @@ echo "Extension found at: $EXTENSION_PATH"
 
 # Verify universal binaries in the extension
 echo "Verifying universal binaries in extension..."
-lipo -info "$EXTENSION_PATH/Contents/MacOS/AgentFSKitExtension" || echo "Warning: Could not verify extension binary architecture"
+lipo -info "$EXTENSION_PATH/Contents/MacOS/AgentHarborFSKitExtension" || echo "Warning: Could not verify extension binary architecture"
 
 # Create distribution package if code signing was used
 if [ -n "$SIGNING_IDENTITY" ]; then

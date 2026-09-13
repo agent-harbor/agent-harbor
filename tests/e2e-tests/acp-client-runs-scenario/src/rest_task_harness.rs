@@ -296,7 +296,7 @@ pub struct RestTaskHarness {
     /// Controls how the workspace is prepared for the agent:
     /// - `"in_place"`: Execute directly in the specified workspace_path (no isolation)
     /// - `"git_worktree"`: Create a git worktree for isolation
-    /// - `"overlay"`: Use OverlayFS or AgentFS for copy-on-write isolation
+    /// - `"overlay"`: Use OverlayFS or AgentHarborFS for copy-on-write isolation
     /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
     working_copy_mode: Option<String>,
 
@@ -2156,7 +2156,7 @@ pub struct RestTaskHarnessBuilder {
     /// Controls how the workspace is prepared for the agent:
     /// - `"in_place"`: Execute directly in the specified workspace_path (no isolation)
     /// - `"git_worktree"`: Create a git worktree for isolation
-    /// - `"overlay"`: Use OverlayFS or AgentFS for copy-on-write isolation
+    /// - `"overlay"`: Use OverlayFS or AgentHarborFS for copy-on-write isolation
     /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
     working_copy_mode: Option<String>,
 
@@ -2336,7 +2336,7 @@ impl RestTaskHarnessBuilder {
     /// Controls how the workspace is prepared for the agent:
     /// - `"in_place"`: Execute directly in the specified workspace_path (no isolation)
     /// - `"git_worktree"`: Create a git worktree for isolation
-    /// - `"overlay"`: Use OverlayFS or AgentFS for copy-on-write isolation
+    /// - `"overlay"`: Use OverlayFS or AgentHarborFS for copy-on-write isolation
     /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
     ///
     /// # Example
@@ -2910,7 +2910,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let temp_dir = TempDir::new()?;
-        let socket = "/run/agentfs/preflighted-zfs.sock";
+        let socket = "/run/agentharborfs/preflighted-zfs.sock";
 
         let harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
             .working_dir(temp_dir.path().to_path_buf())

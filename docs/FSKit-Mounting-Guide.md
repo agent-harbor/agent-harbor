@@ -1,33 +1,33 @@
-# FSKit Mounting Guide for AgentFS
+# FSKit Mounting Guide for AgentHarborFS
 
 ## Overview
 
-This guide documents how to mount and test the AgentFS FSKit extension on macOS 15.4+.
+This guide documents how to mount and test the AgentHarborFS FSKit extension on macOS 15.4+.
 
 ## Current State
 
-The AgentFS FSKit extension is **fully implemented** with all required FSKit operations:
+The AgentHarborFS FSKit extension is **fully implemented** with all required FSKit operations:
 
 ### ✅ Implemented Components
 
-1. **AgentFsUnary** (FSUnaryFileSystemOperations):
-   - `probeResource()` - Identifies AgentFS filesystems
-   - `loadResource()` - Initializes AgentFS core and creates volume
+1. **AgentHarborFsUnary** (FSUnaryFileSystemOperations):
+   - `probeResource()` - Identifies AgentHarborFS filesystems
+   - `loadResource()` - Initializes AgentHarborFS core and creates volume
    - `unloadResource()` - Cleans up resources
    - `didFinishLoading()` - Post-load callback
 
-2. **AgentFsVolume** (FSVolume.Operations):
+2. **AgentHarborFsVolume** (FSVolume.Operations):
    - `activate()` / `deactivate()` - Volume lifecycle
    - `mount()` / `unmount()` - Mount operations
    - `synchronize()` - Sync operations
    - `supportedVolumeCapabilities` - Capability reporting
-   - `volumeStatistics` - Stats reporting (integrated with AgentFS core)
+   - `volumeStatistics` - Stats reporting (integrated with AgentHarborFS core)
    - File/directory operations (create, lookup, remove, rename, reclaim)
    - Symlink operations (create, read)
    - Attribute operations (get, set)
    - Directory enumeration
 
-3. **AgentFsVolume** (Optional operations):
+3. **AgentHarborFsVolume** (Optional operations):
    - `FSVolume.PathConfOperations` - Path configuration limits
    - `FSVolume.OpenCloseOperations` - File handle management
    - `FSVolume.ReadWriteOperations` - File I/O
@@ -43,7 +43,7 @@ The AgentFS FSKit extension is **fully implemented** with all required FSKit ope
 
 Complete terminal-based build automation:
 
-- `just build-agentfs-extension-debug` - Build extension
+- `just build-agentharborfs-extension-debug` - Build extension
 - `just build-agent-harbor` - Build app with embedded extension
 - `just install-agent-harbor` - Install to /Applications
 - Extension properly embedded in `Contents/Extensions/`
@@ -52,7 +52,7 @@ Complete terminal-based build automation:
 
 ### Block Device Requirement
 
-**Current FSKit limitation**: All FSKit filesystems require a block device to mount, even in-memory filesystems like AgentFS.
+**Current FSKit limitation**: All FSKit filesystems require a block device to mount, even in-memory filesystems like AgentHarborFS.
 
 From Apple Developer Forums:
 
@@ -61,18 +61,18 @@ From Apple Developer Forums:
 - Programmatic mounting API for sandboxed apps is under development
 - FSPathURLResource exists but limited support for non-block-device mounting
 
-### Why AgentFS Needs a Block Device
+### Why AgentHarborFS Needs a Block Device
 
-AgentFS is an **in-memory filesystem** that doesn't use the block device content:
+AgentHarborFS is an **in-memory filesystem** that doesn't use the block device content:
 
 - The block device is only used by FSKit for resource identification
-- AgentFS stores all data in memory, not on the device
+- AgentHarborFS stores all data in memory, not on the device
 - The `probeResource()` implementation accepts any resource type
 - Actual filesystem operations use the Rust core's in-memory storage
 
 This is a **temporary workaround** until Apple provides proper support for mounting user-space filesystems without block devices.
 
-## Mounting AgentFS
+## Mounting AgentHarborFS
 
 ### Prerequisites
 
@@ -131,7 +131,7 @@ When you make code changes to the FSKit extension:
 
    ```bash
    # Kill any running extension process
-   pkill -9 -f AgentFSKitExtension
+   pkill -9 -f AgentHarborFSKitExtension
 
    # Or force full extension reload
    sudo systemextensionsctl reset  # Removes ALL extensions, use carefully
@@ -147,32 +147,32 @@ When you make code changes to the FSKit extension:
    # Should show "activated enabled"
    ```
 
-**Note**: Developer mode skips the version check, so you can deploy multiple builds with the same version string during development. This is documented in `specs/Research/AgentFS/Testing-an-FSKit-System-Extension-in-CI.md`.
+**Note**: Developer mode skips the version check, so you can deploy multiple builds with the same version string during development. This is documented in `specs/Research/AgentHarborFS/Testing-an-FSKit-System-Extension-in-CI.md`.
 
 ### Manual Mounting
 
 ```bash
 # 1. Create dummy block device (50MB)
-mkfile -n 50m /tmp/agentfs.dmg
-DISK=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount /tmp/agentfs.dmg | awk '{print $1}')
+mkfile -n 50m /tmp/agentharborfs.dmg
+DISK=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount /tmp/agentharborfs.dmg | awk '{print $1}')
 
 # 2. Create mount point
-mkdir /tmp/agentfs_mount
+mkdir /tmp/agentharborfs_mount
 
 # 3. Mount with FSKit
-mount -F -t AgentHarborFS $DISK /tmp/agentfs_mount
+mount -F -t AgentHarborFS $DISK /tmp/agentharborfs_mount
 
 # 4. Use the filesystem
-ls /tmp/agentfs_mount
-mkdir /tmp/agentfs_mount/test
-echo "Hello AgentFS!" > /tmp/agentfs_mount/test/file.txt
-cat /tmp/agentfs_mount/test/file.txt
+ls /tmp/agentharborfs_mount
+mkdir /tmp/agentharborfs_mount/test
+echo "Hello AgentHarborFS!" > /tmp/agentharborfs_mount/test/file.txt
+cat /tmp/agentharborfs_mount/test/file.txt
 
 # 5. Unmount and cleanup
-umount /tmp/agentfs_mount
+umount /tmp/agentharborfs_mount
 hdiutil detach $DISK
-rm /tmp/agentfs.dmg
-rmdir /tmp/agentfs_mount
+rm /tmp/agentharborfs.dmg
+rmdir /tmp/agentharborfs_mount
 ```
 
 ### Automated Testing
@@ -202,7 +202,7 @@ The test performs:
 
 ### Extension Not Activated
 
-**Error**: `❌ ERROR: AgentFS FSKit extension is not activated`
+**Error**: `❌ ERROR: AgentHarborFS FSKit extension is not activated`
 
 **Solution**: Activate in System Settings → General → Login Items & Extensions
 
@@ -221,11 +221,11 @@ The test performs:
 ls -l /Applications/AgentHarbor.app
 
 # Check extension location
-ls -l /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex
+ls -l /Applications/AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex
 
 # Verify code signing
 codesign -dv /Applications/AgentHarbor.app
-codesign -dv /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex
+codesign -dv /Applications/AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex
 ```
 
 **Solution**: Rebuild and reinstall
@@ -240,13 +240,13 @@ just install-agent-harbor
 
 1. FSName/FSShortName mismatch
 2. Extension not implementing required operations
-3. AgentFS core initialization failure
+3. AgentHarborFS core initialization failure
 
 **Verification**:
 
 ```bash
 # Check extension Info.plist
-plutil -p /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/Info.plist | grep -A1 FSName
+plutil -p /Applications/AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/Info.plist | grep -A1 FSName
 
 # Check logs
 log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 5m
@@ -268,17 +268,17 @@ log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 5m
 **Diagnosis**:
 
 ```bash
-# Check if AgentFS core initialized
+# Check if AgentHarborFS core initialized
 log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 5m | grep "core initialized"
 
 # Try operation manually
-mkdir /tmp/agentfs_mount/test
+mkdir /tmp/agentharborfs_mount/test
 # Check error in Console.app or logs
 ```
 
 **Common Issues**:
 
-1. AgentFS core creation failed → Check unified Rust library
+1. AgentHarborFS core creation failed → Check unified Rust library
 2. FFI bindings incorrect → Verify function signatures match
 3. Process registration failed → Check af_register_process implementation
 
@@ -315,18 +315,18 @@ pluginkit -m -p com.apple.fskit.fsmodule
 pluginkit -m -p com.apple.fskit.fsmodule | grep AgentHarborFS
 
 # Force extension refresh
-pluginkit -a /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex
+pluginkit -a /Applications/AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex
 pluginkit -e use -i com.agentharbor.AgentHarbor.AgentHarborFS
 ```
 
 ## Architecture Notes
 
-### How AgentFS Works with FSKit
+### How AgentHarborFS Works with FSKit
 
 1. **Extension Loading**:
-   - macOS loads AgentFSKitExtension.appex when mount is requested
+   - macOS loads AgentHarborFSKitExtension.appex when mount is requested
    - `probeResource()` called to verify resource is usable
-   - `loadResource()` creates AgentFS core and FSVolume
+   - `loadResource()` creates AgentHarborFS core and FSVolume
 
 2. **Mount Process**:
    - FSKit calls `activate()` to get root directory
@@ -334,14 +334,14 @@ pluginkit -e use -i com.agentharbor.AgentHarbor.AgentHarborFS
    - Filesystem is now accessible at mount point
 
 3. **Filesystem Operations**:
-   - All operations go through FSKit → AgentFsVolume → AgentFS core (Rust)
+   - All operations go through FSKit → AgentHarborFsVolume → AgentHarborFS core (Rust)
    - Process registration tracks which PID is accessing files
    - File handles managed by handle state queue
 
 4. **Unmount Process**:
    - FSKit calls `unmount()` when user unmounts
    - FSKit calls `deactivate()` to cleanup volume
-   - `unloadResource()` destroys AgentFS core
+   - `unloadResource()` destroys AgentHarborFS core
 
 ### Memory Layout
 
@@ -351,13 +351,13 @@ AgentHarbor.app
 │   ├── MacOS/
 │   │   └── AgentHarbor (Swift executable)
 │   ├── Extensions/
-│   │   └── AgentFSKitExtension.appex
+│   │   └── AgentHarborFSKitExtension.appex
 │   │       ├── Contents/
 │   │       │   ├── MacOS/
-│   │       │   │   └── AgentFSKitExtension (Swift executable)
+│   │       │   │   └── AgentHarborFSKitExtension (Swift executable)
 │   │       │   └── Info.plist (FSKit metadata)
 │   │       └── (embedded in extension process)
-│   │           └── libagentfs_fskit_unified.a (Rust core)
+│   │           └── libagentharborfs_fskit_unified.a (Rust core)
 │   └── Info.plist (App metadata)
 ```
 
@@ -370,9 +370,9 @@ macOS Kernel VFS Layer
     ↓ (FSKit kernel interface)
 fskitd (FSKit daemon)
     ↓ (XPC to extension)
-AgentFSKitExtension process
+AgentHarborFSKitExtension process
     ↓ (Swift → Rust FFI)
-AgentFS Core (Rust)
+AgentHarborFS Core (Rust)
     ↓ (In-memory B-tree, COW, branches)
 Memory Storage
 ```

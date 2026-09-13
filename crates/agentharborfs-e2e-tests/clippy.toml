@@ -1,0 +1,18 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Clippy configuration for agentharborfs-e2e-tests
+#
+# This crate hosts the AgentHarborFS end-to-end test suite. The `test_helper`
+# binary that lives under `src/bin/` is spawned by tests and prints
+# `Usage:` / `[test-helper] ...` / per-command status directly on stderr
+# and stdout — those writes are the payload the tests read back, not
+# diagnostic logs. The Windows-only `winfsp_cygwin_fork` test surfaces
+# `[skip] ...` lines the same way when the WinFsp host can't auto-spawn.
+# Override the workspace-level ban on `println!` / `eprintln!` following
+# the pattern of the sibling e2e-tests crates.
+
+disallowed-methods = []
+
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true

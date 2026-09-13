@@ -155,8 +155,8 @@ function toTaskSessionInfo(session: Session): TaskSessionInfo {
   if (session.forkedFrom !== undefined) {
     info.forkedFrom = session.forkedFrom;
   }
-  if (session.agentfsBranchId !== undefined) {
-    info.agentfsBranchId = session.agentfsBranchId;
+  if (session.agentharborfsBranchId !== undefined) {
+    info.agentharborfsBranchId = session.agentharborfsBranchId;
   }
   if (session.baseSnapshot !== undefined) {
     info.baseSnapshot = session.baseSnapshot;

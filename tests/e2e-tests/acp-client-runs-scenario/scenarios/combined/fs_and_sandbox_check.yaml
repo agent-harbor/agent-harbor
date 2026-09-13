@@ -12,8 +12,8 @@
 # - Sandbox: Network access blocked (NetworkIsolated profile)
 #
 # References:
-# - T16.2 from test-agentfs-sandbox.sh: Write isolation
-# - T16.5 from test-agentfs-sandbox.sh: Network isolation
+# - T16.2 from test-agentharborfs-sandbox.sh: Write isolation
+# - T16.5 from test-agentharborfs-sandbox.sh: Network isolation
 #
 # ARCHITECTURE NOTE:
 #

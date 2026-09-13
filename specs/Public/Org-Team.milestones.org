@@ -257,7 +257,7 @@
       match every genuine session-owned `/sessions/:id/...` resource, including
       raw, SSE and WebSocket transports. The two active editor routes whose
       capture is contractually a task-or-session identifier, =sandbox-diff= and
-      =stash=, retain =resolve_editor_scope= plus their tenant and AgentFS owner
+      =stash=, retain =resolve_editor_scope= plus their tenant and AgentHarborFS owner
       checks. The third editor-route exclusion, =sandbox-retarget=, is instead a
       retired constant =410 Gone= route: its handler ignores the id, state and
       request and performs no resource action. It remains outside the ordinary
@@ -275,7 +275,7 @@
       explicitly org-level (`team_id IS NULL`) session is available to an org
       owner/operator but not an ordinary viewer. Child-session creation also
       preserves the authoritative nullable scope: SDK sub-sessions inherit the
-      task team and require same-scope parents, AgentFS branches inherit the
+      task team and require same-scope parents, AgentHarborFS branches inherit the
       parent session team, and VM-created sessions stamp the selected team only
       after same-scope task/parent validation.)
 

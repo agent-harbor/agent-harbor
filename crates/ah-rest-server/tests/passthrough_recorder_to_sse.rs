@@ -102,8 +102,8 @@ impl PassthroughRecorderTestHarness {
             config: config.clone(),
             session_store: session_store.clone(),
             background_session_store: session_store.clone(),
-            agentfs_snapshots: Arc::new(
-                ah_rest_server::agentfs_snapshots::AgentFsSnapshotService::new(),
+            agentharborfs_snapshots: Arc::new(
+                ah_rest_server::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
             ),
             task_controller: Some(Arc::new(controller.clone())),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),

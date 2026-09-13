@@ -691,7 +691,7 @@
 
 *** Outstanding Tasks
 
-** M6: Parallel Review Execution (AgentFS Integration)
+** M6: Parallel Review Execution (AgentHarborFS Integration)
    :PROPERTIES:
    :status: completed
    :END:

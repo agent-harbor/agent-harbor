@@ -74,7 +74,7 @@ async fn synthetic_fixture_generation_produces_stable_hashes() {
     assert!(categories.contains(&SyntheticVoicePhraseCategory::ProjectTerm));
     assert!(categories.contains(&SyntheticVoicePhraseCategory::FeedbackResponse));
     assert!(categories.contains(&SyntheticVoicePhraseCategory::ManagerTaskKickoff));
-    for term in ["AgentFS", "ACP", "MCP", "Slint", "ZFS", "WebUI"] {
+    for term in ["AgentHarborFS", "ACP", "MCP", "Slint", "ZFS", "WebUI"] {
         assert!(
             manifest.phrases.iter().any(|phrase| phrase.text.contains(term)),
             "default L2 fixture manifest should include project term {term}, log={}",
@@ -166,7 +166,7 @@ async fn clean_generated_audio_transcribes_with_fixture_asr() {
 fn metrics_known_transcript_pairs() {
     let log = TestLog::new("metrics_known_transcript_pairs");
 
-    let wer = word_error_rate("Run AgentFS tests", "run agent office tests");
+    let wer = word_error_rate("Run AgentHarborFS tests", "run agent office tests");
     assert_eq!(
         wer.distance,
         2,
@@ -211,9 +211,9 @@ fn metrics_known_transcript_pairs() {
 #[test]
 fn domain_correction_improves_project_term_recovery() {
     let mut log = TestLog::new("domain_correction_improves_project_term_recovery");
-    let terms = ["AgentFS", "ACP", "MCP", "Slint", "ZFS", "WebUI"];
+    let terms = ["AgentHarborFS", "ACP", "MCP", "Slint", "ZFS", "WebUI"];
     let mut corrections = HashMap::new();
-    corrections.insert("agent office".to_string(), "AgentFS".to_string());
+    corrections.insert("agent office".to_string(), "AgentHarborFS".to_string());
     corrections.insert("a seep".to_string(), "ACP".to_string());
     corrections.insert("em see pee".to_string(), "MCP".to_string());
     corrections.insert("slant".to_string(), "Slint".to_string());
@@ -222,7 +222,7 @@ fn domain_correction_improves_project_term_recovery() {
     let corrector = DomainErrorCorrector::new(terms.iter().map(|term| term.to_string()).collect())
         .with_known_corrections(corrections);
 
-    let reference = "AgentFS routes through ACP and MCP while Slint checks ZFS for WebUI";
+    let reference = "AgentHarborFS routes through ACP and MCP while Slint checks ZFS for WebUI";
     let raw = "agent office routes through a seep and em see pee while slant checks zed eff ess for web you eye";
     let corrected = corrector.correct(raw);
     let recovery = domain_term_recovery(reference, raw, &corrected, &terms);
@@ -245,11 +245,11 @@ fn domain_correction_improves_project_term_recovery() {
 fn leader_phrase_accepts_and_strips_default_prefix() {
     let mut log = TestLog::new("leader_phrase_accepts_and_strips_default_prefix");
     let config = LeaderPhraseConfig::default();
-    let result = strip_leader_phrase("Harbor, please run AgentFS tests.", &config);
+    let result = strip_leader_phrase("Harbor, please run AgentHarborFS tests.", &config);
 
     log.record(format!("leader result={result:?}"));
     assert!(result.accepted());
-    assert_eq!(result.command.as_deref(), Some("run AgentFS tests."));
+    assert_eq!(result.command.as_deref(), Some("run AgentHarborFS tests."));
 }
 
 #[test]
@@ -286,11 +286,11 @@ fn leader_phrase_rejects_missing_suffix_and_empty_command() {
     let config = LeaderPhraseConfig::default();
     let cases = [
         (
-            "Please run AgentFS tests",
+            "Please run AgentHarborFS tests",
             LeaderPhraseRejectReason::MissingLeader,
         ),
         (
-            "Harbor run AgentFS tests",
+            "Harbor run AgentHarborFS tests",
             LeaderPhraseRejectReason::MissingSuffix,
         ),
         ("Harbor, please", LeaderPhraseRejectReason::EmptyCommand),

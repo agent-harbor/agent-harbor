@@ -85,44 +85,44 @@ pub struct TestFilesystemCapabilities {
     /// Always true since git is a required dependency for the project.
     pub git_ready: bool,
 
-    /// Whether AgentFS overlay mode is available.
+    /// Whether AgentHarborFS overlay mode is available.
     ///
-    /// True when the AgentFS daemon socket exists and is connectable.
-    /// This indicates that AgentFS has been started for the test session.
-    pub agentfs_ready: bool,
+    /// True when the AgentHarborFS daemon socket exists and is connectable.
+    /// This indicates that AgentHarborFS has been started for the test session.
+    pub agentharborfs_ready: bool,
 
     /// Whether FSKit overlay mode is available (macOS 15.4+).
     ///
     /// True when running on macOS 15.4+ with the FSKit extension installed
-    /// and activated. Detected via `agentfs::modes::supports_fskit()`.
+    /// and activated. Detected via `agentharborfs::modes::supports_fskit()`.
     /// FSKit provides native Apple user-space filesystem support without
     /// requiring FUSE or a daemon socket.
     pub fskit_ready: bool,
 
-    /// Whether AgentFS interpose mode is available (macOS only, daemon running).
+    /// Whether AgentHarborFS interpose mode is available (macOS only, daemon running).
     ///
-    /// True when running on macOS with the AgentFS daemon socket available.
+    /// True when running on macOS with the AgentHarborFS daemon socket available.
     /// Interpose mode uses DYLD injection to intercept filesystem calls
     /// and communicate with the daemon via socket.
     pub interpose_ready: bool,
 
-    /// Path to the AgentFS FUSE mount point, if available and accessible.
+    /// Path to the AgentHarborFS FUSE mount point, if available and accessible.
     ///
     /// This is used as the temp directory base for overlay mode tests, because
-    /// the AgentFS provider requires the source path to reside inside the FUSE mount
-    /// (it probes upward for `.agentfs/control` to discover the mount root).
+    /// the AgentHarborFS provider requires the source path to reside inside the FUSE mount
+    /// (it probes upward for `.agentharborfs/control` to discover the mount root).
     ///
     /// Detected via `ah_domain_types::get_default_mount_point()` and validated
-    /// by checking for the `.agentfs/control` file.
-    pub agentfs_mount: Option<PathBuf>,
+    /// by checking for the `.agentharborfs/control` file.
+    pub agentharborfs_mount: Option<PathBuf>,
 
-    /// Whether AgentFS FUSE overlay branch directories can be used as a process cwd.
+    /// Whether AgentHarborFS FUSE overlay branch directories can be used as a process cwd.
     ///
     /// A visible mount is not enough for REST/ACP overlay execution: the agent
     /// subprocess is launched with the prepared `/branches/<id>/...` directory
     /// as its current directory, so detection must prove that path can actually
     /// be used for process launch.
-    pub agentfs_overlay_cwd_ready: bool,
+    pub agentharborfs_overlay_cwd_ready: bool,
 
     /// Whether the sandbox provider is available.
     ///
@@ -196,9 +196,9 @@ impl TestFilesystemCapabilities {
         // This daemon handles privileged ZFS/Btrfs operations without requiring root
         // See specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
         let daemon_available = if autospawn_daemon {
-            Self::check_agentfs_socket_with_autospawn()
+            Self::check_agentharborfs_socket_with_autospawn()
         } else {
-            Self::probe_existing_agentfs_socket()
+            Self::probe_existing_agentharborfs_socket()
         };
         // Detect ZFS availability
         // ZFS operations can be performed via daemon (no root needed) or directly (root needed)
@@ -272,45 +272,45 @@ impl TestFilesystemCapabilities {
         let git_ready = true;
         status_messages.push("Git: ready".to_string());
 
-        // Detect AgentFS daemon socket availability
+        // Detect AgentHarborFS daemon socket availability
         if daemon_available {
-            status_messages.push("AgentFS: daemon socket available".to_string());
+            status_messages.push("AgentHarborFS: daemon socket available".to_string());
         } else {
-            status_messages.push("AgentFS: daemon not running".to_string());
+            status_messages.push("AgentHarborFS: daemon not running".to_string());
         }
 
-        // Detect AgentFS mount point availability (needed for overlay mode).
+        // Detect AgentHarborFS mount point availability (needed for overlay mode).
         // On Unix, the daemon creates a FUSE mount. On Windows, the WinFsp host
         // provides the mount directly at a drive letter without a daemon socket.
         // Check the mount point unconditionally so cow-overlay works on both.
         let mount_point = ah_domain_types::get_default_mount_point();
-        let control = mount_point.join(".agentfs").join("control");
-        let agentfs_mount = if control.exists() {
+        let control = mount_point.join(".agentharborfs").join("control");
+        let agentharborfs_mount = if control.exists() {
             status_messages.push(format!(
-                "AgentFS mount: {} (available)",
+                "AgentHarborFS mount: {} (available)",
                 mount_point.display()
             ));
             Some(mount_point)
         } else {
             status_messages.push(format!(
-                "AgentFS mount: {} (not found)",
+                "AgentHarborFS mount: {} (not found)",
                 mount_point.display()
             ));
             None
         };
 
-        let agentfs_overlay_cwd_ready = agentfs_mount.as_deref().is_some_and(|mount| {
-            match Self::probe_agentfs_overlay_process_cwd(mount) {
+        let agentharborfs_overlay_cwd_ready = agentharborfs_mount.as_deref().is_some_and(|mount| {
+            match Self::probe_agentharborfs_overlay_process_cwd(mount) {
                 Ok(()) => {
                     status_messages.push(format!(
-                        "AgentFS overlay cwd: {} (available)",
+                        "AgentHarborFS overlay cwd: {} (available)",
                         mount.display()
                     ));
                     true
                 }
                 Err(reason) => {
                     status_messages.push(format!(
-                        "AgentFS overlay cwd: {} (not available: {})",
+                        "AgentHarborFS overlay cwd: {} (not available: {})",
                         mount.display(),
                         reason
                     ));
@@ -324,7 +324,7 @@ impl TestFilesystemCapabilities {
         // The FSKit extension being *installed* (`supports_fskit()`) is necessary
         // but NOT sufficient for the `overlay_fskit` working-copy mode: delegated
         // REST provisioning needs a shared, live, handoff-able FSKit mount pinned
-        // via `AGENTFS_FSKIT_MOUNT_POINT` (see `resolve_shared_fskit_mount` in the
+        // via `AGENTHARBORFS_FSKIT_MOUNT_POINT` (see `resolve_shared_fskit_mount` in the
         // REST executor). Without one — a missing/stale `fskit_mount.current`
         // pointer, or a phantom/wedged extension that fails the control-RPC
         // liveness probe — the delegated agent falls back to an *owned* mount it
@@ -333,13 +333,13 @@ impl TestFilesystemCapabilities {
         // hosts, mirroring the strict runtime probes that already gate the generic
         // `overlay` mode and the daemon-gated `overlay_interpose` mode.
         #[cfg(target_os = "macos")]
-        let fskit_extension_installed = agentfs::modes::supports_fskit();
+        let fskit_extension_installed = agentharborfs::modes::supports_fskit();
         #[cfg(not(target_os = "macos"))]
         let fskit_extension_installed = false;
 
         #[cfg(target_os = "macos")]
         let fskit_ready = fskit_extension_installed
-            && ah_fs_snapshots::AgentFsProvider::shared_fskit_mount_usable();
+            && ah_fs_snapshots::AgentHarborFsProvider::shared_fskit_mount_usable();
         #[cfg(not(target_os = "macos"))]
         let fskit_ready = false;
 
@@ -357,7 +357,7 @@ impl TestFilesystemCapabilities {
             status_messages.push("FSKit: not available".to_string());
         }
 
-        // Detect AgentFS interpose mode availability (macOS only, requires daemon)
+        // Detect AgentHarborFS interpose mode availability (macOS only, requires daemon)
         #[cfg(target_os = "macos")]
         let interpose_ready = daemon_available;
         #[cfg(not(target_os = "macos"))]
@@ -365,15 +365,15 @@ impl TestFilesystemCapabilities {
 
         if interpose_ready {
             status_messages
-                .push("Interpose: available (AgentFS daemon + DYLD injection)".to_string());
+                .push("Interpose: available (AgentHarborFS daemon + DYLD injection)".to_string());
         } else if cfg!(target_os = "macos") {
             status_messages.push("Interpose: not available (daemon not running)".to_string());
         } else {
             status_messages.push("Interpose: not available (macOS only)".to_string());
         }
 
-        // AgentFS is ready if the daemon socket exists OR the mount is directly accessible
-        let agentfs_ready = daemon_available || agentfs_mount.is_some();
+        // AgentHarborFS is ready if the daemon socket exists OR the mount is directly accessible
+        let agentharborfs_ready = daemon_available || agentharborfs_mount.is_some();
 
         // Detect sandbox availability
         let sandbox_ready = Self::check_user_namespace_support();
@@ -439,9 +439,9 @@ impl TestFilesystemCapabilities {
             zfs_daemon_socket,
             btrfs_daemon_socket,
             git_ready,
-            agentfs_ready,
-            agentfs_mount,
-            agentfs_overlay_cwd_ready,
+            agentharborfs_ready,
+            agentharborfs_mount,
+            agentharborfs_overlay_cwd_ready,
             fskit_ready,
             interpose_ready,
             sandbox_ready,
@@ -461,7 +461,7 @@ impl TestFilesystemCapabilities {
         caps
     }
 
-    fn probe_agentfs_overlay_process_cwd(mount_point: &Path) -> Result<(), String> {
+    fn probe_agentharborfs_overlay_process_cwd(mount_point: &Path) -> Result<(), String> {
         static PROBE: OnceLock<(PathBuf, Result<(), String>)> = OnceLock::new();
 
         if let Some((cached_mount, cached_result)) = PROBE.get() {
@@ -470,29 +470,30 @@ impl TestFilesystemCapabilities {
             }
         }
 
-        let result = Self::run_agentfs_overlay_process_cwd_probe(mount_point);
+        let result = Self::run_agentharborfs_overlay_process_cwd_probe(mount_point);
         let _ = PROBE.set((mount_point.to_path_buf(), result.clone()));
         result
     }
 
-    fn run_agentfs_overlay_process_cwd_probe(mount_point: &Path) -> Result<(), String> {
+    fn run_agentharborfs_overlay_process_cwd_probe(mount_point: &Path) -> Result<(), String> {
         let repo = tempfile::Builder::new()
-            .prefix(".agentfs-overlay-cwd-probe.")
+            .prefix(".agentharborfs-overlay-cwd-probe.")
             .tempdir_in(mount_point)
             .map_err(|err| format!("create probe workspace: {err}"))?;
 
-        let provider =
-            ah_fs_snapshots::AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
+        let provider = ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+            ah_fs_snapshots::AgentHarborFsMode::Fuse,
+        );
         let workspace = provider
             .prepare_writable_workspace(repo.path(), WorkingCopyMode::CowOverlay)
-            .map_err(|err| format!("prepare AgentFS branch workspace: {err}"))?;
+            .map_err(|err| format!("prepare AgentHarborFS branch workspace: {err}"))?;
 
         let spawn_result = Self::spawn_success_in_current_dir(&workspace.exec_path);
         if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
             debug!(
                 cleanup_token = %workspace.cleanup_token,
                 error = %err,
-                "AgentFS overlay cwd probe cleanup failed"
+                "AgentHarborFS overlay cwd probe cleanup failed"
             );
         }
 
@@ -527,24 +528,24 @@ impl TestFilesystemCapabilities {
         Command::new("true")
     }
 
-    /// Check if the AgentFS daemon socket exists and is connectable, spawning
+    /// Check if the AgentHarborFS daemon socket exists and is connectable, spawning
     /// a per-worktree daemon as the current user if one isn't already running.
     ///
     /// The auto-spawned daemon **does not** have privileged (`sudo`) access,
     /// so it can satisfy only socket-only callers (e.g. REST overlay-mode
     /// tests).  Callers needing privileged ZFS/Btrfs operations should use
-    /// [`Self::probe_existing_agentfs_socket`] which only finds the official
+    /// [`Self::probe_existing_agentharborfs_socket`] which only finds the official
     /// daemon (started by `just start-ah-fs-snapshots-daemon`, which runs
     /// the daemon as root).
-    fn check_agentfs_socket_with_autospawn() -> bool {
-        if Self::probe_existing_agentfs_socket() {
+    fn check_agentharborfs_socket_with_autospawn() -> bool {
+        if Self::probe_existing_agentharborfs_socket() {
             return true;
         }
 
         // Try to start the daemon ourselves (Unix only).
         #[cfg(unix)]
-        if Self::ensure_test_agentfs_daemon() {
-            return Self::probe_existing_agentfs_socket();
+        if Self::ensure_test_agentharborfs_daemon() {
+            return Self::probe_existing_agentharborfs_socket();
         }
 
         // On Windows, check named pipe location for daemon
@@ -553,7 +554,7 @@ impl TestFilesystemCapabilities {
             if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
                 let run_dir = format!("{}\\AgentHarbor\\run", local_app_data);
                 if std::path::Path::new(&run_dir).exists() {
-                    debug!("Found AgentFS run dir on Windows: {}", run_dir);
+                    debug!("Found AgentHarborFS run dir on Windows: {}", run_dir);
                     // The daemon socket on Windows is a named pipe, which doesn't appear
                     // as a filesystem path. The presence of the run directory suggests
                     // the daemon may be configured. Full named-pipe connect check could
@@ -566,21 +567,21 @@ impl TestFilesystemCapabilities {
     }
 
     /// Probe for an already-running daemon socket without attempting to start one.
-    fn probe_existing_agentfs_socket() -> bool {
-        for path in Self::current_worktree_agentfs_socket_candidates() {
-            if Self::agentfs_socket_responds(&path) {
-                debug!("Found AgentFS socket at: {}", path);
+    fn probe_existing_agentharborfs_socket() -> bool {
+        for path in Self::current_worktree_agentharborfs_socket_candidates() {
+            if Self::agentharborfs_socket_responds(&path) {
+                debug!("Found AgentHarborFS socket at: {}", path);
                 return true;
             }
         }
         false
     }
 
-    fn current_worktree_agentfs_socket_candidates() -> Vec<String> {
+    fn current_worktree_agentharborfs_socket_candidates() -> Vec<String> {
         let mut socket_paths = Vec::new();
 
         // First, try using the daemonctl to get the worktree-specific socket path.
-        if let Some(path) = Self::worktree_agentfs_socket_path() {
+        if let Some(path) = Self::worktree_agentharborfs_socket_path() {
             push_socket_candidate(&mut socket_paths, path);
         }
 
@@ -588,15 +589,15 @@ impl TestFilesystemCapabilities {
         // SOCKET_ENV_VAR mirrors DaemonClient::SOCKET_ENV_VAR but is replicated
         // here so non-unix targets (where the `client` module is cfg-gated out)
         // still compile.
-        for var in ["AH_FS_SNAPSHOTS_DAEMON_SOCKET", "AGENTFS_SOCKET"] {
+        for var in ["AH_FS_SNAPSHOTS_DAEMON_SOCKET", "AGENTHARBORFS_SOCKET"] {
             if let Ok(socket_path) = std::env::var(var) {
                 push_socket_candidate(&mut socket_paths, socket_path);
             }
         }
 
         // Fall back to checking standard socket locations.
-        push_socket_candidate(&mut socket_paths, "/run/agentfs/daemon.sock");
-        push_socket_candidate(&mut socket_paths, "/tmp/agentfs/daemon.sock");
+        push_socket_candidate(&mut socket_paths, "/run/agentharborfs/daemon.sock");
+        push_socket_candidate(&mut socket_paths, "/tmp/agentharborfs/daemon.sock");
         if let Ok(uid) = std::env::var("UID").or_else(|_| {
             Command::new("id")
                 .arg("-u")
@@ -608,20 +609,20 @@ impl TestFilesystemCapabilities {
         }) {
             push_socket_candidate(
                 &mut socket_paths,
-                format!("/run/user/{}/agentfsd/ah-fs-snapshots-daemon", uid),
+                format!("/run/user/{}/agentharborfsd/ah-fs-snapshots-daemon", uid),
             );
         }
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
             push_socket_candidate(
                 &mut socket_paths,
-                format!("{}/agentfsd/ah-fs-snapshots-daemon", runtime_dir),
+                format!("{}/agentharborfsd/ah-fs-snapshots-daemon", runtime_dir),
             );
         }
         socket_paths
     }
 
-    fn privileged_agentfs_socket_candidates() -> Vec<String> {
-        let mut socket_paths = Self::current_worktree_agentfs_socket_candidates();
+    fn privileged_agentharborfs_socket_candidates() -> Vec<String> {
+        let mut socket_paths = Self::current_worktree_agentharborfs_socket_candidates();
 
         if let Ok(uid) = std::env::var("UID").or_else(|_| {
             Command::new("id")
@@ -632,15 +633,15 @@ impl TestFilesystemCapabilities {
                 .map(|s| s.trim().to_string())
                 .ok_or(std::env::VarError::NotPresent)
         }) {
-            push_agentfsd_directory_socket_candidates(
+            push_agentharborfsd_directory_socket_candidates(
                 &mut socket_paths,
-                std::path::Path::new("/run/user").join(uid).join("agentfsd"),
+                std::path::Path::new("/run/user").join(uid).join("agentharborfsd"),
             );
         }
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            push_agentfsd_directory_socket_candidates(
+            push_agentharborfsd_directory_socket_candidates(
                 &mut socket_paths,
-                std::path::Path::new(&runtime_dir).join("agentfsd"),
+                std::path::Path::new(&runtime_dir).join("agentharborfsd"),
             );
         }
 
@@ -648,18 +649,18 @@ impl TestFilesystemCapabilities {
     }
 
     #[cfg(unix)]
-    fn agentfs_socket_responds(path: &str) -> bool {
+    fn agentharborfs_socket_responds(path: &str) -> bool {
         std::path::Path::new(path).exists() && DaemonClient::with_socket_path(path).ping().is_ok()
     }
 
     #[cfg(not(unix))]
-    fn agentfs_socket_responds(_path: &str) -> bool {
+    fn agentharborfs_socket_responds(_path: &str) -> bool {
         false
     }
 
-    /// Resolve the worktree-specific AgentFS socket path via the daemonctl
+    /// Resolve the worktree-specific AgentHarborFS socket path via the daemonctl
     /// helper (preferred) or the daemon binary's `print-socket-path` subcommand.
-    fn worktree_agentfs_socket_path() -> Option<String> {
+    fn worktree_agentharborfs_socket_path() -> Option<String> {
         let candidates = [
             "ah-fs-snapshots-daemonctl".to_string(),
             Self::workspace_target_binary("ah-fs-snapshots-daemonctl"),
@@ -699,19 +700,19 @@ impl TestFilesystemCapabilities {
     /// File-locks the spawn attempt so multiple parallel test processes do not
     /// race to launch the same daemon.
     #[cfg(unix)]
-    fn ensure_test_agentfs_daemon() -> bool {
+    fn ensure_test_agentharborfs_daemon() -> bool {
         use fs2::FileExt;
         use std::fs::OpenOptions;
         use std::time::{Duration, Instant};
 
-        let socket_path = match Self::worktree_agentfs_socket_path() {
+        let socket_path = match Self::worktree_agentharborfs_socket_path() {
             Some(p) => p,
             None => {
-                debug!("ensure_test_agentfs_daemon: no worktree socket path resolvable");
+                debug!("ensure_test_agentharborfs_daemon: no worktree socket path resolvable");
                 return false;
             }
         };
-        if Self::agentfs_socket_responds(&socket_path) {
+        if Self::agentharborfs_socket_responds(&socket_path) {
             return true;
         }
 
@@ -720,7 +721,7 @@ impl TestFilesystemCapabilities {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
         if let Err(e) = std::fs::create_dir_all(&socket_dir) {
-            debug!("ensure_test_agentfs_daemon: failed to create socket dir: {e}");
+            debug!("ensure_test_agentharborfs_daemon: failed to create socket dir: {e}");
             return false;
         }
         let lock_path = socket_dir.join("test-spawn.lock");
@@ -733,18 +734,18 @@ impl TestFilesystemCapabilities {
         {
             Ok(f) => f,
             Err(e) => {
-                debug!("ensure_test_agentfs_daemon: open lock {lock_path:?}: {e}");
+                debug!("ensure_test_agentharborfs_daemon: open lock {lock_path:?}: {e}");
                 return false;
             }
         };
         if let Err(e) = lock_file.lock_exclusive() {
-            debug!("ensure_test_agentfs_daemon: lock_exclusive: {e}");
+            debug!("ensure_test_agentharborfs_daemon: lock_exclusive: {e}");
             return false;
         }
 
         // Re-check after acquiring the lock — another process may have spawned
         // the daemon while we were waiting.
-        if Self::agentfs_socket_responds(&socket_path) {
+        if Self::agentharborfs_socket_responds(&socket_path) {
             let _ = fs2::FileExt::unlock(&lock_file);
             return true;
         }
@@ -756,7 +757,7 @@ impl TestFilesystemCapabilities {
         if !std::path::Path::new(&daemon_bin).exists()
             && which::which("ah-fs-snapshots-daemon").is_err()
         {
-            debug!("ensure_test_agentfs_daemon: daemon binary not found");
+            debug!("ensure_test_agentharborfs_daemon: daemon binary not found");
             let _ = fs2::FileExt::unlock(&lock_file);
             return false;
         }
@@ -767,7 +768,7 @@ impl TestFilesystemCapabilities {
         };
 
         info!(
-            "ensure_test_agentfs_daemon: starting daemon at socket {} (binary {})",
+            "ensure_test_agentharborfs_daemon: starting daemon at socket {} (binary {})",
             socket_path, bin
         );
 
@@ -779,7 +780,7 @@ impl TestFilesystemCapabilities {
         let log_file = match OpenOptions::new().create(true).append(true).open(&log_path) {
             Ok(f) => f,
             Err(e) => {
-                debug!("ensure_test_agentfs_daemon: open log {log_path:?}: {e}");
+                debug!("ensure_test_agentharborfs_daemon: open log {log_path:?}: {e}");
                 let _ = fs2::FileExt::unlock(&lock_file);
                 return false;
             }
@@ -787,7 +788,7 @@ impl TestFilesystemCapabilities {
         let log_dup = match log_file.try_clone() {
             Ok(f) => f,
             Err(e) => {
-                debug!("ensure_test_agentfs_daemon: clone log fd: {e}");
+                debug!("ensure_test_agentharborfs_daemon: clone log fd: {e}");
                 let _ = fs2::FileExt::unlock(&lock_file);
                 return false;
             }
@@ -815,7 +816,7 @@ impl TestFilesystemCapabilities {
             cmd.spawn()
         };
         if let Err(e) = spawn_result {
-            debug!("ensure_test_agentfs_daemon: spawn failed: {e}");
+            debug!("ensure_test_agentharborfs_daemon: spawn failed: {e}");
             let _ = fs2::FileExt::unlock(&lock_file);
             return false;
         }
@@ -838,30 +839,30 @@ impl TestFilesystemCapabilities {
             std::thread::sleep(Duration::from_millis(100));
         }
         debug!(
-            "ensure_test_agentfs_daemon: socket {} did not appear within deadline",
+            "ensure_test_agentharborfs_daemon: socket {} did not appear within deadline",
             socket_path
         );
         let _ = fs2::FileExt::unlock(&lock_file);
         false
     }
 
-    /// Returns the socket path for an AgentFS daemon that exists *and* can
+    /// Returns the socket path for an AgentHarborFS daemon that exists *and* can
     /// handle privileged/delegated filesystem operations for the configured test
     /// filesystems.
     ///
     /// Snapshot tests must not set `AH_FS_SNAPSHOTS_DAEMON_SOCKET` globally:
-    /// that leaks into unrelated AgentFS sandbox tests.  Instead, callers use
+    /// that leaks into unrelated AgentHarborFS sandbox tests.  Instead, callers use
     /// the returned socket with `DaemonClient::with_socket_path`.
-    pub fn privileged_agentfs_daemon_socket_path() -> Option<String> {
-        Self::privileged_agentfs_socket_candidates().into_iter().find(|path| {
-            Self::agentfs_socket_responds(path)
+    pub fn privileged_agentharborfs_daemon_socket_path() -> Option<String> {
+        Self::privileged_agentharborfs_socket_candidates().into_iter().find(|path| {
+            Self::agentharborfs_socket_responds(path)
                 && Self::socket_path_looks_privileged(std::path::Path::new(path))
         })
     }
 
-    /// Returns `true` if a privileged AgentFS daemon is discoverable.
-    pub fn privileged_agentfs_daemon_available() -> bool {
-        Self::privileged_agentfs_daemon_socket_path().is_some()
+    /// Returns `true` if a privileged AgentHarborFS daemon is discoverable.
+    pub fn privileged_agentharborfs_daemon_available() -> bool {
+        Self::privileged_agentharborfs_daemon_socket_path().is_some()
     }
 
     /// Find a privileged daemon that explicitly authorizes the configured ZFS
@@ -873,9 +874,9 @@ impl TestFilesystemCapabilities {
         #[cfg(unix)]
         {
             first_authorized_daemon_socket(
-                Self::privileged_agentfs_socket_candidates(),
+                Self::privileged_agentharborfs_socket_candidates(),
                 |path| {
-                    Self::agentfs_socket_responds(path)
+                    Self::agentharborfs_socket_responds(path)
                         && Self::socket_path_looks_privileged(std::path::Path::new(path))
                 },
                 |path| {
@@ -900,9 +901,9 @@ impl TestFilesystemCapabilities {
         {
             let path = path.to_string_lossy();
             first_authorized_daemon_socket(
-                Self::privileged_agentfs_socket_candidates(),
+                Self::privileged_agentharborfs_socket_candidates(),
                 |socket| {
-                    Self::agentfs_socket_responds(socket)
+                    Self::agentharborfs_socket_responds(socket)
                         && Self::socket_path_looks_privileged(std::path::Path::new(socket))
                 },
                 |socket| DaemonClient::with_socket_path(socket).qgroup_show_btrfs(&path).is_ok(),
@@ -1057,7 +1058,7 @@ impl TestFilesystemCapabilities {
     /// Working copy modes (--working-copy flag):
     /// - `in_place` / `in-place`: No isolation, direct repository access
     /// - `worktree` / `git_worktree`: Git worktree-based isolation
-    /// - `cow_overlay` / `cow-overlay` / `overlay`: Copy-on-write overlay (ZFS/Btrfs/AgentFS)
+    /// - `cow_overlay` / `cow-overlay` / `overlay`: Copy-on-write overlay (ZFS/Btrfs/AgentHarborFS)
     /// - `auto`: Auto-select based on available providers
     ///
     /// Note: Accepts both snake_case (internal) and kebab-case (CLI) formats.
@@ -1068,15 +1069,15 @@ impl TestFilesystemCapabilities {
             // Transport-specific overlay modes
             "overlay_fskit" | "overlay-fskit" => self.fskit_ready,
             "overlay_interpose" | "overlay-interpose" => self.interpose_ready,
-            // Generic `overlay` maps to the AgentFS FUSE mount path in the REST
+            // Generic `overlay` maps to the AgentHarborFS FUSE mount path in the REST
             // harness. A daemon socket alone is not sufficient: the source path
-            // must live under a mount with `.agentfs/control` for preparation to
+            // must live under a mount with `.agentharborfs/control` for preparation to
             // work. ZFS/Btrfs coverage uses the explicit `cow-overlay` mode.
-            "overlay" => self.agentfs_overlay_cwd_ready,
+            "overlay" => self.agentharborfs_overlay_cwd_ready,
             "cow_overlay" | "cow-overlay" => {
                 self.fskit_ready
                     || self.interpose_ready
-                    || self.agentfs_overlay_cwd_ready
+                    || self.agentharborfs_overlay_cwd_ready
                     || self.zfs_ready
                     || self.btrfs_ready
             }
@@ -1088,9 +1089,9 @@ impl TestFilesystemCapabilities {
     /// Select the most specific REST working-copy mode that provides CoW
     /// isolation on this host.
     ///
-    /// The REST executor distinguishes the legacy AgentFS `overlay` alias
+    /// The REST executor distinguishes the legacy AgentHarborFS `overlay` alias
     /// from the explicit native `cow-overlay` path. Prefer an available
-    /// AgentFS transport first, then fall back to ZFS/Btrfs rather than
+    /// AgentHarborFS transport first, then fall back to ZFS/Btrfs rather than
     /// reporting overlay support as unavailable on a native-CoW host.
     pub fn preferred_rest_overlay_mode(&self) -> Option<&'static str> {
         if self.is_mode_available("overlay") {
@@ -1111,7 +1112,7 @@ impl TestFilesystemCapabilities {
     /// Provider types (--fs-snapshots flag):
     /// - `zfs`: ZFS snapshots and clones
     /// - `btrfs`: Btrfs subvolume snapshots
-    /// - `agentfs`: AgentFS user-space filesystem
+    /// - `agentharborfs`: AgentHarborFS user-space filesystem
     /// - `git`: Git-based snapshots using worktrees
     /// - `disable`: No snapshotting
     /// - `auto`: Auto-detect best available provider
@@ -1119,7 +1120,7 @@ impl TestFilesystemCapabilities {
         match provider {
             "zfs" => self.zfs_ready,
             "btrfs" => self.btrfs_ready,
-            "agentfs" => self.agentfs_ready,
+            "agentharborfs" => self.agentharborfs_ready,
             "git" => self.git_ready,
             "disable" => true,
             "auto" => true,
@@ -1249,8 +1250,8 @@ impl TestFilesystemCapabilities {
         if self.btrfs_ready {
             parts.push("Btrfs");
         }
-        if self.agentfs_ready {
-            parts.push("AgentFS");
+        if self.agentharborfs_ready {
+            parts.push("AgentHarborFS");
         }
         if self.fskit_ready {
             parts.push("FSKit");
@@ -1278,11 +1279,11 @@ fn push_socket_candidate(socket_paths: &mut Vec<String>, path: impl Into<String>
     socket_paths.push(path);
 }
 
-fn push_agentfsd_directory_socket_candidates(
+fn push_agentharborfsd_directory_socket_candidates(
     socket_paths: &mut Vec<String>,
-    agentfsd_dir: std::path::PathBuf,
+    agentharborfsd_dir: std::path::PathBuf,
 ) {
-    let entries = match std::fs::read_dir(agentfsd_dir) {
+    let entries = match std::fs::read_dir(agentharborfsd_dir) {
         Ok(entries) => entries,
         Err(_) => return,
     };
@@ -1633,11 +1634,11 @@ mod tests {
         eprintln!("=== Overlay Transport Detection ===");
         eprintln!("fskit_ready: {}", caps.fskit_ready);
         eprintln!("interpose_ready: {}", caps.interpose_ready);
-        eprintln!("agentfs_ready: {}", caps.agentfs_ready);
-        eprintln!("agentfs_mount: {:?}", caps.agentfs_mount);
+        eprintln!("agentharborfs_ready: {}", caps.agentharborfs_ready);
+        eprintln!("agentharborfs_mount: {:?}", caps.agentharborfs_mount);
         eprintln!(
-            "agentfs_overlay_cwd_ready: {}",
-            caps.agentfs_overlay_cwd_ready
+            "agentharborfs_overlay_cwd_ready: {}",
+            caps.agentharborfs_overlay_cwd_ready
         );
         eprintln!("summary: {}", caps.summary());
         eprintln!("available modes: {:?}", modes);
@@ -1667,34 +1668,34 @@ mod tests {
             );
         }
 
-        // Generic overlay should work only when AgentFS FUSE branch directories
+        // Generic overlay should work only when AgentHarborFS FUSE branch directories
         // can be used as process working directories.
-        if caps.agentfs_overlay_cwd_ready {
+        if caps.agentharborfs_overlay_cwd_ready {
             assert!(
                 caps.is_mode_available("overlay"),
-                "generic overlay should be available when AgentFS branch cwd launch is ready"
+                "generic overlay should be available when AgentHarborFS branch cwd launch is ready"
             );
         } else {
             assert!(
                 !caps.is_mode_available("overlay"),
-                "generic overlay must not be available without AgentFS branch cwd launch"
+                "generic overlay must not be available without AgentHarborFS branch cwd launch"
             );
         }
     }
 
     #[test]
-    fn generic_overlay_requires_agentfs_mount_not_socket_or_native_snapshots() {
+    fn generic_overlay_requires_agentharborfs_mount_not_socket_or_native_snapshots() {
         let caps = TestFilesystemCapabilities {
             zfs_ready: true,
             btrfs_ready: true,
             zfs_daemon_socket: None,
             btrfs_daemon_socket: None,
             git_ready: true,
-            agentfs_ready: true,
+            agentharborfs_ready: true,
             fskit_ready: false,
             interpose_ready: false,
-            agentfs_mount: None,
-            agentfs_overlay_cwd_ready: false,
+            agentharborfs_mount: None,
+            agentharborfs_overlay_cwd_ready: false,
             sandbox_ready: true,
             test_root: None,
             opencode_available: false,
@@ -1709,7 +1710,7 @@ mod tests {
 
         assert!(
             !caps.is_mode_available("overlay"),
-            "generic overlay needs an AgentFS mount, not just a daemon socket"
+            "generic overlay needs an AgentHarborFS mount, not just a daemon socket"
         );
         assert!(
             caps.is_mode_available("cow-overlay"),
@@ -1718,7 +1719,7 @@ mod tests {
         assert_eq!(
             caps.preferred_rest_overlay_mode(),
             Some("cow-overlay"),
-            "REST overlay tests should use a ready native CoW provider when AgentFS is unavailable"
+            "REST overlay tests should use a ready native CoW provider when AgentHarborFS is unavailable"
         );
         assert_eq!(
             caps.available_working_copy_modes(),
@@ -1727,7 +1728,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_overlay_requires_agentfs_branch_cwd_launch_not_just_mount() {
+    fn generic_overlay_requires_agentharborfs_branch_cwd_launch_not_just_mount() {
         let mount = tempfile::tempdir().expect("temp mount placeholder");
         let caps = TestFilesystemCapabilities {
             zfs_ready: false,
@@ -1735,11 +1736,11 @@ mod tests {
             zfs_daemon_socket: None,
             btrfs_daemon_socket: None,
             git_ready: true,
-            agentfs_ready: true,
+            agentharborfs_ready: true,
             fskit_ready: false,
             interpose_ready: false,
-            agentfs_mount: Some(mount.path().to_path_buf()),
-            agentfs_overlay_cwd_ready: false,
+            agentharborfs_mount: Some(mount.path().to_path_buf()),
+            agentharborfs_overlay_cwd_ready: false,
             sandbox_ready: true,
             test_root: None,
             opencode_available: false,
@@ -1758,12 +1759,12 @@ mod tests {
         );
         assert!(
             !caps.is_mode_available("cow-overlay"),
-            "AgentFS must not make cow-overlay available when branch cwd launch fails"
+            "AgentHarborFS must not make cow-overlay available when branch cwd launch fails"
         );
     }
 
     #[test]
-    fn generic_overlay_available_when_agentfs_branch_cwd_launch_is_ready() {
+    fn generic_overlay_available_when_agentharborfs_branch_cwd_launch_is_ready() {
         let mount = tempfile::tempdir().expect("temp mount placeholder");
         let caps = TestFilesystemCapabilities {
             zfs_ready: false,
@@ -1771,11 +1772,11 @@ mod tests {
             zfs_daemon_socket: None,
             btrfs_daemon_socket: None,
             git_ready: true,
-            agentfs_ready: true,
+            agentharborfs_ready: true,
             fskit_ready: false,
             interpose_ready: false,
-            agentfs_mount: Some(mount.path().to_path_buf()),
-            agentfs_overlay_cwd_ready: true,
+            agentharborfs_mount: Some(mount.path().to_path_buf()),
+            agentharborfs_overlay_cwd_ready: true,
             sandbox_ready: true,
             test_root: None,
             opencode_available: false,
@@ -1794,12 +1795,12 @@ mod tests {
         );
         assert!(
             caps.is_mode_available("cow-overlay"),
-            "AgentFS should make cow-overlay available once branch cwd launch is ready"
+            "AgentHarborFS should make cow-overlay available once branch cwd launch is ready"
         );
         assert_eq!(
             caps.preferred_rest_overlay_mode(),
             Some("overlay"),
-            "the AgentFS REST alias should take precedence when its branch cwd is usable"
+            "the AgentHarborFS REST alias should take precedence when its branch cwd is usable"
         );
     }
 

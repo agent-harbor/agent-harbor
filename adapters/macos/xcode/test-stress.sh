@@ -2,7 +2,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Stress testing and benchmarking script for AgentFS
+# Stress testing and benchmarking script for AgentHarborFS
 # Performs performance benchmarks and stress tests on filesystem operations
 
 set -e
@@ -57,7 +57,7 @@ benchmark_file_creation() {
   create_device "$SMALL_DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     echo "Skipping file creation benchmark - mount failed"
     return 0
   fi
@@ -81,7 +81,7 @@ benchmark_file_reading() {
   create_device "$SMALL_DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     echo "Skipping file reading benchmark - mount failed"
     return 0
   fi
@@ -110,7 +110,7 @@ benchmark_large_files() {
   create_device "$LARGE_DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     echo "Skipping large file benchmark - mount failed"
     return 0
   fi
@@ -137,7 +137,7 @@ benchmark_directory_operations() {
   create_device "$SMALL_DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     echo "Skipping directory benchmark - mount failed"
     return 0
   fi
@@ -166,7 +166,7 @@ stress_many_files() {
   create_device "$LARGE_DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     echo "Skipping many files stress test - mount failed"
     return 0
   fi
@@ -203,7 +203,7 @@ stress_deep_directories() {
   create_device "$SMALL_DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     echo "Skipping deep directories stress test - mount failed"
     return 0
   fi
@@ -243,7 +243,7 @@ stress_concurrent_access() {
   create_device "$LARGE_DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     echo "Skipping concurrent access stress test - mount failed"
     return 0
   fi
@@ -282,7 +282,7 @@ stress_snapshots_branches() {
   create_device "$SMALL_DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     echo "Skipping snapshot/branch stress test - mount failed"
     return 0
   fi
@@ -296,7 +296,7 @@ stress_snapshots_branches() {
 
   # Create snapshot
   time_operation "Create snapshot" "
-        echo '{\"create\": {\"name\": \"stress_snapshot\"}}' > \"$mount_point/.agentfs/snapshot\"
+        echo '{\"create\": {\"name\": \"stress_snapshot\"}}' > \"$mount_point/.agentharborfs/snapshot\"
     "
 
   # Modify files
@@ -306,13 +306,13 @@ stress_snapshots_branches() {
 
   # Create branch
   time_operation "Create branch from snapshot" "
-        echo '{\"create\": {\"from_snapshot\": \"stress_snapshot\", \"name\": \"stress_branch\"}}' > \"$mount_point/.agentfs/branch\"
+        echo '{\"create\": {\"from_snapshot\": \"stress_snapshot\", \"name\": \"stress_branch\"}}' > \"$mount_point/.agentharborfs/branch\"
     "
 
   # List snapshots and branches
   time_operation "List snapshots and branches" "
-        cat \"$mount_point/.agentfs/snapshot\" >/dev/null 2>&1 || true
-        cat \"$mount_point/.agentfs/branch\" >/dev/null 2>&1 || true
+        cat \"$mount_point/.agentharborfs/snapshot\" >/dev/null 2>&1 || true
+        cat \"$mount_point/.agentharborfs/branch\" >/dev/null 2>&1 || true
     "
 
   unmount_device "$mount_point"
@@ -376,9 +376,9 @@ generate_report() {
   done
 
   # Save detailed results to file
-  local results_file="/tmp/agentfs-stress-results-$(date +%Y%m%d-%H%M%S).txt"
+  local results_file="/tmp/agentharborfs-stress-results-$(date +%Y%m%d-%H%M%S).txt"
   {
-    echo "AgentFS Stress Test Results"
+    echo "AgentHarborFS Stress Test Results"
     echo "Generated: $(date)"
     echo "Iterations: $BENCHMARK_ITERATIONS"
     echo ""
@@ -418,7 +418,7 @@ monitor_resources() {
   {
     local start_time=$(date +%s)
     while [ $(($(date +%s) - start_time)) -lt "$duration" ]; do
-      echo "$(date +%s): CPU=$(ps aux | awk 'NR>1 {sum+=$3} END {print sum}'), Memory=$(vm_stat | grep 'Pages free' | awk '{print $3}')" >>/tmp/agentfs-resource-monitor.log
+      echo "$(date +%s): CPU=$(ps aux | awk 'NR>1 {sum+=$3} END {print sum}'), Memory=$(vm_stat | grep 'Pages free' | awk '{print $3}')" >>/tmp/agentharborfs-resource-monitor.log
       sleep 1
     done
   } &
@@ -430,7 +430,7 @@ monitor_resources() {
 
 # Main execution
 main() {
-  echo -e "${BLUE}AgentFS Stress Testing and Benchmarking Suite${NC}"
+  echo -e "${BLUE}AgentHarborFS Stress Testing and Benchmarking Suite${NC}"
   echo -e "${YELLOW}This will create test devices and perform intensive filesystem operations${NC}"
 
   # Run benchmarks

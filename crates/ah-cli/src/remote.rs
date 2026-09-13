@@ -10,7 +10,7 @@
 //! and produces the environment-variable set that points the locally-launched
 //! agent's two interpose shims at the *forwarded* daemon sockets:
 //!
-//! - the AgentFS interpose shim runs FD-less (`AGENTFS_INTERPOSE_REMOTE=1`)
+//! - the AgentHarborFS interpose shim runs FD-less (`AGENTHARBORFS_INTERPOSE_REMOTE=1`)
 //!   against the forwarded FS socket (M2), and
 //! - the command-trace passthrough recorder is routed to the forwarded
 //!   command-exec socket (`AH_REMOTE_COMMAND_EXEC_SOCKET`, the M3 selection hook
@@ -70,7 +70,7 @@ pub struct RemoteTaskArgs {
     #[arg(long = "remote-os", value_enum, value_name = "linux|macos|windows")]
     pub remote_os: Option<OperatingSystem>,
 
-    /// Remote working directory to root the AgentFS session in.
+    /// Remote working directory to root the AgentHarborFS session in.
     #[arg(long = "remote-workdir", value_name = "PATH")]
     pub remote_workdir: Option<PathBuf>,
 
@@ -92,10 +92,10 @@ pub struct RemoteTaskArgs {
 
     /// Server-backend mode for the remote session (in-place by default).
     ///
-    /// Not parsed as `ah task --remote` flags (the bare `--sandbox`/`--agentfs`
+    /// Not parsed as `ah task --remote` flags (the bare `--sandbox`/`--agentharborfs`
     /// names belong to `ah ssh`/`ah winrm`, and `ah task`'s `--sandbox` already
     /// means the *local* sandbox). It is populated programmatically by `ah ssh`
-    /// / `ah winrm` from their `--agentfs`/`--sandbox` knobs so both entry points
+    /// / `ah winrm` from their `--agentharborfs`/`--sandbox` knobs so both entry points
     /// share one launch path. Left at its default (in-place, no sandbox) for the
     /// plain `ah task --remote` alias.
     #[arg(skip)]
@@ -164,15 +164,15 @@ pub enum RemoteStartingPointError {
     /// The overlay backend can eventually support remote snapshots, but that
     /// provider wiring is not present yet.
     #[error(
-        "remote AgentFS/sandbox starting-point selectors are not wired yet \
+        "remote AgentHarborFS/sandbox starting-point selectors are not wired yet \
          (got {selector} in {mode} mode); omit the selector for now or use \
-         local/VM/devcontainer managed starting points until remote AgentFS \
+         local/VM/devcontainer managed starting points until remote AgentHarborFS \
          provider support is wired"
     )]
-    AgentfsSelectorDeferred {
+    AgentHarborFsSelectorDeferred {
         /// The unsupported selector.
         selector: RemoteStartingPointSelector,
-        /// User-selected remote mode (`agentfs` or `sandbox`).
+        /// User-selected remote mode (`agentharborfs` or `sandbox`).
         mode: String,
     },
 }
@@ -183,9 +183,9 @@ pub enum RemoteStartingPointError {
 pub struct RemoteStartingPointMetadata {
     /// Transport flavor, without host/auth details.
     pub transport: String,
-    /// User-selected remote mode (`in-place`, `agentfs`, or `sandbox`).
+    /// User-selected remote mode (`in-place`, `agentharborfs`, or `sandbox`).
     pub mode: String,
-    /// Daemon backend mode (`in-place` or `agentfs`).
+    /// Daemon backend mode (`in-place` or `agentharborfs`).
     pub server_mode: String,
     /// Sandbox profile name when `--sandbox <profile>` selected sandbox mode.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,7 +242,7 @@ fn transport_label(transport: RemoteTransport) -> &'static str {
 fn server_mode_label(server_mode: ServerMode) -> &'static str {
     match server_mode {
         ServerMode::InPlace => "in-place",
-        ServerMode::Agentfs => "agentfs",
+        ServerMode::AgentHarborFs => "agentharborfs",
     }
 }
 
@@ -269,18 +269,18 @@ fn starting_point_label(mode: &StartingPointMode) -> String {
 /// Off by default: a remote session runs in **in-place mode, no sandbox** — file
 /// ops and commands apply directly to the remote's real filesystem.
 ///
-/// - `--agentfs` selects the AgentFS overlay backend (`ServerMode::Agentfs`):
+/// - `--agentharborfs` selects the AgentHarborFS overlay backend (`ServerMode::AgentHarborFs`):
 ///   copy-on-write + snapshots.
 /// - `--sandbox <profile>` selects the sandboxed backend: the overlay plus the
 ///   platform sandbox profile. The two flags are mutually exclusive.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct RemoteModeArgs {
-    /// Run the remote daemon with the AgentFS overlay backend (copy-on-write +
+    /// Run the remote daemon with the AgentHarborFS overlay backend (copy-on-write +
     /// snapshots) instead of the default in-place real-filesystem backend.
-    #[arg(long = "agentfs", group = "remote_mode")]
-    pub agentfs: bool,
+    #[arg(long = "agentharborfs", group = "remote_mode")]
+    pub agentharborfs: bool,
 
-    /// Run the remote daemon with the sandboxed backend (AgentFS overlay + the
+    /// Run the remote daemon with the sandboxed backend (AgentHarborFS overlay + the
     /// named platform sandbox profile). Implies the overlay backend.
     ///
     /// NOTE: selecting `--sandbox` enables the overlay backend and records the
@@ -294,13 +294,13 @@ pub struct RemoteModeArgs {
 /// The fully-resolved server-backend selection for a remote session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRemoteMode {
-    /// The daemon backend to launch (`InPlace` by default; `Agentfs` for both
-    /// `--agentfs` and `--sandbox`).
+    /// The daemon backend to launch (`InPlace` by default; `AgentHarborFs` for both
+    /// `--agentharborfs` and `--sandbox`).
     pub server_mode: ServerMode,
     /// The requested sandbox profile, when `--sandbox <profile>` was given. The
-    /// backend is the overlay (`server_mode == Agentfs`); the profile is recorded
+    /// backend is the overlay (`server_mode == AgentHarborFs`); the profile is recorded
     /// so the daemon launch can apply it once remote-side sandbox application is
-    /// implemented (M6/hardening). `None` for in-place and plain `--agentfs`.
+    /// implemented (M6/hardening). `None` for in-place and plain `--agentharborfs`.
     pub sandbox_profile: Option<String>,
 }
 
@@ -323,15 +323,15 @@ impl ResolvedRemoteMode {
     }
 }
 
-/// Resolve the server-backend mode from the `--agentfs`/`--sandbox` knobs.
+/// Resolve the server-backend mode from the `--agentharborfs`/`--sandbox` knobs.
 ///
-/// Defaults to in-place / no sandbox. `--agentfs` selects the overlay backend;
+/// Defaults to in-place / no sandbox. `--agentharborfs` selects the overlay backend;
 /// `--sandbox <profile>` selects the overlay backend AND records the profile.
 /// The two flags are mutually exclusive (enforced by clap's `remote_mode`
 /// group, and re-checked here for the programmatic callers).
 pub fn resolve_remote_mode(args: &RemoteModeArgs) -> Result<ResolvedRemoteMode> {
-    if args.agentfs && args.sandbox.is_some() {
-        bail!("--agentfs and --sandbox are mutually exclusive");
+    if args.agentharborfs && args.sandbox.is_some() {
+        bail!("--agentharborfs and --sandbox are mutually exclusive");
     }
     if let Some(profile) = &args.sandbox {
         if profile.trim().is_empty() {
@@ -340,13 +340,13 @@ pub fn resolve_remote_mode(args: &RemoteModeArgs) -> Result<ResolvedRemoteMode> 
         return Ok(ResolvedRemoteMode {
             // The sandbox backend is the overlay plus a platform profile; select
             // the overlay path and carry the profile for the daemon launch.
-            server_mode: ServerMode::Agentfs,
+            server_mode: ServerMode::AgentHarborFs,
             sandbox_profile: Some(profile.clone()),
         });
     }
-    if args.agentfs {
+    if args.agentharborfs {
         return Ok(ResolvedRemoteMode {
-            server_mode: ServerMode::Agentfs,
+            server_mode: ServerMode::AgentHarborFs,
             sandbox_profile: None,
         });
     }
@@ -427,7 +427,7 @@ pub fn remote_starting_point_selector(
 ///
 /// This is intentionally shared by `ah ssh`, `ah winrm`, and `ah task --remote`:
 /// all three entry points resolve to [`ResolvedRemoteSession`] before this
-/// boundary is applied, so in-place and AgentFS/sandbox selector behavior cannot
+/// boundary is applied, so in-place and AgentHarborFS/sandbox selector behavior cannot
 /// diverge between surfaces.
 pub fn validate_remote_starting_point_behavior(
     session: &ResolvedRemoteSession,
@@ -439,8 +439,8 @@ pub fn validate_remote_starting_point_behavior(
         (ServerMode::InPlace, Some(selector)) => {
             Err(RemoteStartingPointError::InPlaceManagedSelector { selector })
         }
-        (ServerMode::Agentfs, Some(selector)) => {
-            Err(RemoteStartingPointError::AgentfsSelectorDeferred {
+        (ServerMode::AgentHarborFs, Some(selector)) => {
+            Err(RemoteStartingPointError::AgentHarborFsSelectorDeferred {
                 selector,
                 mode: selected_mode_label(&session.mode).to_string(),
             })
@@ -456,7 +456,7 @@ pub fn validate_remote_starting_point_behavior(
                 behavior: "existing-remote-workdir".to_string(),
             },
         }),
-        (ServerMode::Agentfs, None) => Ok(RemoteStartingPointMetadata {
+        (ServerMode::AgentHarborFs, None) => Ok(RemoteStartingPointMetadata {
             transport: transport_label(session.transport).to_string(),
             mode: selected_mode_label(&session.mode).to_string(),
             server_mode: server_mode_label(session.mode.server_mode).to_string(),
@@ -668,7 +668,7 @@ pub fn ssh_config_for_remote() -> SshConfig {
 /// Compute the env-var overrides that point the locally-launched agent's two
 /// interpose shims at the forwarded remote daemon sockets.
 ///
-/// * AgentFS FS shim → forwarded FS socket, FD-less remote mode (M2).
+/// * AgentHarborFS FS shim → forwarded FS socket, FD-less remote mode (M2).
 /// * command-trace passthrough recorder → forwarded command-exec socket (M3).
 ///
 /// The command-exec portion (the `AH_REMOTE_COMMAND_EXEC_SOCKET` selection
@@ -678,7 +678,7 @@ pub fn ssh_config_for_remote() -> SshConfig {
 /// remote session the caller passes [`CommandRedirect::Remote`] built from the
 /// same forwarded socket; [`CommandRedirect::Local`] contributes nothing.
 ///
-/// `shim_path` is the local AgentFS interpose shim library; when `None` (shim
+/// `shim_path` is the local AgentHarborFS interpose shim library; when `None` (shim
 /// not built) the `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` entry is omitted and the
 /// caller should treat the situation as an error for a remote session (the
 /// agent's file ops would otherwise hit the real local FS).
@@ -698,13 +698,19 @@ pub fn remote_agent_env(
         env.push((preload_var.to_string(), shim.to_string_lossy().into_owned()));
     }
 
-    // FD-less remote AgentFS interpose against the forwarded FS socket.
+    // FD-less remote AgentHarborFS interpose against the forwarded FS socket.
     env.push((
-        "AGENTFS_INTERPOSE_SOCKET".to_string(),
+        "AGENTHARBORFS_INTERPOSE_SOCKET".to_string(),
         local_fs_socket.to_string_lossy().into_owned(),
     ));
-    env.push(("AGENTFS_INTERPOSE_REMOTE".to_string(), "1".to_string()));
-    env.push(("AGENTFS_INTERPOSE_ALLOWLIST".to_string(), "*".to_string()));
+    env.push((
+        "AGENTHARBORFS_INTERPOSE_REMOTE".to_string(),
+        "1".to_string(),
+    ));
+    env.push((
+        "AGENTHARBORFS_INTERPOSE_ALLOWLIST".to_string(),
+        "*".to_string(),
+    ));
 
     // M3 selection hook: route the passthrough recorder to the remote
     // command-exec service. Sourced from the single `CommandRedirect` so the
@@ -961,7 +967,7 @@ mod tests {
     }
 
     /// The remote agent env wires both interpose shims at the forwarded sockets:
-    /// FD-less AgentFS FS mode + the M3 command-exec selection hook.
+    /// FD-less AgentHarborFS FS mode + the M3 command-exec selection hook.
     ///
     /// @tag ah-cli ssh-remote-sessions m4
     /// @spec specs/Public/SSH-Remote-Sessions.md
@@ -972,7 +978,7 @@ mod tests {
             command_exec_socket: PathBuf::from("/tmp/cmd.sock"),
             exec_nonce: None,
         };
-        let shim = PathBuf::from("/lib/libagentfs_interpose_shim.so");
+        let shim = PathBuf::from("/lib/libagentharborfs_interpose_shim.so");
         let env = remote_agent_env(&fs, &redirect, Some(&shim));
         let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
 
@@ -982,9 +988,9 @@ mod tests {
             "LD_PRELOAD"
         };
         assert_eq!(get(preload_var), Some(shim.to_string_lossy().as_ref()));
-        assert_eq!(get("AGENTFS_INTERPOSE_SOCKET"), Some("/tmp/fs.sock"));
-        assert_eq!(get("AGENTFS_INTERPOSE_REMOTE"), Some("1"));
-        assert_eq!(get("AGENTFS_INTERPOSE_ALLOWLIST"), Some("*"));
+        assert_eq!(get("AGENTHARBORFS_INTERPOSE_SOCKET"), Some("/tmp/fs.sock"));
+        assert_eq!(get("AGENTHARBORFS_INTERPOSE_REMOTE"), Some("1"));
+        assert_eq!(get("AGENTHARBORFS_INTERPOSE_ALLOWLIST"), Some("*"));
         // The command-exec routing var is sourced from the single CommandRedirect.
         assert_eq!(get("AH_REMOTE_COMMAND_EXEC_SOCKET"), Some("/tmp/cmd.sock"));
 

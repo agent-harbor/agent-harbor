@@ -129,7 +129,7 @@
     - *Merge* ~task_launch_params~ into ~tasks~ table
     - *Keep* ~repos~, ~workspaces~ for organizational structure
     - *Keep* ~drafts~ separate from ~tasks~ for ORM mapping simplicity
-    - *Keep* ~fs_snapshots~ for Agent Time-Travel (links to ZFS/Btrfs/AgentFS snapshots)
+    - *Keep* ~fs_snapshots~ for Agent Time-Travel (links to ZFS/Btrfs/AgentHarborFS snapshots)
     - 11 tables total in the new schema
 
 *** Sharding Strategy
@@ -1196,7 +1196,7 @@
      - test_api_cross_tenant_by_id_returns_404: PASSED
      - test_api_list_only_shows_tenant_tasks: PASSED
      - test_session_routes_are_isolated_by_authenticated_tenant: PASSED
-     - test_agentfs_routes_are_isolated_by_authenticated_tenant: PASSED
+     - test_agentharborfs_routes_are_isolated_by_authenticated_tenant: PASSED
      - test_task_lifecycle_fanout_is_scoped_to_authenticated_tenant: PASSED
      - test_voice_always_on_streams_are_isolated_by_authenticated_tenant: PASSED
      - test_voice_call_state_is_isolated_by_authenticated_tenant: PASSED
@@ -1210,7 +1210,7 @@
      - test_recording_append_and_finalize_are_scoped_to_authenticated_tenant: PASSED
      - test_parent_session_references_are_scoped_to_authenticated_tenant: PASSED
      - test_manager_notifications_use_sdk_token_tenant_channel_registry: PASSED
-     - test_agentfs_rest_resources_are_isolated_by_authenticated_tenant: PASSED
+     - test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant: PASSED
      - test_workspace_prefix_boundary_attack_blocked: PASSED
      - test_multi_tenant_accepts_tenant_scoped_sdk_token: PASSED
      - e2e_complete_rest_m19_sdk_token_inside_manager_agent: PASSED
@@ -1222,9 +1222,9 @@
      - Cross-tenant task lifecycle fanout, SDK sub-session creation, and SDK
        sub-session parent/continuation references
      - Tenant-scoped manager SDK token issuance and AhSdkToken tenant resolution
-     - Cross-tenant AgentFS snapshot, branch, blob, import, share revocation,
+     - Cross-tenant AgentHarborFS snapshot, branch, blob, import, share revocation,
        and editor sandbox-diff branch access
-     - Cross-tenant AgentFS raw workspacePath snapshot capture attempts
+     - Cross-tenant AgentHarborFS raw workspacePath snapshot capture attempts
      - Cross-tenant in-memory voice always-on stream and voice call IDs
      - Cross-tenant in-memory manager-thinking assistant IDs
      - Cross-tenant manager-channel registry access and notifications

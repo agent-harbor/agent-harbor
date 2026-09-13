@@ -26,7 +26,7 @@
 #
 #   Package                | Description                              | Contents
 #   -----------------------|------------------------------------------|----------------------------------
-#   agent-harbor-fs        | FUSE filesystem host only                | agentfs-fuse binary (self-contained)
+#   agent-harbor-fs        | FUSE filesystem host only                | agentharborfs-fuse binary (self-contained)
 #   agent-harbor-cli       | CLI tools                                | ah, ah-fs-snapshots-daemon
 #   agent-harbor-ai-tools  | AI coding agents (M20)                   | codex, codex-acp, claude-code-acp
 #   agent-harbor           | Full suite (combined package)            | Everything from fs + cli + ai-tools

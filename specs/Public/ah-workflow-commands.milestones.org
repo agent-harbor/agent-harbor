@@ -3771,7 +3771,7 @@ which resolved through the junction rather than merely finding a directory.
 Three of the four discriminating failures below were reproduced verbatim; the
 fourth is corrected in place. A full =ah-cli= regression is 2502 run, 7 failed
 — all 7 fail identically with =manager.rs= and =implement.rs= reverted to HEAD
-(AgentFS/WinFsp sandbox and =get_session_diff= cases), so none is this work's.
+(AgentHarborFS/WinFsp sandbox and =get_session_diff= cases), so none is this work's.
 - [X] E2E test: =--loop program= on a task whose shape matches a shipped loop results in that loop being CHOSEN or adapted, not reimplemented — asserted on the authored program's content, not on the run's success. =program_mode_authors_a_pipelined_graph_that_refutes= reads =.ah/program-authoring/task-loop.mjs= off disk and requires it to name =loops/milestone-execution.ts=, the shipped review-fan-out loop it adapted, and to import =@agent-harbor/sdk= while NOT mentioning =AH_SDK_BASE_URL= — a program hand-rolling HTTP against the base URL is the shape M18 exists to remove
 - [X] E2E test: the authored program calls only endpoints that exist; a call to a non-existent one fails the test rather than being retried. Asserted by the call SUCCEEDING and being observable server-side: the program's =sdk.putGraph= prints =SUBMITTED GRAPH with 4 nodes= and the server persists =.ah/graph/graph.json=. There is no =catch= and no retry in the program, so a route that is not there is a thrown =SdkError=, a non-zero exit and a failed run
 - [X] Test: every SDK package the prompt references resolves in the authoring workspace (the regression: the prompt names a package the workspace does not install) — =ah-lib/tests/program-authoring.test.ts=, both directions: the names are SCRAPED OUT OF THE RENDERED PROMPT and each must resolve through Node's own resolver from a file in the workspace, and the declared set must appear in the prompt. A prompt that grew a new import and a workspace that stopped installing one each fail it. A second case pins the resolution point to the ARTIFACT'S OWN DIRECTORY, because =import= walks up from the importing file and a =node_modules= one level away would satisfy a directory check and fail at =ERR_MODULE_NOT_FOUND= on the first run
@@ -4646,7 +4646,7 @@ the reviewer clean.
 
 The ah-cli and ah-rest-server failures are the pre-existing ones this
 host always has: five =server::in_vm_local_services= / =agent::start=
-tests, two Windows =sandbox_workspace_agentfs_windows= interpose tests,
+tests, two Windows =sandbox_workspace_agentharborfs_windows= interpose tests,
 and the eight =hosted_boot_pg= / =hosted_rls_boot= tests that need the
 real ephemeral PostgreSQL the wrapper does not supply. None are in
 =spec::=, =plan::=, =research= or =task_graph=.
@@ -5342,7 +5342,7 @@ fixtures. The only LLM-shaped thing any of them touches is a string.
 The seven =ah-cli= failures are the pre-existing ones this host always
 has: four =server::in_vm_local_services= session-diff tests, one
 =agent::start= proxied-VM test, and two Windows
-=sandbox_workspace_agentfs_windows= interpose tests. None is in
+=sandbox_workspace_agentharborfs_windows= interpose tests. None is in
 =spec::=, =plan::=, =research= or =task_graph=.
 
 The =loop-modes-e2e= run is the M11 loop-mode-by-agent matrix, driven
@@ -5595,7 +5595,7 @@ The 23 =ah-cli= failures are all pre-existing and none is in =spec::=,
 =plan::=, =research= or =workflow_engine=. Seven are the ones this host
 always carries (four =server::in_vm_local_services=, one
 =agent::start::proxied_vm_selected_claude_*=, two
-=sandbox_workspace_agentfs_windows=). The other sixteen —
+=sandbox_workspace_agentharborfs_windows=). The other sixteen —
 =starting_points_*=, =gc_starting_points=, =workspace_prepare_tests= —
 were reproduced with this work STASHED, and they fail there too.
 
@@ -5688,7 +5688,7 @@ failures from the upstream starting-points breakage
 =e2e_starting_points_rest_workflow=). =ah-cli= / =ah-rest-client= /
 =ah-core= together: **3229 run, 3206 passed, 23 failed**, all 23 in the
 same pre-existing set (4 =in_vm_local_services=, 1
-=proxied_vm_selected_claude_*=, 2 =sandbox_workspace_agentfs_windows=,
+=proxied_vm_selected_claude_*=, 2 =sandbox_workspace_agentharborfs_windows=,
 16 =starting_points_*= / =gc_starting_points= /
 =workspace_prepare_tests=). Zero regressions.
 =cargo clippy --no-deps -p ah-rest-server -p ah-rest-api-contract
@@ -6331,11 +6331,11 @@ But =POST /api/v1/sessions/{id}/branch= already does the whole job:
 
 : let snapshot = resolve_branch_snapshot(state, tenant_ctx, parent_session_id, &request)?;
 : let workspace_path = child_workspace_path(&parent.session.workspace.mount_path, &child_session_id)?;
-: state.agentfs_snapshots.materialize_snapshot(&snapshot.id, &workspace_path)?;
-: let branch = state.agentfs_snapshots.create_branch(CreateAgentFsBranch { from_snapshot: snapshot.id, .. });
+: state.agentharborfs_snapshots.materialize_snapshot(&snapshot.id, &workspace_path)?;
+: let branch = state.agentharborfs_snapshots.create_branch(CreateAgentHarborFsBranch { from_snapshot: snapshot.id, .. });
 
 A snapshot resolved from the named parent, a DISTINCT child workspace path, the
-snapshot materialised into it, and an AgentFS branch — created together with the
+snapshot materialised into it, and an AgentHarborFS branch — created together with the
 session, so the process lands there instead of being told about it. It is in
 =SDK_CAPABILITIES= (=handlers/sdk.rs:56=) and exposed as
 =sdk.branchSession(sessionId, request)= in =js-libs/sdk=.
@@ -6498,7 +6498,7 @@ branch EXIST in the campaign repository. That is exactly the scope this
 milestone claims — how the branches come to exist — and =ah review merge= is
 untouched. M33's CLI path never hit this because it never reached the server:
 =ah branch create --from-snapshot= without =--remote-server= reads its argument
-as a STARTING-POINT selector, not an AgentFS snapshot id.
+as a STARTING-POINT selector, not an AgentHarborFS snapshot id.
 
 **** NAMED BLOCKER — what =branchSession= does not carry
 /CLOSED BY M35./ Both consequences below are fixed: =SessionBranchRequest= now
@@ -6612,7 +6612,7 @@ reason rather than a preference.
 
 The two callers share the WHOLE of what the endpoint does: resolve a snapshot
 from a named parent, refuse a snapshot belonging to any other session, compute a
-distinct child workspace, materialise the snapshot into it, create the AgentFS
+distinct child workspace, materialise the snapshot into it, create the AgentHarborFS
 branch, seed the native session files, and create the child session so the
 executor starts the process THERE. Splitting would have duplicated all of that
 to hang two checks off one of the copies, which is the duplicated-rule defect

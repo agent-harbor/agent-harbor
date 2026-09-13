@@ -334,7 +334,7 @@ Based on this research, here are recommended actions for diagnosing the Agent Ha
 3. **Validate code signature:**
 
    ```bash
-   codesign -dvvv "/Applications/Agent Harbor.app/Contents/Extensions/AgentFSKitExtension.appex"
+   codesign -dvvv "/Applications/Agent Harbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex"
    ```
 
 4. **Check system extension status:**

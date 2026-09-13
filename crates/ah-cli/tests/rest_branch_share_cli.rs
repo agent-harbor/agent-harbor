@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ah_rest_api_contract::{CreateAgentFsShareRequest, CreateAgentFsShareResponse};
+use ah_rest_api_contract::{CreateAgentHarborFsShareRequest, CreateAgentHarborFsShareResponse};
 use anyhow::{Context, Result, bail};
 use axum::{Json, Router, extract::State, routing::post};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -46,7 +46,7 @@ impl Drop for TestLog {
 
 #[derive(Clone, Default)]
 struct Capture {
-    request: Arc<Mutex<Option<CreateAgentFsShareRequest>>>,
+    request: Arc<Mutex<Option<CreateAgentHarborFsShareRequest>>>,
 }
 
 struct RunningServer {
@@ -63,7 +63,7 @@ impl RunningServer {
 
 async fn start_share_stub(capture: Capture) -> Result<RunningServer> {
     let app = Router::new()
-        .route("/api/v1/agentfs/share", post(capture_share))
+        .route("/api/v1/agentharborfs/share", post(capture_share))
         .with_state(capture);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}", listener.local_addr()?);
@@ -75,10 +75,10 @@ async fn start_share_stub(capture: Capture) -> Result<RunningServer> {
 
 async fn capture_share(
     State(capture): State<Capture>,
-    Json(request): Json<CreateAgentFsShareRequest>,
-) -> Json<CreateAgentFsShareResponse> {
+    Json(request): Json<CreateAgentHarborFsShareRequest>,
+) -> Json<CreateAgentHarborFsShareResponse> {
     *capture.request.lock().expect("capture mutex") = Some(request.clone());
-    Json(CreateAgentFsShareResponse {
+    Json(CreateAgentHarborFsShareResponse {
         token_id: "token-id-123".to_string(),
         token: "raw-token-redacted-in-cli-test".to_string(),
         identifier: request.identifier,

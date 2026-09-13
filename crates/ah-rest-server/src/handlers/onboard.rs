@@ -368,7 +368,7 @@ pub async fn get_status() -> ServerResult<Json<OnboardStatusResponse>> {
             }),
             Some(FskitStatus {
                 activated: state.fskit_activated,
-                bundle_id: "com.agentharbor.AgentFSKitExtension".to_string(),
+                bundle_id: "com.agentharbor.AgentHarborFSKitExtension".to_string(),
             }),
         )
     } else {
@@ -617,11 +617,11 @@ pub async fn complete() -> ServerResult<Json<CompleteResponse>> {
     tag = "onboarding"
 )]
 pub async fn enable_fskit() -> ServerResult<Json<EnableFskitResponse>> {
-    match agentfs::modes::enable_fskit_extension() {
+    match agentharborfs::modes::enable_fskit_extension() {
         Ok(newly_enabled) => Ok(Json(EnableFskitResponse {
             success: true,
             newly_enabled,
-            activated: agentfs::modes::is_fskit_extension_active(),
+            activated: agentharborfs::modes::is_fskit_extension_active(),
             error: None,
         })),
         Err(e) => Ok(Json(EnableFskitResponse {

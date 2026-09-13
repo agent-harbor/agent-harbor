@@ -638,9 +638,9 @@ Parallel development enables faster progress while maintaining clean dependency 
 - **Implementation Details**:
   - **Filesystem Detection**: Implemented `ah agent fs status` with JSON and verbose output modes, integrating with `ah_fs_snapshots::provider_for()` logic
   - **Command Structure**: Complete Clap-based CLI implementation for all agent FS commands with proper help text and argument parsing
-  - **Note**: Snapshot metadata is authoritative in the filesystem providers (ZFS/Btrfs/Git/AgentFS). The CLI does not duplicate snapshot state in SQLite.
-  - **Task Integration**: Added automatic snapshot creation placeholder in AH task workflow (awaiting AgentFS implementation)
-  - **Branch Operations**: Command structures implemented for all branch operations (awaiting AgentFS integration)
+  - **Note**: Snapshot metadata is authoritative in the filesystem providers (ZFS/Btrfs/Git/AgentHarborFS). The CLI does not duplicate snapshot state in SQLite.
+  - **Task Integration**: Added automatic snapshot creation placeholder in AH task workflow (awaiting AgentHarborFS implementation)
+  - **Branch Operations**: Command structures implemented for all branch operations (awaiting AgentHarborFS integration)
 
 - **Verification Results**:
   - [x] Command structure: All `ah agent fs` commands implemented with complete CLI argument parsing and help text
@@ -648,8 +648,8 @@ Parallel development enables faster progress while maintaining clean dependency 
   - [x] Database models: `FsSnapshotRecord` and `FsSnapshotStore` implemented in ah-local-db crate
   - [x] Task integration: Placeholder for automatic snapshot creation added to AH task workflow
   - [x] Compilation: All code compiles successfully and integrates with existing codebase
-  - [ ] E2E functionality: Commands show informative messages (awaiting AgentFS and database persistence implementation)
-  - [ ] Full E2E tests: Require AgentFS integration and database persistence to be fully testable
+  - [ ] E2E functionality: Commands show informative messages (awaiting AgentHarborFS and database persistence implementation)
+  - [ ] Full E2E tests: Require AgentHarborFS integration and database persistence to be fully testable
   - [ ] All agent FS integration tests use custom `AH_HOME` for environment isolation from user configuration
 
 - **Key Source Files**:
@@ -666,14 +666,14 @@ Parallel development enables faster progress while maintaining clean dependency 
   - **State-Persistence.md**: Defines the SQL schema used for snapshot metadata storage
 
 - **Implementation Notes**:
-  - Command structures and CLI interfaces are complete and ready for AgentFS integration
+  - Command structures and CLI interfaces are complete and ready for AgentHarborFS integration
   - Database models and schema are implemented (awaiting state persistence milestone activation)
-  - All commands currently show informative messages about future functionality when AgentFS and database persistence are implemented
+  - All commands currently show informative messages about future functionality when AgentHarborFS and database persistence are implemented
   - Task integration placeholder is positioned correctly in the workflow for automatic snapshot creation
 
 - **Outstanding Tasks**:
   - Wire `ah agent fs status` to `ah_fs_snapshots::provider_for()` end‑to‑end and surface real filesystem type and mount point (platform‑specific detection).
-  - Implement `ah agent snapshot` repository discovery (walk to VCS root), provider selection, and snapshot creation for ZFS/Btrfs/Git/AgentFS.
+  - Implement `ah agent snapshot` repository discovery (walk to VCS root), provider selection, and snapshot creation for ZFS/Btrfs/Git/AgentHarborFS.
   - Do not persist snapshot rows in SQLite; rely on provider state. Implement human-friendly text and machine‑readable JSON output formats (`{ provider, ref, path }`).
   - Implement `ah agent fs snapshots <SESSION_ID>` to list snapshots using the correct provider with JSON/text modes.
   - Implement `ah agent fs branch create|bind|exec` behaviors backed by provider APIs and record branches in state.

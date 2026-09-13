@@ -739,8 +739,8 @@ async fn test_recording_rpcs_404_when_recording_not_held_locally() -> anyhow::Re
 }
 
 /// Write a `recording.ahr` whose single terminal moment is correlated with the
-/// AgentFS filesystem-snapshot `fs_snapshot_id` (Session-Sharing M16 — the
-/// in-VM `PassthroughRecorder` encodes the AgentFS snapshot id into the moment
+/// AgentHarborFS filesystem-snapshot `fs_snapshot_id` (Session-Sharing M16 — the
+/// in-VM `PassthroughRecorder` encodes the AgentHarborFS snapshot id into the moment
 /// label). Returns the human label the recorder attached to the moment.
 fn write_fs_correlated_recording(
     recordings_dir: &Path,
@@ -765,7 +765,7 @@ fn write_fs_correlated_recording(
         )))
         .expect("write data");
     // One correlated terminal moment anchored after the 18 emitted PTY bytes —
-    // exactly what the in-VM recorder now writes when an AgentFS snapshot fires.
+    // exactly what the in-VM recorder now writes when an AgentHarborFS snapshot fires.
     writer
         .append_record(Record::Snapshot(RecSnapshot::new_without_events(
             9, 1, 18, label,
@@ -776,10 +776,10 @@ fn write_fs_correlated_recording(
 }
 
 /// Session-Sharing M16: seeking a terminal moment resolves the correlated
-/// AgentFS filesystem snapshot, and the follower can browse the tree /
+/// AgentHarborFS filesystem snapshot, and the follower can browse the tree /
 /// diff at that moment via the existing `/snapshots` + `/diff` endpoints.
 ///
-/// Fully real: a genuine AgentFS snapshot is created for the session (so it has
+/// Fully real: a genuine AgentHarborFS snapshot is created for the session (so it has
 /// a real provider id), the recording's terminal moment is labeled with that id
 /// exactly as the in-VM recorder now does, and the assertions run against the
 /// real M13 moment-index / seek RPCs plus the real snapshot browse + diff
@@ -799,7 +799,7 @@ async fn test_moment_correlates_with_filesystem_snapshot() -> anyhow::Result<()>
         .await?;
     let session_id = task.session_ids.first().expect("session id").clone();
 
-    // A REAL AgentFS filesystem snapshot for the session → a real provider id.
+    // A REAL AgentHarborFS filesystem snapshot for the session → a real provider id.
     let fs_snapshot = client
         .create_snapshot(&CreateSnapshotRequest {
             workspace_path: None,
@@ -810,7 +810,7 @@ async fn test_moment_correlates_with_filesystem_snapshot() -> anyhow::Result<()>
         .await?;
     assert!(!fs_snapshot.id.is_empty(), "real fs snapshot id");
 
-    // The recording's terminal moment carries that AgentFS snapshot id, exactly
+    // The recording's terminal moment carries that AgentHarborFS snapshot id, exactly
     // as the in-VM recorder now writes it.
     let human = write_fs_correlated_recording(&recordings_dir, &session_id, &fs_snapshot.id);
 
@@ -821,7 +821,7 @@ async fn test_moment_correlates_with_filesystem_snapshot() -> anyhow::Result<()>
     assert_eq!(
         moment.fs_snapshot_id.as_deref(),
         Some(fs_snapshot.id.as_str()),
-        "the moment index carries the correlated AgentFS snapshot id"
+        "the moment index carries the correlated AgentHarborFS snapshot id"
     );
     assert_eq!(
         moment.label.as_deref(),
@@ -830,7 +830,7 @@ async fn test_moment_correlates_with_filesystem_snapshot() -> anyhow::Result<()>
     );
     assert_eq!(moment.anchor_byte, 18);
 
-    // (2) Seeking that moment resolves the correlated AgentFS snapshot — the
+    // (2) Seeking that moment resolves the correlated AgentHarborFS snapshot — the
     //     seek response's moment carries the same fs_snapshot_id.
     let seek = client
         .seek_recording(
@@ -846,14 +846,14 @@ async fn test_moment_correlates_with_filesystem_snapshot() -> anyhow::Result<()>
     let resolved_fs_id = seeked
         .fs_snapshot_id
         .clone()
-        .expect("seeking a correlated moment resolves an AgentFS snapshot");
+        .expect("seeking a correlated moment resolves an AgentHarborFS snapshot");
     assert_eq!(
         resolved_fs_id, fs_snapshot.id,
-        "the seek resolves the correlated AgentFS snapshot"
+        "the seek resolves the correlated AgentHarborFS snapshot"
     );
 
     // (3) The follower can browse the tree at that moment: the resolved id is a
-    //     real, fetchable AgentFS snapshot.
+    //     real, fetchable AgentHarborFS snapshot.
     let browsed = client.get_snapshot(&resolved_fs_id).await?;
     assert_eq!(
         browsed.id, resolved_fs_id,

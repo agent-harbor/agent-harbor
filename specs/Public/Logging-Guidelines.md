@@ -150,7 +150,7 @@ info!(api_key = %redact(api_key), "API key configured");
 - **ah (CLI)**: `info` - Command-line operations should be visible
 - **ah-rest-server**: `info` - API operations and errors
 - **ah agent start**: `info` - Agent lifecycle events
-- **AgentFS daemons**: `warn` - Only log issues, not normal operation
+- **AgentHarborFS daemons**: `warn` - Only log issues, not normal operation
 - **Recorder**: `debug` - Recording operations need detailed logging
 
 ## Configuration

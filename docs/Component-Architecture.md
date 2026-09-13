@@ -59,7 +59,7 @@ successor across the rename). The retired surface is summarized in
 the "Retired components" appendix at the end of this document.
 
 Many other processes (the recorder, the MITM proxy, the ACP-wrapper
-subprocess, agentfs-daemon, the multiplexer, the Electron renderer,
+subprocess, agentharborfs-daemon, the multiplexer, the Electron renderer,
 …) come and go, but only the two above are persistent. Part 3 of this
 document enumerates every kind of process that can be alive in an AH
 host.
@@ -165,8 +165,8 @@ inventory below is generated from `crates/ah-cli/src/lib.rs`
 | `ah webui`                  | `src/webui.rs`                         | Discover-or-spawn the unified server and print its REST URL.                  |
 | `ah completions`            | `src/completions.rs`                   | Print shell completions.                                                      |
 | `ah repo <sub>`             | `src/repo.rs`                          | VCS-aware repository helpers.                                                 |
-| `ah snapshot`               | `src/snapshot_cmd.rs`                  | REST-mediated AgentFS snapshot CLI.                                           |
-| `ah branch`                 | `src/rest_branch_cmd.rs`               | REST-mediated AgentFS branch CLI.                                             |
+| `ah snapshot`               | `src/snapshot_cmd.rs`                  | REST-mediated AgentHarborFS snapshot CLI.                                     |
+| `ah branch`                 | `src/rest_branch_cmd.rs`               | REST-mediated AgentHarborFS branch CLI.                                       |
 | `ah feedback`               | `src/feedback_cmd.rs`                  | Submit human feedback on a session.                                           |
 | `ah search`                 | `src/search.rs`                        | Search project documentation.                                                 |
 | `ah starting-points`        | `src/starting_points.rs`               | Manage Layer-4 starting-point artifacts.                                      |
@@ -215,7 +215,7 @@ These run inside the per-session context. Source: `src/agent/`.
 | Subcommand                   | Module                                                                                              | Purpose                                                                        |
 | ---------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | `ah agent branch`            | `agent/branch.rs`                                                                                   | Interactive branch management (create, enter, list, delete).                   |
-| `ah agent fs <sub>`          | `agent/fs.rs`                                                                                       | AgentFS branch / snapshot operations (talks to `agentfs-daemon`).              |
+| `ah agent fs <sub>`          | `agent/fs.rs`                                                                                       | AgentHarborFS branch / snapshot operations (talks to `agentharborfs-daemon`).  |
 | `ah agent workspace`         | `agent/workspace.rs`                                                                                | Per-session workspace preparation.                                             |
 | `ah agent sandbox`           | `sandbox.rs`                                                                                        | Run a command inside the configured sandbox substrate.                         |
 | `ah agent access-point`      | `agent/access_point.rs` (hidden alias for `ah server start`)                                        | The actual server-side loop — see Part 1.1.4.                                  |
@@ -302,11 +302,11 @@ the end.
 | --------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ah-image-credential-guard` | `ah-image-credential-guard`              | Packer post-processor CLI. Walks a mounted Layer-2 image and exits non-zero if any forbidden credential artifact is detected (SSH host keys, machine-id, history files, …). Also scans OCI container-disk layer tarballs via `--oci-layer`. |
 | `llm-api-proxy`             | `llm-api-proxy` (binary `llm-api-proxy`) | The MITM-LLM proxy in standalone mode. Runs as a per-session helper inside the recording stack (Part 3.5) and as a long-lived shared proxy for multi-session setups (Part 3.14).                                                            |
-| `agentfs-control-cli`       | `agentfs-control-cli`                    | Send AgentFS control-plane requests via the FUSE mount's `ioctl`. Operator tool for inspecting snapshots, branches, and PID overlays.                                                                                                       |
-| `agentfs-daemon`            | `agentfs-daemon`                         | The per-mount AgentFS daemon — Part 3.3.                                                                                                                                                                                                    |
-| `agentfs-fskit-host`        | `agentfs-fskit-host`                     | macOS FSKit adapter host (for development; in production this is the Xcode FSKit extension bundle inside `Agent Harbor.app` — Part 1.4.1).                                                                                                  |
-| `agentfs-fuse-host`         | `agentfs-fuse-host`                      | Linux + macOS FUSE adapter (libfuse / macFUSE). Mounts AgentFS volumes.                                                                                                                                                                     |
-| `agentfs-fuse`              | `agentfs-fuse`                           | Standalone FUSE binary distributed in the `agent-harbor-fs` package; mounts an AgentFS workspace.                                                                                                                                           |
+| `agentharborfs-control-cli` | `agentharborfs-control-cli`              | Send AgentHarborFS control-plane requests via the FUSE mount's `ioctl`. Operator tool for inspecting snapshots, branches, and PID overlays.                                                                                                 |
+| `agentharborfs-daemon`      | `agentharborfs-daemon`                   | The per-mount AgentHarborFS daemon — Part 3.3.                                                                                                                                                                                              |
+| `agentharborfs-fskit-host`  | `agentharborfs-fskit-host`               | macOS FSKit adapter host (for development; in production this is the Xcode FSKit extension bundle inside `Agent Harbor.app` — Part 1.4.1).                                                                                                  |
+| `agentharborfs-fuse-host`   | `agentharborfs-fuse-host`                | Linux + macOS FUSE adapter (libfuse / macFUSE). Mounts AgentHarborFS volumes.                                                                                                                                                               |
+| `agentharborfs-fuse`        | `agentharborfs-fuse`                     | Standalone FUSE binary distributed in the `agent-harbor-fs` package; mounts an AgentHarborFS workspace.                                                                                                                                     |
 | `ah lint`                   | `ah-cli`                                 | In-process linter for `.status.org` / `.milestones.org` / `.plan.org` files per `ah-lib/specs/Milestones-Files.md`.                                                                                                                         |
 | `ah-tier1`                  | `ah-tier1`                               | Tier-1 native launcher daemon with a Slint UI. M12 — empty launcher window + hotkey plumbing + Tier-2 RPC integration.                                                                                                                      |
 | `ah-macos-launcher`         | `ah-macos-launcher`                      | macOS sandbox launcher (library + binary). Spawns child processes under the per-session sandbox profile.                                                                                                                                    |
@@ -330,22 +330,22 @@ the end.
 These binaries ship in the workspace tree but are only built when
 running tests or harness scripts. They are not part of a release.
 
-| Binary                                                                                                                       | Crate                             | Purpose                                                                       |
-| ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------- | ----------------------------------------------------------------------------- |
-| `tui-test`                                                                                                                   | `ah-tui-test`                     | TUI smoke harness; drives the dashboard against a fake input stream.          |
-| `tui-testing-cmd`, `test-guest`                                                                                              | `tui-testing`                     | TUI testing utility + a guest process that runs inside the harness.           |
-| `agentfs-microbench`                                                                                                         | `agentfs-microbench`              | AgentFS microbenchmarks.                                                      |
-| `nilfs2-vs-agentfs`                                                                                                          | `agentfs-bench`                   | NILFS2 vs AgentFS comparative benchmark.                                      |
-| `agentfs-e2e-test-helper`                                                                                                    | `agentfs-e2e-tests`               | Worker that runs operations under interpose / FUSE / FSKit for the e2e suite. |
-| `agentfs-interpose-shim32-detect`                                                                                            | `agentfs-interpose-shim32-detect` | Reports whether 32-bit interpose support is available on the host.            |
-| `sandbox_test_helper`                                                                                                        | `ah-sandbox-windows-e2e-tests`    | Windows sandbox e2e helper.                                                   |
-| `test_helper`, `spawn_tree`, `mixed_output`, `fork_writer`, `connect_probe`, `passthrough_controlled`, `https_origin_client` | `ah-command-trace-e2e-tests`      | Helpers exercising each interception path of the command-trace shim.          |
-| `get_final_path_probe`, `nt_query_dir_probe`, `deferred_delete_probe`, `cross_proc_dup_probe`                                | `ah-cli`                          | Windows AgentFS probes invoked from the FSKit/WinFsp adapter test suites.     |
-| `exec-test-parent` / `-child` / `-child-cli` / `-parent-cli`                                                                 | `ah-logging`                      | Exec-tree fixtures the logging-init tests use.                                |
-| `inspect_ahr`                                                                                                                | `ah-recorder` (`tests/tools/`)    | AHR file inspector for debugging recordings.                                  |
-| `daemon_deployed_version_activation`                                                                                         | `ah-cli` (test bin)               | Activation-store integration test fixture.                                    |
-| `hang_*` family + `progress_*` family                                                                                        | `ah-hang-diag-fixtures`           | Process-state fixtures driving the `ah-hang-diag` classifier suite.           |
-| `ah-harness-vm-test`                                                                                                         | `ah-harness-vm`                   | VM-level integration harness binary (also listed above).                      |
+| Binary                                                                                                                       | Crate                                   | Purpose                                                                         |
+| ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------- |
+| `tui-test`                                                                                                                   | `ah-tui-test`                           | TUI smoke harness; drives the dashboard against a fake input stream.            |
+| `tui-testing-cmd`, `test-guest`                                                                                              | `tui-testing`                           | TUI testing utility + a guest process that runs inside the harness.             |
+| `agentharborfs-microbench`                                                                                                   | `agentharborfs-microbench`              | AgentHarborFS microbenchmarks.                                                  |
+| `nilfs2-vs-agentharborfs`                                                                                                    | `agentharborfs-bench`                   | NILFS2 vs AgentHarborFS comparative benchmark.                                  |
+| `agentharborfs-e2e-test-helper`                                                                                              | `agentharborfs-e2e-tests`               | Worker that runs operations under interpose / FUSE / FSKit for the e2e suite.   |
+| `agentharborfs-interpose-shim32-detect`                                                                                      | `agentharborfs-interpose-shim32-detect` | Reports whether 32-bit interpose support is available on the host.              |
+| `sandbox_test_helper`                                                                                                        | `ah-sandbox-windows-e2e-tests`          | Windows sandbox e2e helper.                                                     |
+| `test_helper`, `spawn_tree`, `mixed_output`, `fork_writer`, `connect_probe`, `passthrough_controlled`, `https_origin_client` | `ah-command-trace-e2e-tests`            | Helpers exercising each interception path of the command-trace shim.            |
+| `get_final_path_probe`, `nt_query_dir_probe`, `deferred_delete_probe`, `cross_proc_dup_probe`                                | `ah-cli`                                | Windows AgentHarborFS probes invoked from the FSKit/WinFsp adapter test suites. |
+| `exec-test-parent` / `-child` / `-child-cli` / `-parent-cli`                                                                 | `ah-logging`                            | Exec-tree fixtures the logging-init tests use.                                  |
+| `inspect_ahr`                                                                                                                | `ah-recorder` (`tests/tools/`)          | AHR file inspector for debugging recordings.                                    |
+| `daemon_deployed_version_activation`                                                                                         | `ah-cli` (test bin)                     | Activation-store integration test fixture.                                      |
+| `hang_*` family + `progress_*` family                                                                                        | `ah-hang-diag-fixtures`                 | Process-state fixtures driving the `ah-hang-diag` classifier suite.             |
+| `ah-harness-vm-test`                                                                                                         | `ah-harness-vm`                         | VM-level integration harness binary (also listed above).                        |
 
 ## 1.3 Bundled third-party agent binaries
 
@@ -381,8 +381,8 @@ and the impl-to-binary mapping.
   `Contents/Resources/cli/ah-<arch>` — Electron shells out to this
   for every operation.
 - **FSKit extension** (Xcode-built target wrapping
-  `crates/agentfs-fskit-unified` as a `staticlib`) — see §2.4.
-- **`agentfs-daemon`** as a LaunchAgent template.
+  `crates/agentharborfs-fskit-unified` as a `staticlib`) — see §2.4.
+- **`agentharborfs-daemon`** as a LaunchAgent template.
 - **`com.agent-harbor.server.plist`** LaunchAgent template for the
   unified server (`packaging/macos/com.agent-harbor.server.plist`).
 - **`com.agent-harbor.bootstrap.plist`** for the bootstrap-from-carrier
@@ -393,10 +393,10 @@ and the impl-to-binary mapping.
 `packaging/nfpm/` produces `.deb` / `.rpm` / `.apk` packages that
 install:
 
-- `/usr/bin/ah` (and `agentfs-*` helpers from §1.2).
+- `/usr/bin/ah` (and `agentharborfs-*` helpers from §1.2).
 - The systemd units in `packaging/systemd/`:
   - `ah-bootstrap.service` (BI2 oneshot).
-  - `ah-fs-snapshots-daemon.service` (AgentFS daemon supervised mode).
+  - `ah-fs-snapshots-daemon.service` (AgentHarborFS daemon supervised mode).
   - `ah-imds-firewall.service` (SC13 IMDS leak guard).
 - The `apt.agent-harbor.com` repo metadata files.
 
@@ -414,7 +414,7 @@ and [`Nix-Devcontainer/Devcontainer-Design.md`](../specs/Public/Nix-Devcontainer
 ### 1.4.4 Windows — MSI installer
 
 `packaging/windows/` (in progress, tracked under M16 platform work)
-will produce an MSI that installs `ah.exe`, `agentfs-daemon.exe`,
+will produce an MSI that installs `ah.exe`, `agentharborfs-daemon.exe`,
 WinFsp prereq, and the Windows SCM service unit driven by
 `WindowsScmActivator` (§4.14).
 
@@ -442,7 +442,7 @@ at `ide-plugins/vscode/package.json`.
 Activation events (`package.json::activationEvents`):
 `onStartupFinished`, `onUri`, `onCommand:agentHarbor.daemon.showDiagnostics`,
 `onCommand:agentHarbor.openDocumentation`, `onCommand:agentHarbor.uri.open`,
-`onCommand:agentHarbor.sidebar.focus`, `onFileSystem:agentfs`,
+`onCommand:agentHarbor.sidebar.focus`, `onFileSystem:agentharborfs`,
 `onView:agentHarbor.sidebar`.
 
 Contributions (`package.json::contributes`):
@@ -458,7 +458,7 @@ Contributions (`package.json::contributes`):
   `Focus Sidebar`, `Open URI`, `Open Terminal in Focused Task`,
   `Scope to Focused Task`.
 - A `capabilities.virtualWorkspaces` declaration for the
-  `agentfs://` virtual workspace mode.
+  `agentharborfs://` virtual workspace mode.
 
 Key modules in `ide-plugins/vscode/src/`:
 
@@ -473,7 +473,7 @@ Key modules in `ide-plugins/vscode/src/`:
   components directly.
 - `chat-sessions.ts` (`AgentHarborChatSessionsController`) — the
   Agent HQ chat-sessions surface.
-- `agentfs.ts` (`AgentFsController`) — the `agentfs://`
+- `agentharborfs.ts` (`AgentHarborFsController`) — the `agentharborfs://`
   `FileSystemProvider`.
 - `scm.ts` (`AgentHarborScmController`) — per-task SCM
   integration.
@@ -493,7 +493,7 @@ lifecycle (`task.*`), agent activity (`activity.*`), feedback
 requests, and the session-listing diff for the sidebar.
 
 User-facing surfaces: Activity-Bar entry, sidebar webview,
-focus-task command palette items, `agentfs://` virtual-workspace
+focus-task command palette items, `agentharborfs://` virtual-workspace
 support, and the Agent HQ chat-sessions surface when enabled.
 
 Tested with WDIO + `wdio-vscode-service` (the only platform that
@@ -620,12 +620,12 @@ Source-of-truth inventory:
 | Crate                            | Output                                                  | Crate-type                  | Loaded into                                                                                                        |
 | -------------------------------- | ------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `ah-command-trace-shim`          | `libah_command_trace_shim.{so,dylib}` / `.dll`          | `cdylib`                    | Every recorded agent process (and its descendants).                                                                |
-| `agentfs-interpose-shim`         | `libagentfs_interpose_shim.dylib` (macOS-only)          | `cdylib`                    | Every process that opts into AgentFS interpose mode (the macOS zero-overhead branch).                              |
+| `agentharborfs-interpose-shim`   | `libagentharborfs_interpose_shim.dylib` (macOS-only)    | `cdylib`                    | Every process that opts into AgentHarborFS interpose mode (the macOS zero-overhead branch).                        |
 | `ah-sandbox-interpose-shim`      | `ah_sandbox_interpose_shim.dll` (Windows-only)          | `cdylib`                    | Sandboxed processes on Windows; intercepts filesystem, network, and process-creation calls.                        |
-| `agentfs-ffi`                    | `libagentfs_ffi.{a,dylib,dll}`                          | `cdylib`+`staticlib`+`rlib` | Linked into the FSKit extension bundle (statically) and into language bindings (dynamically).                      |
-| `agentfs-fskit-sys`              | `libagentfs_fskit_sys.{a,dylib}`                        | `staticlib`+`cdylib`+`rlib` | The C ABI surface the macOS FSKit extension consumes from Swift.                                                   |
-| `agentfs-fskit-unified`          | `libagentfs_fskit_unified.a`                            | `staticlib`                 | Linked into the macOS FSKit extension bundle (Xcode target).                                                       |
-| `agentfs-fskit-bridge`           | `libagentfs_fskit_bridge.dylib`                         | `cdylib`                    | Swift-callable bridge; loaded by the FSKit extension at runtime.                                                   |
+| `agentharborfs-ffi`              | `libagentharborfs_ffi.{a,dylib,dll}`                    | `cdylib`+`staticlib`+`rlib` | Linked into the FSKit extension bundle (statically) and into language bindings (dynamically).                      |
+| `agentharborfs-fskit-sys`        | `libagentharborfs_fskit_sys.{a,dylib}`                  | `staticlib`+`cdylib`+`rlib` | The C ABI surface the macOS FSKit extension consumes from Swift.                                                   |
+| `agentharborfs-fskit-unified`    | `libagentharborfs_fskit_unified.a`                      | `staticlib`                 | Linked into the macOS FSKit extension bundle (Xcode target).                                                       |
+| `agentharborfs-fskit-bridge`     | `libagentharborfs_fskit_bridge.dylib`                   | `cdylib`                    | Swift-callable bridge; loaded by the FSKit extension at runtime.                                                   |
 | `libah-expected-events-notifier` | `liblibah_expected_events_notifier.{so,dylib}` + `rlib` | `cdylib`+`rlib`             | C-compatible shared library that lets external processes push "expected event" notifications into `llm-api-proxy`. |
 
 ## 2.1 `ah-command-trace-shim` (SC17 trace shim)
@@ -643,24 +643,24 @@ LLM-API redirect to the MITM proxy). Emits records to the recorder
 over a per-session control socket. The handler list lives in
 `crates/ah-command-trace-shim/src/`.
 
-**Status.** Shipped (SC17). End-to-end shim → AgentFS snapshot
+**Status.** Shipped (SC17). End-to-end shim → AgentHarborFS snapshot
 triggering shipped in SC31 (see §3.3, §6.3).
 
-## 2.2 `agentfs-interpose-shim` (macOS interpose mode)
+## 2.2 `agentharborfs-interpose-shim` (macOS interpose mode)
 
-`crates/agentfs-interpose-shim` is the macOS-only AgentFS data-plane
-bypass. When `AgentFsMode::Interpose` is active for a session, this
+`crates/agentharborfs-interpose-shim` is the macOS-only AgentHarborFS data-plane
+bypass. When `AgentHarborFsMode::Interpose` is active for a session, this
 shim is injected into the agent process and hooks the POSIX file API
 so reads/writes go through a SCM_RIGHTS-passed file descriptor
-straight into the AgentFS overlay, bypassing FUSE entirely. The
-control plane still talks to `agentfs-daemon` via CFMessagePort.
+straight into the AgentHarborFS overlay, bypassing FUSE entirely. The
+control plane still talks to `agentharborfs-daemon` via CFMessagePort.
 
 Used in the macOS Tart dev image and in the `Agent Harbor.app`
 bundle. Test harness:
-`crates/agentfs-interpose-e2e-tests/` (mentioned in the existing
+`crates/agentharborfs-interpose-e2e-tests/` (mentioned in the existing
 §9; the crate is not in the e2e crates list above because the
-e2e binary lives in `agentfs-e2e-tests` under
-`agentfs-e2e-test-helper`).
+e2e binary lives in `agentharborfs-e2e-tests` under
+`agentharborfs-e2e-test-helper`).
 
 ## 2.3 `ah-sandbox-interpose-shim` (Windows sandbox interpose)
 
@@ -673,17 +673,17 @@ substrates for Windows agents.
 
 The FSKit extension is an Xcode-built `.appex` inside `Agent
 Harbor.app/Contents/PlugIns/`. The Swift code wraps the static
-library produced by `agentfs-fskit-unified` (which in turn pulls in
-`agentfs-fskit-sys`, `agentfs-ffi`, and `agentfs-core`). The
-extension registers itself with macOS so that an `AgentFsMode::FSKit`
-session can mount a per-process AgentFS volume.
+library produced by `agentharborfs-fskit-unified` (which in turn pulls in
+`agentharborfs-fskit-sys`, `agentharborfs-ffi`, and `agentharborfs-core`). The
+extension registers itself with macOS so that an `AgentHarborFsMode::FSKit`
+session can mount a per-process AgentHarborFS volume.
 
 Build glue: `apps/macos/AgentHarbor/build-rust-libs.sh` cross-compiles
 the staticlib for both architectures and lipoes them together.
 
 ## 2.5 WinFSP host (Windows)
 
-`crates/agentfs-winfsp-host` builds against WinFSP's user-mode
+`crates/agentharborfs-winfsp-host` builds against WinFSP's user-mode
 filesystem framework. Not a shim per se (it's a separate executable
 process), but it is the Windows analog of FSKit + FUSE — listed here
 because the FsSnapshotProvider trait (§4.4) treats all three
@@ -693,12 +693,12 @@ identically.
 
 Two crates split the work:
 
-- `crates/agentfs-fuse-host` — library + binary host for libfuse /
+- `crates/agentharborfs-fuse-host` — library + binary host for libfuse /
   macFUSE.
-- `crates/agentfs-fuse` — standalone `agentfs-fuse` binary
+- `crates/agentharborfs-fuse` — standalone `agentharborfs-fuse` binary
   distributed in the `agent-harbor-fs` package.
 
-Plus the in-tree FUSE adapter for the in-VM AgentFS mode used by
+Plus the in-tree FUSE adapter for the in-VM AgentHarborFS mode used by
 SC31's `InVmLocalServices`.
 
 ## 2.7 Browser-credentials migration
@@ -756,7 +756,7 @@ SC2 (consolidation contract);
   thin deprecation alias that redispatches to `ah server start`.
 - `crates/ah-rest-server/` — REST API implementation. 63 handler
   modules under `src/handlers/` (sessions, tasks, workspaces,
-  executors, recordings, agentfs branches, snapshots, starting
+  executors, recordings, agentharborfs branches, snapshots, starting
   points, VM sessions, scheduled tasks, delegated agents, chat
   bridges, voice, OAuth, platform-bot surfaces, …). Plus middleware
   (`src/middleware/`), an `AppState`, executor presence registry, and
@@ -927,7 +927,7 @@ for the SC32 trait.
 - `crates/ah-cli/src/server/in_vm_local_services.rs` — the
   `InVmLocalServices` impl of the `LocalServices` trait the pull-RPC
   dispatcher consumes; this is where in-VM agent spawning + recording
-  - SC31 AgentFS snapshot triggering lives.
+  - SC31 AgentHarborFS snapshot triggering lives.
 - `crates/ah-cli/src/server/pull_rpc_dispatcher.rs` — the pull-RPC
   loop that reads `PullRpcRequest` frames from the server and
   dispatches them through `LocalServices`. See §4.6.
@@ -991,47 +991,47 @@ executor:
 - `get_session_logs` — paginated session log slice (SC8 / SC21).
 
 The host's REST handlers (`/api/v1/sessions/{id}/diff`,
-`/agentfs/branches/{id}/diff`, `/sessions/{id}/files/...`,
+`/agentharborfs/branches/{id}/diff`, `/sessions/{id}/files/...`,
 `/sessions/{id}/logs`) forward each call as the corresponding
 `PullRpcRequest::*` over the session's executor connection (the
 `StaticExecutorRouter` maps session-id to executor-connection at
 `ExecuteAgent` dispatch time).
 
-## 3.3 `agentfs-daemon` (per-mount, host + in-VM)
+## 3.3 `agentharborfs-daemon` (per-mount, host + in-VM)
 
-The per-mount AgentFS daemon. Runs on the host for workspace
+The per-mount AgentHarborFS daemon. Runs on the host for workspace
 isolation and runs in every VM/container after SC31 baked it into the
 SC27 / SC28 base images.
 
-**Source.** `crates/agentfs-daemon` (the daemon binary lives at
-`crates/agentfs-daemon/src/bin/agentfs-daemon.rs`; the library
-exposes `AgentFsDaemon::handle_client_connection`).
+**Source.** `crates/agentharborfs-daemon` (the daemon binary lives at
+`crates/agentharborfs-daemon/src/bin/agentharborfs-daemon.rs`; the library
+exposes `AgentHarborFsDaemon::handle_client_connection`).
 
 **Sockets.**
 
-- Linux (in-VM and host): `/var/lib/agentfs-daemon/agentfs.sock`.
+- Linux (in-VM and host): `/var/lib/agentharborfs-daemon/agentharborfs.sock`.
 - macOS: CFMessagePort for the control plane; SCM_RIGHTS file
   descriptor passing for the interpose data plane.
 - Windows: WinFSP named pipes.
 
 **Supervised mode.**
 
-- NixOS module: `nix/nixos-modules/agentfs-daemon.nix` (Family A).
+- NixOS module: `nix/nixos-modules/agentharborfs-daemon.nix` (Family A).
 - Ubuntu systemd unit:
-  `packaging/sc27-base-images/ubuntu/agentfs-daemon.service`
+  `packaging/sc27-base-images/ubuntu/agentharborfs-daemon.service`
   (Family B).
 - Devcontainer entrypoint shim forks the daemon when the binary is
   present (SC28).
 - macOS: LaunchAgent template in the `.app` bundle.
 
 **SC31 wiring.** `InVmLocalServices::execute_agent` instantiates an
-`AgentFsProvider` per session (kind chosen from
+`AgentHarborFsProvider` per session (kind chosen from
 `ExecuteAgentRequest.fs_snapshots`), pivots the agent's cwd to the
 branch's `/branches/<id>/...` exec path, and threads an
-`AgentFsSnapshotTrigger` into the SC17 command-trace shim handler so
+`AgentHarborFsSnapshotTrigger` into the SC17 command-trace shim handler so
 each `FileWrite` event captures a CoW snapshot — completing the
 `AHR-Event-Fusion.md` §Design primary trigger contract and closing
-[`Accumulated-Followups.md` §1.2](../specs/Public/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentfs-snapshot).
+[`Accumulated-Followups.md` §1.2](../specs/Public/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot).
 
 ## 3.4 Per-session passthrough recorder
 
@@ -1200,8 +1200,8 @@ The SC27/SC28 base images install supervised units for:
 bootstrap-from-carrier` at first boot.
 - `ah-server-enrollment-agent.service` — the in-VM `ah server
 enrollment-agent` (§3.2).
-- `agentfs-daemon.service` (Family B) / NixOS module (Family A) —
-  per-mount AgentFS daemon (§3.3).
+- `agentharborfs-daemon.service` (Family B) / NixOS module (Family A) —
+  per-mount AgentHarborFS daemon (§3.3).
 - `ah-imds-firewall.service` (SC13) — IMDS leak guard for cloud
   VMs.
 
@@ -1347,8 +1347,8 @@ How an agent's workspace is snapshotted and branched.
 - `btrfs.rs::BtrfsProvider` — native BtrFS snapshots where available.
 - `btrfs_stub.rs::BtrfsProvider` — compile-time stub on platforms
   without BtrFS.
-- `agentfs.rs::AgentFsProvider` — CoW overlay via `agentfs-daemon`.
-  Sub-mode selected by `AgentFsMode` (§4.4.1).
+- `agentharborfs.rs::AgentHarborFsProvider` — CoW overlay via `agentharborfs-daemon`.
+  Sub-mode selected by `AgentHarborFsMode` (§4.4.1).
 
 Test impls:
 
@@ -1357,16 +1357,16 @@ Test impls:
   (not directly an `FsSnapshotProvider` but used in tests of the
   trait's consumers).
 
-**Spec.** [`AgentFS/AgentFS.md`](../specs/Public/AgentFS/AgentFS.md).
+**Spec.** [`AgentHarborFS/AgentHarborFS.md`](../specs/Public/AgentHarborFS/AgentHarborFS.md).
 
-### 4.4.1 `AgentFsMode` (AgentFS transport sub-trait)
+### 4.4.1 `AgentHarborFsMode` (AgentHarborFS transport sub-trait)
 
-The `AgentFsProvider` further dispatches through one of three
+The `AgentHarborFsProvider` further dispatches through one of three
 transport modes:
 
-**Trait.** `crates/agentfs/src/mode.rs::AgentFsMode`.
+**Trait.** `crates/agentharborfs/src/mode.rs::AgentHarborFsMode`.
 
-**Impls** (`crates/agentfs/src/modes/`):
+**Impls** (`crates/agentharborfs/src/modes/`):
 
 - `fuse.rs::FuseMode` — FUSE-based mount (Linux, macOS via macFUSE).
 - `fskit.rs` — macOS FSKit extension mode (zero-overhead with
@@ -1417,7 +1417,7 @@ multi-tenant cluster-side executor could re-implement it).
 
 - `crates/ah-cli/src/server/in_vm_local_services.rs::InVmLocalServices`
   — production. Spawns agents, drives the recorder, mediates the
-  AgentFS session for SC31 snapshot-on-write, services the nine
+  AgentHarborFS session for SC31 snapshot-on-write, services the nine
   pull-RPC methods listed in §3.2.3.
 
 Tests inject a `MockLocalServices` inline in
@@ -1607,12 +1607,12 @@ enrollment-agent creates Unix groups / sets ACLs on its IPC sockets.
 ## 4.16 `SnapshotTrigger` (SC31 snapshot-on-write)
 
 The seam that the SC17 command-trace shim handler calls into when a
-`FileWritten` event arrives, asking the in-VM AgentFS session to
+`FileWritten` event arrives, asking the in-VM AgentHarborFS session to
 capture a CoW snapshot.
 
 **Trait.** `crates/ah-cli/src/server/in_vm_local_services.rs::SnapshotTrigger`.
 
-**Impl.** `in_vm_local_services.rs::AgentFsSnapshotTrigger` (single
+**Impl.** `in_vm_local_services.rs::AgentHarborFsSnapshotTrigger` (single
 production impl; the test path uses a closure-backed trigger inline).
 
 ## 4.17 `SandboxProvider` (per-OS sandbox plug-in point)
@@ -1732,43 +1732,43 @@ Plus the runtime probes:
 - `crates/ah-hang-diag/src/runtime/jvm.rs::JvmProbe`.
 - `crates/ah-hang-diag/src/runtime/nodejs.rs::NodeJsProbe`.
 
-## 4.25 `Backstore` + `StorageBackend` (AgentFS storage)
+## 4.25 `Backstore` + `StorageBackend` (AgentHarborFS storage)
 
-How AgentFS persists data.
+How AgentHarborFS persists data.
 
-**Traits.** `crates/agentfs-core/src/types.rs::Backstore`,
-`crates/agentfs-core/src/storage.rs::StorageBackend`.
+**Traits.** `crates/agentharborfs-core/src/types.rs::Backstore`,
+`crates/agentharborfs-core/src/storage.rs::StorageBackend`.
 
 **Backstore impls.**
 
-- `crates/agentfs-core/src/storage.rs::InMemoryBackstore`.
-- `crates/agentfs-core/src/storage.rs::HostFsBackstore`.
-- `crates/agentfs-backstore-macos/src/lib.rs::RealBackstore` (APFS).
-- `crates/agentfs-backstore-macos/src/lib.rs::MockApfsBackstore`.
-- `crates/ah-fs-snapshots-daemon/src/types.rs::AgentfsFuseBackstore`.
+- `crates/agentharborfs-core/src/storage.rs::InMemoryBackstore`.
+- `crates/agentharborfs-core/src/storage.rs::HostFsBackstore`.
+- `crates/agentharborfs-backstore-macos/src/lib.rs::RealBackstore` (APFS).
+- `crates/agentharborfs-backstore-macos/src/lib.rs::MockApfsBackstore`.
+- `crates/ah-fs-snapshots-daemon/src/types.rs::AgentHarborFsFuseBackstore`.
 
 **StorageBackend impls.**
 
-- `crates/agentfs-core/src/testing/mock_storage.rs::MockStorageBackend`
+- `crates/agentharborfs-core/src/testing/mock_storage.rs::MockStorageBackend`
   (tests).
 
-## 4.26 `LowerFs` (AgentFS overlay lower layer)
+## 4.26 `LowerFs` (AgentHarborFS overlay lower layer)
 
-**Trait.** `crates/agentfs-core/src/types.rs::LowerFs`.
+**Trait.** `crates/agentharborfs-core/src/types.rs::LowerFs`.
 
 **Impls.**
 
-- `crates/agentfs-core/src/overlay.rs::HostLowerFs` — production.
+- `crates/agentharborfs-core/src/overlay.rs::HostLowerFs` — production.
 
-## 4.27 `BlobStore` (AgentFS CAS)
+## 4.27 `BlobStore` (AgentHarborFS CAS)
 
 Content-addressed blob storage.
 
-**Trait.** `crates/agentfs-cas/src/lib.rs::BlobStore`.
+**Trait.** `crates/agentharborfs-cas/src/lib.rs::BlobStore`.
 
 **Impls.**
 
-- `crates/agentfs-cas/src/lib.rs::DiskBlobStore`.
+- `crates/agentharborfs-cas/src/lib.rs::DiskBlobStore`.
 
 ## 4.28 `CookieReader` + `CookieWriter` (browser-credentials migration)
 
@@ -2526,7 +2526,7 @@ The four observers:
   `/usr/local/lib/ah-trace-shim.{so,dylib}` (also SC17-baked)
   intercepts `execve` / `posix_spawn` / file writes at the syscall
   level. Emits `CommandExecuted` records and (the canonical signal)
-  triggers AgentFS snapshots when a file-write completes — the only
+  triggers AgentHarborFS snapshots when a file-write completes — the only
   moment where the on-disk state precisely matches what the agent
   thinks it just wrote.
 - **Session-file watcher** — parses the agent's native JSONL
@@ -2560,8 +2560,8 @@ inside the `ExecuteAgentRequest` envelope.
 
 ## 6.3 Snapshot triggering
 
-The shim's `FileWritten` event is the canonical trigger for AgentFS
-snapshots. Snapshot creation is dispatched through the AgentFS
+The shim's `FileWritten` event is the canonical trigger for AgentHarborFS
+snapshots. Snapshot creation is dispatched through the AgentHarborFS
 daemon (§3.3) via the `SnapshotTrigger` trait (§4.16). End-to-end
 shim-to-snapshot wiring shipped in SC31 — see the §9 status note in
 the existing component-by-component layout below.
@@ -2836,40 +2836,40 @@ active-agent and token-rate data for the GUI tray icon.
 
 ---
 
-# Part 10 — AgentFS Daemon and modes
+# Part 10 — AgentHarborFS Daemon and modes
 
 Core filesystem service that provides cross-platform filesystem
 snapshots, per-process mounting, and overlay filesystem
 capabilities. Implements copy-on-write snapshots, writable branches
 from snapshots, and process-scoped filesystem views. On macOS,
-integrates with the AgentFS interpose shim for zero-overhead data
+integrates with the AgentHarborFS interpose shim for zero-overhead data
 I/O while maintaining overlay semantics through API interposition.
 
-**Spec.** [`AgentFS/AgentFS.md`](../specs/Public/AgentFS/AgentFS.md);
-[`AgentFS/macOS-FS-Hooks.md`](../specs/Public/AgentFS/macOS-FS-Hooks.md).
+**Spec.** [`AgentHarborFS/AgentHarborFS.md`](../specs/Public/AgentHarborFS/AgentHarborFS.md);
+[`AgentHarborFS/macOS-FS-Hooks.md`](../specs/Public/AgentHarborFS/macOS-FS-Hooks.md).
 
 **Key source files.**
 
-- `crates/agentfs-core/` — core Rust library implementing filesystem
+- `crates/agentharborfs-core/` — core Rust library implementing filesystem
   logic, snapshots, and branch management. Plus the `Backstore` /
   `StorageBackend` / `LowerFs` traits (§4.25-4.26).
-- `crates/agentfs-daemon/` — daemon service that manages filesystem
+- `crates/agentharborfs-daemon/` — daemon service that manages filesystem
   state and provides control-plane APIs (Part 3.3).
-- `crates/agentfs-cas/` — content-addressed blob store (§4.27).
-- `crates/agentfs-interpose-shim/` — macOS interposition library
+- `crates/agentharborfs-cas/` — content-addressed blob store (§4.27).
+- `crates/agentharborfs-interpose-shim/` — macOS interposition library
   that hooks filesystem APIs for zero-overhead I/O (§2.2).
-- `crates/agentfs-fuse-host/` — Linux + macOS FUSE host (§2.6).
-- `crates/agentfs-winfsp-host/` — Windows WinFsp host (§2.5).
-- `crates/agentfs-fskit-host/` — macOS FSKit host (§2.4).
-- `crates/agentfs-fskit-bridge/`, `crates/agentfs-fskit-sys/`,
-  `crates/agentfs-fskit-unified/`, `crates/agentfs-ffi/` — FFI
+- `crates/agentharborfs-fuse-host/` — Linux + macOS FUSE host (§2.6).
+- `crates/agentharborfs-winfsp-host/` — Windows WinFsp host (§2.5).
+- `crates/agentharborfs-fskit-host/` — macOS FSKit host (§2.4).
+- `crates/agentharborfs-fskit-bridge/`, `crates/agentharborfs-fskit-sys/`,
+  `crates/agentharborfs-fskit-unified/`, `crates/agentharborfs-ffi/` — FFI
   surfaces consumed by the FSKit extension bundle.
-- `crates/agentfs-e2e-tests/`, `crates/agentfs-concurrency-stress-tests/`,
-  `crates/agentfs-fuse-stress/`, `crates/agentfs-microbench/` —
+- `crates/agentharborfs-e2e-tests/`, `crates/agentharborfs-concurrency-stress-tests/`,
+  `crates/agentharborfs-fuse-stress/`, `crates/agentharborfs-microbench/` —
   test + benchmark crates.
-- `crates/agentfs/` — the user-facing facade (`AgentFsMode` and
+- `crates/agentharborfs/` — the user-facing facade (`AgentHarborFsMode` and
   friends; §4.4.1).
-- `crates/agentfs-control-cli/` — `agentfs-control-cli` operator CLI
+- `crates/agentharborfs-control-cli/` — `agentharborfs-control-cli` operator CLI
   (§1.2.1).
 
 **Testing.**
@@ -2890,26 +2890,26 @@ I/O while maintaining overlay semantics through API interposition.
 - **Snapshot export:** native ZFS/BtrFS/ReFS where available; falls
   back to selective file copying.
 
-**Status note.** SC31 closes the in-VM AgentFS gap. The SC27 Family
+**Status note.** SC31 closes the in-VM AgentHarborFS gap. The SC27 Family
 A (NixOS) + Family B (Ubuntu) Layer-2 base images, the three SC28
 devcontainer base flavours, and the Tart macOS image all bake
-`agentfs-daemon` and start it at boot on
-`/var/lib/agentfs-daemon/agentfs.sock` (NixOS module
-`nix/nixos-modules/agentfs-daemon.nix`; Ubuntu systemd unit
-`packaging/sc27-base-images/ubuntu/agentfs-daemon.service`;
+`agentharborfs-daemon` and start it at boot on
+`/var/lib/agentharborfs-daemon/agentharborfs.sock` (NixOS module
+`nix/nixos-modules/agentharborfs-daemon.nix`; Ubuntu systemd unit
+`packaging/sc27-base-images/ubuntu/agentharborfs-daemon.service`;
 devcontainer entrypoint shim forks the daemon when the binary is
 present). `InVmLocalServices::execute_agent` instantiates an
-`AgentFsProvider` per session (kind chosen from
+`AgentHarborFsProvider` per session (kind chosen from
 `ExecuteAgentRequest.fs_snapshots`), pivots the agent's cwd to the
 branch's `/branches/<id>/...` exec path, and threads an
-`AgentFsSnapshotTrigger` into the SC17 command-trace shim handler so
+`AgentHarborFsSnapshotTrigger` into the SC17 command-trace shim handler so
 each `FileWrite` event captures a CoW snapshot — completing the
 `AHR-Event-Fusion.md` §Design primary trigger contract and closing
-[`Accumulated-Followups.md` §1.2](../specs/Public/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentfs-snapshot).
+[`Accumulated-Followups.md` §1.2](../specs/Public/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot).
 The dispatcher's `LocalServices` methods (`read_branch_file`,
-`branch_diff`, `branch_status`, …) now consult `agentfs_sessions`
+`branch_diff`, `branch_status`, …) now consult `agentharborfs_sessions`
 first so they operate on the live CoW overlay; sessions without an
-AgentFS branch retain the SC21-D3 git-backed fallback.
+AgentHarborFS branch retain the SC21-D3 git-backed fallback.
 
 ---
 
@@ -2980,10 +2980,10 @@ Schema: `crates/ah-executor-control-proto/`. Wire path:
   `crates/ah-core/src/task_manager_wire.rs`.
 - Notification socket (per-host): `notification.sock`. Schema:
   `crates/ah-cli/src/server/enrollment_ipc.rs`.
-- AgentFS daemon socket:
-  `/var/lib/agentfs-daemon/agentfs.sock` (Linux),
+- AgentHarborFS daemon socket:
+  `/var/lib/agentharborfs-daemon/agentharborfs.sock` (Linux),
   CFMessagePort (macOS), WinFSP named pipes (Windows). Schema:
-  `crates/agentfs-proto/`.
+  `crates/agentharborfs-proto/`.
 - Per-session sockets (recorder ↔ shim, recorder ↔ proxy): paths
   under `$XDG_RUNTIME_DIR/agent-harbor/sessions/<id>/`.
 
@@ -3004,8 +3004,8 @@ Tokio `broadcast::Sender<SessionEvent>` instances feed:
 
 ## 12.6 Cross-process IPC patterns
 
-- **SCM_RIGHTS fd passing** — AgentFS interpose mode (data plane).
-- **CFMessagePort** — AgentFS interpose mode (control plane on macOS).
+- **SCM_RIGHTS fd passing** — AgentHarborFS interpose mode (data plane).
+- **CFMessagePort** — AgentHarborFS interpose mode (control plane on macOS).
 - **`DYLD_INSERT_LIBRARIES` / `LD_PRELOAD` env handoff** — shim
   injection into agent processes.
 - **`AH_BOOTSTRAP_PAYLOAD_BASE64` env handoff** — devcontainer
@@ -3193,18 +3193,18 @@ Components that existed in earlier drafts and were retired during
 the SC1-SC32 work. Listed here so existing references resolve to a
 canonical replacement.
 
-| Retired                                                              | Replaced by                                                                                                    | When                                             |
-| -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `ah daemon serve` (separate REST process)                            | `ah server start` (unified)                                                                                    | SC2 (alias for 1 release; SC7 removes the alias) |
-| `daemon.pid` PID file path                                           | `server.pid` (symlink-back-compat during deprecation)                                                          | SC2 / SC7                                        |
-| Devcontainer dual-REST hop (`run_in_devcontainer`)                   | Unified pull-RPC topology via `devcontainer_session_launcher`                                                  | SC10 (commit `ae7bba240`)                        |
-| Cross-compile lane `scripts/cross-compile/aarch64-linux.sh` for SC15 | SC27 Family A NixOS base image (built from this repo's flake)                                                  | SC27 (script kept for ad-hoc use)                |
-| Parallel `RecipeBackend` trait (proposed pre-SC4)                    | Default methods on `VmOrchestrator` (`finalize_as_image`, `image_digest`, `suspend_to_image`)                  | SC4 spec review 2026-06-12                       |
-| SC11 single Layer-2 devcontainer (Ubuntu+Nix hybrid)                 | SC28 two-flavour split (`nixos`, `ubuntu`); hybrid kept as `agent-harbor-nix-on-ubuntu-base` deprecation alias | SC28                                             |
-| LR4 `ah server start` access-point + `ah daemon` separate REST       | SC2 single `ah server start` hosting REST + fleet QUIC + ACP + recording + tray                                | SC2 / SC22                                       |
-| Pre-SC32 separate REST endpoints for ACP / PTY / Remote agents       | Unified `RunningAgent` trait surface                                                                           | SC32                                             |
-| Pre-SC17 host-only command-trace shim                                | SC17 in-VM-baked shim with `FileWritten` snapshot trigger                                                      | SC17 / SC31                                      |
-| Pre-SC31 in-VM session writing directly to git                       | SC31 `AgentFsProvider` + per-session CoW overlay; git fallback retained for sessions without AgentFS           | SC31                                             |
+| Retired                                                              | Replaced by                                                                                                      | When                                             |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `ah daemon serve` (separate REST process)                            | `ah server start` (unified)                                                                                      | SC2 (alias for 1 release; SC7 removes the alias) |
+| `daemon.pid` PID file path                                           | `server.pid` (symlink-back-compat during deprecation)                                                            | SC2 / SC7                                        |
+| Devcontainer dual-REST hop (`run_in_devcontainer`)                   | Unified pull-RPC topology via `devcontainer_session_launcher`                                                    | SC10 (commit `ae7bba240`)                        |
+| Cross-compile lane `scripts/cross-compile/aarch64-linux.sh` for SC15 | SC27 Family A NixOS base image (built from this repo's flake)                                                    | SC27 (script kept for ad-hoc use)                |
+| Parallel `RecipeBackend` trait (proposed pre-SC4)                    | Default methods on `VmOrchestrator` (`finalize_as_image`, `image_digest`, `suspend_to_image`)                    | SC4 spec review 2026-06-12                       |
+| SC11 single Layer-2 devcontainer (Ubuntu+Nix hybrid)                 | SC28 two-flavour split (`nixos`, `ubuntu`); hybrid kept as `agent-harbor-nix-on-ubuntu-base` deprecation alias   | SC28                                             |
+| LR4 `ah server start` access-point + `ah daemon` separate REST       | SC2 single `ah server start` hosting REST + fleet QUIC + ACP + recording + tray                                  | SC2 / SC22                                       |
+| Pre-SC32 separate REST endpoints for ACP / PTY / Remote agents       | Unified `RunningAgent` trait surface                                                                             | SC32                                             |
+| Pre-SC17 host-only command-trace shim                                | SC17 in-VM-baked shim with `FileWritten` snapshot trigger                                                        | SC17 / SC31                                      |
+| Pre-SC31 in-VM session writing directly to git                       | SC31 `AgentHarborFsProvider` + per-session CoW overlay; git fallback retained for sessions without AgentHarborFS | SC31                                             |
 
 ---
 
@@ -3248,9 +3248,9 @@ canonical replacement.
   in-VM recording stack.
 - [`AHR-Event-Fusion.md`](../specs/Public/AHR-Event-Fusion.md) —
   multi-observer fusion model.
-- [`AgentFS/AgentFS.md`](../specs/Public/AgentFS/AgentFS.md),
-  [`AgentFS/macOS-FS-Hooks.md`](../specs/Public/AgentFS/macOS-FS-Hooks.md) —
-  AgentFS architecture.
+- [`AgentHarborFS/AgentHarborFS.md`](../specs/Public/AgentHarborFS/AgentHarborFS.md),
+  [`AgentHarborFS/macOS-FS-Hooks.md`](../specs/Public/AgentHarborFS/macOS-FS-Hooks.md) —
+  AgentHarborFS architecture.
 - [`Credentials-Management.md`](../specs/Public/Credentials-Management.md) +
   [`Credentials-Integration-Audit.md`](../specs/Public/Credentials-Integration-Audit.md) +
   [`Credentials-Integration-Guide.md`](../specs/Public/Credentials-Integration-Guide.md) —

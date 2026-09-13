@@ -14,17 +14,17 @@
 
 - Ensure **deterministic teardown**: processes terminated, filters removed, temporary profiles cleaned up, mounts gone, and no residual write access left behind.
 
-- Meet the cross-platform sandbox goals in [Agent-Harbor-Sandboxing-Strategies.md](Agent-Harbor-Sandboxing-Strategies.md) while aligning with [AgentFS.md](../AgentFS/AgentFS.md), [Windows-FS-Hooks.md](../AgentFS/Windows-FS-Hooks.md), and [AgentFS-WinFsp-Adapter.md](../AgentFS/AgentFS-WinFsp-Adapter.md).
+- Meet the cross-platform sandbox goals in [Agent-Harbor-Sandboxing-Strategies.md](Agent-Harbor-Sandboxing-Strategies.md) while aligning with [AgentHarborFS.md](../AgentHarborFS/AgentHarborFS.md), [Windows-FS-Hooks.md](../AgentHarborFS/Windows-FS-Hooks.md), and [AgentHarborFS-WinFsp-Adapter.md](../AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md).
 
 - **Important cache design point:** to satisfy the global sandbox strategy, package-manager caches are **overlay-backed and discarded at session end by default**. Existing host cache contents are still readable under the same path, but new writes go to session-local upper storage unless the user explicitly opts into a persistent daemon-mediated carve-out.
 
 ### Dual-mode architecture
 
-The Windows local sandbox supports two operational modes. Both share the same interpose shim, Job Object lifecycle, and AgentFS overlay; they differ in where the **security boundary** sits.
+The Windows local sandbox supports two operational modes. Both share the same interpose shim, Job Object lifecycle, and AgentHarborFS overlay; they differ in where the **security boundary** sits.
 
 #### Mode A — Interpose mode (default)
 
-The Detours-based interpose DLL is the **primary isolation mechanism** for filesystem, network, and process APIs. Job Objects provide process containment, resource limits, and deterministic teardown. Drive substitution (`DefineDosDevice`) maps a virtual drive letter to the AgentFS overlay branch, and the shim rewrites all covered path operations to that overlay drive. Network hooks enforce connection policy; process hooks filter enumeration and block cross-session signals.
+The Detours-based interpose DLL is the **primary isolation mechanism** for filesystem, network, and process APIs. Job Objects provide process containment, resource limits, and deterministic teardown. Drive substitution (`DefineDosDevice`) maps a virtual drive letter to the AgentHarborFS overlay branch, and the shim rewrites all covered path operations to that overlay drive. Network hooks enforce connection policy; process hooks filter enumeration and block cross-session signals.
 
 This mode offers the **best compatibility** with development tools, debuggers, profilers, and native Windows workflows. It does not require AppContainer support and works without elevation. A restricted token with lowered privileges and a low-integrity label can optionally be applied for additional defense-in-depth.
 
@@ -50,11 +50,11 @@ Both modes are valid implementations of the cross-platform sandbox strategy. The
 
 - **Security boundary (AppContainer mode):** per-session **AppContainer** for legacy/unpackaged apps, launched with `SECURITY_CAPABILITIES`; optional stricter mode when compatibility allows. The kernel enforces the boundary; hooks provide UX.
 
-- **Filesystem illusion and copy-on-write:** **AgentFS** with the Windows hook set from `Windows-FS-Hooks.md`, plus hidden **WinFsp** mounts for KBP fallback when FD forwarding is unavailable.
+- **Filesystem illusion and copy-on-write:** **AgentHarborFS** with the Windows hook set from `Windows-FS-Hooks.md`, plus hidden **WinFsp** mounts for KBP fallback when FD forwarding is unavailable.
 
 - **Process cohorting and teardown:** **Job objects** for lifetime management, limits, and whole-session termination.
 
-- **Dynamic filesystem policy:** supervisor-mediated approvals via the interpose shim and AgentFS control plane.
+- **Dynamic filesystem policy:** supervisor-mediated approvals via the interpose shim and AgentHarborFS control plane.
 
 - **Network isolation (interpose mode):** interpose hooks on `connect`, `bind`, `WSAConnect`, `sendto`, and DNS APIs enforce connection policy directly.
 
@@ -82,9 +82,9 @@ Both modes are valid implementations of the cross-platform sandbox strategy. The
 
 - **AppContainer** support available for desktop apps, including `CreateAppContainerProfile`, `DeriveAppContainerSidFromAppContainerName`, `UpdateProcThreadAttribute`, and `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`.
 
-- **WinFsp** installed and usable for the AgentFS Windows adapter. The DIY developer environment and the Windows CI runner both install WinFsp from the upstream MSI, pinned to `DIY_WINFSP_VERSION` in `scripts/windows-devenv/toolchain-versions.env` (currently `2.1.25156`) with SHA256 verification (`WINFSP_SHA256_MSI`). The CI runner additionally starts an `agentfs-winfsp-host` mount on drive `Z:` before the Rust test job via `scripts/start-agentfs-winfsp-host-ci.ps1`, so the `windows_sandbox_agentfs_interpose_*` integration tests exercise the live mount on every run.
+- **WinFsp** installed and usable for the AgentHarborFS Windows adapter. The DIY developer environment and the Windows CI runner both install WinFsp from the upstream MSI, pinned to `DIY_WINFSP_VERSION` in `scripts/windows-devenv/toolchain-versions.env` (currently `2.1.25156`) with SHA256 verification (`WINFSP_SHA256_MSI`). The CI runner additionally starts an `agentharborfs-winfsp-host` mount on drive `Z:` before the Rust test job via `scripts/start-agentharborfs-winfsp-host-ci.ps1`, so the `windows_sandbox_agentharborfs_interpose_*` integration tests exercise the live mount on every run.
 
-- The **AgentFS Windows interpose shim** and **WinFsp adapter** available on the machine.
+- The **AgentHarborFS Windows interpose shim** and **WinFsp adapter** available on the machine.
 
 - **WFP** available for per-session network policy. For the common case, rule installation may be delegated to a minimal Windows service running with appropriate rights.
 
@@ -185,7 +185,7 @@ Behavior:
 
 - Present the host filesystem at its usual drive letters and paths to preserve developer muscle memory.
 
-- The Windows sandbox uses **AgentFS as the authoritative filesystem policy engine**. In interpose mode, the overlay root conceptually spans all relevant drive letters rather than a single Unix root.
+- The Windows sandbox uses **AgentHarborFS as the authoritative filesystem policy engine**. In interpose mode, the overlay root conceptually spans all relevant drive letters rather than a single Unix root.
 
 - **Workspace roots** receive full copy-on-write overlay semantics.
 
@@ -202,7 +202,7 @@ Behavior:
 
 ### 5.2 Path classes
 
-The Windows local sandbox tightens the generic AgentFS capabilities into four practical classes:
+The Windows local sandbox tightens the generic AgentHarborFS capabilities into four practical classes:
 
 | Category                          | Default semantics in Windows local sandbox                                                           |
 | --------------------------------- | ---------------------------------------------------------------------------------------------------- |
@@ -235,18 +235,18 @@ The Windows local sandbox tightens the generic AgentFS capabilities into four pr
 
 - On first access to a non-allowed path:
   1. the calling thread blocks in the shim
-  2. the shim sends a request to the supervisor/AgentFS server
+  2. the shim sends a request to the supervisor/AgentHarborFS server
   3. the supervisor consults merged policy and prompts the human if needed
   4. approval updates session policy immediately, without restarting the process
 
 - **Approve:**
-  - for workspace or overlay-backed cache paths, AgentFS opens/materializes the correct upper object and duplicates the resulting handle into the sandbox process
+  - for workspace or overlay-backed cache paths, AgentHarborFS opens/materializes the correct upper object and duplicates the resulting handle into the sandbox process
   - for approved read-only passthrough paths, the broker duplicates a read handle rather than granting broad directory ACLs
-  - if FD forwarding is unavailable, the shim may fall back to a **hidden AgentFS/WinFsp mount**, never to the real host syscall path
+  - if FD forwarding is unavailable, the shim may fall back to a **hidden AgentHarborFS/WinFsp mount**, never to the real host syscall path
 
 - **Deny:** return `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED`.
 
-- **Critical invariant:** the shim must never fall back to real unhooked syscalls for covered operations. If the AgentFS server is unavailable, the operation fails.
+- **Critical invariant:** the shim must never fall back to real unhooked syscalls for covered operations. If the AgentHarborFS server is unavailable, the operation fails.
 
 ### 5.5 Static RO/overlay mode (opt-in)
 
@@ -269,15 +269,15 @@ Windows path handling must normalize and preserve semantics for:
 - 8.3 short names where enabled
 - alternate data streams (`path:stream`)
 
-The shim and AgentFS server must canonicalize these consistently before policy lookup and auditing.
+The shim and AgentHarborFS server must canonicalize these consistently before policy lookup and auditing.
 
 ### 5.7 Regression detection
 
 The canonical end-to-end regression detector for filesystem-isolation breakage on Windows is:
 
-- **Test:** `windows_sandbox_agentfs_interpose_does_not_leak_writes`
-- **File:** `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`
-- **Assertion shape:** Invokes the real `ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'touch <marker>'` via `env!("CARGO_BIN_EXE_ah")`, then asserts `<marker>` does NOT exist on the host workspace after the sandbox exits.
+- **Test:** `windows_sandbox_agentharborfs_interpose_does_not_leak_writes`
+- **File:** `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`
+- **Assertion shape:** Invokes the real `ah agent sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'touch <marker>'` via `env!("CARGO_BIN_EXE_ah")`, then asserts `<marker>` does NOT exist on the host workspace after the sandbox exits.
 
 This test exists because the entire Windows-sandbox e2e suite at `crates/ah-sandbox-windows-e2e-tests/tests/*.rs` exercises Detours-based DLL injection via the test-only `inject::launch_with_dll()` helper, which bypasses the real CLI path. Prior to 2026-05, a regression shipped in which the CLI's Windows branch called `run_in_job_object()` (no DLL injection) instead of a DLL-injecting variant, so every interpose-mode sandbox spawned an un-hooked child that wrote straight to host NTFS. Every helper-based test passed because the helper injected the DLL itself; nothing tested the real CLI path. The test above closes that gap.
 
@@ -285,36 +285,36 @@ This test exists because the entire Windows-sandbox e2e suite at `crates/ah-sand
 
 - the `ah-cli` Windows branch in `crates/ah-cli/src/sandbox.rs`
 - `ah-sandbox-windows`'s `run_in_job_object_with_dlls` entry point
-- the AgentFS interpose shim DLL (`crates/agentfs-interpose-shim/src/windows/`)
-- the AgentFS daemon's Windows `FdOpen` handler
+- the AgentHarborFS interpose shim DLL (`crates/agentharborfs-interpose-shim/src/windows/`)
+- the AgentHarborFS daemon's Windows `FdOpen` handler
 - the WinFsp adapter's mount/teardown sequence
-- the AgentFS control-path discovery used by the `ah-cli` test suite
+- the AgentHarborFS control-path discovery used by the `ah-cli` test suite
 
 — **must keep this test passing**. A failure of this test in CI is the canonical "isolation broke" signal: do not mark the test `#[ignore]`, do not weaken the assertion, do not raise the threshold. Investigate the regression instead.
 
 A lint-style meta-test
 `e2e_cli_level_coverage_exists_for_each_inject_helper_test`
-(also in `sandbox_workspace_agentfs_windows.rs`) scans the helper-based e2e tests for new `inject::launch_with_dll` callers and verifies a CLI-level counterpart exists for each filesystem-isolation property. New helper-based tests must either get a CLI counterpart added to the same file or be listed as explicitly non-filesystem (process enumeration, network policy, etc.).
+(also in `sandbox_workspace_agentharborfs_windows.rs`) scans the helper-based e2e tests for new `inject::launch_with_dll` callers and verifies a CLI-level counterpart exists for each filesystem-isolation property. New helper-based tests must either get a CLI counterpart added to the same file or be listed as explicitly non-filesystem (process enumeration, network policy, etc.).
 
-The same regression-detection shape exists on Linux (`crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs::linux_sandbox_agentfs_interpose_does_not_leak_writes`) and macOS (`crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs::macos_sandbox_agentfs_interpose_does_not_leak_writes`); cross-platform consistency between them protects the FD-forwarding / shim-hook coverage across the three target platforms.
+The same regression-detection shape exists on Linux (`crates/ah-cli/tests/sandbox_workspace_agentharborfs_linux.rs::linux_sandbox_agentharborfs_interpose_does_not_leak_writes`) and macOS (`crates/ah-cli/tests/sandbox_workspace_agentharborfs_macos.rs::macos_sandbox_agentharborfs_interpose_does_not_leak_writes`); cross-platform consistency between them protects the FD-forwarding / shim-hook coverage across the three target platforms.
 
 ### 5.8 M4 safety-net subst (defense in depth)
 
-**`subst` is NOT the primary isolation mechanism in `agentfs-interpose` mode — the shim's hook coverage is.** Every path-level Win32/NT call in the sandboxed child is intercepted and forwarded to the AgentFS daemon (see `AgentFS.md`:127-134 and `Windows-FS-Hooks.md`). If `subst` were the primary mechanism, we would be in **WinFsp mode** (`--fs-snapshots agentfs` on Windows), where the WinFsp adapter is the kernel-enforced mount and the substituted drive letter is the actual data path.
+**`subst` is NOT the primary isolation mechanism in `agentharborfs-interpose` mode — the shim's hook coverage is.** Every path-level Win32/NT call in the sandboxed child is intercepted and forwarded to the AgentHarborFS daemon (see `AgentHarborFS.md`:127-134 and `Windows-FS-Hooks.md`). If `subst` were the primary mechanism, we would be in **WinFsp mode** (`--fs-snapshots agentharborfs` on Windows), where the WinFsp adapter is the kernel-enforced mount and the substituted drive letter is the actual data path.
 
-In interpose mode, a per-process device map is additionally installed at sandbox start as a **belt-and-suspenders safety net**. It redirects the workspace's DOS drive letter to an unreachable NT target (`\Device\AgentFsSafetyNet_<session-id>`). The target itself is a non-existent child of the real `\Device\` NT object directory, so every resolution through the substituted drive returns `STATUS_OBJECT_NAME_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`. If any future hook-coverage regression lets an unhooked syscall through, that syscall resolves to nothing instead of touching the host workspace.
+In interpose mode, a per-process device map is additionally installed at sandbox start as a **belt-and-suspenders safety net**. It redirects the workspace's DOS drive letter to an unreachable NT target (`\Device\AgentHarborFsSafetyNet_<session-id>`). The target itself is a non-existent child of the real `\Device\` NT object directory, so every resolution through the substituted drive returns `STATUS_OBJECT_NAME_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`. If any future hook-coverage regression lets an unhooked syscall through, that syscall resolves to nothing instead of touching the host workspace.
 
-- **Default:** ON for every `agentfs-interpose` session (`InterposeConfig::safety_net_subst = true` in `crates/agentfs-core/src/config.rs`).
-- **Override:** `AGENTFS_INTERPOSE_SAFETY_NET=0` (or `false`, `off`, `no`, `disabled`) in the environment disables the safety net for that one invocation. The override exists so the test infrastructure can exercise the shim's hook coverage in isolation — see the verification tests in §5.7 below.
+- **Default:** ON for every `agentharborfs-interpose` session (`InterposeConfig::safety_net_subst = true` in `crates/agentharborfs-core/src/config.rs`).
+- **Override:** `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` (or `false`, `off`, `no`, `disabled`) in the environment disables the safety net for that one invocation. The override exists so the test infrastructure can exercise the shim's hook coverage in isolation — see the verification tests in §5.7 below.
 - **Lifecycle:** the device map is per-process. It's installed via `NtSetInformationProcess(ProcessDeviceMap)` on the suspended child handle before `ResumeThread`, and dies with the child — no explicit teardown is required.
-- **Scope:** drive-letter level only. Paths the shim correctly intercepts go through the AgentFS daemon and use a real NTFS handle on the backstore returned via `DuplicateHandle`, so the data path is unaffected. The safety net only triggers for path resolutions that bypass every hook.
+- **Scope:** drive-letter level only. Paths the shim correctly intercepts go through the AgentHarborFS daemon and use a real NTFS handle on the backstore returned via `DuplicateHandle`, so the data path is unaffected. The safety net only triggers for path resolutions that bypass every hook.
 
 The M4 verification tests live alongside the M3 leak tests:
 
 - `e2e_windows_sandbox_interpose_no_safety_net_still_isolates` — proves the shim's hook coverage alone is sufficient (the safety net does not mask hook regressions when disabled).
 - `e2e_windows_sandbox_interpose_safety_net_catches_hook_gap` — proves the device-map primitive returns path-not-found when an unhooked child reaches for the substituted drive.
 
-Both live in `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`. See `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org` §M4 for the full design and rationale.
+Both live in `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`. See `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org` §M4 for the full design and rationale.
 
 ### 5.9 Operating-system image directories are never redirected
 
@@ -382,7 +382,7 @@ Regression coverage:
 
 - `--no-debug` disables same-session debug rights by tightening process DACLs and denying relevant shim-mediated operations.
 
-- The supervisor, helper service, and AgentFS daemon remain outside the sandbox and must not be debug-attachable from inside it.
+- The supervisor, helper service, and AgentHarborFS daemon remain outside the sandbox and must not be debug-attachable from inside it.
 
 ---
 
@@ -481,7 +481,7 @@ Notes:
   - restricted token setup
   - Job object creation and assignment
   - ConPTY setup
-  - AgentFS interpose launch and control-plane communication
+  - AgentHarborFS interpose launch and control-plane communication
 
 - A **minimal Windows service** (or an extension of the existing privileged daemon model) is used only when necessary for:
   - WFP rule installation/removal
@@ -510,7 +510,7 @@ Notes:
 - The sandboxed AppContainer must not be granted blanket access to the real host filesystem.
 
 - It may be granted access only to:
-  - hidden AgentFS/WinFsp fallback mounts
+  - hidden AgentHarborFS/WinFsp fallback mounts
   - session temp/state roots
   - explicit persistent carve-outs when configured
   - session control endpoints
@@ -613,7 +613,7 @@ Notes:
 
 - **CLI / launcher (Rust, user process):** parses config, creates session ID, prepares ConPTY or stdio plumbing, creates AppContainer profile, launches the sandboxed process, and talks to the supervisor.
 
-- **AgentFS server and WinFsp adapter:** provide overlay semantics, hidden fallback mounts, branch management, handle brokering, and path-policy enforcement.
+- **AgentHarborFS server and WinFsp adapter:** provide overlay semantics, hidden fallback mounts, branch management, handle brokering, and path-policy enforcement.
 
 - **Windows interpose shim:** hooks filesystem, process, and optionally networking APIs in the sandboxed process tree.
 
@@ -625,7 +625,7 @@ Notes:
 
 1. CLI resolves config (defaults + user/project/org policy) and determines workspace roots, overlay-backed cache roots, and optional persistent carve-outs.
 
-2. CLI asks AgentFS to create a session branch and prepare any hidden fallback mount roots needed for Windows KBP fallback.
+2. CLI asks AgentHarborFS to create a session branch and prepare any hidden fallback mount roots needed for Windows KBP fallback.
 
 3. CLI creates a **unique AppContainer profile** for the session and derives the AppContainer SID.
 
@@ -641,24 +641,24 @@ Notes:
 
 7. CLI assigns the process to the Job object, finalizes ACLs for process objects and session objects, then resumes execution.
 
-8. The shim intercepts filesystem/process/network APIs and consults AgentFS and the supervisor as needed.
+8. The shim intercepts filesystem/process/network APIs and consults AgentHarborFS and the supervisor as needed.
 
 9. On teardown, the launcher closes the Job object, removes WFP rules, tears down loopback configuration, deletes the AppContainer profile, removes hidden mounts, and clears session state.
 
 ---
 
-## 16) AgentFS + AppContainer integration
+## 16) AgentHarborFS + AppContainer integration
 
-- The Windows sandbox uses **AgentFS for semantics** and **AppContainer for the security boundary**.
+- The Windows sandbox uses **AgentHarborFS for semantics** and **AppContainer for the security boundary**.
 
 - Full-filesystem overlay means the shim must mediate all covered path operations for all relevant drive letters.
 
-- AgentFS returns real handles using `DuplicateHandle`:
+- AgentHarborFS returns real handles using `DuplicateHandle`:
   - upper handles for workspace/overlay-backed paths
   - host read-only handles for approved passthrough reads
   - host read-write handles only for explicit persistent carve-outs
 
-- If forwarding is unavailable, the only acceptable fallback is a **hidden AgentFS/WinFsp mount** ACL'd to the session AppContainer SID.
+- If forwarding is unavailable, the only acceptable fallback is a **hidden AgentHarborFS/WinFsp mount** ACL'd to the session AppContainer SID.
 
 - `GetFinalPathNameByHandleW` and related reporting APIs must map handles back to the **overlay path**, never the hidden mount or backstore path.
 
@@ -668,13 +668,13 @@ Notes:
 
 - The shim intercepts the path/metadata families described in `Windows-FS-Hooks.md`.
 
-- For each request, the shim constructs a canonical path representation and sends `{session_id, pid, exe, cwd, op, path, flags}` to the AgentFS/supervisor control plane.
+- For each request, the shim constructs a canonical path representation and sends `{session_id, pid, exe, cwd, op, path, flags}` to the AgentHarborFS/supervisor control plane.
 
 - The calling thread waits synchronously.
 
 - On approval:
-  - AgentFS decides whether the path is workspace, overlay-backed cache, passthrough, persistent carve-out, or blacklisted
-  - AgentFS/broker opens the correct object and duplicates the handle into the sandbox process
+  - AgentHarborFS decides whether the path is workspace, overlay-backed cache, passthrough, persistent carve-out, or blacklisted
+  - AgentHarborFS/broker opens the correct object and duplicates the handle into the sandbox process
   - metadata and directory enumeration APIs are answered consistently with overlay state
 
 - On denial:
@@ -737,7 +737,7 @@ Timeouts default to deny.
 
 ## 21) Logging & telemetry
 
-- Structured logs (JSON) for the launcher, AgentFS server, shim, WFP helper/service, and supervisor.
+- Structured logs (JSON) for the launcher, AgentHarborFS server, shim, WFP helper/service, and supervisor.
 
 - Metrics:
   - approval latency and cache hit rate

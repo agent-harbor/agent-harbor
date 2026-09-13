@@ -1,0 +1,4 @@
+module AgentHarborFSKitFFI {
+    header "AgentHarborFSKitFFI.h"
+    export *
+}

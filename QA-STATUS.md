@@ -16,7 +16,7 @@
 ## Execution Strategy
 
 - Work section by section (A, B, C, E, F, G, H, I, K, L, M, N, O, P, Q, R)
-- Skip: D (branches/options disabled), J (AgentFS/FUSE — no kernel support)
+- Skip: D (branches/options disabled), J (AgentHarborFS/FUSE — no kernel support)
 - Each scenario: 5 runs minimum with fuzzing variations
 - Live dashboard in isolated tmux session
 - Traces captured under /tmp/ah-qa-campaign-<timestamp>/
@@ -35,7 +35,7 @@
 | G) tmux Launch, Focus, Cleanup     | DS-057..DS-069,DS-082..DS-084 | PASS    | 15/15 all pass (fixed triple-ESC quit + session cleanup)                                                                                   |
 | H) Cross-Provider Auth             | DS-070..DS-072                | PASS    | DS-070 5/5, DS-071 3/5 (2 Codex-slow timeout)                                                                                              |
 | I) Known Scenario Gaps             | DS-073..DS-077                | PASS    | DS-073 5/5, DS-076 5/5 (fixed: send-keys can't trigger tmux bindings)                                                                      |
-| J) AgentFS Blocker                 | DS-078..DS-079                | SKIP    | no FUSE kernel support                                                                                                                     |
+| J) AgentHarborFS Blocker           | DS-078..DS-079                | SKIP    | no FUSE kernel support                                                                                                                     |
 | K) Agent Pane Interaction          | DS-085..DS-091                | PASS    | 15/15 all iterations pass                                                                                                                  |
 | L) Idle/Running Status             | DS-092..DS-099,DS-114..DS-116 | PASS    | DS-092 3/5 (2 Codex-slow), DS-093 3/3, DS-098 3/3                                                                                          |
 | M) Session Viewer                  | DS-100..DS-104                | PASS    | 15/15 all pass (DS-100 viewer opens, DS-101 scroll, DS-103 ESC close)                                                                      |
@@ -85,13 +85,13 @@
 
 5-round proptest fuzzing campaign with progressively increasing iterations.
 
-| Round | PROPTEST_CASES | New Bugs Found | Notes                                                   |
-| ----- | -------------- | -------------- | ------------------------------------------------------- |
-| 1     | 1024           | 1              | `allocate_ports` race condition                         |
-| 2     | 2048           | 0              | Clean (only known pre-existing)                         |
-| 3     | 4096           | 0              | Clean; 2 agentfs stress tests timed out (expected)      |
-| 4     | 4096           | 0              | Clean; flaky zellij test appeared (passes in isolation) |
-| 5     | 8192           | 1              | `try_start_auto_save` Tokio runtime panic               |
+| Round | PROPTEST_CASES | New Bugs Found | Notes                                                    |
+| ----- | -------------- | -------------- | -------------------------------------------------------- |
+| 1     | 1024           | 1              | `allocate_ports` race condition                          |
+| 2     | 2048           | 0              | Clean (only known pre-existing)                          |
+| 3     | 4096           | 0              | Clean; 2 agentharborfs stress tests timed out (expected) |
+| 4     | 4096           | 0              | Clean; flaky zellij test appeared (passes in isolation)  |
+| 5     | 8192           | 1              | `try_start_auto_save` Tokio runtime panic                |
 
 **Total bugs found and fixed: 2**
 **Test count at final pass: 5,393 across 415 binaries**
@@ -134,5 +134,5 @@
 
 - **File:** `.config/nextest.toml`
 - Added nextest override for `fuzz_*`, `soak_*`, and
-  `agentfs-concurrency-stress-tests` with 600s total timeout to accommodate
+  `agentharborfs-concurrency-stress-tests` with 600s total timeout to accommodate
   higher PROPTEST_CASES values during QA campaigns.

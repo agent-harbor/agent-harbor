@@ -14,8 +14,8 @@ use crate::{
 };
 use ah_recorder::{SnapshotBlobPayload, SnapshotPayloadWriter};
 use ah_rest_api_contract::{
-    AgentFsManifestEntry, AgentFsManifestEntryKind, AgentFsManifestResponse,
-    ListAgentFsBranchesQuery, ListSnapshotsQuery,
+    AgentHarborFsManifestEntry, AgentHarborFsManifestEntryKind, AgentHarborFsManifestResponse,
+    ListAgentHarborFsBranchesQuery, ListSnapshotsQuery,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
@@ -99,7 +99,7 @@ pub async fn export_record(args: RecordExportArgs, config: &Config, json: bool) 
         }
         IncludeSnapshotMode::Slim | IncludeSnapshotMode::Full => {
             let selected =
-                select_session_agentfs_source(target.rest_client(), &args.session_id).await?;
+                select_session_agentharborfs_source(target.rest_client(), &args.session_id).await?;
             let carry_paths = match args.include_snapshot {
                 IncludeSnapshotMode::Slim => {
                     vcs_delta_paths(&selected.workspace_path, &selected.manifest)?
@@ -147,7 +147,7 @@ pub async fn import_record(args: RecordImportArgs, config: &Config, json: bool) 
     let target = args.rest.client(config)?;
     let bytes = fs::read(&args.ahr)
         .with_context(|| format!("failed to read AHR file '{}'", args.ahr.display()))?;
-    let response = target.rest_client().create_agentfs_ahr_import(bytes).await?;
+    let response = target.rest_client().create_agentharborfs_ahr_import(bytes).await?;
     if json {
         print_json(&response)
     } else {
@@ -155,25 +155,25 @@ pub async fn import_record(args: RecordImportArgs, config: &Config, json: bool) 
     }
 }
 
-struct SelectedAgentFsSource {
+struct SelectedAgentHarborFsSource {
     label: String,
     workspace_path: String,
-    manifest: AgentFsManifestResponse,
+    manifest: AgentHarborFsManifestResponse,
 }
 
-async fn select_session_agentfs_source(
+async fn select_session_agentharborfs_source(
     client: &ah_rest_client::RestClient,
     session_id: &str,
-) -> Result<SelectedAgentFsSource> {
+) -> Result<SelectedAgentHarborFsSource> {
     let branches = client
-        .list_agentfs_branches(Some(&ListAgentFsBranchesQuery {
+        .list_agentharborfs_branches(Some(&ListAgentHarborFsBranchesQuery {
             workspace_path: None,
             session_id: Some(session_id.to_string()),
         }))
         .await?;
     if let Some(branch) = branches.branches.into_iter().max_by_key(|branch| branch.updated_at) {
-        let manifest = client.get_agentfs_branch_manifest(&branch.id, None).await?.manifest;
-        return Ok(SelectedAgentFsSource {
+        let manifest = client.get_agentharborfs_branch_manifest(&branch.id, None).await?.manifest;
+        return Ok(SelectedAgentHarborFsSource {
             label: format!("branch:{}", branch.id),
             workspace_path: branch.workspace_path,
             manifest,
@@ -192,10 +192,10 @@ async fn select_session_agentfs_source(
         .into_iter()
         .max_by_key(|snapshot| snapshot.created_at)
         .ok_or_else(|| {
-            anyhow::anyhow!("session '{session_id}' has no AgentFS branch or snapshot")
+            anyhow::anyhow!("session '{session_id}' has no AgentHarborFS branch or snapshot")
         })?;
-    let manifest = client.get_agentfs_snapshot_manifest(&snapshot.id, None).await?.manifest;
-    Ok(SelectedAgentFsSource {
+    let manifest = client.get_agentharborfs_snapshot_manifest(&snapshot.id, None).await?.manifest;
+    Ok(SelectedAgentHarborFsSource {
         label: format!("snapshot:{}", snapshot.id),
         workspace_path: snapshot.workspace_path,
         manifest,
@@ -210,15 +210,15 @@ struct CarriedBlobSummary {
 
 async fn append_carried_blobs(
     client: &ah_rest_client::RestClient,
-    manifest: &AgentFsManifestResponse,
+    manifest: &AgentHarborFsManifestResponse,
     carry_paths: &BTreeSet<String>,
     writer: &mut SnapshotPayloadWriter,
 ) -> Result<CarriedBlobSummary> {
-    let mut by_hash = BTreeMap::<String, &AgentFsManifestEntry>::new();
+    let mut by_hash = BTreeMap::<String, &AgentHarborFsManifestEntry>::new();
     for entry in manifest
         .entries
         .iter()
-        .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+        .filter(|entry| entry.kind != AgentHarborFsManifestEntryKind::Directory)
         .filter(|entry| carry_paths.contains(&entry.path))
     {
         by_hash.entry(entry.hash.clone()).or_insert(entry);
@@ -226,10 +226,10 @@ async fn append_carried_blobs(
 
     let mut summary = CarriedBlobSummary::default();
     for (hash, entry) in by_hash {
-        let blob = client.read_agentfs_blob("b3", &hash).await?;
+        let blob = client.read_agentharborfs_blob("b3", &hash).await?;
         if blob.bytes.len() as u64 != entry.size {
             bail!(
-                "AgentFS blob '{}' for '{}' returned {} bytes, expected {}",
+                "AgentHarborFS blob '{}' for '{}' returned {} bytes, expected {}",
                 hash,
                 entry.path,
                 blob.bytes.len(),
@@ -247,25 +247,25 @@ async fn append_carried_blobs(
     Ok(summary)
 }
 
-fn all_manifest_blob_paths(manifest: &AgentFsManifestResponse) -> BTreeSet<String> {
+fn all_manifest_blob_paths(manifest: &AgentHarborFsManifestResponse) -> BTreeSet<String> {
     manifest
         .entries
         .iter()
-        .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+        .filter(|entry| entry.kind != AgentHarborFsManifestEntryKind::Directory)
         .map(|entry| entry.path.clone())
         .collect()
 }
 
 fn vcs_delta_paths(
     workspace: &str,
-    manifest: &AgentFsManifestResponse,
+    manifest: &AgentHarborFsManifestResponse,
 ) -> Result<BTreeSet<String>> {
     let workspace = Path::new(workspace);
     let mut paths = git_changed_paths(workspace)?;
     let manifest_paths = manifest
         .entries
         .iter()
-        .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+        .filter(|entry| entry.kind != AgentHarborFsManifestEntryKind::Directory)
         .map(|entry| entry.path.clone())
         .collect::<BTreeSet<_>>();
     paths.retain(|path| manifest_paths.contains(path));
@@ -373,7 +373,7 @@ fn git_ignored_paths(workspace: &Path, paths: &BTreeSet<String>) -> Result<BTree
         .collect())
 }
 
-fn is_default_snapshot_excluded(path: &str, manifest: &AgentFsManifestResponse) -> bool {
+fn is_default_snapshot_excluded(path: &str, manifest: &AgentHarborFsManifestResponse) -> bool {
     if path == ".gitignore" || path.ends_with("/.gitignore") {
         return true;
     }

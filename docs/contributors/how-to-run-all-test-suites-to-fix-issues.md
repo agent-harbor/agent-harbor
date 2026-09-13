@@ -260,7 +260,7 @@ to run. If one needs a daemon, filesystem, or binary, provision it:
 ```bash
 just check-test-environment        # reports which capabilities are present/missing
 just create-test-filesystems       # ZFS/Btrfs loopback test filesystems (needs root)
-just start-ah-fs-snapshots-daemon  # snapshot daemon for AgentFS sandbox tests
+just start-ah-fs-snapshots-daemon  # snapshot daemon for AgentHarborFS sandbox tests
 just build-cgroup-tests            # build helper binaries some tests exec
 ```
 
@@ -416,7 +416,7 @@ Integration tests need a display. On headless Linux use the `-xvfb` variant
 
 The benchmark harness must build and execute, even when we don't care about
 the timing numbers. `bench-nim` exercises a full Nim compiler bootstrap
-inside the AgentFS/sandbox matrix — it's the canonical "does the benchmark
+inside the AgentHarborFS/sandbox matrix — it's the canonical "does the benchmark
 runner still compile and drive a real workload" check.
 
 ```bash
@@ -430,9 +430,9 @@ and significant disk. A failure here is usually the harness
 (`bench/ah_bench.py`, `bench/scripts/builtin/bench-nim-bootstrap.sh`) or a
 missing sandbox prerequisite, not Nim itself.
 
-When `bench-nim` exposes a sandbox or AgentFS issue, do not iterate primarily
+When `bench-nim` exposes a sandbox or AgentHarborFS issue, do not iterate primarily
 inside the full benchmark. First reduce the behavior to a standalone
-regression in the E2E sandbox tests or the AgentFS test suites. A focused test
+regression in the E2E sandbox tests or the AgentHarborFS test suites. A focused test
 has a much shorter cycle time, gives a clearer failure, and is the right place
 to prove the product behavior. Re-run `bench-nim` after the narrow regression
 passes to confirm the real workload is also fixed.
@@ -443,17 +443,17 @@ Useful homes for those narrow regressions:
   `tests/e2e-tests/acp-client-runs-scenario/tests/`
 - E2E sandbox scenario definitions:
   `tests/e2e-tests/acp-client-runs-scenario/scenarios/`
-- AH CLI sandbox + AgentFS workspace tests:
-  `crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs`,
-  `crates/ah-cli/tests/sandbox_workspace_agentfs.rs`,
-  `crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs`, and
-  `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`
-- AgentFS E2E crate: `crates/agentfs-e2e-tests/src/`
-- AgentFS core behavior tests:
-  `crates/agentfs-core/src/tests/` and
-  `crates/agentfs-core/src/test_*.rs`
-- AgentFS FUSE host integration tests:
-  `crates/agentfs-fuse-host/tests/`
+- AH CLI sandbox + AgentHarborFS workspace tests:
+  `crates/ah-cli/tests/sandbox_workspace_agentharborfs_linux.rs`,
+  `crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs`,
+  `crates/ah-cli/tests/sandbox_workspace_agentharborfs_macos.rs`, and
+  `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`
+- AgentHarborFS E2E crate: `crates/agentharborfs-e2e-tests/src/`
+- AgentHarborFS core behavior tests:
+  `crates/agentharborfs-core/src/tests/` and
+  `crates/agentharborfs-core/src/test_*.rs`
+- AgentHarborFS FUSE host integration tests:
+  `crates/agentharborfs-fuse-host/tests/`
 
 ## Cross-Repo Invariants
 
@@ -529,7 +529,7 @@ which overlays a platform commit different from the parent's pins by design.
 1. **Reproduce in isolation.** Narrow to the single failing test
    (`just test-rust-single <name>`, a single Playwright `--grep`, a single
    vitest file). For benchmark failures, especially `bench-nim`, first
-   translate the observed failure into a small E2E sandbox or AgentFS
+   translate the observed failure into a small E2E sandbox or AgentHarborFS
    regression test before cycling on the full benchmark. Confirm the narrow
    case fails deterministically.
 2. **Read the assertion and the spec.** Find what the test claims and check

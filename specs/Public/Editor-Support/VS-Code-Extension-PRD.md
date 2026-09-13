@@ -8,7 +8,7 @@ last_updated: 2026-05-18
 
 ## Summary
 
-A VS Code extension that surfaces Agent Harbor's task management and live agent-activity views inside the editor, packaged so the **same SolidJS components and ViewModels that render those views in the [WebUI](../WebUI-PRD.md) are reused inside a docked sidebar**. The sidebar looks and behaves like the GitHub Copilot Chat sidebar but is wired to the local `ah webui` daemon. Selecting an active task opens, focuses, or adds that task's AgentFS branch as a normal VS Code workspace or a BranchFS protocol workspace; non-focused snapshots and cautious cross-task views remain available as read-only previews.
+A VS Code extension that surfaces Agent Harbor's task management and live agent-activity views inside the editor, packaged so the **same SolidJS components and ViewModels that render those views in the [WebUI](../WebUI-PRD.md) are reused inside a docked sidebar**. The sidebar looks and behaves like the GitHub Copilot Chat sidebar but is wired to the local `ah webui` daemon. Selecting an active task opens, focuses, or adds that task's AgentHarborFS branch as a normal VS Code workspace or a BranchFS protocol workspace; non-focused snapshots and cautious cross-task views remain available as read-only previews.
 
 The extension targets stock VS Code, VSCodium, Cursor, and Windsurf — anything that loads VS Code extensions and ships a recent enough API. The build artifact is a single `.vsix`.
 
@@ -33,8 +33,8 @@ The extension targets stock VS Code, VSCodium, Cursor, and Windsurf — anything
 - [WebUI PRD](../WebUI-PRD.md) — the surface the extension mirrors.
 - [Agent Activity TUI PRD](../Agent-Activity-TUI-PRD.md) — timeline cards, theme, keyboard model. The extension reuses the same activity-card vocabulary.
 - [Design System — WebUI Design Brief](../Design-System/WebUI-Design-Brief.md) — visual review criteria. Adapted to VS Code's theme variables in this PRD.
-- [AgentFS Branch-Directory Architecture](../AgentFS/Branch-Directory-Architecture.md) — the filesystem model behind task-to-workspace coupling.
-- [AgentFS Per-process FS Mounts](../AgentFS/AgentFS-Per-process-FS-mounts.md) — explicit on what AgentFS does _not_ support, which constrains the design below.
+- [AgentHarborFS Branch-Directory Architecture](../AgentHarborFS/Branch-Directory-Architecture.md) — the filesystem model behind task-to-workspace coupling.
+- [AgentHarborFS Per-process FS Mounts](../AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) — explicit on what AgentHarborFS does _not_ support, which constrains the design below.
 - [REST API](../REST-Service/API.md) — endpoints consumed.
 - [Handling AH URL Scheme](../Handling-AH-URL-Scheme.md) — `ah://` deep links the extension registers as a URI handler.
 - [Agent Harbor GUI](../Agent-Harbor-GUI.md) — PID-file/port discovery convention.
@@ -50,7 +50,7 @@ The extension targets stock VS Code, VSCodium, Cursor, and Windsurf — anything
 1. **Start a task without leaving the editor.** Click _New Task_ in the sidebar → fill in prompt, repository, agents → submit. The new task appears in the Active Tasks accordion and (optionally) becomes the focused task. [status:proposed]
 2. **Watch live agent activity.** Select a task in the accordion → the activity timeline in the sidebar streams `thought`, `ran`, `edited`, `read`, `completed`, `user`, `plan`, `llm_request` cards from the daemon's SSE feed. [status:proposed]
 3. **Switch between several agents working the same task.** A task with multiple sessions (e.g. implementation + code-review) has a stream picker at the top of the timeline that swaps which session's events render. [status:proposed]
-4. **Inspect changed files on the task's branch.** Select a task → the editor's Source Control panel shows the modified files on that task's AgentFS branch; clicking a file opens VS Code's built-in diff against the task's base. [status:proposed]
+4. **Inspect changed files on the task's branch.** Select a task → the editor's Source Control panel shows the modified files on that task's AgentHarborFS branch; clicking a file opens VS Code's built-in diff against the task's base. [status:proposed]
 5. **Answer an agent's question.** A task in the "input required" state pulses in the accordion; clicking it focuses the timeline and surfaces the question with a reply input. The same modal experience documented in the WebUI PRD's _Input Required Modal_. [status:proposed]
 6. **Switch focused task.** Click a different task in the accordion → either the current window re-roots to the new task's branch (if it is already a sibling worktree), or the editor surfaces a _"Open task in new window"_ action (the recommended path; see [Task-to-Workspace Coupling](#task-to-workspace-coupling)). [status:proposed]
 7. **Open Agent Harbor from a deep link.** A teammate shares an `ah://task/<id>` URL → the OS routes it through the extension's `vscode://` URI handler → the extension opens the corresponding task window. [status:proposed]
@@ -68,7 +68,7 @@ The sidebar is a single VS Code [Webview View](https://code.visualstudio.com/api
 │  ▾ Active Tasks (12)             [filter ▾] │  ← Accordion header
 │   ● task-A · Implement OIDC … needs input!  │
 │   ● task-B · Refactor parser …              │
-│   ● task-C · Bench: agentfs throughput      │
+│   ● task-C · Bench: agentharborfs throughput      │
 │   ◐ task-D · Pending review                 │
 │   ✓ task-E · Merged 2h ago                  │
 │   …                                          │
@@ -145,7 +145,7 @@ The _New Task_ button opens an entry panel inline in the sidebar (replacing the 
 │  Repository    [ <auto-detected from CWD> ▾]│
 │  Base branch   [ main                     ▾]│
 │  Agents        [ +1 claude  +1 codex     +] │
-│  Runtime       [ local-agentfs            ▾]│
+│  Runtime       [ local-agentharborfs            ▾]│
 │  Delivery      [ pull-request             ▾]│
 │                                              │
 │  [ Save Draft ]              [ Start Task ] │
@@ -155,7 +155,7 @@ The _New Task_ button opens an entry panel inline in the sidebar (replacing the 
 The form is the same `<DraftTaskCard>` SolidJS component from the WebUI's task feed, with two differences: [status:proposed]
 
 1. The _Repository_ dropdown defaults to the repository hosting the currently open VS Code workspace (if any), discovered via `vscode.git`'s API or `git rev-parse`.
-2. The form supports an "open in this window" toggle. When on (default for users in a single-window workflow), submitting the task will, after the daemon creates the AgentFS branch, open that branch in the current window (see [Task-to-Workspace Coupling](#task-to-workspace-coupling)); when off, the task is created but the window stays put.
+2. The form supports an "open in this window" toggle. When on (default for users in a single-window workflow), submitting the task will, after the daemon creates the AgentHarborFS branch, open that branch in the current window (see [Task-to-Workspace Coupling](#task-to-workspace-coupling)); when off, the task is created but the window stays put.
 
 ## Architecture
 
@@ -277,7 +277,7 @@ Agent Harbor therefore has two supported workspace backends:
    the default when the branch is mounted locally, because terminals, debuggers,
    tasks, native file watchers, and disk-path-dependent extensions behave exactly
    as users expect.
-2. **BranchFS protocol workspaces** (`agentfs://branches/<id>/...`) for local
+2. **BranchFS protocol workspaces** (`agentharborfs://branches/<id>/...`) for local
    or remote branch heads when the current VS Code window is not rooted inside
    that branch, or when the branch should remain virtual. This path is read/write
    for mutable branch heads and read-only for snapshots, base revisions, or
@@ -293,21 +293,21 @@ terminology for live in-window retarget, not the BranchFS protocol workspace
 below. macOS does not support Model B because it has no per-process FS-view
 primitive for an arbitrary user-launched editor. See the
 [M36 decision record](Editor-Support.milestones.org), the Linux characterization
-report [Retarget-Behavior-Linux](../AgentFS/Retarget-Behavior-Linux.md), and
+report [Retarget-Behavior-Linux](../AgentHarborFS/Retarget-Behavior-Linux.md), and
 the Windows characterization report
-[Retarget-Behavior-Windows](../AgentFS/Retarget-Behavior-Windows.md). The macOS task-focus command does not call daemon live retarget.
+[Retarget-Behavior-Windows](../AgentHarborFS/Retarget-Behavior-Windows.md). The macOS task-focus command does not call daemon live retarget.
 
 ### BranchFS provider [status:proposed]
 
-The current implementation registers `agentfs` with `isReadonly: true` and
+The current implementation registers `agentharborfs` with `isReadonly: true` and
 throws `NoPermissions` from `writeFile`, `createDirectory`, `delete`, and
 `rename`. The next implementation track turns this into a real BranchFS provider:
 
 - URI shapes:
-  - `agentfs://branches/<branch-id>/<path>` — mutable branch head, read/write when the caller has write capability.
-  - `agentfs://snapshots/<snapshot-id>/<path>` — immutable snapshot, read-only.
-  - `agentfs://branch-bases/<branch-id>/<path>` — immutable base revision for quick diff, read-only.
-  - `agentfs://shares/<token-id>/<path>` — capability-token view; read/write only when the token grants write.
+  - `agentharborfs://branches/<branch-id>/<path>` — mutable branch head, read/write when the caller has write capability.
+  - `agentharborfs://snapshots/<snapshot-id>/<path>` — immutable snapshot, read-only.
+  - `agentharborfs://branch-bases/<branch-id>/<path>` — immutable base revision for quick diff, read-only.
+  - `agentharborfs://shares/<token-id>/<path>` — capability-token view; read/write only when the token grants write.
 - Provider methods:
   - `stat`, `readDirectory`, `readFile` keep their current shape but must read from manifest/tree APIs instead of inferring directories only from diffs.
   - `writeFile`, `createDirectory`, `delete`, `rename`, and optional `copy` call new BranchFS REST mutations and surface `FileNotFound`, `FileExists`, `NoPermissions`, and conflict errors as VS Code `FileSystemError`s.
@@ -317,7 +317,7 @@ throws `NoPermissions` from `writeFile`, `createDirectory`, `delete`, and
   - Mutations send `If-Match` / expected-head metadata so a write made against a stale branch head fails with a conflict instead of silently overwriting another editor/agent update.
   - Conflict UI offers _reload remote_, _overwrite_, and _save as new task note/stash_ choices.
 - Virtual workspace behavior:
-  - `vscode.openFolder(Uri.parse("agentfs://branches/<id>/"), { forceNewWindow })` opens a protocol workspace for that branch.
+  - `vscode.openFolder(Uri.parse("agentharborfs://branches/<id>/"), { forceNewWindow })` opens a protocol workspace for that branch.
   - `vscode.workspace.updateWorkspaceFolders` can add a BranchFS URI to a multi-root workspace when the user chooses a single-window protocol workflow.
   - The extension declares limited `virtualWorkspaces` support and disables commands that truly require a disk path. It must explain the limitation in the Extensions view.
 
@@ -328,7 +328,7 @@ branch URI changes and provider events rather than an OS mount swap:
 
 1. **Pause input** to the affected window — display a non-blocking progress item while switching branch focus.
 2. **Flush dirty buffers** for the outgoing branch URI/path. The extension iterates `vscode.workspace.textDocuments` and either saves, stashes to the daemon, keeps open, or discards according to `agentHarbor.onSwitchModified`.
-3. **Switch focus** by opening/focusing the branch window, adding/focusing a multi-root folder, or replacing the protocol workspace folder with `agentfs://branches/<new-id>/`.
+3. **Switch focus** by opening/focusing the branch window, adding/focusing a multi-root folder, or replacing the protocol workspace folder with `agentharborfs://branches/<new-id>/`.
 4. **Ask the daemon for the change manifest** with `POST /api/v1/sessions/<new-task>/sandbox-diff?from=<old>&to=<new>` when the previous branch is known. BranchFS provider events cover provider-originated writes; the manifest covers branch focus changes and agent-originated updates.
 5. **Drive the file explorer and watchers off the manifest/provider events:** emit `onDidChangeFile`, refresh the explorer, and recreate any extension-owned watchers under the old branch URI.
 6. **Reload open editors** whose resources changed and close or mark deleted resources.
@@ -345,7 +345,7 @@ One VS Code window per active task or branch, rooted at the task's branch path. 
 
 Why this is the MVP recommendation:
 
-- **It works identically on all three OSes without any sandbox-launcher or AgentFS-adapter changes.** Each window has a normal `file://` workspace rooted at the branch's real path; the OS does not need to do anything special.
+- **It works identically on all three OSes without any sandbox-launcher or AgentHarborFS-adapter changes.** Each window has a normal `file://` workspace rooted at the branch's real path; the OS does not need to do anything special.
 - **Editor-level coordination cost is much lower.** Each window owns its own LSP / watchers / terminal CWD from the start; there is no graceful-refresh sequence to maintain, no edge case where a misbehaving extension keeps a stale FD.
 - **The cost** — N tasks ≈ N extension hosts — is real but bounded; users with ≥ 10 simultaneous tasks rarely focus more than 2–3 at a time, and idle windows can be closed without losing daemon state.
 
@@ -354,7 +354,7 @@ This is the recommended default for the MVP and remains the simplest durable mod
 #### Model B — BranchFS protocol workspace (opt-in)
 
 One VS Code window is rooted at a BranchFS URI such as
-`agentfs://branches/<branch-id>/`. Selecting a different task replaces or
+`agentharborfs://branches/<branch-id>/`. Selecting a different task replaces or
 focuses the protocol workspace folder for that task. No OS namespace or device
 map is changed; the branch identity is explicit in the workspace URI.
 
@@ -382,25 +382,25 @@ Enabled in every workspace mode. The same `FileSystemProvider` opens immutable
 resources for timeline cards, quick diffs, snapshot inspection, and cautious
 cross-task triage:
 
-- `agentfs://snapshots/<sid>/<path>`
-- `agentfs://branch-bases/<bid>/<path>`
-- `agentfs://branches/<bid>/<path>?readonly=1`
+- `agentharborfs://snapshots/<sid>/<path>`
+- `agentharborfs://branch-bases/<bid>/<path>`
+- `agentharborfs://branches/<bid>/<path>?readonly=1`
 
 Preview documents show a read-only banner and every mutation method throws
 `NoPermissions`. When the user chooses _Edit branch_, the extension opens the
-corresponding mutable `agentfs://branches/<bid>/...` resource or a real
+corresponding mutable `agentharborfs://branches/<bid>/...` resource or a real
 `file://` branch path.
 
 When the user opens an `agent-harbor://fs/branch/<bid>?host=<host>` OS-level
 URL, the extension's [URI handler](#uri-handler) asks the daemon to import the
 branch. If the daemon can expose a local mount, full editing opens that mount as
 a regular `file://` workspace. Otherwise full editing opens
-`agentfs://branches/<bid>/` as a BranchFS protocol workspace. Snapshot URLs
+`agentharborfs://branches/<bid>/` as a BranchFS protocol workspace. Snapshot URLs
 always open read-only protocol resources.
 
 #### Model D — Multi-root worktree workspace (opt-in)
 
-AgentFS branches are semantically very close to git worktrees: each is an isolated working directory tree forked from a common base. VS Code shipped first-class git-worktree support in [1.103](https://code.visualstudio.com/updates/v1_103) (built-in `Git: Create / Open / Delete / Migrate Worktree` commands, `git.detectWorktrees` discovery, worktrees rendered as children of the parent repo in the Source Control Repositories view) and the 1.107 "Agent HQ" feature explicitly uses worktrees for background-agent isolation. Model D treats each AgentFS branch the user is actively working on as a **workspace folder in a single multi-root VS Code window**.
+AgentHarborFS branches are semantically very close to git worktrees: each is an isolated working directory tree forked from a common base. VS Code shipped first-class git-worktree support in [1.103](https://code.visualstudio.com/updates/v1_103) (built-in `Git: Create / Open / Delete / Migrate Worktree` commands, `git.detectWorktrees` discovery, worktrees rendered as children of the parent repo in the Source Control Repositories view) and the 1.107 "Agent HQ" feature explicitly uses worktrees for background-agent isolation. Model D treats each AgentHarborFS branch the user is actively working on as a **workspace folder in a single multi-root VS Code window**.
 
 Mechanism:
 
@@ -414,7 +414,7 @@ Pros:
 
 - Single window. Side-by-side comparison of two tasks (split-editor with files from different folders) is trivial.
 - Heavy reuse of VS Code's worktree infrastructure: status-bar branch indicator per folder, per-folder Git status, `Git: Compare with Workspace`, `Git: Migrate Worktree Changes…` all work out of the box.
-- No sandbox-launcher or AgentFS-adapter changes — works on Linux, macOS, Windows identically.
+- No sandbox-launcher or AgentHarborFS-adapter changes — works on Linux, macOS, Windows identically.
 - Aligns with the two open Microsoft issues asking for exactly this integration — [#311148](https://github.com/microsoft/vscode/issues/311148) (Agents App: multi-root + worktrees + cross-repo tracking) and [#311858](https://github.com/microsoft/vscode/issues/311858) (group terminals/editors/agents per worktree). Neither is claimed by the VS Code team.
 - The existing community extension [`git-worktree-manager`](https://github.com/jackiotyu/git-worktree-manager) validates the basic UX — it does the manual version of this for git worktrees and has 250+ stars.
 
@@ -444,16 +444,16 @@ Model C immutable preview is enabled in all supported modes.
 
 When the user is focused on Task A and clicks an `edited` card from Task B in the sidebar:
 
-1. Default (`agentHarbor.openCrossTaskFiles: "preview"`): open the file as an immutable preview, preferably `agentfs://branch-bases/<task-B-branch>/<path>` plus the branch-head comparison or `agentfs://branches/<task-B-branch>/<path>?readonly=1`, with a banner _"Read-only preview from Task B."_ (Model C.)
+1. Default (`agentHarbor.openCrossTaskFiles: "preview"`): open the file as an immutable preview, preferably `agentharborfs://branch-bases/<task-B-branch>/<path>` plus the branch-head comparison or `agentharborfs://branches/<task-B-branch>/<path>?readonly=1`, with a banner _"Read-only preview from Task B."_ (Model C.)
 2. With `"switch"`: depends on `agentHarbor.workspaceMode`:
    - Under `"window-per-task"` (default): open or focus a window at Task B's branch (Model A).
    - Under `"multi-root-worktrees"`: add/focus Task B's branch folder in the current workspace (Model D) and reveal the file there.
-   - Under `"protocol-branch-workspace"`: replace/focus the current BranchFS workspace folder with `agentfs://branches/<task-B-branch>/` and reveal the file there.
+   - Under `"protocol-branch-workspace"`: replace/focus the current BranchFS workspace folder with `agentharborfs://branches/<task-B-branch>/` and reveal the file there.
    - Under deprecated `"single-window-live-retarget"`: behave as `"protocol-branch-workspace"` and show a one-time migration warning.
 
 ### What is explicitly out of scope [status:proposed]
 
-- **AgentFS-internal per-process FS view swap.** The [AgentFS Branch-Directory architecture](../AgentFS/Branch-Directory-Architecture.md) deliberately rejects that approach because of VFS-cache pollution. Branches stay distinct real paths; Model C is a read-only virtual preview layer, not a hidden AgentFS path-remapping mechanism.
+- **AgentHarborFS-internal per-process FS view swap.** The [AgentHarborFS Branch-Directory architecture](../AgentHarborFS/Branch-Directory-Architecture.md) deliberately rejects that approach because of VFS-cache pollution. Branches stay distinct real paths; Model C is a read-only virtual preview layer, not a hidden AgentHarborFS path-remapping mechanism.
 - **Retroactive retarget of arbitrary running IDEs.** The extension does not inject code into a user-launched VS Code process, move it into a new namespace, or rewrite the meaning of its existing workspace path.
 - **AH-launched OS live-retarget mode.** The old Linux/Windows/macOS retarget sketches are historical context only. BranchFS protocol workspaces replace the product need for them.
 - **Pretending virtual workspaces are full local workspaces.** VS Code's virtual-workspace model is first-class for browsing/editing provider-backed resources, but some extensions and tools require disk paths. The extension must offer a real branch-path escape hatch when available instead of hiding the limitation.
@@ -472,11 +472,11 @@ SOURCE CONTROL
       …
 ```
 
-- The `quickDiffProvider` returns `agentfs://<task-branch-base>/<path>` for each resource, which makes VS Code's gutter-diff and _Open Changes_ commands work transparently against the task's base commit.
+- The `quickDiffProvider` returns `agentharborfs://<task-branch-base>/<path>` for each resource, which makes VS Code's gutter-diff and _Open Changes_ commands work transparently against the task's base commit.
 - The `inputBox` accepts a commit message and, when submitted, calls `POST /api/v1/sessions/<id>/checkpoint` so the agent's working state is checkpointed with a human-authored note. (The agent does not auto-commit; checkpoints are explicit.)
 - The built-in Git provider is _not_ disabled; users can still operate on the repository's `.git` directly. The extension's SCM group coexists.
 
-> [status:proposed] **Why a custom SCM provider instead of relying on the built-in Git extension?** Because the AgentFS branch a task runs on may not be a real Git branch (it's a filesystem branch); the agent's work-in-progress lives in the AgentFS overlay until promoted to a Git commit. The custom provider surfaces _what the agent has changed in this task_, which is the metric that matters in the editor.
+> [status:proposed] **Why a custom SCM provider instead of relying on the built-in Git extension?** Because the AgentHarborFS branch a task runs on may not be a real Git branch (it's a filesystem branch); the agent's work-in-progress lives in the AgentHarborFS overlay until promoted to a Git commit. The custom provider surfaces _what the agent has changed in this task_, which is the metric that matters in the editor.
 
 ## Terminal Integration
 
@@ -523,7 +523,7 @@ Contributed commands (default keybindings; all rebindable):
 The extension registers a `vscode://` URI handler for the path `agent-harbor.agent-harbor/open`. The `agent-harbor://` OS-level handler ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)) translates `agent-harbor://task/<id>` and `agent-harbor://fs/branch/<bid>` URLs to `vscode://agent-harbor.agent-harbor/open?...`. The extension handles:
 
 - `?task=<id>` — focus or open a window for the task.
-- `?branch=<bid>[&host=<host>][&token=<t>]` — ask the daemon to import the branch (per [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md)), then either open a window at the resulting local mount path or open the requested file as an `agentfs:` preview.
+- `?branch=<bid>[&host=<host>][&token=<t>]` — ask the daemon to import the branch (per [Cross-Machine Branch Sharing](../AgentHarborFS/Cross-Machine-Branch-Sharing.md)), then either open a window at the resulting local mount path or open the requested file as an `agentharborfs:` preview.
 - `?snapshot=<sid>[&host=<host>][&token=<t>]` — same, for a snapshot. Snapshots open through read-only preview by default; the user may also open the materialized local mount as read-only workspace content when supported.
 - `?path=<path>` (combined with any of the above) — reveal/open that specific path within the branch/snapshot.
 
@@ -531,7 +531,7 @@ On receipt, the extension:
 
 1. Ensures the daemon is reachable.
 2. For `task=`, looks up the task and finds its branch path. For `branch=` / `snapshot=`, asks the daemon to import the identifier (locally-known or cross-machine, per the URL's `host`/`token`) and waits for a local mount path. The webview shows a _Fetching branch…_ placeholder during the import.
-3. Focuses (or opens) a branch-rooted window/workspace folder when the user wants full editing, or opens `path=` through the `agentfs:` provider when the current instance is only previewing the branch/snapshot.
+3. Focuses (or opens) a branch-rooted window/workspace folder when the user wants full editing, or opens `path=` through the `agentharborfs:` provider when the current instance is only previewing the branch/snapshot.
 
 ## Performance and Reliability
 
@@ -571,7 +571,7 @@ test/wdio/
 ├── tsconfig.wdio.json         # Separate tsconfig with Node16 + DOM libs
 ├── helpers/
 │   ├── daemon-fixture.ts      # Spawns webui/mock-server and tears it down
-│   ├── workspace-fixture.ts   # Prepares a temp workspace + AgentFS-style branch dirs
+│   ├── workspace-fixture.ts   # Prepares a temp workspace + AgentHarborFS-style branch dirs
 │   └── diagnostics.ts         # Captures screenshots, extension-host logs, webview HTML on test failure
 ├── page-objects/
 │   ├── index.ts
@@ -754,7 +754,7 @@ This is what the previous in-house extension converged on after hard-to-debug fl
 
 ### Layer 3 — End-to-end against the real daemon [status:proposed]
 
-A small number of nightly scenarios run the same Layer-2 specs against a real `ah webui --background` instance with a real AgentFS branch, verifying that the wire protocol matches what the extension expects. Same WDIO suite, different fixture.
+A small number of nightly scenarios run the same Layer-2 specs against a real `ah webui --background` instance with a real AgentHarborFS branch, verifying that the wire protocol matches what the extension expects. Same WDIO suite, different fixture.
 
 ### Daemon contract tests
 
@@ -787,13 +787,13 @@ The REST and SSE contract is verified by the existing `js-libs/rest-client/` and
 | 4   | Task entry inline panel.                                                                    | Implements `<DraftTaskCard>` consumption.                                                                                                                                                                                                                   |
 | 5   | Reply input + voice input.                                                                  | Optional voice input under a setting.                                                                                                                                                                                                                       |
 | 6   | Window-per-task workflow (Model A).                                                         | Cross-window focus broker via daemon.                                                                                                                                                                                                                       |
-| 7   | `agentfs:` FileSystemProvider for immutable preview (Model C).                              | Requires daemon endpoint `GET /branches/<id>/files/<path>` and snapshot/base URI support.                                                                                                                                                                   |
+| 7   | `agentharborfs:` FileSystemProvider for immutable preview (Model C).                        | Requires daemon endpoint `GET /branches/<id>/files/<path>` and snapshot/base URI support.                                                                                                                                                                   |
 | 8   | Source Control provider with `QuickDiffProvider`.                                           | Requires Model C.                                                                                                                                                                                                                                           |
 | 9   | URI handler for `ah://task/...` and `agent-harbor://fs/...`.                                | Round-tripped with the OS-level `agent-harbor://` handler.                                                                                                                                                                                                  |
 | 10  | Multi-root worktree workspace (Model D).                                                    | Uses `vscode.workspace.updateWorkspaceFolders`; integrates with the built-in Git extension's worktree commands; contributes a "Scope to Focused Task" search action and `terminal.integrated.cwd` per folder to suppress the CWD picker in the common case. |
 | 11  | `chatSessionsProvider` integration.                                                         | Publishes tasks as chat sessions in Agent HQ; renders activity timeline as chat-session content; surfaces changed files in the Changes panel. Available on Insiders first; stable when the API graduates.                                                   |
 | 12  | Read/write BranchFS REST + VS Code provider.                                                | Implement `writeFile`, `createDirectory`, `delete`, `rename`, provider watch events, per-URI read-only enforcement, ETag/expected-head conflict handling, and WDIO write/delete/rename coverage.                                                            |
-| 13  | BranchFS protocol workspace focus (Model B).                                                | `agentHarbor.workspaceMode = "protocol-branch-workspace"` opens/focuses `agentfs://branches/<id>/` folders for local or remote branch heads; deprecated `single-window-live-retarget` aliases here during migration.                                        |
+| 13  | BranchFS protocol workspace focus (Model B).                                                | `agentHarbor.workspaceMode = "protocol-branch-workspace"` opens/focuses `agentharborfs://branches/<id>/` folders for local or remote branch heads; deprecated `single-window-live-retarget` aliases here during migration.                                  |
 | 14  | Marketplace + Open VSX publishing.                                                          | Phase 2.                                                                                                                                                                                                                                                    |
 
 Detailed sequencing belongs in a separate `.status.md` file once this PRD is approved.

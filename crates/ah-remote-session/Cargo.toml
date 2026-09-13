@@ -23,8 +23,8 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-agentfs-client = { workspace = true }
-agentfs-proto = { workspace = true }
+agentharborfs-client = { workspace = true }
+agentharborfs-proto = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-recorder = { workspace = true }
 ah-remote-exec = { workspace = true, features = ["test-support"] }

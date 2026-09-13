@@ -1252,14 +1252,14 @@ async fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionRe
 fn default_correction_options() -> ah_voice::VoiceCorrectionOptions {
     ah_voice::VoiceCorrectionOptions {
         vocabulary: vec![
-            "AgentFS".to_string(),
+            "AgentHarborFS".to_string(),
             "Agent Harbor".to_string(),
             "Neovim".to_string(),
             "Emacs".to_string(),
             "VS Code".to_string(),
             "feedback".to_string(),
         ],
-        known_corrections: vec![("agent office".to_string(), "AgentFS".to_string())],
+        known_corrections: vec![("agent office".to_string(), "AgentHarborFS".to_string())],
     }
 }
 
@@ -2781,14 +2781,14 @@ fn close_segment(
 
 fn default_corrector() -> DomainErrorCorrector {
     let mut corrector = DomainErrorCorrector::new(vec![
-        "AgentFS".to_string(),
+        "AgentHarborFS".to_string(),
         "Agent Harbor".to_string(),
         "Neovim".to_string(),
         "Emacs".to_string(),
         "VS Code".to_string(),
         "feedback".to_string(),
     ]);
-    corrector.add_correction("agent office", "AgentFS");
+    corrector.add_correction("agent office", "AgentHarborFS");
     corrector
 }
 

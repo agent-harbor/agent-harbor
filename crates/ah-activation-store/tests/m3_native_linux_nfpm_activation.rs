@@ -41,9 +41,9 @@ fn native_linux_postinstall_stages_and_activates_installed_version() {
         log.failure_hint()
     );
     assert!(
-        version_root.join("bin/agentfs-daemon").is_file()
-            && version_root.join("lib/libagentfs_interpose_shim.so").is_file(),
-        "postinstall did not stage AgentFS daemon/shim payloads into {}; {}",
+        version_root.join("bin/agentharborfs-daemon").is_file()
+            && version_root.join("lib/libagentharborfs_interpose_shim.so").is_file(),
+        "postinstall did not stage AgentHarborFS daemon/shim payloads into {}; {}",
         version_root.display(),
         log.failure_hint()
     );
@@ -510,16 +510,16 @@ fn stage_native_package_source(root: &Path, version: &str, marker: &str, log: &m
     fs::set_permissions(source.join("bin/ah"), fs::Permissions::from_mode(0o755))
         .expect("chmod copied ah");
     write_executable(
-        source.join("bin/agentfs-fuse"),
-        &format!("printf '{marker}-agentfs-fuse\\n'\n"),
+        source.join("bin/agentharborfs-fuse"),
+        &format!("printf '{marker}-agentharborfs-fuse\\n'\n"),
     );
     write_executable(
-        source.join("bin/agentfs-daemon"),
-        &format!("printf '{marker}-agentfs-daemon\\n'\n"),
+        source.join("bin/agentharborfs-daemon"),
+        &format!("printf '{marker}-agentharborfs-daemon\\n'\n"),
     );
     fs::write(
-        source.join("lib/libagentfs_interpose_shim.so"),
-        format!("{marker}-agentfs-interpose-shim\n"),
+        source.join("lib/libagentharborfs_interpose_shim.so"),
+        format!("{marker}-agentharborfs-interpose-shim\n"),
     )
     .expect("write interpose shim marker");
     fs::write(

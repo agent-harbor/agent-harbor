@@ -9,7 +9,7 @@ use std::{
 };
 
 use ah_rest_api_contract::{
-    AgentFsManifestEntry, AgentFsManifestEntryKind, CreateAgentFsShareRequest,
+    AgentHarborFsManifestEntry, AgentHarborFsManifestEntryKind, CreateAgentHarborFsShareRequest,
     CreateSnapshotRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient};
@@ -137,7 +137,7 @@ async fn create_shared_snapshot(
             name: Some(workspace_name.to_string()),
         })
         .await?;
-    let manifest = client.get_agentfs_snapshot_manifest(&snapshot.id, None).await?;
+    let manifest = client.get_agentharborfs_snapshot_manifest(&snapshot.id, None).await?;
     let file_hash = file_entry(&manifest.manifest.entries, "src/shared.txt").hash.clone();
     Ok(SharedSnapshot {
         snapshot_id: snapshot.id,
@@ -145,10 +145,13 @@ async fn create_shared_snapshot(
     })
 }
 
-fn file_entry<'a>(entries: &'a [AgentFsManifestEntry], path: &str) -> &'a AgentFsManifestEntry {
+fn file_entry<'a>(
+    entries: &'a [AgentHarborFsManifestEntry],
+    path: &str,
+) -> &'a AgentHarborFsManifestEntry {
     entries
         .iter()
-        .find(|entry| entry.path == path && entry.kind == AgentFsManifestEntryKind::File)
+        .find(|entry| entry.path == path && entry.kind == AgentHarborFsManifestEntryKind::File)
         .unwrap_or_else(|| panic!("manifest missing file entry {path}"))
 }
 
@@ -173,7 +176,7 @@ async fn e2e_capability_token_grants_access() -> Result<()> {
     )
     .await?;
     let share = owner
-        .create_agentfs_share(&CreateAgentFsShareRequest {
+        .create_agentharborfs_share(&CreateAgentHarborFsShareRequest {
             identifier: shared.snapshot_id.clone(),
             scope: "snapshot".to_string(),
             ttl: "1s".to_string(),
@@ -187,14 +190,14 @@ async fn e2e_capability_token_grants_access() -> Result<()> {
     let recipient = reqwest::Client::new();
     let manifest = recipient
         .get(format!(
-            "{}/api/v1/agentfs/snapshots/{}/manifest",
+            "{}/api/v1/agentharborfs/snapshots/{}/manifest",
             server.base_url, shared.snapshot_id
         ))
         .query(&[("token", share.token.as_str())])
         .send()
         .await?;
     assert_eq!(manifest.status(), StatusCode::OK);
-    let manifest: ah_rest_api_contract::AgentFsManifestResponse = manifest.json().await?;
+    let manifest: ah_rest_api_contract::AgentHarborFsManifestResponse = manifest.json().await?;
     assert!(
         manifest.entries.iter().any(|entry| entry.hash == shared.file_hash),
         "shared manifest must expose the expected file blob"
@@ -202,7 +205,7 @@ async fn e2e_capability_token_grants_access() -> Result<()> {
 
     let blob = recipient
         .get(format!(
-            "{}/api/v1/agentfs/blobs/b3/{}",
+            "{}/api/v1/agentharborfs/blobs/b3/{}",
             server.base_url, shared.file_hash
         ))
         .bearer_auth(&share.token)
@@ -213,7 +216,7 @@ async fn e2e_capability_token_grants_access() -> Result<()> {
 
     let wrong_manifest = recipient
         .get(format!(
-            "{}/api/v1/agentfs/snapshots/{}/manifest",
+            "{}/api/v1/agentharborfs/snapshots/{}/manifest",
             server.base_url, other.snapshot_id
         ))
         .query(&[("token", share.token.as_str())])
@@ -223,7 +226,7 @@ async fn e2e_capability_token_grants_access() -> Result<()> {
 
     let wrong_blob = recipient
         .get(format!(
-            "{}/api/v1/agentfs/blobs/b3/{}",
+            "{}/api/v1/agentharborfs/blobs/b3/{}",
             server.base_url, other.file_hash
         ))
         .bearer_auth(&share.token)
@@ -234,7 +237,7 @@ async fn e2e_capability_token_grants_access() -> Result<()> {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let expired = recipient
         .get(format!(
-            "{}/api/v1/agentfs/snapshots/{}/manifest",
+            "{}/api/v1/agentharborfs/snapshots/{}/manifest",
             server.base_url, shared.snapshot_id
         ))
         .query(&[("token", share.token.as_str())])
@@ -261,7 +264,7 @@ async fn e2e_capability_token_revocation() -> Result<()> {
     )
     .await?;
     let share = owner
-        .create_agentfs_share(&CreateAgentFsShareRequest {
+        .create_agentharborfs_share(&CreateAgentHarborFsShareRequest {
             identifier: shared.snapshot_id.clone(),
             scope: "snapshot".to_string(),
             ttl: "10m".to_string(),
@@ -275,7 +278,7 @@ async fn e2e_capability_token_revocation() -> Result<()> {
     let recipient = reqwest::Client::new();
     let before_revoke = recipient
         .get(format!(
-            "{}/api/v1/agentfs/snapshots/{}/manifest",
+            "{}/api/v1/agentharborfs/snapshots/{}/manifest",
             server.base_url, shared.snapshot_id
         ))
         .query(&[("token", share.token.as_str())])
@@ -283,12 +286,12 @@ async fn e2e_capability_token_revocation() -> Result<()> {
         .await?;
     assert_eq!(before_revoke.status(), StatusCode::OK);
 
-    let revoked = owner.delete_agentfs_share(&share.token_id).await?;
+    let revoked = owner.delete_agentharborfs_share(&share.token_id).await?;
     assert!(revoked.revoked);
 
     let after_revoke_manifest = recipient
         .get(format!(
-            "{}/api/v1/agentfs/snapshots/{}/manifest",
+            "{}/api/v1/agentharborfs/snapshots/{}/manifest",
             server.base_url, shared.snapshot_id
         ))
         .query(&[("token", share.token.as_str())])
@@ -298,7 +301,7 @@ async fn e2e_capability_token_revocation() -> Result<()> {
 
     let after_revoke_blob = recipient
         .get(format!(
-            "{}/api/v1/agentfs/blobs/b3/{}",
+            "{}/api/v1/agentharborfs/blobs/b3/{}",
             server.base_url, shared.file_hash
         ))
         .query(&[("token", share.token.as_str())])

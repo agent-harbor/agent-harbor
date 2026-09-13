@@ -13,7 +13,7 @@
 //! 1. **Gap A** — the REST handler resolves the session through
 //!    `state.executor_session_router` (a `StaticExecutorRouter` here)
 //!    and dispatches the pull-RPC against the bound client instead of
-//!    falling through to the host's local AgentFS state.
+//!    falling through to the host's local AgentHarborFS state.
 //! 2. **Gap B** — the pull-RPC's responder is the production
 //!    [`InVmLocalServices`] impl, whose newly-wired `get_session_diff`
 //!    shells out to `git diff` against the session's working
@@ -236,7 +236,7 @@ async fn sc9_session_diff_forwards_to_in_vm_services_and_returns_git_diff() {
     );
     assert!(
         diff.contains("+new-content"),
-        "diff must include the new content (proves no fallback to host local AgentFS); body=\n{diff}"
+        "diff must include the new content (proves no fallback to host local AgentHarborFS); body=\n{diff}"
     );
     assert_eq!(
         body["subject"]["id"], session_id,

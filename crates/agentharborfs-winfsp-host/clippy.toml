@@ -1,0 +1,14 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Clippy configuration for agentharborfs-winfsp-host
+#
+# This crate is a user-facing CLI binary that hosts a WinFSP mount.
+# It prints startup/status messages to stdout for the operator (same
+# category as loop-driver-poc / cargo-test-catalog). Override the
+# workspace-level ban on `println!` / `eprintln!`.
+
+disallowed-methods = []
+
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true

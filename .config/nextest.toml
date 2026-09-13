@@ -107,13 +107,13 @@ store-failure-output = true
 # surface EIO under the full-suite I/O burst when several FUSE cases run at
 # once. Queue them before process start so the strict POSIX assertions stay
 # meaningful.
-agentfs-shared-mount = { max-threads = 1 }
-# Every test that drives the ONE AgentFS mount the host OS can have per user.
+agentharborfs-shared-mount = { max-threads = 1 }
+# Every test that drives the ONE AgentHarborFS mount the host OS can have per user.
 #
 # macOS interpose tests share a singleton daemon status endpoint and mutable
 # preload/socket state. On Windows the shared resource is the per-user WinFsp
-# mount at `%LOCALAPPDATA%\AgentHarbor\agentfs`: one kernel mount point, one
-# `agentfs-winfsp-host.exe`, one branch namespace. It genuinely cannot be
+# mount at `%LOCALAPPDATA%\AgentHarbor\agentharborfs`: one kernel mount point, one
+# `agentharborfs-winfsp-host.exe`, one branch namespace. It genuinely cannot be
 # multiplied — `FspFileSystemSetMountPoint` rejects a second mount at the same
 # path with STATUS_OBJECT_NAME_COLLISION, and the tests assert on
 # post-teardown state of that shared namespace, so a sibling binary creating
@@ -129,7 +129,7 @@ agentfs-shared-mount = { max-threads = 1 }
 #
 # `serial_test` only coordinates within a single test binary, so nextest is the
 # only place cross-binary serialization can be expressed.
-agentfs-interpose-singleton = { max-threads = 1 }
+agentharborfs-interpose-singleton = { max-threads = 1 }
 # Serialize tests that invoke nested Cargo/Just commands at runtime. These tests
 # contend on Cargo cache and build-directory locks under workspace-wide load.
 nested-cargo = { max-threads = 1 }
@@ -485,17 +485,17 @@ filter = '''
 retries = 2
 
 [[profile.default.overrides]]
-# FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
+# FUSE and FSKit tests in the agentharborfs package use pre-existing mounts with isolated
 # subdirectories. Cap parallelism to avoid stale-page issues under heavy I/O.
 # FSKit tests (case_3/4) involve kernel-assisted I/O that is significantly slower
 # under full workspace load. Extend timeout to prevent false timeouts.
-filter = 'package(agentfs) & test(/case_[2345]_/)'
-test-group = 'agentfs-shared-mount'
+filter = 'package(agentharborfs) & test(/case_[2345]_/)'
+test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The REST configuration matrix can select at most eight sequential cells: two
-# baseline working-copy modes, AgentFS overlay, and one native snapshot provider,
+# baseline working-copy modes, AgentHarborFS overlay, and one native snapshot provider,
 # each with sandbox disabled and enabled. Each cell has a strict 60s harness
 # timeout. Eight periods cover those 480s of inner bounds; two more periods
 # retain the established 120s aggregate allowance for capability detection,
@@ -503,27 +503,27 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 #
 # Keep this exact selector before the broad ACP and REST-matrix overrides:
 # nextest applies the first matching resource settings. It also must keep the
-# shared AgentFS mount serialized even though the timeout differs from the next
+# shared AgentHarborFS mount serialized even though the timeout differs from the next
 # REST scenario's four-period budget.
 filter = 'package(acp-client-runs-scenario) & binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)'
-test-group = 'agentfs-shared-mount'
+test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # This REST scenario also creates its source repository below the shared
-# AgentFS FUSE mount. Keep its existing four-period bound and serialize it before
+# AgentHarborFS FUSE mount. Keep its existing four-period bound and serialize it before
 # the broad `sandboxed_matrix` override so concurrent branch cleanup cannot
 # invalidate its current directory while it initializes Git.
 filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)'
-test-group = 'agentfs-shared-mount'
+test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# AgentFS interpose cases (case_1) route through a singleton preload/socket
+# AgentHarborFS interpose cases (case_1) route through a singleton preload/socket
 # path. Serialize them before process start so lock waits and heavy mmap/fsync
 # operations do not count against the default 60s timeout under full-suite I/O.
-filter = 'package(agentfs) & test(/case_1_interpose/)'
-test-group = 'agentfs-interpose-singleton'
+filter = 'package(agentharborfs) & test(/case_1_interpose/)'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -538,12 +538,12 @@ test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 16, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# agentfs-core passthrough-FD tests exercise host file descriptor sharing and
+# agentharborfs-core passthrough-FD tests exercise host file descriptor sharing and
 # stat/offset behavior through real filesystem calls. They are fast alone but
-# can block behind the full-suite AgentFS/FUSE burst, so queue them with the
-# serialized AgentFS singleton family and give their assertions time to run.
-filter = 'package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
-test-group = 'agentfs-interpose-singleton'
+# can block behind the full-suite AgentHarborFS/FUSE burst, so queue them with the
+# serialized AgentHarborFS singleton family and give their assertions time to run.
+filter = 'package(agentharborfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -590,12 +590,12 @@ test-group = 'vm-starting-point-contract'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# ah-starting-point host_fs_agentfs tests exercise a shared AgentFS daemon/FUSE
-# mount, like the AgentFS provider tests above. Full-workspace macOS runs can
+# ah-starting-point host_fs_agentharborfs tests exercise a shared AgentHarborFS daemon/FUSE
+# mount, like the AgentHarborFS provider tests above. Full-workspace macOS runs can
 # spend more than the default 60 seconds in kernel/FUSE/git handoffs while still
 # making progress, so give this group the same extended window.
-filter = 'package(ah-starting-point) & binary(host_fs_agentfs)'
-test-group = 'agentfs-shared-mount'
+filter = 'package(ah-starting-point) & binary(host_fs_agentharborfs)'
+test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -639,7 +639,7 @@ filter = 'package(ah-cli) & binary(complete_rest_m18_cli)'
 test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
-# The one heavy outlier in the AgentFS sandbox family:
+# The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
 # does a full csources_v3 git fetch + mingw gcc compile inside the sandbox and
 # takes ~200s in isolation, so it needs a budget nothing else in the family
@@ -648,36 +648,36 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = '''
 package(ah-cli)
-& binary(sandbox_workspace_agentfs_windows)
+& binary(sandbox_workspace_agentharborfs_windows)
 & test(e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises)
 '''
-test-group = 'agentfs-interpose-singleton'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 
-# Everything that drives the single shared AgentFS mount. `sandbox_path_classes`
+# Everything that drives the single shared AgentHarborFS mount. `sandbox_path_classes`
 # belongs here for the same reason as its per-OS siblings: on Windows it runs
-# `ah agent sandbox --fs-snapshots agentfs`, which mounts (or reuses) the very
-# same per-user WinFsp mount the `sandbox_workspace_agentfs_*` binaries assert
+# `ah agent sandbox --fs-snapshots agentharborfs`, which mounts (or reuses) the very
+# same per-user WinFsp mount the `sandbox_workspace_agentharborfs_*` binaries assert
 # on. It was previously left ungrouped, so it ran fully parallel against them —
 # an `ah.exe` from this binary would spawn the shared host, and its exit tore
 # that host down underneath the sibling binary's in-flight tests.
 #
 # 120s x 3 = 360s. Sized for real work, not for the pathology it replaces: the
-# 30 cases in `sandbox_workspace_agentfs_windows` run in ~200s TOTAL when
+# 30 cases in `sandbox_workspace_agentharborfs_windows` run in ~200s TOTAL when
 # serialized (median well under 10s), and the one genuinely heavy case has its
 # own override above. The previous 180s x 4 = 720s budget was sized for an
-# unbounded wait — a wedged AgentFS mount blocked these tests in the kernel
+# unbounded wait — a wedged AgentHarborFS mount blocked these tests in the kernel
 # forever, so every one of them died at exactly the ceiling. That wait is now
 # bounded in code (`ah-fs-snapshots::mount_probe`, ~15s) and in the tests
 # (`crates/ah-cli/tests/common/bounded_command.rs`), so the budget only has to
 # cover real work plus full-suite contention headroom.
 [[profile.default.overrides]]
 filter = '''
-package(fs-snapshots-test-harness) & binary(smoke) & test(/agentfs_.*provider_matrix_runs_successfully/)
-| package(ah-cli) & binary(/sandbox_workspace_agentfs/)
+package(fs-snapshots-test-harness) & binary(smoke) & test(/agentharborfs_.*provider_matrix_runs_successfully/)
+| package(ah-cli) & binary(/sandbox_workspace_agentharborfs/)
 | package(ah-cli) & binary(sandbox_path_classes)
 '''
-test-group = 'agentfs-interpose-singleton'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.default.overrides]]
@@ -749,7 +749,7 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 filter = '''
 package(ah-remote-session)
 | package(ah-remote-session-daemon)
-| package(agentfs-e2e-tests) & binary(m8_remote_session_fs_view)
+| package(agentharborfs-e2e-tests) & binary(m8_remote_session_fs_view)
 '''
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
@@ -962,36 +962,36 @@ filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_la
 slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.single.overrides]]
-filter = 'package(agentfs) & test(/case_[2345]_/)'
-test-group = 'agentfs-shared-mount'
+filter = 'package(agentharborfs) & test(/case_[2345]_/)'
+test-group = 'agentharborfs-shared-mount'
 
 [[profile.single.overrides]]
 # Keep the focused configuration matrix aligned with the default profile: one
-# serialized AgentFS slot and the same derived, bounded 8 x 60s + 120s budget.
+# serialized AgentHarborFS slot and the same derived, bounded 8 x 60s + 120s budget.
 filter = 'package(acp-client-runs-scenario) & binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)'
-test-group = 'agentfs-shared-mount'
+test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
 [[profile.single.overrides]]
-# Keep focused overlay-isolation runs serialized on the shared AgentFS mount.
+# Keep focused overlay-isolation runs serialized on the shared AgentHarborFS mount.
 filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)'
-test-group = 'agentfs-shared-mount'
+test-group = 'agentharborfs-shared-mount'
 
 [[profile.single.overrides]]
-filter = 'package(agentfs) & test(/case_1_interpose/)'
-test-group = 'agentfs-interpose-singleton'
+filter = 'package(agentharborfs) & test(/case_1_interpose/)'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.single.overrides]]
-filter = 'package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
-test-group = 'agentfs-interpose-singleton'
+filter = 'package(agentharborfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.single.overrides]]
 filter = '''
 package(ah-remote-session)
 | package(ah-remote-session-daemon)
-| package(agentfs-e2e-tests) & binary(m8_remote_session_fs_view)
+| package(agentharborfs-e2e-tests) & binary(m8_remote_session_fs_view)
 '''
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
@@ -1000,19 +1000,19 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 [[profile.single.overrides]]
 filter = '''
 package(ah-cli)
-& binary(sandbox_workspace_agentfs_windows)
+& binary(sandbox_workspace_agentharborfs_windows)
 & test(e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises)
 '''
-test-group = 'agentfs-interpose-singleton'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 
 [[profile.single.overrides]]
 filter = '''
-package(fs-snapshots-test-harness) & binary(smoke) & test(/agentfs_.*provider_matrix_runs_successfully/)
-| package(ah-cli) & binary(/sandbox_workspace_agentfs/)
+package(fs-snapshots-test-harness) & binary(smoke) & test(/agentharborfs_.*provider_matrix_runs_successfully/)
+| package(ah-cli) & binary(/sandbox_workspace_agentharborfs/)
 | package(ah-cli) & binary(sandbox_path_classes)
 '''
-test-group = 'agentfs-interpose-singleton'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.single.overrides]]
@@ -1364,7 +1364,7 @@ slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
 filter = '''
 package(ah-tui) & test(/^fuzz_/)
 | package(ah-tui) & test(/^soak_/)
-| package(agentfs-concurrency-stress-tests)
+| package(agentharborfs-concurrency-stress-tests)
 '''
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
@@ -1374,7 +1374,7 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # (observed in M33 against the ah-test-runner Tart Ubuntu guest); granting this
 # family a separate concurrency pool starves the host. Kept as a separate
 # override block so the slow-timeout
-# above can continue to cover the agentfs-concurrency-stress-tests
+# above can continue to cover the agentharborfs-concurrency-stress-tests
 # package, which has its own memory profile and does not need this cap.
 #
 # Filter binds against the binary name rather than the test stem because
@@ -1412,13 +1412,13 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(ah-sandbox-windows-e2e-tests)'
 test-group = 'windows-sandbox-e2e'
 
-# NOTE: `ah-cli::sandbox_workspace_agentfs_windows` used to be assigned to
+# NOTE: `ah-cli::sandbox_workspace_agentharborfs_windows` used to be assigned to
 # `windows-sandbox-e2e` here as well. That assignment was DEAD CONFIG: nextest
 # applies the FIRST matching override per setting, and the
-# `binary(/sandbox_workspace_agentfs/)` override much earlier in this file
+# `binary(/sandbox_workspace_agentharborfs/)` override much earlier in this file
 # already claims the binary's `test-group`. It therefore ran in
-# `agentfs-interpose-singleton` — which is the correct group for it, since the
-# resource it contends on is the shared AgentFS mount rather than the residue
+# `agentharborfs-interpose-singleton` — which is the correct group for it, since the
+# resource it contends on is the shared AgentHarborFS mount rather than the residue
 # scanner's named pipes. The serialization it needs is expressed there; do not
 # re-add a second assignment here, it would silently do nothing.
 

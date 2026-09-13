@@ -449,11 +449,11 @@ describe('ah research', () => {
     await runResearch(deps, [
       '--output-dir=specs/features',
       '--iterations=1',
-      '--attach-bundle=agentfs',
+      '--attach-bundle=agentharborfs',
       'A note app',
     ]);
 
-    expect(ahCalls).toContainEqual(['bundle', 'agentfs', '--stdout']);
+    expect(ahCalls).toContainEqual(['bundle', 'agentharborfs', '--stdout']);
     expect(prompts[0]).toContain('BUNDLE CONTENT');
   });
 });

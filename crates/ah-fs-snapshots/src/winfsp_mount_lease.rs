@@ -1,11 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Cross-process ownership for the *shared* per-user AgentFS WinFsp mount.
+//! Cross-process ownership for the *shared* per-user AgentHarborFS WinFsp mount.
 //!
 //! # The bug this exists to fix
 //!
-//! `%LOCALAPPDATA%\AgentHarbor\agentfs` is a single per-user WinFsp mount
+//! `%LOCALAPPDATA%\AgentHarbor\agentharborfs` is a single per-user WinFsp mount
 //! shared by every `ah` process on the machine — that is the Auto-Daemonization
 //! design (one host per user, ownership eventually moving to `ah daemon serve`).
 //! Reuse was implemented as a bare existence check:
@@ -16,7 +16,7 @@
 //!
 //! but the *spawner* put the host in a **private, anonymous** Windows Job
 //! Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. So the first `ah.exe` to
-//! touch AgentFS owned a resource everybody else depended on, and when that
+//! touch AgentHarborFS owned a resource everybody else depended on, and when that
 //! (entirely transient) process exited the kernel terminated the host — **while
 //! other processes were still using the mount**.
 //!
@@ -25,15 +25,15 @@
 //! teardown then fails with
 //!
 //! ```text
-//! Failed to delete AgentFS branch during cleanup (non-fatal)
+//! Failed to delete AgentHarborFS branch during cleanup (non-fatal)
 //!   branch_id=d9464c9000000001
-//!   error: failed to open AgentFS control file …\.agentfs\control:
+//!   error: failed to open AgentHarborFS control file …\.agentharborfs\control:
 //!          The system cannot find the path specified. (os error 3)
 //! ```
 //!
 //! — B silently leaked its branch. When the teardown lands *during* the host's
 //! death rather than after it, the call blocks inside the WinFsp driver instead
-//! of failing, which is where `sandbox_workspace_agentfs_windows`'s 720-second
+//! of failing, which is where `sandbox_workspace_agentharborfs_windows`'s 720-second
 //! nextest timeouts came from (see [`crate::mount_probe`] for that half of the
 //! fix).
 //!
@@ -104,8 +104,8 @@ const SPAWN_LOCK_SUFFIX: &str = "spawn.lock";
 ///
 /// Sidecars live next to the mount point and are named after it, so distinct
 /// mounts (different worktrees in dev mode, an explicit
-/// `AGENTFS_FUSE_MOUNT_POINT`) get distinct sidecars instead of contending on
-/// one global file — the previous code hung a fixed `agentfs-spawn.lock` off
+/// `AGENTHARBORFS_FUSE_MOUNT_POINT`) get distinct sidecars instead of contending on
+/// one global file — the previous code hung a fixed `agentharborfs-spawn.lock` off
 /// `mount_point.parent()`, so every worktree serialised against every other
 /// while protecting completely different mounts.
 ///
@@ -124,7 +124,7 @@ pub(crate) fn mount_sidecar(mount_point: &Path, suffix: &str) -> PathBuf {
             parent.join(file)
         }
         _ => std::env::temp_dir().join(format!(
-            "agentfs-{}.{suffix}",
+            "agentharborfs-{}.{suffix}",
             sanitize_for_object_name(mount_point)
         )),
     }
@@ -153,12 +153,12 @@ fn sanitize_for_object_name(path: &Path) -> String {
 /// create in — see the module docs for the multi-session caveat.
 fn shared_job_name(mount_point: &Path) -> String {
     format!(
-        "Local\\ah-agentfs-mount-{}",
+        "Local\\ah-agentharborfs-mount-{}",
         ah_domain_types::path_hash(mount_point)
     )
 }
 
-/// A handle to the shared kill-on-close job that governs one AgentFS mount.
+/// A handle to the shared kill-on-close job that governs one AgentHarborFS mount.
 ///
 /// Hold one for as long as this process may touch the mount. The host dies
 /// when the last such handle in the system closes — which the kernel does for
@@ -226,7 +226,7 @@ impl SharedMountJob {
             tracing::warn!(
                 mount = %mount_point.display(),
                 error = %std::io::Error::last_os_error(),
-                "could not set KILL_ON_JOB_CLOSE on the shared AgentFS mount job; \
+                "could not set KILL_ON_JOB_CLOSE on the shared AgentHarborFS mount job; \
                  its host may outlive the last user"
             );
         }
@@ -275,7 +275,7 @@ impl SharedMountJob {
         if ok == 0 {
             let err = std::io::Error::last_os_error();
             anyhow::bail!(
-                "clearing KILL_ON_JOB_CLOSE on the shared AgentFS mount job for {}: {err}",
+                "clearing KILL_ON_JOB_CLOSE on the shared AgentHarborFS mount job for {}: {err}",
                 mount_point.display()
             );
         }
@@ -330,7 +330,7 @@ impl LockedFile {
             .create(true)
             .truncate(false)
             .open(path)
-            .with_context(|| format!("opening AgentFS mount lock {}", path.display()))?;
+            .with_context(|| format!("opening AgentHarborFS mount lock {}", path.display()))?;
 
         let deadline = Instant::now() + wait_for;
         loop {
@@ -393,7 +393,7 @@ fn handle_of(file: &std::fs::File) -> HANDLE {
 /// Replaces an unbounded `fslock::LockFile::lock()` on a single global sentinel.
 /// The old form both blocked forever and shared one lock file across every
 /// mount, so a process wedged inside the critical section stalled every
-/// AgentFS-touching process for the user — including ones targeting a
+/// AgentHarborFS-touching process for the user — including ones targeting a
 /// completely different mount — until something external killed them.
 ///
 /// Returns the held lock; the caller keeps it alive for the critical section.
@@ -402,9 +402,9 @@ pub(crate) fn acquire_spawn_lock(mount_point: &Path, wait_for: Duration) -> Resu
     match LockedFile::acquire(&path, wait_for)? {
         Some(lock) => Ok(SpawnLock { _lock: lock }),
         None => anyhow::bail!(
-            "timed out after {:?} acquiring the AgentFS WinFsp spawn lock {} for mount {}. \
+            "timed out after {:?} acquiring the AgentHarborFS WinFsp spawn lock {} for mount {}. \
              Another process is stuck starting or stopping the host; check for a wedged \
-             `agentfs-winfsp-host.exe`.",
+             `agentharborfs-winfsp-host.exe`.",
             wait_for,
             path.display(),
             mount_point.display(),
@@ -424,10 +424,10 @@ mod tests {
 
     #[test]
     fn sidecars_are_named_after_the_mount_and_sit_beside_it() {
-        let mount = Path::new(r"C:\Users\me\AppData\Local\AgentHarbor\agentfs");
+        let mount = Path::new(r"C:\Users\me\AppData\Local\AgentHarbor\agentharborfs");
         assert_eq!(
             mount_sidecar(mount, SPAWN_LOCK_SUFFIX),
-            Path::new(r"C:\Users\me\AppData\Local\AgentHarbor\agentfs.spawn.lock")
+            Path::new(r"C:\Users\me\AppData\Local\AgentHarbor\agentharborfs.spawn.lock")
         );
     }
 
@@ -436,8 +436,8 @@ mod tests {
     /// mode contended on one file while protecting different mounts.
     #[test]
     fn distinct_mounts_get_distinct_sidecars_and_jobs() {
-        let a = Path::new(r"C:\ah\agentfs-worktree-a");
-        let b = Path::new(r"C:\ah\agentfs-worktree-b");
+        let a = Path::new(r"C:\ah\agentharborfs-worktree-a");
+        let b = Path::new(r"C:\ah\agentharborfs-worktree-b");
         assert_ne!(
             mount_sidecar(a, SPAWN_LOCK_SUFFIX),
             mount_sidecar(b, SPAWN_LOCK_SUFFIX)
@@ -465,7 +465,9 @@ mod tests {
     /// fail outright) instead of one object per mount.
     #[test]
     fn the_shared_job_name_is_a_legal_local_object_name() {
-        let name = shared_job_name(Path::new(r"C:\Users\me\AppData\Local\AgentHarbor\agentfs"));
+        let name = shared_job_name(Path::new(
+            r"C:\Users\me\AppData\Local\AgentHarbor\agentharborfs",
+        ));
         assert!(name.starts_with(r"Local\"), "got {name}");
         assert_eq!(
             name.matches('\\').count(),
@@ -478,7 +480,7 @@ mod tests {
     /// same mount or they would never join the same job.
     #[test]
     fn the_shared_job_name_is_stable_for_a_given_mount() {
-        let mount = Path::new(r"C:\Users\me\AppData\Local\AgentHarbor\agentfs");
+        let mount = Path::new(r"C:\Users\me\AppData\Local\AgentHarbor\agentharborfs");
         assert_eq!(shared_job_name(mount), shared_job_name(mount));
     }
 
@@ -489,7 +491,7 @@ mod tests {
     #[test]
     fn two_opens_of_one_mount_join_the_same_job() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mount = dir.path().join("agentfs");
+        let mount = dir.path().join("agentharborfs");
         let first = SharedMountJob::open(&mount).expect("first open");
         assert!(
             !first.joined_existing(),
@@ -504,7 +506,8 @@ mod tests {
         assert_eq!(first.mount_point(), second.mount_point());
 
         // A different mount is a different job — the name must key on the path.
-        let other = SharedMountJob::open(&dir.path().join("agentfs-other")).expect("other open");
+        let other =
+            SharedMountJob::open(&dir.path().join("agentharborfs-other")).expect("other open");
         assert!(
             !other.joined_existing(),
             "a distinct mount must not share the first mount's job"
@@ -516,7 +519,7 @@ mod tests {
     #[test]
     fn a_host_can_be_made_permanent() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mount = dir.path().join("agentfs");
+        let mount = dir.path().join("agentharborfs");
         let _held = SharedMountJob::open(&mount).expect("open");
         SharedMountJob::make_host_permanent(&mount).expect("clearing kill-on-close must succeed");
     }
@@ -526,7 +529,7 @@ mod tests {
     #[test]
     fn spawn_lock_is_exclusive_and_times_out_with_a_diagnostic() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mount = dir.path().join("agentfs");
+        let mount = dir.path().join("agentharborfs");
         let held = acquire_spawn_lock(&mount, Duration::from_secs(5)).expect("first spawn lock");
 
         let started = Instant::now();
@@ -543,7 +546,7 @@ mod tests {
             "diagnostic must name the lock, got: {rendered}"
         );
         assert!(
-            rendered.contains("agentfs-winfsp-host"),
+            rendered.contains("agentharborfs-winfsp-host"),
             "diagnostic must point at the resource to inspect, got: {rendered}"
         );
 

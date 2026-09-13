@@ -6,31 +6,31 @@ members = [
   "bins/cloud-worker",
   "crates/agent-browser-profiles",
   "crates/agent-browser-profiles-utils",
-  # AgentFS crates
-  "crates/agentfs",
-  "crates/agentfs-backstore-macos",
-  "crates/agentfs-bench",
-  "crates/agentfs-cas",
-  "crates/agentfs-client",
-  "crates/agentfs-concurrency-stress-tests",
-  "crates/agentfs-control-cli",
-  "crates/agentfs-core",
-  "crates/agentfs-daemon",
-  "crates/agentfs-e2e-tests",
-  "crates/agentfs-ffi",
-  "crates/agentfs-fskit-bridge",
-  "crates/agentfs-fskit-host",
-  "crates/agentfs-fskit-sys",
-  "crates/agentfs-fskit-unified",
-  "crates/agentfs-fuse",
-  "crates/agentfs-fuse-host",
-  "crates/agentfs-fuse-stress",
-  "crates/agentfs-interpose-shim",
-  "crates/agentfs-interpose-shim32-detect",
-  "crates/agentfs-microbench",
-  "crates/agentfs-proto",
-  "crates/agentfs-test-helper",
-  "crates/agentfs-winfsp-host",
+  # AgentHarborFS crates
+  "crates/agentharborfs",
+  "crates/agentharborfs-backstore-macos",
+  "crates/agentharborfs-bench",
+  "crates/agentharborfs-cas",
+  "crates/agentharborfs-client",
+  "crates/agentharborfs-concurrency-stress-tests",
+  "crates/agentharborfs-control-cli",
+  "crates/agentharborfs-core",
+  "crates/agentharborfs-daemon",
+  "crates/agentharborfs-e2e-tests",
+  "crates/agentharborfs-ffi",
+  "crates/agentharborfs-fskit-bridge",
+  "crates/agentharborfs-fskit-host",
+  "crates/agentharborfs-fskit-sys",
+  "crates/agentharborfs-fskit-unified",
+  "crates/agentharborfs-fuse",
+  "crates/agentharborfs-fuse-host",
+  "crates/agentharborfs-fuse-stress",
+  "crates/agentharborfs-interpose-shim",
+  "crates/agentharborfs-interpose-shim32-detect",
+  "crates/agentharborfs-microbench",
+  "crates/agentharborfs-proto",
+  "crates/agentharborfs-test-helper",
+  "crates/agentharborfs-winfsp-host",
   "crates/ah-access-pointd",
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
@@ -270,7 +270,7 @@ members = [
   # Agent matrix tests for anti-halting stuck-command scenarios (M34)
   "tests/agent-matrix/stuck-commands",
   "tests/agent-ttfb-tolerance",
-  "tests/agentfs-daemon-backstore-integration",
+  "tests/agentharborfs-daemon-backstore-integration",
   # Anti-halting v1 acceptance validation (M37)
   "tests/anti-halting-v1-acceptance",
   "tests/cgroup-enforcement",
@@ -312,7 +312,7 @@ members = [
   "tests/vm-enforcement",
 ]
 default-members = ["crates/ah-cli"]
-exclude = ["PoC", "tests/agentfs-daemon-backstore-integration", "vendor"]
+exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -328,27 +328,27 @@ repository = "https://github.com/agent-harbor/agent-harbor"
 # Own packages, re-imported for easier cross-use throughout the workspace
 agent-browser-profiles = { path = "./crates/agent-browser-profiles" }
 agent-browser-profiles-utils = { path = "./crates/agent-browser-profiles-utils" }
-agentfs = { path = "./crates/agentfs" }
-agentfs-backstore-macos = { path = "./crates/agentfs-backstore-macos" }
-agentfs-cas = { path = "./crates/agentfs-cas" }
-agentfs-client = { path = "./crates/agentfs-client" }
-agentfs-concurrency-stress-tests = { path = "./crates/agentfs-concurrency-stress-tests" }
-agentfs-control-cli = { path = "./crates/agentfs-control-cli" }
-agentfs-core = { path = "./crates/agentfs-core" }
-agentfs-daemon = { path = "./crates/agentfs-daemon" }
-agentfs-daemon-backstore-integration = { path = "./tests/agentfs-daemon-backstore-integration" }
-agentfs-e2e-tests = { path = "./crates/agentfs-e2e-tests" }
-agentfs-ffi = { path = "./crates/agentfs-ffi" }
-agentfs-fskit-bridge = { path = "./crates/agentfs-fskit-bridge" }
-agentfs-fskit-host = { path = "./crates/agentfs-fskit-host" }
-agentfs-fskit-sys = { path = "./crates/agentfs-fskit-sys" }
-agentfs-fuse = { path = "./crates/agentfs-fuse" }
-agentfs-fuse-host = { path = "./crates/agentfs-fuse-host" }
-agentfs-fuse-stress = { path = "./crates/agentfs-fuse-stress" }
-agentfs-interpose-shim = { path = "./crates/agentfs-interpose-shim" }
-agentfs-proto = { path = "./crates/agentfs-proto" }
-agentfs-test-helper = { path = "./crates/agentfs-test-helper" }
-agentfs-winfsp-host = { path = "./crates/agentfs-winfsp-host" }
+agentharborfs = { path = "./crates/agentharborfs" }
+agentharborfs-backstore-macos = { path = "./crates/agentharborfs-backstore-macos" }
+agentharborfs-cas = { path = "./crates/agentharborfs-cas" }
+agentharborfs-client = { path = "./crates/agentharborfs-client" }
+agentharborfs-concurrency-stress-tests = { path = "./crates/agentharborfs-concurrency-stress-tests" }
+agentharborfs-control-cli = { path = "./crates/agentharborfs-control-cli" }
+agentharborfs-core = { path = "./crates/agentharborfs-core" }
+agentharborfs-daemon = { path = "./crates/agentharborfs-daemon" }
+agentharborfs-daemon-backstore-integration = { path = "./tests/agentharborfs-daemon-backstore-integration" }
+agentharborfs-e2e-tests = { path = "./crates/agentharborfs-e2e-tests" }
+agentharborfs-ffi = { path = "./crates/agentharborfs-ffi" }
+agentharborfs-fskit-bridge = { path = "./crates/agentharborfs-fskit-bridge" }
+agentharborfs-fskit-host = { path = "./crates/agentharborfs-fskit-host" }
+agentharborfs-fskit-sys = { path = "./crates/agentharborfs-fskit-sys" }
+agentharborfs-fuse = { path = "./crates/agentharborfs-fuse" }
+agentharborfs-fuse-host = { path = "./crates/agentharborfs-fuse-host" }
+agentharborfs-fuse-stress = { path = "./crates/agentharborfs-fuse-stress" }
+agentharborfs-interpose-shim = { path = "./crates/agentharborfs-interpose-shim" }
+agentharborfs-proto = { path = "./crates/agentharborfs-proto" }
+agentharborfs-test-helper = { path = "./crates/agentharborfs-test-helper" }
+agentharborfs-winfsp-host = { path = "./crates/agentharborfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
@@ -685,7 +685,7 @@ wait-timeout = "0.2"
 # Cross-platform file locking (for cargo-test-catalog concurrency control)
 fs2 = "0.4"
 
-# macOS-specific dependencies (used by agentfs-* crates)
+# macOS-specific dependencies (used by agentharborfs-* crates)
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 fsevent-sys = "5.1"

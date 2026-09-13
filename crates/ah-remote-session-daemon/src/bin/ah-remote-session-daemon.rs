@@ -54,11 +54,11 @@ const COMPONENT: &str = "ah-remote-session-daemon";
 #[derive(Parser)]
 #[command(name = "ah-remote-session-daemon")]
 #[command(
-    about = "Agent Harbor remote-session daemon: AgentFS FS service + command-exec service for SSH remote sessions"
+    about = "Agent Harbor remote-session daemon: AgentHarborFS FS service + command-exec service for SSH remote sessions"
 )]
 #[command(version, author, long_about = None)]
 struct Cli {
-    /// Path of the AgentFS (filesystem) Unix socket to bind.
+    /// Path of the AgentHarborFS (filesystem) Unix socket to bind.
     socket_path: String,
 
     /// Path of the command-exec Unix socket to bind. Defaults to
@@ -68,7 +68,7 @@ struct Cli {
 
     /// Server backend mode (SSH-Remote-Sessions §1.1): `in-place` (default) —
     /// serve FsRequest verbs + commands directly on the real remote filesystem
-    /// rooted at `--workdir`; or `agentfs` — the embedded AgentFS overlay
+    /// rooted at `--workdir`; or `agentharborfs` — the embedded AgentHarborFS overlay
     /// (`FsCore`, copy-on-write + snapshots) with loopback-shim command-exec.
     #[arg(long, default_value = "in-place")]
     mode: String,
@@ -81,15 +81,15 @@ struct Cli {
 
     /// In-place mode: the real directory every forwarded `FsRequest` path is
     /// resolved (and confined) under, and the default cwd for command-exec
-    /// children. In agentfs mode: the working directory for the overlay.
+    /// children. In agentharborfs mode: the working directory for the overlay.
     #[arg(long)]
     workdir: Option<String>,
 
-    /// Lower directory for the embedded AgentFS overlay.
+    /// Lower directory for the embedded AgentHarborFS overlay.
     #[arg(long)]
     lower_dir: Option<String>,
 
-    /// Upper directory for the embedded AgentFS overlay.
+    /// Upper directory for the embedded AgentHarborFS overlay.
     #[arg(long)]
     upper_dir: Option<String>,
 

@@ -25,8 +25,8 @@ export default {
   'editor-support': {
     title: 'Editor Support',
   },
-  agentfs: {
-    title: 'AgentFS',
+  agentharborfs: {
+    title: 'AgentHarborFS',
   },
   acp: {
     title: 'ACP',

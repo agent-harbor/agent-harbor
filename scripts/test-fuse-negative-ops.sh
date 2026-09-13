@@ -9,7 +9,7 @@ LOG_ROOT="$REPO_ROOT/logs"
 TS="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$LOG_ROOT/fuse-negative-ops-$TS"
 LOG_FILE="$RUN_DIR/negative-ops.log"
-MOUNTPOINT="${1:-/tmp/agentfs-negative-ops}"
+MOUNTPOINT="${1:-/tmp/agentharborfs-negative-ops}"
 mkdir -p "$RUN_DIR"
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
 wait_state() {
@@ -29,15 +29,15 @@ cleanup() {
   rm -rf "$MOUNTPOINT"
 }
 trap cleanup EXIT
-log "Building agentfs-fuse-host (with fuse feature) ..."
+log "Building agentharborfs-fuse-host (with fuse feature) ..."
 (
   cd "$REPO_ROOT"
-  cargo build -p agentfs-fuse-host --features fuse
+  cargo build -p agentharborfs-fuse-host --features fuse
 ) >>"$LOG_FILE" 2>&1
 cleanup
 mkdir -p "$MOUNTPOINT"
 log "Mounting $MOUNTPOINT"
-AGENTFS_FUSE_ALLOW_OTHER=1 "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
+AGENTHARBORFS_FUSE_ALLOW_OTHER=1 "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
 wait_state "$MOUNTPOINT" mounted
 run_expect() {
   local desc="$1"

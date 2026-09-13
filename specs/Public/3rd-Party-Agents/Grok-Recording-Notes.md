@@ -45,8 +45,8 @@ allowlist also removed grok's earlier launch hang (launcher/relaunch run local).
 
 Residual (not needed for remote command routing, so not blocking): because the
 supervisor rewrites `execve` at the ptrace boundary rather than injecting an
-in-process shim, grok does **not** get **in-process AgentFS file-syscall
-interposition** (`--agentfs` overlay/snapshot for grok's _own_ direct file I/O) or
+in-process shim, grok does **not** get **in-process AgentHarborFS file-syscall
+interposition** (`--agentharborfs` overlay/snapshot for grok's _own_ direct file I/O) or
 the **sudo-broker absolute-path** `LD_PRELOAD` hardening fallback. Providing those
 would require injecting the static shim into grok (the
 [SBI-M1..M3](../Static-Binary-Command-Interception.md) substrate exists but is not

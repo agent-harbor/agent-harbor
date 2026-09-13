@@ -1,0 +1,525 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# AgentHarborFS Sandbox Integration Tests
+#
+# These tests verify the `ah agent sandbox --fs-snapshots agentharborfs` command.
+#
+# Prerequisites:
+#   - AgentHarborFS daemon must be running: just start-ah-fs-snapshots-daemon
+#   - The ah binary must be built: cargo build -p ah-cli --features agentharborfs
+#
+# To run all tests: just test-agentharborfs-sandbox
+# To run via test catalog: cargo test-catalog run --filter 'ext/agentharborfs_*'
+#
+# CI: All tests are skipped in CI via `skip_in_ci` because they require a
+# running AgentHarborFS FUSE daemon that is not available in CI runners.
+#
+# Concurrency: All tests in this file use `serial_group: agentharborfs-sandbox` to
+# ensure they run one at a time. This is required because they share the same
+# AgentHarborFS FUSE daemon, mount points, and branch state. Parallel execution
+# causes mount conflicts, stale state, and signal interference (e.g., SIGKILL/
+# SIGINT cleanup tests interfering with other tests' sandbox processes).
+
+schema_version: 1
+tests:
+  # ===========================================================================
+  # macOS-specific tests (interpose mode)
+  # ===========================================================================
+
+  - id: agentharborfs_transport_no_seatbelt
+    description: Verify PTY transport works without Seatbelt/chroot (macOS interpose mode)
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'transport_no_seatbelt']
+    tags:
+      - agentharborfs
+      - sandbox
+      - macos
+      - transport
+    platform: macos
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_sandbox_tools_resolution
+    description: Verify sandbox tools directory is correctly resolved (macOS)
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'sandbox_tools_resolution']
+    tags:
+      - agentharborfs
+      - sandbox
+      - macos
+    platform: macos
+    timeout: 1m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_interpose_handshake
+    description: Verify interpose handshake completes successfully (macOS)
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'interpose_handshake']
+    tags:
+      - agentharborfs
+      - sandbox
+      - macos
+      - handshake
+    platform: macos
+    timeout: 1m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  # ===========================================================================
+  # Basic execution tests (Linux + macOS; requires FUSE daemon)
+  # ===========================================================================
+
+  - id: agentharborfs_basic_execution
+    description: Verify basic command execution in sandbox with AgentHarborFS provider
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'basic_execution']
+    tags:
+      - agentharborfs
+      - sandbox
+      - smoke
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  # ===========================================================================
+  # Filesystem isolation tests
+  # ===========================================================================
+
+  - id: agentharborfs_filesystem_isolation
+    description: Verify files created in sandbox do not persist to host (bind-mount approach)
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'filesystem_isolation']
+    tags:
+      - agentharborfs
+      - sandbox
+      - isolation
+      - filesystem
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_read_through_bind
+    description: Verify files in AgentHarborFS mount are visible through bind-mount
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'read_through_bind']
+    tags:
+      - agentharborfs
+      - sandbox
+      - isolation
+      - bind-mount
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_modify_isolation_via_bind
+    description: Verify modifications through bind-mount are isolated from host
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'modify_isolation_via_bind']
+    tags:
+      - agentharborfs
+      - sandbox
+      - isolation
+      - bind-mount
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_isolation_from_outside
+    description: Verify external workspace is bind-mounted to AgentHarborFS overlay
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'isolation_agentharborfs_from_outside']
+    tags:
+      - agentharborfs
+      - sandbox
+      - isolation
+      - bind-mount
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_orphan_cleanup_on_restart
+    description: Verify orphan branches are cleaned up on daemon restart
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'orphan_cleanup_on_restart']
+    tags:
+      - agentharborfs
+      - sandbox
+      - cleanup
+      - daemon
+    platform: linux
+    timeout: 3m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+    env:
+      AGENTHARBORFS_ALLOW_RESTART_TESTS: '1'
+
+  # ===========================================================================
+  # Provider matrix tests
+  # ===========================================================================
+
+  - id: agentharborfs_isolation_git_provider
+    description: Verify filesystem isolation with Git snapshot provider
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'isolation_git_provider']
+    tags:
+      - agentharborfs
+      - sandbox
+      - provider
+      - git
+    platform: unix
+    timeout: 2m
+    requires:
+      - git
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_isolation_zfs_provider
+    description: Verify filesystem isolation with ZFS snapshot provider
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'isolation_zfs_provider']
+    tags:
+      - agentharborfs
+      - sandbox
+      - provider
+      - zfs
+    platform: unix
+    timeout: 2m
+    requires:
+      - zfs
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+    env:
+      ENABLE_ZFS_PROVIDER_TESTS: '1'
+
+  # ===========================================================================
+  # Persistence and branch binding tests
+  # ===========================================================================
+
+  - id: agentharborfs_overlay_persistence
+    description: Verify files persist across sandbox invocations on same branch
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'overlay_persistence']
+    tags:
+      - agentharborfs
+      - sandbox
+      - persistence
+      - branch
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_branch_binding
+    description: Verify branch binding is correctly established
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'branch_binding']
+    tags:
+      - agentharborfs
+      - sandbox
+      - branch
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  # ===========================================================================
+  # Linux namespace isolation tests
+  # ===========================================================================
+
+  - id: agentharborfs_process_isolation
+    description: Verify PID namespace isolation limits process visibility
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'process_isolation']
+    tags:
+      - agentharborfs
+      - sandbox
+      - linux
+      - namespace
+      - pid
+    platform: linux
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_network_isolation
+    description: Verify network namespace blocks external network access
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'network_isolation']
+    tags:
+      - agentharborfs
+      - sandbox
+      - linux
+      - namespace
+      - network
+    platform: linux
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_network_egress_enabled
+    description: Verify --allow-network enables external network access via slirp4netns
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'network_egress_enabled']
+    tags:
+      - agentharborfs
+      - sandbox
+      - linux
+      - network
+      - slirp4netns
+    platform: linux
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - slirp4netns
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  # ===========================================================================
+  # Security tests
+  # ===========================================================================
+
+  - id: agentharborfs_secrets_protection
+    description: Verify sensitive paths like ~/.ssh are protected from sandbox access
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'secrets_protection']
+    tags:
+      - agentharborfs
+      - sandbox
+      - security
+      - secrets
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_writable_carveouts
+    description: Verify --mount-rw creates writable carveouts in sandbox
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'writable_carveouts']
+    tags:
+      - agentharborfs
+      - sandbox
+      - filesystem
+      - carveout
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_readonly_baseline
+    description: Verify system paths like /usr/bin are read-only in sandbox
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'readonly_baseline']
+    tags:
+      - agentharborfs
+      - sandbox
+      - security
+      - readonly
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  # ===========================================================================
+  # Cleanup tests
+  # ===========================================================================
+
+  - id: agentharborfs_cleanup_on_exit
+    description: Verify mounts are cleaned up on normal sandbox exit
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'cleanup_on_exit']
+    tags:
+      - agentharborfs
+      - sandbox
+      - cleanup
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_crash_cleanup
+    description: Verify mounts are cleaned up after sandbox crash (SIGKILL)
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'crash_cleanup']
+    tags:
+      - agentharborfs
+      - sandbox
+      - cleanup
+      - signal
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_interrupt_cleanup
+    description: Verify mounts are cleaned up after sandbox interrupt (SIGINT)
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'interrupt_cleanup']
+    tags:
+      - agentharborfs
+      - sandbox
+      - cleanup
+      - signal
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  # ===========================================================================
+  # Child process tests
+  # ===========================================================================
+
+  - id: agentharborfs_child_process_fork
+    description: Verify forked child processes work correctly in sandbox
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'child_process_fork']
+    tags:
+      - agentharborfs
+      - sandbox
+      - process
+      - fork
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_child_process_pipeline
+    description: Verify shell pipelines work correctly in sandbox
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'child_process_pipeline']
+    tags:
+      - agentharborfs
+      - sandbox
+      - process
+      - pipeline
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_child_process_subshell
+    description: Verify subshell execution works correctly in sandbox
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'child_process_subshell']
+    tags:
+      - agentharborfs
+      - sandbox
+      - process
+      - subshell
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  # ===========================================================================
+  # Telemetry and harness tests
+  # ===========================================================================
+
+  - id: agentharborfs_provider_telemetry
+    description: Verify provider telemetry is emitted during sandbox execution
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'provider_telemetry']
+    tags:
+      - agentharborfs
+      - sandbox
+      - telemetry
+    platform: unix
+    timeout: 2m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox
+
+  - id: agentharborfs_single_test_flag
+    description: Verify harness --test flag runs only specified test
+    command: ./scripts/test-agentharborfs-sandbox.sh
+    args: ['--test', 'single_test_flag']
+    tags:
+      - agentharborfs
+      - sandbox
+      - harness
+    platform: unix
+    timeout: 3m
+    requires:
+      - agentharborfs-daemon
+      - chroot
+    skip_in_ci: AgentHarborFS FUSE daemon not available in CI
+    serial_group: agentharborfs-sandbox

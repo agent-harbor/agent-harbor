@@ -472,13 +472,13 @@ pub fn select_provider(path: &Path, config: &FencedSyncConfig) -> ProviderDetect
             }
             result
         }
-        SnapshotProviderKind::AgentFs => {
-            // AgentFS is a special provider handled separately
+        SnapshotProviderKind::AgentHarborFs => {
+            // AgentHarborFS is a special provider handled separately
             ProviderDetectionResult {
-                provider: SnapshotProviderKind::AgentFs,
+                provider: SnapshotProviderKind::AgentHarborFs,
                 score: 0,
                 supports_cow: true,
-                notes: vec!["AgentFS provider not supported in fenced sync".to_string()],
+                notes: vec!["AgentHarborFS provider not supported in fenced sync".to_string()],
             }
         }
         SnapshotProviderKind::Disable => ProviderDetectionResult::none(),

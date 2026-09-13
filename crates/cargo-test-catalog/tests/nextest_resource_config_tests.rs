@@ -34,7 +34,7 @@ const PTY_GROUP: &str = HOST_INTERACTIVE_GROUP;
 const NESTED_CARGO_GROUP: &str = "nested-cargo";
 const UNIFIED_E2E_ORCHESTRATOR_GROUP: &str = "unified-e2e-orchestrator";
 const DELEGATED_AGENT_LIFECYCLE_GROUP: &str = "delegated-agent-lifecycle";
-const AGENTFS_INTERPOSE_GROUP: &str = "agentfs-interpose-singleton";
+const AGENTHARBORFS_INTERPOSE_GROUP: &str = "agentharborfs-interpose-singleton";
 const BROWSER_PROFILE_COOKIE_GROUP: &str = "browser-profile-cookie-checks";
 const SCHEDULED_TASKS_TOOLS_GROUP: &str = "scheduled-tasks-tools";
 const IDE_EDITOR_E2E_GROUP: &str = HOST_INTERACTIVE_GROUP;
@@ -136,14 +136,15 @@ const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
 const DELEGATED_AGENT_LIFECYCLE_SELECTOR: &str =
     "package(ah-delegated-agent-session) & binary(lifecycle_integration)";
-const AGENTFS_INTERPOSE_CASE_SELECTOR: &str = "package(agentfs) & test(/case_1_interpose/)";
-const AGENTFS_CORE_FD_SELECTOR: &str = "package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)";
-const AGENTFS_SHARED_MOUNT_SELECTOR: &str = "package(agentfs) & test(/case_[2345]_/)";
+const AGENTHARBORFS_INTERPOSE_CASE_SELECTOR: &str =
+    "package(agentharborfs) & test(/case_1_interpose/)";
+const AGENTHARBORFS_CORE_FD_SELECTOR: &str = "package(agentharborfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)";
+const AGENTHARBORFS_SHARED_MOUNT_SELECTOR: &str = "package(agentharborfs) & test(/case_[2345]_/)";
 const REST_CONFIGURATION_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)";
 const REST_OVERLAY_ISOLATION_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)";
 const REST_CONFIGURATION_MATRIX_SOURCE: &str =
     "tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs";
-const REST_AGENTFS_SHARED_MOUNT_SELECTORS: &[&str] = &[
+const REST_AGENTHARBORFS_SHARED_MOUNT_SELECTORS: &[&str] = &[
     "binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)",
     "binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)",
 ];
@@ -2557,29 +2558,34 @@ fn editor_e2e_has_first_match_timeout_budget_before_broad_pty() {
 }
 
 #[test]
-fn agentfs_interpose_and_passthrough_fd_tests_are_queued_before_process_start() {
+fn agentharborfs_interpose_and_passthrough_fd_tests_are_queued_before_process_start() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
 
     let max_threads = config
         .get("test-groups")
         .and_then(toml::Value::as_table)
-        .and_then(|groups| groups.get(AGENTFS_INTERPOSE_GROUP))
+        .and_then(|groups| groups.get(AGENTHARBORFS_INTERPOSE_GROUP))
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer)
-        .unwrap_or_else(|| panic!("{AGENTFS_INTERPOSE_GROUP} group must declare max-threads"));
+        .unwrap_or_else(|| {
+            panic!("{AGENTHARBORFS_INTERPOSE_GROUP} group must declare max-threads")
+        });
     assert_eq!(
         max_threads, 1,
-        "AgentFS interpose and passthrough-FD tests share singleton host resources"
+        "AgentHarborFS interpose and passthrough-FD tests share singleton host resources"
     );
 
     for profile in ["default", "single"] {
-        let filter = filter_for_group(&config, profile, AGENTFS_INTERPOSE_GROUP);
-        for selector in [AGENTFS_INTERPOSE_CASE_SELECTOR, AGENTFS_CORE_FD_SELECTOR] {
+        let filter = filter_for_group(&config, profile, AGENTHARBORFS_INTERPOSE_GROUP);
+        for selector in [
+            AGENTHARBORFS_INTERPOSE_CASE_SELECTOR,
+            AGENTHARBORFS_CORE_FD_SELECTOR,
+        ] {
             assert!(
                 filter.contains(selector),
-                "profile.{profile} {AGENTFS_INTERPOSE_GROUP} filter is missing \
+                "profile.{profile} {AGENTHARBORFS_INTERPOSE_GROUP} filter is missing \
                  {selector}; filter:\n{filter}"
             );
         }
@@ -2587,16 +2593,16 @@ fn agentfs_interpose_and_passthrough_fd_tests_are_queued_before_process_start() 
 }
 
 #[test]
-fn agentfs_shared_mount_tests_are_queued_before_process_start() {
+fn agentharborfs_shared_mount_tests_are_queued_before_process_start() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
     let source_path = root.join(REST_CONFIGURATION_MATRIX_SOURCE);
     let log = write_resource_config_log(
         &root,
-        "agentfs-shared-mount",
+        "agentharborfs-shared-mount",
         format!(
-            "group=agentfs-shared-mount\nprofiles=default,single\nselectors={:#?}\nsource={}\n",
-            REST_AGENTFS_SHARED_MOUNT_SELECTORS,
+            "group=agentharborfs-shared-mount\nprofiles=default,single\nselectors={:#?}\nsource={}\n",
+            REST_AGENTHARBORFS_SHARED_MOUNT_SELECTORS,
             source_path.display(),
         ),
     );
@@ -2706,12 +2712,15 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
     let max_threads = config
         .get("test-groups")
         .and_then(toml::Value::as_table)
-        .and_then(|groups| groups.get("agentfs-shared-mount"))
+        .and_then(|groups| groups.get("agentharborfs-shared-mount"))
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer)
         .unwrap_or_else(|| {
-            panic_with_log("agentfs-shared-mount group must declare max-threads", &log)
+            panic_with_log(
+                "agentharborfs-shared-mount group must declare max-threads",
+                &log,
+            )
         });
     if max_threads != 1 {
         panic_with_log(
@@ -2726,14 +2735,14 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
     let mut profile_timeouts = Vec::new();
     let mut profile_retries = Vec::new();
     for profile in ["default", "single"] {
-        let filter = filter_for_group(&config, profile, "agentfs-shared-mount");
-        for selector in std::iter::once(AGENTFS_SHARED_MOUNT_SELECTOR)
-            .chain(REST_AGENTFS_SHARED_MOUNT_SELECTORS.iter().copied())
+        let filter = filter_for_group(&config, profile, "agentharborfs-shared-mount");
+        for selector in std::iter::once(AGENTHARBORFS_SHARED_MOUNT_SELECTOR)
+            .chain(REST_AGENTHARBORFS_SHARED_MOUNT_SELECTORS.iter().copied())
         {
             if !filter.contains(selector) {
                 panic_with_log(
                     &format!(
-                        "profile.{profile} agentfs-shared-mount filter is missing \
+                        "profile.{profile} agentharborfs-shared-mount filter is missing \
                          {selector}; filter:\n{filter}"
                     ),
                     &log,
@@ -2752,7 +2761,7 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
             .collect::<Vec<_>>();
         if overlay_matches.len() != 1
             || overlay_matches[0].1.get("test-group").and_then(toml::Value::as_str)
-                != Some("agentfs-shared-mount")
+                != Some("agentharborfs-shared-mount")
         {
             panic_with_log(
                 &format!(
@@ -2783,12 +2792,12 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
         }
         let (matrix_override_index, matrix_override) = matrix_matches[0];
         if matrix_override.get("test-group").and_then(toml::Value::as_str)
-            != Some("agentfs-shared-mount")
+            != Some("agentharborfs-shared-mount")
         {
             panic_with_log(
                 &format!(
                     "profile.{profile} REST configuration matrix must retain \
-                     agentfs-shared-mount serialization"
+                     agentharborfs-shared-mount serialization"
                 ),
                 &log,
             );
@@ -2942,8 +2951,8 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
     }
 
     let evidence = format!(
-        "group=agentfs-shared-mount\nmax_threads={max_threads}\nprofiles=default,single\n\
-         selectors={REST_AGENTFS_SHARED_MOUNT_SELECTORS:#?}\nsource={}\nmax_cells={max_cells}\n\
+        "group=agentharborfs-shared-mount\nmax_threads={max_threads}\nprofiles=default,single\n\
+         selectors={REST_AGENTHARBORFS_SHARED_MOUNT_SELECTORS:#?}\nsource={}\nmax_cells={max_cells}\n\
          cell_timeout_secs={cell_timeout}\ntimeout_headroom_secs={timeout_headroom}\n\
          derived_timeout_secs={derived_timeout}\nprofile_timeout_secs={profile_timeout}\n\
          profile_timeouts={profile_timeouts:#?}\nprofile_retries={profile_retries:#?}\n\
@@ -3697,7 +3706,7 @@ fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
     fs::write(recording.join("ah-recording-test.ahr"), "recording")
         .expect("write recording marker");
 
-    let fuse = temp.path().join("agentfs-fuse-stale");
+    let fuse = temp.path().join("agentharborfs-fuse-stale");
     fs::create_dir_all(&fuse).expect("create stale fuse temp dir");
 
     let unrelated = temp.path().join(".tmp-unrelated");
@@ -3725,7 +3734,10 @@ fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
         !recording.exists(),
         "Agent Harbor recording temp dir should be removed"
     );
-    assert!(!fuse.exists(), "AgentFS FUSE temp dir should be removed");
+    assert!(
+        !fuse.exists(),
+        "AgentHarborFS FUSE temp dir should be removed"
+    );
     assert!(
         unrelated.exists(),
         "unrelated .tmp directory must not be removed"
@@ -3749,7 +3761,7 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
 666 1 {root}/target/debug/ah agent record --out-file /home/test/.aht-deadbeef/run-123/.tmpE/native_tui_question.ahr --headless -- qwen --yolo
 777 1 /home/test/other-worktree/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpF/native_tui_question.ahr --headless -- qwen --yolo
 888 1 {root}/target/debug/ah agent record --out-file /home/test/manual-recording.ahr --headless -- qwen --yolo
-990 1 {root}/target/release/ah-fs-snapshots-daemon --socket-path /run/user/1000/agentfsd/agent-harbor-{hash}/ah-fs-snapshots-daemon --log-dir /run/user/1000/agentfsd/agent-harbor-{hash}/logs
+990 1 {root}/target/release/ah-fs-snapshots-daemon --socket-path /run/user/1000/agentharborfsd/agent-harbor-{hash}/ah-fs-snapshots-daemon --log-dir /run/user/1000/agentharborfsd/agent-harbor-{hash}/logs
 999 1 {root}/target/debug/ah-fs-snapshots-daemon --socket-path /tmp/test-daemon.sock --log-dir target/test-logs/ah-cli-task/daemon
 1010 1 /nix/store/node/bin/node {root}/packages/loop-driver/dist/cli.js run --workspace /home/test/.aht-{hash}/run-123/.tmpG/workspace
 1011 1 /nix/store/node/bin/node {root}/packages/loop-driver/dist/cli.js run --workspace /home/test/.aht-deadbeef/run-123/.tmpH/workspace
@@ -6407,7 +6419,11 @@ fn shared_components_and_isolated_daemons_are_not_serialized_by_nextest() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
 
-    for group in ["agentfs-daemon", "agentfs-fskit", "access-point-daemons"] {
+    for group in [
+        "agentharborfs-daemon",
+        "agentharborfs-fskit",
+        "access-point-daemons",
+    ] {
         let max_threads = config
             .get("test-groups")
             .and_then(toml::Value::as_table)
@@ -6432,10 +6448,10 @@ fn shared_components_and_isolated_daemons_are_not_serialized_by_nextest() {
 }
 
 #[test]
-fn agentfs_starting_point_fuse_tests_have_extended_timeout() {
+fn agentharborfs_starting_point_fuse_tests_have_extended_timeout() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
-    let override_table = overrides_for_group(&config, "default", "agentfs-shared-mount")
+    let override_table = overrides_for_group(&config, "default", "agentharborfs-shared-mount")
         .into_iter()
         .find(|override_table| {
             override_table
@@ -6443,29 +6459,29 @@ fn agentfs_starting_point_fuse_tests_have_extended_timeout() {
                 .and_then(toml::Value::as_str)
                 .is_some_and(|filter| {
                     filter.contains("package(ah-starting-point)")
-                        && filter.contains("binary(host_fs_agentfs)")
+                        && filter.contains("binary(host_fs_agentharborfs)")
                 })
         })
-        .expect("ah-starting-point host_fs_agentfs must use agentfs-shared-mount");
+        .expect("ah-starting-point host_fs_agentharborfs must use agentharborfs-shared-mount");
 
     let slow_timeout = override_table
         .get("slow-timeout")
         .and_then(toml::Value::as_table)
-        .expect("host_fs_agentfs override must set slow-timeout");
+        .expect("host_fs_agentharborfs override must set slow-timeout");
     let period = slow_timeout
         .get("period")
         .and_then(toml::Value::as_str)
         .and_then(|value| parse_timeout_duration(value).ok())
-        .expect("host_fs_agentfs slow-timeout period must parse");
+        .expect("host_fs_agentharborfs slow-timeout period must parse");
     let terminate_after = slow_timeout
         .get("terminate-after")
         .and_then(toml::Value::as_integer)
-        .expect("host_fs_agentfs slow-timeout terminate-after missing");
+        .expect("host_fs_agentharborfs slow-timeout terminate-after missing");
 
     assert!(
         period.as_secs().saturating_mul(terminate_after as u64) >= 180,
-        "host_fs_agentfs needs at least a 180s slow-timeout budget under \
-         full-workspace AgentFS/FUSE contention"
+        "host_fs_agentharborfs needs at least a 180s slow-timeout budget under \
+         full-workspace AgentHarborFS/FUSE contention"
     );
 }
 

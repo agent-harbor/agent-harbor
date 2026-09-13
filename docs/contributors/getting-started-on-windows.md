@@ -118,7 +118,7 @@ source ./scripts/windows-devenv/env.sh
   intent with local/system hooks and is used by Windows `just` targets.
 - DIY installs a pinned LLVM/Clang toolchain from upstream releases and
   prepends it to `PATH` (`CC`/`CXX` default to `clang-cl`).
-- DIY installs the WinFsp driver (required for AgentFS filesystem
+- DIY installs the WinFsp driver (required for AgentHarborFS filesystem
   hosting). The MSI installation triggers a UAC elevation prompt.
 - DIY installs the test-fixture services that the Nix dev-shell provides,
   so the same integration tests run on Windows:
@@ -233,23 +233,23 @@ direnv allow
 On Windows, `.envrc` sources `scripts/windows-devenv/env.sh` which loads
 the DIY toolchain.
 
-## 5) AgentFS WinFSP control path
+## 5) AgentHarborFS WinFSP control path
 
-Windows AgentFS control-plane flows use the WinFSP control file:
+Windows AgentHarborFS control-plane flows use the WinFSP control file:
 
-- `<mount-drive>:\.agentfs\control`
+- `<mount-drive>:\.agentharborfs\control`
 
 When testing provider-core behavior on Windows, set
-`AGENTFS_CONTROL_PATH` explicitly if the current directory is not inside
-the AgentFS mount:
+`AGENTHARBORFS_CONTROL_PATH` explicitly if the current directory is not inside
+the AgentHarborFS mount:
 
 ```powershell
-$env:AGENTFS_CONTROL_PATH = "X:\.agentfs\control"
-.\env.ps1 -Command "cargo test -p ah-fs-snapshots provider_core_behavior_agentfs_windows --no-default-features --features agentfs,git -- --nocapture"
+$env:AGENTHARBORFS_CONTROL_PATH = "X:\.agentharborfs\control"
+.\env.ps1 -Command "cargo test -p ah-fs-snapshots provider_core_behavior_agentharborfs_windows --no-default-features --features agentharborfs,git -- --nocapture"
 ```
 
-If `AGENTFS_CONTROL_PATH` is unset, the test probes
-`<cwd>\.agentfs\control` and skips with a clear message when no control
+If `AGENTHARBORFS_CONTROL_PATH` is unset, the test probes
+`<cwd>\.agentharborfs\control` and skips with a clear message when no control
 file is present.
 
 ## 6) Run Rust tests

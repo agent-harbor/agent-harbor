@@ -25,13 +25,13 @@ pub const REC_INPUT: u8 = 2;
 pub const REC_MARK: u8 = 3;
 pub const REC_SNAPSHOT: u8 = 4;
 pub const REC_AGENT_EVENT: u8 = 5;
-/// AgentFS snapshot manifest payload record.
+/// AgentHarborFS snapshot manifest payload record.
 ///
-/// Carries the JSON representation of `AgentFsManifestResponse` from the
+/// Carries the JSON representation of `AgentHarborFsManifestResponse` from the
 /// REST sync protocol. This stable tag intentionally matches the section kind
-/// allocated by `specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md`.
+/// allocated by `specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md`.
 pub const REC_SNAPSHOT_MANIFEST: u8 = 0x10;
-/// AgentFS CAS blob payload record.
+/// AgentHarborFS CAS blob payload record.
 ///
 /// The record header carries algorithm/hash and payload-size metadata; the
 /// body carries either compressed or raw blob bytes depending on the
@@ -514,7 +514,7 @@ pub struct RecAgentEvent {
     pub payload: Vec<u8>,
 }
 
-/// AgentFS manifest payload embedded in an AHR file.
+/// AgentHarborFS manifest payload embedded in an AHR file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecSnapshotManifest {
     pub header: RecHeader,
@@ -546,7 +546,7 @@ impl RecSnapshotManifest {
     }
 }
 
-/// One AgentFS CAS blob embedded in an AHR file.
+/// One AgentHarborFS CAS blob embedded in an AHR file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecSnapshotBlob {
     pub header: RecHeader,

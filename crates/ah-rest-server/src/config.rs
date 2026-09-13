@@ -389,7 +389,7 @@ pub struct ServerConfig {
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
 
-    /// AH rendezvous directory URL used to resolve cross-machine AgentFS host IDs.
+    /// AH rendezvous directory URL used to resolve cross-machine AgentHarborFS host IDs.
     pub rendezvous_url: Option<String>,
 
     /// Workspace root the server treats as "the current workspace" for
@@ -1388,7 +1388,7 @@ pub struct TomlPlatformConfig {
 /// Rendezvous section of TOML config
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TomlRendezvousConfig {
-    /// Base URL for AgentFS host-id directory lookups.
+    /// Base URL for AgentHarborFS host-id directory lookups.
     pub url: Option<String>,
 }
 

@@ -94,12 +94,12 @@ async fn provision_workspace(
     //
     // Mode-to-provider mapping:
     //   git_worktree → git (Git provider handles worktrees on any filesystem)
-    //   overlay      → agentfs (AgentFS FUSE branch directory model)
+    //   overlay      → agentharborfs (AgentHarborFS FUSE branch directory model)
     //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-    //   cow-overlay  → auto (ZFS/Btrfs or AgentFS auto-detection)
+    //   cow-overlay  → auto (ZFS/Btrfs or AgentHarborFS auto-detection)
     let fs_snapshots = match working_copy_mode {
         "git_worktree" => Some("git"),
-        "overlay" => Some("agentfs"),
+        "overlay" => Some("agentharborfs"),
         _ => None, // Use auto-detection for snapshot and other modes
     };
 
@@ -287,7 +287,9 @@ impl MockServerDependencies {
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: session_store.clone(),
             background_session_store: Arc::clone(&session_store),
-            agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
+            agentharborfs_snapshots: Arc::new(
+                crate::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
+            ),
             task_controller: Some(Arc::new(MockTaskController::with_terminal_bridge(
                 mock_control_state.terminal_bridge(),
             ))),
@@ -731,7 +733,7 @@ impl SessionStore for ScenarioSessionStore {
                     parent_session_ids: vec![],
                     continues_from: None,
                     forked_from: None,
-                    agentfs_branch_id: None,
+                    agentharborfs_branch_id: None,
                     base_snapshot: None,
                     starting_point_selection: None,
                     starting_point_fallback_reason: None,
@@ -1674,7 +1676,7 @@ impl SessionStore for AcpBridgeSessionStore {
                                     .map(|c| c.working_copy_mode.as_str())
                                     .unwrap_or("in_place");
                                 let provider = match mode {
-                                    "overlay" => "agentfs",
+                                    "overlay" => "agentharborfs",
                                     "snapshot" => "zfs", // or btrfs, but we don't know here
                                     "git_worktree" => "git",
                                     _ => "none",
@@ -1922,7 +1924,9 @@ impl RealAgentDependencies {
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
             background_session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
-            agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
+            agentharborfs_snapshots: Arc::new(
+                crate::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
+            ),
             task_controller: Some(Arc::new(MockTaskController::default())),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: None,

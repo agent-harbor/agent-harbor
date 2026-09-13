@@ -143,10 +143,10 @@ fn verify_macos_model_b_decision_recorded() {
 
     let cross_machine = read_doc(
         &root,
-        "specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md",
+        "specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
     );
     assert_contains_all(
-        "specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md",
+        "specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
         &cross_machine,
         &[
             "does not add a macOS FSKit current-branch volume teardown or live-retarget path",
@@ -166,7 +166,7 @@ fn verify_macos_model_b_decision_recorded() {
         );
     }
     assert_no_live_macos_retarget_claims(
-        "specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md",
+        "specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
         &cross_machine,
     );
 
@@ -175,14 +175,14 @@ fn verify_macos_model_b_decision_recorded() {
         "specs/Public/Editor-Support/VS-Code-Extension-PRD.md",
         "specs/Public/Editor-Support/Emacs-Extension-PRD.md",
         "specs/Public/Editor-Support/Vim-Extension-PRD.md",
-        "specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md",
+        "specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
     ] {
         let text = read_doc(&root, relative);
         assert_no_live_macos_retarget_claims(relative, &text);
     }
 
     assert!(
-        !root.join("specs/Public/AgentFS/Retarget-Behavior-macOS.md").exists(),
+        !root.join("specs/Public/AgentHarborFS/Retarget-Behavior-macOS.md").exists(),
         "M36 is a decision record; Retarget-Behavior-macOS.md must not be built"
     );
     log.record("macOS Model B decision record verified");

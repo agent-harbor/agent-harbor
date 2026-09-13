@@ -1,0 +1,42 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentharborfs-winfsp-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+agentharborfs-core = { workspace = true }
+agentharborfs-proto = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+ssz = { package = "ethereum_ssz", version = "0.8" }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+# WinFsp dependencies (Windows only)
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  # `FormatMessageW` + `GetModuleHandleW`: used to decode an opaque
+  # NTSTATUS/HRESULT from a WinFsp entry point into text at startup.
+  # ntdll owns the NTSTATUS message table, so the module handle is
+  # required (FORMAT_MESSAGE_FROM_SYSTEM alone does not cover NTSTATUS).
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_LibraryLoader",
+] }
+winfsp = { version = "0.11", default-features = false, features = [
+  "stable",
+  "windows-rs",
+] }
+winfsp-sys = { workspace = true }

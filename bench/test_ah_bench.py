@@ -145,7 +145,7 @@ class InterposeStatusTests(LoggedBenchTestCase):
         )
         self.assertFalse(
             ah_bench._interpose_status_is_unmounted(
-                {"state": "running", "socket_path": "/tmp/agentfs.sock"}
+                {"state": "running", "socket_path": "/tmp/agentharborfs.sock"}
             )
         )
 
@@ -192,8 +192,8 @@ class NimBootstrapScriptTests(LoggedBenchTestCase):
         (`bin/nim.exe c -r bench_smoke.nim`, the one nim invocation that
         deliberately passes no `--nimcache`) wrote to
         `%USERPROFILE%\\nimcache` — outside the sandbox workspace, where
-        AgentFS's outside-workspace write-deny refuses it — and every
-        AgentFS bench-nim cell failed *after* all five measured phases had
+        AgentHarborFS's outside-workspace write-deny refuses it — and every
+        AgentHarborFS bench-nim cell failed *after* all five measured phases had
         already completed.
         """
         script = self._script()
@@ -213,7 +213,7 @@ class ConfigSelectionTests(LoggedBenchTestCase):
         ):
             matrix = ah_bench._build_script_matrix(
                 sandbox="both",
-                fs_arg="disable,agentfs-interpose",
+                fs_arg="disable,agentharborfs-interpose",
             )
 
         filtered = ah_bench._filter_configs(matrix, "in-place")
@@ -228,51 +228,51 @@ class ConfigSelectionTests(LoggedBenchTestCase):
         ):
             matrix = ah_bench._build_script_matrix(
                 sandbox="both",
-                fs_arg="disable,agentfs-interpose",
+                fs_arg="disable,agentharborfs-interpose",
             )
 
         filtered = ah_bench._filter_configs(
             matrix,
-            " sandbox-agentfs-interpose, vanilla-worktree ",
+            " sandbox-agentharborfs-interpose, vanilla-worktree ",
         )
 
         self.assertEqual(
             [config.name for config in filtered],
-            ["vanilla-worktree", "sandbox-agentfs-interpose"],
+            ["vanilla-worktree", "sandbox-agentharborfs-interpose"],
         )
 
 
 class CellNamePlatformGateTests(LoggedBenchTestCase):
-    """The `sandbox-agentfs-fuse*` cell labels advertise POSIX FUSE semantics;
+    """The `sandbox-agentharborfs-fuse*` cell labels advertise POSIX FUSE semantics;
     on Windows the underlying transport is WinFsp, which the matrix
-    surfaces separately as `sandbox-agentfs-winfsp*`. Guard the gate so a
+    surfaces separately as `sandbox-agentharborfs-winfsp*`. Guard the gate so a
     future refactor cannot silently re-emit these Windows-mismatched cells.
     """
 
-    def test_agentfs_fuse_gated_on_windows(self) -> None:
+    def test_agentharborfs_fuse_gated_on_windows(self) -> None:
         gates = ah_bench._CELL_NAME_PLATFORM_GATES
-        self.assertIn("agentfs-fuse", gates)
-        self.assertIn("Windows", gates["agentfs-fuse"])
-        self.assertIn("agentfs-winfsp", gates["agentfs-fuse"]["Windows"])
+        self.assertIn("agentharborfs-fuse", gates)
+        self.assertIn("Windows", gates["agentharborfs-fuse"])
+        self.assertIn("agentharborfs-winfsp", gates["agentharborfs-fuse"]["Windows"])
 
-    def test_agentfs_fuse_in_memory_gated_on_windows(self) -> None:
+    def test_agentharborfs_fuse_in_memory_gated_on_windows(self) -> None:
         gates = ah_bench._CELL_NAME_PLATFORM_GATES
-        self.assertIn("agentfs-fuse-in-memory", gates)
-        self.assertIn("Windows", gates["agentfs-fuse-in-memory"])
+        self.assertIn("agentharborfs-fuse-in-memory", gates)
+        self.assertIn("Windows", gates["agentharborfs-fuse-in-memory"])
 
-    def test_agentfs_fuse_not_gated_on_linux_or_macos(self) -> None:
+    def test_agentharborfs_fuse_not_gated_on_linux_or_macos(self) -> None:
         gates = ah_bench._CELL_NAME_PLATFORM_GATES
         for host in ("Linux", "Darwin"):
-            self.assertNotIn(host, gates.get("agentfs-fuse", {}))
-            self.assertNotIn(host, gates.get("agentfs-fuse-in-memory", {}))
+            self.assertNotIn(host, gates.get("agentharborfs-fuse", {}))
+            self.assertNotIn(host, gates.get("agentharborfs-fuse-in-memory", {}))
 
     def test_winfsp_cell_is_not_gated_anywhere(self) -> None:
-        # `sandbox-agentfs-winfsp` is the Windows-native label — never a
+        # `sandbox-agentharborfs-winfsp` is the Windows-native label — never a
         # candidate for platform gating (it's already Windows-only via
         # `_provider_availability`).
         gates = ah_bench._CELL_NAME_PLATFORM_GATES
-        self.assertNotIn("agentfs-winfsp", gates)
-        self.assertNotIn("agentfs-winfsp-in-memory", gates)
+        self.assertNotIn("agentharborfs-winfsp", gates)
+        self.assertNotIn("agentharborfs-winfsp-in-memory", gates)
 
 
 class CacheModeTests(LoggedBenchTestCase):
@@ -315,9 +315,9 @@ class CacheModeTests(LoggedBenchTestCase):
             return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
         config = ah_bench.BenchConfig(
-            name="sandbox-agentfs-interpose",
-            description="AH sandbox, fs-snapshots=agentfs-interpose",
-            fs_snapshots="agentfs-interpose",
+            name="sandbox-agentharborfs-interpose",
+            description="AH sandbox, fs-snapshots=agentharborfs-interpose",
+            fs_snapshots="agentharborfs-interpose",
         )
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -436,11 +436,11 @@ class ScriptedCellBackstoreTests(LoggedBenchTestCase):
 
     `just bench-nim` runs every cell through `run_custom_script`, which
     used to build its sandbox environment from scratch and never consult
-    `BenchConfig.agentfs_backstore`.  Consequences:
+    `BenchConfig.agentharborfs_backstore`.  Consequences:
 
-    * `sandbox-agentfs-winfsp-in-memory` ran with the AgentFS host's
+    * `sandbox-agentharborfs-winfsp-in-memory` ran with the AgentHarborFS host's
       *default* HostFs backstore — the cell measured the same thing as
-      `sandbox-agentfs-winfsp` while its name, description and report
+      `sandbox-agentharborfs-winfsp` while its name, description and report
       column all claimed "in-memory".
     * No scripted cell got the `bench-tmp/` backstore relocation that
       `run_ah_sandbox` applies, so the upper layer landed inside the
@@ -482,47 +482,47 @@ out, returning the environment it would have handed the child."""
     def test_in_memory_scripted_cell_requests_in_memory_backstore(self) -> None:
         env = self._capture_sandbox_env(
             ah_bench.BenchConfig(
-                name="sandbox-agentfs-winfsp-in-memory",
-                description="AH sandbox, fs-snapshots=agentfs-fuse, backstore=in-memory",
-                fs_snapshots="agentfs-fuse",
-                agentfs_backstore="in-memory",
+                name="sandbox-agentharborfs-winfsp-in-memory",
+                description="AH sandbox, fs-snapshots=agentharborfs-fuse, backstore=in-memory",
+                fs_snapshots="agentharborfs-fuse",
+                agentharborfs_backstore="in-memory",
             )
         )
         self.assertEqual(
-            env.get("AH_AGENTFS_BACKSTORE"),
+            env.get("AH_AGENTHARBORFS_BACKSTORE"),
             "in-memory",
-            "the in-memory cell must forward AH_AGENTFS_BACKSTORE to the AgentFS "
+            "the in-memory cell must forward AH_AGENTHARBORFS_BACKSTORE to the AgentHarborFS "
             "host, otherwise it silently measures the default HostFs backstore "
             f"and the cell name is a lie. {self.failure_hint()}",
         )
 
     def test_hostfs_scripted_cell_relocates_backstore_out_of_the_repo(self) -> None:
         config = ah_bench.BenchConfig(
-            name="sandbox-agentfs-interpose-hostfs",
-            description="AH sandbox, fs-snapshots=agentfs-interpose, backstore=hostfs",
-            fs_snapshots="agentfs-interpose",
-            agentfs_backstore="hostfs",
+            name="sandbox-agentharborfs-interpose-hostfs",
+            description="AH sandbox, fs-snapshots=agentharborfs-interpose, backstore=hostfs",
+            fs_snapshots="agentharborfs-interpose",
+            agentharborfs_backstore="hostfs",
         )
         env = self._capture_sandbox_env(config)
-        self.assertEqual(env.get("AH_AGENTFS_BACKSTORE"), "hostfs")
-        root = env.get("AH_AGENTFS_BACKSTORE_ROOT")
+        self.assertEqual(env.get("AH_AGENTHARBORFS_BACKSTORE"), "hostfs")
+        root = env.get("AH_AGENTHARBORFS_BACKSTORE_ROOT")
         self.assertIsNotNone(
             root,
             f"hostfs cells must pin a per-cell backstore root. {self.failure_hint()}",
         )
-        expected = REPO_ROOT / "bench-tmp" / "agentfs-backstore" / config.name
+        expected = REPO_ROOT / "bench-tmp" / "agentharborfs-backstore" / config.name
         self.assertEqual(Path(root), expected)
 
     def test_cell_without_backstore_override_leaves_env_untouched(self) -> None:
         env = self._capture_sandbox_env(
             ah_bench.BenchConfig(
-                name="sandbox-agentfs-winfsp",
-                description="AH sandbox, fs-snapshots=agentfs-fuse",
-                fs_snapshots="agentfs-fuse",
+                name="sandbox-agentharborfs-winfsp",
+                description="AH sandbox, fs-snapshots=agentharborfs-fuse",
+                fs_snapshots="agentharborfs-fuse",
             )
         )
-        self.assertNotIn("AH_AGENTFS_BACKSTORE", env)
-        self.assertNotIn("AH_AGENTFS_BACKSTORE_ROOT", env)
+        self.assertNotIn("AH_AGENTHARBORFS_BACKSTORE", env)
+        self.assertNotIn("AH_AGENTHARBORFS_BACKSTORE_ROOT", env)
 
 
 class BuiltinRecipeProviderTests(LoggedBenchTestCase):
@@ -537,14 +537,14 @@ class BuiltinRecipeProviderTests(LoggedBenchTestCase):
                 "disable",
                 "zfs",
                 "btrfs",
-                "agentfs-fuse",
-                "agentfs-fuse-in-memory",
-                "agentfs-fskit",
-                "agentfs-interpose",
+                "agentharborfs-fuse",
+                "agentharborfs-fuse-in-memory",
+                "agentharborfs-fskit",
+                "agentharborfs-interpose",
             ],
             self.failure_hint(),
         )
-        self.assertNotIn("agentfs-winfsp", providers, self.failure_hint())
+        self.assertNotIn("agentharborfs-winfsp", providers, self.failure_hint())
 
     def test_bench_nim_uses_windows_native_winfsp_labels(self) -> None:
         with patch.object(ah_bench, "IS_WINDOWS", True):
@@ -557,14 +557,14 @@ class BuiltinRecipeProviderTests(LoggedBenchTestCase):
                 "disable",
                 "zfs",
                 "btrfs",
-                "agentfs-winfsp",
-                "agentfs-winfsp-in-memory",
-                "agentfs-fskit",
-                "agentfs-interpose",
+                "agentharborfs-winfsp",
+                "agentharborfs-winfsp-in-memory",
+                "agentharborfs-fskit",
+                "agentharborfs-interpose",
             ],
             self.failure_hint(),
         )
-        self.assertNotIn("agentfs-fuse", providers, self.failure_hint())
+        self.assertNotIn("agentharborfs-fuse", providers, self.failure_hint())
 
     def test_builtin_recipes_use_platform_native_provider_axes(self) -> None:
         justfile = (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
@@ -580,7 +580,7 @@ class BuiltinRecipeProviderTests(LoggedBenchTestCase):
         self.assertIn(
             "--fs {{ BENCH_FS_PROVIDERS }}", llvm_recipe, self.failure_hint(),
         )
-        self.assertNotIn("--fs disable,agentfs", llvm_recipe, self.failure_hint())
+        self.assertNotIn("--fs disable,agentharborfs", llvm_recipe, self.failure_hint())
 
 
 class ProviderRuntimeAvailabilityTests(LoggedBenchTestCase):
@@ -736,7 +736,7 @@ class ProviderRuntimeAvailabilityTests(LoggedBenchTestCase):
             patch.object(ah_bench, "find_binary", return_value=None),
         ):
             available, reason = ah_bench._provider_availability(
-                "agentfs-interpose", test_fs_roots={},
+                "agentharborfs-interpose", test_fs_roots={},
             )
 
         self.log(f"available={available}\nreason={reason}")
@@ -756,26 +756,26 @@ class ProviderRuntimeAvailabilityTests(LoggedBenchTestCase):
             patch.object(ah_bench.subprocess, "run", return_value=completed),
         ):
             available, reason = ah_bench._provider_availability(
-                "agentfs-interpose", test_fs_roots={},
+                "agentharborfs-interpose", test_fs_roots={},
             )
 
         self.log(f"available={available}\nreason={reason}")
         self.assertTrue(available, self.failure_hint())
         self.assertIn("responded", reason)
 
-    def test_agentfs_auto_requires_explicit_transport(self) -> None:
+    def test_agentharborfs_auto_requires_explicit_transport(self) -> None:
         with (
             patch.object(ah_bench, "IS_LINUX", True),
             patch.object(ah_bench, "IS_MACOS", False),
             patch.object(ah_bench, "IS_WINDOWS", False),
         ):
             available, reason = ah_bench._provider_availability(
-                "agentfs", test_fs_roots={},
+                "agentharborfs", test_fs_roots={},
             )
 
         self.log(f"available={available}\nreason={reason}")
         self.assertFalse(available, self.failure_hint())
-        self.assertIn("explicit AgentFS transport", reason)
+        self.assertIn("explicit AgentHarborFS transport", reason)
 
     def test_system_wide_rejects_posix_fuse_repo_outside_mount(self) -> None:
         with (
@@ -784,7 +784,7 @@ class ProviderRuntimeAvailabilityTests(LoggedBenchTestCase):
             patch.object(ah_bench, "IS_WINDOWS", False),
         ):
             available, reason = ah_bench._provider_availability(
-                "agentfs-fuse",
+                "agentharborfs-fuse",
                 test_fs_roots={},
                 system_wide=True,
             )
@@ -891,7 +891,7 @@ class RequestedScriptCellTests(LoggedBenchTestCase):
         ):
             failures = ah_bench._requested_unavailable_script_cells(
                 sandbox="yes",
-                fs_arg="agentfs-fskit",
+                fs_arg="agentharborfs-fskit",
                 selected_names=None,
                 test_fs_roots={},
                 system_wide=False,
@@ -1189,7 +1189,7 @@ ah_bench._release_benchmark_lock(lock)
             workspace_tmp = Path(tmp)
             parent = workspace_tmp / "bench-runtime"
             parent.mkdir()
-            shared_hostfs = workspace_tmp / "agentfs-hostfs"
+            shared_hostfs = workspace_tmp / "agentharborfs-hostfs"
             shared_hostfs.mkdir()
             (shared_hostfs / "active-content").write_text("must survive\n")
             live = parent / "ah-bench-existing-live-run"
@@ -1249,21 +1249,21 @@ class FailedRunArtifactTests(LoggedBenchTestCase):
             ):
                 none_paths = ah_bench.save_failed_run_logs(
                     "nim.bootstrap",
-                    "sandbox-agentfs-fuse",
+                    "sandbox-agentharborfs-fuse",
                     "none stdout",
                     "none stderr",
                     snapshot_mode="none",
                 )
                 taken_paths = ah_bench.save_failed_run_logs(
                     "nim.bootstrap",
-                    "sandbox-agentfs-fuse",
+                    "sandbox-agentharborfs-fuse",
                     "taken stdout",
                     "taken stderr",
                     snapshot_mode="taken",
                 )
                 repeated_none_paths = ah_bench.save_failed_run_logs(
                     "nim.bootstrap",
-                    "sandbox-agentfs-fuse",
+                    "sandbox-agentharborfs-fuse",
                     "second none stdout",
                     "second none stderr",
                     snapshot_mode="none",
@@ -1286,9 +1286,9 @@ class FailedRunArtifactTests(LoggedBenchTestCase):
             args=[], returncode=17, stdout=b"script stdout", stderr=b"script stderr",
         )
         config = ah_bench.BenchConfig(
-            name="sandbox-agentfs-fuse",
+            name="sandbox-agentharborfs-fuse",
             description="test",
-            fs_snapshots="agentfs-fuse",
+            fs_snapshots="agentharborfs-fuse",
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

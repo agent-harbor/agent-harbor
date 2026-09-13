@@ -167,12 +167,12 @@ impl MockSnapshotProvider {
 
 impl FsSnapshotProvider for MockSnapshotProvider {
     fn kind(&self) -> SnapshotProviderKind {
-        SnapshotProviderKind::AgentFs
+        SnapshotProviderKind::AgentHarborFs
     }
 
     fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
         ProviderCapabilities {
-            kind: SnapshotProviderKind::AgentFs,
+            kind: SnapshotProviderKind::AgentHarborFs,
             score: 100,
             supports_cow_overlay: true,
             notes: vec!["Mock provider for testing".to_string()],
@@ -198,7 +198,7 @@ impl FsSnapshotProvider for MockSnapshotProvider {
         Ok(PreparedWorkspace {
             exec_path: self.workspace_path.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token,
         })
     }
@@ -233,7 +233,7 @@ impl FsSnapshotProvider for MockSnapshotProvider {
         Ok(SnapshotRef {
             id: snapshot_id,
             label: label.map(String::from),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: HashMap::new(),
         })
     }
@@ -267,7 +267,7 @@ impl FsSnapshotProvider for MockSnapshotProvider {
         Ok(PreparedWorkspace {
             exec_path: self.workspace_path.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token,
         })
     }
@@ -284,7 +284,7 @@ impl FsSnapshotProvider for MockSnapshotProvider {
                 snapshot: SnapshotRef {
                     id: id.clone(),
                     label: None,
-                    provider: SnapshotProviderKind::AgentFs,
+                    provider: SnapshotProviderKind::AgentHarborFs,
                     meta: HashMap::new(),
                 },
                 created_at: 0,
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn test_mock_provider_creation() {
         let provider = MockSnapshotProvider::new(PathBuf::from("/test/workspace"));
-        assert_eq!(provider.kind(), SnapshotProviderKind::AgentFs);
+        assert_eq!(provider.kind(), SnapshotProviderKind::AgentHarborFs);
         assert!(provider.get_branch_calls().is_empty());
         assert!(provider.get_snapshot_calls().is_empty());
         assert!(provider.get_cleanup_calls().is_empty());
@@ -666,7 +666,7 @@ mod tests {
         let snap = SnapshotRef {
             id: "test-snap-123".to_string(),
             label: Some("Test snapshot".to_string()),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: HashMap::new(),
         };
 

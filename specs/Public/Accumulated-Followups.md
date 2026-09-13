@@ -52,18 +52,18 @@ and the milestone or design doc the work slots into.
 - **Slots into**: `specs/Public/AHR-Event-Fusion.md` next milestone;
   `Devcontainer-Design.status.md` M6 (currently "partial").
 
-### 1.2 Snapshot trigger `FileWritten → AgentFS snapshot` — SHIPPED (SC31)
+### 1.2 Snapshot trigger `FileWritten → AgentHarborFS snapshot` — SHIPPED (SC31)
 
 - **Status**: shipped 2026-06-16 via SC31. The in-VM
   `InVmLocalServices::execute_agent` now constructs an
-  `AgentFsSnapshotTrigger` per session and threads it into the
+  `AgentHarborFsSnapshotTrigger` per session and threads it into the
   cmdtrace server's handler so each `Request::FileWrite` shim event
   calls `provider.snapshot_now(...)` before the sidecar AHR append.
   See [`docs/Component-Architecture.md` §9](../../docs/Component-Architecture.md)
   and [`specs/Public/SC8-In-VM-Recording.md` §"Failure modes & gaps"](SC8-In-VM-Recording.md).
 - **Origin**: SC21 commit `74b3ee7b5`. `EventFusionBuffer` carries
   `SnapshotTriggerSource::Shim`; the SC31 commits wire the shim's
-  `FileWritten` events into the per-session AgentFS provider via the
+  `FileWritten` events into the per-session AgentHarborFS provider via the
   new `SnapshotTrigger` trait in
   `crates/ah-cli/src/server/in_vm_local_services.rs`.
 - **Unit test**: `sc31_cmdtrace_file_write_invokes_snapshot_trigger`
@@ -230,7 +230,7 @@ below. Each landed as its own verified commit (unit/integration tests +
 | Item | Status   | Notes                                                                                                        |
 | ---- | -------- | ------------------------------------------------------------------------------------------------------------ |
 | 1.1  | **DONE** | `ah-recorder::session_moments::serve_session_moments` — UDS `POST /v1/session-moments` → fusion.             |
-| 1.2  | open     | Shim `FileWritten → AgentFS snapshot` fusion wiring — not started.                                           |
+| 1.2  | open     | Shim `FileWritten → AgentHarborFS snapshot` fusion wiring — not started.                                     |
 | 1.3  | **DONE** | `probe_mitm_ca` → typed `MitmActivationDecision`; hashes trust bundle vs fingerprint, fail-closed.           |
 | 2.1  | **DONE** | `BaseFlavor` enum + `[base].flavor` validation + family-compat in `ah-vm-recipe`.                            |
 | 2.2  | **DONE** | KubeVirt `VirtualMachine`+VMI split mode (`KubeVirtCreateMode`); graceful `stop_vm`.                         |

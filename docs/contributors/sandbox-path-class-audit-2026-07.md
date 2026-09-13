@@ -13,9 +13,9 @@ policy, decide whether it consults `classify_path`, cross-reference the
   `classify_path` reads it via `branch_path_policy`.
 - Every `classify_path` call in `vfs.rs` is gated by
   `if self.config.interpose.enabled`. In WinFsp mode
-  (`--fs-snapshots agentfs`, the mode the failing tests use)
+  (`--fs-snapshots agentharborfs`, the mode the failing tests use)
   interpose is off, so classification is never invoked.
-- No WinFsp entry point in `crates/agentfs-winfsp-host/src/main.rs`
+- No WinFsp entry point in `crates/agentharborfs-winfsp-host/src/main.rs`
   calls `classify_path`. The branch policy is stored but not consulted
   on that code path.
 - `--overlay` aliases to `workspace_roots`
@@ -41,7 +41,7 @@ policy, decide whether it consults `classify_path`, cross-reference the
 
 ## 3. Enforcement-point inventory
 
-### 3a. `crates/agentfs-core/src/vfs.rs`
+### 3a. `crates/agentharborfs-core/src/vfs.rs`
 
 `classify_path` call sites (all `interpose.enabled`-gated unless noted).
 For each, "Blacklisted → AccessDenied" and Workspace falls through to
@@ -71,7 +71,7 @@ normal VFS handling. Only the differing arms are called out.
 Handle-based `read` / `write` are out of scope: the handle already
 carries the node identity from `open`, so gating must happen at open.
 
-### 3b. `crates/agentfs-winfsp-host/src/main.rs`
+### 3b. `crates/agentharborfs-winfsp-host/src/main.rs`
 
 Every WinFsp entry point resolves the virtual path via
 `resolve_winfsp_path` (`main.rs:157`) then dispatches on
@@ -99,7 +99,7 @@ at `create` (`1103`) and cross-branch/cross-workspace at `rename`
 (`1474`). These do not exercise §5.2 classes — they cover
 `resolve_winfsp_path` variants that have no per-entry policy meaning.
 
-### 3c. Interpose shim (`crates/agentfs-interpose-shim/src/windows/`)
+### 3c. Interpose shim (`crates/agentharborfs-interpose-shim/src/windows/`)
 
 Every Win32 and NT hook uses the same filter:
 `should_skip_path` → `workspace_absolute` (`mod.rs:501`). If the path
@@ -136,7 +136,7 @@ path. This aligns with M3/M4 focusing on the create/open sites.
 ## 4. Trace: `drive_wide_default_deny_blocks_writes_outside_workspace`
 
 Test (`crates/ah-cli/tests/sandbox_path_classes.rs:491-516`) runs
-`ah agent sandbox --fs-snapshots agentfs -- bash -c "touch $ESCAPE/escaped.txt"`.
+`ah agent sandbox --fs-snapshots agentharborfs -- bash -c "touch $ESCAPE/escaped.txt"`.
 `$ESCAPE` is a `tempfile::tempdir()` outside the workspace.
 
 Flow with the current tree:
@@ -144,11 +144,11 @@ Flow with the current tree:
 1. `ah-cli` builds `PathPolicyConfig` via
    `PathPolicyBuilder::new().workspace(workspace)` — no explicit
    flags (`sandbox.rs:689-701`).
-2. WinFsp mode: the provider mounts AgentFS at a virtual drive
+2. WinFsp mode: the provider mounts AgentHarborFS at a virtual drive
    letter backed by the workspace branch.
 3. bash calls `NtCreateFile` on `C:\Users\…\escaped.txt`.
 4. The target is on a different drive from the WinFsp mount. No
-   AgentFS component is in the IO path; the syscall reaches real
+   AgentHarborFS component is in the IO path; the syscall reaches real
    NTFS unchanged.
 5. `WRITE_OK:` is emitted; the test asserts `WRITE_DENIED:` and fails.
 
@@ -172,22 +172,22 @@ interception surface.
 
 ### M2 — `--overlay` → `PathCategory::OverlayBackedCache`
 
-- `crates/agentfs-core/src/config.rs:394-410` — add
+- `crates/agentharborfs-core/src/config.rs:394-410` — add
   `overlay_paths: Vec<PathBuf>` field to `PathPolicyConfig`.
-- `crates/agentfs-core/src/vfs.rs:362-373` — add
+- `crates/agentharborfs-core/src/vfs.rs:362-373` — add
   `PathCategory::OverlayBackedCache` variant.
-- `crates/agentfs-core/src/vfs.rs:2069-2156` — extend `classify_path`
+- `crates/agentharborfs-core/src/vfs.rs:2069-2156` — extend `classify_path`
   with an `OverlayBackedCache` arm between blacklist and
   workspace_roots (priority: below blacklist, below workspace, above
   writable_carveouts). Update the doc comment (2054-2068).
-- `crates/agentfs-core/src/vfs.rs:8186,8264,8528,8900,8897,9807,10325,10548`
+- `crates/agentharborfs-core/src/vfs.rs:8186,8264,8528,8900,8897,9807,10325,10548`
   — every existing `PathCategory` match needs an `OverlayBackedCache`
   arm. Rust's exhaustiveness check will surface each site; do NOT add
   `_ => …` fallbacks per the milestones-file rule.
 - `crates/ah-sandbox/src/path_policy_builder.rs:120-151` — stop
   merging `overlays` into `workspace_roots`; forward them to the new
   `overlay_paths` field. Update the doc-table (lines 14-24).
-- `crates/agentfs-winfsp-host/src/main.rs:546-560` — the branch_create
+- `crates/agentharborfs-winfsp-host/src/main.rs:546-560` — the branch_create
   RPC already deserializes `PathPolicyConfig` from JSON; no change
   needed, but verify by round-trip.
 - `crates/ah-cli/tests/sandbox_path_classes.rs:339-376` — no test
@@ -196,44 +196,44 @@ interception surface.
 
 ### M3 — Blacklist read-time enforcement in every WinFsp read path
 
-- `crates/agentfs-winfsp-host/src/main.rs:838` (`get_security_by_name`)
+- `crates/agentharborfs-winfsp-host/src/main.rs:838` (`get_security_by_name`)
   — classify the resolved path; on `Blacklisted` return
   `FspError::NTSTATUS(STATUS_ACCESS_DENIED)`.
-- `crates/agentfs-winfsp-host/src/main.rs:899` (`open`) — classify
+- `crates/agentharborfs-winfsp-host/src/main.rs:899` (`open`) — classify
   before `open_in_branch` / `opendir_in_branch`.
-- `crates/agentfs-winfsp-host/src/main.rs:1176` (`get_file_info`) —
+- `crates/agentharborfs-winfsp-host/src/main.rs:1176` (`get_file_info`) —
   classify before `getattr[_in_branch]`.
-- `crates/agentfs-winfsp-host/src/main.rs:1260` (`read_directory`) —
+- `crates/agentharborfs-winfsp-host/src/main.rs:1260` (`read_directory`) —
   classify the directory's own path (enumeration of a blacklisted
   directory must fail) and, for enumeration results, filter out
   blacklisted children.
-- `crates/agentfs-winfsp-host/src/main.rs:1478`
+- `crates/agentharborfs-winfsp-host/src/main.rs:1478`
   (`get_dir_info_by_name`) — classify the resolved path.
-- `crates/agentfs-core/src/vfs.rs:5846` (`open_in_branch`) — mirror
+- `crates/agentharborfs-core/src/vfs.rs:5846` (`open_in_branch`) — mirror
   the interpose-mode blacklist check unconditionally (drop the
   `interpose.enabled` guard for the blacklist arm, keep it for the
   carveout/ROPassthrough arms since those change semantics).
-- `crates/agentfs-core/src/vfs.rs:12682` (`opendir_in_branch`) — same.
-- `crates/agentfs-core/src/vfs.rs:2984` (`getattr_in_branch`) — same.
+- `crates/agentharborfs-core/src/vfs.rs:12682` (`opendir_in_branch`) — same.
+- `crates/agentharborfs-core/src/vfs.rs:2984` (`getattr_in_branch`) — same.
 
 ### M4 — Outside-workspace write-deny in every WinFsp write path
 
-- `crates/agentfs-winfsp-host/src/main.rs:1028` (`create`) — classify;
+- `crates/agentharborfs-winfsp-host/src/main.rs:1028` (`create`) — classify;
   on `ReadOnlyPassthrough`/`Blacklisted` return `STATUS_ACCESS_DENIED`
   before `create_in_branch`.
-- `crates/agentfs-winfsp-host/src/main.rs:1241` (`write`) — either
+- `crates/agentharborfs-winfsp-host/src/main.rs:1241` (`write`) — either
   gate at open (preferred) via `open_in_branch`, or refetch classify
   from `context.path` here.
-- `crates/agentfs-winfsp-host/src/main.rs:1305,1319,1349,1447`
+- `crates/agentharborfs-winfsp-host/src/main.rs:1305,1319,1349,1447`
   (`set_delete`, `set_file_size`, `set_basic_info`, `rename`) —
   classify and reject on ROPassthrough.
-- `crates/agentfs-core/src/vfs.rs:5670` (`create_in_branch`) — hoist
+- `crates/agentharborfs-core/src/vfs.rs:5670` (`create_in_branch`) — hoist
   the classify arm from the interpose `fd_open` (7000-7118) so
   WinFsp gets identical semantics.
-- `crates/agentfs-core/src/vfs.rs:12246` (`rename_in_branch`) — classify
+- `crates/agentharborfs-core/src/vfs.rs:12246` (`rename_in_branch`) — classify
   both `old` and `new`; reject if either is Blacklisted or ROPassthrough.
-- `crates/agentfs-core/src/vfs.rs:12382` (`set_times_in_branch`) — classify.
-- `crates/agentfs-core/src/vfs.rs:8445` (`mkdir_in_branch`), `12155`
+- `crates/agentharborfs-core/src/vfs.rs:12382` (`set_times_in_branch`) — classify.
+- `crates/agentharborfs-core/src/vfs.rs:8445` (`mkdir_in_branch`), `12155`
   (`rmdir_in_branch`), `12190` (`unlink_in_branch`) — classify.
 
 ### M5 — Drive-wide default-deny
@@ -251,7 +251,7 @@ lands in a new module or in the shim:
   not only workspace paths. Requires extending `workspace_absolute`
   (`mod.rs:501`) or bypassing it entirely.
 - Path normalization for either option:
-  `crates/agentfs-interpose-shim/src/windows/mod.rs:520-560` already
+  `crates/agentharborfs-interpose-shim/src/windows/mod.rs:520-560` already
   handles drive-relative / UNC / `\\?\` / device paths — reuse.
 - Test target: `sandbox_path_classes.rs:491-516`.
 

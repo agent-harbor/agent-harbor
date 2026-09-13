@@ -41,10 +41,10 @@ fn e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions() {
             live_old_root.join("share/agent-harbor/ah-lib"),
         ),
         (
-            "m6-agentfs-mount",
+            "m6-agentharborfs-mount",
             LiveReferenceKind::Mount,
             Some(std::process::id()),
-            live_old_root.join("libexec/agentfs-fuse-host"),
+            live_old_root.join("libexec/agentharborfs-fuse-host"),
         ),
         (
             "m6-mapped-shim",
@@ -107,7 +107,7 @@ fn e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions() {
     assert_live_blockers_exactly(
         store.cleanup_version(&live_old),
         &[
-            ("m6-agentfs-mount", LiveReferenceKind::Mount),
+            ("m6-agentharborfs-mount", LiveReferenceKind::Mount),
             ("m6-daemon-generation", LiveReferenceKind::Daemon),
             ("m6-mapped-shim", LiveReferenceKind::MappedShim),
             ("m6-runner-session", LiveReferenceKind::Runner),
@@ -159,7 +159,7 @@ fn stage_payload(
     for relative in [
         "bin/ah",
         "share/agent-harbor/ah-lib/version",
-        "libexec/agentfs-fuse-host",
+        "libexec/agentharborfs-fuse-host",
         "lib/agent-harbor/interpose-shim.so",
         "share/agent-harbor/voice/piper-model.onnx",
     ] {

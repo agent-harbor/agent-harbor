@@ -8,7 +8,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 ## Summary
 
 To run a task, Agent Harbor (AH) allocates **resources** on some substrate:
-a filesystem branch (ZFS snapshot + clone, or an AgentFS/FSKit branch and its
+a filesystem branch (ZFS snapshot + clone, or an AgentHarborFS/FSKit branch and its
 backing block device and mount), a sandbox or devcontainer, a cloud VM, a
 running agent process, and the auxiliary handles those need (disk-image
 attachments, mount registrations, sockets, PTYs). Every one of these must
@@ -33,12 +33,12 @@ specified separately:
   cloud/HA instantiation (instance leases, team-sharded reconciler, PITR
   restore runbook). That spec is the authoritative home for the cloud tables
   and the highly-available reconciler; this spec is the abstraction it realizes.
-- [AgentFS/FsKit-Resource-Management.md](AgentFS/FsKit-Resource-Management.md)
+- [AgentHarborFS/FsKit-Resource-Management.md](AgentHarborFS/FsKit-Resource-Management.md)
   — the concrete macOS FSKit resources (disk-image attachments, livefsd mount
   registrations, `fskitd` descriptor pins) and their failure/recovery model.
 - [FS-Snapshots/FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md)
-  and [AgentFS/AgentFS-Snapshots-and-Branching.md](AgentFS/AgentFS-Snapshots-and-Branching.md)
-  — ZFS/Btrfs/AgentFS snapshot and clone resources.
+  and [AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md](AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md)
+  — ZFS/Btrfs/AgentHarborFS snapshot and clone resources.
 
 ## Assumptions
 
@@ -98,7 +98,7 @@ specified separately:
   destroyed: a clone dataset, a snapshot, a backing image, a mount + its
   registration, a disk attachment, a VM/instance, a devcontainer, a pool entry.
 - **Resource provider** — the adapter that knows how to create/list/destroy one
-  class of resource on one substrate (ZFS, AgentFS-FSKit, AgentFS-FUSE, a cloud
+  class of resource on one substrate (ZFS, AgentHarborFS-FSKit, AgentHarborFS-FUSE, a cloud
   VM adapter, a devcontainer runtime). Providers implement the contract in §5.
 
 Ownership is a tree: `branch → {session, …} → {resource, …}`. Deleting a branch
@@ -139,7 +139,7 @@ _undiscoverable_ resource.
 
   The mechanism is provider-specific — a cloud tag, a k8s label, a ZFS dataset
   naming convention (`…-ah_branch_<id>`, `ah_snapshot_<id>`), an FSKit backing
-  path under the AH cache dir + `agentfs-fskit-<id>` tempdir prefix, an xattr,
+  path under the AH cache dir + `agentharborfs-fskit-<id>` tempdir prefix, an xattr,
   or an on-disk marker byte range. R3 is what makes the system robust to a
   **corrupted or restored database**: ownership is reconstructable from the
   substrate alone.
@@ -224,9 +224,9 @@ Providers today: **Cloud VM adapters** (per
 [VM-Orchestration/VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md)),
 **ZFS/Btrfs snapshots** (per
 [FS-Snapshots/FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md)),
-**AgentFS-FSKit** (per
-[AgentFS/FsKit-Resource-Management.md](AgentFS/FsKit-Resource-Management.md)),
-**AgentFS-FUSE**, and **devcontainers**.
+**AgentHarborFS-FSKit** (per
+[AgentHarborFS/FsKit-Resource-Management.md](AgentHarborFS/FsKit-Resource-Management.md)),
+**AgentHarborFS-FUSE**, and **devcontainers**.
 
 ## 6. Branch lifetime and user-facing management
 
@@ -270,7 +270,7 @@ Providers today: **Cloud VM adapters** (per
 - **Cloud resources** (VMs, instances, cloud disks) are owned by the AH server's
   team-sharded reconciler and the `instance_leases` table — see
   [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md).
-- **Local resources** (ZFS/Btrfs/AgentFS branches, FSKit mounts + attachments)
+- **Local resources** (ZFS/Btrfs/AgentHarborFS branches, FSKit mounts + attachments)
   are owned by the **local privileged daemon** (`ah-fs-snapshots-daemon`), which
   runs the same startup + periodic reconcile against local inventory
   (`zfs list`, `hdiutil info`, the mount table, the livefsd registry) and hosts
@@ -402,14 +402,14 @@ ledger + substrate inventory alone, which R1–R3 guarantee is sufficient.
 - [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) — the
   authoritative cloud/HA instantiation (instance leases, team-sharded
   reconciler, tag idempotency, PITR runbook). This spec generalises its I1–I3.
-- [AgentFS/FsKit-Resource-Management.md](AgentFS/FsKit-Resource-Management.md) —
+- [AgentHarborFS/FsKit-Resource-Management.md](AgentHarborFS/FsKit-Resource-Management.md) —
   the concrete macOS FSKit provider (disk-image attachments, livefsd mount
   registrations, `fskitd` reset).
-- [AgentFS/AgentFS-Backing-Storage-Lifecycle.md](AgentFS/AgentFS-Backing-Storage-Lifecycle.md)
-  — AgentFS backing storage, resource pooling, and mount lifecycle.
+- [AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md](AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md)
+  — AgentHarborFS backing storage, resource pooling, and mount lifecycle.
 - [FS-Snapshots/FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md)
   — ZFS/Btrfs snapshot + clone resources and `ah gc`.
-- [AgentFS/AgentFS-Snapshots-and-Branching.md](AgentFS/AgentFS-Snapshots-and-Branching.md)
+- [AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md](AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md)
   — branch/snapshot semantics.
 - [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md) — the tagged `list` +
   idempotency-token adapter contract cloud providers implement.

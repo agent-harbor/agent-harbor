@@ -4,10 +4,10 @@
 //! User-facing `ah agent branch` command family.
 //!
 //! Provides interactive porcelain for creating, entering, listing, and deleting
-//! AgentFS branches. This is a higher-level interface on top of the low-level
+//! AgentHarborFS branches. This is a higher-level interface on top of the low-level
 //! `ah agent fs branch` plumbing commands.
 
-use super::agentfs_helpers::{self, BranchInfo};
+use super::agentharborfs_helpers::{self, BranchInfo};
 use super::fuzzy_select::{FuzzySelectItem, fuzzy_select};
 use crate::tui::FsSnapshotsType;
 use ah_local_db::resource_intents::ResourceProvider as LedgerProvider;
@@ -16,9 +16,9 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-/// Interactive AgentFS branch management.
+/// Interactive AgentHarborFS branch management.
 ///
-/// Create, enter, list, and delete AgentFS filesystem branches.
+/// Create, enter, list, and delete AgentHarborFS filesystem branches.
 /// When invoked without a subcommand, opens an interactive fuzzy selector
 /// to choose and enter an existing branch.
 ///
@@ -31,7 +31,7 @@ pub struct BranchArgs {
     #[command(subcommand)]
     pub command: Option<BranchSubcommands>,
 
-    /// AgentFS mount point (default: $XDG_RUNTIME_DIR/agentfs)
+    /// AgentHarborFS mount point (default: $XDG_RUNTIME_DIR/agentharborfs)
     #[arg(long, global = true)]
     pub mount: Option<PathBuf>,
 }
@@ -157,7 +157,7 @@ fn branches_to_items(branches: &[BranchInfo]) -> Vec<FuzzySelectItem> {
 
 /// Interactively select a branch using fuzzy matching.
 async fn select_branch(mount: Option<PathBuf>) -> Result<Option<BranchInfo>> {
-    let branches = agentfs_helpers::fetch_branch_list(mount).await?;
+    let branches = agentharborfs_helpers::fetch_branch_list(mount).await?;
     if branches.is_empty() {
         tracing::info!(target: "ah-cli", "No branches found");
         return Ok(None);
@@ -183,7 +183,7 @@ async fn resolve_branch(
     match branch_arg {
         Some(ref arg) => {
             // User provided a branch ID or name — look it up
-            let branches = agentfs_helpers::fetch_branch_list(mount).await?;
+            let branches = agentharborfs_helpers::fetch_branch_list(mount).await?;
             let found =
                 branches.into_iter().find(|b| b.id == *arg || b.name.as_deref() == Some(arg));
             if found.is_none() {
@@ -197,20 +197,20 @@ async fn resolve_branch(
 
 // --- Resource-intent ledger wiring (Task-Resource-Management M13, §R1–R3) ---
 
-/// The resource-ledger provider that owns *logical* AgentFS branches
+/// The resource-ledger provider that owns *logical* AgentHarborFS branches
 /// (Task-Resource-Management M16).
 ///
-/// Crucially this is the dedicated `AgentfsBranch` bucket, **not** the
+/// Crucially this is the dedicated `AgentHarborFsBranch` bucket, **not** the
 /// FSKit/FUSE substrate bucket. A logical branch (`<mount>/branches/<id>`) is
 /// created over the control transport and is NOT visible to the path-based
 /// FSKit/FUSE inventories; recording its obligation under those buckets left it
 /// permanently unmatched → reaped past salvage → `confirm_absent` trivially true
 /// → falsely discharged while the branch still lived (the exact M13 bug). The
-/// `AgentfsBranch` bucket is instead matched by the control-transport
-/// `AgentFsBranchProvider`, so the obligation is renewed every scan and only
+/// `AgentHarborFsBranch` bucket is instead matched by the control-transport
+/// `AgentHarborFsBranchProvider`, so the obligation is renewed every scan and only
 /// discharged once the branch is actually gone.
 pub(crate) fn branch_ledger_provider() -> LedgerProvider {
-    LedgerProvider::AgentfsBranch
+    LedgerProvider::AgentHarborFsBranch
 }
 
 /// Mint a fresh ownership-root id for a new branch. The id is embeddable in a
@@ -220,13 +220,13 @@ pub(crate) fn new_branch_owner_id() -> String {
 }
 
 /// The branch-name marker that carries the owning-branch id (R3.1 owner stamp).
-/// The AgentFS proto `BranchInfo` has no dedicated owner/label field, so — until
+/// The AgentHarborFS proto `BranchInfo` has no dedicated owner/label field, so — until
 /// one is added — the owning-branch id is stamped into (and parsed back out of)
 /// the branch *name*: `ah-owner=<owner_id>[;<user-name>]`.
 const BRANCH_OWNER_MARKER: &str = "ah-owner=";
 
 /// Stamp the owning-branch id into the branch name so the control-transport
-/// [`AgentFsBranchProvider`] inventory can recover ownership (R3.1). Preserves
+/// [`AgentHarborFsBranchProvider`] inventory can recover ownership (R3.1). Preserves
 /// any user-supplied name after a `;` separator.
 pub(crate) fn stamp_owner_in_name(owner_id: &str, user_name: Option<&str>) -> String {
     match user_name {
@@ -276,7 +276,7 @@ pub(crate) async fn open_branch_intent_db() -> Result<Database> {
 /// owning-branch id + provider + planned name) **before** `allocate` runs, so a
 /// crash between intent-write and allocation leaves a reap-eligible intent,
 /// never a silent orphan. `allocate` performs the real substrate allocation and
-/// returns the concrete resource identity (the AgentFS branch id), which is
+/// returns the concrete resource identity (the AgentHarborFS branch id), which is
 /// written back to the intent (R2). Idempotent by token via
 /// [`ResourceIntentStore::provision`].
 pub(crate) async fn provision_branch_intent<F, Fut>(
@@ -297,14 +297,14 @@ where
         resource_kind: "mount".to_string(),
         // The planned name carries the owning-branch id (R3.1) so the
         // reconciler can associate a discovered resource with this intent.
-        planned_name: format!("agentfs-branch-{owner_id}"),
-        idempotency_token: format!("agentfs-branch:{owner_id}"),
+        planned_name: format!("agentharborfs-branch-{owner_id}"),
+        idempotency_token: format!("agentharborfs-branch:{owner_id}"),
     };
     let intent = store
         .provision(&plan, move |intent| async move {
             // Preserve the full anyhow source chain (`{:#}`), not just the top
             // context (`to_string()`). Otherwise a provider failure like
-            // "…: this AgentFS session owns process-local resources and cannot
+            // "…: this AgentHarborFS session owns process-local resources and cannot
             // be handed off" is flattened to the bare top context and surfaces
             // as an opaque "Generic database error: Failed to transfer …",
             // masking the real cause.
@@ -346,7 +346,7 @@ where
     Ok(gone)
 }
 
-/// Find the active intent whose recorded handle is `branch_id` (the AgentFS
+/// Find the active intent whose recorded handle is `branch_id` (the AgentHarborFS
 /// branch id written back at R2), if any.
 async fn find_branch_intent(
     store: &ResourceIntentStore,
@@ -359,7 +359,7 @@ async fn find_branch_intent(
 
 /// List-back check: is `branch_id` still present in the mount's branch listing?
 async fn branch_still_present(mount: Option<PathBuf>, branch_id: &str) -> Result<bool> {
-    let branches = agentfs_helpers::fetch_branch_list(mount).await?;
+    let branches = agentharborfs_helpers::fetch_branch_list(mount).await?;
     Ok(branches.iter().any(|b| b.id == branch_id))
 }
 
@@ -424,9 +424,9 @@ async fn create_branch(mount: Option<PathBuf>, args: BranchCreateArgs) -> Result
     let name_slot: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let name_out = name_slot.clone();
     let mount_alloc = mount.clone();
-    // R3.1 owner stamp: the AgentFS proto BranchInfo has no owner field, so the
+    // R3.1 owner stamp: the AgentHarborFS proto BranchInfo has no owner field, so the
     // owning-branch id rides in the branch *name* (`ah-owner=<owner>;<user>`),
-    // which the control-transport `AgentFsBranchProvider` inventory parses back
+    // which the control-transport `AgentHarborFsBranchProvider` inventory parses back
     // out so the reconciler can match a branch SUBSTRATE by owning-branch id.
     let stamped_name = stamp_owner_in_name(&owner_id, args.name.as_deref());
     let snapshot_for_alloc = snapshot_id.clone();
@@ -435,7 +435,7 @@ async fn create_branch(mount: Option<PathBuf>, args: BranchCreateArgs) -> Result
             create_branch_via_transport(mount_alloc, &snapshot_for_alloc, Some(stamped_name))
                 .await?;
         *name_out.lock().expect("name slot") = branch_name;
-        // R2: the AgentFS branch id is the concrete resource handle.
+        // R2: the AgentHarborFS branch id is the concrete resource handle.
         Ok(branch_id)
     })
     .await?;
@@ -483,8 +483,8 @@ async fn enter_branch(
 }
 
 fn spawn_in_branch(mount: Option<PathBuf>, branch_id: &str, command: &[String]) -> Result<()> {
-    let mount_point = agentfs_helpers::get_mount_point(mount);
-    let branch_path = agentfs_helpers::resolve_branch_path(&mount_point, branch_id)?;
+    let mount_point = agentharborfs_helpers::get_mount_point(mount);
+    let branch_path = agentharborfs_helpers::resolve_branch_path(&mount_point, branch_id)?;
 
     let program = &command[0];
     let args = if command.len() > 1 {
@@ -515,7 +515,7 @@ fn spawn_in_branch(mount: Option<PathBuf>, branch_id: &str, command: &[String]) 
 }
 
 async fn list_branches(mount: Option<PathBuf>, args: BranchListArgs) -> Result<()> {
-    let branches = agentfs_helpers::fetch_branch_list(mount).await?;
+    let branches = agentharborfs_helpers::fetch_branch_list(mount).await?;
 
     if args.json {
         let json: Vec<serde_json::Value> = branches
@@ -642,14 +642,14 @@ fn format_bytes(bytes: u64) -> String {
 async fn fetch_snapshot_list(mount: Option<PathBuf>) -> Result<Vec<(String, Option<String>)>> {
     use crate::transport::{ControlTransport, build_snapshot_list_request, send_control_request};
 
-    let mount_point = agentfs_helpers::get_mount_point(mount);
-    agentfs_helpers::ensure_control_path(&mount_point)?;
+    let mount_point = agentharborfs_helpers::get_mount_point(mount);
+    agentharborfs_helpers::ensure_control_path(&mount_point)?;
 
     let transport = ControlTransport::new(mount_point)?;
     let request = build_snapshot_list_request();
 
     match send_control_request(transport, request).await {
-        Ok(agentfs_proto::Response::SnapshotList(list)) => {
+        Ok(agentharborfs_proto::Response::SnapshotList(list)) => {
             let snapshots = list
                 .snapshots
                 .into_iter()
@@ -661,7 +661,7 @@ async fn fetch_snapshot_list(mount: Option<PathBuf>) -> Result<Vec<(String, Opti
                 .collect();
             Ok(snapshots)
         }
-        Ok(agentfs_proto::Response::Error(err)) => Err(anyhow::anyhow!(
+        Ok(agentharborfs_proto::Response::Error(err)) => Err(anyhow::anyhow!(
             "snapshot_list failed: {} (errno={})",
             String::from_utf8_lossy(&err.error),
             err.code.unwrap_or_default()
@@ -679,19 +679,19 @@ async fn create_branch_via_transport(
 ) -> Result<(String, Option<String>)> {
     use crate::transport::{ControlTransport, build_branch_create_request, send_control_request};
 
-    let mount_point = agentfs_helpers::get_mount_point(mount);
-    agentfs_helpers::ensure_control_path(&mount_point)?;
+    let mount_point = agentharborfs_helpers::get_mount_point(mount);
+    agentharborfs_helpers::ensure_control_path(&mount_point)?;
 
     let transport = ControlTransport::new(mount_point)?;
     let request = build_branch_create_request(snapshot_id.to_string(), name);
 
     match send_control_request(transport, request).await {
-        Ok(agentfs_proto::Response::BranchCreate(resp)) => {
+        Ok(agentharborfs_proto::Response::BranchCreate(resp)) => {
             let branch_id = String::from_utf8_lossy(&resp.branch.id).into_owned();
             let branch_name = resp.branch.name.map(|n| String::from_utf8_lossy(&n).into_owned());
             Ok((branch_id, branch_name))
         }
-        Ok(agentfs_proto::Response::Error(err)) => Err(anyhow::anyhow!(
+        Ok(agentharborfs_proto::Response::Error(err)) => Err(anyhow::anyhow!(
             "branch_create failed: {} (errno={})",
             String::from_utf8_lossy(&err.error),
             err.code.unwrap_or_default()
@@ -709,15 +709,15 @@ async fn delete_branch_via_transport(
 ) -> Result<u64> {
     use crate::transport::{ControlTransport, build_branch_delete_request, send_control_request};
 
-    let mount_point = agentfs_helpers::get_mount_point(mount);
-    agentfs_helpers::ensure_control_path(&mount_point)?;
+    let mount_point = agentharborfs_helpers::get_mount_point(mount);
+    agentharborfs_helpers::ensure_control_path(&mount_point)?;
 
     let transport = ControlTransport::new(mount_point)?;
     let request = build_branch_delete_request(branch_id.to_string(), force);
 
     match send_control_request(transport, request).await {
-        Ok(agentfs_proto::Response::BranchDelete(resp)) => Ok(resp.bytes_reclaimed),
-        Ok(agentfs_proto::Response::Error(err)) => Err(anyhow::anyhow!(
+        Ok(agentharborfs_proto::Response::BranchDelete(resp)) => Ok(resp.bytes_reclaimed),
+        Ok(agentharborfs_proto::Response::Error(err)) => Err(anyhow::anyhow!(
             "branch_delete failed: {} (errno={})",
             String::from_utf8_lossy(&err.error),
             err.code.unwrap_or_default()
@@ -731,7 +731,7 @@ async fn delete_branch_via_transport(
 
 /// A control-transport-backed [`BranchControl`](ah_fs_snapshots::resource_provider::BranchControl)
 /// so the shared reconciler in `ah-fs-snapshots` can list/delete *logical*
-/// AgentFS branches without depending on `ah-cli` (dependency inversion — the
+/// AgentHarborFS branches without depending on `ah-cli` (dependency inversion — the
 /// transport client lives here). Injected into the daemon reconciler via
 /// [`ah_fs_snapshots::reestablish::spawn_local_reconciler`].
 pub struct TransportBranchControl {
@@ -751,9 +751,9 @@ impl ah_fs_snapshots::resource_provider::BranchControl for TransportBranchContro
         &self,
     ) -> ah_fs_snapshots::Result<Vec<ah_fs_snapshots::resource_provider::BranchListEntry>> {
         use ah_fs_snapshots::resource_provider::BranchListEntry;
-        // Inventory gracefully: a host with no mounted AgentFS control plane has
+        // Inventory gracefully: a host with no mounted AgentHarborFS control plane has
         // no logical branches to reconcile, exactly like the other providers.
-        match agentfs_helpers::fetch_branch_list(self.mount.clone()).await {
+        match agentharborfs_helpers::fetch_branch_list(self.mount.clone()).await {
             Ok(branches) => Ok(branches
                 .into_iter()
                 .map(|b| BranchListEntry {
@@ -797,7 +797,7 @@ mod tests {
         let store = ResourceIntentStore::new(db.pool());
         let owner = "branch-crash";
         let provider = branch_ledger_provider();
-        let token = format!("agentfs-branch:{owner}");
+        let token = format!("agentharborfs-branch:{owner}");
 
         let allocated = Arc::new(AtomicBool::new(false));
         let allocated_c = allocated.clone();
@@ -902,7 +902,7 @@ mod tests {
     /// The fs-snapshots provider kind that maps to `branch_ledger_provider()`
     /// (the dedicated logical-branch bucket, M16).
     fn fake_kind() -> ResourceProviderKind {
-        ResourceProviderKind::AgentfsBranch
+        ResourceProviderKind::AgentHarborFsBranch
     }
 
     fn disc(
@@ -957,8 +957,8 @@ mod tests {
                 branch_id: branch_id.to_string(),
                 kind: self.kind,
                 resource_kind: "mount".to_string(),
-                planned_name: format!("agentfs-branch-{branch_id}"),
-                idempotency_token: format!("agentfs-branch:{branch_id}"),
+                planned_name: format!("agentharborfs-branch-{branch_id}"),
+                idempotency_token: format!("agentharborfs-branch:{branch_id}"),
             }
         }
         async fn create(
@@ -1065,11 +1065,11 @@ mod tests {
     // ---- M16: control-transport branch provider + owner-stamp matching ----
 
     use ah_fs_snapshots::resource_provider::{
-        AgentFsBranchProvider, BranchControl, BranchListEntry,
+        AgentHarborFsBranchProvider, BranchControl, BranchListEntry,
     };
 
     /// An in-memory [`BranchControl`] so the M16 tests can drive the real
-    /// [`AgentFsBranchProvider`] inventory/destroy/list-back without a mount.
+    /// [`AgentHarborFsBranchProvider`] inventory/destroy/list-back without a mount.
     #[derive(Clone, Default)]
     struct FakeBranchControl {
         branches: Arc<Mutex<Vec<BranchListEntry>>>,
@@ -1113,7 +1113,7 @@ mod tests {
     /// The intent is `terminating` with NO recorded identity and a `planned_name`
     /// that does NOT equal the branch id, so the ONLY match arm that can pair it
     /// to the discovered branch is the owning-branch-id arm. A quarantine reclaim
-    /// is impossible here: `AgentFsBranchProvider` reports no creation time, so
+    /// is impossible here: `AgentHarborFsBranchProvider` reports no creation time, so
     /// quarantine would `Hold(UnknownAge)` forever. A destroy therefore proves
     /// the owning-branch MATCH drove the reap.
     #[tokio::test]
@@ -1131,8 +1131,8 @@ mod tests {
             branch_id: owner.to_string(),
             provider: branch_ledger_provider(),
             resource_kind: "branch".to_string(),
-            planned_name: format!("agentfs-branch-{owner}"),
-            idempotency_token: format!("agentfs-branch:{owner}"),
+            planned_name: format!("agentharborfs-branch-{owner}"),
+            idempotency_token: format!("agentharborfs-branch:{owner}"),
         };
         let intent = store.commit_intent(&plan).await.expect("commit intent");
         store.mark_terminating(&intent.id).await.expect("mark terminating");
@@ -1141,7 +1141,7 @@ mod tests {
         // owning-branch id but under a DIFFERENT substrate id than planned_name.
         let control = FakeBranchControl::new(vec![entry(real_branch_id, owner)]);
         let providers: Vec<Box<dyn FsResourceProvider>> = vec![Box::new(
-            AgentFsBranchProvider::new(Arc::new(control.clone())),
+            AgentHarborFsBranchProvider::new(Arc::new(control.clone())),
         )];
         let reconciler = Reconciler::new(ReconcileConfig::new(dep));
 
@@ -1193,7 +1193,7 @@ mod tests {
 
         let control = FakeBranchControl::new(vec![entry(branch_id, owner)]);
         let providers: Vec<Box<dyn FsResourceProvider>> = vec![Box::new(
-            AgentFsBranchProvider::new(Arc::new(control.clone())),
+            AgentHarborFsBranchProvider::new(Arc::new(control.clone())),
         )];
         let reconciler = Reconciler::new(ReconcileConfig::new(dep));
 

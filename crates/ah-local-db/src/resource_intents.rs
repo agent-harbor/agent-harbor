@@ -46,21 +46,21 @@ use crate::{Error, Result};
 /// are surfaced as an error rather than silently remapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceProvider {
-    /// AgentFS on macOS FSKit (disk-image attachments, livefsd mount
+    /// AgentHarborFS on macOS FSKit (disk-image attachments, livefsd mount
     /// registrations, `fskitd` pins).
-    AgentfsFskit,
+    AgentHarborFsFskit,
     /// ZFS / Btrfs snapshots and clones.
     Zfs,
-    /// AgentFS over FUSE.
-    AgentfsFuse,
-    /// A logical AgentFS branch (`<mount>/branches/<id>`), created over the
+    /// AgentHarborFS over FUSE.
+    AgentHarborFsFuse,
+    /// A logical AgentHarborFS branch (`<mount>/branches/<id>`), created over the
     /// control transport. This is a **distinct** bucket from the FSKit/FUSE
     /// substrate providers on purpose (Task-Resource-Management M16): a logical
     /// branch has its own control-protocol inventory
-    /// ([`AgentFsBranchProvider`](../../ah_fs_snapshots/resource_provider/agentfs_branch/struct.AgentFsBranchProvider.html)),
+    /// ([`AgentHarborFsBranchProvider`](../../ah_fs_snapshots/resource_provider/agentharborfs_branch/struct.AgentHarborFsBranchProvider.html)),
     /// so its obligation must never be scoped to (and falsely discharged by) the
     /// path-based FSKit/FUSE inventory that cannot see it.
-    AgentfsBranch,
+    AgentHarborFsBranch,
     /// A devcontainer runtime.
     Devcontainer,
     /// A cloud VM / instance adapter.
@@ -71,10 +71,10 @@ impl ResourceProvider {
     /// Return the stable database tag for this provider.
     pub fn as_db_str(self) -> &'static str {
         match self {
-            Self::AgentfsFskit => "agentfs-fskit",
+            Self::AgentHarborFsFskit => "agentharborfs-fskit",
             Self::Zfs => "zfs",
-            Self::AgentfsFuse => "agentfs-fuse",
-            Self::AgentfsBranch => "agentfs-branch",
+            Self::AgentHarborFsFuse => "agentharborfs-fuse",
+            Self::AgentHarborFsBranch => "agentharborfs-branch",
             Self::Devcontainer => "devcontainer",
             Self::Cloud => "cloud",
         }
@@ -82,10 +82,10 @@ impl ResourceProvider {
 
     fn from_db_str(value: &str) -> Result<Self> {
         match value {
-            "agentfs-fskit" => Ok(Self::AgentfsFskit),
+            "agentharborfs-fskit" => Ok(Self::AgentHarborFsFskit),
             "zfs" => Ok(Self::Zfs),
-            "agentfs-fuse" => Ok(Self::AgentfsFuse),
-            "agentfs-branch" => Ok(Self::AgentfsBranch),
+            "agentharborfs-fuse" => Ok(Self::AgentHarborFsFuse),
+            "agentharborfs-branch" => Ok(Self::AgentHarborFsBranch),
             "devcontainer" => Ok(Self::Devcontainer),
             "cloud" => Ok(Self::Cloud),
             other => Err(Error::generic(format!(

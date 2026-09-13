@@ -42,8 +42,8 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
     assert_launcher_entry(&agent_harbor, "/usr/bin/ah", &log);
     assert_launcher_entry(&agent_harbor, "/usr/bin/ah-fs-snapshots-daemon", &log);
     assert_launcher_entry(&agent_harbor, "/usr/bin/llm-api-proxy", &log);
-    assert_launcher_entry(&agent_harbor, "/usr/bin/agentfs-fuse", &log);
-    assert_launcher_entry(&agent_harbor, "/usr/bin/agentfs-daemon", &log);
+    assert_launcher_entry(&agent_harbor, "/usr/bin/agentharborfs-fuse", &log);
+    assert_launcher_entry(&agent_harbor, "/usr/bin/agentharborfs-daemon", &log);
     assert_entry_dst(
         &agent_harbor,
         "/usr/lib/agent-harbor/pkg/${VERSION}/bin/ah",
@@ -51,17 +51,17 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
     );
     assert_entry_dst(
         &agent_harbor,
-        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse",
+        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-fuse",
         &log,
     );
     assert_entry_dst(
         &agent_harbor,
-        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-daemon",
+        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-daemon",
         &log,
     );
     assert_entry_dst(
         &agent_harbor,
-        "/usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so",
+        "/usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentharborfs_interpose_shim.so",
         &log,
     );
     assert_entry_dst(
@@ -94,21 +94,21 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
     assert_no_direct_usr_bin_payloads(&cli, &log);
 
     let fs_pkg = nfpm_entries("packaging/nfpm/agent-harbor-fs.yaml", &log);
-    assert_launcher_entry(&fs_pkg, "/usr/bin/agentfs-fuse", &log);
-    assert_launcher_entry(&fs_pkg, "/usr/bin/agentfs-daemon", &log);
+    assert_launcher_entry(&fs_pkg, "/usr/bin/agentharborfs-fuse", &log);
+    assert_launcher_entry(&fs_pkg, "/usr/bin/agentharborfs-daemon", &log);
     assert_entry_dst(
         &fs_pkg,
-        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse",
+        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-fuse",
         &log,
     );
     assert_entry_dst(
         &fs_pkg,
-        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-daemon",
+        "/usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-daemon",
         &log,
     );
     assert_entry_dst(
         &fs_pkg,
-        "/usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so",
+        "/usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentharborfs_interpose_shim.so",
         &log,
     );
     assert_no_direct_usr_bin_payloads(&fs_pkg, &log);
@@ -304,7 +304,7 @@ fn e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets() {
     let locked_paths = [
         v1_root.join("resources/cli/ah.exe"),
         v1_root.join("resources/cli/ah_sandbox_interpose_shim.dll"),
-        v1_root.join("resources/cli/agentfs-winfsp-host.exe"),
+        v1_root.join("resources/cli/agentharborfs-winfsp-host.exe"),
         v1_root.join("resources/voice-models/whisper/ggml-base.bin"),
         v1_root.join("resources/voice-models/piper/voices/en_US-lessac-medium.onnx"),
     ];
@@ -336,7 +336,7 @@ fn e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets() {
         (
             "windows-winfsp-host",
             LiveReferenceKind::Mount,
-            v1_root.join("resources/cli/agentfs-winfsp-host.exe"),
+            v1_root.join("resources/cli/agentharborfs-winfsp-host.exe"),
         ),
         (
             "windows-whisper-model",
@@ -451,7 +451,7 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
     }
     let mac_extra_files = platform_entries(&yml, "mac", "extraFiles", &log);
     for required in [
-        "Extensions/AgentFSKitExtension.appex",
+        "Extensions/AgentHarborFSKitExtension.appex",
         "Resources/daemons/com.agentharbor.daemon.plist",
     ] {
         assert_resource_to(&mac_extra_files, required, "mac.extraFiles", &log);
@@ -462,7 +462,7 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
         "ah-lib",
         "cli/ah.exe",
         "cli/llm-api-proxy.exe",
-        "cli/agentfs-winfsp-host.exe",
+        "cli/agentharborfs-winfsp-host.exe",
         "cli/ah_sandbox_interpose_shim.dll",
         "voice-models/whisper/ggml-base.bin",
         "voice-models/piper/runtime/windows-x86_64",
@@ -477,7 +477,7 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
         "cli/ah",
         "cli/ah-fs-snapshots-daemon",
         "cli/llm-api-proxy",
-        "cli/agentfs-fuse",
+        "cli/agentharborfs-fuse",
         "sandbox-tools/bin",
         "sandbox-tools/lib",
     ] {
@@ -499,11 +499,11 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
                 "electron-mac-tools-v1\n",
             ),
             (
-                "linux/resources/cli/agentfs-fuse",
+                "linux/resources/cli/agentharborfs-fuse",
                 "electron-linux-fuse-v1\n",
             ),
             (
-                "win/resources/cli/agentfs-winfsp-host.exe",
+                "win/resources/cli/agentharborfs-winfsp-host.exe",
                 "electron-win-winfsp-v1\n",
             ),
             (
@@ -528,11 +528,11 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
                 "electron-mac-tools-v2\n",
             ),
             (
-                "linux/resources/cli/agentfs-fuse",
+                "linux/resources/cli/agentharborfs-fuse",
                 "electron-linux-fuse-v2\n",
             ),
             (
-                "win/resources/cli/agentfs-winfsp-host.exe",
+                "win/resources/cli/agentharborfs-winfsp-host.exe",
                 "electron-win-winfsp-v2\n",
             ),
             (
@@ -554,14 +554,14 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
             v1_root.join("mac/Resources/ah-lib"),
         ),
         (
-            "electron-linux-agentfs",
+            "electron-linux-agentharborfs",
             LiveReferenceKind::Mount,
-            v1_root.join("linux/resources/cli/agentfs-fuse"),
+            v1_root.join("linux/resources/cli/agentharborfs-fuse"),
         ),
         (
             "electron-windows-winfsp",
             LiveReferenceKind::Mount,
-            v1_root.join("win/resources/cli/agentfs-winfsp-host.exe"),
+            v1_root.join("win/resources/cli/agentharborfs-winfsp-host.exe"),
         ),
         (
             "electron-windows-shim",
@@ -587,7 +587,7 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
     assert_live_blockers_exactly(
         store.cleanup_version(&v1),
         &[
-            ("electron-linux-agentfs", LiveReferenceKind::Mount),
+            ("electron-linux-agentharborfs", LiveReferenceKind::Mount),
             ("electron-macos-ah-lib", LiveReferenceKind::Runner),
             ("electron-windows-shim", LiveReferenceKind::MappedShim),
             ("electron-windows-voice", LiveReferenceKind::VoiceSession),
@@ -734,7 +734,7 @@ fn assert_native_activation_blocks_live_version_cleanup(log: &mut TestLog) {
         &v1,
         &[
             ("bin/ah", "native-ah-v1\n"),
-            ("bin/agentfs-fuse", "native-fuse-v1\n"),
+            ("bin/agentharborfs-fuse", "native-fuse-v1\n"),
             ("bin/ah-fs-snapshots-daemon", "native-daemon-v1\n"),
             ("share/agent-harbor/ah-lib/version", "native-ah-lib-v1\n"),
         ],
@@ -745,7 +745,7 @@ fn assert_native_activation_blocks_live_version_cleanup(log: &mut TestLog) {
         &v2,
         &[
             ("bin/ah", "native-ah-v2\n"),
-            ("bin/agentfs-fuse", "native-fuse-v2\n"),
+            ("bin/agentharborfs-fuse", "native-fuse-v2\n"),
             ("bin/ah-fs-snapshots-daemon", "native-daemon-v2\n"),
             ("share/agent-harbor/ah-lib/version", "native-ah-lib-v2\n"),
         ],
@@ -773,7 +773,7 @@ fn assert_native_activation_blocks_live_version_cleanup(log: &mut TestLog) {
             "native-live-mount",
             std::process::id(),
             v1.clone(),
-            v1_root.join("bin/agentfs-fuse"),
+            v1_root.join("bin/agentharborfs-fuse"),
         ))
         .expect("write mount reference");
     store.activate_version(&v2).expect("activate native v2");
@@ -920,7 +920,7 @@ fn stage_windows_activation_payload(
                 &format!("{marker}-proxy.exe\n"),
             ),
             (
-                "resources/cli/agentfs-winfsp-host.exe",
+                "resources/cli/agentharborfs-winfsp-host.exe",
                 &format!("{marker}-winfsp.exe\n"),
             ),
             (
@@ -979,7 +979,7 @@ fn stage_macos_app_source(app_bundle: &Path, marker: &str) {
     fs::create_dir_all(app_bundle.join("Contents/Resources/ah-lib")).expect("create ah-lib");
     fs::create_dir_all(app_bundle.join("Contents/Resources/sandbox-tools/bin"))
         .expect("create sandbox tools");
-    fs::create_dir_all(app_bundle.join("Contents/Extensions/AgentFSKitExtension.appex"))
+    fs::create_dir_all(app_bundle.join("Contents/Extensions/AgentHarborFSKitExtension.appex"))
         .expect("create FSKit extension");
     fs::write(
         app_bundle.join("Contents/Resources/cli/ah"),
@@ -1015,7 +1015,7 @@ fn stage_windows_installer_source(install_dir: &Path, marker: &str) {
         ("ah.exe", "stable-launcher"),
         ("resources/cli/ah.exe", "ah"),
         ("resources/cli/llm-api-proxy.exe", "proxy"),
-        ("resources/cli/agentfs-winfsp-host.exe", "winfsp"),
+        ("resources/cli/agentharborfs-winfsp-host.exe", "winfsp"),
         ("resources/cli/ah_sandbox_interpose_shim.dll", "shim"),
         ("resources/voice-models/whisper/ggml-base.bin", "whisper"),
         (

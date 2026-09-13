@@ -679,7 +679,7 @@ The patch was extracted and applied to the host workspace as commit
 **Fix shape** (deeper than the original prompt suggested):
 
 1. Widened `mode_t` → `c_int` in `open/openat/openat64/creat` hook
-   signatures in `crates/agentfs-interpose-shim/src/unix/mod.rs`,
+   signatures in `crates/agentharborfs-interpose-shim/src/unix/mod.rs`,
    narrowing back to `mode_t` only at syscall/daemon forwarding
    sites.
 2. Added Darwin ARM64 variadic-entry shims in
@@ -689,8 +689,8 @@ The patch was extracted and applied to the host workspace as commit
 
 **Verified in VM by codex itself**:
 
-- `cargo build -p agentfs-interpose-shim` — clean.
-- `cargo nextest run -p agentfs --test shared_fs_tests test_basic_open::case_1_interpose` — **PASS** (the target test).
+- `cargo build -p agentharborfs-interpose-shim` — clean.
+- `cargo nextest run -p agentharborfs --test shared_fs_tests test_basic_open::case_1_interpose` — **PASS** (the target test).
 - `just test-rust-package stackable-hooks` — 26 tests pass.
 - `just lint-rust` — pass (existing unrelated warnings preserved).
 
@@ -720,7 +720,7 @@ single-use semantics:
    rejects reuse of the prior one.
 2. **FSKit dev mode is NOT a blocker** for the Interpose fix. The
    Interpose bug lives in the LD_PRELOAD-style hook in
-   `crates/agentfs-interpose-shim/src/unix/mod.rs`; it does not
+   `crates/agentharborfs-interpose-shim/src/unix/mod.rs`; it does not
    exercise FSKit at all. (Earlier drafts of this status incorrectly
    listed FSKit as an M7 blocker; corrected 2026-06-10.)
 3. The credential-mount manifest (M5) **does correctly propagate**
@@ -793,7 +793,7 @@ claude-code --prompt "<dogfood-prompt>"`. The exact prompt text
      between the `EOF_DOGFOOD_PROMPT_BEGIN` markers and pins the
      load-bearing tokens (failing-test name
      `test_basic_open::case_1_interpose`, shim crate
-     `agentfs-interpose-shim`, CV1-AWS values `0o644`/`0o104`,
+     `agentharborfs-interpose-shim`, CV1-AWS values `0o644`/`0o104`,
      `mode_t` + `c_int`/`variadic`, `stackable_hooks`,
      `Dev-VM-Sessions.md`, commit-on-new-branch language). Also rejects
      placeholder text (`TODO`/`FIXME`/`XXX`/`PLACEHOLDER`/`<insert`)
@@ -849,7 +849,7 @@ skipped` (M7's 5 new + M6's 5 smoke + M5's 6 cred-mounts + M4's 5
 
 - `ah session view <id>` shows the agent's trajectory (file edits,
   tool calls, LLM rounds, command-trace records).
-- `cargo nextest run -p agentfs --test shared_fs_tests
+- `cargo nextest run -p agentharborfs --test shared_fs_tests
 test_basic_open::case_1_interpose` passes after the agent's commit
   lands on branch `m7-dogfood-interpose-mode-t-fix` inside the VM.
 - The fix is reviewed by a human before merging.

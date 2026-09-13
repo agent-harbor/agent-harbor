@@ -8,7 +8,7 @@ last_updated: 2026-05-18
 
 ## Summary
 
-An Emacs package (`agent-harbor.el`) that surfaces Agent Harbor's task management and live agent-activity views inside Emacs, in a dedicated side window that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [WebUI Task Details page](../WebUI-PRD.md). Selecting an active task in the side window re-roots the current Emacs frame (Dired, `project.el`, Magit, `compilation-mode`, etc.) onto that task's AgentFS branch when a real branch path exists, or onto a BranchFS virtual filename when the branch is remote or intentionally virtual.
+An Emacs package (`agent-harbor.el`) that surfaces Agent Harbor's task management and live agent-activity views inside Emacs, in a dedicated side window that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [WebUI Task Details page](../WebUI-PRD.md). Selecting an active task in the side window re-roots the current Emacs frame (Dired, `project.el`, Magit, `compilation-mode`, etc.) onto that task's AgentHarborFS branch when a real branch path exists, or onto a BranchFS virtual filename when the branch is remote or intentionally virtual.
 
 Unlike the VS Code variant — which has to work around Chromium-sandbox and extension-host lifecycle constraints — Emacs has full process and filesystem access for branch-rooted work. The webview boundary disappears, task switching is ordinary Elisp frame re-rooting, and cross-branch/remote BranchFS access uses Emacs file-name handlers in the same spirit as TRAMP. Branch heads are writable when the daemon grants write capability; snapshots and base revisions remain read-only.
 
@@ -16,13 +16,13 @@ Unlike the VS Code variant — which has to work around Chromium-sandbox and ext
 
 - An Emacs user can run, monitor, and steer Agent Harbor tasks without leaving Emacs. [status:proposed]
 - The side window's content is the same activity-timeline vocabulary the WebUI and VS Code extension use — same card types, same statuses, same theme semantics. [status:proposed]
-- Switching the focused task transparently re-roots `project.el`, Dired, Magit, and any open buffers in the current Emacs frame to the new task's AgentFS branch path. [status:proposed]
+- Switching the focused task transparently re-roots `project.el`, Dired, Magit, and any open buffers in the current Emacs frame to the new task's AgentHarborFS branch path. [status:proposed]
 - Works against a locally running `ah webui` daemon on macOS and Linux; Windows is best-effort. [status:proposed]
 - Plays nice with Doom Emacs, Spacemacs, and vanilla Emacs 29+; no hard dependency on any framework. [status:proposed]
 
 ## Non-Goals
 
-- Reimplementing Magit or `vc-mode` for AgentFS — the extension leans on those, not against them. [status:proposed]
+- Reimplementing Magit or `vc-mode` for AgentHarborFS — the extension leans on those, not against them. [status:proposed]
 - A graphical canvas: rendering uses ordinary fontified text buffers, overlays, and text properties. No SVG, no images beyond what `image-mode` already supports. [status:proposed]
 - Authenticating to remote Agent Harbor clusters in the MVP. [status:proposed]
 - Replacing Emacs's task entry / minibuffer flows with a custom widget toolkit. The task-entry UI uses a TUI-style buffer with field navigation, the same idiom Magit transient pop-ups use. [status:proposed]
@@ -32,7 +32,7 @@ Unlike the VS Code variant — which has to work around Chromium-sandbox and ext
 - [Editor Support Overview](Editor-Support.md) — shared feature set across editor families.
 - [VS Code Extension PRD](VS-Code-Extension-PRD.md) — the sibling spec; this PRD references it for shared design rationale rather than restating it.
 - [WebUI PRD](../WebUI-PRD.md) and [Agent Activity TUI PRD](../Agent-Activity-TUI-PRD.md) — the surface mirrored.
-- [AgentFS Branch-Directory Architecture](../AgentFS/Branch-Directory-Architecture.md).
+- [AgentHarborFS Branch-Directory Architecture](../AgentHarborFS/Branch-Directory-Architecture.md).
 - [REST API](../REST-Service/API.md).
 - [Handling AH URL Scheme](../Handling-AH-URL-Scheme.md) — `emacsclient` handler registration.
 - [Agent Harbor GUI](../Agent-Harbor-GUI.md) — daemon discovery convention.
@@ -144,7 +144,7 @@ Voice input modes (`click-to-talk`, `hold-to-talk`, `always-on`) are exposed via
 Repository:    [my-org/my-repo                                   ]
 Base branch:   [main                                             ]
 Agents:        [+1 claude  +1 codex                              ]
-Runtime:       [local-agentfs                                    ]
+Runtime:       [local-agentharborfs                                    ]
 Delivery:      [pull-request                                     ]
 Open in this frame after creating?  [x] yes
 ─────────────────────────────────────────────────────────────────
@@ -207,7 +207,7 @@ ide-plugins/emacs/
 ├── agent-harbor-reply.el                 ; reply input overlay
 ├── agent-harbor-workspace.el             ; frame re-rooting, project.el integration
 ├── agent-harbor-branchfs.el              ; BranchFS file-name handler / TRAMP-style method
-├── agent-harbor-scm.el                   ; Magit/vc integration for AgentFS branches
+├── agent-harbor-scm.el                   ; Magit/vc integration for AgentHarborFS branches
 ├── agent-harbor-mux.el                   ; multiplexer dispatch: tmux/zellij/wezterm/kitty/iTerm2/screen/Windows-Terminal
 ├── agent-harbor-uri.el                   ; ah:// link handling
 ├── agent-harbor-voice.el                 ; voice-input (optional)
@@ -247,9 +247,9 @@ terminology for live in-window retarget, not the BranchFS file-name handler
 below. macOS does not support Model B because it has no per-process FS-view
 primitive for an arbitrary user-launched editor. See the
 [M36 decision record](Editor-Support.milestones.org), the Linux characterization
-report [Retarget-Behavior-Linux](../AgentFS/Retarget-Behavior-Linux.md), and
+report [Retarget-Behavior-Linux](../AgentHarborFS/Retarget-Behavior-Linux.md), and
 the Windows characterization report
-[Retarget-Behavior-Windows](../AgentFS/Retarget-Behavior-Windows.md). The sandboxed-Emacs power-user mode is therefore Linux/Windows-only. It is distinct from the BranchFS handler path.
+[Retarget-Behavior-Windows](../AgentHarborFS/Retarget-Behavior-Windows.md). The sandboxed-Emacs power-user mode is therefore Linux/Windows-only. It is distinct from the BranchFS handler path.
 
 The package therefore supports two branch locations:
 
@@ -268,7 +268,7 @@ but new work should use BranchFS handlers plus real branch paths.
 
 ### What "re-root the frame" means [status:proposed]
 
-When the user focuses a different task in the side window, `agent-harbor-workspace-reroot` runs. The driver is the **change manifest** returned by the daemon (a list of `(:path P :kind K)` plists where `K ∈ (added modified deleted tree-replaced)`); `file-notify`-derived events are _not_ the only signal, because BranchFS provider events and AgentFS branch updates can originate outside this Emacs process.
+When the user focuses a different task in the side window, `agent-harbor-workspace-reroot` runs. The driver is the **change manifest** returned by the daemon (a list of `(:path P :kind K)` plists where `K ∈ (added modified deleted tree-replaced)`); `file-notify`-derived events are _not_ the only signal, because BranchFS provider events and AgentHarborFS branch updates can originate outside this Emacs process.
 
 1. **Capture state of the outgoing branch** — collect the set of file-visiting buffers whose `buffer-file-name` is under the outgoing branch's path. Group them by _clean_ (no unsaved changes), _modified_, and _transient_ (Dired, Magit, compilation, etc.).
 2. **Handle modified buffers** — based on `agent-harbor-on-switch-modified` (default: `prompt`; alternatives `stash`, `keep`, `kill`):
@@ -277,7 +277,7 @@ When the user focuses a different task in the side window, `agent-harbor-workspa
    - `keep`: leave them open; the user may end up with buffers from two branches active simultaneously (rare but valid).
    - `kill`: silently revert (after saving). Aggressive; not the default.
 3. **Ask the daemon for the change manifest** with `POST /api/v1/sessions/<new-task>/sandbox-diff?from=<old>&to=<new>` when both branch ids are known.
-4. **Compute the target branch root** from the daemon's task record. Prefer the real mount path (e.g. `/mnt/agentfs/branches/<branch-id>/`) when available; otherwise use the BranchFS virtual root `agent-harbor://branch/<branch-id>/`.
+4. **Compute the target branch root** from the daemon's task record. Prefer the real mount path (e.g. `/mnt/agentharborfs/branches/<branch-id>/`) when available; otherwise use the BranchFS virtual root `agent-harbor://branch/<branch-id>/`.
 5. **Re-root the frame's project** — set `default-directory` of the frame's selected window to the real path or virtual root; clear `project-current`'s cache via `(project-forget-projects-under old-root)` where possible; add the new root with `(project-remember-project)` when `project.el` accepts it.
 6. **Drive buffer refresh off the manifest.** For each `(:path P :kind K)`:
    - `K = modified`: if a file-visiting buffer exists at `<old>/P`, find its `<new>/P` counterpart; if it exists and the buffer is clean, call `(revert-buffer-quick)`; otherwise honour the modified-buffer policy from step 2.
@@ -294,7 +294,7 @@ When the user focuses a different task in the side window, `agent-harbor-workspa
 
 - Re-rooting _all frames_ of the running Emacs instance. The package re-roots the _frame_ the user invokes the switch from. Multiple frames at different tasks are supported (and recommended for users who juggle ≥3 tasks).
 - Magically migrating running shell/term/eshell processes across branches. Active shell buffers are _not_ reverted — their CWD remains where the user left it. The user can manually `cd` or open a new shell with `C-c h s` (binding for `agent-harbor-open-agent-shell`, which opens a shell rooted at the focused task's branch).
-- Bypassing AgentFS's design: like the VS Code spec, this spec does _not_ attempt live in-process remapping of a fixed path. Each branch lives at its own filesystem path or BranchFS URI; the frame just changes which root it cares about.
+- Bypassing AgentHarborFS's design: like the VS Code spec, this spec does _not_ attempt live in-process remapping of a fixed path. Each branch lives at its own filesystem path or BranchFS URI; the frame just changes which root it cares about.
 
 ### BranchFS file-name handler [status:proposed]
 
@@ -328,7 +328,7 @@ When the user clicks a card from a task that is _not_ the current frame's focus:
 
 The package does _not_ fight Magit. Two complementary integrations:
 
-1. **Magit "agent edits" section**. When the focused task's branch differs from the underlying Git tree (the agent has uncommitted AgentFS changes), `agent-harbor-scm.el` contributes a custom Magit section named _Agent Harbor_ under the Magit status buffer, listing per-file changes the agent has made _on this task's branch_ but not yet committed to Git. Selecting an entry opens an Ediff against the task's base. This is analogous to the VS Code spec's custom Source Control provider but expressed in Magit’s idioms.
+1. **Magit "agent edits" section**. When the focused task's branch differs from the underlying Git tree (the agent has uncommitted AgentHarborFS changes), `agent-harbor-scm.el` contributes a custom Magit section named _Agent Harbor_ under the Magit status buffer, listing per-file changes the agent has made _on this task's branch_ but not yet committed to Git. Selecting an entry opens an Ediff against the task's base. This is analogous to the VS Code spec's custom Source Control provider but expressed in Magit’s idioms.
 2. **Commit / checkpoint affordances**. From the _Agent Harbor_ section, `c` opens a commit message buffer (Magit-style) that, on `C-c C-c`, calls `POST /api/v1/sessions/<id>/checkpoint` with the message. This checkpoints the agent's working state without forcing a git-commit.
 
 When Magit is not installed (vanilla `vc-mode` only), the package falls back to a simpler `*Agent Harbor: Changes*` buffer with a less-featured list.
@@ -347,7 +347,7 @@ The package registers an `ah://` org-link handler:
 
 Clicking `[[agent-harbor:task/<id>]]` in any Org buffer focuses the corresponding task in the current frame's side window. `emacsclient` handler registration (`agent-harbor://...` from the OS) is documented in [Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md) and routes through `emacsclient -e "(agent-harbor-uri-open \"...\")"`.
 
-The handler also accepts `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs, which may carry `?host=` and `?token=` query parameters for cross-machine imports per [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md). For these, `agent-harbor-uri-open` asks the daemon to ensure the identifier is reachable (lazy-fetching blobs as needed). If the daemon returns a local mount, Emacs `find-file`s the resulting path; otherwise branch URLs open through the BranchFS file-name handler and snapshot URLs open through an immutable handler path. Imports take a deferred form: the URI handler returns immediately and the side-window timeline surfaces a _"Fetching branch …"_ notification that resolves to a _"Branch ready: open"_ link when the manifest plus the prefetch warm-up set is materialized.
+The handler also accepts `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs, which may carry `?host=` and `?token=` query parameters for cross-machine imports per [Cross-Machine Branch Sharing](../AgentHarborFS/Cross-Machine-Branch-Sharing.md). For these, `agent-harbor-uri-open` asks the daemon to ensure the identifier is reachable (lazy-fetching blobs as needed). If the daemon returns a local mount, Emacs `find-file`s the resulting path; otherwise branch URLs open through the BranchFS file-name handler and snapshot URLs open through an immutable handler path. Imports take a deferred form: the URI handler returns immediately and the side-window timeline surfaces a _"Fetching branch …"_ notification that resolves to a _"Branch ready: open"_ link when the manifest plus the prefetch warm-up set is materialized.
 
 ## Configuration
 
@@ -396,7 +396,7 @@ Inside `agent-harbor-mode` (the side window), no `C-c h` prefix is required — 
 
 - **Emacs**: 29+ (uses `pixel-scroll-precision-mode`, modern `treesit`-friendly faces, native `JSON` parsing). Builds on Emacs 28 are tested but not supported. [status:proposed]
 - **Doom / Spacemacs**: tested layers. The package provides a Doom module `agent-harbor` and a Spacemacs layer `agent-harbor`. [status:proposed]
-- **OS**: macOS 13+, Linux. Windows is best-effort (depends on AgentFS Windows mount; tested under MSYS / Git Bash). [status:proposed]
+- **OS**: macOS 13+, Linux. Windows is best-effort (depends on AgentHarborFS Windows mount; tested under MSYS / Git Bash). [status:proposed]
 - **External dependencies**: `plz.el` (REST), `magit-section` (UI; _not_ the full `magit` — though `magit` is recommended). `curl` on `PATH` for SSE.
 
 ## Testing Strategy

@@ -4,7 +4,7 @@
 # Benchmark scenario: Lua development session
 #
 # A multi-step coding session that exercises file reads, grep, writes,
-# builds, and iteration. Designed to test AgentFS performance under
+# builds, and iteration. Designed to test AgentHarborFS performance under
 # realistic development patterns.
 #
 # Steps:

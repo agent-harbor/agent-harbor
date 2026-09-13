@@ -79,7 +79,7 @@ Scope:
   fixture TTS.
 - Generate test WAVs for:
   - `Harbor, please ...` leader stripping.
-  - project terms such as AgentFS, ACP, MCP, Slint, ZFS, and WebUI.
+  - project terms such as AgentHarborFS, ACP, MCP, Slint, ZFS, and WebUI.
   - feedback responses and manager task kickoff prompts.
 - Add WER, CER, domain-term recovery, and latency metric helpers.
 - Add JSON evidence output for fixture runs.

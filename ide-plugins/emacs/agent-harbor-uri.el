@@ -142,8 +142,8 @@
 
 (defun agent-harbor-uri--session-branch-id (session)
   "Return branch id for SESSION."
-  (or (agent-harbor-uri--get "agentfsBranchId" session)
-      (agent-harbor-uri--get "agentfs_branch_id" session)))
+  (or (agent-harbor-uri--get "agentharborfsBranchId" session)
+      (agent-harbor-uri--get "agentharborfs_branch_id" session)))
 
 (defun agent-harbor-uri--branches-for-sessions (session-ids)
   "Return branches associated with SESSION-IDS."
@@ -223,7 +223,7 @@ When SESSIONS is non-nil, use it instead of fetching task sessions."
                      (if (eq (agent-harbor-uri--get "kind" route) 'fs-branch)
                          "branch"
                        "snapshot")))
-         (import (agent-harbor-rest-create-agentfs-import source-url token nil "full-ahr"))
+         (import (agent-harbor-rest-create-agentharborfs-import source-url token nil "full-ahr"))
          (import-id (or (agent-harbor-uri--get "importId" import)
                         (agent-harbor-uri--get "import_id" import)))
          (branch-id (or (agent-harbor-uri--get "branchId" import)
@@ -257,7 +257,7 @@ When SESSIONS is non-nil, use it instead of fetching task sessions."
             (branch-id (and branch (agent-harbor-uri--get "id" branch)))
             (root (and branch (agent-harbor-uri--branch-root branch))))
        (unless (and branch-id root)
-         (user-error "task %s does not have a local AgentFS branch path" task-id))
+         (user-error "task %s does not have a local AgentHarborFS branch path" task-id))
        (agent-harbor-uri--focus-task-session task-id session-id sessions)
        (agent-harbor-workspace-reroot task-id (mapcar #'agent-harbor-uri--session-id
                                                       sessions)

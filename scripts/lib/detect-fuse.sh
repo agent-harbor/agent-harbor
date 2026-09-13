@@ -74,7 +74,7 @@ ah_detect_fuse() {
     if [ ! -e /dev/fuse ]; then
       export AH_TEST_FUSE_UNAVAILABLE="/dev/fuse is missing (FUSE kernel module not available)"
     elif [ "$(id -u)" != "0" ] && ! grep -Eq '^[[:space:]]*user_allow_other\b' /etc/fuse.conf 2>/dev/null; then
-      export AH_TEST_FUSE_UNAVAILABLE="AgentFS mounts use 'allow_other', but 'user_allow_other' is not enabled in /etc/fuse.conf and this process is not root. Remediation: uncomment 'user_allow_other' in /etc/fuse.conf (NixOS: programs.fuse.userAllowOther = true) and rebuild."
+      export AH_TEST_FUSE_UNAVAILABLE="AgentHarborFS mounts use 'allow_other', but 'user_allow_other' is not enabled in /etc/fuse.conf and this process is not root. Remediation: uncomment 'user_allow_other' in /etc/fuse.conf (NixOS: programs.fuse.userAllowOther = true) and rebuild."
     fi
     ;;
   esac
@@ -84,7 +84,7 @@ ah_detect_fuse() {
 # (silently) when FUSE is available. Callers use:
 #
 #   . "$SCRIPT_DIR/lib/detect-fuse.sh"
-#   if ah_fuse_skip "creating FUSE/AgentFS test filesystem"; then
+#   if ah_fuse_skip "creating FUSE/AgentHarborFS test filesystem"; then
 #     # skip the FUSE work
 #   else
 #     # do the FUSE work

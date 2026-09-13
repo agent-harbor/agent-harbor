@@ -117,7 +117,7 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 
-    /// Snapshot provider (zfs, btrfs, agentfs, git)
+    /// Snapshot provider (zfs, btrfs, agentharborfs, git)
     pub provider: String,
 
     /// Working copy mode (cow-overlay, worktree, in-place)

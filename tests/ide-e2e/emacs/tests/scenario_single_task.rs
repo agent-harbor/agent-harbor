@@ -380,9 +380,9 @@ async fn scenario_emacs_new_task_flow() -> Result<()> {
         .context("daemon sessions should be an array")?
         .iter()
         .filter_map(|session| {
-            session["agentfs_branch_id"]
+            session["agentharborfs_branch_id"]
                 .as_str()
-                .or_else(|| session["agentfsBranchId"].as_str())
+                .or_else(|| session["agentharborfsBranchId"].as_str())
         })
         .collect::<HashSet<_>>();
     match state["selectedBranchId"].as_str() {

@@ -581,9 +581,9 @@ The production server task lifecycle has been fully implemented with comprehensi
 Note: the narrower M10 endpoint `POST /api/v1/sessions/{id}/branch` is
 implemented for snapshot-backed forks from a stable `snapshotId` or minimal
 `momentId`. Complete REST M12 implements the session timeline/time-travel
-REST surface below for AgentFS-backed manual snapshots, user moments, read-only
+REST surface below for AgentHarborFS-backed manual snapshots, user moments, read-only
 seek views, branch-from-moment, branch listing, deterministic summarization,
-and recording download. Automatic AgentFS snapshot creation at tool boundaries
+and recording download. Automatic AgentHarborFS snapshot creation at tool boundaries
 remains outside this status milestone's completed surface.
 
 ### Deliverables

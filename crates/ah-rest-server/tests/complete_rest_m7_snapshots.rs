@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use agentfs_core::AgentFsSnapshotIdentifier;
+use agentharborfs_core::AgentHarborFsSnapshotIdentifier;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateSnapshotRequest, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
@@ -211,11 +211,11 @@ fn git_numstat(from: &Path, to: &Path) -> anyhow::Result<(usize, usize, usize)> 
 
 fn assert_valid_content_id(metadata_content_id: &str, root_hash: &str, size_bytes: u64) {
     let parsed = metadata_content_id
-        .parse::<AgentFsSnapshotIdentifier>()
+        .parse::<AgentHarborFsSnapshotIdentifier>()
         .expect("valid ah1s snapshot identifier");
     assert_eq!(
         parsed.algorithm,
-        AgentFsSnapshotIdentifier::BLAKE3_ALGORITHM
+        AgentHarborFsSnapshotIdentifier::BLAKE3_ALGORITHM
     );
     assert_eq!(parsed.root_hash, root_hash);
     assert_eq!(parsed.size_bytes, Some(size_bytes));
@@ -224,7 +224,7 @@ fn assert_valid_content_id(metadata_content_id: &str, root_hash: &str, size_byte
 
 fn corrupt_persisted_snapshot_hash(recordings_dir: &Path, local_id: &str) -> anyhow::Result<()> {
     let record_path = recordings_dir
-        .join("agentfs-snapshots")
+        .join("agentharborfs-snapshots")
         .join("records")
         .join(format!("{local_id}.json"));
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&record_path)?)?;

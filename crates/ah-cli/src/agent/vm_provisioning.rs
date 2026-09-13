@@ -872,7 +872,7 @@ pub struct VmSessionLaunchRestRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_agent_cmd: Option<&'a str>,
     /// Snapshot provider requested for the executor-side workspace. The
-    /// remote daemon interprets `auto` as "try AgentFS inside the guest and
+    /// remote daemon interprets `auto` as "try AgentHarborFS inside the guest and
     /// fall back when unavailable".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs_snapshots: Option<&'a str>,
@@ -1010,7 +1010,7 @@ mod tests {
             cwd: Some("/home/agent/agent-harbor"),
             model: Some("claude-sonnet-4"),
             acp_agent_cmd: Some("mock-agent --scenario /fixtures/review.yaml"),
-            fs_snapshots: Some("agentfs"),
+            fs_snapshots: Some("agentharborfs"),
             owner_rest_base_url: Some("http://127.0.0.1:3001"),
             server_url: "http://127.0.0.1:3001",
             fleet_url: Some("https://127.0.0.1:4433"),
@@ -1027,7 +1027,7 @@ mod tests {
         let encoded = serde_json::to_value(&request).expect("serialize launch request");
 
         assert_eq!(encoded["allow_kvm"], false);
-        assert_eq!(encoded["fs_snapshots"], "agentfs");
+        assert_eq!(encoded["fs_snapshots"], "agentharborfs");
         assert_eq!(encoded["prompt"], "review");
         assert_eq!(encoded["task_label"], "ah review security reviewer");
         assert_eq!(encoded["task_id"], "session-parent");

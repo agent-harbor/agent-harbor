@@ -857,13 +857,13 @@ export interface Session {
   continuesFrom?: string;
   /** Durable fork point metadata for snapshot-backed session branches. */
   forkedFrom?: SessionForkPoint;
-  /** AgentFS branch backing this session's writable fork workspace. */
-  agentfsBranchId?: string;
+  /** AgentHarborFS branch backing this session's writable fork workspace. */
+  agentharborfsBranchId?: string;
   /** Snapshot used as this session branch's base filesystem state. */
   baseSnapshot?: SnapshotReference;
   /** First-class starting-point selection metadata, when this session used one. */
   startingPointSelection?: StartingPointSelection;
-  /** Current head snapshot for the backing AgentFS branch when known. */
+  /** Current head snapshot for the backing AgentHarborFS branch when known. */
   headSnapshot?: SnapshotReference;
   /** Reason the starting-point launch fell back from the selected artifact, when applicable. */
   startingPointFallbackReason?: string;
@@ -915,13 +915,13 @@ export interface TaskSessionInfo {
   prompt?: string;
   /** Durable fork point metadata for snapshot-backed session branches. */
   forkedFrom?: SessionForkPoint;
-  /** AgentFS branch backing this session's writable fork workspace. */
-  agentfsBranchId?: string;
+  /** AgentHarborFS branch backing this session's writable fork workspace. */
+  agentharborfsBranchId?: string;
   /** Snapshot used as this session branch's base filesystem state. */
   baseSnapshot?: SnapshotReference;
   /** First-class starting-point selection metadata, when this session used one. */
   startingPointSelection?: StartingPointSelection;
-  /** Current head snapshot for the backing AgentFS branch when known. */
+  /** Current head snapshot for the backing AgentHarborFS branch when known. */
   headSnapshot?: SnapshotReference;
   /** Reason the starting-point launch fell back from the selected artifact, when applicable. */
   startingPointFallbackReason?: string;
@@ -4364,7 +4364,7 @@ export interface BrowserProfileListResponse {
 /**
  * Filesystem snapshot provider type.
  */
-export type FsSnapshotProvider = 'agentfs' | 'zfs' | 'btrfs' | 'git' | 'overlay' | 'copy';
+export type FsSnapshotProvider = 'agentharborfs' | 'zfs' | 'btrfs' | 'git' | 'overlay' | 'copy';
 
 /**
  * A filesystem snapshot within a session.
@@ -5666,7 +5666,7 @@ export interface TaskDiffResponse {
 }
 
 // =============================================================================
-// AgentFS Snapshot Types
+// AgentHarborFS Snapshot Types
 // =============================================================================
 
 export interface ListSnapshotsQuery {
@@ -5739,15 +5739,15 @@ export interface SnapshotDiffFileStat {
 }
 
 // =============================================================================
-// AgentFS Branch Types
+// AgentHarborFS Branch Types
 // =============================================================================
 
-export interface ListAgentFsBranchesQuery {
+export interface ListAgentHarborFsBranchesQuery {
   workspacePath?: string;
   sessionId?: string;
 }
 
-export interface CreateAgentFsBranchRequest {
+export interface CreateAgentHarborFsBranchRequest {
   fromSnapshot: string;
   name?: string;
   sessionId?: string;
@@ -6217,7 +6217,7 @@ export interface SessionRecordingResponse {
   moments: SessionMoment[];
 }
 
-export interface AgentFsBranchReference {
+export interface AgentHarborFsBranchReference {
   kind: 'branch';
   id: string;
 }
@@ -6227,7 +6227,7 @@ export interface SessionReference {
   id: string;
 }
 
-export interface AgentFsBranchInfo {
+export interface AgentHarborFsBranchInfo {
   id: string;
   name?: string;
   workspacePath: string;
@@ -6238,17 +6238,17 @@ export interface AgentFsBranchInfo {
   updatedAt: string;
 }
 
-export interface ListAgentFsBranchesResponse {
-  branches: AgentFsBranchInfo[];
+export interface ListAgentHarborFsBranchesResponse {
+  branches: AgentHarborFsBranchInfo[];
 }
 
-export interface DeleteAgentFsBranchResponse {
+export interface DeleteAgentHarborFsBranchResponse {
   id: string;
   deleted: boolean;
 }
 
-export interface AgentFsBranchDiffResponse {
-  subject: AgentFsBranchReference;
+export interface AgentHarborFsBranchDiffResponse {
+  subject: AgentHarborFsBranchReference;
   from: SnapshotReference;
   to: SnapshotReference;
   diff: string;
@@ -6405,7 +6405,7 @@ export interface SessionFileDiffResponse {
   snapshot: SnapshotReference;
 }
 
-export interface AgentFsBranchFileDocument {
+export interface AgentHarborFsBranchFileDocument {
   blob: Blob;
   status: number;
   contentType?: string;
@@ -6418,7 +6418,7 @@ export interface AgentFsBranchFileDocument {
   headers: Headers;
 }
 
-export interface AgentFsBlobDocument {
+export interface AgentHarborFsBlobDocument {
   blob: Blob;
   status: number;
   contentType?: string;
@@ -6428,14 +6428,14 @@ export interface AgentFsBlobDocument {
   headers: Headers;
 }
 
-export type AgentFsAhrIncludeSnapshot = 'full' | 'slim';
+export type AgentHarborFsAhrIncludeSnapshot = 'full' | 'slim';
 
-export interface AgentFsAhrExportQuery {
-  includeSnapshot?: AgentFsAhrIncludeSnapshot;
+export interface AgentHarborFsAhrExportQuery {
+  includeSnapshot?: AgentHarborFsAhrIncludeSnapshot;
   token?: string;
 }
 
-export interface AgentFsAhrDocument {
+export interface AgentHarborFsAhrDocument {
   blob: Blob;
   status: number;
   contentType?: string;
@@ -6445,7 +6445,7 @@ export interface AgentFsAhrDocument {
   sourceId?: string;
   snapshotId?: string;
   manifestHash?: string;
-  includeSnapshot?: AgentFsAhrIncludeSnapshot | string;
+  includeSnapshot?: AgentHarborFsAhrIncludeSnapshot | string;
   carriedBlobs?: number;
   carriedBytes?: number;
   headers: Headers;
@@ -6477,18 +6477,18 @@ export interface BranchFsConflictMetadata {
   expectedHead: string;
 }
 
-export interface AgentFsManifestQuery {
+export interface AgentHarborFsManifestQuery {
   prefix?: string;
   limit?: number;
   cursor?: string;
   token?: string;
 }
 
-export type AgentFsManifestEntryKind = 'file' | 'directory' | 'symlink';
+export type AgentHarborFsManifestEntryKind = 'file' | 'directory' | 'symlink';
 
-export interface AgentFsManifestEntry {
+export interface AgentHarborFsManifestEntry {
   path: string;
-  kind: AgentFsManifestEntryKind;
+  kind: AgentHarborFsManifestEntryKind;
   hash: string;
   size: number;
   mode: number;
@@ -6497,19 +6497,19 @@ export interface AgentFsManifestEntry {
   mtimeNanos?: number;
 }
 
-export interface AgentFsManifestResponse {
+export interface AgentHarborFsManifestResponse {
   version: number;
   sourceKind: string;
   sourceId: string;
   snapshotId: string;
   algorithm: string;
   manifestHash: string;
-  entries: AgentFsManifestEntry[];
+  entries: AgentHarborFsManifestEntry[];
   totalEntries: number;
   nextCursor?: string;
 }
 
-export interface AgentFsMaterializationStatus {
+export interface AgentHarborFsMaterializationStatus {
   state: string;
   filesTotal: number;
   filesMaterialized: number;
@@ -6517,7 +6517,7 @@ export interface AgentFsMaterializationStatus {
   bytesMaterialized: number;
 }
 
-export interface AgentFsFetchStatus {
+export interface AgentHarborFsFetchStatus {
   state: string;
   blobsTotal: number;
   blobsFetched: number;
@@ -6526,12 +6526,12 @@ export interface AgentFsFetchStatus {
   missingBlobs: string[];
 }
 
-export interface AgentFsVerifiedBlobEvidence {
+export interface AgentHarborFsVerifiedBlobEvidence {
   hash: string;
   size: number;
 }
 
-export interface AgentFsImportErrorEvidence {
+export interface AgentHarborFsImportErrorEvidence {
   kind: string;
   path?: string;
   expectedHash?: string;
@@ -6539,7 +6539,7 @@ export interface AgentFsImportErrorEvidence {
   message: string;
 }
 
-export interface AgentFsImportEvidence {
+export interface AgentHarborFsImportEvidence {
   importId: string;
   sourceBaseUrl: string;
   sourceBranchId: string;
@@ -6548,29 +6548,29 @@ export interface AgentFsImportEvidence {
   localBlobHits: number;
   snapshotIndexEntries?: number;
   snapshotIndexBlobReads?: number;
-  verifiedBlobs: AgentFsVerifiedBlobEvidence[];
-  errors: AgentFsImportErrorEvidence[];
+  verifiedBlobs: AgentHarborFsVerifiedBlobEvidence[];
+  errors: AgentHarborFsImportErrorEvidence[];
 }
 
-export interface AgentFsBranchStatusResponse {
+export interface AgentHarborFsBranchStatusResponse {
   branchId: string;
   headSnapshotId: string;
   source: string;
   writable: boolean;
   mutationMode: string;
   forkedFrom?: string;
-  materialization: AgentFsMaterializationStatus;
-  fetch: AgentFsFetchStatus;
-  import?: AgentFsImportEvidence;
+  materialization: AgentHarborFsMaterializationStatus;
+  fetch: AgentHarborFsFetchStatus;
+  import?: AgentHarborFsImportEvidence;
 }
 
-export interface AgentFsPrefetchRequest {
+export interface AgentHarborFsPrefetchRequest {
   prefixes?: string[];
   globs?: string[];
   limit?: number;
 }
 
-export interface AgentFsPrefetchResponse {
+export interface AgentHarborFsPrefetchResponse {
   branchId: string;
   requestedBlobs: number;
   fetchedBlobs: number;
@@ -6578,28 +6578,28 @@ export interface AgentFsPrefetchResponse {
   alreadyLocalBlobs: number;
 }
 
-export type AgentFsImportMaterializationMode = 'lazy' | 'full-ahr';
+export type AgentHarborFsImportMaterializationMode = 'lazy' | 'full-ahr';
 
-export interface CreateAgentFsImportRequest {
+export interface CreateAgentHarborFsImportRequest {
   url: string;
   token?: string;
-  materializationMode?: AgentFsImportMaterializationMode;
+  materializationMode?: AgentHarborFsImportMaterializationMode;
 }
 
-export interface CreateAgentFsImportResponse {
+export interface CreateAgentHarborFsImportResponse {
   importId: string;
   branchId: string;
   mountPath: string;
   sourceUrl: string;
 }
 
-export interface CreateAgentFsShareRequest {
+export interface CreateAgentHarborFsShareRequest {
   identifier: string;
   scope: 'branch' | 'snapshot' | string;
   ttl: string;
 }
 
-export interface CreateAgentFsShareResponse {
+export interface CreateAgentHarborFsShareResponse {
   tokenId: string;
   token: string;
   identifier: string;
@@ -6608,7 +6608,7 @@ export interface CreateAgentFsShareResponse {
   url: string;
 }
 
-export interface DeleteAgentFsShareResponse {
+export interface DeleteAgentHarborFsShareResponse {
   tokenId: string;
   revoked: boolean;
 }

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Windows: AHR export/import materialization reads the imported repo through the
-// AgentFS import filesystem mount, which is FUSE/FSKit-based. The server returns
-// 501 "AgentFS import filesystem mounts are implemented on Linux and macOS"
+// AgentHarborFS import filesystem mount, which is FUSE/FSKit-based. The server returns
+// 501 "AgentHarborFS import filesystem mounts are implemented on Linux and macOS"
 // because the WinFSP port does not yet cover it, so this suite is gated off on
 // Windows.
 #![cfg(not(target_os = "windows"))]
@@ -19,9 +19,9 @@ use std::{
 
 use ah_recorder::{AhrSnapshotPayloadReader, SnapshotBlobPayload};
 use ah_rest_api_contract::{
-    AgentFsAhrExportQuery, AgentFsAhrIncludeSnapshot, AgentFsManifestEntry,
-    AgentFsManifestEntryKind, AgentFsManifestResponse, CreateAgentFsBranchRequest,
-    CreateSnapshotRequest,
+    AgentHarborFsAhrExportQuery, AgentHarborFsAhrIncludeSnapshot, AgentHarborFsManifestEntry,
+    AgentHarborFsManifestEntryKind, AgentHarborFsManifestResponse,
+    CreateAgentHarborFsBranchRequest, CreateSnapshotRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient, RestClientError};
 use ah_rest_server::{
@@ -190,9 +190,9 @@ fn init_git_workspace(root: &Path) -> anyhow::Result<PathBuf> {
 }
 
 fn manifest_entry<'a>(
-    manifest: &'a AgentFsManifestResponse,
+    manifest: &'a AgentHarborFsManifestResponse,
     path: &str,
-) -> &'a AgentFsManifestEntry {
+) -> &'a AgentHarborFsManifestEntry {
     manifest
         .entries
         .iter()
@@ -200,29 +200,30 @@ fn manifest_entry<'a>(
         .unwrap_or_else(|| panic!("manifest should contain {path}"))
 }
 
-fn assert_git_metadata_manifest(manifest: &AgentFsManifestResponse) {
+fn assert_git_metadata_manifest(manifest: &AgentHarborFsManifestResponse) {
     assert_eq!(
         manifest_entry(manifest, ".git/HEAD").kind,
-        AgentFsManifestEntryKind::File
+        AgentHarborFsManifestEntryKind::File
     );
     assert_eq!(
         manifest_entry(manifest, ".git/index").kind,
-        AgentFsManifestEntryKind::File
+        AgentHarborFsManifestEntryKind::File
     );
     assert!(
         manifest.entries.iter().any(|entry| {
-            entry.kind == AgentFsManifestEntryKind::File && entry.path.starts_with(".git/objects/")
+            entry.kind == AgentHarborFsManifestEntryKind::File
+                && entry.path.starts_with(".git/objects/")
         }),
         "manifest must include .git object files for native git history"
     );
 }
 
-fn manifest_blob_sizes(manifest: &AgentFsManifestResponse) -> BTreeMap<String, u64> {
+fn manifest_blob_sizes(manifest: &AgentHarborFsManifestResponse) -> BTreeMap<String, u64> {
     let mut expected = BTreeMap::new();
     for entry in manifest
         .entries
         .iter()
-        .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+        .filter(|entry| entry.kind != AgentHarborFsManifestEntryKind::Directory)
     {
         if let Some(previous) = expected.insert(entry.hash.clone(), entry.size) {
             assert_eq!(
@@ -236,7 +237,7 @@ fn manifest_blob_sizes(manifest: &AgentFsManifestResponse) -> BTreeMap<String, u
 }
 
 fn assert_payload_carries_all_manifest_blobs(
-    manifest: &AgentFsManifestResponse,
+    manifest: &AgentHarborFsManifestResponse,
     blobs: &BTreeMap<String, SnapshotBlobPayload>,
 ) {
     let expected = manifest_blob_sizes(manifest);
@@ -260,8 +261,10 @@ fn assert_payload_carries_all_manifest_blobs(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_ahr_export_import_materializes_native_git_repo() -> anyhow::Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
-        ci_skip_tracker::skip!("AgentFS AHR import mount tests require loaded macFUSE on macOS");
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "AgentHarborFS AHR import mount tests require loaded macFUSE on macOS"
+        );
     }
 
     let mut log = TestLog::new("native-git");
@@ -281,27 +284,30 @@ async fn e2e_ahr_export_import_materializes_native_git_repo() -> anyhow::Result<
         })
         .await?;
     let branch = source_client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: snapshot.id.clone(),
             session_id: Some("m53-native-git".to_string()),
             name: Some("m53-native-git".to_string()),
         })
         .await?;
-    let manifest = source_client.get_agentfs_branch_manifest(&branch.id, None).await?.manifest;
+    let manifest = source_client
+        .get_agentharborfs_branch_manifest(&branch.id, None)
+        .await?
+        .manifest;
     assert_git_metadata_manifest(&manifest);
     let expected_branch_blobs = manifest_blob_sizes(&manifest);
     let expected_branch_bytes: u64 = expected_branch_blobs.values().copied().sum();
 
-    let full_query = AgentFsAhrExportQuery {
-        include_snapshot: Some(AgentFsAhrIncludeSnapshot::Full),
+    let full_query = AgentHarborFsAhrExportQuery {
+        include_snapshot: Some(AgentHarborFsAhrIncludeSnapshot::Full),
         token: None,
     };
-    let slim_query = AgentFsAhrExportQuery {
-        include_snapshot: Some(AgentFsAhrIncludeSnapshot::Slim),
+    let slim_query = AgentHarborFsAhrExportQuery {
+        include_snapshot: Some(AgentHarborFsAhrIncludeSnapshot::Slim),
         token: None,
     };
     let slim_err = source_client
-        .download_agentfs_branch_ahr(&branch.id, Some(&slim_query))
+        .download_agentharborfs_branch_ahr(&branch.id, Some(&slim_query))
         .await
         .expect_err("daemon should reject unsupported slim REST AHR export honestly");
     match slim_err {
@@ -316,8 +322,9 @@ async fn e2e_ahr_export_import_materializes_native_git_repo() -> anyhow::Result<
         other => panic!("unexpected slim AHR export error: {other:?}"),
     }
 
-    let branch_ahr =
-        source_client.download_agentfs_branch_ahr(&branch.id, Some(&full_query)).await?;
+    let branch_ahr = source_client
+        .download_agentharborfs_branch_ahr(&branch.id, Some(&full_query))
+        .await?;
     assert_eq!(
         branch_ahr.content_type.as_deref(),
         Some("application/vnd.ah.ahr")
@@ -340,12 +347,14 @@ async fn e2e_ahr_export_import_materializes_native_git_repo() -> anyhow::Result<
     assert_eq!(branch_ahr.carried_blobs, Some(expected_branch_blobs.len()));
     assert_eq!(branch_ahr.carried_bytes, Some(expected_branch_bytes));
 
-    let snapshot_manifest =
-        source_client.get_agentfs_snapshot_manifest(&snapshot.id, None).await?.manifest;
+    let snapshot_manifest = source_client
+        .get_agentharborfs_snapshot_manifest(&snapshot.id, None)
+        .await?
+        .manifest;
     let expected_snapshot_blobs = manifest_blob_sizes(&snapshot_manifest);
     let expected_snapshot_bytes: u64 = expected_snapshot_blobs.values().copied().sum();
     let snapshot_ahr = source_client
-        .download_agentfs_snapshot_ahr(&snapshot.id, Some(&full_query))
+        .download_agentharborfs_snapshot_ahr(&snapshot.id, Some(&full_query))
         .await?;
     assert_eq!(snapshot_ahr.source_kind.as_deref(), Some("snapshot"));
     assert_eq!(
@@ -387,7 +396,8 @@ async fn e2e_ahr_export_import_materializes_native_git_repo() -> anyhow::Result<
         .entries
         .iter()
         .find(|entry| {
-            entry.kind == AgentFsManifestEntryKind::File && entry.path.starts_with(".git/objects/")
+            entry.kind == AgentHarborFsManifestEntryKind::File
+                && entry.path.starts_with(".git/objects/")
         })
         .expect("AHR manifest should contain a .git object file");
     assert!(payload.blobs.contains_key(&git_head.hash));
@@ -408,7 +418,7 @@ async fn e2e_ahr_export_import_materializes_native_git_repo() -> anyhow::Result<
     let ahr_bytes = branch_ahr.bytes.clone();
     source_server.stop().await;
 
-    let imported = receiver_client.create_agentfs_ahr_import(ahr_bytes).await?;
+    let imported = receiver_client.create_agentharborfs_ahr_import(ahr_bytes).await?;
     let mount_path = PathBuf::from(&imported.mount_path);
     assert_eq!(
         fs::read(mount_path.join("src/lib.rs"))?,
@@ -448,7 +458,7 @@ async fn e2e_ahr_export_import_materializes_native_git_repo() -> anyhow::Result<
         branch_ahr.bytes.len(),
         mount_path.display()
     ));
-    receiver_client.delete_agentfs_import(&imported.import_id).await?;
+    receiver_client.delete_agentharborfs_import(&imported.import_id).await?;
     receiver_server.stop().await;
     Ok(())
 }

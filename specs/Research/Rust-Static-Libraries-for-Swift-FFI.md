@@ -16,61 +16,61 @@ When building Rust crates for integration with Swift (or other languages) via FF
 
 ```
 Workspace:
-├── agentfs-core (rlib) - Core functionality
-├── agentfs-proto (rlib) - Protocol types
-├── agentfs-fskit-ffi (staticlib) - Umbrella crate for Swift
-    └── Depends on: agentfs-core, agentfs-proto
+├── agentharborfs-core (rlib) - Core functionality
+├── agentharborfs-proto (rlib) - Protocol types
+├── agentharborfs-fskit-ffi (staticlib) - Umbrella crate for Swift
+    └── Depends on: agentharborfs-core, agentharborfs-proto
     └── Exports: extern "C" functions for Swift
 ```
 
 ### Current Implementation Status
 
-✅ **Working**: The `agentfs-ffi` crate can be built as a static library with dependencies on regular Rust crates. This was the correct approach all along.
+✅ **Working**: The `agentharborfs-ffi` crate can be built as a static library with dependencies on regular Rust crates. This was the correct approach all along.
 
 ### Implementation Details
 
-The existing `agentfs-ffi` crate already follows the umbrella pattern:
+The existing `agentharborfs-ffi` crate already follows the umbrella pattern:
 
 1. **Cargo.toml Configuration**:
 
    ```toml
    [package]
-   name = "agentfs-ffi"
+   name = "agentharborfs-ffi"
    version = "0.1.0"
 
    [lib]
    crate-type = ["cdylib", "staticlib"]  # Both dynamic and static
 
    [dependencies]
-   agentfs-core = { path = "../agentfs-core" }
-   agentfs-proto = { path = "../agentfs-proto" }
+   agentharborfs-core = { path = "../agentharborfs-core" }
+   agentharborfs-proto = { path = "../agentharborfs-proto" }
    ```
 
 2. **Build Process**:
 
    ```bash
-   cargo build --package agentfs-ffi --release --target aarch64-apple-darwin
-   # Produces: target/aarch64-apple-darwin/release/libagentfs_ffi.a
+   cargo build --package agentharborfs-ffi --release --target aarch64-apple-darwin
+   # Produces: target/aarch64-apple-darwin/release/libagentharborfs_ffi.a
    ```
 
 3. **Universal Binary Creation**:
 
    ```bash
    # Build for both architectures
-   cargo build --package agentfs-ffi --release --target aarch64-apple-darwin
-   cargo build --package agentfs-ffi --release --target x86_64-apple-darwin
+   cargo build --package agentharborfs-ffi --release --target aarch64-apple-darwin
+   cargo build --package agentharborfs-ffi --release --target x86_64-apple-darwin
 
    # Create universal binary
    lipo -create \
-     target/aarch64-apple-darwin/release/libagentfs_ffi.a \
-     target/x86_64-apple-darwin/release/libagentfs_ffi.a \
-     -output libagentfs_ffi.a
+     target/aarch64-apple-darwin/release/libagentharborfs_ffi.a \
+     target/x86_64-apple-darwin/release/libagentharborfs_ffi.a \
+     -output libagentharborfs_ffi.a
    ```
 
 ### Swift Integration
 
 1. **Generate C Headers**:
-   - Use `cbindgen` to generate `agentfs_fskit_ffi.h`
+   - Use `cbindgen` to generate `agentharborfs_fskit_ffi.h`
    - Include in Swift project via bridging header
 
 2. **Link Static Library**:

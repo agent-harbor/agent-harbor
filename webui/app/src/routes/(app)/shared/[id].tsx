@@ -25,7 +25,7 @@ import { createRecordingClient } from '@agent-harbor/webui-shared/lib/recording-
  * Session-Sharing M16: bind the M13 follower recording RPCs (deliberately kept
  * out of the published OpenAPI schema) to the read-only viewer, reusing the live
  * client's base URL, plus the existing `/snapshots/{id}/diff` consumption for
- * the moment↔AgentFS-snapshot browse/diff affordance.
+ * the moment↔AgentHarborFS-snapshot browse/diff affordance.
  */
 function createRecordingBoundary(): SharedSessionRecordingBoundary {
   const recordingClient = createRecordingClient(apiClient.getBaseUrl());
@@ -38,10 +38,10 @@ function createRecordingBoundary(): SharedSessionRecordingBoundary {
     },
     // Session-wide fs-snapshot list backing the read-only full-tree browser.
     fetchFsSnapshots: id => apiClient.listSessionFsSnapshots(id),
-    // Session's AgentFS branches backing the read-only branch side-panel. Read
+    // Session's AgentHarborFS branches backing the read-only branch side-panel. Read
     // supplies data only — the browser stays `readOnly`, so no branch mutation
     // is reachable.
-    fetchBranches: id => apiClient.listAgentFsBranches({ sessionId: id }),
+    fetchBranches: id => apiClient.listAgentHarborFsBranches({ sessionId: id }),
   };
 }
 

@@ -47,7 +47,7 @@ ah branch delete <BRANCH>           # delete a branch
 
 - `AH_BRANCH_ID` — the branch identifier
 - `AH_BRANCH_PATH` — absolute path to the branch root
-- `AH_SNAPSHOT_PROVIDER` — the provider that created this branch (git, zfs, btrfs, agentfs)
+- `AH_SNAPSHOT_PROVIDER` — the provider that created this branch (git, zfs, btrfs, agentharborfs)
 - CWD is set to the branch path
 
 ### `ah claude`, `ah codex`, `ah goose`, `ah opencode`, etc
@@ -163,17 +163,17 @@ nested child processes — hooks, sub-agents, and sandbox processes may not
 inherit them. Instead, context is communicated through **files at well-known
 paths**, following the same pattern as the sandbox context mechanism.
 
-### AgentFS branches: `/.agentfs/context`
+### AgentHarborFS branches: `/.agentharborfs/context`
 
-When a process is inside an AgentFS branch, the virtual `/.agentfs/context`
-file is served by AgentFS itself. It contains JSON with the branch metadata:
+When a process is inside an AgentHarborFS branch, the virtual `/.agentharborfs/context`
+file is served by AgentHarborFS itself. It contains JSON with the branch metadata:
 
 ```json
 {
-  "provider": "agentfs",
+  "provider": "agentharborfs",
   "branch_id": "a1b2c3d4e5f67890",
-  "workspace_token": "agentfs:branch:a1b2c3d4e5f67890",
-  "daemon_socket": "/run/user/1000/agentfs.sock"
+  "workspace_token": "agentharborfs:branch:a1b2c3d4e5f67890",
+  "daemon_socket": "/run/user/1000/agentharborfs.sock"
 }
 ```
 
@@ -194,11 +194,11 @@ that's mounted inside the sandbox's mount namespace:
 }
 ```
 
-### Non-AgentFS branches (git, ZFS, Btrfs): `.ah/branch-context`
+### Non-AgentHarborFS branches (git, ZFS, Btrfs): `.ah/branch-context`
 
-For branches created with non-AgentFS providers (where we don't control
+For branches created with non-AgentHarborFS providers (where we don't control
 the filesystem layer), a physical `.ah/branch-context` file is written to
-the workspace root. This is less robust than the AgentFS approach (it can
+the workspace root. This is less robust than the AgentHarborFS approach (it can
 be accidentally deleted) but works for git-based workflows:
 
 ```json
@@ -214,9 +214,9 @@ be accidentally deleted) but works for git-based workflows:
 `ah agent fs snapshot` discovers its provider through this priority chain:
 
 1. `--fs-snapshots <PROVIDER>` CLI flag (explicit override)
-2. `/.agentfs/context` virtual file (AgentFS branch)
+2. `/.agentharborfs/context` virtual file (AgentHarborFS branch)
 3. `/run/ah/sandbox-context` file (sandbox)
-4. `.ah/branch-context` file in workspace root (non-AgentFS branch)
+4. `.ah/branch-context` file in workspace root (non-AgentHarborFS branch)
 5. `ah_fs_snapshots::provider_for(&cwd)` auto-detection (fallback)
 
 ### Environment Variables (Supplementary Only)

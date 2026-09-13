@@ -18,7 +18,7 @@ function session(overrides: Partial<Session> = {}): Session {
     prompt: 'Open the IDE from task details',
     vcs: { repo_url: 'https://github.com/acme/repo', branch: 'main' },
     runtime: { type: 'local' },
-    workspace: { snapshotProvider: 'agentfs', mountPath: '/workspace/Agent Harbor' },
+    workspace: { snapshotProvider: 'agentharborfs', mountPath: '/workspace/Agent Harbor' },
     agent: { type: 'claude-code', version: 'latest' },
     links: {
       self: '/api/v1/sessions/session-rest-m13',
@@ -80,7 +80,7 @@ describe('OpenInIdeButton', () => {
         session={session({
           runtime: { type: 'devcontainer' },
           workspace: {
-            snapshotProvider: 'agentfs',
+            snapshotProvider: 'agentharborfs',
             mountPath: '/workspace/Agent Harbor',
             host: 'builder-01.example.com',
             devcontainerDetails: { name: 'agent-devcontainer' },

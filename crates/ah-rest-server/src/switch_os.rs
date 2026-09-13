@@ -63,12 +63,12 @@
 //!
 //! **M3** layers a *pure performance* optimization onto the M1 handoff and the
 //! M2 materialization — correctness is IDENTICAL with or without it, because both
-//! additions do nothing more than change what M2's [`agentfs_cas::BlobStore::has_blob`]
+//! additions do nothing more than change what M2's [`agentharborfs_cas::BlobStore::has_blob`]
 //! presence-skip finds already present on the target:
 //!
 //! - **Placement preference.** When migrating within a multi-OS fleet, the server
 //!   asks the pluggable [`FleetPlacement`] seam whether any candidate host already
-//!   holds the fenced [`agentfs_cas::SnapshotId`] (e.g. a synced follower's host).
+//!   holds the fenced [`agentharborfs_cas::SnapshotId`] (e.g. a synced follower's host).
 //!   If one does, that host becomes the *preferred* target so M2's content-addressed
 //!   import is a cache hit. This preference is passed to
 //!   [`TargetExecutorProvisioner::provision_target`] as `preferred_host`; the
@@ -90,7 +90,7 @@
 
 use std::sync::Arc;
 
-use agentfs_cas::SnapshotId;
+use agentharborfs_cas::SnapshotId;
 use ah_domain_types::OperatingSystem;
 use ah_local_db::{
     AnyPool, IntendParams, LeaseKind, LeaseState, LeaseStore, TeamId, TenantContext,
@@ -249,8 +249,8 @@ impl FleetPlacement for NoFleetPlacement {
 /// a working tree and does NOT constitute a second migration path — it only
 /// populates the CAS that the one M2 import reads.
 ///
-/// Production wires this to the AgentFS snapshot/blob publish surface; tests
-/// supply an in-memory double backed by a real [`agentfs_cas::DiskBlobStore`], so
+/// Production wires this to the AgentHarborFS snapshot/blob publish surface; tests
+/// supply an in-memory double backed by a real [`agentharborfs_cas::DiskBlobStore`], so
 /// the published blobs are the very ones `has_blob` later reports present.
 #[async_trait]
 pub trait SnapshotPublisher: Send + Sync {

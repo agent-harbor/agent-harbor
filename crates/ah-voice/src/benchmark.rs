@@ -111,7 +111,7 @@ impl Default for VoiceBenchmarkConfig {
                 VoiceBenchmarkSuite::Pipeline,
             ],
             domain_terms: vec![
-                "AgentFS".to_string(),
+                "AgentHarborFS".to_string(),
                 "ACP".to_string(),
                 "MCP".to_string(),
                 "Slint".to_string(),

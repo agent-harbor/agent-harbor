@@ -685,9 +685,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     // response-consumer loop inside `spawn_local_reconciler`.
                     // M16: inject a control-transport BranchControl so the
                     // reconciler gains a first-class inventory of *logical*
-                    // AgentFS branches (which the path-based FSKit/FUSE
+                    // AgentHarborFS branches (which the path-based FSKit/FUSE
                     // inventories cannot see). Uses the default mount; lists
-                    // gracefully (empty) when no AgentFS control plane is up.
+                    // gracefully (empty) when no AgentHarborFS control plane is up.
                     let branch_control: std::sync::Arc<
                         dyn ah_fs_snapshots::resource_provider::BranchControl,
                     > = std::sync::Arc::new(crate::agent::branch::TransportBranchControl::new(
@@ -910,7 +910,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // `/vm-sessions/launch` handler can register routes for the
         // sessions it dispatches `ExecuteAgent` against. Without this
         // the router is `None` and `GET /sessions/{id}/diff` falls back
-        // to the host's local AgentFS / git worktree instead of pulling
+        // to the host's local AgentHarborFS / git worktree instead of pulling
         // the live workspace state over the executor's enrollment QUIC
         // channel. The router is read by the REST handler via the
         // `dyn ExecutorSessionRouter` cast; the trait's new

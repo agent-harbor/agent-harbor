@@ -3,8 +3,8 @@
   "corpus_id": "voice-local-l10-real-seed",
   "cases": [
     {
-      "id": "noise-accent-agentfs",
-      "reference": "Harbor please check AgentFS status after the ZFS import",
+      "id": "noise-accent-agentharborfs",
+      "reference": "Harbor please check AgentHarborFS status after the ZFS import",
       "phenomena": [
         "microphone_noise",
         "accent",

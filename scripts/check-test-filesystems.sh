@@ -189,8 +189,8 @@ fi
 
 echo ""
 
-# Check FUSE/AgentFS status
-echo "FUSE/AgentFS Status:"
+# Check FUSE/AgentHarborFS status
+echo "FUSE/AgentHarborFS Status:"
 if [ -f "$FUSE_PID_FILE" ]; then
   FUSE_PID=$(cat "$FUSE_PID_FILE" 2>/dev/null || echo "")
   if [ -n "$FUSE_PID" ] && kill -0 "$FUSE_PID" 2>/dev/null; then
@@ -209,7 +209,7 @@ if mount | grep -q "$FUSE_MOUNT_POINT"; then
   else
     echo "  ❌ Mount point is not writable"
   fi
-  if [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
+  if [ -f "$FUSE_MOUNT_POINT/.agentharborfs/control" ]; then
     echo "  ✅ Control file accessible"
   else
     echo "  ❌ Control file not accessible"
@@ -228,16 +228,16 @@ fi
 
 echo ""
 
-# Check FSKit/AgentFS status (macOS only)
-echo "FSKit/AgentFS InMemory Status:"
+# Check FSKit/AgentHarborFS status (macOS only)
+echo "FSKit/AgentHarborFS InMemory Status:"
 if [[ "$(uname -s)" == "Darwin" ]]; then
   echo "  ✅ Running on macOS"
 
   # Check if extension is activated
   if pluginkit -m -p com.apple.fskit.fsmodule 2>/dev/null | grep -q "com.agentharbor.AgentHarbor.AgentHarborFS"; then
-    echo "  ✅ AgentFS FSKit extension is activated"
+    echo "  ✅ AgentHarborFS FSKit extension is activated"
   else
-    echo "  ❌ AgentFS FSKit extension is not activated"
+    echo "  ❌ AgentHarborFS FSKit extension is not activated"
     echo "     Activate in System Settings → General → Login Items & Extensions"
   fi
 
@@ -293,8 +293,8 @@ fi
 
 echo ""
 
-# Check FSKit/AgentFS BumpAllocator status (macOS only)
-echo "FSKit/AgentFS BumpAllocator Status:"
+# Check FSKit/AgentHarborFS BumpAllocator status (macOS only)
+echo "FSKit/AgentHarborFS BumpAllocator Status:"
 if [[ "$(uname -s)" == "Darwin" ]]; then
   if [ -f "$FSKIT_BUMP_FILE" ]; then
     echo "  ✅ BumpAllocator backing file exists ($(du -h "$FSKIT_BUMP_FILE" | cut -f1))"
@@ -363,7 +363,7 @@ if command -v mkfs.btrfs >/dev/null 2>&1 && [ -b "$BTRFS_LOOP" ] && mountpoint -
   BTRFS_READY=true
 fi
 
-if [ -f "$FUSE_PID_FILE" ] && mount | grep -q "$FUSE_MOUNT_POINT" && [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
+if [ -f "$FUSE_PID_FILE" ] && mount | grep -q "$FUSE_MOUNT_POINT" && [ -f "$FUSE_MOUNT_POINT/.agentharborfs/control" ]; then
   FUSE_READY=true
 fi
 
@@ -393,9 +393,9 @@ else
 fi
 
 if $FUSE_READY; then
-  echo "  ✅ FUSE/AgentFS test filesystem ready"
+  echo "  ✅ FUSE/AgentHarborFS test filesystem ready"
 else
-  echo "  ❌ FUSE/AgentFS test filesystem not ready"
+  echo "  ❌ FUSE/AgentHarborFS test filesystem not ready"
 fi
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -406,15 +406,15 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   fi
 
   if $FSKIT_READY; then
-    echo "  ✅ FSKit/AgentFS InMemory test filesystem ready"
+    echo "  ✅ FSKit/AgentHarborFS InMemory test filesystem ready"
   else
-    echo "  ❌ FSKit/AgentFS InMemory test filesystem not ready"
+    echo "  ❌ FSKit/AgentHarborFS InMemory test filesystem not ready"
   fi
 
   if $FSKIT_BUMP_READY; then
-    echo "  ✅ FSKit/AgentFS BumpAllocator test filesystem ready"
+    echo "  ✅ FSKit/AgentHarborFS BumpAllocator test filesystem ready"
   else
-    echo "  ❌ FSKit/AgentFS BumpAllocator test filesystem not ready"
+    echo "  ❌ FSKit/AgentHarborFS BumpAllocator test filesystem not ready"
   fi
 fi
 

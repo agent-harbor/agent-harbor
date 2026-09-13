@@ -15,7 +15,7 @@ name = "ah"
 path = "src/main.rs"
 
 # Windows-only test helper used by
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_interpose_get_final_path_returns_original`
 # to pin the M3.6 `GetFinalPathNameByHandleW` rewrite end-to-end.
 # The integration test launches this binary INSIDE the `ah agent
@@ -26,7 +26,7 @@ name = "get_final_path_probe"
 path = "src/bin/get_final_path_probe.rs"
 
 # Windows-only test helper used by
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts`
 # to pin the M3.7 `NtQueryDirectoryFile` overlay-aware enumeration
 # end-to-end.  Opens a workspace directory via `NtCreateFile(
@@ -39,7 +39,7 @@ name = "nt_query_dir_probe"
 path = "src/bin/nt_query_dir_probe.rs"
 
 # Windows-only test helper used by
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_interpose_deferred_delete_on_close`
 # to pin the M3.9 deferred-delete-on-close timing semantics
 # end-to-end.  Opens a file, duplicates the HANDLE, marks
@@ -56,7 +56,7 @@ path = "src/bin/deferred_delete_probe.rs"
 signal-hook = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-agentfs = { workspace = true }
+agentharborfs = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 core-foundation = { workspace = true }
@@ -120,7 +120,7 @@ windows-sys = { version = "0.60", features = [
 ] }
 
 # Windows-only test helper used by
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink`
 # to pin the M3.10 cross-process DuplicateHandle tracking.  The
 # parent process opens a workspace file, marks it delete-on-close,
@@ -163,19 +163,19 @@ path = "tests/milestone_lint_installed_version_activation_docs.rs"
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:
 # - git: all platforms
-# - agentfs: Linux (FUSE), macOS (interpose), Windows (WinFSP)
+# - agentharborfs: Linux (FUSE), macOS (interpose), Windows (WinFSP)
 # - zfs: Linux, macOS (where ZFS is installed)
 # - btrfs: Linux only (where Btrfs is available)
 default = ["zfs", "btrfs", "embeddings"]
 zfs = ["ah-fs-snapshots/zfs", "ah-snapshot-service/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-rest-server/embeddings", "ah-semantic-index/fastembed"]
-# Opt-in AgentFS lazy import-mounts over FUSE. OFF by default: on macOS this pulls
+# Opt-in AgentHarborFS lazy import-mounts over FUSE. OFF by default: on macOS this pulls
 # `fuser`, which hard-links macFUSE (libfuse.2.dylib) — unshippable in the
-# hardened-runtime app (see ah-rest-server's `agentfs-import-fuse`). Enable for dev
-# builds that need macOS FUSE import mounts: `cargo build -p ah-cli --features agentfs-import-fuse`.
+# hardened-runtime app (see ah-rest-server's `agentharborfs-import-fuse`). Enable for dev
+# builds that need macOS FUSE import mounts: `cargo build -p ah-cli --features agentharborfs-import-fuse`.
 # On Linux `fuser` is always linked regardless of this feature.
-agentfs-import-fuse = ["ah-rest-server/agentfs-import-fuse"]
+agentharborfs-import-fuse = ["ah-rest-server/agentharborfs-import-fuse"]
 test-support = []
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
@@ -230,9 +230,9 @@ agent-client-protocol = { workspace = true }
 ah-browser-detect = { workspace = true }
 rookie = { workspace = true }
 
-# AgentFS dependencies
-agentfs-core = { workspace = true }
-agentfs-proto = { workspace = true }
+# AgentHarborFS dependencies
+agentharborfs-core = { workspace = true }
+agentharborfs-proto = { workspace = true }
 ah-access-pointd = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
@@ -365,7 +365,7 @@ dunce = "1.0"
 # session keystore under the isolated home.
 keyring-core = "1.0"
 
-# SSZ serialization (matching agentfs-proto)
+# SSZ serialization (matching agentharborfs-proto)
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 fs2 = { workspace = true }
@@ -471,7 +471,7 @@ dockerfile-parser = { workspace = true }
 # `dunce` (used by tests to compute the expected repo path spelling, avoiding
 # the Windows \\?\ extended-length prefix) now lives in [dependencies], which
 # test targets inherit — see the comment there.
-# T15.3 Schema validation tests - agentfs-proto already in main dependencies
+# T15.3 Schema validation tests - agentharborfs-proto already in main dependencies
 ethereum_ssz = { workspace = true }
 futures-core = "0.3"
 http = "1"
@@ -504,7 +504,7 @@ tui-testing = { workspace = true }
 x509-parser = "0.16"
 
 # `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on
-# `FsSnapshotsType::AgentfsFuse` that only matters for downstream re-export
+# `FsSnapshotsType::AgentHarborFsFuse` that only matters for downstream re-export
 # users; the ah-cli build itself does not toggle this feature, so register it
 # here to keep `unexpected_cfgs` (a check-cfg lint) quiet without weakening
 # the rest of the workspace's lint posture.

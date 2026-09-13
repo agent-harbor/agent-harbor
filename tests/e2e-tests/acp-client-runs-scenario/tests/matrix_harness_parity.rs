@@ -626,8 +626,8 @@ async fn run_with_rest_harness(
 
     // Build and run the harness.
     // Explicitly set "in_place" working copy mode because the default (None) causes
-    // the REST server to use "auto", which attempts AgentFS/overlay provisioning.
-    // AgentFS requires a FUSE mount and is not available in the test environment.
+    // the REST server to use "auto", which attempts AgentHarborFS/overlay provisioning.
+    // AgentHarborFS requires a FUSE mount and is not available in the test environment.
     let mut harness = RestTaskHarnessBuilder::new(scenario_path.to_path_buf())
         .working_dir(temp_dir.path().to_path_buf())
         .working_copy_mode("in_place")

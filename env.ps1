@@ -787,7 +787,7 @@ foreach ($shimPath in @($opencodeShim, $codexShim, $codexAcpShim, $claudeShim, $
   }
 }
 if (-not $winfspInstalled) {
-  Write-Host "WARNING: WinFsp driver not installed. AgentFS filesystem hosting will not work."
+  Write-Host "WARNING: WinFsp driver not installed. AgentHarborFS filesystem hosting will not work."
   Write-Host "  Re-run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-devenv\windows-diy-sync.ps1"
 }
 

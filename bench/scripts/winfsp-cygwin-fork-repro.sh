@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Cygwin/MSYS2 bash fork on a WinFsp-backed AgentFS mount: minimal reproducer.
+# Cygwin/MSYS2 bash fork on a WinFsp-backed AgentHarborFS mount: minimal reproducer.
 #
 # Symptom (with cwd inside the WinFsp mount):
 #   bash: fork: Resource temporarily unavailable
@@ -25,7 +25,7 @@
 #   `post_disposition_only_when_necessary`, and the FUSE-compat
 #   reparse-point flags.
 #
-#   See `crates/agentfs-winfsp-host/src/main.rs::~line 1480` for the
+#   See `crates/agentharborfs-winfsp-host/src/main.rs::~line 1480` for the
 #   current settings and the sibling SUB-AGENT TASK that drives the
 #   iteration to find a fork-safe combo.
 #
@@ -40,16 +40,16 @@ fi
 
 usage() {
   cat >&2 <<EOF
-Usage: $0 <agentfs-mount-path>
+Usage: $0 <agentharborfs-mount-path>
 
-  <agentfs-mount-path>  Path inside the AgentFS WinFsp mount.  Typically
-                        \`C:\\Users\\<you>\\AppData\\Local\\AgentHarbor\\agentfs\\branches\\<branch-id>\\\`
-                        once an \`ah agent sandbox --fs-snapshots agentfs-fuse\`
+  <agentharborfs-mount-path>  Path inside the AgentHarborFS WinFsp mount.  Typically
+                        \`C:\\Users\\<you>\\AppData\\Local\\AgentHarbor\\agentharborfs\\branches\\<branch-id>\\\`
+                        once an \`ah agent sandbox --fs-snapshots agentharborfs-fuse\`
                         session is running.
 
 Test:
-  1.  Records the host workspace path the AgentFS daemon was spawned with.
-  2.  cd into <agentfs-mount-path>.
+  1.  Records the host workspace path the AgentHarborFS daemon was spawned with.
+  2.  cd into <agentharborfs-mount-path>.
   3.  Runs a tiny bash subshell tree: \`bash -c "x=\$(date); echo \$x"\` 16x.
   4.  Asserts every subshell exits 0 and prints a line.
   5.  Repeats with a pipeline (\`grep | cut | tr\`) — exercises three
@@ -61,7 +61,7 @@ Any fork failure surfaces as:
 or as a non-zero exit from the inner subshell.
 
 This script is the smallest possible end-to-end reproducer.  A
-sub-agent driving \`crates/agentfs-winfsp-host/src/main.rs\`'s
+sub-agent driving \`crates/agentharborfs-winfsp-host/src/main.rs\`'s
 VolumeParams should iterate against it until the count of failed
 fork attempts (\`FORK_FAILURES=0\`) holds across all iterations.
 EOF

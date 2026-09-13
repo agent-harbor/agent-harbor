@@ -587,8 +587,8 @@ mod tests {
         ).await.unwrap();
 
         idx.index_document(
-            &sample_meta("agentfs.md", "AgentFS", DocType::Spec),
-            "AgentFS is a FUSE-based filesystem that provides transparent file access interception for agents, enabling copy-on-write snapshots and audit logging.",
+            &sample_meta("agentharborfs.md", "AgentHarborFS", DocType::Spec),
+            "AgentHarborFS is a FUSE-based filesystem that provides transparent file access interception for agents, enabling copy-on-write snapshots and audit logging.",
         ).await.unwrap();
 
         // Search for sandbox-related content
@@ -628,13 +628,13 @@ mod tests {
 
         idx.index_document(
             &sample_meta("test.md", "Test", DocType::Spec),
-            "AgentFS provides FUSE-based filesystem access. ACP uses JSON-RPC. sqlite-vec enables vector search.",
+            "AgentHarborFS provides FUSE-based filesystem access. ACP uses JSON-RPC. sqlite-vec enables vector search.",
         ).await.unwrap();
 
         let vocab = idx.vocabulary().await.unwrap();
         assert!(
-            vocab.contains(&"AgentFS".to_string()),
-            "Vocabulary should contain 'AgentFS'"
+            vocab.contains(&"AgentHarborFS".to_string()),
+            "Vocabulary should contain 'AgentHarborFS'"
         );
         assert!(
             vocab.contains(&"ACP".to_string()),
@@ -863,8 +863,8 @@ mod tests {
 
         // Index documents
         idx.index_document(
-            &sample_meta("agentfs.md", "AgentFS", DocType::Spec),
-            "AgentFS is a FUSE-based filesystem that provides transparent file access interception for agents, enabling copy-on-write snapshots and audit logging of all file operations.",
+            &sample_meta("agentharborfs.md", "AgentHarborFS", DocType::Spec),
+            "AgentHarborFS is a FUSE-based filesystem that provides transparent file access interception for agents, enabling copy-on-write snapshots and audit logging of all file operations.",
         ).await.unwrap();
 
         idx.index_document(
@@ -882,7 +882,7 @@ mod tests {
             "The agent memory system stores conversation context, learned preferences, and project-specific knowledge in a persistent key-value store.",
         ).await.unwrap();
 
-        // Semantic query: "how to isolate agent filesystem" should find agentfs and sandbox
+        // Semantic query: "how to isolate agent filesystem" should find agentharborfs and sandbox
         // even though the exact words don't match perfectly
         let hybrid_results = idx
             .query(
@@ -899,11 +899,11 @@ mod tests {
             !hybrid_results.is_empty(),
             "Hybrid search should find results"
         );
-        // Top results should be agentfs.md or sandbox.md (both are about filesystem/isolation)
+        // Top results should be agentharborfs.md or sandbox.md (both are about filesystem/isolation)
         let top_ids: Vec<&str> =
             hybrid_results.iter().take(2).map(|r| r.document.id.as_str()).collect();
         assert!(
-            top_ids.contains(&"agentfs.md") || top_ids.contains(&"sandbox.md"),
+            top_ids.contains(&"agentharborfs.md") || top_ids.contains(&"sandbox.md"),
             "Top hybrid results should include filesystem/isolation docs, got: {:?}",
             top_ids
         );
@@ -925,8 +925,8 @@ mod tests {
             .with_embeddings(Box::new(FastEmbedProvider::new().unwrap()));
 
         idx.index_document(
-            &sample_meta("agentfs.md", "AgentFS", DocType::Spec),
-            "AgentFS is a FUSE-based filesystem providing transparent file interception.",
+            &sample_meta("agentharborfs.md", "AgentHarborFS", DocType::Spec),
+            "AgentHarborFS is a FUSE-based filesystem providing transparent file interception.",
         )
         .await
         .unwrap();
@@ -951,8 +951,8 @@ mod tests {
 
         assert!(!results.is_empty(), "Vector search should find results");
         assert_eq!(
-            results[0].document.id, "agentfs.md",
-            "Vector search should rank AgentFS highest for filesystem query"
+            results[0].document.id, "agentharborfs.md",
+            "Vector search should rank AgentHarborFS highest for filesystem query"
         );
         assert_eq!(results[0].match_type, MatchType::Semantic);
     }

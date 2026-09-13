@@ -22,7 +22,7 @@ const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
 const JSON_END: &str = "\nAH_JSON_END";
 const FOCUSED_PROMPT: &str = "You are an Implementation Agent. Write the focused task README.";
 const SOURCE_PROMPT: &str =
-    "You are a Review Agent. Preview agentfs://branches/branch-preview-task/config.txt.";
+    "You are a Review Agent. Preview agentharborfs://branches/branch-preview-task/config.txt.";
 const FOCUSED_ASSERTION_ID: &str = "ide-task-preview-focused";
 const SOURCE_ASSERTION_ID: &str = "ide-task-preview-source";
 const PREVIEW_BRANCH_NAME: &str = "branch-preview-task";
@@ -84,7 +84,7 @@ async fn scenario_emacs_cross_task_preview() -> Result<()> {
     )
     .await?;
 
-    let requested_uri = format!("agentfs://{}/{PREVIEW_PATH}", branch.id);
+    let requested_uri = format!("agentharborfs://{}/{PREVIEW_PATH}", branch.id);
     let daemon_bytes = read_branch_file(&harness, &branch.id, PREVIEW_PATH).await?;
     assert_eq!(sha256_hex(&daemon_bytes), EXPECTED_SHA256);
     wait_for_task_history_text(
@@ -270,7 +270,7 @@ fn assert_emacs_mode_state(
             assert!(
                 opened["headerLine"].as_str().unwrap_or_default().contains("read-only")
                     && opened["headerLine"].as_str().unwrap_or_default().contains(&branch.id),
-                "header-line banner should warn about the read-only AgentFS preview: {state}"
+                "header-line banner should warn about the read-only AgentHarborFS preview: {state}"
             );
         }
         "switch" | "new-frame" => {
@@ -296,7 +296,10 @@ fn assert_emacs_mode_state(
                 "{mode} must clear stale preview path metadata: {state}"
             );
             assert!(
-                !opened["headerLine"].as_str().unwrap_or_default().contains("AgentFS preview"),
+                !opened["headerLine"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("AgentHarborFS preview"),
                 "{mode} must clear the stale preview header-line banner: {state}"
             );
             assert_eq!(
@@ -388,7 +391,10 @@ fn assert_emacs_warmup_preview_state(
         "{mode} warmup preview should resolve the source branch id: {state}"
     );
     assert!(
-        warmup["headerLine"].as_str().unwrap_or_default().contains("AgentFS preview"),
+        warmup["headerLine"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("AgentHarborFS preview"),
         "{mode} warmup preview should install the preview banner: {state}"
     );
     assert_eq!(

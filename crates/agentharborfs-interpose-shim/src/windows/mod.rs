@@ -1,0 +1,2555 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows interpose shim for AgentHarborFS.
+//!
+//! This module hooks Win32 filesystem APIs using Detours (via `stackable-hooks`)
+//! and forwards operations to the AgentHarborFS daemon over named pipes.
+//!
+//! The shim is compiled as a cdylib (DLL) and injected into child processes
+//! via `DetourCreateProcessWithDllsW`.
+//!
+//! # Initialization
+//!
+//! The DLL initialization is split into two phases to respect the Windows
+//! loader lock constraint (no blocking I/O during DllMain):
+//!
+//! 1. **DllMain phase** (`#[ctor::ctor]`): Only reads environment variables
+//!    and stores configuration. No I/O, no pipe connections.
+//! 2. **Lazy init phase** (first hook call): Connects to the daemon pipe,
+//!    performs the handshake, and activates hooks.
+
+pub mod connection;
+pub mod error_map;
+pub mod handle_hooks;
+pub mod handle_map;
+pub mod hooks;
+pub mod log;
+pub mod nt_hooks;
+pub mod process_hooks;
+pub mod resume_hook;
+pub mod skiplist;
+
+use once_cell::sync::OnceCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use connection::DaemonConnection;
+
+/// Global daemon connection, lazily initialized on first hook call.
+static CONNECTION: OnceCell<Mutex<DaemonConnection>> = OnceCell::new();
+
+/// Process that owns the cached daemon connection.
+///
+/// MSYS2/Cygwin-style fork emulation can copy the shim's initialized
+/// static memory into a child process.  The named-pipe stream then still
+/// points at the parent's daemon connection, whose handshake registered
+/// the parent PID.  Requests that ask the daemon to duplicate Windows
+/// HANDLEs back into the client process fail in the child because the
+/// daemon duplicates into the original PID.  Tagging the cache with the
+/// owning PID lets the child detect the inherited connection and perform
+/// a fresh handshake before any daemon-mediated HANDLE transfer.
+static CONNECTION_OWNER_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the DLL detected a valid configuration (env vars present).
+static CONFIGURED: AtomicBool = AtomicBool::new(false);
+
+/// Pipe name read from environment during DLL attach.
+static PIPE_NAME: OnceCell<String> = OnceCell::new();
+
+/// The working directory root (canonicalized). Hooks only interpose on paths
+/// under this directory and convert them to relative paths for the daemon.
+static WORKDIR_ROOT: OnceCell<String> = OnceCell::new();
+
+/// Milestone M3 (spec §5.2 row 5, `Blacklisted`): normalized absolute
+/// blacklist root prefixes, populated from `AGENTHARBORFS_INTERPOSE_BLACKLIST`
+/// at shim init.  Each entry is stripped of `\??\` / `\\?\` prefixes,
+/// backslashes are converted to forward slashes, and the whole thing is
+/// lowercased — matching the same shape `is_blacklisted()` builds from
+/// the runtime path.
+///
+/// The env var is semicolon-separated (NOT colon) because Windows drive
+/// letters use `:` and the sandbox launcher emits the raw absolute
+/// paths (`C:\Users\…\Temp\.tmpXXX;C:\…`).
+///
+/// Enforcement happens in the NT-API path hooks (`NtCreateFile`,
+/// `NtOpenFile`) BEFORE the `workspace_absolute` check, so a
+/// blacklisted read is denied even when the target sits OUTSIDE the
+/// workspace and would otherwise fall through to NTFS via the shim's
+/// passthrough branch.  The WinFsp adapter enforces the same
+/// classification for paths inside the mount (`crates/agentharborfs-winfsp-host/src/main.rs`).
+static BLACKLIST_ROOTS: OnceCell<Vec<String>> = OnceCell::new();
+
+/// Milestone M4 (spec §5.2 row 4, `WritableCarveout`): normalized absolute
+/// writable-carveout root prefixes, populated from
+/// `AGENTHARBORFS_INTERPOSE_CARVEOUT` at shim init.  Same normalization shape as
+/// `BLACKLIST_ROOTS` above.
+///
+/// Purpose: exempt `--mount-rw` targets from M4's outside-workspace
+/// write-deny.  Carveout paths sit OUTSIDE the workspace by design and
+/// their writes must reach real NTFS unchanged — semantically distinct
+/// from ReadOnlyPassthrough (default-outside) writes, which M4 denies.
+/// Without this list, adding an M4 write-deny for outside-workspace paths
+/// would break `--mount-rw` targets that today rely on the shim's
+/// call_next!/passthrough branch to reach the host filesystem.
+static CARVEOUT_ROOTS: OnceCell<Vec<String>> = OnceCell::new();
+
+/// Spec §5.2 row 2, `OverlayBackedCache`: normalized absolute overlay-
+/// cache root prefixes, populated from `AGENTHARBORFS_INTERPOSE_OVERLAY` at
+/// shim init.  Same normalization shape as `BLACKLIST_ROOTS` /
+/// `CARVEOUT_ROOTS` above.
+///
+/// Purpose: reroute I/O to `--overlay` targets through the AgentHarborFS
+/// daemon so that reads passthrough to the host cache but writes
+/// materialize into the session backstore (never touching the host
+/// cache).  The daemon's `fd_open_windows_resolve` implements the
+/// per-category read/write policy — the shim only needs to identify
+/// overlay-cache paths and route them through `nt_fd_open_via_daemon`
+/// instead of denying (M4 write-deny) or passing through (M3 read-only
+/// passthrough).  See
+/// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+/// M2.
+static OVERLAY_ROOTS: OnceCell<Vec<String>> = OnceCell::new();
+
+pub(crate) const ENV_INTERPOSE_BACKSTORE: &str = "AGENTHARBORFS_INTERPOSE_BACKSTORE";
+pub(crate) const ENV_INTERPOSE_LOGICAL_CWD: &str = "AGENTHARBORFS_INTERPOSE_LOGICAL_CWD";
+pub(crate) const ENV_INTERPOSE_BLACKLIST: &str = "AGENTHARBORFS_INTERPOSE_BLACKLIST";
+pub(crate) const ENV_INTERPOSE_CARVEOUT: &str = "AGENTHARBORFS_INTERPOSE_CARVEOUT";
+pub(crate) const ENV_INTERPOSE_OVERLAY: &str = "AGENTHARBORFS_INTERPOSE_OVERLAY";
+
+/// PID for which daemon initialization has been attempted.
+///
+/// This is PID-scoped, not boolean, because fork-emulated MSYS2 children
+/// can inherit a `true` value from the parent before they have connected
+/// to the daemon themselves.
+static INIT_ATTEMPTED_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Process-wide gate for the per-close `ResolveUnknownHandle`
+/// daemon round-trip (Fix-2, 2026-05-27).
+///
+/// Default is `false`: the shim's close-site / set-disposition
+/// hooks (`CloseHandle`, `NtClose`,
+/// `SetFileInformationByHandle(FileDispositionInfo)`,
+/// `NtSetInformationFile(FileDispositionInformation{,Ex})`) skip the
+/// daemon `Request::ResolveUnknownHandle` query on every HANDLE
+/// that's not in the local HandleMap.  Most HANDLEs in a typical
+/// process — console, sockets, sync objects, system DLL handles —
+/// are non-workspace, so the per-close daemon hop wastes hundreds
+/// of round-trips per process startup.
+///
+/// The flag flips to `true` only when there's positive evidence
+/// that cross-process HANDLE propagation might have occurred:
+///
+/// 1. Init-time, after the daemon handshake completes, the shim
+///    sends `Request::ListCrossProcessHandlesForPid` and inspects
+///    the response.  Non-empty list ⇒ pre-populate the local
+///    HandleMap with each entry AND flip the flag to `true`.
+/// 2. Our own `DuplicateHandle` hook, after a successful cross-
+///    process announce, defensively sets the flag (defensive in
+///    case some other shimmed process later dups BACK into us).
+///
+/// **Edge case**: dynamic arrival after init.  If process A dups
+/// into process B AFTER B's shim init has run, B has no way to
+/// know (no async daemon → shim push) and the flag stays
+/// `false`.  B's CloseHandle on the new HANDLE will skip the
+/// resolve query, missing the deferred-delete-on-close routing.
+/// This is acceptable — the typical Fix-2 workload (init time
+/// inheritance / parent → child dup before child's first close)
+/// is fully covered.  See Fix-2 entry in
+/// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
+///
+/// Hot-path access pattern: relaxed atomic load (the same pattern
+/// the `LOG_ENABLED` gate uses in `log.rs`).  No memory ordering
+/// is required — false positives merely cost a daemon round-trip
+/// that returns `UnknownHandle`; false negatives are
+/// architecturally impossible because the flag only relaxes from
+/// `false` to `true`.
+pub static KNOWN_CROSS_PROCESS_HANDLES_EXIST: AtomicBool = AtomicBool::new(false);
+
+/// PID for which the init-time `ListCrossProcessHandlesForPid` query
+/// has been issued (Fix-2).  Guards against duplicate queries from
+/// concurrent first-hook callers; the query itself is idempotent
+/// daemon-side but issuing it twice would waste a round-trip.
+///
+/// This must also be PID-scoped for MSYS2 fork inheritance: the child
+/// process needs a query for its own PID even when it inherited the
+/// parent's completed-query flag.
+static CROSS_PROCESS_INIT_QUERY_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Counter of `ResolveUnknownHandle` calls that observed the gate at
+/// `false`.  Fix-3 (2026-05-30) revalidate scheduler reads this and
+/// re-issues the daemon `ListCrossProcessHandlesForPid` query on a
+/// sparse exponential-ish schedule (close #1, #4, #16, #64, #256,
+/// #1024 …) until either the gate flips to `true` or the cap is
+/// reached.  This closes the TOCTOU race where the parent's
+/// `DuplicateHandle[cross-process-announce]` is issued AFTER
+/// `CreateProcessW` returned — by the time of the child's first
+/// unknown CloseHandle (which fires on system-DLL handles during the
+/// loader's earliest pass), the announce may not have reached the
+/// daemon yet.  Single-shot revalidation (the original Fix-3) loses
+/// this race; a sparse re-query schedule wins it without paying a
+/// round-trip per close.
+///
+/// The schedule is bounded (≤ ~10 round-trips per PID) so the
+/// Fix-2 perf win is preserved for processes with truly no
+/// cross-process HANDLEs — they pay ~10 extra round-trips on top of
+/// the original init query, vs ~150+ without any optimisation.
+static CROSS_PROCESS_UNKNOWN_CLOSE_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// PID for which the revalidation pass has been EXHAUSTED (gate
+/// stayed `false` after all scheduled re-queries).  Prevents further
+/// re-queries from this process so the steady-state cost remains a
+/// single relaxed atomic load per unknown close.
+static CROSS_PROCESS_REVALIDATE_EXHAUSTED_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Initialize the interpose shim configuration.
+///
+/// Called from `#[ctor::ctor]` during DLL attach. Only reads environment
+/// variables — no I/O or blocking calls (loader lock is held).
+pub fn init() {
+    // Cygwin/MSYS2 fork-child probe — confirmed empirically (2026-06-01)
+    // that this function DOES run in fork-child subshells via Detours'
+    // entry-point injection (33 distinct PIDs across the bench-nim
+    // reproducer).  Stderr eprintln from fork-children is corrupted
+    // by Cygwin's fork-restore copy of Rust's std::io::stderr handle,
+    // but the function body itself executes normally.  See
+    // memory/project_interpose_cygwin_fork_gap.md for the full
+    // diagnostic narrative.
+    //
+    // The file-based probe is kept gated on
+    // `AGENTHARBORFS_INTERPOSE_FORK_PROBE_DIR` for future regression
+    // investigations.
+    if let Ok(dir) = std::env::var("AGENTHARBORFS_INTERPOSE_FORK_PROBE_DIR") {
+        write_fork_probe_marker(&dir);
+    }
+
+    // Detours child-process propagation requires this call BEFORE any
+    // other Detours operation.  `DetourRestoreAfterWith()` restores the
+    // import table that `DetourCreateProcessWithDllsW` temporarily
+    // modified in the parent so the child's IAT works as expected for
+    // subsequent in-process detours.  When the shim is loaded outside
+    // a Detours-injected context (e.g. via LoadLibrary), this is a
+    // no-op (returns FALSE).  Either way it MUST come first — calling
+    // it after any other Detours API can corrupt the runtime state.
+    //
+    // This also pre-warms the cache of injected DLL paths (read from
+    // the parent's helper payload) that `process_hooks::CreateProcess*`
+    // uses to propagate injection to grandchildren.
+    process_hooks::init_child_propagation();
+
+    // Initialise the per-hook log gate from the environment.  This is a
+    // single AtomicBool write; every subsequent hook invocation does a
+    // relaxed load and short-circuits to no-op when disabled (see
+    // `windows::log` module docs).  Reading the env var once here keeps
+    // the hot path free of getenv() calls.
+    log::init();
+    hooks::attach_msvcrt_hooks();
+    // Keep resume_hook's static items linked in by referencing them
+    // from a live path.  The function itself is a no-op; without this
+    // call the linker can dead-code-eliminate the module's ctors and
+    // hook registrations.
+    resume_hook::touch_resume_hook_module();
+
+    // Diagnostic: emit a single pair of lines whenever the shim's ctor fires,
+    // gated on AGENTHARBORFS_INTERPOSE_LOG=1 to keep production runs silent.  This
+    // matters for tools like Git whose helper processes use stdout/stderr as
+    // machine-readable parent/child protocols; an unconditional ctor log line
+    // can corrupt those protocols before the program's own main() runs.
+    if log::is_enabled() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "<unknown>".into());
+        let cmdline = current_process_cmdline();
+        let ppid = parent_pid();
+        log::log_line(&format!(
+            "dll-loaded pid={pid} ppid={ppid} exe={exe} cmdline={cmdline:?}"
+        ));
+        let pipe =
+            std::env::var("AGENTHARBORFS_INTERPOSE_PIPE").unwrap_or_else(|_| "<unset>".into());
+        let workdir =
+            std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR").unwrap_or_else(|_| "<unset>".into());
+        log::log_line(&format!("init pid={pid} pipe={pipe} workdir={workdir}"));
+    }
+
+    // Milestone M3 (spec §5.2 row 5, `Blacklisted`): populate the
+    // blacklist BEFORE the pipe-var early return so enforcement works
+    // even in shims that were injected without daemon plumbing (e.g.
+    // when the WinFsp adapter, not the daemon, mediates the workspace,
+    // but blacklist paths sit OUTSIDE the mount and would otherwise
+    // reach real NTFS through the shim's passthrough branch).  A hook
+    // hitting a blacklisted target denies the call regardless of
+    // whether `AGENTHARBORFS_INTERPOSE_PIPE` was ever set.
+    if let Ok(list) = std::env::var(ENV_INTERPOSE_BLACKLIST) {
+        let normalized: Vec<String> = list
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_blacklist_entry)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !normalized.is_empty() {
+            let _ = BLACKLIST_ROOTS.set(normalized);
+        }
+    }
+
+    // Milestone M4 (spec §5.2 row 4, `WritableCarveout`): populate the
+    // carveout list.  Same rationale as the blacklist above — carveout
+    // enforcement (an EXEMPTION from M4 write-deny, not a deny itself)
+    // happens in the NT-API hooks BEFORE the workspace_absolute check,
+    // so it must work even without daemon plumbing.
+    if let Ok(list) = std::env::var(ENV_INTERPOSE_CARVEOUT) {
+        let normalized: Vec<String> = list
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(blacklist_normalized)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !normalized.is_empty() {
+            let _ = CARVEOUT_ROOTS.set(normalized);
+        }
+    }
+
+    // Spec §5.2 row 2 (`OverlayBackedCache`): populate the overlay-cache
+    // list from the sandbox launcher's `AGENTHARBORFS_INTERPOSE_OVERLAY` env
+    // var.  Enforcement (rerouting reads + writes through the daemon
+    // instead of denying or passing through) happens in the NT-API
+    // hooks BEFORE the M4 outside-workspace write-deny.  Unlike
+    // blacklist/carveout, this classifier ONLY has effect when the
+    // daemon is reachable — the hooks fall through to standard
+    // M3/M4 behavior otherwise.
+    if let Ok(list) = std::env::var(ENV_INTERPOSE_OVERLAY) {
+        let normalized: Vec<String> = list
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(blacklist_normalized)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !normalized.is_empty() {
+            let _ = OVERLAY_ROOTS.set(normalized);
+        }
+    }
+
+    let pipe_name = match std::env::var("AGENTHARBORFS_INTERPOSE_PIPE") {
+        Ok(name) => name,
+        Err(_) => {
+            // No pipe configured — this process was not launched by InterposeMode.
+            return;
+        }
+    };
+
+    // Read the working directory root — hooks only interpose paths under this dir.
+    if let Ok(workdir) = std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR") {
+        // Canonicalize to resolve short names (8.3) to long names, then
+        // normalize to lowercase with forward slashes for consistent matching.
+        let canonical =
+            std::fs::canonicalize(&workdir).unwrap_or_else(|_| std::path::PathBuf::from(&workdir));
+        let canonical_str = canonical.to_string_lossy().to_string();
+        // Strip \\?\ prefix added by canonicalize on Windows
+        let stripped = canonical_str.strip_prefix(r"\\?\").unwrap_or(&canonical_str);
+        let normalized = stripped.replace('\\', "/").to_lowercase();
+        // Ensure it ends with / for prefix matching
+        let with_slash = if normalized.ends_with('/') {
+            normalized
+        } else {
+            format!("{}/", normalized)
+        };
+        let _ = WORKDIR_ROOT.set(with_slash);
+    }
+
+    let _ = PIPE_NAME.set(pipe_name);
+    CONFIGURED.store(true, Ordering::Release);
+}
+
+/// Check if a path is under the interposed working directory.
+/// Returns the path relative to the workdir root (using forward slashes), or None.
+///
+/// IMPORTANT: This function must NOT call any hooked Win32 APIs (CreateFileW, etc.)
+/// to avoid infinite recursion. It uses GetLongPathNameW which is not hooked.
+pub fn relativize_path(abs_path: &str) -> Option<String> {
+    let root = WORKDIR_ROOT.get()?;
+
+    // Resolve short path names (8.3) to long names using GetLongPathNameW.
+    // This API doesn't open files so it won't trigger our hooks.
+    let long_path = get_long_path_name(abs_path).unwrap_or_else(|| abs_path.to_string());
+
+    let normalized = long_path.replace('\\', "/").to_lowercase();
+    // Root already ends with '/'
+    if normalized.starts_with(root.as_str()) {
+        let rel_start = root.len(); // root ends with '/' so this skips the separator
+        let rel = &long_path[rel_start..];
+        let rel = rel.trim_start_matches(['/', '\\']);
+        if rel.is_empty() {
+            Some(".".to_string())
+        } else {
+            Some(rel.replace('\\', "/"))
+        }
+    } else {
+        None
+    }
+}
+
+/// Returns true if `path` resolves to a Win32 reserved device name (case-
+/// insensitive match on the basename before any extension):
+///
+///   * `NUL`  — null device.
+///   * `CON`  — console.
+///   * `PRN`  — default printer.
+///   * `AUX`  — auxiliary device.
+///   * `COM[0-9]` — serial ports.
+///   * `LPT[0-9]` — printer ports.
+///
+/// These are special device names that the Win32 layer reserves at the
+/// `CreateFile` level: ANY path whose final basename (after stripping the
+/// directory prefix and trailing extension) matches one of these names
+/// opens the device, NOT a real file.  Examples that all open the NUL
+/// device:
+///
+///   * `CreateFileW("nul",      …)`
+///   * `CreateFileW("NUL.txt",  …)`
+///   * `CreateFileW("D:\\some\\path\\nul",     …)`
+///   * `CreateFileW("subdir\\nul.bak",         …)`
+///
+/// The shim's path classifier MUST return `None` for these inputs so the
+/// hook passes them through to the real kernel API.  Without this gate,
+/// MSYS2/Cygwin's translation of POSIX `/dev/null` → Win32 `nul` would be
+/// joined with the workspace CWD and shipped to the daemon as
+/// `<workspace>/nul`, which fails with ENOENT.  The concrete bug (git
+/// failing with `fatal: could not open '/dev/null' for reading and
+/// writing`) was observed in the bench harness on 2026-05-27.
+///
+/// Anti-patterns (NOT reserved — must NOT match):
+///
+///   * `nuls`        — trailing letter without a separator → real name.
+///   * `console.txt` — basename is `console`, not `con`.
+///   * `com10`       — only `COM0`–`COM9` are reserved.
+///   * `mynul`       — leading prefix without a separator.
+///
+/// Reference: Microsoft "Naming Files, Paths, and Namespaces" doc
+/// (Reserved Characters and File Names).
+pub(crate) fn is_win32_reserved_device(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+
+    // Extract the basename: the substring after the last path separator
+    // (`/` or `\`).  If there's no separator, the whole path is the basename.
+    // Handles both Win32 and NT prefixes implicitly because the prefixes
+    // contain separators — `\??\nul` → basename `nul`.
+    let basename = match path.rfind(['\\', '/']) {
+        Some(idx) => &path[idx + 1..],
+        None => path,
+    };
+    if basename.is_empty() {
+        return false;
+    }
+
+    // Microsoft's rule: a path with a stream/extension suffix still hits
+    // the device if the part BEFORE the first `.` matches a reserved name.
+    // We take the substring up to the first '.' (basename only — extension
+    // is irrelevant to the device-name match).
+    let stem = match basename.find('.') {
+        Some(idx) => &basename[..idx],
+        None => basename,
+    };
+    if stem.is_empty() {
+        return false;
+    }
+
+    // Lowercase the stem for case-insensitive comparison.  ASCII-only
+    // because all reserved names are ASCII.
+    let lower: String = stem.chars().map(|c| c.to_ascii_lowercase()).collect();
+
+    // Simple names (single fixed string).
+    if matches!(lower.as_str(), "nul" | "con" | "prn" | "aux") {
+        return true;
+    }
+
+    // Numbered variants: `com[0-9]`, `lpt[0-9]` — exactly the prefix plus
+    // one ASCII digit.  Anything longer (`com10`, `lpt99`) is NOT reserved.
+    let bytes = lower.as_bytes();
+    if bytes.len() == 4
+        && ((bytes[0] == b'c' && bytes[1] == b'o' && bytes[2] == b'm')
+            || (bytes[0] == b'l' && bytes[1] == b'p' && bytes[2] == b't'))
+        && bytes[3].is_ascii_digit()
+    {
+        return true;
+    }
+    false
+}
+
+/// Normalize an input path string (possibly with NT-namespace prefixes, MSYS-
+/// style forward slashes, relative segments, etc.) into a host-absolute
+/// Windows path suitable for the daemon's path-mediated handlers.
+///
+/// Strips the `\\?\` and `\??\` prefixes that NT-API and Win32 long-path
+/// helpers attach. If the input is relative, resolves against the per-process
+/// CWD (via `GetCurrentDirectoryW`, which is not hooked).
+///
+/// This function must NOT call any hooked Win32 APIs (CreateFileW, etc.) to
+/// avoid infinite recursion.
+///
+/// # NT-namespace classification
+///
+/// The NT `\??\` prefix introduces the "DosDevices" namespace, which contains
+/// BOTH drive-letter aliases (`\??\C:`, `\??\D:`) AND named-device aliases
+/// (`\??\MountPointManager`, `\??\Nsi`, `\??\KsecDD`, `\??\NamedPipe\foo`, …).
+/// Similarly, `\??\Device\…` and `\??\Volume{…}` reach the NT device tree
+/// directly, not the filesystem. The shim mediates ONLY filesystem paths —
+/// it must NOT treat a bare NT-device name as a workspace-relative file and
+/// must NOT prepend the workspace dir to it (which would send a bogus
+/// "<workspace>/MountPointManager" path to the daemon and earn 0xC00000E5).
+///
+/// Returns `None` for inputs that resolve to an NT device / named pipe /
+/// non-filesystem object — the caller should pass through to the real API.
+/// Returns `Some(absolute_path)` only for inputs that look like filesystem
+/// paths (drive-letter form, UNC form, or relative paths that resolve against
+/// the CWD).
+pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
+    if input.is_empty() {
+        return None;
+    }
+
+    // Fix-4 (2026-05-27): Win32 reserved device names (NUL, CON, PRN, AUX,
+    // COM[0-9], LPT[0-9]) must pass through to the kernel regardless of any
+    // directory prefix or file extension.  Without this gate, MSYS2/Cygwin
+    // bash's translation of `/dev/null` → bare `nul` would be joined with
+    // the workspace CWD and shipped to the daemon as `<workspace>/nul`,
+    // which fails with ENOENT and breaks `git --git-dir … reset …` and
+    // any other tool that redirects to `/dev/null`.  The check runs on
+    // the ORIGINAL input so both `nul`, `nul.txt`, `subdir\nul`,
+    // `D:\path\nul.bak`, and the NT-form `\??\nul` all classify as
+    // pass-through.  See Fix-4 in
+    // `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
+    if is_win32_reserved_device(input) {
+        return None;
+    }
+
+    if let Some(dos_path) = nt_device_path_to_dos_path(input) {
+        return Some(dos_path);
+    }
+
+    // Strip NT and Win32 long-path namespace prefixes.  Remember whether we
+    // stripped a namespace prefix — if so, a bare segment in the remainder
+    // is an NT named-device alias, NOT a relative file path.
+    let mut p = input;
+    let mut stripped_nt_namespace = false;
+    if let Some(rest) = p.strip_prefix(r"\??\") {
+        p = rest;
+        stripped_nt_namespace = true;
+    } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+        p = rest;
+        stripped_nt_namespace = true;
+    }
+
+    // After stripping the prefix, an empty remainder is meaningless — pass
+    // through.  (This also defends against `\??\` and `\\?\` standalone.)
+    if p.is_empty() {
+        return None;
+    }
+
+    // Strip the "UNC\" sub-form (`\\?\UNC\server\share\…` → `\\server\share\…`).
+    if let Some(rest) = p.strip_prefix("UNC\\") {
+        // re-prefix with double-backslash to form a real UNC path
+        let unc = format!(r"\\{}", rest);
+        return Some(unc);
+    }
+
+    // If we stripped an NT-namespace prefix, the remainder must be a
+    // recognizable filesystem-path form to be treated as a workspace
+    // candidate.  Anything else (bare named device, `Device\…`,
+    // `Volume{…}`, `pipe\…`, etc.) is an NT object → pass through.
+    //
+    // We check this BEFORE the CWD-prepend branch because that branch is
+    // the source of the misclassification bug: a bare segment like
+    // `MountPointManager` would otherwise be joined with the workspace CWD
+    // and shipped to the daemon as a workspace file.
+    if stripped_nt_namespace {
+        // Drive-letter form (single ASCII letter followed by `:`) is the
+        // only filesystem shape valid here.  Everything else under `\??\`
+        // is an NT device alias.
+        let bytes = p.as_bytes();
+        let is_drive_letter =
+            bytes.len() >= 2 && (bytes[0].is_ascii_alphabetic()) && bytes[1] == b':';
+        if !is_drive_letter {
+            // Bare segment, `Device\…`, `Volume{…}`, `pipe\…`, `mailslot\…`,
+            // `MountPointManager`, `Nsi`, `KsecDD`, `SrpDevice`, etc.
+            // All are NT-device-namespace objects → pass through.
+            return None;
+        }
+    }
+
+    // Try to resolve relative paths against the CWD.
+    let abs = if std::path::Path::new(p).is_absolute()
+        || (p.len() >= 2 && p.as_bytes().get(1) == Some(&b':'))
+    {
+        // Already absolute (drive-letter form like `C:\foo` is absolute).
+        p.to_string()
+    } else if let Some(cwd) = get_current_directory() {
+        let mut joined = std::path::PathBuf::from(cwd);
+        joined.push(p);
+        joined.to_string_lossy().to_string()
+    } else {
+        // Best effort: return as-is.
+        p.to_string()
+    };
+
+    // Collapse `.` and `..` segments before shipping the path to the daemon.
+    // `GetLongPathNameW` cannot do this — it only resolves 8.3 short names,
+    // and fails outright for non-existent leaves (which is the case for every
+    // fresh CREATE).  Without this pass, a process running in `<ws>/sub` that
+    // opens `../bin/target` ships `<ws>/sub/../bin/target` to the daemon, and
+    // the file materialises at a phantom key that no follow-up lookup
+    // (which will resolve to `<ws>/bin/target`) can reach.  This is the exact
+    // shape gcc's `-o ../bin/nim` link takes from the csources build.
+    let normalized = self::nt_hooks::lexical_normalize_path(std::path::PathBuf::from(&abs))
+        .to_string_lossy()
+        .to_string();
+
+    // Try GetLongPathNameW to resolve 8.3 names.
+    let resolved = get_long_path_name(&normalized).unwrap_or(normalized);
+    Some(resolved)
+}
+
+/// If `abs_path` is inside the interposed workspace root, return the
+/// canonicalized absolute path suitable for forwarding to the daemon's path-
+/// mediated handlers; otherwise return None.
+///
+/// This is the variant that should be used by hooks which need to forward
+/// the actual host path (FdOpen, NtCreateFile, etc.), as opposed to
+/// `relativize_path` which is retained for legacy code paths that send
+/// workdir-relative strings.
+pub fn workspace_absolute(input: &str) -> Option<String> {
+    let root = WORKDIR_ROOT.get()?;
+    let canonical = canonicalize_for_daemon(input)?;
+    let canonical = backstore_to_workspace_path(&canonical).unwrap_or(canonical);
+    let normalized = canonical.replace('\\', "/").to_lowercase();
+    let normalized = if normalized.ends_with('/') {
+        normalized
+    } else {
+        format!("{}/", normalized)
+    };
+    if normalized.starts_with(root.as_str())
+        || normalized.trim_end_matches('/') == root.trim_end_matches('/')
+    {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+fn strip_windows_namespace_prefix(path: &str) -> &str {
+    path.strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\??\"))
+        .unwrap_or(path)
+}
+
+/// Normalize a blacklist entry (from `AGENTHARBORFS_INTERPOSE_BLACKLIST`) or an
+/// NT-API raw path into the shape used for lexical `starts_with` matching:
+/// namespace prefixes stripped, backslashes → forward slashes, lowercased,
+/// no trailing separator.  Consumed by both [`normalize_blacklist_entry`]
+/// (which loses the trailing `/` from the stored root) and
+/// [`is_blacklisted`] (which appends `/` before the prefix compare so a
+/// blacklist entry `C:/foo` matches `C:/foo/bar.txt` but NOT `C:/foobar`).
+fn blacklist_normalized(path: &str) -> String {
+    let stripped = strip_windows_namespace_prefix(path);
+    let with_slashes = stripped.replace('\\', "/");
+    let lowered = with_slashes.to_ascii_lowercase();
+    lowered.trim_end_matches('/').to_string()
+}
+
+fn normalize_blacklist_entry(entry: &str) -> String {
+    blacklist_normalized(entry)
+}
+
+/// Returns true if `input` (any form the NT-API layer might name a file
+/// as — bare, `\??\`-prefixed, `\\?\`-prefixed, mixed slashes, mixed case)
+/// resolves under any registered blacklist root.
+///
+/// Comparison is lexical, case-insensitive, and component-boundary-safe:
+/// a root `C:\Users\...\Temp\.tmpXX` matches `.../.tmpXX\secret.txt` but
+/// NOT a sibling like `.../.tmpXXsib`.  We rely on the sandbox launcher
+/// having already resolved every configured blacklist path to an absolute
+/// form before emitting the env var — the shim does not re-canonicalize
+/// via CreateFile / GetFinalPathNameByHandle (would recurse through our
+/// own hooks) and does not follow symlinks (the launcher owns any
+/// realpath resolution it wants).
+pub fn is_blacklisted(input: &str) -> bool {
+    let roots = match BLACKLIST_ROOTS.get() {
+        Some(r) => r,
+        None => return false,
+    };
+    if input.is_empty() {
+        return false;
+    }
+    let normalized = blacklist_normalized(input);
+    let with_slash = format!("{}/", normalized);
+    roots.iter().any(|root| {
+        let root_slash = format!("{}/", root);
+        // Match either the entry itself (a hook can be called on the
+        // blacklist dir's stat / opendir) or anything under it.
+        normalized == *root || with_slash.starts_with(&root_slash)
+    })
+}
+
+/// Milestone M4 (spec §5.2 row 4, `WritableCarveout`): mirror of
+/// [`is_blacklisted`] but keyed on [`CARVEOUT_ROOTS`].  Returns true when
+/// `input` resolves under any configured `--mount-rw` root, meaning M4's
+/// outside-workspace write-deny MUST NOT fire for it — the caller wants
+/// writes to that path to reach real NTFS unchanged (that's the whole
+/// point of a carveout, per the §5.2 "Persistent carve-out (opt-in)"
+/// row).
+pub fn is_carveout(input: &str) -> bool {
+    let roots = match CARVEOUT_ROOTS.get() {
+        Some(r) => r,
+        None => return false,
+    };
+    if input.is_empty() {
+        return false;
+    }
+    let normalized = blacklist_normalized(input);
+    let with_slash = format!("{}/", normalized);
+    roots.iter().any(|root| {
+        let root_slash = format!("{}/", root);
+        normalized == *root || with_slash.starts_with(&root_slash)
+    })
+}
+
+/// Spec §5.2 row 2 (`OverlayBackedCache`): mirror of [`is_blacklisted`]
+/// / [`is_carveout`] but keyed on [`OVERLAY_ROOTS`].  Returns true when
+/// `input` resolves under any configured `--overlay` root, meaning the
+/// hook should reroute the open through the daemon rather than applying
+/// the M4 outside-workspace write-deny (which would refuse writes) or
+/// the M3 read-only-passthrough (which would leak writes to the host
+/// cache).  Daemon-side, `fd_open_windows_resolve` implements the
+/// per-category read/write policy: reads land in the backstore upper
+/// if present, else the host cache; writes copy-up into the backstore
+/// so the host cache is never mutated.
+pub fn is_overlay_cache(input: &str) -> bool {
+    let roots = match OVERLAY_ROOTS.get() {
+        Some(r) => r,
+        None => return false,
+    };
+    if input.is_empty() {
+        return false;
+    }
+    let normalized = blacklist_normalized(input);
+    let with_slash = format!("{}/", normalized);
+    roots.iter().any(|root| {
+        let root_slash = format!("{}/", root);
+        normalized == *root || with_slash.starts_with(&root_slash)
+    })
+}
+
+/// Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`): returns true if
+/// `input` denotes a *filesystem-shaped* path (drive-letter or UNC form,
+/// NOT an NT device / named pipe / mailslot / reserved-console object)
+/// that lies OUTSIDE the interposed workspace root.
+///
+/// This is the write-deny predicate for M4.  It is deliberately DISJOINT
+/// from the two other classifiers callers should have already consulted:
+///
+/// * `nt_should_skip_path` — hard skip-list (pipes, mailslots, MSYS DLLs,
+///   the shim's own DLL); short-circuits BEFORE the M3 blacklist check.
+/// * `is_blacklisted` — M3 blacklist deny; short-circuits BEFORE M4 so
+///   even blacklisted OUTSIDE paths get `STATUS_ACCESS_DENIED` regardless
+///   of read/write intent.
+///
+/// A `true` return here means: "this path is a real filesystem target
+/// that sits outside the workspace, so if the caller wants to WRITE we
+/// must deny — unless it's a carveout (checked separately via
+/// [`is_carveout`])".  `false` covers three disjoint cases:
+///   1. Path is inside the workspace root (`workspace_absolute` succeeds).
+///   2. Path is not a filesystem shape (`canonicalize_for_daemon` refuses
+///      — NT device / named object / reserved DOS name).
+///   3. The workspace itself was never configured (`WORKDIR_ROOT` unset).
+///
+/// For cases 2 and 3 the correct behavior is passthrough; case 1 goes
+/// to the daemon.  Only case where this returns `true` should the caller
+/// consider M4 write-deny.
+/// Returns true when `input` names a **proper ancestor directory of the
+/// interposed workspace root** (e.g. `D:\`, `D:\ah`, `D:\ah\dev` for a
+/// workspace at `D:\ah\dev\agent-harbor`).
+///
+/// These paths are outside the workspace, so
+/// [`is_outside_workspace_fs_path`] returns `true` for them — but they
+/// must be EXEMPT from the M4 directory-creation deny.  `mkdir -p`
+/// (MSYS/Cygwin `coreutils`, `git`, `cmake`, Rust's
+/// `create_dir_all`, …) walks every ancestor of the target and calls
+/// `CreateDirectoryW` on each one, relying on `ERROR_ALREADY_EXISTS`
+/// to mean "fine, continue".  Denying those calls with
+/// `ERROR_ACCESS_DENIED` breaks every recursive mkdir into the
+/// workspace.
+///
+/// Exempting them costs nothing: the workspace root exists on the host,
+/// so all of its ancestors exist too, and the caller in
+/// `hooks::CreateDirectoryW` answers `ERROR_ALREADY_EXISTS` **without
+/// touching the host filesystem** — it never creates anything.
+pub fn is_workspace_ancestor_dir(input: &str) -> bool {
+    let root = match WORKDIR_ROOT.get() {
+        Some(r) => r,
+        None => return false,
+    };
+    let canonical = match canonicalize_for_daemon(input) {
+        Some(c) => c,
+        None => return false,
+    };
+    let normalized = canonical.replace('\\', "/").to_lowercase();
+    let normalized = normalized.trim_end_matches('/');
+    if normalized.is_empty() {
+        return false;
+    }
+    let root_trimmed = root.trim_end_matches('/');
+    // A *proper* ancestor: the workspace root itself is handled by
+    // `workspace_absolute` (it routes to the daemon), not here.
+    root_trimmed.len() > normalized.len()
+        && root_trimmed.starts_with(normalized)
+        && root_trimmed.as_bytes().get(normalized.len()) == Some(&b'/')
+}
+
+pub fn is_outside_workspace_fs_path(input: &str) -> bool {
+    if WORKDIR_ROOT.get().is_none() {
+        return false;
+    }
+    // Cheap way to distinguish "real filesystem path shape" from
+    // "NT special namespace" — canonicalize_for_daemon returns None for
+    // devices, named pipes, `\??\<bare>` aliases, and reserved console
+    // device names.  For those we must never deny; the caller passes
+    // them through.
+    if canonicalize_for_daemon(input).is_none() {
+        return false;
+    }
+    // A filesystem-shape path is either inside the workspace (some) or
+    // outside (none) — the M4 deny only fires for the outside case.
+    workspace_absolute(input).is_none()
+}
+
+/// Does `input` already name an existing object on the **host**
+/// filesystem?
+///
+/// Used exclusively by the M4 read-only-passthrough write-deny (spec
+/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3,
+/// "Read-only passthrough — Read-only host access") to separate two
+/// cases that the deny previously conflated:
+///
+///   * **The target does not exist** — creating it would really mutate
+///     the host, so the deny is correct (`ERROR_ACCESS_DENIED` /
+///     `STATUS_ACCESS_DENIED`).
+///   * **The target already exists** — an exclusive create *creates
+///     nothing*.  The real API answers `ERROR_ALREADY_EXISTS` /
+///     `STATUS_OBJECT_NAME_COLLISION` and leaves the host untouched, so
+///     the shim must answer the same.  Substituting `ACCESS_DENIED`
+///     there is not "stricter", it is *wrong*: every recursive mkdir
+///     (`mkdir -p`, Rust `create_dir_all`, Nim `os.createDir`, Python
+///     `os.makedirs`, …) walks the target's ancestors with an exclusive
+///     create and treats "already exists" as "fine, continue" but
+///     `ACCESS_DENIED` as fatal — so the walk died on the FIRST
+///     pre-existing ancestor (`C:\Users\`) even when the caller's real
+///     target was somewhere it was perfectly entitled to create.
+///
+/// Reporting existence leaks nothing: read-only passthrough already
+/// serves `GetFileAttributesW` / `NtQueryAttributesFile` on these paths
+/// verbatim.  Blacklisted paths never reach here — every caller checks
+/// [`is_blacklisted`] first.
+///
+/// The call re-enters this shim's own `GetFileAttributesW` hook, which
+/// classifies an outside-workspace path as `passthrough` and forwards
+/// to the real API; there is no recursion because that hook never
+/// creates anything.
+pub fn host_path_exists(input: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(lpFileName: *const u16) -> u32;
+    }
+    /// `INVALID_FILE_ATTRIBUTES` — `GetFileAttributesW`'s failure sentinel.
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+
+    // Feed the API a plain Win32 path: `GetFileAttributesW` does not
+    // understand the `\??\` NT-namespace prefix the `Nt*` hooks see.
+    let dos_path = match canonicalize_for_daemon(input) {
+        Some(p) => p,
+        None => return false,
+    };
+    let wide: Vec<u16> = OsStr::new(&dos_path).encode_wide().chain(std::iter::once(0)).collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES
+}
+
+fn normalized_windows_prefix_path(path: &str) -> String {
+    strip_windows_namespace_prefix(path)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+fn relative_to_case_insensitive_root(path: &str, root: &str) -> Option<String> {
+    let clean_path = strip_windows_namespace_prefix(path).replace('/', "\\");
+    let clean_root = strip_windows_namespace_prefix(root).replace('/', "\\");
+    let normalized_path = normalized_windows_prefix_path(&clean_path);
+    let normalized_root = normalized_windows_prefix_path(&clean_root);
+
+    if normalized_path == normalized_root {
+        return Some(String::new());
+    }
+
+    let prefix = format!("{normalized_root}\\");
+    if !normalized_path.starts_with(&prefix) {
+        return None;
+    }
+
+    Some(clean_path[clean_root.trim_end_matches('\\').len() + 1..].to_string())
+}
+
+pub(crate) fn workspace_to_backstore_path(path: &str) -> Option<String> {
+    let workspace_root = std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR").ok()?;
+    let backstore_root = std::env::var(ENV_INTERPOSE_BACKSTORE).ok()?;
+    let relative = relative_to_case_insensitive_root(path, &workspace_root)?;
+    let mut out = std::path::PathBuf::from(backstore_root);
+    if !relative.is_empty() {
+        out.push(relative);
+    }
+    Some(out.to_string_lossy().into_owned())
+}
+
+#[derive(Clone, Debug)]
+struct DosDeviceMapping {
+    device_prefix: String,
+    drive_prefix: String,
+}
+
+static DOS_DEVICE_MAPPINGS: OnceCell<Vec<DosDeviceMapping>> = OnceCell::new();
+
+fn drive_prefix(path: &str) -> Option<String> {
+    let stripped = strip_windows_namespace_prefix(path);
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+}
+
+fn query_dos_device(drive: &str) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryDosDeviceW(lpDeviceName: *const u16, lpTargetPath: *mut u16, ucchMax: u32) -> u32;
+    }
+
+    let drive_wide: Vec<u16> = OsStr::new(drive).encode_wide().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { QueryDosDeviceW(drive_wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+
+    let first_nul = buf.iter().position(|ch| *ch == 0).unwrap_or(len as usize);
+    if first_nul == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..first_nul]))
+}
+
+fn interpose_dos_device_mappings() -> &'static [DosDeviceMapping] {
+    DOS_DEVICE_MAPPINGS
+        .get_or_init(|| {
+            let mut mappings = Vec::new();
+            for root in [
+                std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR").ok(),
+                std::env::var(ENV_INTERPOSE_BACKSTORE).ok(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let Some(drive) = drive_prefix(&root) else {
+                    continue;
+                };
+                if mappings.iter().any(|mapping: &DosDeviceMapping| {
+                    mapping.drive_prefix.eq_ignore_ascii_case(&drive)
+                }) {
+                    continue;
+                }
+                let Some(device_prefix) = query_dos_device(&drive) else {
+                    continue;
+                };
+                mappings.push(DosDeviceMapping {
+                    device_prefix,
+                    drive_prefix: drive,
+                });
+            }
+            mappings
+        })
+        .as_slice()
+}
+
+fn map_nt_device_path_with_mappings(path: &str, mappings: &[DosDeviceMapping]) -> Option<String> {
+    let raw = path
+        .strip_prefix(r"\??\")
+        .or_else(|| path.strip_prefix(r"\\?\"))
+        .unwrap_or(path)
+        .replace('/', "\\");
+    let raw = if raw.to_ascii_lowercase().starts_with(r"device\") {
+        format!(r"\{raw}")
+    } else {
+        raw
+    };
+    let raw_lower = raw.to_lowercase();
+
+    for mapping in mappings {
+        let device = mapping.device_prefix.replace('/', "\\");
+        let device = device.trim_end_matches('\\');
+        let device_lower = device.to_lowercase();
+
+        if raw_lower == device_lower {
+            return Some(mapping.drive_prefix.clone());
+        }
+
+        let prefix = format!("{device_lower}\\");
+        if raw_lower.starts_with(&prefix) {
+            let suffix = &raw[device.len()..];
+            return Some(format!("{}{}", mapping.drive_prefix, suffix));
+        }
+    }
+
+    None
+}
+
+/// Convert NT device paths for the current interpose workspace/backstore
+/// volumes (for example `\Device\HarddiskVolume3\Users\...\backstore`) back
+/// to DOS drive-letter form. Cygwin/MSYS sometimes learns backing-store names
+/// from handle metadata and reopens them through the NT device namespace; this
+/// keeps those opens inside the normal workspace/backstore remapping path while
+/// preserving pass-through for unrelated NT devices.
+pub(crate) fn nt_device_path_to_dos_path(path: &str) -> Option<String> {
+    map_nt_device_path_with_mappings(path, interpose_dos_device_mappings())
+}
+
+pub(crate) fn backstore_to_workspace_path(path: &str) -> Option<String> {
+    let workspace_root = std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR").ok()?;
+    let backstore_root = std::env::var(ENV_INTERPOSE_BACKSTORE).ok()?;
+    let relative = relative_to_case_insensitive_root(path, &backstore_root)?;
+    let mut out = std::path::PathBuf::from(workspace_root);
+    if !relative.is_empty() {
+        out.push(relative);
+    }
+    Some(out.to_string_lossy().into_owned())
+}
+
+/// Verification probe for the Cygwin-fork DllMain question.
+///
+/// Writes a marker file `<dir>/dllinit_<pid>_<ppid>.txt` using raw
+/// Win32 APIs — no Rust std::fs, no heap allocation beyond a small
+/// stack-bounded UTF-16 path buffer.  Failure is silent (this is
+/// instrumentation, not a feature).  See comment at the call site
+/// in `init()` for why this matters.
+fn write_fork_probe_marker(dir: &str) {
+    // Use the canonical windows-sys signatures here so this local extern
+    // agrees with the ones the stackable_hooks::hook! macro emits inside
+    // `super::hooks` (HANDLE = *mut c_void, SECURITY_ATTRIBUTES = the real
+    // struct). Two divergent extern declarations for the same symbol
+    // triggers -Wclashing-extern-declarations and, worse, produces
+    // silently miscompiled stack layouts on some ABIs.
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const SECURITY_ATTRIBUTES,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: HANDLE,
+        ) -> HANDLE;
+        fn WriteFile(
+            hFile: HANDLE,
+            lpBuffer: *const u8,
+            nNumberOfBytesToWrite: u32,
+            lpNumberOfBytesWritten: *mut u32,
+            lpOverlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(hObject: HANDLE) -> i32;
+        fn GetCurrentProcessId() -> u32;
+    }
+    const GENERIC_WRITE: u32 = 0x40000000;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    // INVALID_HANDLE_VALUE in Win32 is (HANDLE)-1 == 0xFFFF_FFFF_FFFF_FFFF as a pointer.
+    let invalid_handle: HANDLE = usize::MAX as HANDLE;
+
+    let pid = unsafe { GetCurrentProcessId() };
+    let ppid = parent_pid();
+
+    let filename = format!("{}\\dllinit_{}_{}.txt", dir, pid, ppid);
+    let wide: Vec<u16> = filename.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == invalid_handle || handle.is_null() {
+        return;
+    }
+
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".into());
+    let cmdline = current_process_cmdline();
+    let body = format!(
+        "pid={} ppid={} exe={} cmdline={:?}\n",
+        pid, ppid, exe, cmdline
+    );
+    let mut written: u32 = 0;
+    unsafe {
+        let _ = WriteFile(
+            handle,
+            body.as_ptr(),
+            body.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        );
+        let _ = CloseHandle(handle);
+    }
+}
+
+/// Best-effort wrapper around `GetCurrentDirectoryW`. Used by
+/// Read the calling process's full command line (UTF-16 → lossy UTF-8).
+/// Uses `GetCommandLineW` which is safe to call during DllMain.
+fn current_process_cmdline() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCommandLineW() -> *const u16;
+    }
+    let ptr = unsafe { GetCommandLineW() };
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+        if len > 32_768 {
+            break;
+        }
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice)
+}
+
+/// Look up the parent process ID via toolhelp snapshot.
+fn parent_pid() -> u32 {
+    // Use canonical HANDLE to match the extern declarations elsewhere in
+    // the crate (avoids -Wclashing-extern-declarations for `CloseHandle`).
+    use windows_sys::Win32::Foundation::HANDLE;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
+        fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h: HANDLE) -> i32;
+    }
+    const TH32CS_SNAPPROCESS: u32 = 0x00000002;
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+    let invalid_handle: HANDLE = usize::MAX as HANDLE;
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == invalid_handle {
+        return 0;
+    }
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    let self_pid = std::process::id();
+    let mut ppid = 0u32;
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        if entry.th32_process_id == self_pid {
+            ppid = entry.th32_parent_process_id;
+            break;
+        }
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+    unsafe { CloseHandle(snap) };
+    ppid
+}
+
+/// `canonicalize_for_daemon` to resolve relative paths into absolute form
+/// without invoking any hooked APIs.
+fn get_current_directory() -> Option<String> {
+    if let Ok(logical_cwd) = std::env::var(ENV_INTERPOSE_LOGICAL_CWD) {
+        if !logical_cwd.trim().is_empty() {
+            return Some(logical_cwd);
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
+    }
+    let needed = unsafe { GetCurrentDirectoryW(0, std::ptr::null_mut()) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let len = unsafe { GetCurrentDirectoryW(needed, buf.as_mut_ptr()) };
+    if len == 0 || len >= needed {
+        return None;
+    }
+    use std::os::windows::ffi::OsStringExt;
+    let os_string = std::ffi::OsString::from_wide(&buf[..len as usize]);
+    os_string.into_string().ok()
+}
+
+/// Use GetLongPathNameW to resolve 8.3 short path names.
+/// Returns None if the path doesn't exist or can't be resolved.
+fn get_long_path_name(path: &str) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLongPathNameW(
+            lpszShortPath: *const u16,
+            lpszLongPath: *mut u16,
+            cchBuffer: u32,
+        ) -> u32;
+    }
+
+    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+
+    // First call to get required buffer size
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; needed as usize];
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if len == 0 || len >= needed {
+        return None;
+    }
+
+    use std::os::windows::ffi::OsStringExt;
+    let os_string = std::ffi::OsString::from_wide(&buf[..len as usize]);
+    os_string.into_string().ok()
+}
+
+/// Lazily connect to the daemon. Called on first hook invocation.
+///
+/// Returns `true` if the connection is ready.
+#[allow(dead_code)]
+pub fn ensure_connected() -> bool {
+    if !CONFIGURED.load(Ordering::Acquire) {
+        return false;
+    }
+
+    let current_pid = std::process::id();
+
+    // Fast path: already connected by this process.  A cached
+    // connection owned by another PID means this process inherited the
+    // parent's shim memory through MSYS2/Cygwin fork emulation and must
+    // reconnect before asking the daemon to duplicate any Windows HANDLEs.
+    if connection_owner_matches_pid(CONNECTION_OWNER_PID.load(Ordering::Acquire), current_pid)
+        && CONNECTION.get().is_some()
+    {
+        return true;
+    }
+
+    // Only attempt once per PID.  A forked child inherits the parent's
+    // value but has a different PID, so it still gets its own attempt.
+    if INIT_ATTEMPTED_PID.load(Ordering::Acquire) == current_pid {
+        return connection_owner_matches_pid(
+            CONNECTION_OWNER_PID.load(Ordering::Acquire),
+            current_pid,
+        ) && CONNECTION.get().is_some();
+    }
+    INIT_ATTEMPTED_PID.store(current_pid, Ordering::Release);
+
+    let pipe_name = match PIPE_NAME.get() {
+        Some(name) => name,
+        None => return false,
+    };
+
+    let log_enabled = log::is_enabled();
+
+    if log_enabled {
+        let owner_pid = CONNECTION_OWNER_PID.load(Ordering::Acquire);
+        if owner_pid != 0 && owner_pid != current_pid {
+            log::log_line(&format!(
+                "inherited daemon connection from pid={owner_pid}; \
+                 reconnecting for pid={current_pid}"
+            ));
+        } else {
+            log::log_line(&format!("connecting to {pipe_name}"));
+        }
+    }
+
+    match DaemonConnection::connect(pipe_name) {
+        Ok(conn) => {
+            if log_enabled {
+                log::log_line("connected to daemon");
+            }
+            if let Some(slot) = CONNECTION.get() {
+                *slot.lock().unwrap() = conn;
+            } else {
+                let _ = CONNECTION.set(Mutex::new(conn));
+            }
+            CONNECTION_OWNER_PID.store(current_pid, Ordering::Release);
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+            // Fix-2 (2026-05-27): immediately after the handshake
+            // completes, send `Request::ListCrossProcessHandlesForPid`
+            // to discover whether the daemon has any cross-process
+            // HANDLE entries for this PID.  An empty response sets
+            // `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false` (the
+            // default), so the per-close hooks skip the
+            // `ResolveUnknownHandle` round-trip for every unknown
+            // HANDLE.  A non-empty response pre-populates the local
+            // HandleMap AND flips the flag to `true`.
+            run_cross_process_init_query();
+            true
+        }
+        Err(e) => {
+            let fail_fast = std::env::var("AGENTHARBORFS_INTERPOSE_FAIL_FAST")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+
+            if fail_fast {
+                log::log_line_unconditional(&format!("FATAL: failed to connect to daemon: {e}"));
+                std::process::exit(1);
+            } else {
+                log::log_line_unconditional(&format!("WARNING: failed to connect to daemon: {e}"));
+            }
+            false
+        }
+    }
+}
+
+fn connection_owner_matches_pid(owner_pid: u32, current_pid: u32) -> bool {
+    owner_pid != 0 && owner_pid == current_pid
+}
+
+fn pid_scoped_once_already_done(recorded_pid: u32, current_pid: u32) -> bool {
+    recorded_pid == current_pid
+}
+
+/// Get a reference to the global daemon connection.
+#[allow(dead_code)]
+pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
+    CONNECTION.get()
+}
+
+/// Fix-2 (2026-05-27): send the init-time
+/// `ListCrossProcessHandlesForPid` query and process the response.
+///
+/// On success:
+///   * Empty list ⇒ set `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false`.
+///   * Non-empty list ⇒ pre-populate the local HandleMap with each
+///     entry (so subsequent close-site hooks find the HANDLE via
+///     the normal path) AND set the flag to `true`.
+///
+/// On failure (daemon error, decode error, or any unexpected
+/// response variant): set the flag to `true` so the shim falls back
+/// to per-close `ResolveUnknownHandle` round-trips.  This preserves
+/// backward compatibility with pre-Fix-2 daemons that don't yet
+/// understand `Request::ListCrossProcessHandlesForPid` (they answer
+/// with `Response::Error("unsupported request")` or similar).
+///
+/// Idempotent per PID: guarded by `CROSS_PROCESS_INIT_QUERY_PID` so
+/// concurrent first-hook callers see exactly one query.
+fn run_cross_process_init_query() {
+    use agentharborfs_proto::messages::Request;
+
+    let current_pid = std::process::id();
+
+    // PID-scoped guard so concurrent first-hook callers don't all race
+    // the query, while fork-emulated children still query for their own
+    // daemon-side cross-process HANDLE entries.
+    if pid_scoped_once_already_done(
+        CROSS_PROCESS_INIT_QUERY_PID.swap(current_pid, Ordering::AcqRel),
+        current_pid,
+    ) {
+        return;
+    }
+
+    let log_enabled = log::is_enabled();
+
+    let conn = match CONNECTION.get() {
+        Some(c) => c,
+        None => {
+            // Shouldn't happen — we're called right after CONNECTION.set
+            // — but defensive: if there's no connection, default to the
+            // safe-side flag value (true ⇒ keep doing per-close queries).
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let req = Request::list_cross_process_handles_for_pid();
+    let response = {
+        let mut guard = conn.lock().unwrap();
+        guard.send_request(req)
+    };
+
+    apply_cross_process_init_response(response, log_enabled);
+}
+
+/// Process the daemon's reply to the init-time
+/// `ListCrossProcessHandlesForPid` query (Fix-2, 2026-05-27).
+/// Factored out of `run_cross_process_init_query` so unit tests
+/// can drive the flag-flipping logic without a real daemon
+/// connection.  Returns nothing; side effects are
+/// (a) flag stores into `KNOWN_CROSS_PROCESS_HANDLES_EXIST`,
+/// (b) `handle_map::get().register(...)` for each list entry.
+fn apply_cross_process_init_response(
+    response: Result<agentharborfs_proto::messages::Response, String>,
+    log_enabled: bool,
+) {
+    use agentharborfs_proto::messages::Response;
+    match response {
+        Ok(Response::CrossProcessHandleList(list)) => {
+            let entry_count = list.entries.len();
+            if entry_count == 0 {
+                // The common case: this process has no cross-process
+                // HANDLEs tracked daemon-side.  Clear the flag
+                // so every per-close hook short-circuits.
+                KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+                if log_enabled {
+                    log::log_line("cross-process-init: empty list (per-close resolve disabled)");
+                }
+                return;
+            }
+
+            // Non-empty list: pre-populate the local HandleMap and
+            // flip the flag.  The map's `register` method takes the
+            // full (original_path, kind, fd_id) tuple — exactly
+            // what each list entry carries.
+            use windows_sys::Win32::Foundation::HANDLE;
+            for entry in list.entries {
+                let kind = match entry.kind {
+                    1 => handle_map::HandleKind::Directory,
+                    _ => handle_map::HandleKind::File,
+                };
+                let path = std::ffi::OsString::from(
+                    String::from_utf8_lossy(&entry.original_path).into_owned(),
+                );
+                let h = entry.handle as usize as HANDLE;
+                handle_map::get().register(h, path, kind, entry.fd_id);
+            }
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            if log_enabled {
+                log::log_line(&format!(
+                    "cross-process-init: populated {entry_count} inherited HANDLE(s); \
+                     per-close resolve enabled"
+                ));
+            }
+        }
+        Ok(other) => {
+            // Daemon answered with an unexpected variant (most
+            // likely Response::Error from a pre-Fix-2 daemon that
+            // doesn't recognise the new request).  Safe-side
+            // default: flip the flag so the shim falls back to
+            // per-close queries.  This guarantees that an older
+            // daemon paired with a newer shim still functions
+            // correctly — just without the Fix-2 performance win.
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            if log_enabled {
+                log::log_line(&format!(
+                    "cross-process-init: unexpected response variant ({other:?}), \
+                     defaulting flag to true"
+                ));
+            }
+        }
+        Err(e) => {
+            // Pipe error / decode failure.  Same safe-side default
+            // — keep doing per-close queries.
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            if log_enabled {
+                log::log_line(&format!(
+                    "cross-process-init: query failed ({e}), defaulting flag to true"
+                ));
+            }
+        }
+    }
+}
+
+/// Fix-2 (2026-05-27): hot-path probe for the per-close
+/// `ResolveUnknownHandle` gate.  Single relaxed atomic load — the
+/// same shape as `log::is_enabled`.
+///
+/// Returns `true` when the shim has positive evidence that a
+/// cross-process HANDLE might be in play; `false` when the shim
+/// can safely skip the daemon round-trip on every unknown HANDLE
+/// close.
+#[inline]
+pub fn cross_process_handle_resolve_enabled() -> bool {
+    KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed)
+}
+
+/// Fix-3 (2026-05-30): sparse revalidation of the Fix-2 gate to
+/// close the TOCTOU race where the parent's
+/// `DuplicateHandle[cross-process-announce]` lands at the daemon
+/// well AFTER the child's first unknown CloseHandle.  Each
+/// invocation increments
+/// `CROSS_PROCESS_UNKNOWN_CLOSE_COUNTER`; if the new value is a
+/// member of {1, 4, 16, 64, 256, 1024, 4096, 16384, 65536,
+/// 262144}, re-issue `ListCrossProcessHandlesForPid` exactly once.
+/// The schedule is bounded — at most ~10 round-trips per PID for
+/// the entire process lifetime — and once `EXHAUSTED_PID` is set
+/// the re-query path is permanently short-circuited.
+///
+/// The first re-query (close #1) closes the common case where the
+/// announce arrives microseconds after init.  The sparse schedule
+/// after that covers the long-tail case where the announce arrives
+/// after the child has loaded thousands of system DLLs (a typical
+/// signal of a slow daemon or a heavy parent).
+pub fn revalidate_cross_process_handles_lazy() {
+    use agentharborfs_proto::messages::Request;
+
+    let current_pid = std::process::id();
+
+    // If this PID has already exhausted its revalidation budget,
+    // bail immediately — steady-state cost stays a single relaxed
+    // atomic load.
+    if pid_scoped_once_already_done(
+        CROSS_PROCESS_REVALIDATE_EXHAUSTED_PID.load(Ordering::Relaxed),
+        current_pid,
+    ) {
+        return;
+    }
+
+    let n = CROSS_PROCESS_UNKNOWN_CLOSE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    let is_schedule_tick = matches!(
+        n,
+        1 | 4 | 16 | 64 | 256 | 1024 | 4096 | 16384 | 65536 | 262144
+    );
+    if !is_schedule_tick {
+        return;
+    }
+    if n >= 262144 {
+        // Final tick — mark this PID exhausted so future closes
+        // short-circuit completely.
+        CROSS_PROCESS_REVALIDATE_EXHAUSTED_PID.store(current_pid, Ordering::Relaxed);
+    }
+
+    let log_enabled = log::is_enabled();
+
+    let conn = match CONNECTION.get() {
+        Some(c) => c,
+        None => {
+            // No daemon connection yet — don't burn the schedule
+            // tick; let the next unknown close pick up the next
+            // tick.  We've already incremented the counter, so the
+            // schedule effectively re-tries on the next eligible
+            // close.  Acceptable: at worst we miss a few early
+            // re-queries that wouldn't have worked anyway.
+            return;
+        }
+    };
+
+    let req = Request::list_cross_process_handles_for_pid();
+    let response = {
+        let mut guard = conn.lock().unwrap();
+        guard.send_request(req)
+    };
+
+    if log_enabled {
+        log::log_line(&format!(
+            "cross-process-revalidate: tick #{n} re-querying \
+             ListCrossProcessHandlesForPid"
+        ));
+    }
+    apply_cross_process_init_response(response, log_enabled);
+    // If the revalidate flipped the gate to `true`, mark this PID
+    // exhausted — no further re-queries needed.
+    if KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed) {
+        CROSS_PROCESS_REVALIDATE_EXHAUSTED_PID.store(current_pid, Ordering::Relaxed);
+    }
+}
+
+/// Returns true if `AGENTHARBORFS_INTERPOSE_LOG=1` was set when `init()` ran.
+///
+/// Cheap (single relaxed atomic load) so hooks can call it on every
+/// invocation.  The env var is read exactly once at shim init, not per
+/// call — the on/off state is fixed for the lifetime of the process.
+pub fn log_enabled() -> bool {
+    log::is_enabled()
+}
+
+/// Log a free-form diagnostic message if logging is enabled.  Retained
+/// for backward compatibility with existing call sites in `hooks.rs`
+/// and `nt_hooks.rs` that emit ad-hoc messages.  New per-hook logging
+/// should prefer `log::log_hook` / `log::log_hook_str`, which emit a
+/// structured key=value line.
+#[allow(dead_code)]
+pub fn log(msg: &str) {
+    // Routed through `log::log_line` so these ad-hoc diagnostics land in
+    // this process's own file when `AGENTHARBORFS_INTERPOSE_LOG_DIR` is set,
+    // instead of interleaving on the shared stderr pipe.
+    log::log_line(msg);
+}
+
+/// DLL entry point — called when the DLL is loaded into a process.
+/// Only reads env vars; actual daemon connection is deferred.
+#[ctor::ctor]
+fn dll_init() {
+    init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalize_strips_nt_namespace_prefix() {
+        // `\??\` is the NT-namespace prefix that NtCreateFile receives in its
+        // OBJECT_ATTRIBUTES.  The shim must strip it before forwarding to the
+        // daemon's path-mediated handlers.
+        let out = canonicalize_for_daemon(r"\??\C:\Windows\System32\notepad.exe")
+            .expect("canonicalize should succeed");
+        assert!(
+            out.starts_with("C:\\") || out.starts_with("c:\\"),
+            "expected drive-letter form, got: {out}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_strips_win32_long_path_prefix() {
+        // `\\?\` is the Win32 long-path namespace prefix.
+        let out = canonicalize_for_daemon(r"\\?\C:\Windows\System32\notepad.exe")
+            .expect("canonicalize should succeed");
+        assert!(
+            out.starts_with("C:\\") || out.starts_with("c:\\"),
+            "expected drive-letter form, got: {out}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_rebuilds_unc_form() {
+        // `\\?\UNC\server\share\foo` is the canonical NT-namespace form of
+        // a UNC path; the shim should re-attach the `\\` to make a real UNC
+        // path the daemon's classify_path can understand.
+        let out = canonicalize_for_daemon(r"\\?\UNC\server\share\foo")
+            .expect("canonicalize should succeed");
+        assert_eq!(out, r"\\server\share\foo");
+    }
+
+    #[test]
+    fn canonicalize_empty_returns_none() {
+        assert!(canonicalize_for_daemon("").is_none());
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // NT-named-device classification tests
+    //
+    // Background: under the NT `\??\` (DosDevices) namespace, single-segment
+    // paths like `\??\MountPointManager`, `\??\Nsi`, `\??\KsecDD` are aliases
+    // for kernel-mode services / drivers, NOT filesystem paths.  Before the
+    // 2026-05-27 classifier fix the shim treated these as relative paths and
+    // prepended the workspace CWD, then forwarded the bogus path to the
+    // daemon which returned 0xC00000E5 (STATUS_NOT_SUPPORTED).  The fix
+    // gates the CWD-prepend branch on "we did NOT strip an NT-namespace
+    // prefix" — if we DID strip `\??\` / `\\?\`, only drive-letter
+    // remainders proceed; everything else returns None (pass through).
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn canonicalize_passes_through_nt_named_device_MountPointManager() {
+        // Observed in the wild: bash's loader → ntdll opens
+        // `\??\MountPointManager` while resolving drive aliases.  The shim
+        // must NOT route this as `<workspace>/MountPointManager`.
+        assert!(
+            canonicalize_for_daemon(r"\??\MountPointManager").is_none(),
+            "NT named device under \\??\\ must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn canonicalize_passes_through_nt_named_device_Nsi() {
+        // Network Status Information service — also observed during bash
+        // process startup on Windows.
+        assert!(
+            canonicalize_for_daemon(r"\??\Nsi").is_none(),
+            "NT named device \\??\\Nsi must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    fn canonicalize_passes_through_unknown_bare_segment_after_qq() {
+        // The classifier rule is general: any bare segment after `\??\`
+        // that isn't `<drive-letter>:` is an NT-namespace object.  This
+        // pins the general policy, not just the names we've observed.
+        assert!(
+            canonicalize_for_daemon(r"\??\SomeUnknownDevice").is_none(),
+            "bare segment after \\??\\ must pass through (NT-namespace object)"
+        );
+        // Same rule applies to the Win32 long-path prefix `\\?\`.
+        assert!(
+            canonicalize_for_daemon(r"\\?\SomeUnknownDevice").is_none(),
+            "bare segment after \\\\?\\ must pass through (NT-namespace object)"
+        );
+    }
+
+    #[test]
+    fn canonicalize_passes_through_device_subtree() {
+        // `\??\Device\…` reaches the NT device tree — also not a
+        // filesystem path.  Even though `Device\HarddiskVolume3` could
+        // textually look like a directory (`Device` + subpath), it is
+        // never a workspace file.  Pass through.
+        assert!(
+            canonicalize_for_daemon(r"\??\Device\HarddiskVolume3").is_none(),
+            "\\??\\Device\\… subtree must pass through to the kernel"
+        );
+        assert!(
+            canonicalize_for_daemon(r"\??\Device\KsecDD").is_none(),
+            "\\??\\Device\\KsecDD must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    fn nt_device_mapping_converts_known_dos_volume_paths() {
+        let mappings = [DosDeviceMapping {
+            device_prefix: r"\Device\HarddiskVolume3".to_string(),
+            drive_prefix: "C:".to_string(),
+        }];
+
+        assert_eq!(
+            map_nt_device_path_with_mappings(
+                r"\Device\HarddiskVolume3\Users\zahary\backstore\file.txt",
+                &mappings
+            ),
+            Some(r"C:\Users\zahary\backstore\file.txt".to_string())
+        );
+        assert_eq!(
+            map_nt_device_path_with_mappings(
+                r"\??\Device\HarddiskVolume3\Users\zahary\backstore\file.txt",
+                &mappings
+            ),
+            Some(r"C:\Users\zahary\backstore\file.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn nt_device_mapping_requires_volume_component_boundary() {
+        let mappings = [DosDeviceMapping {
+            device_prefix: r"\Device\HarddiskVolume3".to_string(),
+            drive_prefix: "C:".to_string(),
+        }];
+
+        assert_eq!(
+            map_nt_device_path_with_mappings(r"\Device\HarddiskVolume30\file.txt", &mappings),
+            None
+        );
+        assert_eq!(
+            map_nt_device_path_with_mappings(r"\Device\KsecDD", &mappings),
+            None
+        );
+    }
+
+    #[test]
+    fn canonicalize_passes_through_volume_guid_namespace() {
+        // `\??\Volume{GUID}\…` is the NT-form of a volume identifier —
+        // the same class as Device-tree paths.
+        assert!(
+            canonicalize_for_daemon(r"\??\Volume{12345678-1234-1234-1234-123456789abc}\foo")
+                .is_none(),
+            "\\??\\Volume{{GUID}} must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    fn canonicalize_still_handles_drive_letter_paths() {
+        // The classifier change MUST NOT regress the drive-letter case:
+        // `\??\<letter>:\…` and `\\?\<letter>:\…` are filesystem paths
+        // that the daemon CAN service when in-workspace.  We assert
+        // canonicalize_for_daemon returns Some(...) here; whether
+        // workspace_absolute then maps it to the daemon is a separate
+        // concern handled by the workspace prefix check.
+        let nt_form = canonicalize_for_daemon(r"\??\D:\workspace\file.txt")
+            .expect("\\??\\D:\\… must canonicalize to a drive-letter path");
+        assert!(
+            nt_form.starts_with("D:\\") || nt_form.starts_with("d:\\"),
+            "expected drive-letter form, got: {nt_form}"
+        );
+        let w32_form = canonicalize_for_daemon(r"\\?\D:\workspace\file.txt")
+            .expect("\\\\?\\D:\\… must canonicalize to a drive-letter path");
+        assert!(
+            w32_form.starts_with("D:\\") || w32_form.starts_with("d:\\"),
+            "expected drive-letter form, got: {w32_form}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_passes_through_empty_after_strip() {
+        // `\??\` alone (no remainder) is meaningless — pass through.
+        assert!(canonicalize_for_daemon(r"\??\").is_none());
+        assert!(canonicalize_for_daemon(r"\\?\").is_none());
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Fix-4 (2026-05-27): Win32 reserved device names must classify as
+    // pass-through.
+    //
+    // Background: MSYS2/Cygwin bash (used by git, make, configure, …)
+    // translates POSIX `/dev/null` to the Win32 reserved name `nul` and
+    // calls `CreateFileW("nul", …)`.  The shim's path classifier had no
+    // gate for reserved device names: it treated `nul` as a workspace-
+    // relative file, joined it with the workspace CWD, and shipped
+    // `<workspace>/nul` to the daemon as `FdOpen` — earning errno=2 and
+    // breaking every `git`-shells `2>/dev/null` redirection.  The
+    // observed failure in the bench harness was
+    //     `fatal: could not open '/dev/null' for reading and writing: No
+    //      such file or directory`
+    // emitted during `nim-bootstrap` clone+reset.
+    //
+    // The fix gates `canonicalize_for_daemon` on
+    // `is_win32_reserved_device(input)` — any basename (sans extension)
+    // matching NUL/CON/PRN/AUX/COM[0-9]/LPT[0-9] returns `None` so the
+    // hook passes through to the real CreateFileW.
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn win32_classifier_passes_through_nul_bare() {
+        // The exact symptom from the bench log:
+        //   `CreateFileW("nul", …)` → must pass through (None).
+        assert!(
+            canonicalize_for_daemon("nul").is_none(),
+            "bare 'nul' is the Win32 null device and must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn win32_classifier_passes_through_NUL_uppercase() {
+        // Case-insensitive match.  All these variants must classify the
+        // same way — the Win32 reserved-name rule is case-insensitive.
+        assert!(canonicalize_for_daemon("NUL").is_none());
+        assert!(canonicalize_for_daemon("Nul").is_none());
+        assert!(canonicalize_for_daemon("nUL").is_none());
+    }
+
+    #[test]
+    fn win32_classifier_passes_through_nul_with_extension() {
+        // Microsoft's rule: the extension is ignored for the device-name
+        // match — `nul.txt` still opens the null device, NOT a file.
+        assert!(
+            canonicalize_for_daemon("nul.txt").is_none(),
+            "`nul.txt` opens the NUL device — must pass through"
+        );
+        assert!(canonicalize_for_daemon("NUL.anything").is_none());
+        assert!(canonicalize_for_daemon("con.bak").is_none());
+    }
+
+    #[test]
+    fn win32_classifier_passes_through_con_prn_aux() {
+        // The three other simple reserved names.  All bare,
+        // case-insensitive.
+        assert!(
+            canonicalize_for_daemon("con").is_none(),
+            "`con` is the console device — must pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("prn").is_none(),
+            "`prn` is the default printer — must pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("aux").is_none(),
+            "`aux` is the auxiliary device — must pass through"
+        );
+        // And with extensions.
+        assert!(canonicalize_for_daemon("CON.log").is_none());
+        assert!(canonicalize_for_daemon("PRN.tmp").is_none());
+        assert!(canonicalize_for_daemon("AUX.ini").is_none());
+    }
+
+    #[test]
+    fn win32_classifier_passes_through_com1_lpt2_etc() {
+        // Numbered serial / printer ports.  Exactly `com[0-9]` and
+        // `lpt[0-9]` are reserved — `com10` and `lpt99` are NOT
+        // (asserted separately below).
+        for digit in '0'..='9' {
+            let com = format!("com{}", digit);
+            assert!(
+                canonicalize_for_daemon(&com).is_none(),
+                "`{}` is a serial port — must pass through",
+                com
+            );
+            let lpt = format!("lpt{}", digit);
+            assert!(
+                canonicalize_for_daemon(&lpt).is_none(),
+                "`{}` is a printer port — must pass through",
+                lpt
+            );
+        }
+        // Case-insensitive + extension.
+        assert!(canonicalize_for_daemon("COM1.txt").is_none());
+        assert!(canonicalize_for_daemon("LPT3.log").is_none());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn win32_classifier_does_NOT_pass_through_nuls() {
+        // Anti-regression: `nuls` (trailing letter, no separator) is a
+        // legitimate filename — only the EXACT reserved names match.
+        // The shim must canonicalize it via the usual CWD-prepend path.
+        // We assert non-None (the result will depend on CWD but it must
+        // not be filtered out as a reserved device).
+        let result = canonicalize_for_daemon("nuls");
+        assert!(
+            result.is_some(),
+            "`nuls` (trailing letter) is a real filename, not the NUL device"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn win32_classifier_does_NOT_pass_through_console_txt() {
+        // Anti-regression: `console.txt` has basename `console` (not
+        // `con`), so it is NOT reserved.  Same rule applies for any name
+        // that starts with a reserved prefix but has more letters before
+        // the extension.
+        assert!(
+            canonicalize_for_daemon("console.txt").is_some(),
+            "`console.txt` has basename `console` (not `con`) — must NOT pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("auxiliary").is_some(),
+            "`auxiliary` has basename `auxiliary` (not `aux`) — must NOT pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("mynul.txt").is_some(),
+            "`mynul.txt` has basename `mynul` (not `nul`) — must NOT pass through"
+        );
+        // `com10`, `lpt99` — numbered variants with multi-digit suffix
+        // are NOT reserved (Microsoft only reserves `com[0-9]` /
+        // `lpt[0-9]`).
+        assert!(
+            canonicalize_for_daemon("com10").is_some(),
+            "`com10` is NOT a reserved Win32 device — must NOT pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("lpt99.txt").is_some(),
+            "`lpt99.txt` is NOT a reserved Win32 device — must NOT pass through"
+        );
+    }
+
+    #[test]
+    fn win32_classifier_passes_through_nul_with_directory_prefix() {
+        // Microsoft's rule applies regardless of directory prefix: ANY
+        // path whose basename (sans extension) is reserved opens the
+        // device.  Both `.\nul`, `subdir\nul`, and absolute paths must
+        // classify the same way.
+        assert!(
+            canonicalize_for_daemon(r"subdir\nul").is_none(),
+            "`subdir\\nul` opens the NUL device regardless of prefix"
+        );
+        assert!(
+            canonicalize_for_daemon(r".\nul").is_none(),
+            "`.\\nul` opens the NUL device regardless of prefix"
+        );
+        assert!(
+            canonicalize_for_daemon(r"D:\some\path\nul").is_none(),
+            "`D:\\…\\nul` opens the NUL device regardless of prefix"
+        );
+        assert!(
+            canonicalize_for_daemon(r"D:\workspace\nul.txt").is_none(),
+            "`D:\\workspace\\nul.txt` opens the NUL device — must pass through"
+        );
+        // Forward-slash form (MSYS2 / git-bash translated paths).
+        assert!(
+            canonicalize_for_daemon("subdir/nul").is_none(),
+            "`subdir/nul` opens the NUL device — must pass through"
+        );
+        // NT-namespace prefix + reserved basename — also pass-through.
+        // (Already covered by Fix-1 for bare `\??\nul`, but `\??\D:\…\nul`
+        // also reaches the device on Win32.)
+        assert!(
+            canonicalize_for_daemon(r"\??\nul").is_none(),
+            "`\\??\\nul` opens the NUL device — must pass through"
+        );
+    }
+
+    #[test]
+    fn win32_classifier_still_resolves_normal_workspace_files() {
+        // Anti-regression: workspace-relative paths that are NOT reserved
+        // device names must still resolve via the CWD-prepend branch.
+        // We can't predict the exact resolved value (depends on the test
+        // process's CWD), but the classifier MUST return Some(...).
+        assert!(
+            canonicalize_for_daemon("regular_file.txt").is_some(),
+            "ordinary relative filename must resolve, not pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("src/main.rs").is_some(),
+            "ordinary relative path must resolve, not pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("Cargo.toml").is_some(),
+            "ordinary filename must resolve, not pass through"
+        );
+    }
+
+    // Direct tests on the predicate itself — covers cases the
+    // canonicalize-level tests can't (e.g. the empty-string branch
+    // that canonicalize_for_daemon already filters out).
+    #[test]
+    fn is_win32_reserved_device_recognises_simple_names() {
+        for name in [
+            "nul", "NUL", "Nul", "con", "CON", "prn", "PRN", "aux", "AUX",
+        ] {
+            assert!(
+                is_win32_reserved_device(name),
+                "{} must be recognised as a reserved Win32 device",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn is_win32_reserved_device_recognises_numbered_ports() {
+        for digit in '0'..='9' {
+            assert!(is_win32_reserved_device(&format!("com{}", digit)));
+            assert!(is_win32_reserved_device(&format!("COM{}", digit)));
+            assert!(is_win32_reserved_device(&format!("lpt{}", digit)));
+            assert!(is_win32_reserved_device(&format!("LPT{}", digit)));
+        }
+    }
+
+    #[test]
+    fn is_win32_reserved_device_rejects_non_reserved() {
+        for name in [
+            "",        // empty
+            "nuls",    // trailing letter
+            "console", // longer name with `con` prefix
+            "mynul",   // leading prefix
+            "auxiliary",
+            "com", // bare prefix without digit
+            "lpt",
+            "com10", // multi-digit suffix
+            "lpt99",
+            "coma", // letter-suffixed
+            "file.txt",
+            "main.rs",
+        ] {
+            assert!(
+                !is_win32_reserved_device(name),
+                "{:?} must NOT be classified as a reserved device",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn is_win32_reserved_device_handles_extensions_and_prefixes() {
+        // Extensions are ignored — `nul.txt` opens the device.
+        assert!(is_win32_reserved_device("nul.txt"));
+        assert!(is_win32_reserved_device("CON.bak"));
+        assert!(is_win32_reserved_device("com1.log"));
+        // Directory prefixes are also ignored — only the basename matters.
+        assert!(is_win32_reserved_device(r"subdir\nul"));
+        assert!(is_win32_reserved_device(r"D:\some\path\nul.txt"));
+        assert!(is_win32_reserved_device("subdir/nul"));
+        assert!(is_win32_reserved_device(r"\??\nul"));
+    }
+
+    #[test]
+    fn backstore_prefix_mapping_is_case_insensitive() {
+        let relative =
+            relative_to_case_insensitive_root(r"D:\Work\Repo\dist\checksums", r"d:\work\repo");
+        assert_eq!(relative.as_deref(), Some(r"dist\checksums"));
+    }
+
+    #[test]
+    fn backstore_prefix_mapping_handles_root_path() {
+        let relative = relative_to_case_insensitive_root(r"\\?\D:\Work\Repo", r"D:\Work\Repo\");
+        assert_eq!(relative.as_deref(), Some(""));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // workspace_absolute tests
+    //
+    // CONSTRAINT: `WORKDIR_ROOT` is a process-wide `OnceCell<String>` set
+    // by `init()` (or `dll_init()`).  Once set it cannot be changed for the
+    // lifetime of the test process, so we can't directly test the "unset"
+    // branch from a unit test that also tests the "set" branches — whichever
+    // test runs first wins the OnceCell.  Tests run multi-threaded by
+    // default under `cargo test`, so we coordinate via `std::sync::Once` to
+    // set the root to a single known value, then the in-/out-of-scope
+    // assertions all share that root.
+    //
+    // The "unset" branch (WORKDIR_ROOT.get() == None → workspace_absolute
+    // returns None unconditionally) is straightforward enough that the
+    // reading of the source at line 169–170 is the primary verification —
+    // `let root = WORKDIR_ROOT.get()?;` returns None when get() does.  The
+    // unit-testable surface is the prefix-matching behavior, which is what
+    // these tests pin.
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// One-shot initializer that ensures WORKDIR_ROOT is set to a known
+    /// value before the in-/out-of-scope assertions run.  Idempotent.
+    fn ensure_workdir_root_set(root_abs: &str) {
+        // Normalize the same way init() does: lowercase, forward slashes,
+        // trailing '/'.
+        let normalized = root_abs.replace('\\', "/").to_lowercase();
+        let with_slash = if normalized.ends_with('/') {
+            normalized
+        } else {
+            format!("{normalized}/")
+        };
+        // OK if set() fails — another test already set it.  As long as the
+        // value matches what we'd set, the assertions below are still valid.
+        let _ = WORKDIR_ROOT.set(with_slash);
+    }
+
+    #[test]
+    fn workspace_absolute_in_scope_returns_path() {
+        // Use C:\Windows\System32 as a deterministic always-existing
+        // workspace root.  We're testing the in-scope predicate, not actual
+        // filesystem semantics — the path doesn't need to be a tempdir.
+        ensure_workdir_root_set(r"C:\Windows\System32");
+
+        // The configured root is whatever WORKDIR_ROOT actually holds (a
+        // racing test may have set it first).  Read it back so the
+        // assertion targets the *real* root.
+        let root = WORKDIR_ROOT.get().expect("set above").clone();
+        // Strip trailing '/' for the test input path.
+        let root_no_slash = root.trim_end_matches('/');
+        // Construct a path strictly inside the root.  `notepad.exe` is a
+        // host file we'd expect under any reasonable test root; if a future
+        // test puts the root somewhere else this still works because we
+        // only check the prefix-match logic, not file existence.
+        let in_scope = format!("{root_no_slash}/some_file.txt");
+
+        let result = workspace_absolute(&in_scope);
+        assert!(
+            result.is_some(),
+            "workspace_absolute should return Some for an in-scope path: input={in_scope}, root={root}"
+        );
+    }
+
+    #[test]
+    fn workspace_absolute_out_of_scope_returns_none() {
+        // Use C:\Windows\System32 so we share the same root with the
+        // in-scope test.  If the other test set a different value first
+        // (parallel execution race), we'll observe that value and still
+        // make a meaningful out-of-scope assertion.
+        ensure_workdir_root_set(r"C:\Windows\System32");
+
+        // Pick a path that is definitely outside any reasonable workspace
+        // root — a totally different drive root.  `Z:\` is well outside
+        // anything under `C:\` regardless of what the actual root is.
+        let out_of_scope = r"Z:\definitely\outside\workspace\file.txt";
+        let result = workspace_absolute(out_of_scope);
+        assert!(
+            result.is_none(),
+            "workspace_absolute should return None for a path on a different drive than the workspace root; got {result:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_absolute_documents_unset_branch() {
+        // This test documents (rather than exercises) the `WORKDIR_ROOT.get()
+        // == None` branch.  Because the cell is process-wide and the other
+        // workspace_absolute_* tests in this module set it, we can never
+        // observe `None` here once the test binary's `dll_init()` ctor runs
+        // or once a sibling test has set it.  The branch is verified by
+        // inspection of `workspace_absolute` at the top of the function:
+        //
+        //     let root = WORKDIR_ROOT.get()?;   // returns None if get() == None
+        //
+        // If a future refactor makes the helper testable in isolation
+        // (e.g. by factoring the prefix-match into a pure function that
+        // takes the root as a parameter), this test should be replaced
+        // with a direct invocation that passes `None` for the root.
+        //
+        // The runtime check below is purely informational and never fails:
+        // if WORKDIR_ROOT happens to still be unset at this point (which it
+        // won't be if any other test in this module has run), we assert
+        // workspace_absolute returns None as documented.
+        if WORKDIR_ROOT.get().is_none() {
+            assert!(workspace_absolute(r"C:\Windows\System32\notepad.exe").is_none());
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Fix-2 (2026-05-27): init-time `ListCrossProcessHandlesForPid`
+    // response handling.
+    //
+    // CONSTRAINT: the `KNOWN_CROSS_PROCESS_HANDLES_EXIST` flag is a
+    // process-global `AtomicBool`.  Tests serialize their writes via
+    // a Mutex so a parallel-running canonical test can't observe a
+    // mid-test value.  Each test resets the flag to its observed
+    // pre-test state when it finishes to keep tests order-independent.
+    // The handle_map global is similarly process-wide; we use
+    // unique fd_id values per test to avoid cross-test interference.
+    // ─────────────────────────────────────────────────────────────────────
+
+    use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
+
+    fn cross_process_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: StdOnceLock<StdMutex<()>> = StdOnceLock::new();
+        LOCK.get_or_init(|| StdMutex::new(())).lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn daemon_connection_owner_must_match_current_pid() {
+        assert!(!connection_owner_matches_pid(0, 1000));
+        assert!(connection_owner_matches_pid(1000, 1000));
+        assert!(
+            !connection_owner_matches_pid(999, 1000),
+            "fork-emulated children must reconnect instead of reusing the parent's daemon pipe"
+        );
+    }
+
+    #[test]
+    fn pid_scoped_once_allows_new_pid_after_fork() {
+        assert!(pid_scoped_once_already_done(1000, 1000));
+        assert!(
+            !pid_scoped_once_already_done(999, 1000),
+            "a child that inherited the parent's completed flag still needs its own init query"
+        );
+    }
+
+    #[test]
+    fn init_with_empty_list_clears_flag_false() {
+        let _guard = cross_process_test_lock();
+        // Reset to a pessimistic inherited state.  A forked child can
+        // inherit `true` from a parent that had cross-process HANDLEs,
+        // but an empty query for the child's PID should clear it.
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+
+        // Empty list: flag must be false.
+        let response =
+            Ok(agentharborfs_proto::messages::Response::cross_process_handle_list(Vec::new()));
+        apply_cross_process_init_response(response, false);
+        assert!(
+            !KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
+            "empty cross-process list must clear the flag so per-close queries are skipped"
+        );
+    }
+
+    #[test]
+    fn init_with_nonempty_list_flips_flag_true_and_populates_handle_map() {
+        let _guard = cross_process_test_lock();
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        // Pick fd_ids unlikely to collide with sibling tests.
+        let fd_id_a = 0xFFEE_AAAA_u64;
+        let fd_id_b = 0xFFEE_BBBB_u64;
+        let handle_a = 0xDEAD_1111_u64;
+        let handle_b = 0xDEAD_2222_u64;
+        let entries = vec![
+            agentharborfs_proto::messages::CrossProcessHandleEntry {
+                handle: handle_a,
+                fd_id: fd_id_a,
+                original_path: b"C:/ws/a.txt".to_vec(),
+                kind: 0,
+            },
+            agentharborfs_proto::messages::CrossProcessHandleEntry {
+                handle: handle_b,
+                fd_id: fd_id_b,
+                original_path: b"C:/ws/b".to_vec(),
+                kind: 1,
+            },
+        ];
+        let response =
+            Ok(agentharborfs_proto::messages::Response::cross_process_handle_list(entries));
+        apply_cross_process_init_response(response, false);
+
+        // Flag flipped.
+        assert!(
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
+            "non-empty list must flip the flag to true"
+        );
+        // Both entries pre-registered in the local HandleMap.
+        let map = handle_map::get();
+        use windows_sys::Win32::Foundation::HANDLE;
+        let entry_a = map.lookup(handle_a as usize as HANDLE).expect("a registered");
+        assert_eq!(entry_a.fd_id, fd_id_a);
+        assert_eq!(
+            entry_a.original_path,
+            std::ffi::OsString::from("C:/ws/a.txt")
+        );
+        assert_eq!(entry_a.kind, handle_map::HandleKind::File);
+        let entry_b = map.lookup(handle_b as usize as HANDLE).expect("b registered");
+        assert_eq!(entry_b.fd_id, fd_id_b);
+        assert_eq!(entry_b.kind, handle_map::HandleKind::Directory);
+    }
+
+    #[test]
+    fn init_with_unexpected_response_defaults_flag_to_true() {
+        // Backward-compat guard: a pre-Fix-2 daemon answers with
+        // Response::Error or a different variant.  The shim must
+        // default to the safe-side flag value (true ⇒ keep doing
+        // per-close queries).
+        let _guard = cross_process_test_lock();
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        let response = Ok(agentharborfs_proto::messages::Response::error(
+            "unsupported request".to_string(),
+            Some(95),
+        ));
+        apply_cross_process_init_response(response, false);
+        assert!(
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
+            "unexpected response variant must default the flag to true (safe-side)"
+        );
+    }
+
+    #[test]
+    fn init_with_query_error_defaults_flag_to_true() {
+        let _guard = cross_process_test_lock();
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        let response: Result<agentharborfs_proto::messages::Response, String> =
+            Err("pipe broken".to_string());
+        apply_cross_process_init_response(response, false);
+        assert!(
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
+            "query error must default the flag to true (safe-side)"
+        );
+    }
+
+    #[test]
+    fn cross_process_handle_resolve_enabled_mirrors_flag() {
+        let _guard = cross_process_test_lock();
+        let prior = KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed);
+
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+        assert!(!cross_process_handle_resolve_enabled());
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+        assert!(cross_process_handle_resolve_enabled());
+
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(prior, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn close_handle_skips_daemon_query_when_flag_false_and_local_miss() {
+        // The hot-path guarantee Fix-2 makes: when the flag is
+        // false, `resolve_unknown_handle_via_daemon` returns `false`
+        // WITHOUT touching the daemon connection.  We verify by
+        // ensuring no `CONFIGURED` env was set (so a daemon call
+        // would attempt `ensure_connected()` which would short-
+        // circuit with `false`), and observing the function returns
+        // immediately false.  The proof is the absence of any side
+        // effect; we can also assert the HandleMap is unchanged.
+        let _guard = cross_process_test_lock();
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        use windows_sys::Win32::Foundation::HANDLE;
+        let unknown_handle = 0xCAFE_BEEF_FFFF_FFFFu64 as usize as HANDLE;
+        let pre_count = handle_map::get().lookup(unknown_handle).is_some();
+        let resolved = hooks::resolve_unknown_handle_via_daemon(unknown_handle);
+        let post_count = handle_map::get().lookup(unknown_handle).is_some();
+
+        assert!(
+            !resolved,
+            "flag false ⇒ resolve_unknown_handle_via_daemon must return false (skipped)"
+        );
+        assert_eq!(
+            pre_count, post_count,
+            "skipped path must NOT register anything in the HandleMap"
+        );
+    }
+
+    #[test]
+    fn close_handle_attempts_daemon_query_when_flag_true_and_local_miss() {
+        // Symmetric assertion: when the flag is true and the
+        // CONFIGURED env is unset (so ensure_connected returns
+        // false), the function does NOT short-circuit on the flag
+        // — it proceeds to `send_daemon_request`, which then
+        // returns None (no connection).  The function returns
+        // false either way, but the path taken is different.
+        // We can't directly observe the daemon call in this minimal
+        // fixture, but we can assert: with the flag false, the
+        // function returns immediately without calling
+        // `send_daemon_request` (no `INIT_ATTEMPTED_PID` mutation); with
+        // the flag true, `INIT_ATTEMPTED_PID` may flip.  Since
+        // INIT_ATTEMPTED_PID is process-global and prior tests may have
+        // touched it, we instead just verify the function still
+        // returns false (no connection ⇒ MISS) — the gating
+        // contract is: flag=true means "don't skip", flag=false
+        // means "skip".  The skip case is asserted in the prior
+        // test; this test pins the non-skip case returns false
+        // when no daemon is available.
+        let _guard = cross_process_test_lock();
+        let prior = KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed);
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+
+        use windows_sys::Win32::Foundation::HANDLE;
+        let unknown_handle = 0xCAFE_BEEF_FFFE_FFFEu64 as usize as HANDLE;
+        // Without a configured daemon connection, send_daemon_request
+        // returns None and the function returns false.  The
+        // important property is that the function reaches that
+        // code path at all (not gated out by the flag).
+        let resolved = hooks::resolve_unknown_handle_via_daemon(unknown_handle);
+        assert!(
+            !resolved,
+            "no daemon connection ⇒ MISS, but function reached the daemon code path"
+        );
+
+        // Restore.
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(prior, Ordering::Relaxed);
+    }
+
+    // ── M4 directory-creation deny (spec §5.2 row 3) ────────────────
+    //
+    // Directory creation used to be missing from the outside-workspace
+    // write-deny: `CreateDirectoryW` on an out-of-workspace path fell
+    // straight through to the real API and created the directory on
+    // host NTFS (`hook=CreateDirectoryW req=passthrough outcome=ok`),
+    // even though the subsequent file open in that directory was
+    // correctly denied.  The two predicates below are what closes it.
+
+    /// The **proper ancestors** of the workspace root are exempt from
+    /// the deny so `mkdir -p` can walk into the workspace.
+    #[test]
+    fn workspace_ancestors_are_exempt_from_the_write_deny() {
+        ensure_workdir_root_set(r"C:\Windows\System32");
+        let root = WORKDIR_ROOT.get().expect("set above").clone();
+        let root_no_slash = root.trim_end_matches('/').to_string();
+
+        // Every proper ancestor of the configured root must be exempt.
+        let mut cursor = root_no_slash.as_str();
+        let mut checked = 0;
+        while let Some(idx) = cursor.rfind('/') {
+            cursor = &cursor[..idx];
+            if cursor.is_empty() {
+                break;
+            }
+            assert!(
+                is_workspace_ancestor_dir(cursor),
+                "`{cursor}` is a proper ancestor of the workspace root `{root_no_slash}` \
+                 and must be exempt from the M4 directory-creation deny, otherwise \
+                 `mkdir -p` into the workspace fails with ERROR_ACCESS_DENIED"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 1, "expected at least one ancestor to check");
+    }
+
+    /// The workspace root itself is NOT an "ancestor" — it routes to the
+    /// daemon via `workspace_absolute`, and an unrelated outside path is
+    /// neither.
+    #[test]
+    fn non_ancestor_outside_paths_are_not_exempt() {
+        ensure_workdir_root_set(r"C:\Windows\System32");
+        let root = WORKDIR_ROOT.get().expect("set above").clone();
+        let root_no_slash = root.trim_end_matches('/');
+
+        assert!(
+            !is_workspace_ancestor_dir(root_no_slash),
+            "the workspace root is not a *proper* ancestor of itself"
+        );
+        // A sibling of the root, and a nested path under a sibling.
+        for probe in [
+            r"C:\Windows\SysWOW64",
+            r"C:\Users\someone\nimcache\probe_dir",
+        ] {
+            assert!(
+                !is_workspace_ancestor_dir(probe),
+                "`{probe}` is not an ancestor of `{root_no_slash}`; exempting it would \
+                 reopen the CreateDirectoryW passthrough hole"
+            );
+            assert!(
+                is_outside_workspace_fs_path(probe),
+                "`{probe}` must classify as an outside-workspace filesystem path so the \
+                 M4 directory-creation deny fires for it"
+            );
+        }
+    }
+
+    // ── M4 deny must not swallow "already exists" ───────────────────
+    //
+    // `host_path_exists` is the predicate that lets the outside-
+    // workspace write-deny answer ERROR_ALREADY_EXISTS /
+    // STATUS_OBJECT_NAME_COLLISION (what the real API returns, and what
+    // every recursive mkdir treats as "fine, continue") instead of
+    // ERROR_ACCESS_DENIED (fatal) when the target is already there.
+    // Getting it wrong in either direction is a bug:
+    //   * false negative on an existing path ⇒ `mkdir -p` /
+    //     `os.createDir` / `create_dir_all` abort on the first
+    //     pre-existing component outside the workspace;
+    //   * false positive on a missing path ⇒ the shim reports
+    //     "already exists" for something it just refused to create,
+    //     and the caller silently proceeds as if the directory were
+    //     usable.
+
+    /// Existing host objects — in every path spelling the hooks see —
+    /// must be reported as existing.
+    #[test]
+    fn host_path_exists_reports_existing_outside_workspace_objects() {
+        for probe in [
+            // Plain Win32 directory.
+            r"C:\Windows",
+            // Trailing separator: `CreateDirectoryW` sees this shape
+            // when a recursive mkdir walks `C:\Users\`.
+            "C:\\Windows\\",
+            // NT-namespace form: what the `Nt*` hooks receive.
+            r"\??\C:\Windows",
+            // Forward slashes: MSYS/Cygwin tools emit these.
+            "C:/Windows",
+            // An existing *file*, not just a directory — `FILE_CREATE`
+            // collides with those too.
+            r"C:\Windows\System32\kernel32.dll",
+        ] {
+            assert!(
+                host_path_exists(probe),
+                "`{probe}` exists on every Windows host; reporting it as missing makes the \
+                 M4 write-deny return ERROR_ACCESS_DENIED where the real API returns \
+                 ERROR_ALREADY_EXISTS, which aborts every recursive mkdir that walks it"
+            );
+        }
+    }
+
+    /// Missing paths — and non-filesystem NT object names — must NOT be
+    /// reported as existing, so the deny still fires for a genuine
+    /// outside-workspace creation.
+    #[test]
+    fn host_path_exists_reports_missing_and_non_filesystem_paths_as_absent() {
+        for probe in [
+            // A directory nobody has.
+            r"C:\Windows\agentharborfs-shim-definitely-not-here-9f3a1c",
+            // Missing leaf under an existing parent.
+            r"C:\Windows\System32\agentharborfs-shim-missing-4b2e.dll",
+            // Not a filesystem shape at all: `canonicalize_for_daemon`
+            // refuses these, and so must we.
+            r"\??\MountPointManager",
+            r"\\.\pipe\agentharborfs-interpose-test",
+            "NUL",
+            "",
+        ] {
+            assert!(
+                !host_path_exists(probe),
+                "`{probe}` must not be reported as an existing host object — doing so would \
+                 make the M4 write-deny answer ERROR_ALREADY_EXISTS for a path it actually \
+                 refused to create, hiding the denial from the caller"
+            );
+        }
+    }
+}

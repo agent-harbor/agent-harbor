@@ -29,7 +29,7 @@ developer host. It may use Nix to build real Linux portable outputs:
 
 - `ah-portable`
 - `ah-fs-snapshots-daemon-portable`
-- `agentfs-fuse-portable`
+- `agentharborfs-fuse-portable`
 - `llm-api-proxy-portable`
 
 The harness assembles two tarballs, N and N+1, from those outputs and records

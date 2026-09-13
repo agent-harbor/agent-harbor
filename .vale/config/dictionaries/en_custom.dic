@@ -733,8 +733,8 @@ affordances
 agenix
 agentapi
 agentclientprotocol
-agentfs
-agentfsd
+agentharborfs
+agentharborfsd
 agentharbor
 agentharborbot
 agentic
@@ -1612,7 +1612,7 @@ learnprompting
 lgetxattr
 lgwin
 libadwaita
-libagentfs
+libagentharborfs
 libah
 libasound
 libattr

@@ -1026,7 +1026,7 @@ pub fn load_extra<P: AsRef<Path>>(dir: P) -> Result<Extra, ExtraError> {
 }
 
 /// Compute a blake3 content address over the manifest and (optionally) its
-/// payload. Uses tagged, length-prefixed framing (the agentfs-cas idiom) so
+/// payload. Uses tagged, length-prefixed framing (the agentharborfs-cas idiom) so
 /// the digest is unambiguous and stable.
 fn compute_content_address(manifest: &str, payload: &[(String, Vec<u8>)]) -> String {
     let mut hasher = blake3::Hasher::new();

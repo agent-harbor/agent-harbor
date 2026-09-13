@@ -57,7 +57,7 @@ All APIs share the same snapshot/branch metadata:
   "snapshot": {
     "id": "snap-01HV…",
     "label": "tests-green",
-    "provider": "zfs|btrfs|agentfs|git",
+    "provider": "zfs|btrfs|agentharborfs|git",
     "workingCopy": "cow-overlay|worktree|in-place",
     "execPath": "/workspace",
     "createdAt": "2025-02-01T12:34:56.123Z",
@@ -211,7 +211,7 @@ Harbor-specific analogue of ACP `session/new` that lets the client describe mult
       "branch": "feature/logging"
     },
     "workspace": {
-      "snapshotPreference": ["zfs", "btrfs", "agentfs", "git"],
+      "snapshotPreference": ["zfs", "btrfs", "agentharborfs", "git"],
       "workingCopy": "cow-overlay"
     },
     "agents": [

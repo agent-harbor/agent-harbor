@@ -24,7 +24,7 @@ Rewind to any point in an agent's session and branch off:
 - Create new branches with modified instructions
 - Compare different execution paths
 
-Works with native CoW filesystems (ZFS, Btrfs) or the cross-platform AgentFS.
+Works with native CoW filesystems (ZFS, Btrfs) or the cross-platform AgentHarborFS.
 
 [Learn more about Time Travel →](/features/time-travel)
 
@@ -61,12 +61,12 @@ Launch multiple agents on the same task:
 
 ## Filesystem Snapshot Providers
 
-| Provider | Platform | Best For                          |
-| -------- | -------- | --------------------------------- |
-| ZFS      | Linux    | Production servers with ZFS pools |
-| Btrfs    | Linux    | Development machines with Btrfs   |
-| AgentFS  | All      | Cross-platform consistency        |
-| Git      | All      | Universal fallback                |
+| Provider      | Platform | Best For                          |
+| ------------- | -------- | --------------------------------- |
+| ZFS           | Linux    | Production servers with ZFS pools |
+| Btrfs         | Linux    | Development machines with Btrfs   |
+| AgentHarborFS | All      | Cross-platform consistency        |
+| Git           | All      | Universal fallback                |
 
 ## Terminal Integration
 

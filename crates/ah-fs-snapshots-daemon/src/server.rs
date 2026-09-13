@@ -1,20 +1,21 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::fuse_manager::AgentfsFuseManager;
-use crate::interpose_manager::AgentfsInterposeManager;
+use crate::fuse_manager::AgentHarborFsFuseManager;
+use crate::interpose_manager::AgentHarborFsInterposeManager;
 use crate::operations::{
     handle_btrfs_clone, handle_btrfs_delete, handle_btrfs_qgroup_show, handle_btrfs_snapshot,
-    handle_mount_agentfs_fuse, handle_recover_agentfs_wedge, handle_reset_fskit,
-    handle_status_agentfs_fuse, handle_status_agentfs_interpose, handle_unmount_agentfs_fuse,
-    handle_unmount_agentfs_interpose, handle_zfs_clone_owned, handle_zfs_confirm_absent_exact,
-    handle_zfs_create_owned, handle_zfs_delete_exact, handle_zfs_delete_owned,
-    handle_zfs_list_snapshot, handle_zfs_list_snapshots, handle_zfs_renew_lease,
-    handle_zfs_snapshot_owned, handle_zfs_unmount_exact, handle_zfs_unmount_owned,
+    handle_mount_agentharborfs_fuse, handle_recover_agentharborfs_wedge, handle_reset_fskit,
+    handle_status_agentharborfs_fuse, handle_status_agentharborfs_interpose,
+    handle_unmount_agentharborfs_fuse, handle_unmount_agentharborfs_interpose,
+    handle_zfs_clone_owned, handle_zfs_confirm_absent_exact, handle_zfs_create_owned,
+    handle_zfs_delete_exact, handle_zfs_delete_owned, handle_zfs_list_snapshot,
+    handle_zfs_list_snapshots, handle_zfs_renew_lease, handle_zfs_snapshot_owned,
+    handle_zfs_unmount_exact, handle_zfs_unmount_owned,
 };
 use crate::types::{
-    AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Request,
-    Response,
+    AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
+    AgentHarborFsInterposeMountRequest, Request, Response,
 };
 use anyhow::{Result, anyhow};
 use std::collections::HashSet;
@@ -253,7 +254,7 @@ impl DecisionTokenTable {
 }
 
 /// Decide whether a connected peer may request that the sandbox
-/// trampoline (`LaunchAgentfsSandbox`) execute a child process as
+/// trampoline (`LaunchAgentHarborFsSandbox`) execute a child process as
 /// `requested_uid`.
 ///
 /// SECURITY contract:
@@ -279,7 +280,7 @@ pub(crate) fn authorize_sandbox_launch(
         Some(p) if p.uid == 0 => Ok(()),
         Some(p) if p.uid == requested_uid => Ok(()),
         Some(p) => Err(format!(
-            "LaunchAgentfsSandbox refused: peer uid {} cannot request execution as uid {}",
+            "LaunchAgentHarborFsSandbox refused: peer uid {} cannot request execution as uid {}",
             p.uid, requested_uid
         )),
         None => {
@@ -291,7 +292,7 @@ pub(crate) fn authorize_sandbox_launch(
                 Ok(())
             } else {
                 Err(format!(
-                    "LaunchAgentfsSandbox refused: peer credentials unavailable and requested uid {} \
+                    "LaunchAgentHarborFsSandbox refused: peer credentials unavailable and requested uid {} \
                      does not match daemon euid {}",
                     requested_uid, daemon_uid
                 ))
@@ -547,7 +548,7 @@ impl ActiveSessions {
     }
 
     /// Register a new session.
-    #[allow(dead_code)] // Used on macOS only (handle_launch_agentfs_sandbox)
+    #[allow(dead_code)] // Used on macOS only (handle_launch_agentharborfs_sandbox)
     pub async fn register(&self, pid: u32, chroot_path: Option<PathBuf>) {
         self.pids.lock().await.insert(pid);
         if let Some(path) = chroot_path {
@@ -732,13 +733,13 @@ impl DaemonServer {
         // Socket permissions: restrict to owner+group, never world.
         //
         // SECURITY: this socket exposes privileged operations (the macOS
-        // sandbox trampoline `LaunchAgentfsSandbox` accepts arbitrary
+        // sandbox trampoline `LaunchAgentHarborFsSandbox` accepts arbitrary
         // argv/uid/gid and runs them as whatever uid the request asks
         // for). When the daemon is installed as the macOS LaunchDaemon
         // it runs as root (see `electron-app/build-resources/daemons/
         // com.agentharbor.daemon.plist`), so a world-writable socket is
         // a local privilege escalation: any user account could send a
-        // `LaunchAgentfsSandbox{ uid: 0, apply_seatbelt: false,
+        // `LaunchAgentHarborFsSandbox{ uid: 0, apply_seatbelt: false,
         // apply_chroot: false, argv: [...] }` request and have the
         // root daemon execute it.
         //
@@ -763,7 +764,7 @@ impl DaemonServer {
             // snapshot operations and chowns operation results back to the
             // requesting user — see the module docs and `clone_into`). But the
             // socket lives in the launching user's runtime dir
-            // (e.g. /run/user/<uid>/agentfsd/...), and with 0o660 a root:root
+            // (e.g. /run/user/<uid>/agentharborfsd/...), and with 0o660 a root:root
             // socket is unreachable by that user: every client call — including
             // the start script's readiness `ping` — fails with EACCES, so the
             // daemon "never becomes ready" despite running fine.
@@ -920,7 +921,7 @@ impl DaemonServer {
             }
         }
 
-        if let Err(error) = self.state.shutdown_agentfs_transports().await {
+        if let Err(error) = self.state.shutdown_agentharborfs_transports().await {
             errors.push(error.to_string());
         }
 
@@ -986,7 +987,7 @@ async fn handle_client(
     // user namespace sees them as `nobody` and blocks writes.
     //
     // SECURITY: also used by the macOS sandbox trampoline
-    // (`LaunchAgentfsSandbox`) to refuse uid escalation requests
+    // (`LaunchAgentHarborFsSandbox`) to refuse uid escalation requests
     // (request.uid must equal peer uid unless the peer is itself
     // root). Without this check, any local user able to connect to
     // the daemon socket could ask the root daemon to spawn a
@@ -1230,8 +1231,8 @@ async fn handle_client(
 }
 
 pub struct DaemonState {
-    fuse_manager: Arc<AgentfsFuseManager>,
-    interpose_manager: Arc<AgentfsInterposeManager>,
+    fuse_manager: Arc<AgentHarborFsFuseManager>,
+    interpose_manager: Arc<AgentHarborFsInterposeManager>,
     shutting_down: AtomicBool,
     log_level: String,
     log_to_file: bool,
@@ -1320,8 +1321,8 @@ impl DaemonState {
         }
 
         Self {
-            fuse_manager: Arc::new(AgentfsFuseManager::with_log_level(log_level.clone())),
-            interpose_manager: Arc::new(AgentfsInterposeManager::new()),
+            fuse_manager: Arc::new(AgentHarborFsFuseManager::with_log_level(log_level.clone())),
+            interpose_manager: Arc::new(AgentHarborFsInterposeManager::new()),
             shutting_down: AtomicBool::new(false),
             log_level,
             log_to_file,
@@ -1334,11 +1335,11 @@ impl DaemonState {
         }
     }
 
-    pub fn fuse_manager(&self) -> &AgentfsFuseManager {
+    pub fn fuse_manager(&self) -> &AgentHarborFsFuseManager {
         &self.fuse_manager
     }
 
-    pub fn interpose_manager(&self) -> &AgentfsInterposeManager {
+    pub fn interpose_manager(&self) -> &AgentHarborFsInterposeManager {
         &self.interpose_manager
     }
 
@@ -1349,22 +1350,24 @@ impl DaemonState {
         self.shutting_down.store(true, Ordering::Release);
     }
 
-    /// Stop both AgentFS transports, attempting each cleanup independently.
+    /// Stop both AgentHarborFS transports, attempting each cleanup independently.
     ///
     /// FUSE and interpose supervisors own different children and runtime
     /// directories, so concurrent teardown both shortens shutdown and ensures
     /// one failure never prevents the other transport from being cleaned up.
-    pub async fn shutdown_agentfs_transports(&self) -> Result<()> {
+    pub async fn shutdown_agentharborfs_transports(&self) -> Result<()> {
         let (fuse_result, interpose_result) = tokio::join!(
             self.fuse_manager.unmount(),
             self.interpose_manager.unmount()
         );
         let mut errors = Vec::new();
         if let Err(error) = fuse_result {
-            errors.push(format!("failed to unmount AgentFS FUSE: {error}"));
+            errors.push(format!("failed to unmount AgentHarborFS FUSE: {error}"));
         }
         if let Err(error) = interpose_result {
-            errors.push(format!("failed to unmount AgentFS interpose: {error}"));
+            errors.push(format!(
+                "failed to unmount AgentHarborFS interpose: {error}"
+            ));
         }
 
         if errors.is_empty() {
@@ -1776,13 +1779,13 @@ impl DaemonState {
                 }
                 handle_zfs_list_snapshot(snapshot_str).await
             }
-            Request::MountAgentfsFuse(req) => {
-                self.handle_mount_agentfs_fuse(req, &session_id).await
+            Request::MountAgentHarborFsFuse(req) => {
+                self.handle_mount_agentharborfs_fuse(req, &session_id).await
             }
-            Request::UnmountAgentfsFuse(_) => self.handle_unmount_agentfs_fuse().await,
-            Request::StatusAgentfsFuse(_) => self.handle_status_agentfs_fuse().await,
-            Request::MountAgentfsInterpose(req) => {
-                self.do_mount_agentfs_interpose(
+            Request::UnmountAgentHarborFsFuse(_) => self.handle_unmount_agentharborfs_fuse().await,
+            Request::StatusAgentHarborFsFuse(_) => self.handle_status_agentharborfs_fuse().await,
+            Request::MountAgentHarborFsInterpose(req) => {
+                self.do_mount_agentharborfs_interpose(
                     req,
                     None,
                     self.log_level().to_string(),
@@ -1792,8 +1795,8 @@ impl DaemonState {
                 )
                 .await
             }
-            Request::MountAgentfsInterposeWithHints((req, hints)) => {
-                self.do_mount_agentfs_interpose(
+            Request::MountAgentHarborFsInterposeWithHints((req, hints)) => {
+                self.do_mount_agentharborfs_interpose(
                     req,
                     Some(hints),
                     self.log_level().to_string(),
@@ -1803,9 +1806,13 @@ impl DaemonState {
                 )
                 .await
             }
-            Request::UnmountAgentfsInterpose(_) => self.handle_unmount_agentfs_interpose().await,
-            Request::StatusAgentfsInterpose(_) => self.handle_status_agentfs_interpose().await,
-            Request::LaunchAgentfsSandbox(req) => {
+            Request::UnmountAgentHarborFsInterpose(_) => {
+                self.handle_unmount_agentharborfs_interpose().await
+            }
+            Request::StatusAgentHarborFsInterpose(_) => {
+                self.handle_status_agentharborfs_interpose().await
+            }
+            Request::LaunchAgentHarborFsSandbox(req) => {
                 // SECURITY: the trampoline accepts arbitrary argv/uid/gid
                 // and exec's them. When the daemon is running as root
                 // (e.g. the macOS LaunchDaemon installed under root),
@@ -1816,7 +1823,7 @@ impl DaemonState {
                 // root would do so directly).
                 if let Err(msg) = authorize_sandbox_launch(req.uid, peer_cred) {
                     warn!(
-                        operation = "launch_agentfs_sandbox_denied",
+                        operation = "launch_agentharborfs_sandbox_denied",
                         requested_uid = req.uid,
                         peer_uid = ?peer_cred.map(|c| c.uid),
                         reason = %msg,
@@ -1826,7 +1833,7 @@ impl DaemonState {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    self.handle_launch_agentfs_sandbox(req, fds, active_sessions).await
+                    self.handle_launch_agentharborfs_sandbox(req, fds, active_sessions).await
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -1933,13 +1940,13 @@ impl DaemonState {
                 // AgentHarborFS mount.
                 handle_reset_fskit(req.force).await
             }
-            Request::RecoverAgentfsWedge(_) => {
+            Request::RecoverAgentHarborFsWedge(_) => {
                 // Aggressive recovery for a WEDGED FSKit stack (deadlocked
                 // extension + unkillable mounts) — the case ResetFskit refuses.
-                // killall AgentFSKitExtension, force-unmount live mounts, reset
+                // killall AgentHarborFSKitExtension, force-unmount live mounts, reset
                 // fskitd. Root-only, so it lives here to keep dev recovery
                 // sudo-free.
-                handle_recover_agentfs_wedge().await
+                handle_recover_agentharborfs_wedge().await
             }
             Request::ValidateZfsDataset(dataset) => {
                 let dataset_str = String::from_utf8_lossy(&dataset).to_string();
@@ -1965,26 +1972,26 @@ impl DaemonState {
         }
     }
 
-    async fn handle_mount_agentfs_fuse(
+    async fn handle_mount_agentharborfs_fuse(
         &self,
-        request: AgentfsFuseMountRequest,
+        request: AgentHarborFsFuseMountRequest,
         session_id: &str,
     ) -> Response {
-        handle_mount_agentfs_fuse(self.fuse_manager(), request, session_id).await
+        handle_mount_agentharborfs_fuse(self.fuse_manager(), request, session_id).await
     }
 
-    async fn handle_unmount_agentfs_fuse(&self) -> Response {
-        handle_unmount_agentfs_fuse(self.fuse_manager()).await
+    async fn handle_unmount_agentharborfs_fuse(&self) -> Response {
+        handle_unmount_agentharborfs_fuse(self.fuse_manager()).await
     }
 
-    async fn handle_status_agentfs_fuse(&self) -> Response {
-        handle_status_agentfs_fuse(self.fuse_manager()).await
+    async fn handle_status_agentharborfs_fuse(&self) -> Response {
+        handle_status_agentharborfs_fuse(self.fuse_manager()).await
     }
 
-    async fn do_mount_agentfs_interpose(
+    async fn do_mount_agentharborfs_interpose(
         &self,
-        request: AgentfsInterposeMountRequest,
-        hints: Option<AgentfsInterposeMountHints>,
+        request: AgentHarborFsInterposeMountRequest,
+        hints: Option<AgentHarborFsInterposeMountHints>,
         log_level: String,
         log_to_file: bool,
         log_dir: &std::path::Path,
@@ -2003,26 +2010,26 @@ impl DaemonState {
             .await
         {
             Ok(status) => {
-                debug!(operation = "handle_mount_agentfs_interpose_success", session_id = %session_id, socket_path = ?status.socket_path, runtime_dir = ?status.runtime_dir, state = ?status.state, "Interpose mount request completed successfully");
-                Response::agentfs_interpose_status(status)
+                debug!(operation = "handle_mount_agentharborfs_interpose_success", session_id = %session_id, socket_path = ?status.socket_path, runtime_dir = ?status.runtime_dir, state = ?status.state, "Interpose mount request completed successfully");
+                Response::agentharborfs_interpose_status(status)
             }
             Err(err) => {
-                debug!(operation = "handle_mount_agentfs_interpose_error", session_id = %session_id, error = %err, "Interpose mount request failed");
+                debug!(operation = "handle_mount_agentharborfs_interpose_error", session_id = %session_id, error = %err, "Interpose mount request failed");
                 Response::error(err.to_string())
             }
         }
     }
 
-    async fn handle_unmount_agentfs_interpose(&self) -> Response {
-        handle_unmount_agentfs_interpose(self.interpose_manager()).await
+    async fn handle_unmount_agentharborfs_interpose(&self) -> Response {
+        handle_unmount_agentharborfs_interpose(self.interpose_manager()).await
     }
 
-    async fn handle_status_agentfs_interpose(&self) -> Response {
-        handle_status_agentfs_interpose(self.interpose_manager()).await
+    async fn handle_status_agentharborfs_interpose(&self) -> Response {
+        handle_status_agentharborfs_interpose(self.interpose_manager()).await
     }
 
     #[cfg(target_os = "macos")]
-    async fn handle_launch_agentfs_sandbox(
+    async fn handle_launch_agentharborfs_sandbox(
         &self,
         request: crate::types::MacosLaunchRequest,
         recv_fds: ReceivedFdGuard,
@@ -2063,7 +2070,7 @@ impl DaemonState {
             }
         }
 
-        let log_file = logs_base_dir().join("agentfs-trampoline.log");
+        let log_file = logs_base_dir().join("agentharborfs-trampoline.log");
 
         // Read timeout configuration from environment variable (default 300 seconds = 5 minutes)
         let timeout_secs = std::env::var("AH_SANDBOX_TIMEOUT_SECS")
@@ -2155,7 +2162,7 @@ impl DaemonState {
                 Ok(path) => Some(path),
                 Err(err) => {
                     warn!(
-                        operation = "launch_agentfs_sandbox_chroot_denied",
+                        operation = "launch_agentharborfs_sandbox_chroot_denied",
                         chroot_path = %chroot_path,
                         reason = %err,
                         "Rejected sandbox launch request: unsafe chroot path"
@@ -3137,7 +3144,7 @@ impl DaemonState {
                     stderr: Vec::new(),
                     stdio_mode,
                 };
-                Response::AgentfsLaunchResult(result)
+                Response::AgentHarborFsLaunchResult(result)
             }
             Err(err) => {
                 append_log(&log_file, &format!("launch failed at spawn: {err}"));
@@ -3148,7 +3155,7 @@ impl DaemonState {
 
     #[cfg(not(target_os = "macos"))]
     #[allow(dead_code)]
-    async fn handle_launch_agentfs_sandbox(
+    async fn handle_launch_agentharborfs_sandbox(
         &self,
         _request: crate::types::MacosLaunchRequest,
     ) -> Response {
@@ -3157,7 +3164,7 @@ impl DaemonState {
 
     /// Run an approved, token-authorized privileged command (Sudo-Broker M7).
     ///
-    /// This mirrors [`handle_launch_agentfs_sandbox`]'s stdio-mode handling
+    /// This mirrors [`handle_launch_agentharborfs_sandbox`]'s stdio-mode handling
     /// (1=SCM_RIGHTS FDs, 2=daemon PTY, 3=client PTY slave) and its
     /// session-socket relay for `Signal`/`PtyResize`/`ExitStatus`, but WITHOUT
     /// the seatbelt/chroot sandboxing — the command runs *elevated*. The
@@ -4057,11 +4064,15 @@ mod tests {
         );
         let active_sessions = ActiveSessions::new();
         let resp = daemon
-            .handle_launch_agentfs_sandbox(req, ReceivedFdGuard::new(Vec::new()), active_sessions)
+            .handle_launch_agentharborfs_sandbox(
+                req,
+                ReceivedFdGuard::new(Vec::new()),
+                active_sessions,
+            )
             .await;
         // Response should be success even though child may still be running briefly.
         match resp {
-            Response::AgentfsLaunchResult(_) => {}
+            Response::AgentHarborFsLaunchResult(_) => {}
             other => panic!("unexpected response {:?}", other),
         }
 
@@ -4124,10 +4135,14 @@ mod tests {
         );
         let active_sessions = ActiveSessions::new();
         let resp = daemon
-            .handle_launch_agentfs_sandbox(req, ReceivedFdGuard::new(Vec::new()), active_sessions)
+            .handle_launch_agentharborfs_sandbox(
+                req,
+                ReceivedFdGuard::new(Vec::new()),
+                active_sessions,
+            )
             .await;
         match resp {
-            Response::AgentfsLaunchResult(_) => {}
+            Response::AgentHarborFsLaunchResult(_) => {}
             other => panic!("unexpected response {:?}", other),
         }
 
@@ -4144,7 +4159,7 @@ mod tests {
 /// Cross-platform security regression tests that do not depend on the
 /// macOS-only sandbox trampoline. These run on Linux (and macOS) so
 /// the fix for the privilege-escalation attack against
-/// `LaunchAgentfsSandbox` and the world-writable socket regression is
+/// `LaunchAgentHarborFsSandbox` and the world-writable socket regression is
 /// covered by CI on Linux too.
 #[cfg(all(test, unix))]
 mod security_regression_tests {
@@ -4176,7 +4191,7 @@ mod security_regression_tests {
     /// the daemon runs as the macOS LaunchDaemon (uid 0) this would
     /// otherwise hand the attacker a root shell via the trampoline's
     /// `setuid(0)` pre_exec hook (`crates/ah-fs-snapshots-daemon/src/
-    /// server.rs::handle_launch_agentfs_sandbox`).
+    /// server.rs::handle_launch_agentharborfs_sandbox`).
     ///
     /// `authorize_sandbox_launch` must refuse this regardless of what
     /// later seatbelt / chroot defenses are configured to do.
@@ -4196,7 +4211,7 @@ mod security_regression_tests {
         );
         let msg = result.unwrap_err();
         assert!(
-            msg.contains("LaunchAgentfsSandbox refused"),
+            msg.contains("LaunchAgentHarborFsSandbox refused"),
             "error must explain the denial: {}",
             msg
         );

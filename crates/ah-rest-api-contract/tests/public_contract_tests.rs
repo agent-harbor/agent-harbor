@@ -285,8 +285,8 @@ fn test_codetracer_worktree_file_contract_openapi_fields() {
     }
 
     assert!(
-        !file_metadata.contains("agentFsOnly") && !file_metadata.contains("snapshotDaemon"),
-        "CodeTracer changed-file schema must not rely on AgentFS-only fields"
+        !file_metadata.contains("agentHarborFsOnly") && !file_metadata.contains("snapshotDaemon"),
+        "CodeTracer changed-file schema must not rely on AgentHarborFS-only fields"
     );
 
     for schema_name in ["Session", "TaskSessionInfo"] {

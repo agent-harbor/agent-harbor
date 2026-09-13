@@ -532,9 +532,9 @@ os.exit(0)
     let daemon_branch_ids = daemon_session_array
         .iter()
         .filter_map(|session| {
-            session["agentfs_branch_id"]
+            session["agentharborfs_branch_id"]
                 .as_str()
-                .or_else(|| session["agentfsBranchId"].as_str())
+                .or_else(|| session["agentharborfsBranchId"].as_str())
                 .map(ToOwned::to_owned)
         })
         .collect::<HashSet<_>>();

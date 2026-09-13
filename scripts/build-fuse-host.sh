@@ -31,9 +31,9 @@ if [ "$OS" = "Linux" ] || [ "$OS" = "Darwin" ]; then
   fi
 
   if [ "$PROFILE" = "release" ]; then
-    cargo build --release --package agentfs-fuse-host --features fuse --bin agentfs-fuse-host
+    cargo build --release --package agentharborfs-fuse-host --features fuse --bin agentharborfs-fuse-host
   else
-    cargo build --package agentfs-fuse-host --features fuse --bin agentfs-fuse-host
+    cargo build --package agentharborfs-fuse-host --features fuse --bin agentharborfs-fuse-host
   fi
 else
   echo "Skipping FUSE host build on unsupported platform ($OS)"

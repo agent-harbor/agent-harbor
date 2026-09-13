@@ -86,18 +86,18 @@ impl From<SandboxModeArg> for SandboxMode {
 /// Filesystem snapshot provider for CLI argument parsing.
 ///
 /// Controls which snapshot provider to use for time-travel capabilities.
-/// The provider preference follows: ZFS -> Btrfs -> AgentFS -> Git.
+/// The provider preference follows: ZFS -> Btrfs -> AgentHarborFS -> Git.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum FsSnapshotProviderArg {
     /// Auto-detect the best available provider based on filesystem type.
-    /// Detection preference: ZFS -> Btrfs -> AgentFS -> Git.
+    /// Detection preference: ZFS -> Btrfs -> AgentHarborFS -> Git.
     Auto,
     /// Use ZFS snapshots (requires ZFS filesystem).
     Zfs,
     /// Use Btrfs snapshots (requires Btrfs filesystem).
     Btrfs,
-    /// Use AgentFS user-space filesystem snapshots.
-    Agentfs,
+    /// Use AgentHarborFS user-space filesystem snapshots.
+    AgentHarborFs,
     /// Use Git-based snapshots (works on any filesystem with a git repository).
     Git,
     /// Disable snapshot creation entirely (default).
@@ -111,7 +111,7 @@ impl From<FsSnapshotProviderArg> for SnapshotProviderKind {
             FsSnapshotProviderArg::Auto => SnapshotProviderKind::Auto,
             FsSnapshotProviderArg::Zfs => SnapshotProviderKind::Zfs,
             FsSnapshotProviderArg::Btrfs => SnapshotProviderKind::Btrfs,
-            FsSnapshotProviderArg::Agentfs => SnapshotProviderKind::AgentFs,
+            FsSnapshotProviderArg::AgentHarborFs => SnapshotProviderKind::AgentHarborFs,
             FsSnapshotProviderArg::Git => SnapshotProviderKind::Git,
             FsSnapshotProviderArg::Disable => SnapshotProviderKind::Disable,
         }
@@ -250,10 +250,10 @@ struct Args {
     /// workspace restoration for debugging and branching.
     ///
     /// Provider options:
-    /// - auto: Auto-detect best available (ZFS -> Btrfs -> AgentFS -> Git)
+    /// - auto: Auto-detect best available (ZFS -> Btrfs -> AgentHarborFS -> Git)
     /// - zfs: Use ZFS snapshots (requires ZFS filesystem)
     /// - btrfs: Use Btrfs snapshots (requires Btrfs filesystem)
-    /// - agentfs: Use AgentFS user-space filesystem
+    /// - agentharborfs: Use AgentHarborFS user-space filesystem
     /// - git: Use Git-based snapshots (works on any git repository)
     /// - disable: No snapshots (default)
     #[arg(long, value_enum, default_value = "disable")]

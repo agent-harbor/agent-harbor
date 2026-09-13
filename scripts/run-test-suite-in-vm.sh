@@ -61,7 +61,7 @@
 #   1. /etc/fuse.conf has user_allow_other  (FUSE mounts with allow_other)
 #   2. All workspace test binaries are pre-built (so individual tests
 #      do not panic with "Test helper binary not found").
-#   3. Test filesystems (Btrfs loop + AgentFS FUSE) recreated.
+#   3. Test filesystems (Btrfs loop + AgentHarborFS FUSE) recreated.
 #   4. ah-fs-snapshots-daemon (re)started and FUSE auto-mounted.
 # This mirrors the Linux portion of `just clean-restart-ah-fs-snapshots-
 # daemon` + `just build-rust-test-binaries`. Without it ~half the
@@ -156,7 +156,7 @@ if [[ "${AH_VM_SKIP_PREP:-0}" != "1" ]]; then
     if ! grep -qE \"^user_allow_other\" /etc/fuse.conf 2>/dev/null; then
       echo \"user_allow_other\" | sudo tee -a /etc/fuse.conf >/dev/null
     fi
-    # Build all test-helper binaries (agentfs-e2e-test-helper, sbx-helper,
+    # Build all test-helper binaries (agentharborfs-e2e-test-helper, sbx-helper,
     # shim libraries, etc.) ahead of the cargo nextest run so individual
     # tests do not panic with \"Test helper binary not found\".
     RUSTFLAGS=\"-C link-arg=-fuse-ld=mold\" \
@@ -165,7 +165,7 @@ if [[ "${AH_VM_SKIP_PREP:-0}" != "1" ]]; then
     # Stop any prior daemon + cleanup orphan FUSE mounts before recreating
     # the test filesystems (mirrors clean-restart-ah-fs-snapshots-daemon).
     bash scripts/stop-ah-fs-snapshots-daemon.sh 2>/dev/null || true
-    sudo killall agentfs-daemon ah-fs-snapshots-daemon 2>/dev/null || true
+    sudo killall agentharborfs-daemon ah-fs-snapshots-daemon 2>/dev/null || true
     bash scripts/cleanup-test-filesystems.sh 2>/dev/null || true
     bash scripts/create-test-filesystems.sh
     bash scripts/start-ah-fs-snapshots-daemon.sh --no-build

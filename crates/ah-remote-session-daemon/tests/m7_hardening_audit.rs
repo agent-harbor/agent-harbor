@@ -45,7 +45,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use agentfs_client::{AgentFsClient, ClientConfig};
+use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
 use ah_remote_session_daemon::{READY_LINE_PREFIX, peer_uid_allowed};
 
 const DAEMON_BIN: &str = env!("CARGO_BIN_EXE_ah-remote-session-daemon");
@@ -212,7 +212,7 @@ fn remote_daemon_socket_mode_and_peercred_audit() {
             .feature("remote")
             .build()
             .expect("build client config");
-        let client = AgentFsClient::connect(&daemon.fs_socket, &cfg)
+        let client = AgentHarborFsClient::connect(&daemon.fs_socket, &cfg)
             .expect("same-uid peer must pass the peer-cred gate and complete the handshake");
         let ack = String::from_utf8_lossy(client.handshake_ack()).to_string();
         assert!(

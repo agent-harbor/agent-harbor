@@ -121,7 +121,7 @@ fn touch_hook(marker: &str) -> String {
 /// `ah branch create --json` emits the exact `exec_path` / `working_copy` /
 /// `provider` / `cleanup_token` / `task_branch` fields the removed
 /// `ah agent workspace prepare --json` did, plus `branch_id`. Verified against
-/// the git provider (always available) and best-effort against agentfs.
+/// the git provider (always available) and best-effort against agentharborfs.
 #[test]
 fn e2e_branch_create_matches_removed_prepare_contract() {
     let repo = create_temp_git_repo();
@@ -181,32 +181,38 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
 
     cleanup_workspace(&json);
 
-    // --- agentfs provider (best-effort: assert contract shape IF it provisions
-    // on this host; agentfs is frequently unavailable in CI/macOS sandboxes). ---
-    let agentfs = ah()
-        .args(["branch", "create", "--json", "--fs-snapshots", "agentfs"])
+    // --- agentharborfs provider (best-effort: assert contract shape IF it provisions
+    // on this host; agentharborfs is frequently unavailable in CI/macOS sandboxes). ---
+    let agentharborfs = ah()
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--fs-snapshots",
+            "agentharborfs",
+        ])
         .arg("--cwd")
         .arg(&repo_path)
         .current_dir(&repo_path)
         .output()
-        .expect("run branch create agentfs");
-    if agentfs.status.success() {
-        let ajson = parse_json(&agentfs);
-        assert_eq!(ajson["provider"], "agentfs");
+        .expect("run branch create agentharborfs");
+    if agentharborfs.status.success() {
+        let ajson = parse_json(&agentharborfs);
+        assert_eq!(ajson["provider"], "agentharborfs");
         assert!(ajson["exec_path"].as_str().is_some_and(|p| !p.is_empty()));
         assert!(ajson["branch_id"].as_str().is_some_and(|b| b.starts_with("branch-")));
         assert!(
             ajson.get("cleanup_token").is_some(),
-            "agentfs must carry a cleanup_token"
+            "agentharborfs must carry a cleanup_token"
         );
         cleanup_workspace(&ajson);
     } else {
-        // agentfs unavailable on this host — the git contract above is the
+        // agentharborfs unavailable on this host — the git contract above is the
         // authoritative assertion. Surface a note via the test harness writer.
         let _ = writeln!(
             std::io::stderr(),
-            "note: agentfs provider unavailable on this host; contract asserted for git only.\nstderr: {}",
-            String::from_utf8_lossy(&agentfs.stderr)
+            "note: agentharborfs provider unavailable on this host; contract asserted for git only.\nstderr: {}",
+            String::from_utf8_lossy(&agentharborfs.stderr)
         );
     }
 }

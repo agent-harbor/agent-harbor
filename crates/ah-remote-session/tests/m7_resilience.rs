@@ -18,7 +18,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agentfs_client::{AgentFsClient, ClientConfig};
+use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
 use ah_domain_types::OperatingSystem;
 use ah_recorder::command_exec::{SpawnAck, SpawnRequest};
 use ah_remote_exec::test_support::LocalSshd;
@@ -98,7 +98,7 @@ fn require_daemon() -> PathBuf {
     panic!("ah-remote-session-daemon binary not found; set AH_REMOTE_SESSION_DAEMON_BIN");
 }
 
-/// Complete an AgentFS handshake through the forwarded local FS socket. Returns
+/// Complete an AgentHarborFS handshake through the forwarded local FS socket. Returns
 /// `Ok` iff bytes travel local-socket → ssh forward → remote daemon and back,
 /// which is the end-to-end proof that the session is actually usable.
 fn fs_handshake_ok(local_fs: &std::path::Path) -> bool {
@@ -109,7 +109,7 @@ fn fs_handshake_ok(local_fs: &std::path::Path) -> bool {
     else {
         return false;
     };
-    match AgentFsClient::connect(local_fs, &cfg) {
+    match AgentHarborFsClient::connect(local_fs, &cfg) {
         Ok(client) => {
             let ack = String::from_utf8_lossy(client.handshake_ack()).to_string();
             ack.starts_with("OK")
@@ -218,7 +218,7 @@ async fn remote_session_survives_transient_disconnect() {
         fs_shim_binary: None,
         // Bound cleanup after a panic/drop without constraining active sessions.
         idle_timeout_secs: Some(30),
-        mode: ServerMode::Agentfs,
+        mode: ServerMode::AgentHarborFs,
         workdir: None,
         provision_source: Default::default(),
         command_exec_nonce: None,
@@ -356,7 +356,7 @@ async fn remote_session_no_orphans_after_kill() {
         daemon_binary: daemon,
         fs_shim_binary: None,
         idle_timeout_secs: Some(2),
-        mode: ServerMode::Agentfs,
+        mode: ServerMode::AgentHarborFs,
         workdir: None,
         provision_source: Default::default(),
         command_exec_nonce: None,

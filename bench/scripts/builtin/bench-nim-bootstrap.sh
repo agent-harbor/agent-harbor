@@ -7,7 +7,7 @@
 # Recreates the upstream sequence from `build_all.sh` / `build_all.bat` so
 # the bench measures the cost of each bootstrap phase under the test matrix
 # (vanilla worktree, AH sandbox without snapshots, AH sandbox + WinFSP-backed
-# AgentFS snapshots).
+# AgentHarborFS snapshots).
 #
 # Phases:
 #   1. csources-clone   git clone -b master --depth 1 nim-lang/csources_v3
@@ -18,7 +18,7 @@
 #   4. koch-boot        koch boot -d:release — bootstrap the real compiler
 #   5. koch-tools       koch tools — build nimble, nimsuggest, testament, ...
 #
-# An optional AgentFS snapshot is taken at the end of each phase via
+# An optional AgentHarborFS snapshot is taken at the end of each phase via
 # bench/scripts/builtin/lib-ah-snapshot.sh (no-op outside a sandbox).
 #
 # The script is invoked by ah_bench.py's --run-script in the freshly cloned
@@ -38,7 +38,7 @@ echo "Nim bootstrap benchmark in: $repo_root"
 # workspace writes but intentionally does not grant broad write access to the
 # user's home cache; Nim otherwise writes koch artifacts under ~/.cache/nim.
 # Keep the Nim cache on the logical workspace path so bootstrapped compiler
-# artifacts record stable source identities instead of ephemeral AgentFS
+# artifacts record stable source identities instead of ephemeral AgentHarborFS
 # backstore paths.
 export HOME="$repo_root/.bench-home"
 export XDG_CACHE_HOME="$repo_root/.bench-cache"
@@ -50,7 +50,7 @@ mkdir -p "$HOME"
 # and `std/private/osappdirs.getHomeDir` on Windows reads `USERPROFILE`,
 # NOT `HOME`.  Exporting only `HOME`+`XDG_CACHE_HOME` therefore relocated
 # the cache on POSIX and left Windows writing to `%USERPROFILE%\nimcache`
-# — outside the sandboxed workspace, where AgentFS's
+# — outside the sandboxed workspace, where AgentHarborFS's
 # outside-workspace write-deny (spec
 # `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2:
 # "Read-only passthrough … writes denied") correctly refuses it.
@@ -74,7 +74,7 @@ fi
 #                 workspace and is wiped first, so every run is a from-scratch
 #                 build. Keeping it on the logical workspace path also means
 #                 bootstrapped artifacts record stable source identities rather
-#                 than ephemeral AgentFS backstore paths.
+#                 than ephemeral AgentHarborFS backstore paths.
 #
 #   warm-overlay  The harness created a HOST-side cache directory and handed it
 #                 to the sandbox as `--overlay "$AH_BENCH_CACHE_DIR"`, so the
@@ -124,7 +124,7 @@ cold)
 esac
 
 # The nix dev shell exports BASH_ENV to the repository's nix override shim.
-# Compiler wrappers may spawn bash while this benchmark runs inside an AgentFS
+# Compiler wrappers may spawn bash while this benchmark runs inside an AgentHarborFS
 # workspace rooted at the Nim checkout, where the Agent Harbor repo is outside
 # the daemon namespace. The benchmark does not need per-shell nix overrides
 # after launch, so keep child shells self-contained.
@@ -288,18 +288,18 @@ ah_preseed_koch_tools_dependencies() {
 # On Windows we deliberately use `bash build.sh` instead of `sh
 # build.sh`.  `sh` on a typical Win11 dev box resolves via PATH to
 # `C:\Users\<user>\scoop\shims\sh.exe`, which is a 32-bit PE
-# (`PE32 ... Intel i386`).  The AgentFS interpose shim DLL is 64-bit;
+# (`PE32 ... Intel i386`).  The AgentHarborFS interpose shim DLL is 64-bit;
 # Detours' fast-path `DetourCreateProcessWithDllsW` injection silently
 # fails for cross-bitness targets, so every gcc/cc1/as/ld/collect2
-# spawn cascading out of that 32-bit sh.exe runs with NO AgentFS
+# spawn cascading out of that 32-bit sh.exe runs with NO AgentHarborFS
 # coverage — the linker writes `../bin/nim` straight to NTFS, the
-# AgentFS overlay never tracks it, and the post-build probe
+# AgentHarborFS overlay never tracks it, and the post-build probe
 # `[ -x bin/nim ]` fails because the file is host-only.  Routing
 # through Git Bash's own 64-bit `bash.exe` (which is already the host
 # of the bench process and already shim-loaded) avoids the bitness
-# mismatch entirely — every spawn from there inherits AgentFS
+# mismatch entirely — every spawn from there inherits AgentHarborFS
 # coverage via Detours child-propagation.  See
-# `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org` and
+# `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org` and
 # `crates/stackable-hooks/src/detours_windows.rs`'s fork-aware
 # ``ensure_attached`` for the underlying Cygwin-fork DLL-injection
 # fix that this `sh → bash` choice complements.  Tracked for proper
@@ -363,7 +363,7 @@ ah_phase_begin csources-clone
 # The bench harness's between-cell reset does `git clean -fdx` at the
 # outer nim-bootstrap level, which deliberately skips nested Git repos.
 # Remove the generated csources repo explicitly so interrupted runs cannot
-# leave checkout artifacts that collide with the next AgentFS overlay run.
+# leave checkout artifacts that collide with the next AgentHarborFS overlay run.
 rm -rf "$csources_dir"
 
 ah_git_init_fetch_checkout "$csources_dir" "$csources_url" "$csources_hash"

@@ -7,7 +7,7 @@
 //! package managers on Windows, plus a list of machine-scope installer paths that
 //! should always be denied in the sandbox.
 //!
-//! Since all paths are already rewritten through the AgentFS overlay, cache
+//! Since all paths are already rewritten through the AgentHarborFS overlay, cache
 //! directories automatically get overlay semantics (host reads pass through,
 //! writes stay session-local, discarded at teardown). This module enables:
 //! - **Pre-approving cache directories** so the supervisor doesn't prompt for them

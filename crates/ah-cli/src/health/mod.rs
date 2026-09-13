@@ -102,12 +102,12 @@ pub struct HealthArgs {
     /// Run only the FUSE preflight probe and exit.
     ///
     /// Prints a single machine-readable line and exits 0 when FUSE is usable
-    /// for the AgentFS backend on this host, or 1 with the reason otherwise.
+    /// for the AgentHarborFS backend on this host, or 1 with the reason otherwise.
     /// This is the fast path consumed by `scripts/run-test-suite.sh` to gate
     /// FUSE-dependent tests; it skips the (slower) full health collection.
     #[arg(
         long = "fuse-preflight",
-        help = "Probe FUSE/AgentFS availability only, print a machine-readable result, and exit"
+        help = "Probe FUSE/AgentHarborFS availability only, print a machine-readable result, and exit"
     )]
     pub(crate) fuse_preflight: bool,
 
@@ -159,11 +159,11 @@ impl HealthArgs {
 
         info!("Starting health check");
 
-        // FUSE/AgentFS preflight: surface a clear diagnostic + remediation when
-        // the host can't mount AgentFS in its default (`allow_other`)
+        // FUSE/AgentHarborFS preflight: surface a clear diagnostic + remediation when
+        // the host can't mount AgentHarborFS in its default (`allow_other`)
         // configuration. This is the same probe the test runner uses to gate
         // FUSE-dependent tests, so `ah health` and the suite agree.
-        let fuse_preflight = agentfs_proto::fuse_preflight::probe();
+        let fuse_preflight = agentharborfs_proto::fuse_preflight::probe();
 
         // Detect display/GPU capabilities (display server, GPU render node,
         // software-vs-hardware render mode, nested compositor) — these drive
@@ -282,11 +282,11 @@ impl HealthArgs {
                 credentials::format_credential_health_human(&credential_health)
             );
 
-            // FUSE/AgentFS preflight line.
+            // FUSE/AgentHarborFS preflight line.
             if fuse_preflight.usable {
-                println!("\nFUSE (AgentFS backend): OK");
+                println!("\nFUSE (AgentHarborFS backend): OK");
             } else {
-                println!("\nFUSE (AgentFS backend): UNAVAILABLE");
+                println!("\nFUSE (AgentHarborFS backend): UNAVAILABLE");
                 if let Some(reason) = &fuse_preflight.reason {
                     println!("  reason: {reason}");
                 }
@@ -325,7 +325,7 @@ impl HealthArgs {
         Ok(())
     }
 
-    /// Run only the FUSE/AgentFS preflight probe, print a machine-readable
+    /// Run only the FUSE/AgentHarborFS preflight probe, print a machine-readable
     /// result, and signal usability via the process exit code.
     ///
     /// `scripts/run-test-suite.sh` invokes `ah health --fuse-preflight` at
@@ -333,7 +333,7 @@ impl HealthArgs {
     /// `AH_TEST_FUSE_UNAVAILABLE=<reason>` so FUSE-dependent tests record a
     /// tracked skip (via `ci_skip_tracker`) instead of failing.
     fn run_fuse_preflight(json: bool) -> anyhow::Result<()> {
-        let probe = agentfs_proto::fuse_preflight::probe();
+        let probe = agentharborfs_proto::fuse_preflight::probe();
         if json {
             println!(
                 "{}",

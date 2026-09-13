@@ -74,13 +74,13 @@ pre-recorded session timelines from YAML scenario files.
 A third dependency builder, `RealAgentDependencies`, exists for E2E tests that
 need to spawn real ACP agents while still using the shared REST layer.
 
-### AgentFS AHR imports
+### AgentHarborFS AHR imports
 
-The AgentFS import routes support snapshot-carrying AHR files produced by
+The AgentHarborFS import routes support snapshot-carrying AHR files produced by
 `ah agent record export --include-snapshot=slim|full`. `POST
-/api/v1/agentfs/imports/ahr` accepts `application/vnd.ah.ahr`, extracts the
+/api/v1/agentharborfs/imports/ahr` accepts `application/vnd.ah.ahr`, extracts the
 embedded `SNAPSHOT_MANIFEST`, verifies carried `SNAPSHOT_BLOB` records into the
-receiver CAS, and returns a read-only AgentFS mount path. Full-mode AHR files
+receiver CAS, and returns a read-only AgentHarborFS mount path. Full-mode AHR files
 carry every file and symlink blob referenced by the manifest, including
 generated/default-excluded content, so imports work without access to the
 source daemon. The AHR reader uses the embedded `SNAPSHOT_INDEX` for carried

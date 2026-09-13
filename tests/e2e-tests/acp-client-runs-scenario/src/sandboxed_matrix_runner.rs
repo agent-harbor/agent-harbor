@@ -1127,9 +1127,9 @@ async fn run_matrix_cell(
     // ZFS snapshots can only be created for datasets within the ZFS pool, and
     // Btrfs snapshots require the source to be on a Btrfs filesystem.
     //
-    // For overlay mode (AgentFS), the source MUST reside inside the AgentFS FUSE
+    // For overlay mode (AgentHarborFS), the source MUST reside inside the AgentHarborFS FUSE
     // mount because the provider discovers its control endpoint by walking up the
-    // directory tree looking for `.agentfs/control`.
+    // directory tree looking for `.agentharborfs/control`.
     //
     // For other modes (in_place, git_worktree), use a repository-owned visible
     // temp root. The suite-level TMPDIR intentionally lives below `.aht-*`, but
@@ -1140,7 +1140,7 @@ async fn run_matrix_cell(
         .filter(|provider| matches!(*provider, "zfs" | "btrfs"));
     let temp_base = match working_copy_mode {
         "snapshot" => caps.test_root.clone(),
-        "overlay" => caps.agentfs_mount.clone(),
+        "overlay" => caps.agentharborfs_mount.clone(),
         "cow-overlay" | "cow_overlay" if native_cow_provider.is_some() => caps.test_root.clone(),
         // FSKit and Interpose work with any directory (no FUSE mount required)
         "overlay_fskit" | "overlay_interpose" => None,
@@ -1173,7 +1173,7 @@ async fn run_matrix_cell(
         }
     };
 
-    // Overlay mode (AgentFS) does not need a git repo — it uses AgentFS
+    // Overlay mode (AgentHarborFS) does not need a git repo — it uses AgentHarborFS
     // snapshots and branches for CoW isolation.  On WinFSP mounts `git init`
     // fails because the host does not implement all FS ops git requires
     // (e.g. symlinks).  For all other modes, initialise a git repo so that
@@ -1583,10 +1583,10 @@ async fn run_matrix_cell(
         );
 
         if is_overlay {
-            // For overlay/AgentFS branches, the executor provisioned the workspace
+            // For overlay/AgentHarborFS branches, the executor provisioned the workspace
             // via `ah agent workspace prepare` which stores a cleanup token.
             // The branch directory lives on the FUSE/WinFSP mount and cannot be
-            // removed via git. The AgentFS host will reclaim it when the branch
+            // removed via git. The AgentHarborFS host will reclaim it when the branch
             // is deleted or on next restart.
             debug!(
                 "Skipping git cleanup for overlay workspace: {}",
@@ -1685,7 +1685,7 @@ async fn run_matrix_cell(
         if worktree_to_remove.exists() {
             if is_overlay {
                 debug!(
-                    "Overlay workspace still exists (expected, cleaned by AgentFS): {}",
+                    "Overlay workspace still exists (expected, cleaned by AgentHarborFS): {}",
                     worktree_to_remove.display()
                 );
             } else {

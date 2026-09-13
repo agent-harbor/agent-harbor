@@ -17,8 +17,9 @@ use std::{
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateAgentFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, ListSessionFilesQuery,
-    OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionFileQuery,
+    CreateAgentHarborFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest,
+    ListSessionFilesQuery, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    SessionFileQuery,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -308,7 +309,7 @@ async fn test_session_file_browsing_range_and_path_safety() -> anyhow::Result<()
         })
         .await?;
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: base.id.clone(),
             name: Some("m11-head".to_string()),
             session_id: Some(session_id.clone()),

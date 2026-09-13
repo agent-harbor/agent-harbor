@@ -18,19 +18,19 @@
 //!
 //! ## What runs where (honesty boundary)
 //!
-//! The isolation + stacking rungs run against the REAL AgentFS provider: on
-//! macOS the production FSKit backend (`AgentHarborFS`), on Linux the AgentFS
+//! The isolation + stacking rungs run against the REAL AgentHarborFS provider: on
+//! macOS the production FSKit backend (`AgentHarborFS`), on Linux the AgentHarborFS
 //! FUSE backend. A write made by a program running inside the branch view
-//! (`<mount>/branches/<id>`) lands in the AgentFS FsCore and is genuinely ABSENT
+//! (`<mount>/branches/<id>`) lands in the AgentHarborFS FsCore and is genuinely ABSENT
 //! from the source workspace path on the HOST — real copy-on-write invisibility,
 //! not a git-worktree *workspace-view* stand-in. The SAME test body detects the
-//! live AgentFS mount per-OS and skips-with-reason where no provider is present
-//! (a default CI `cargo test` on a host without a mounted AgentFS never fails —
+//! live AgentHarborFS mount per-OS and skips-with-reason where no provider is present
+//! (a default CI `cargo test` on a host without a mounted AgentHarborFS never fails —
 //! it logs the skip). The macOS lane runs + passes on the FSKit workstation.
 //!
 //! The obligation ledger (M13/M16), the confirm-before-terminal delete, and the
 //! M5/M6 cleanup-candidate collector run against a real SQLite ledger + the real
-//! `AgentFsBranchProvider` + `Reconciler`.
+//! `AgentHarborFsBranchProvider` + `Reconciler`.
 //!
 //! Run with the resource guard so provider allocations are permitted:
 //!   `AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-cli --test branch_m14_e2e`
@@ -43,7 +43,7 @@ use std::time::{Duration, SystemTime};
 use ah_fs_snapshots::cleanup::{CleanupConfig, collect_cleanup_candidates};
 use ah_fs_snapshots::reconciler::{ReconcileConfig, Reconciler};
 use ah_fs_snapshots::resource_provider::{
-    AgentFsBranchProvider, BranchControl, BranchListEntry, ResourceProvider,
+    AgentHarborFsBranchProvider, BranchControl, BranchListEntry, ResourceProvider,
 };
 use ah_local_db::resource_intents::ResourceProvider as LedgerProvider;
 use ah_local_db::{Database, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore};
@@ -58,11 +58,11 @@ use failure_log::FailureLog;
 // ===========================================================================
 
 /// Serializes the rungs that mutate the SHARED global FSKit mount
-/// (`create`/`list`/`delete` over the one AgentFS control plane). cargo runs the
+/// (`create`/`list`/`delete` over the one AgentHarborFS control plane). cargo runs the
 /// sync `#[test]`s on separate threads, and concurrent create/list/delete against
 /// the shared mount races the control-plane `list` snapshot (and can leave the
 /// Drop reaper unable to reconcile a just-created branch → a leak). Each rung
-/// that touches the real mount holds this lock across its whole AgentFS body.
+/// that touches the real mount holds this lock across its whole AgentHarborFS body.
 static MOUNT_LOCK: Mutex<()> = Mutex::new(());
 
 fn ah() -> Command {
@@ -81,7 +81,7 @@ fn ah() -> Command {
 
 fn create_temp_git_repo_in(parent: Option<&Path>) -> TempDir {
     let temp_dir = match parent {
-        Some(parent) => TempDir::new_in(parent).expect("temp dir inside AgentFS mount"),
+        Some(parent) => TempDir::new_in(parent).expect("temp dir inside AgentHarborFS mount"),
         None => TempDir::new().expect("temp dir"),
     };
     if parent.is_some() {
@@ -127,7 +127,7 @@ fn wait_for_working_directory(path: &Path) {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "AgentFS fixture directory never became a usable working directory: {}",
+            "AgentHarborFS fixture directory never became a usable working directory: {}",
             path.display()
         );
         std::thread::sleep(Duration::from_millis(25));
@@ -141,14 +141,14 @@ fn parse_json(output: &Output) -> serde_json::Value {
 }
 
 // ===========================================================================
-// Real AgentFS branch fixture (FSKit on macOS / FUSE on Linux)
+// Real AgentHarborFS branch fixture (FSKit on macOS / FUSE on Linux)
 // ===========================================================================
 
-/// Discover a live AgentFS mount on this host, or `None` when no AgentFS
+/// Discover a live AgentHarborFS mount on this host, or `None` when no AgentHarborFS
 /// filesystem is mounted (the detect-and-skip signal for CI hosts without the
-/// provider). The mount root serves a `.agentfs/control` pseudo-file and hosts
+/// provider). The mount root serves a `.agentharborfs/control` pseudo-file and hosts
 /// per-branch views under `<mount>/branches/<id>`.
-fn detect_agentfs_mount() -> Option<PathBuf> {
+fn detect_agentharborfs_mount() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         // Parse `mount` for the native AgentHarborFS filesystem. Prefer the
@@ -170,7 +170,7 @@ fn detect_agentfs_mount() -> Option<PathBuf> {
                 continue;
             };
             let mp = PathBuf::from(rest[..paren].trim());
-            if !mp.join(".agentfs").join("control").exists() {
+            if !mp.join(".agentharborfs").join("control").exists() {
                 continue;
             }
             if mp.file_name().and_then(|s| s.to_str()) == Some("fskit_mount") {
@@ -182,7 +182,7 @@ fn detect_agentfs_mount() -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        // The AgentFS FUSE mount exposes `<mount>/.agentfs/control`; find the
+        // The AgentHarborFS FUSE mount exposes `<mount>/.agentharborfs/control`; find the
         // first mount whose root carries that control file.
         let text = std::fs::read_to_string("/proc/mounts").ok()?;
         for line in text.lines() {
@@ -191,7 +191,7 @@ fn detect_agentfs_mount() -> Option<PathBuf> {
                 continue;
             }
             let mp = PathBuf::from(parts[1].replace("\\040", " "));
-            if mp.join(".agentfs").join("control").exists() {
+            if mp.join(".agentharborfs").join("control").exists() {
                 return Some(mp);
             }
         }
@@ -211,11 +211,11 @@ fn tmux_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Snapshot the set of AgentFS filesystem mounts currently present (macOS:
-/// AgentHarborFS entries in `mount`; Linux: mounts carrying `.agentfs/control`).
-/// Used to prove the test leaks NO new AgentFS *mounts* — the failure mode that
+/// Snapshot the set of AgentHarborFS filesystem mounts currently present (macOS:
+/// AgentHarborFS entries in `mount`; Linux: mounts carrying `.agentharborfs/control`).
+/// Used to prove the test leaks NO new AgentHarborFS *mounts* — the failure mode that
 /// motivated this whole campaign.
-fn agentfs_mount_set() -> Vec<String> {
+fn agentharborfs_mount_set() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
         let Ok(out) = Command::new("mount").output() else {
@@ -236,23 +236,23 @@ fn agentfs_mount_set() -> Vec<String> {
         text.lines()
             .filter_map(|l| l.split_whitespace().nth(1))
             .map(|p| p.replace("\\040", " "))
-            .filter(|p| Path::new(p).join(".agentfs").join("control").exists())
+            .filter(|p| Path::new(p).join(".agentharborfs").join("control").exists())
             .collect()
     }
 }
 
-/// A created AgentFS logical branch: its isolated view (`exec_path`), the AgentFS
+/// A created AgentHarborFS logical branch: its isolated view (`exec_path`), the AgentHarborFS
 /// internal branch id (the last path component — used for control-plane
 /// list/delete), and the minted logical owner id (`branch-<uuid>`).
-struct AgentFsBranch {
+struct AgentHarborFsBranch {
     exec_path: PathBuf,
     internal_id: String,
     #[allow(dead_code)]
     branch_id: String,
 }
 
-/// Guards every AgentFS branch the test allocates: deletes each over the control
-/// transport on Drop (success AND panic) and defensively unmounts any NEW AgentFS
+/// Guards every AgentHarborFS branch the test allocates: deletes each over the control
+/// transport on Drop (success AND panic) and defensively unmounts any NEW AgentHarborFS
 /// mount that appeared, so a failing test can never leak a branch or a mount.
 struct BranchReaper {
     mount: PathBuf,
@@ -267,7 +267,7 @@ impl BranchReaper {
             mount,
             home,
             ids: Mutex::new(Vec::new()),
-            baseline_mounts: agentfs_mount_set(),
+            baseline_mounts: agentharborfs_mount_set(),
         }
     }
 
@@ -290,7 +290,7 @@ impl BranchReaper {
     }
 
     /// Assert every tracked branch is gone from the control-plane inventory and
-    /// no NEW AgentFS mount leaked versus the baseline captured at construction.
+    /// no NEW AgentHarborFS mount leaked versus the baseline captured at construction.
     fn assert_clean(&self) {
         let live = list_branch_ids(&self.mount);
         for id in self.ids.lock().unwrap().iter() {
@@ -299,11 +299,11 @@ impl BranchReaper {
                 "branch {id} must be gone from `ah agent branch list` after cleanup, still present"
             );
         }
-        let now = agentfs_mount_set();
+        let now = agentharborfs_mount_set();
         let new: Vec<&String> = now.iter().filter(|m| !self.baseline_mounts.contains(m)).collect();
         assert!(
             new.is_empty(),
-            "test leaked NEW AgentFS mount(s): {new:?} (baseline: {:?})",
+            "test leaked NEW AgentHarborFS mount(s): {new:?} (baseline: {:?})",
             self.baseline_mounts
         );
     }
@@ -320,10 +320,10 @@ impl Drop for BranchReaper {
                 }
             }
         }
-        // Defensive: unmount any AgentFS mount that appeared during the test.
-        for m in agentfs_mount_set() {
+        // Defensive: unmount any AgentHarborFS mount that appeared during the test.
+        for m in agentharborfs_mount_set() {
             if !self.baseline_mounts.contains(&m) {
-                eprintln!("[m14] WARNING: unmounting leaked AgentFS mount {m}");
+                eprintln!("[m14] WARNING: unmounting leaked AgentHarborFS mount {m}");
                 #[cfg(target_os = "macos")]
                 {
                     let _ = Command::new("umount").arg(&m).output();
@@ -338,7 +338,7 @@ impl Drop for BranchReaper {
     }
 }
 
-/// `ah agent branch list --mount <m> --json` → the AgentFS internal branch ids
+/// `ah agent branch list --mount <m> --json` → the AgentHarborFS internal branch ids
 /// present in the control-plane inventory (branch-state inspection).
 fn list_branch_ids(mount: &Path) -> Vec<String> {
     let out = ah()
@@ -363,19 +363,19 @@ fn list_branch_ids(mount: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Create a real AgentFS branch via the M17 unified command
-/// `ah branch create --json --fs-snapshots agentfs --working-copy cow-overlay`.
-/// `AGENTFS_FSKIT_MOUNT_POINT` pins the provider to the already-mounted AgentFS
+/// Create a real AgentHarborFS branch via the M17 unified command
+/// `ah branch create --json --fs-snapshots agentharborfs --working-copy cow-overlay`.
+/// `AGENTHARBORFS_FSKIT_MOUNT_POINT` pins the provider to the already-mounted AgentHarborFS
 /// filesystem so it REUSES it (creating no new mount to leak), independent of the
 /// isolated `HOME`.
-fn create_agentfs_branch(repo: &Path, home: &Path, mount: &Path) -> AgentFsBranch {
+fn create_agentharborfs_branch(repo: &Path, home: &Path, mount: &Path) -> AgentHarborFsBranch {
     let out = ah()
         .args([
             "branch",
             "create",
             "--json",
             "--fs-snapshots",
-            "agentfs",
+            "agentharborfs",
             "--working-copy",
             "cow-overlay",
         ])
@@ -383,41 +383,41 @@ fn create_agentfs_branch(repo: &Path, home: &Path, mount: &Path) -> AgentFsBranc
         .arg(repo)
         .env("HOME", home)
         .env("AH_HOME", home)
-        .env("AGENTFS_FSKIT_MOUNT_POINT", mount)
+        .env("AGENTHARBORFS_FSKIT_MOUNT_POINT", mount)
         .current_dir(repo)
         .output()
-        .expect("run branch create --fs-snapshots agentfs");
+        .expect("run branch create --fs-snapshots agentharborfs");
     assert!(
         out.status.success(),
-        "AgentFS branch create failed (mount {}):\nstdout:{}\nstderr:{}",
+        "AgentHarborFS branch create failed (mount {}):\nstdout:{}\nstderr:{}",
         mount.display(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     let json = parse_json(&out);
-    agentfs_branch_from_json(&json, mount)
+    agentharborfs_branch_from_json(&json, mount)
 }
 
 /// Recover the exact provider branch allocated by `ah branch create` from its
-/// response. The AgentFS mount inventory is shared by every process using the
+/// response. The AgentHarborFS mount inventory is shared by every process using the
 /// mount, so inferring ownership by diffing inventory snapshots can select a
 /// concurrent test's branch instead of the one returned by this command.
-fn agentfs_branch_from_json(json: &serde_json::Value, mount: &Path) -> AgentFsBranch {
+fn agentharborfs_branch_from_json(json: &serde_json::Value, mount: &Path) -> AgentHarborFsBranch {
     let exec_path = PathBuf::from(json["exec_path"].as_str().expect("exec_path"));
     let branch_id = json["branch_id"].as_str().expect("branch_id").to_string();
-    agentfs_branch_from_identity(exec_path, branch_id, mount)
+    agentharborfs_branch_from_identity(exec_path, branch_id, mount)
 }
 
 /// Validate an identity reported by the branch command itself and recover the
 /// provider's internal branch id from its exact execution path.
-fn agentfs_branch_from_identity(
+fn agentharborfs_branch_from_identity(
     exec_path: PathBuf,
     branch_id: String,
     mount: &Path,
-) -> AgentFsBranch {
+) -> AgentHarborFsBranch {
     assert!(
         exec_path.starts_with(mount),
-        "the AgentFS branch view {} must live inside the mount {}",
+        "the AgentHarborFS branch view {} must live inside the mount {}",
         exec_path.display(),
         mount.display()
     );
@@ -426,7 +426,7 @@ fn agentfs_branch_from_identity(
     assert_eq!(
         components.next().and_then(|part| part.as_os_str().to_str()),
         Some("branches"),
-        "AgentFS branch path must start with branches/: {}",
+        "AgentHarborFS branch path must start with branches/: {}",
         exec_path.display()
     );
     let internal_id = components
@@ -434,7 +434,7 @@ fn agentfs_branch_from_identity(
         .and_then(|part| part.as_os_str().to_str())
         .expect("branch id path component")
         .to_string();
-    AgentFsBranch {
+    AgentHarborFsBranch {
         exec_path,
         internal_id,
         branch_id,
@@ -530,26 +530,26 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
 }
 
 // ===========================================================================
-// Rung 1: side effects visible in branch, invisible on host + sibling (AgentFS)
+// Rung 1: side effects visible in branch, invisible on host + sibling (AgentHarborFS)
 // ===========================================================================
 
-/// The core isolation claim, on the REAL AgentFS substrate: a REAL tmux program
+/// The core isolation claim, on the REAL AgentHarborFS substrate: a REAL tmux program
 /// driven over its control socket inside branch A, plus an `ah branch create
 /// --exec` side effect in a separate branch C, produce files that are observable
-/// via branch-state inspection (the AgentFS branch view + `ah agent branch list`)
+/// via branch-state inspection (the AgentHarborFS branch view + `ah agent branch list`)
 /// yet GENUINELY ABSENT from the HOST FILESYSTEM (the source workspace) and from
 /// a sibling branch B — real copy-on-write invisibility, not a git-worktree
 /// *workspace-view* stand-in.
 ///
-/// Detect-and-skips (logged) where no AgentFS filesystem is mounted, so a default
+/// Detect-and-skips (logged) where no AgentHarborFS filesystem is mounted, so a default
 /// CI `cargo test` on a host without the provider never fails.
 #[test]
 fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
-    let Some(mount) = detect_agentfs_mount() else {
+    let Some(mount) = detect_agentharborfs_mount() else {
         eprintln!(
-            "[m14] SKIP e2e_branch_side_effects_visible_in_branch_invisible_on_host: no AgentFS \
+            "[m14] SKIP e2e_branch_side_effects_visible_in_branch_invisible_on_host: no AgentHarborFS \
              filesystem mounted on this host (macOS FSKit / Linux FUSE). The isolation proof needs \
-             a live AgentFS provider."
+             a live AgentHarborFS provider."
         );
         return;
     };
@@ -560,7 +560,7 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
         return;
     }
 
-    // Explicit FUSE mode locates `.agentfs/control` by walking ancestors of
+    // Explicit FUSE mode locates `.agentharborfs/control` by walking ancestors of
     // the source repository, so the fixture itself must live inside the mount.
     let repo = create_temp_git_repo_in(Some(&mount));
     let repo_path = repo.path().to_path_buf();
@@ -572,18 +572,18 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
     let _mount_guard = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let reaper = BranchReaper::new(mount.clone(), home.path().to_path_buf());
 
-    // --- Multi-branch fixture: N=2 AgentFS branches from ONE workspace. ---
-    let branch_a = create_agentfs_branch(&repo_path, home.path(), &mount);
+    // --- Multi-branch fixture: N=2 AgentHarborFS branches from ONE workspace. ---
+    let branch_a = create_agentharborfs_branch(&repo_path, home.path(), &mount);
     reaper.track(&branch_a.internal_id);
-    let branch_b = create_agentfs_branch(&repo_path, home.path(), &mount);
+    let branch_b = create_agentharborfs_branch(&repo_path, home.path(), &mount);
     reaper.track(&branch_b.internal_id);
     assert_ne!(
         branch_a.exec_path, branch_b.exec_path,
-        "each branch must get its own isolated AgentFS view (distinct exec_path)"
+        "each branch must get its own isolated AgentHarborFS view (distinct exec_path)"
     );
     assert_ne!(
         branch_a.internal_id, branch_b.internal_id,
-        "each branch gets its own AgentFS branch id"
+        "each branch gets its own AgentHarborFS branch id"
     );
 
     // Both branches are present in the control-plane inventory (branch-state
@@ -615,7 +615,7 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
             "branch",
             "create",
             "--fs-snapshots",
-            "agentfs",
+            "agentharborfs",
             "--working-copy",
             "cow-overlay",
         ])
@@ -631,13 +631,13 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
         .arg(&branch_c_identity)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
-        .env("AGENTFS_FSKIT_MOUNT_POINT", &mount)
+        .env("AGENTHARBORFS_FSKIT_MOUNT_POINT", &mount)
         .current_dir(&repo_path)
         .output()
-        .expect("branch create --exec (agentfs)");
+        .expect("branch create --exec (agentharborfs)");
     assert!(
         exec_out.status.success(),
-        "ah branch create --exec (agentfs) failed:\nstderr:{}",
+        "ah branch create --exec (agentharborfs) failed:\nstderr:{}",
         String::from_utf8_lossy(&exec_out.stderr)
     );
     let identity = std::fs::read_to_string(&branch_c_identity)
@@ -649,14 +649,14 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
         identity_lines.next().is_none(),
         "branch C identity must contain exactly its logical id and exec path"
     );
-    let branch_c = agentfs_branch_from_identity(branch_c_exec_path, branch_c_owner, &mount);
+    let branch_c = agentharborfs_branch_from_identity(branch_c_exec_path, branch_c_owner, &mount);
     reaper.track(&branch_c.internal_id);
 
     // --- Visibility asymmetry assertions (the adversarial core). ---
     // (a) Both effects are visible in THEIR branch views (branch-state inspection).
     assert!(
         branch_a.exec_path.join("tmux_rpc_marker.txt").exists(),
-        "tmux RPC side effect must be visible in branch A's AgentFS view"
+        "tmux RPC side effect must be visible in branch A's AgentHarborFS view"
     );
     assert_eq!(
         std::fs::read_to_string(branch_a.exec_path.join("tmux_rpc_marker.txt")).unwrap(),
@@ -664,11 +664,11 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
     );
     assert!(
         branch_c.exec_path.join("exec_marker.txt").exists(),
-        "ah branch --exec side effect must be visible in branch C's AgentFS view"
+        "ah branch --exec side effect must be visible in branch C's AgentHarborFS view"
     );
 
     // (b) NEITHER effect is on the HOST (the source workspace we branched from).
-    //     This is the REAL AgentFS CoW invisibility — a host-path existence check.
+    //     This is the REAL AgentHarborFS CoW invisibility — a host-path existence check.
     assert!(
         !repo_path.join("tmux_rpc_marker.txt").exists(),
         "tmux side effect must be ABSENT from the HOST filesystem (source workspace)"
@@ -693,7 +693,7 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
     );
 
     eprintln!(
-        "[m14] rung 1 OK (REAL AgentFS @ {}): 2+1 isolated branches; REAL tmux (over its control \
+        "[m14] rung 1 OK (REAL AgentHarborFS @ {}): 2+1 isolated branches; REAL tmux (over its control \
          socket) + `ah branch --exec` side effects visible in-branch, genuinely ABSENT on the host \
          filesystem + sibling branches (copy-on-write invisibility on the host).",
         mount.display()
@@ -721,7 +721,7 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
 /// substrate bucket. Mirrors `ah-cli`'s `branch_ledger_provider()`, replicated
 /// here because that helper is `pub(crate)`.
 fn branch_ledger_provider() -> LedgerProvider {
-    LedgerProvider::AgentfsBranch
+    LedgerProvider::AgentHarborFsBranch
 }
 
 fn intent_plan(owner: &str) -> ResourceIntentPlan {
@@ -729,12 +729,12 @@ fn intent_plan(owner: &str) -> ResourceIntentPlan {
         branch_id: owner.to_string(),
         provider: branch_ledger_provider(),
         resource_kind: "branch".to_string(),
-        planned_name: format!("agentfs-branch-{owner}"),
-        idempotency_token: format!("agentfs-branch:{owner}"),
+        planned_name: format!("agentharborfs-branch-{owner}"),
+        idempotency_token: format!("agentharborfs-branch:{owner}"),
     }
 }
 
-/// An in-memory `BranchControl` standing in for the AgentFS control transport in
+/// An in-memory `BranchControl` standing in for the AgentHarborFS control transport in
 /// the LEDGER rungs. A branch listed here is "present on the substrate"; a delete
 /// removes it, and `is_present` is the list-back that makes `confirm_absent`
 /// meaningful. Delete calls are recorded so we can prove the reaper actually
@@ -917,9 +917,9 @@ async fn e2e_branch_cleanup_discharges_obligation_no_residue() {
         branch_entry("br-c2-real", "branch-c2"),
         branch_entry("br-c3-real", "branch-c3"),
     ]);
-    let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(AgentFsBranchProvider::new(
-        Arc::new(control.clone()),
-    ))];
+    let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(
+        AgentHarborFsBranchProvider::new(Arc::new(control.clone())),
+    )];
 
     // --- Obligation-before-cleanup snapshot: while everything is live + running,
     //     the cleanup collector surfaces NOTHING to reap (branches are fresh,
@@ -1022,27 +1022,27 @@ async fn e2e_branch_cleanup_discharges_obligation_no_residue() {
 }
 
 // ===========================================================================
-// Rung 4: branch stacks with sandbox + agent (real AgentFS)
+// Rung 4: branch stacks with sandbox + agent (real AgentHarborFS)
 // ===========================================================================
 
-/// A real AgentFS branch composes with `ah agent sandbox`: the sandbox is
+/// A real AgentHarborFS branch composes with `ah agent sandbox`: the sandbox is
 /// launched inside the branch view (it auto-detects `AH_BRANCH_ID` and
 /// `AH_BRANCH_EXEC_PATH` with NO explicit `--branch`), runs the agent GENUINELY
 /// inside the branch (its cwd is the branch view), and the agent's write lands in
 /// the branch view — ABSENT on the host filesystem.
 ///
-/// Detect-and-skips (logged) where no AgentFS filesystem is mounted.
+/// Detect-and-skips (logged) where no AgentHarborFS filesystem is mounted.
 #[test]
 fn e2e_branch_stacks_with_sandbox_and_agent() {
-    let Some(mount) = detect_agentfs_mount() else {
+    let Some(mount) = detect_agentharborfs_mount() else {
         eprintln!(
-            "[m14] SKIP e2e_branch_stacks_with_sandbox_and_agent: no AgentFS filesystem mounted \
-             on this host — the branch+sandbox stacking proof needs a live AgentFS provider."
+            "[m14] SKIP e2e_branch_stacks_with_sandbox_and_agent: no AgentHarborFS filesystem mounted \
+             on this host — the branch+sandbox stacking proof needs a live AgentHarborFS provider."
         );
         return;
     };
 
-    // Keep the AgentFS source view under the selected mount so FUSE control
+    // Keep the AgentHarborFS source view under the selected mount so FUSE control
     // discovery and the branch view operate on the same filesystem instance.
     let repo = create_temp_git_repo_in(Some(&mount));
     let repo_path = repo.path().to_path_buf();
@@ -1054,9 +1054,9 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
     let _mount_guard = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let reaper = BranchReaper::new(mount.clone(), home.path().to_path_buf());
 
-    // A real AgentFS branch (the isolated view a prior `ah branch create` / `ah
+    // A real AgentHarborFS branch (the isolated view a prior `ah branch create` / `ah
     // agent branch enter` would have prepared).
-    let branch = create_agentfs_branch(&repo_path, home.path(), &mount);
+    let branch = create_agentharborfs_branch(&repo_path, home.path(), &mount);
     reaper.track(&branch.internal_id);
 
     // Launch `ah agent sandbox` inside the branch: the branch env a real `ah
@@ -1071,7 +1071,7 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
         .arg("printf sandbox-agent > sandbox_agent_output.txt; echo PWD=$PWD; echo BRANCH=$AH_BRANCH_ID")
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
-        .env("AGENTFS_FSKIT_MOUNT_POINT", &mount)
+        .env("AGENTHARBORFS_FSKIT_MOUNT_POINT", &mount)
         .env("AH_BRANCH_ID", &branch.branch_id)
         .env("AH_BRANCH_EXEC_PATH", &branch.exec_path)
         .current_dir(&branch.exec_path)
@@ -1114,7 +1114,7 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
     );
 
     eprintln!(
-        "[m14] rung 4 OK (REAL AgentFS @ {}): branch + `ah agent sandbox` + agent stacked — the \
+        "[m14] rung 4 OK (REAL AgentHarborFS @ {}): branch + `ah agent sandbox` + agent stacked — the \
          sandbox auto-detected AH_BRANCH_ID, ran the agent INSIDE the branch view, write \
          host-isolated.",
         mount.display()
@@ -1132,7 +1132,7 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
 // ===========================================================================
 
 /// A git-worktree branch: the JSON contract plus the parsed `exec_path` — used by
-/// the provider-agnostic `[branch]`-hook rung, which does not need the AgentFS
+/// the provider-agnostic `[branch]`-hook rung, which does not need the AgentHarborFS
 /// substrate (it exercises the host-side hook + consent machinery).
 struct CreatedBranch {
     json: serde_json::Value,

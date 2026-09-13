@@ -723,7 +723,7 @@
     `canonical_command` it is bound to, and the same `stdio_mode`
     (1=SCM_RIGHTS FDs, 2=daemon PTY, 3=client PTY slave) + `session_socket`
     control plane. `handle_run_elevated` (`cfg(unix)`, not macOS-only) reproduces
-    `handle_launch_agentfs_sandbox`'s three stdio modes and its
+    `handle_launch_agentharborfs_sandbox`'s three stdio modes and its
     `Signal`/`PtyResize`/`InjectInput`/`ExitStatus` `TaskManagerMessage` relay,
     but applies `setgid`/`setuid` ONLY when the target identity differs from the
     daemon's own euid/egid — so a root daemon becomes the requested identity,

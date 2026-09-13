@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Server-side resource-intent wiring for REST-daemon AgentFS branches
+//! Server-side resource-intent wiring for REST-daemon AgentHarborFS branches
 //! (Task-Resource-Management M13 transport parity + M16 sound bucket).
 //!
 //! These helpers mirror the in-process `ah agent branch` helpers
@@ -21,20 +21,20 @@
 //! still lived** (a false discharge — exactly the leak the ledger prevents).
 //!
 //! M16 fixes this by recording under the dedicated
-//! [`LedgerProvider::AgentfsBranch`] bucket, which the control-transport
-//! `AgentFsBranchProvider` inventories — so a committed branch intent is matched
+//! [`LedgerProvider::AgentHarborFsBranch`] bucket, which the control-transport
+//! `AgentHarborFsBranchProvider` inventories — so a committed branch intent is matched
 //! + renewed every scan and only discharged once the branch is actually gone.
 
 use ah_local_db::resource_intents::ResourceProvider as LedgerProvider;
 use ah_local_db::{ResourceIntent, ResourceIntentPlan, ResourceIntentStore};
 use anyhow::Result;
 
-/// The resource-ledger provider that owns *logical* AgentFS branches. This is
-/// the dedicated `AgentfsBranch` bucket — NOT the FSKit/FUSE substrate bucket —
+/// The resource-ledger provider that owns *logical* AgentHarborFS branches. This is
+/// the dedicated `AgentHarborFsBranch` bucket — NOT the FSKit/FUSE substrate bucket —
 /// so the obligation is matched by the control-transport branch inventory and
 /// never false-discharged (see the module docs).
 pub fn branch_ledger_provider() -> LedgerProvider {
-    LedgerProvider::AgentfsBranch
+    LedgerProvider::AgentHarborFsBranch
 }
 
 /// Mint a fresh ownership-root id for a new branch (embeddable in a substrate
@@ -67,8 +67,8 @@ where
         branch_id: owner_id.to_string(),
         provider,
         resource_kind: "branch".to_string(),
-        planned_name: format!("agentfs-branch-{owner_id}"),
-        idempotency_token: format!("agentfs-branch:{owner_id}"),
+        planned_name: format!("agentharborfs-branch-{owner_id}"),
+        idempotency_token: format!("agentharborfs-branch:{owner_id}"),
     };
     let intent = store
         .provision(&plan, move |intent| async move {
@@ -106,7 +106,7 @@ where
     Ok(gone)
 }
 
-/// Find the active intent whose recorded handle is `branch_id` (the AgentFS
+/// Find the active intent whose recorded handle is `branch_id` (the AgentHarborFS
 /// branch id written back at R2), if any.
 pub async fn find_branch_intent(
     store: &ResourceIntentStore,
@@ -124,9 +124,9 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
-    /// A minimal in-memory stand-in for the REST daemon's `AgentFsSnapshotManager`
+    /// A minimal in-memory stand-in for the REST daemon's `AgentHarborFsSnapshotManager`
     /// branch surface (create / get / delete), so the server-side obligation
-    /// wiring can be exercised without a live AgentFS mount.
+    /// wiring can be exercised without a live AgentHarborFS mount.
     #[derive(Clone, Default)]
     struct FakeBranchManager {
         present: Arc<Mutex<HashSet<String>>>,
@@ -145,7 +145,7 @@ mod tests {
     }
 
     /// M16 server-side: the REST-daemon branch create records the obligation
-    /// under the `AgentfsBranch` bucket (NOT FSKit/FUSE), and delete confirms
+    /// under the `AgentHarborFsBranch` bucket (NOT FSKit/FUSE), and delete confirms
     /// gone via a control-transport list-back before advancing to terminal.
     #[tokio::test]
     async fn e2e_server_side_branch_obligation_recorded_and_confirmed() {
@@ -171,20 +171,29 @@ mod tests {
         assert_eq!(intent.state, ResourceIntentState::Running);
         assert_eq!(intent.resource_identity.as_deref(), Some(branch_id));
 
-        // The obligation lives in the AgentfsBranch bucket...
-        let active_branch = store.list_active(LedgerProvider::AgentfsBranch).await.expect("list");
+        // The obligation lives in the AgentHarborFsBranch bucket...
+        let active_branch =
+            store.list_active(LedgerProvider::AgentHarborFsBranch).await.expect("list");
         assert!(
             active_branch.iter().any(|i| i.id == intent.id),
-            "obligation recorded under the AgentfsBranch bucket"
+            "obligation recorded under the AgentHarborFsBranch bucket"
         );
         // ...and NOT under the FSKit/FUSE substrate buckets — this is the exact
         // false-discharge trap M13 fell into.
         assert!(
-            store.list_active(LedgerProvider::AgentfsFskit).await.expect("list").is_empty(),
+            store
+                .list_active(LedgerProvider::AgentHarborFsFskit)
+                .await
+                .expect("list")
+                .is_empty(),
             "must NOT be recorded under the FSKit substrate bucket"
         );
         assert!(
-            store.list_active(LedgerProvider::AgentfsFuse).await.expect("list").is_empty(),
+            store
+                .list_active(LedgerProvider::AgentHarborFsFuse)
+                .await
+                .expect("list")
+                .is_empty(),
             "must NOT be recorded under the FUSE substrate bucket"
         );
 

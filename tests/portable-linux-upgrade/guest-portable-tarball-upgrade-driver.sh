@@ -304,11 +304,11 @@ VERSION_N_PLUS_ONE_ROOT="$INSTALL_DIR/agent-harbor-portable-$VERSION_N_PLUS_ONE-
 
 assert_file "$VERSION_N_ROOT/bin/ah"
 assert_file "$VERSION_N_ROOT/bin/ah-fs-snapshots-daemon"
-assert_file "$VERSION_N_ROOT/bin/agentfs-fuse"
+assert_file "$VERSION_N_ROOT/bin/agentharborfs-fuse"
 assert_file "$VERSION_N_ROOT/bin/llm-api-proxy"
 assert_file "$VERSION_N_PLUS_ONE_ROOT/bin/ah"
 assert_file "$VERSION_N_PLUS_ONE_ROOT/bin/ah-fs-snapshots-daemon"
-assert_file "$VERSION_N_PLUS_ONE_ROOT/bin/agentfs-fuse"
+assert_file "$VERSION_N_PLUS_ONE_ROOT/bin/agentharborfs-fuse"
 assert_file "$VERSION_N_PLUS_ONE_ROOT/bin/llm-api-proxy"
 
 run_logged ah-version-direct-n "$VERSION_N_ROOT/bin/ah" --version

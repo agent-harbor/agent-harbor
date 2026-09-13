@@ -855,7 +855,7 @@ The status line carries two session-health chips:
 - **◳ N changes recorded · S MB** — the session's recorded-change count (filesystem
   snapshots, one per top-level tool execution) and the disk space they consume (see
   [Session-Analytics.md](Session-Analytics.md) §Snapshots & disk footprint). Clicking it
-  opens the recorded-changes management surface (the [AgentFS Snapshot Browser](#agentfs-snapshot-browser),
+  opens the recorded-changes management surface (the [AgentHarborFS Snapshot Browser](#agentharborfs-snapshot-browser),
   which supports deleting recorded changes to reclaim disk space).
 
 ##### Session Tabs/Pills
@@ -1660,9 +1660,9 @@ Provides a management interface for browser automation profiles used by AI agent
 - `POST /api/v1/browser-profiles/:id/status` — check authentication status
 - `POST /api/v1/browser-profiles/:id/login` — launch login flow in browser
 
-### AgentFS Snapshot Browser
+### AgentHarborFS Snapshot Browser
 
-Provides a visual timeline and branch viewer for AgentFS filesystem snapshots within a session. Enables users to inspect the snapshot history, understand branching points, create new branches from any snapshot, and **delete snapshots to reclaim disk space**. This is the surface opened by the **◳ N changes recorded · S MB** chip on the [Task Details Header](#task-details-header).
+Provides a visual timeline and branch viewer for AgentHarborFS filesystem snapshots within a session. Enables users to inspect the snapshot history, understand branching points, create new branches from any snapshot, and **delete snapshots to reclaim disk space**. This is the surface opened by the **◳ N changes recorded · S MB** chip on the [Task Details Header](#task-details-header).
 
 **Layout:**
 
