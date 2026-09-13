@@ -305,38 +305,47 @@
     - test_name: e2e_browser_run_script_inline_returns_value
       description: Runs an inline script via stdin that returns a JSON-serializable value; verifies the envelope's result.payload matches.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_browser_run_script_artifact_manifest
       description: Script writes two artifacts via browser.artifact() and one screenshot; verifies all three appear in --output-dir and in the envelope's artifacts[] with correct mime types.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_browser_run_script_console_events_teed
       description: Script triggers a console.warn() and a pageerror; verifies both appear in envelope.events[] in order.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_browser_screenshot_full_page
       description: Convenience screenshot command with --full-page captures beyond viewport bounds.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_browser_dom_accessibility_snapshot
       description: dom --accessibility returns a non-empty accessibility tree with role and name fields for known landmarks.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_browser_eval_returns_serialised_value
       description: eval --js returns a JSON-serializable value; --json envelope wraps it correctly.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_browser_network_capture_with_filter
       description: network --filter REGEX captures only matching requests for the configured duration.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_browser_run_script_artifact_cap_enforced
       description: A script attempting to write > 5 MiB total artifact bytes is terminated with a typed error.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_browser_run_script_memory_cap_enforced
       description: A script that raises host RSS beyond a configured cap fails through the CLI envelope with a typed INTERNAL error.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
 *** Implementation Details
     M3 extends =crates/ah-cli/src/browser.rs= with =ah browser run-script=
@@ -424,18 +433,22 @@
     - test_name: e2e_desktop_session_attach_handoff
       description: Shell A creates a desktop session, shell B attaches by ID, subsequent commands in shell B resolve via the process-tree walk.
       status: passing
+      file: crates/ah-cli/tests/desktop_session.rs
 
     - test_name: e2e_desktop_session_idle_reaped_at_default
       description: Session created with default timeout is reaped after 30 min of inactivity; registration file is removed; subsequent --session ID fails with EX_UNAVAILABLE.
       status: passing
+      file: crates/ah-cli/tests/desktop_session.rs
 
     - test_name: e2e_desktop_session_agent_owned_not_reaped
       description: ah agent start --with-desktop allocates a session; verifies the session's idle_timeout_seconds is 0 in its registration file.
       status: passing
+      file: crates/ah-cli/tests/desktop_session.rs
 
     - test_name: e2e_desktop_session_ancestor_walk_resolves
       description: Sequential ah desktop commands from the same shell after a session new all resolve to that session without --session flags.
       status: passing
+      file: crates/ah-cli/tests/desktop_session.rs
 
 *** Implementation Details
     M4 adds a dedicated =ah desktop session= subgroup backed by
@@ -508,18 +521,22 @@
     - test_name: e2e_usage_claude_adapter_returns_window
       description: Runs the Claude adapter against a production-shaped fixture profile/page and asserts the returned UsageRecord has messages_used >= 0 and window_seconds > 0. Live authenticated provider profile verification was not run in this environment.
       status: passing fixture-backed
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_usage_gemini_adapter_returns_window
       description: Runs the Gemini adapter against a production-shaped fixture profile/API response and asserts the returned UsageRecord has messages_used >= 0 and window_seconds > 0. Live authenticated provider profile verification was not run in this environment.
       status: passing fixture-backed
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_usage_adapter_dom_drift_typed_error
       description: Mutates/removes expected Claude DOM and Gemini quota fields before the adapter runs; verifies the adapter raises USAGE_DOM_DRIFT, not a silent zero.
       status: passing
+      file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: test_usage_record_schema_round_trip
       description: UsageRecord JSON serialises from TypeScript and deserialises into the Rust struct with no field loss.
       status: passing
+      file: crates/ah-credentials/src/types.rs
 
 *** Implementation Details
     M5 adds a shared TypeScript =UsageRecord= schema in
@@ -598,18 +615,22 @@
     - test_name: test_rate_limit_info_window_seconds_serde
       description: RateLimitInfo with and without window_seconds/observed_at round-trips through serde without breaking older accounts.toml; UsageRecord conversion persists used/remaining/limit/window/observed fields.
       status: passing
+      file: crates/ah-credentials/src/types.rs
 
     - test_name: test_select_via_policy_consumes_window_pressure
       description: Two candidate accounts with the same remaining quota but different reset positions inside the same window; verifies the account closer to reset scores higher and is selected first so expiring quota is consumed before reset.
       status: passing
+      file: crates/ah-credentials/src/selection.rs
 
     - test_name: e2e_credentials_verify_shows_latest_usage
       description: After the refresher writes an observation, ah credentials verify --json includes window_seconds, messages_used, messages_limit, and observed_at for the relevant accounts.
       status: passing
+      file: crates/ah-cli/tests/credentials_commands.rs
 
     - test_name: e2e_review_codebase_default_strategy_auto
       description: ah review codebase with no --accounts-strategy flag and Auto-as-default produces a multi-account fan-out that respects observed window pressure.
       status: passing
+      file: crates/ah-cli/tests/review_codebase_concurrency.rs
 
 *** Implementation Details
     M6 extends =RateLimitInfo= with persisted =requests_used=,
@@ -872,42 +893,52 @@
     - test_name: test_read_v1_returns_normalized_v2
       description: A fixture v1 metadata.json is read; the in-memory representation has all v2 fields populated with defaults.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
     - test_name: test_write_v2_round_trips
       description: Constructed v2 metadata is written, re-read, and is bit-identical.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
     - test_name: test_v1_to_v2_migration_idempotent
       description: Running the v1→v2 migration twice produces identical results.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
     - test_name: test_unknown_v3_fields_ignored
       description: A file with schemaVersion=3 and unknown fields parses successfully; unknown fields preserved on write.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
     - test_name: test_authenticated_origins_round_trip
       description: A populated =authenticatedOrigins= entry survives a write/read round trip.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
     - test_name: test_platform_bindings_round_trip
       description: Two =platformBindings= entries survive a write/read round trip.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
     - test_name: test_fingerprint_with_viewport_round_trip
       description: A populated =fingerprint= with viewport survives a write/read round trip.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
     - test_name: test_human_cadence_defaults_typing_only
       description: =humanCadenceDefaults= with only the typing field round-trips correctly.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
     - test_name: test_migration_preserves_existing_fingerprint
       description: The v1→v2 migration preserves an already-present fingerprint instead of overwriting.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
     - test_name: test_v1_file_migrated_and_written_is_v2_on_disk
       description: A v1 file read, migrated, and written produces a =schemaVersion: 2= file on disk with the synthesized fingerprint.
       status: passing
+      file: crates/agent-browser-profiles/src/lib.rs
 
 ** M11: =requestHumanAttention= bridge via Notification Routing
    :PROPERTIES:

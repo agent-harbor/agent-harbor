@@ -101,8 +101,18 @@
     - [x] Roll milestone learnings into =.ah/learned-context.md= exactly as the cross-milestone Synthesizer already does
 
 *** Verification
-    - test_name: backlog_loop_uses_milestone_file
-      description: with --milestone-strategy backlog, the dispatch prompt references the milestone file/ID as backlog and the sub-agent loop iterates on the single milestone; a large-complexity milestone under auto selects backlog, a small one selects single
+    - test_name: CuratedBacklogStrategy with milestoneBacklogSource
+      description: with --milestone-strategy backlog, the dispatch prompt references the milestone file/ID as backlog and the sub-agent loop iterates on the single milestone
+      status: passing
+      file: packages/loop-driver/tests/milestone-backlog-strategy.test.ts
+
+    - test_name: resolveMilestoneStrategy
+      description: a large-complexity milestone under --milestone-strategy auto selects backlog, a small or medium one selects single, and an absent :complexity: defaults to single
+      status: passing
+      file: packages/loop-driver/tests/milestone-backlog-strategy.test.ts
+
+    - test_name: milestone deliverable → open-item mapping
+      description: only incomplete deliverables become open items when the milestone file is used as the backlog source
       status: passing
       file: packages/loop-driver/tests/milestone-backlog-strategy.test.ts
 
@@ -120,8 +130,18 @@
     - [x] Wire =ah implement --loop smart= to run the fixed loop with Manager heartbeats supervising it
 
 *** Verification
-    - test_name: smart_loop_manager_decisions
-      description: against a running campaign, a heartbeat reviews the implementer and issues a continue/steer; a parked feedback request is answered-or-deferred within the autonomy bias and the session resumes; all delivery goes through ah session prompt / ah feedback respond
+    - test_name: ManagerHeartbeatRunner — heartbeat-decision (active sessions)
+      description: against a running campaign, a heartbeat reviews the implementer and issues a continue/steer (and opens async feedback) on active sessions
+      status: passing
+      file: packages/loop-driver/tests/smart-loop-manager.test.ts
+
+    - test_name: ManagerHeartbeatRunner — Answer-Implementer-Question (parked sessions)
+      description: a parked feedback request is answered-or-deferred within the autonomy bias and the session resumes
+      status: passing
+      file: packages/loop-driver/tests/smart-loop-manager.test.ts
+
+    - test_name: Delivery path invariant — all actions use ah session prompt or ah feedback respond
+      description: every Manager action is delivered through ah session prompt / ah feedback respond and never through any other path
       status: passing
       file: packages/loop-driver/tests/smart-loop-manager.test.ts
 

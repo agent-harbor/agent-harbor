@@ -1005,27 +1005,32 @@
     - test_name: test_claude_code_output_matcher_tool_start
       description: Unit test that ClaudeCodeOutputMatcher detects tool start lines
       status: completed
+      file: crates/ah-agents/src/output_matchers/claude_code.rs
       location: crates/ah-recorder/src/terminal_state.rs (module tests)
       note: Current implementation is centralized in TerminalState marker parsing.
 
     - test_name: test_claude_code_output_matcher_indicator_position
       description: Unit test that indicator is placed at empty line or fallback position
       status: completed
+      file: crates/ah-agents/src/output_matchers/claude_code.rs
       location: crates/ah-recorder/src/terminal_state.rs (module tests)
 
     - test_name: test_codex_output_matcher_shell_patterns
       description: Unit test that CodexOutputMatcher detects shell command patterns
       status: completed
+      file: crates/ah-agents/src/output_matchers/codex.rs
       location: crates/ah-recorder/src/terminal_state.rs (module tests)
 
     - test_name: test_indicator_line_snaps_before_next_goose_developer_tool_marker
       description: Unit test that Goose developer text header marker rows move snapshot indicators to the separator before the next tool row
       status: completed
+      file: crates/ah-recorder/src/terminal_state.rs
       location: crates/ah-recorder/src/terminal_state.rs (module tests)
 
     - test_name: test_goose_developer_tool_marker_patterns
       description: Unit test that generalized Goose developer tool markers and text headers are accepted while malformed/prefixed output is rejected
       status: completed
+      file: crates/ah-recorder/src/terminal_state.rs
       location: crates/ah-recorder/src/terminal_state.rs (module tests)
 
     - test_name: e2e_session_viewer_snapshot_indicators_claude

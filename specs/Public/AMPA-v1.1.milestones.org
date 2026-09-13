@@ -174,27 +174,27 @@
       description: An AdapterCapabilities struct constructed with the v1 defaults reports has_executor_constraints() = false, requires_install_binding() = false, is_ui_automation() = false.  This pins the convenience-helper contract E.2's placement matcher relies on -- v1.0 adapters short-circuit the constraint evaluation without consulting required_executor_features.
       status: passing
     - test_name: schema_version_round_trips
-      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      file: crates/ah-ampa-manifest/src/lib.rs
       description: Unit test -- SchemaVersion::{V1, V1_1} round-trip through serde_json with the wire strings "ampa-manifest/v1" and "ampa-manifest/v1.1"; as_str() returns the matching wire form.
       status: passing
     - test_name: adapter_class_default_is_api_native (unit)
-      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      file: crates/ah-ampa-manifest/src/lib.rs
       description: Unit test -- AdapterClass::default() == ApiNative.  Duplicates the integration-test entry of the same name but as a pure-Rust check (no JSON), pinning the Default impl independent of serde.
       status: passing
     - test_name: session_persistence_default_is_tokens_in_install
-      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      file: crates/ah-ampa-manifest/src/lib.rs
       description: Unit test -- SessionPersistence::default() == TokensInInstall, matching spec section 7.1 default for the new field.
       status: passing
     - test_name: expected_volume_default_is_moderate_support
-      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      file: crates/ah-ampa-manifest/src/lib.rs
       description: Unit test -- ExpectedVolume::default() == ModerateSupport, matching spec section 7.1 default for the new field.
       status: passing
     - test_name: v1_1_capability_field_names_are_sorted_and_unique
-      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      file: crates/ah-ampa-manifest/src/lib.rs
       description: Unit test -- v1_1_capability_field_names() returns 9 names, sorted lexicographically, with no duplicates.  This is the invariant the documentation tooling depends on (downstream renders rely on stable ordering).
       status: passing
     - test_name: unsupported_schema_version_is_rejected (unit)
-      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      file: crates/ah-ampa-manifest/src/lib.rs
       description: Unit test -- a manifest carrying schema_version = "ampa-manifest/v2.0" fails with ManifestParseError::UnsupportedSchemaVersion ("ampa-manifest/v2.0").  Duplicates the integration-test entry of the same name as an in-crate sanity check (catches regressions before the integration tests link).
       status: passing
 
@@ -353,11 +353,11 @@
       description: ManifestStore::load_directory scans a tempdir containing one valid JSON manifest, one malformed JSON file, and one non-JSON file; registers the valid manifest under its channel_type and skips the other two with a tracing::warn (no crash).  This is the primitive Phase E.4's discovery loader will compose on top of.
       status: passing
     - test_name: manifest_store_register_get_round_trip
-      file: crates/ah-ampa-placement/src/lib.rs (in-crate)
+      file: crates/ah-ampa-placement/src/lib.rs
       description: Unit test -- ManifestStore::register(manifest) stores by channel_type; ManifestStore::get returns the registered manifest; re-register returns Some(old) so the discovery loader can detect duplicates; registered_channel_types returns a sorted list.
       status: passing
     - test_name: install_placement_is_satisfiable_helper
-      file: crates/ah-ampa-placement/src/lib.rs (in-crate)
+      file: crates/ah-ampa-placement/src/lib.rs
       description: Unit test -- InstallPlacement::is_satisfiable returns true when candidates is non-empty and false otherwise.  Pins the contract the REST handler relies on to choose between 200 and 422.
       status: passing
     - test_name: placement_info_rest_endpoint_returns_200_with_candidates

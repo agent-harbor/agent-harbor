@@ -201,7 +201,7 @@
       description: 3 ErgoFixture instances, 3 chat_org_installs; supervisor spawns 3 workers; messages on each get routed only to that install's tenant; cross-tenant isolation
       status: passed
     - test_name: irc_e2e_real_network_canary
-      file: docs/operations/irc-cutover.md (manual test plan)
+      file: docs/operations/irc-cutover.md
       description: Operator-driven manual cutover: register bot at Libera.Chat, install via /chat/irc/install, join a test channel, observe agent reply
       status: passed
     - test_name: chat_matrix_flow_b_irc

@@ -361,6 +361,7 @@
     - test_name: test_workspace_explicit_marker
       description: .ah-workspace file in ancestor → workspace = that ancestor regardless of repo layout
       status: passing
+      file: crates/ah-core/src/workspace.rs
 
 *** Key Source Files
     - crates/ah-core/src/workspace.rs (detection algorithm + .ah-workspace TOML parsing)
@@ -524,6 +525,7 @@
     - test_name: test_wav_encoding_roundtrip
       description: Generate PCM samples, encode to WAV, decode, verify samples match
       status: passing
+      file: crates/ah-voice/src/recorder.rs
 
     - test_name: test_whisper_transcription
       description: Transcribe a pre-recorded WAV fixture, verify transcript is non-empty
@@ -593,10 +595,12 @@
     - test_name: test_domain_correction_bigram_semantic_index
       description: Input "semantic index" (lowercase), vocabulary contains "Semantic Index", verify case correction via bigram
       status: passing
+      file: crates/ah-voice/src/correction.rs
 
     - test_name: test_domain_correction_preserves_correct_words
       description: Input "the sandbox is working", verify no spurious corrections
       status: passing
+      file: crates/ah-voice/src/correction.rs
 
     - test_name: test_domain_correction_compound_terms
       description: Input "sequel light vec", vocabulary contains "sqlite-vec", verify correction
@@ -771,6 +775,7 @@
     - test_name: test_slack_urgency_colors
       description: Verify urgency levels map to correct Slack attachment colors
       status: passing
+      file: crates/ah-core/src/slack_channel.rs
 
 *** Implementation Details
 
@@ -1011,6 +1016,7 @@
     - test_name: test_voice_channel_capabilities
       description: Verify VoiceChannel declares real_time=true, rich_content=false
       status: passing
+      file: crates/ah-voice/src/channel.rs
 
 *** Implementation Details
 
@@ -1065,14 +1071,17 @@
     - test_name: test_inbound_message_stream
       description: Subscribe to mock channel, send inbound message, verify receiver gets it
       status: passing
+      file: crates/ah-core/src/communication.rs
 
     - test_name: test_agent_status_event_serialization
       description: Verify AgentStatusEvent serializes to JSON correctly
       status: passing
+      file: crates/ah-core/src/communication.rs
 
     - test_name: test_channel_router_merged_inbound
       description: Two channels produce inbound messages, router merges them into single stream
       status: passing
+      file: crates/ah-core/src/communication.rs
 
 *** Implementation Details
 
@@ -1134,10 +1143,12 @@
     - test_name: test_status_reporter_task_completed
       description: Task completes, StatusReporter emits event, mock channel receives it
       status: passing
+      file: crates/ah-core/src/status_reporter.rs
 
     - test_name: test_status_suppression_min_urgency
       description: Configure min_urgency=High, send Normal event, verify suppressed
       status: passing
+      file: crates/ah-core/src/status_reporter.rs
 
 *** Implementation Details
 
@@ -1191,10 +1202,12 @@
     - test_name: test_heartbeat_ok_suppressed
       description: Heartbeat returns Ok, verify no channel delivery
       status: passing
+      file: crates/ah-core/src/heartbeat.rs
 
     - test_name: test_heartbeat_alert_delivered
       description: Heartbeat returns Alert, verify channel receives message with correct urgency
       status: passing
+      file: crates/ah-core/src/heartbeat.rs
 
 *** Implementation Details
 
@@ -1329,6 +1342,7 @@
     - test_name: test_slack_thread_propagation
       description: Send message with thread context, verify Slack payload includes thread_ts
       status: passing
+      file: crates/ah-core/src/slack_channel.rs
 
     - test_name: test_conversation_routing
       description: Inbound message with conversation_id routed to correct task session
@@ -1373,10 +1387,12 @@
     - test_name: test_slack_send_e2e_wiremock
       description: SlackChannel.send() POSTs to wiremock server, verify body contains text and attachments
       status: passing
+      file: crates/ah-core/src/slack_channel.rs
 
     - test_name: test_telegram_send_e2e_wiremock
       description: TelegramChannel.send() POSTs to wiremock server, verify body contains chat_id and text
       status: passing
+      file: crates/ah-core/src/telegram_channel.rs
 
     - test_name: test_telegram_get_updates_e2e
       description: Mock getUpdates endpoint returns messages, verify parse_updates produces InboundMessages
@@ -1449,6 +1465,7 @@
     - test_name: test_email_send_e2e_mailpit
       description: Send email via EmailChannel, query Mailpit API, verify received
       status: done
+      file: crates/ah-core/src/email_channel.rs
 
 *** Implementation Details
 
@@ -1532,18 +1549,22 @@
     - test_name: test_full_pipeline_status_to_webui
       description: Emit AgentStatusEvent, verify WebUI broadcast receiver gets notification
       status: done
+      file: crates/ah-core/src/communication.rs
 
     - test_name: test_heartbeat_e2e_suppression_with_webui
       description: HeartbeatScheduler with Ok check function, verify no broadcast delivery
       status: done
+      file: crates/ah-core/src/communication.rs
 
     - test_name: test_multi_channel_critical_delivery
       description: Critical event routed to both WebUI and mock channel, both receive
       status: done
+      file: crates/ah-core/src/communication.rs
 
     - test_name: test_conversation_routing_e2e
       description: Inbound message routed to correct task via ConversationRegistry
       status: done
+      file: crates/ah-core/src/communication.rs
 
 *** Key Source Files
     - crates/ah-core/src/communication.rs (integration tests)
@@ -1574,10 +1595,12 @@
     - test_name: test_multi_role_scenario_parse
       description: Load full-loop scenario YAML, verify 2 roles and 7 timeline events with role tags
       status: passing
+      file: crates/ah-scenario-format/src/lib.rs
 
     - test_name: test_single_role_scenario_backwards_compat
       description: Load existing single-role scenario, verify it loads identically to before
       status: passing
+      file: crates/ah-scenario-format/src/lib.rs
 
 *** Key Source Files
     - crates/ah-scenario-format/src/model.rs (TimelineEvent, new event types)
@@ -1663,12 +1686,15 @@
     - test_name: test_unified_timeline_processing
       description: Processes full multi-role timeline; verifies inbound injection, presence switching, role event ordering, and channel outbound assertions
       status: passing
+      file: tests/unified-e2e/tests/timeline_processing.rs
     - test_name: test_scenario_roles_config_parsed
       description: Verifies multi-role server config with match headers parsed correctly
       status: passing
+      file: tests/unified-e2e/tests/timeline_processing.rs
     - test_name: test_scenario_timeline_event_count
       description: Verifies timeline event count, types, and role-tagged vs harness event split
       status: passing
+      file: tests/unified-e2e/tests/timeline_processing.rs
 
 *** Key Source Files
     - tests/unified-e2e/src/orchestrator.rs

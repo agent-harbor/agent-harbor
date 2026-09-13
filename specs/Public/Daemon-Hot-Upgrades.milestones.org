@@ -340,15 +340,19 @@
     - test_name: e2e_hot_upgrade_multi_session_runner_survival
       description: Runs concurrent runner-backed PTY sessions through daemon SIGTERM/rebind upgrade and proves surviving old runner PIDs remain alive.
       status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_new_sessions_use_new_runner_version
       description: Proves sessions created after activation execute from version N+1 while existing runners keep N.
       status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors
       description: Proves REST/SSE reconnect after drain uses exact persisted cursors with no duplicate events, and proves ACP JSON-RPC `initialize` plus `session/load` replay over the daemon-published `acp_sock` before and after SIGTERM/rebind.
       status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors`; also passed in the four-test M3 run below.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_follower_socket_survives_daemon_handoff
       description: Proves pre-upgrade and post-upgrade followers receive contiguous PTY output from runner-owned session sockets.
       status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff
       description: Runs the complete M3 filtered set after ACP JSON-RPC replay was added.
       status: passed 2026-05-23; 4 passed, 0 failed.
@@ -524,18 +528,23 @@
     - test_name: e2e_macos_app_upgrade_activates_side_by_side_payload
       description: Proves macOS app upgrades stage CLI and privileged helper payloads into versioned support directories before cleanup.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
     - test_name: e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets
       description: Proves Windows upgrades activate side-by-side and do not overwrite locked CLI, DLL, Whisper, or Piper files.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
     - test_name: e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers
       description: Verifies Electron bundles contain every source payload needed for activation on macOS, Linux, and Windows.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
     - test_name: e2e_docker_upgrade_strategy_requires_rolling_replacement
       description: Proves Docker deployments do not advertise in-place daemon hot upgrade without host-side runners.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
     - test_name: e2e_portable_and_appimage_side_by_side_upgrade
       description: Proves portable/AppImage upgrades require side-by-side paths or report that overwriting live paths voids the guarantee.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
 
 *** Implementation Details
     M5 adds `crates/ah-activation-store/tests/m5_platform_package_matrix.rs`
@@ -630,18 +639,22 @@
     - test_name: e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption
       description: Injects failure inside the pre-drain runner adoption validation gate and proves daemon N remains active, current stays on N, existing runners survive, a follower session survives, and daemon N accepts a new runner after the failed upgrade.
       status: passed locally 2026-05-24 via `just test-rust-single e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption`; 1 passed, 13495 skipped.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions
       description: Proves cleanup removes old activation roots only after no daemon, runner, mount, mapped shim, or voice session references them.
       status: passed locally 2026-05-24 via `just test-rust-single e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions`; 1 passed, 13495 skipped.
+      file: crates/ah-activation-store/tests/m6_cleanup_gate.rs
     - test_name: e2e_hot_upgrade_old_runner_compatibility_window
       description: Proves daemon N+1 adopts supported old runner protocol versions and rejects unsupported versions without killing them.
       status: passed locally 2026-05-24 via `just test-rust-single e2e_hot_upgrade_old_runner_compatibility_window`; 1 passed, 13495 skipped.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff
       description: Re-runs the affected existing M3 hot-upgrade harness scenarios after shared helper changes.
       status: passed locally 2026-05-24 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`; 4 passed, 13492 skipped.
     - test_name: snapshot_indicator_codex_transparent_request_capture
       description: Re-runs the previously full-suite-failing transparent request-capture snapshot test in isolation before the full-suite rerun.
       status: passed locally 2026-05-24 via `just test-rust-single snapshot_indicator_codex_transparent_request_capture`; 1 passed, 13495 skipped. The run updated transient request-capture JSON fixtures, which were restored before final gates.
+      file: crates/ah-tui/tests/snapshot_indicator_integration.rs
     - test_name: git diff --check
       description: Confirms the M6 diff has no whitespace errors.
       status: passed locally 2026-05-24; no whitespace errors.

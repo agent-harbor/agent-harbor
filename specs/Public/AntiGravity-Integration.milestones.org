@@ -441,6 +441,7 @@
     - test_name: launcher_agy_basic_scenario
       description: ah agy executes scenario via LlmMockServer and writes expected files
       status: done
+      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
 
 ** M14: Resume, Anti-Halting, and Fault-Injection Matrix
    :PROPERTIES:
@@ -460,6 +461,7 @@
     - test_name: agy_stuck_command_interactive_stdin
       description: Anti-halting detects and recovers from interactive stdin hang
       status: done
+      file: tests/agent-matrix/stuck-commands/tests/agy_stuck_commands.rs
 
 ** M15: Nix Packaging, Health, Catalog, and UI Surfaces
    :PROPERTIES:
@@ -480,6 +482,7 @@
     - test_name: test_available_agents_includes_agy
       description: available_agents() returns agy when feature enabled
       status: done
+      file: crates/ah-agents/src/lib.rs
 
 ** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
    :PROPERTIES:
@@ -500,6 +503,7 @@
     - test_name: transparent_request_capture_ahr_matrix_agy
       description: Transparent capture AHR matrix includes agy shape and captures LlmRequest
       status: done
+      file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
 
 ** M18: Full Credentials Management Parity
    :PROPERTIES:
@@ -537,6 +541,7 @@
     - test_name: test_rest_launch_agent_agy
       description: REST API accepts agy as agent software for task launch
       status: done
+      file: crates/ah-rest-server/src/executor.rs
 
 ** M20: Extended E2E Matrix and Live-Test Policy
    :PROPERTIES:

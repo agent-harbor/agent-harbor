@@ -210,7 +210,7 @@
       description: Linear's retry of a previously-processed webhook (same webhookId) is 200-OKed and dropped; no second LLM invocation; no second commentCreate
       status: passed
     - test_name: linear_e2e_real_workspace_canary
-      file: docs/operations/linear-cutover.md (manual test plan)
+      file: docs/operations/linear-cutover.md
       description: Operator-driven manual cutover test: install the AH Linear app into a real Linear workspace, create a test issue, @-mention the bot, observe the thought activity within 10 s, then the comment reply; verify chat_webhook_deliveries has the delivery row; revoke the install; verify chat_org_installs.revoked_at is set
       status: passed
 

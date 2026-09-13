@@ -226,7 +226,7 @@
       description: wiremock returns 429 on conversations.history; adapter serves a cached prior response (if any); chat_recent_history tool returns the buffered store entries when the cache is cold; agent invocation completes without error
       status: passed
     - test_name: slack_e2e_real_workspace_canary
-      file: docs/operations/slack-cutover.md (manual test plan)
+      file: docs/operations/slack-cutover.md
       description: Operator-driven manual cutover test: install the AH Slack app into a real Slack workspace, verify OAuth callback, send a DM to the bot from a test user, observe agent response in the channel, revoke the install, verify chat_org_installs.revoked_at is set
       status: passed
 

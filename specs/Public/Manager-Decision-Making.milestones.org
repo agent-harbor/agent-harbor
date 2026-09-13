@@ -42,10 +42,12 @@
     - test_name: test_manager_decision_framework_action_selection
       description: Given an implementer report or a parked question, the Manager prompt yields a valid action (continue / continue+async / answer / product-decision) consistent with the supplied context
       status: passing
+      file: crates/ah-manager-agent/tests/decision_framework.rs
 
     - test_name: test_manager_surfaces_awaiting_and_turn_end
       description: Both a parked feedback request and a turn-end report are surfaced to the Manager as decision points
       status: passing
+      file: crates/ah-manager-agent/tests/decision_framework.rs
 
 *** Outstanding Tasks
     - [ ] The authoritative requirements the Manager reads are produced by the [[file:Authoritative-Requirements.milestones.org][Authoritative Requirements & Provenance]] initiative (the spec-generation process emits =Authoritative-Requirements.md= + =:origin:= provenance) — this milestone implements only the *reading* mechanism (=decision::AuthoritativeRequirements=), tested against a fixture spec-root, and depends on that initiative for production population.
@@ -67,10 +69,12 @@
     - test_name: e2e_manager_decision_delivered_live_and_dormant
       description: A Manager decision is pushed to a live session and resumes a dormant one; the agent continues with the message
       status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_decision_delivery_e2e.rs
 
     - test_name: test_manager_answer_marks_feedback_answered
       description: When answering a blocking question, the originating feedback request reaches Answered and SessionResumed records deliverer = Manager
       status: passing
+      file: crates/ah-rest-server/tests/manager_decision_delivery.rs
 
 ** M2: Autonomy Bias & Time-Curve
    :PROPERTIES:
@@ -89,14 +93,17 @@
     - test_name: test_autonomy_curve_bias_computed_and_injected
       description: For a given curve and elapsed time, the system computes the expected bias value and injects it into the Manager prompt template
       status: passing
+      file: crates/ah-manager-agent/tests/autonomy_curve.rs
 
     - test_name: test_low_autonomy_avoids_dependent_expansion
       description: Under low autonomy the Manager keeps progress on independent work but does not expand areas dependent on awaited user input; under high autonomy it may decide aligned with authoritative requirements
       status: passing
+      file: crates/ah-manager-agent/tests/autonomy_curve.rs
 
     - test_name: test_heartbeat_revisits_outstanding_decisions
       description: Successive heartbeats re-evaluate the autonomy curve for an outstanding feedback request as elapsed time grows
       status: passing
+      file: crates/ah-manager-agent/tests/autonomy_curve.rs
 
 ** M3: Research-Backed Recommendations
    :PROPERTIES:
@@ -113,10 +120,12 @@
     - test_name: test_recommendation_timing_modes
       description: Recommendations are produced immediately / on UI gesture / after elapsed time per configuration
       status: passing
+      file: crates/ah-manager-agent/tests/research_recommendations.rs
 
     - test_name: test_act_follows_prior_recommendation_else_researches
       description: When acting, the Manager follows an existing recommendation; if none exists it performs the same web research before deciding
       status: passing
+      file: crates/ah-manager-agent/tests/research_recommendations.rs
 
 ** M4: Manager Continuation Counted as a Prevented Halt
    :PROPERTIES:
@@ -133,10 +142,12 @@
     - test_name: test_manager_continuation_counted_once
       description: The prevented-halts processor counts one prevented halt per Manager-driven continuation (answer or turn-end steer) from SessionResumed(deliverer=Manager), deduped by (session_id, resume_seq)
       status: passing
+      file: crates/ah-analytics/tests/prevented_halts.rs
 
     - test_name: test_turn_end_steer_counted_as_prevented_halt
       description: A turn-end "please continue"/steer that keeps an otherwise-awaiting-user session going is counted as a prevented halt; an automatic loop continuation is not
       status: passing
+      file: crates/ah-analytics/tests/prevented_halts.rs
 
 ** M5: Channel Prompt Wiring & Personal-Assistant Role (code + tests)
    :PROPERTIES:
@@ -159,7 +170,9 @@
     - test_name: e2e_channel_message_routed_to_parametric_prompt
       description: A workspace-pinned inbound message (group/thread/email) is handled via the parametric Channel-Message prompt with the correct injected variables, across the chat matrix
       status: passing
+      file: crates/ah-rest-server/tests/manager_channel_prompts.rs
 
     - test_name: e2e_personal_assistant_dm_disambiguates_workspace
       description: A private DM with no pinned workspace drives the Personal-Assistant role to disambiguate/select a workspace, then act in it
       status: passing
+      file: crates/ah-rest-server/tests/manager_channel_prompts.rs

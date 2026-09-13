@@ -58,7 +58,7 @@
 
 ** SC1: Author specs
    :PROPERTIES:
-   :STATUS: complete
+   :STATUS: completed
    :spec_anchor: this plan + Project-VM-Recipes.md
    :END:
 
@@ -74,14 +74,12 @@
 
 *** Verification
     - test_name: spec_files_exist_and_are_non_empty
-      file: tests/ (companion unit test pattern, mirrors LR4's
-        `manual_validation_procedure_is_non_empty`)
       description: |
         REGRESSION TEST. Asserts `specs/Public/Project-VM-Recipes.md`
         and `specs/Public/AH-Server-Consolidation.plan.org` are
         present in the working tree and exceed a minimum byte count
         (catches accidental truncation during merge / cherry-pick).
-      status: not-yet-implemented
+      status: pending
 
 *** Key source files
     - specs/Public/Project-VM-Recipes.md (NEW)
@@ -89,7 +87,7 @@
 
 ** SC2: Consolidate REST + fleet QUIC into `ah server start`
    :PROPERTIES:
-   :STATUS: pending
+   :STATUS: planned
    :spec_anchor: REST-Service/API.md §"Single-topology architecture" + Auto-Daemonization.md
    :END:
 
@@ -102,7 +100,9 @@
    (LR1) is unchanged and continues to be the per-host executor
    that enrolls with the local server.
 
-*** Deliverables — code moves
+*** Deliverables
+    *Code moves.*
+
 
     - [ ] Move the lifecycle skeleton from `crates/ah-cli/src/daemon.rs`
       into `crates/ah-cli/src/server/start.rs` (currently the
@@ -401,7 +401,7 @@
         allocated, (3) GET /api/v1/health returns 200, (4) the
         process exits cleanly on SIGTERM and the PID file is
         unlinked.
-      status: not-yet-implemented
+      status: pending
 
     - test_name: ah_daemon_serve_alias_warns_and_redispatches
       file: crates/ah-cli/tests/server_consolidation_smoke.rs (NEW)
@@ -416,7 +416,7 @@
         release boundary that spawns the new binary as `ah
         daemon serve --daemon-child` MUST still produce a
         running consolidated server, not a hard error.
-      status: not-yet-implemented
+      status: pending
 
     - test_name: pid_file_lives_at_server_pid
       file: crates/ah-cli/tests/server_consolidation_smoke.rs (NEW)
@@ -428,7 +428,7 @@
         schema_ verbatim. The legacy `daemon.pid` symlink is
         also written and points at the new file during the
         deprecation window.
-      status: not-yet-implemented
+      status: pending
 
     - test_name: server_lifecycle_smoke
       file: crates/ah-cli/tests/server_lifecycle_smoke.rs (NEW)
@@ -442,7 +442,7 @@
         into `crates/ah-cli/tests/server_*.rs` as their
         respective code-move PRs land; the smoke test gates
         that the binary itself works after every step.
-      status: not-yet-implemented
+      status: pending
 
     - test_name: macos_launchd_plists_install_and_uninstall
       file: crates/ah-cli/tests/server_launchd_install.rs (NEW)
@@ -456,7 +456,7 @@
         loaded launchd job. The `--system` variant has a
         parallel assertion against `/Library/LaunchDaemons/`
         when the test is run as root.
-      status: not-yet-implemented
+      status: pending
 
 *** Open scope cuts
 
@@ -484,7 +484,7 @@
 
 ** SC3: Verify LR4 end-to-end after consolidation
    :PROPERTIES:
-   :STATUS: pending
+   :STATUS: planned
    :spec_anchor: Legacy-Retirement-Integration.plan.org §LR4
    :END:
 
@@ -518,7 +518,7 @@
         Same harness as LR4 but with the new server name + PID-file
         path. Verifies the LR4 contract still holds end-to-end
         after the SC2 rename.
-      status: not-yet-implemented
+      status: pending
 
     - test_name: manual_validation_procedure_is_non_empty
       file: crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
@@ -600,13 +600,15 @@
 
 ** SC4: Implement `ah-vm-recipe` crate + `ah vm` recipe CLI surface
    :PROPERTIES:
-   :STATUS: pending
+   :STATUS: planned
    :spec_anchor: Project-VM-Recipes.md
    :END:
 
    Build the crate and the CLI subcommands the recipe spec describes.
 
-*** Deliverables — crate layout
+*** Deliverables
+    *Crate layout.*
+
 
     - [ ] `crates/ah-vm-recipe/` (NEW). Modules:
       - `src/lib.rs` — public API: `Recipe`, `RecipeDriver`,
@@ -773,14 +775,14 @@
       description: |
         See above — recorded-call assertion against the §6
         sequence.
-      status: not-yet-implemented
+      status: pending
 
     - test_name: recipe_only_if_skips_stages_and_cache_key
       file: crates/ah-vm-recipe/tests/only_if_gating.rs (NEW)
       description: |
         See §_Deliverables — tests_ above. Verifies the gating
         + cache-key-omission contract for `only_if`.
-      status: not-yet-implemented
+      status: pending
 
     - test_name: recipe_secrets_never_leak_into_image
       file: crates/ah-vm-recipe/tests/secret_hygiene.rs (NEW)
@@ -789,7 +791,7 @@
         end-to-end hygiene contract for `[[stage.secret]]` +
         `[[stage.host_file]]` (no leak into cache key, report,
         image metadata, or surviving tempfile).
-      status: not-yet-implemented
+      status: pending
 
     - test_name: ah_self_digest_subcommand_is_stable
       file: crates/ah-cli/tests/ah_self_digest.rs (NEW)
@@ -800,14 +802,14 @@
         binary. Required by the recipe driver's cache-key
         composition (Project-VM-Recipes.md §_Cache key
         composition_ field 4).
-      status: not-yet-implemented
+      status: pending
 
     - test_name: cli_ah_vm_build_happy_path
       file: crates/ah-cli/tests/cli_vm_recipe.rs (NEW)
       description: |
         See above — end-to-end CLI invocation against the mock
         backend.
-      status: not-yet-implemented
+      status: pending
 
 *** Key source files
     - crates/ah-vm-recipe/ (NEW crate)
@@ -826,8 +828,10 @@
 
 ** SC5: Author agent-harbor's `.ah/vm-recipe.toml` + dogfood
    :PROPERTIES:
-   :STATUS: live-build-green (scoped-down demo image; SC5 follow-up
-            will reintroduce nix-develop / FSKit / cargo-test stages)
+   :STATUS: partially_completed
+   :status_note: live build green, but on a scoped-down demo image; the SC5
+                 follow-up reintroduces the nix-develop / FSKit / cargo-test
+                 stages
    :spec_anchor: Project-VM-Recipes.md §_Complete example: agent-harbor_
    :END:
 
@@ -866,12 +870,12 @@
 
 *** Verification
     - test_name: agent_harbor_recipe_parses_and_keys
-      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs (NEW)
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
       description: |
         REGRESSION TEST. Reads `.ah/vm-recipe.toml` from the repo
         root, asserts it parses, asserts the cache key is stable
         across runs.
-      status: not-yet-implemented
+      status: pending
 
     - test_name: dogfood_image_boots_and_runs_nix_develop_check
       file: crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs
@@ -883,7 +887,7 @@
         validation procedure but exercises the recipe path
         end-to-end. Companion `manual_dogfood_procedure_is_non_empty`
         unit test pins the procedure text.
-      status: not-yet-implemented
+      status: pending
 
 *** Key source files
     - .ah/vm-recipe.toml (NEW)
@@ -894,7 +898,7 @@
 
 ** SC6: Public demo — `ah codex --sandbox vm --project-image ah-macos-agent-harbor`
    :PROPERTIES:
-   :STATUS: pending
+   :STATUS: planned
    :spec_anchor: Project-VM-Recipes.md §_Auto-build on session launch_ + LR4 + REST-Service/API.md §"Single-topology architecture"
    :END:
 
@@ -944,7 +948,7 @@
         `ah session show <id>` on the host returns a non-empty
         AHR record. Companion `manual_codex_demo_procedure_is_non_empty`
         pins the procedure text.
-      status: not-yet-implemented
+      status: pending
 
 *** Key source files
     - crates/ah-cli/src/agent/start.rs (`--project-image` wiring)
@@ -955,7 +959,7 @@
 
 ** SC10: Unify devcontainers under the pull-RPC topology
    :PROPERTIES:
-   :STATUS: in-progress
+   :STATUS: in_progress
    :spec_anchor: Project-VM-Recipes.md §"In-container bootstrap" + REST-Service/API.md §"Single-topology architecture"
    :END:
 
@@ -971,7 +975,9 @@
    devcontainer` share one CLI dispatch path that branches only at
    the orchestrator-construction step.
 
-*** Deliverables — spec
+*** Deliverables
+    *Spec.*
+
 
     - [X] Extend `[base]` in Project-VM-Recipes.md with `kind = "vm"
       | "devcontainer"` (default `"vm"`).
@@ -1047,7 +1053,7 @@
 
 *** Verification
     - test_name: devcontainer_recipe_parses_with_base_kind
-      file: crates/ah-vm-recipe/src/schema.rs (unit test)
+      file: crates/ah-vm-recipe/src/schema.rs
       description: |
         Round-trips a recipe with `[base] kind = "devcontainer",
         image = "debian:12-slim", family = "linux-debian-12"` and
@@ -1055,7 +1061,7 @@
         through TOML re-serialization.
       status: passing
     - test_name: bootstrap_from_carrier_reads_env_var
-      file: crates/ah-cli/src/server/bootstrap_from_carrier.rs (unit test)
+      file: crates/ah-cli/src/server/bootstrap_from_carrier.rs
       description: |
         With `AH_BOOTSTRAP_PAYLOAD_BASE64` set to a base64-encoded
         canonical payload, `locate_carrier` returns a
@@ -1064,14 +1070,14 @@
         paths.
       status: passing
     - test_name: devcontainer_launcher_routes_via_unified_endpoint
-      file: crates/ah-cli/src/agent/devcontainer_session_launcher.rs (unit test)
+      file: crates/ah-cli/src/agent/devcontainer_session_launcher.rs
       description: |
         REGRESSION TEST. With a `VmLaunchSpec` carrying
         `vm_orchestrator = "devcontainer"`, the launcher base64-
         encodes the BI1 payload and constructs a `docker run`
         invocation with `AH_BOOTSTRAP_PAYLOAD_BASE64=…` set. No
         host-side REST port-forward, no in-container `ah webui`.
-      status: in-process-only
+      status: passing (in-process coverage only)
 
 *** Key source files
     - specs/Public/Project-VM-Recipes.md (§[base] kind, §Interaction with backends, §In-container bootstrap)
@@ -1085,6 +1091,21 @@
     - scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh (NEW)
 
 ** SC13: Cloud VM adapters (AWS, GCP, Azure, OCI, Hetzner, DO, OVH, OpenStack)
+   :PROPERTIES:
+   :STATUS: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =crates/ah-cloud-vm= with per-cloud adapter modules for AWS EC2, GCP Compute, Azure ARM, OCI, Hetzner, DigitalOcean, OVH and OpenStack, all implementing the existing =VmOrchestrator= trait
+    - [X] Server-side =gcp_iid_verifier= / =azure_iid_verifier= alongside =aws_iid_verifier=, with dispatcher routing for =iid_gcp= and =iid_azure=
+    - [X] =ah-cli= recognises the eight cloud orchestrator ids; =CLI.md= §11 and =Cloud-VM-Base-Images.md= §4.1 updated
+
+*** Verification
+    - test_name: just test-rust-package ah-cloud-vm
+      description: The in-process =mock_http::MockServer= harness covers each adapter's REST wire shape; live-cloud round-trips stay behind =--features live-<cloud>=
+      status: pending
+
 
    *Status*: shipped — see commits =feat(ah-cloud-vm): SC13 …= in the
    branch history.
@@ -1143,6 +1164,21 @@
    SC15's NixOS-in-Incus harness.
 
 ** SC14: Kubernetes + Nomad VM orchestrators
+   :PROPERTIES:
+   :STATUS: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =crates/ah-cloud-vm/src/kubernetes.rs= — =KubernetesOrchestrator= (=kube-pod=) carrying the =BootstrapPayload= through a =Secret= plus an init container
+    - [X] Nomad and KubeVirt orchestrator backends over the same SC13 carrier infrastructure
+    - [X] =ah-cli= wiring for the three cluster-native orchestrator ids
+
+*** Verification
+    - test_name: just test-rust-package ah-cloud-vm
+      description: The cluster-native orchestrator backends pass the same mock-server wire-shape harness as the SC13 adapters
+      status: pending
+
 
    *Status*: shipped — see commits =feat(ah-cloud-vm,ah-cli):
    SC14 — Kubernetes + Nomad VM orchestrators= and
@@ -1201,6 +1237,21 @@
    is a follow-up CV milestone).
 
 ** SC15: NixOS-in-Incus end-to-end harness
+   :PROPERTIES:
+   :STATUS: partially_completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =specs/Public/SC15-NixOS-Incus-E2E.md= harness design, plus the =tests/sc15-incus= scaffolding and CI wiring
+    - [X] Substrate readiness checks for the SC13/SC14 adapters
+    - [ ] Per-scenario =ah=-bin execution lane — DEFERRED to SC24/SC26
+
+*** Verification
+    - test_name: just test-in-vm
+      description: Brings up the NixOS/Incus cluster and drives =ah codex --sandbox-type {vm,devcontainer}= against each substrate; the per-scenario execution lane is still deferred
+      status: pending
+
 
    *Status*: shipped (harness scaffolding + substrate readiness);
    per-scenario =ah=-bin execution lane DEFERRED — see SC24/SC26
@@ -1327,6 +1378,21 @@
    artifact-build commands that gate it on a Linux build host.
 
 ** SC17: In-VM MITM LLM proxy + command-trace shim (skeleton)
+   :PROPERTIES:
+   :STATUS: partially_completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] MITM dev CA + command-trace shim baked into the Linux and macOS base images
+    - [X] =PassthroughRecorder= spawns the MITM proxy and injects =LD_PRELOAD= / =DYLD_INSERT_LIBRARIES=
+    - [X] =InVmLocalServices= wires the proxy + shim into =PassthroughRecorder=; =PassthroughRecorderConfig= gained =mitm_proxy_listen=
+
+*** Verification
+    - test_name: just test-rust-package ah-recorder
+      description: The =PassthroughRecorder= MITM/shim wiring is exercised by the recorder crate's suite; this milestone ships a skeleton, not the full in-VM recording path
+      status: pending
+
 
    *Status*: shipped (skeleton) — see commits
    =feat(packaging/devcontainers,scripts/dev-vm): SC17 — bake MITM
@@ -1397,6 +1463,20 @@
    go missing.
 
 ** SC28: Two-flavour devcontainer Layer-2 split
+   :PROPERTIES:
+   :STATUS: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] Family A — =agent-harbor-nixos-devcontainer-base= built by the flake (=packages.<system>.ah-devcontainer-nixos-base=), =/bin/ah= resolving against the image's own Nix store
+    - [X] Family B — =agent-harbor-ubuntu-devcontainer-base= built by a Dockerfile running =install/install.sh --native= with a static-musl =ah=
+
+*** Verification
+    - test_name: nix build .#ah-devcontainer-nixos-base
+      description: The Family-A devcontainer base image builds from the flake; Family B builds from =packaging/devcontainers/ubuntu-base/=
+      status: pending
+
 
    *Status*: shipped (2026-06-16). Mirrors the SC27 VM-image
    two-flavour pattern into the devcontainer substrate so the
@@ -1459,6 +1539,21 @@
    [[file:Accumulated-Followups.md][Accumulated-Followups.md]].
 
 ** SC31: In-VM AgentFS + shim-driven snapshot triggers
+   :PROPERTIES:
+   :STATUS: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =services.agentfs-daemon= NixOS module plus =boot.supportedFilesystems=["fuse"]= baked into the NixOS VM base image
+    - [X] =agent-harbor-fs= + =fuse3= installed in the Ubuntu VM base image
+    - [X] The in-VM agent runs under the same AgentFS-branch + worldview-swap + snapshot semantics as a local =--fs-snapshots=agentfs*= launch
+
+*** Verification
+    - test_name: just test-in-vm
+      description: An in-VM agent session produces AgentFS branch + snapshot state equivalent to a local =--fs-snapshots=agentfs= run
+      status: pending
+
 
    *Status*: shipped (2026-06-16). Closes the SC30 "in-VM AgentFS
    gap" called out in =docs/Component-Architecture.md= §9. The
@@ -1540,6 +1635,21 @@
    [[file:Linux-Build-Host-Required-Work.md][Linux-Build-Host-Required-Work.md]].
 
 ** SC32: Unified RunningAgent trait
+   :PROPERTIES:
+   :STATUS: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =crates/ah-running-agent= — the =RunningAgent= trait, =AgentInput=, capabilities, and =MockRunningAgent=
+    - [X] =AcpRunningAgent=, =PtyRunningAgent=, and =RemoteRunningAgent= impls plus the matching REST endpoints
+    - [ ] Call-site migrations (TUI submit, =AcpBridge= internal swap, =ah <agent> --sandbox=) — deferred to follow-up commits
+
+*** Verification
+    - test_name: just test-rust-package ah-running-agent
+      description: The trait surface and the four impls are covered by the crate's own suite; the call-site migrations are not yet done
+      status: pending
+
 
    *Status*: in flight (2026-06-16). The trait, the four impls
    (Mock, Acp, Pty, Remote), and the matching REST endpoints have

@@ -236,11 +236,11 @@
       description: RealTelegramApiClient send_message / get_updates round-trip through wiremock — proves wire format compatibility
       status: passed
     - test_name: test_push_endpoint_routes_to_mock_client
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: POST /api/v1/__test/telegram/push surfaces the update in the active MockTelegramApiClient's get_updates stream
       status: passed
     - test_name: test_push_endpoint_404_when_mocks_disabled
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: With the test-mocks feature off, /api/v1/__test/telegram/push returns 404 (defense in depth)
       status: passed
     - test_name: platform_token_source_envvar_round_trip
@@ -262,35 +262,35 @@
       description: Signer issues a token, verifier accepts it, rejects an expired one, rejects a wrong-tenant claim
       status: passed
     - test_name: start_command_creates_binding
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: /start <valid-token> (delivered via MockTelegramApiClient.push_update) persists a telegram_user_bindings row and replies with success
       status: passed
     - test_name: start_command_rejects_expired_token
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: /start <expired-token> replies with a "this link expired" hint and creates no binding
       status: passed
     - test_name: start_command_rejects_replayed_token
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: A start-token consumed once cannot be used again (anti-replay via jti seen-set)
       status: passed
     - test_name: dispatcher_routes_by_binding_lookup
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: Inbound from a bound telegram_user_id (via MockTelegramApiClient) is dispatched to that user's tenant agent; outbound reply threads off the inbound message_id
       status: passed
     - test_name: dispatcher_replies_with_link_hint_for_unbound_user
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: Inbound from a stranger gets the "go bind your account" reply and is not dispatched to any tenant
       status: passed
     - test_name: bindings_rest_round_trip
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: GET /api/v1/telegram/bindings lists the authed user's bindings; DELETE revokes one; revoked bindings stop routing immediately
       status: passed
     - test_name: shared_bot_end_to_end_onboarding_mock
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: Boots Server::with_state pointed at MockTelegramApiClient; POST /api/v1/telegram/start-tokens → POST /__test/telegram/push with /start payload → POST a normal message → assert reply reaches the correct tenant agent
       status: passed
     - test_name: shared_bot_end_to_end_onboarding_wiremock
-      file: crates/ah-rest-server/tests/telegram_m2.rs
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: Same scenario as above but using RealTelegramApiClient against wiremock — one canonical "real wire format" cell
       status: passed
 

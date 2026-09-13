@@ -295,6 +295,7 @@
       description: =ah plan "goal"= (no =--iteration= flag)
         parses to =IterationMode::Auto=
       status: passed
+      file: crates/ah-cli/src/plan.rs
 
 ** IP-M2: Editor flow for the no-argument invocation
    :PROPERTIES:
@@ -336,15 +337,18 @@
         =EditorError::EmptyTaskPrompt=; the command exits with
         code 1
       status: passed
+      file: crates/ah-cli/src/plan.rs
     - test_name: test_plan_editor_flow_strips_hint
       description: The processed editor output has the planning
         hint removed via =process_template=
       status: passed
+      file: crates/ah-cli/src/plan.rs
     - test_name: e2e_plan_editor_flow_produces_correct_goal
       description: A fixture editor that writes a known goal and
         exits produces a planning session with that goal as
         =GOAL=
       status: passed
+      file: crates/ah-cli/src/plan.rs
 
 ** IP-M3: Output-path inference
    :PROPERTIES:
@@ -380,19 +384,23 @@
         =Introduce= produce paths without the verb in the
         kebab-cased name
       status: passed
+      file: crates/ah-cli/src/plan.rs
     - test_name: test_infer_output_path_truncates_at_60_chars
       description: A goal with many words produces a path whose
         kebab-cased portion is at most 60 characters
       status: passed
+      file: crates/ah-cli/src/plan.rs
     - test_name: test_infer_output_path_collision_appends_suffix
       description: When the inferred path exists and =--output=
         + =--force= are absent, the path gains a =-2= suffix
       status: passed
+      file: crates/ah-cli/src/plan.rs
     - test_name: test_force_flag_moves_existing_to_bak
       description: =--force= against an existing path renames
         the existing file to =<path>.bak= and writes the new
         file at the original path
       status: passed
+      file: crates/ah-cli/src/plan.rs
 
 ** IP-M4: =/plan= workflow command resolution
    :PROPERTIES:
@@ -434,15 +442,18 @@
         followed by a goal paragraph and then another workflow
         command captures only the paragraph as the goal
       status: passed
+      file: crates/ah-workflows/src/plan_resolver.rs
     - test_name: test_workflow_resolver_parses_options
       description: =/plan iteration=3 output=specs/Public/X.milestones.org=
         produces an options map with both keys
       status: passed
+      file: crates/ah-workflows/src/plan_resolver.rs
     - test_name: test_workflow_resolver_substitutes_placeholders
       description: The resolved prompt contains the captured
         goal in place of ={{GOAL}}= and the options-derived
         values in their respective placeholders
       status: passed
+      file: crates/ah-workflows/src/plan_resolver.rs
     - test_name: test_workflow_resolver_sets_executor_mode
       description: The resulting REST request body has
         =taskExecutor.mode = "iterative-planning"=
@@ -869,10 +880,12 @@
         and =auto= iteration mode creates a task whose
         request body matches what the CLI would produce
       status: passed
+      file: crates/ah-tui/tests/ip_m11_plan_action_tests.rs
     - test_name: e2e_tui_phase_events_render_as_status
       description: As the orchestrator emits phase events,
         the TUI task-list row updates its status text
       status: passed
+      file: crates/ah-tui/tests/ip_m11_plan_action_tests.rs
 
 ** IP-M12: WebUI "Plan" affordance
    :PROPERTIES:
@@ -944,16 +957,18 @@
       as soon as the loop driver finalises it)
 
 *** Verification
-    - test_name: e2e_webui_plan_form_creates_task
+    - test_name: e2e_webui_plan_form_creates_task: POSTs a /plan iterations directive matching CLI/TUI shape
       description: Submitting the Plan form with a goal and
         iteration mode creates a task whose request body
         matches the CLI/TUI shape
       status: passed
-    - test_name: e2e_webui_phase_events_render_live
+      file: webui/app/src/routes/(app)/__tests__/plan.test.tsx
+    - test_name: e2e_webui_phase_events_render_live: marks phases active/done/pending from the event stream
       description: Phase-transition events emitted by the
         Loop Driver are rendered on the task detail page
         within 2 s of emission
       status: passed
+      file: webui/app/src/components/task-details/__tests__/PlanPhaseTimeline.test.tsx
 
 ** IP-M13: End-to-end validation against a realistic goal
    :PROPERTIES:
@@ -1081,6 +1096,7 @@
         exits with code 0 without contacting any provider
       status: passed
       notes: New Rust integration test at
+      file: crates/ah-cli/tests/ip_m13_plan_dry_run.rs
         =crates/ah-cli/tests/ip_m13_plan_dry_run.rs=. Wires the
         =--dry-run= short-circuit added in this milestone to
         the IP-M3 path-inference rule. Two companion tests in

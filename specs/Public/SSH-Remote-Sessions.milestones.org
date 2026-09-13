@@ -497,7 +497,7 @@
 
 ** M12: Proxy-driven real-agent matrix over SSH
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :END:
 
    Un-gate the real external agents in the remote agent matrix (M8 Test A) by
@@ -748,7 +748,7 @@
 
 ** M13: Cross-OS VM test matrix (Test B)
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :END:
 
    The cross-OS guest-VM matrix (Test B) built on the existing VM infrastructure:
@@ -1161,7 +1161,7 @@
       precise reason.
 
 *** Verification
-    - test_name: remote_agent_matrix_goose_real_agent_over_ssh
+    - test_name: just test-rust-single remote_agent_matrix_goose_real_agent_over_ssh
       description: Real goose over ACP lands its edit+command marker with the daemon nonce on the real remote FS under load, no local leak (argv-less terminal/create wrapped in sh -c; daemon init hardened)
       status: passing
       file: crates/ah-cli/tests/remote_agent_matrix.rs
@@ -1176,7 +1176,7 @@
 
 ** M19: Migrate the SSH real-agent matrix to the production connect-redirect + CA-injection provider path
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :END:
 
    The SSH real-agent matrix (~crates/ah-cli/tests/remote_agent_matrix.rs~)
@@ -1272,7 +1272,7 @@
       non-routing reasons).
 
 *** Verification
-    - test_name: remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs
+    - test_name: just test-rust-single remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs
       description: Real codex over ACP dials its REAL provider host, is connect-redirected to the loopback MITM (CA-injected), receives the scripted scenario, and lands its marker + daemon nonce on the real remote FS with no local leak — NO base-URL override
       status: passing
       file: crates/ah-cli/tests/remote_agent_matrix.rs
@@ -1325,7 +1325,7 @@
     - [ ] Migrate qwen-native/codex-native onto the same allowlist for uniformity.
 
 *** Verification
-    - test_name: remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs
+    - test_name: just test-rust-single remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs
       description: gemini-native GREEN via the shared proxy-sourced allowlist — launch-internal execs (Node runtime relaunch) run LOCAL, only the declared tool command routes to the remote command-exec daemon; marker + nonce on the real remote FS, hermeticity proven, route-everything retired
       status: planned
       file: crates/ah-cli/tests/remote_agent_matrix.rs

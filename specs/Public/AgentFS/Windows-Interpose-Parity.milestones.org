@@ -3,7 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: Two residual known limitations remain after the M3.10 + M3.10b landing.  (1) HANDLE inheritance via =CreateProcessW(bInheritHandles=TRUE)= — the reactive =Request::ResolveUnknownHandle= path introduced in M3.10 already catches the inherited HANDLE at the first daemon-aware close, so the symptom (orphaned overlay state on cross-process delete-on-close) is closed in practice.  A small surgical daemon-side enhancement — a parent-PID fallback in =AgentFsDaemon::resolve_cross_process_handle= using =NtQueryInformationProcess(ProcessBasicInformation)= — would close it more eagerly (at first close in the inheriting process, even before any disposition flag changes), but is intentionally not yet wired because no real workload has surfaced the inheritance vector.  (2) =CreateProcessAsUserW/A= pass-through limitation: the M3.10b child-propagation hooks re-route =CreateProcessW/A= through =DetourCreateProcessWithDllsW/A=, but Detours exposes no equivalent helper that accepts the token =HANDLE= argument of =CreateProcessAsUserW/A=, so those two hooks deliberately fall through to the real API without injecting the shim.  Workloads that spawn worker processes via the AsUser variants (uncommon outside services / scheduled tasks) therefore run unshimmed in the spawned child.  Fix path is documented inline in =process_hooks.rs= — reimplement manually via =CreateProcessAsUserW= (CREATE_SUSPENDED) + =DetourUpdateProcessWithDll= + =ResumeThread=.
-  :last_updated: 2026-05-27 (Fix-4)
+  :last_updated: 2026-05-27
+  :revision: Fix-4
   :current_milestone: M3.10 completed 2026-05-27 — cross-process =DuplicateHandle= now produces deterministic NT delete-on-close semantics across processes.  The shim's DuplicateHandle hook announces cross-process duplications to the daemon; the target process's shim resolves unknown HANDLEs via the daemon at close-site / set-disposition time and proceeds with the standard refcount + pending-delete dispatch.  6 new daemon unit tests + 6 new proto wire-stability tests + 1 new integration test extend the existing M3.6 / M3.7 / M3.8 / M3.9 verification suite.  Alongside M3.10 the foundational child-process shim propagation infrastructure landed (M3.10b, 2026-05-27): the shim now hooks =CreateProcessW/A= and re-routes them through =DetourCreateProcessWithDllsW/A= so injection cascades automatically from sandboxed parent → child → grandchild — which is what finally makes the existing M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim when they spawn probe binaries from inside the sandbox (previously those tests passed by skipping when WinFsp was absent, or ran with the shim only in the immediate child).  A new smoke test (=agentfs_shim_propagates_injection_to_grandchildren=) asserts =>= 2 ctor =init pid== log lines, proving the shim loads into BOTH =cmd.exe= AND its =sandbox_test_helper.exe= grandchild on the local dev box.  Residual known limitations are the parent-PID fallback for =CreateProcessW(bInheritHandles=TRUE)= and the =CreateProcessAsUserW/A= pass-through — see =:next_steps:= above.
   :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 added daemon-side `DuplicateHandle` marshaling. M3 landed the Win32-side shim hook surface (open/create/rename/delete/mkdir/rmdir/link/symlink/directory-enumeration/path-metadata) AND the CLI plumbing that spawns the per-session `agentfs-daemon`, sets `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` in the child env, and tears the daemon down via RAII on sandbox exit. M3.5 (2026-05-26) added the path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) so MSYS2/Cygwin bash's `touch` and shell-redirect file creates — which route through `msys-2.0.dll` → ntdll, bypassing kernel32's `CreateFileW` — are now mediated by the daemon. M4 (2026-05-26) landed the optional safety-net device-map subst as defense in depth. M5 (2026-05-26) landed the hook-coverage parity audit, the `AGENTFS_INTERPOSE_LOG=1` structured-logging channel, and the hard skip-list. M3.6 (2026-05-26) landed the HANDLE-tracking map (`windows/handle_map.rs`) and the ten handle-based hooks (`NtSetInformationFile`, `NtQueryInformationFile`, `NtQueryDirectoryFile{,Ex}`, `SetFileInformationByHandle`, `GetFileInformationByHandle{,Ex}`, `GetFileTime`, `SetFileTime`, `GetFinalPathNameByHandleW`) plus the two close-site hooks (`CloseHandle`, `NtClose`) that drain the map. `GetFinalPathNameByHandleW` rewrites the answer to the original interpose-side path so callers can't bypass the shim by re-opening the daemon's backing-store path. The handle-based surface now has parity with macOS/Linux. 2026-05-27 the end-to-end WinFsp-equipped CI runner landed — the `test-rust-windows` job in `.github/workflows/ci.yml` now mounts `agentfs-winfsp-host` on `Z:` and exports `AGENTFS_CONTROL_PATH` before `just test-rust-shard`, so the four `windows_sandbox_agentfs_interpose_*`, the two M3.6, and the two M5 integration tests now exercise end-to-end on every CI run instead of printing `[skip] AgentFS WinFsp mount not available`. M3.7 (2026-05-27) closed the `NtQueryDirectoryFile{,Ex}` whiteout-bypass gap by threading a daemon-side directory-stream `fd_id` through `Response::FdOpenWindows` and routing the query via `Request::DirRead`. M3.8 (2026-05-27) closed the `GetFinalPathNameByHandleW` flag-variants limitation — all eight (volume × name) combinations now return workspace-side paths in the requested form, with per-drive volume identifiers resolved lazily and cached. M3.10 (2026-05-27) closed the cross-process =DuplicateHandle= tracking limitation with proactive-announce / reactive-resolve daemon mediation. M3.10b (2026-05-27) landed the foundational child-process shim propagation infrastructure — the shim's =CreateProcessW/A= hooks now re-route through =DetourCreateProcessWithDllsW/A=, so injection cascades automatically to grandchild probe binaries spawned by sandboxed shells; this is what makes the M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim end-to-end on the local dev box. M6 (test-suite hardening) is complete.
   :END:
@@ -122,7 +123,7 @@
     - [x] Add =CARGO_BUILD_AGENTFS_INTERPOSE_SHIM= to =CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS= so the shim DLL is built ahead-of-time by =just build-rust-test-binaries=
 
 *** Verification
-    - test_name: windows_sandbox_agentfs_interpose_does_not_leak_writes
+    - test_name: just test-rust-single windows_sandbox_agentfs_interpose_does_not_leak_writes
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: Same test as M0 verification — listed here too because this milestone is where the test first exists.
       status: failing
@@ -273,20 +274,20 @@
     - [x] Per =AgentFS.md=:122-144 "Interpose Mode: Critical Requirements", **no hook may fall back to the unhooked syscall**. Every hook that hits the daemon now returns the appropriate Win32 error (`INVALID_HANDLE_VALUE` / `FALSE`) via `SetLastError` on daemon error, daemon-unreachable, or unexpected response shape. The `ERROR_GEN_FAILURE` code (defined in =error_map.rs=) is the new "daemon-unreachable" mapping.
 
 *** Verification
-    - test_name: windows_sandbox_agentfs_interpose_does_not_leak_writes
+    - test_name: just test-rust-single windows_sandbox_agentfs_interpose_does_not_leak_writes
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: With M3 + M3.5 landed, MSYS2 bash's `touch '<marker>'` now routes through the new `NtCreateFile` hook (added in M3.5 — `crates/agentfs-interpose-shim/src/windows/nt_hooks.rs`) → daemon → AgentFS backing store. The marker file should land in the overlay, not on the host workspace. Status moved to `expected_passing`: end-to-end verification requires a WinFsp host to actually mount the AgentFS volume; the 2026-05-26 harness this work was done on does not have WinFsp installed, so the test still prints `[skip] AgentFS WinFsp mount not available`. The behavioural prediction (no leak) is justified by manual trace through `NtCreateFile` → `object_attributes_path` → `workspace_absolute` → `nt_fd_open_via_daemon` → daemon's `Response::FdOpenWindows` and the 14 new path-handling unit tests in `nt_hooks::tests`. On a host with WinFsp available this test is expected to PASS.
-      status: expected_passing
+      status: pending (expected passing on a host with WinFsp)
 
     - test_name: windows_sandbox_agentfs_interpose_createfile_does_not_modify_host
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: With M3 + M3.5 landed, `printf 'SANDBOX-OVERWRITE' > <preexisting>` from MSYS2 bash routes through the new NT-API hooks (bash uses `NtCreateFile(disposition=FILE_OVERWRITE_IF)` for shell redirects via msys-2.0.dll). The `nt_to_posix_flags` table (unit-tested) maps `FILE_OVERWRITE_IF` to `O_CREAT | O_TRUNC`, so the daemon's `FdOpen` handler opens an upper-layer file and the host bytes stay unchanged. Same WinFsp-host caveat as the leak-test.
-      status: expected_passing
+      status: pending (expected passing on a host with WinFsp)
 
     - test_name: windows_sandbox_agentfs_interpose_ntcreatefile_does_not_modify_host
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: The canonical NT-API surface sentinel. With M3.5's `NtCreateFile` hook landed, `echo X > <preexisting>` is now mediated. Same WinFsp-host caveat. Expected to PASS once exercised on a host with WinFsp installed.
-      status: expected_passing
+      status: pending (expected passing on a host with WinFsp)
 
     - test_name: windows_sandbox_agentfs_interpose_can_read_workspace_file
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
@@ -449,20 +450,20 @@
       description: Unknown / unmapped errno values fall through to `STATUS_UNSUCCESSFUL` — never to `STATUS_SUCCESS` (which would silently bypass the daemon's refusal).
       status: passing
 
-    - test_name: windows_sandbox_agentfs_interpose_does_not_leak_writes
+    - test_name: just test-rust-single windows_sandbox_agentfs_interpose_does_not_leak_writes
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: With M3.5 landed, MSYS2 bash's `touch '<marker>'` is now mediated by the new `NtCreateFile` hook. Expected to PASS on a host with WinFsp installed. Not exercised end-to-end in the M3.5 harness (no WinFsp); the test still prints `[skip]` there.
-      status: expected_passing
+      status: pending (expected passing on a host with WinFsp)
 
-    - test_name: windows_sandbox_agentfs_interpose_createfile_does_not_modify_host
+    - test_name: just test-rust-single windows_sandbox_agentfs_interpose_createfile_does_not_modify_host
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: With M3.5 landed, `printf 'X' > <pre>` is mediated by `NtCreateFile(disposition=FILE_OVERWRITE_IF)` → daemon → upper layer. Expected_passing on a WinFsp host.
-      status: expected_passing
+      status: pending (expected passing on a host with WinFsp)
 
-    - test_name: windows_sandbox_agentfs_interpose_ntcreatefile_does_not_modify_host
+    - test_name: just test-rust-single windows_sandbox_agentfs_interpose_ntcreatefile_does_not_modify_host
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: The canonical NT-API surface sentinel. With M3.5's `NtCreateFile` hook this is the test that proves the NT-API surface is plumbed end-to-end.
-      status: expected_passing
+      status: pending (expected passing on a host with WinFsp)
 
 *** Implementation Details
     Each NT-API hook follows a uniform shape, mirroring the M3 Win32
@@ -1076,7 +1077,7 @@
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: New.  Launches =get_final_path_probe= in =all= mode inside the sandbox, captures all eight =RESOLVED_<form>=…= lines, asserts each form has the expected prefix shape AND ends with the workspace-side target name AND contains no backing-store marker.  Skips with =[skip] AgentFS WinFsp mount not available= when the harness lacks WinFsp.
       status: passing (skips locally without WinFsp; exercises end-to-end on the =test-rust-windows= CI runner which mounts the host on =Z:= before =just test-rust-shard=)
-    - test_name: e2e_windows_sandbox_interpose_get_final_path_returns_original
+    - test_name: just test-rust-single e2e_windows_sandbox_interpose_get_final_path_returns_original
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: Unchanged from M3.6 (regression guard for the original DOS-normalized rewrite).  Still passes after the refactor — the M3.6 contract is the =VolumeForm::Dos= + =NameForm::Normalized= branch in =format_final_path=.
       status: passing
@@ -1925,22 +1926,22 @@
     - [x] (Gap 1 meta-test) Added =e2e_cli_level_coverage_exists_for_each_inject_helper_test= in =sandbox_workspace_agentfs_windows.rs=. The test scans =crates/ah-sandbox-windows-e2e-tests/tests/*.rs= for =#[test]= functions that use =inject::launch_with_dll= (directly or via a private file-local helper), and asserts each one has either a CLI-level counterpart in =FS_ISOLATION_INJECT_TESTS= (with the named counterpart fn existing in this file) or is explicitly listed in =NON_FS_ISOLATION_INJECT_TESTS=. Verified passing in the harness.
 
 *** Verification
-    - test_name: windows_sandbox_agentfs_interpose_does_not_leak_writes
+    - test_name: just test-rust-single windows_sandbox_agentfs_interpose_does_not_leak_writes
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: Existing test from M1. Expected status by end of M3 is =passing=; this milestone does not change its expected status. Today the test PASSES by gracefully skipping when no AgentFS daemon mount is available (the test prints "[skip]" and returns), which is also the harness behavior on the Windows CI runner that lacks WinFsp. Real-isolation pass requires M3's shim hooks landing.
       status: failing
 
-    - test_name: windows_sandbox_agentfs_interpose_createfile_does_not_modify_host
+    - test_name: just test-rust-single windows_sandbox_agentfs_interpose_createfile_does_not_modify_host
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: CLI-level counterpart to =smoke_windows_createfile_rewrite=. Pre-seeds a host file, runs `printf 'X' > <file>` inside the sandbox, asserts the host file's bytes are unchanged after the sandbox exits. Skips gracefully when AgentFS isn't available. Will pass once M3 lands the CreateFileW hook.
       status: failing
 
-    - test_name: windows_sandbox_agentfs_interpose_ntcreatefile_does_not_modify_host
+    - test_name: just test-rust-single windows_sandbox_agentfs_interpose_ntcreatefile_does_not_modify_host
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: CLI-level counterpart to =smoke_windows_ntcreatefile_rewrite=. Same shape as the createfile variant but uses a shell redirect (`echo X > <file>`) that on MSYS2 can lower through the NT path form (=\??\=). Catches the asymmetry case where =CreateFileW= is hooked but =NtCreateFile= is not.
       status: failing
 
-    - test_name: windows_sandbox_agentfs_interpose_can_read_workspace_file
+    - test_name: just test-rust-single windows_sandbox_agentfs_interpose_can_read_workspace_file
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: Positive-coverage counterpart to =e2e_windows_overlay_read_confirms_hooks=. Confirms the shim's read pipeline works — catches the "shim returns ACCESS_DENIED for every open" failure mode that the leak-test alone wouldn't notice. Will pass once M3 lands the relevant read-path hooks.
       status: failing

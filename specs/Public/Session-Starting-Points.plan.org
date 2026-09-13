@@ -2843,6 +2843,7 @@
        mocks: SnapshotVerifier stub returning "not found" for specific snapshot IDs — this full-sweep test does not directly exercise FsSnapshotProvider
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_full_sweep_tombstones_missing_snapshots` passed (1 test)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_gc_run_with_db_tombstones_deleted_git_snapshot
        description: Production run_with_db wiring tombstones a persisted Git starting point after its exact retained shadow repository is deleted
@@ -2850,6 +2851,7 @@
        mocks: none
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_run_with_db_tombstones_deleted_git_snapshot` passed (1 test)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_gc_does_not_filesystem_verify_valid_image_artifact
        description: A valid image-artifact row bypasses filesystem verification and remains active
@@ -2857,6 +2859,7 @@
        mocks: SnapshotVerifier call counter that would report Missing if invoked
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_does_not_filesystem_verify_valid_image_artifact` passed (1 test)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_gc_snapshot_presence_error_leaves_record_active
        description: Provider operational failure propagates record/provider context and leaves metadata active
@@ -2864,6 +2867,7 @@
        mocks: SnapshotVerifier returning an operational error
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_snapshot_presence_error_leaves_record_active` passed (1 test)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_gc_rejects_inconsistent_image_backing_without_mutation
        description: Inconsistent artifact metadata cannot bypass typed backing classification; GC reports the row and leaves it active
@@ -2871,6 +2875,7 @@
        mocks: none
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_gc_rejects_filesystem_storage_with_image_artifact_without_mutation
        description: Filesystem storage paired with a canonical image artifact fails typed backing classification and retains its active ownership row
@@ -2878,6 +2883,7 @@
        mocks: none
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_gc_image_reconcile_fails_closed_before_backend_for_malformed_active_row
        description: Phase-0 image reconciliation validates every active backing before invoking the provider backend, so malformed ownership cannot trigger provider mutation
@@ -2885,6 +2891,7 @@
        mocks: Recording image backend used to assert reconcile was never called
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_gc_rejects_malformed_filesystem_backing_without_mutation
        description: Empty storage, invalid JSON, and incomplete filesystem metadata each fail closed in an isolated run and retain the active ownership row
@@ -2892,6 +2899,7 @@
        mocks: none
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_gc_does_not_tombstone_snapshot_recreated_after_missing_probe
        description: A snapshot recreated after the initial Missing probe is rechecked after claim and is not tombstoned
@@ -2899,6 +2907,7 @@
        mocks: SnapshotVerifier changes Missing to Present between probes
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_gc_restores_claim_when_missing_snapshot_confirmation_errors
        description: A Missing first probe followed by an operational confirmation error returns the error and restores the exact GC claim to active with no tombstone timestamp
@@ -2906,6 +2915,7 @@
        mocks: SnapshotVerifier changes Missing to Err between probes
        status: passed
        evidence: `just test-rust-package-focused ah-cli test_gc_` passed (19 tests, 0 skipped/failures/errors)
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: snapshot_presence_socket_exchange_times_out_when_daemon_is_unresponsive
        description: AgentFS presence uses bounded client reads and writes, so a live but unresponsive persisted Unix socket returns an operational error promptly rather than hanging or reporting Missing
@@ -2913,6 +2923,7 @@
        mocks: Unresponsive local UnixListener; no process environment mutation
        status: passed
        evidence: `just test-rust-package-focused ah-fs-snapshots snapshot_presence_socket_exchange_times_out_when_daemon_is_unresponsive` passed (1 test); the full `ah-fs-snapshots` package gate passed 219 tests with 0 nextest skips
+       file: crates/ah-fs-snapshots/src/agentfs.rs
 
      - test_name: test_gc_removes_orphaned_starting_points
        description: GC removes starting points whose associated repository no longer exists in the configuration
@@ -2926,6 +2937,7 @@
        mocks: none
        status: passed
        evidence: Root full-workspace JUnit records test_gc_removes_corrupted_starting_points passing; the focused test_gc_ gate also passed all 19 selected regressions with 0 skipped/failures/errors
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: system_zfs_gc_runner_falls_back_to_sudo_for_list
        description: Local ZFS GC lists resources with `zfs list -H -p -t <type> -o name,used,creation`, trying direct execution before noninteractive sudo
@@ -2933,6 +2945,7 @@
        mocks: fake command binaries; no live ZFS cleanup exercised
        status: passed
        evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+       file: crates/ah-cli/src/gc.rs
 
      - test_name: system_zfs_gc_runner_falls_back_to_sudo_for_destroy
        description: Local ZFS GC destroy operations try direct execution before noninteractive sudo
@@ -2940,6 +2953,7 @@
        mocks: fake command binaries; no live ZFS cleanup exercised
        status: passed
        evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+       file: crates/ah-cli/src/gc.rs
 
      - test_name: zfs_gc_default_excludes_session_snapshots_and_branch_clones
        description: Default ZFS GC candidates exclude `ah_session_*` snapshots and `-ah_branch_` branch clone datasets
@@ -2961,6 +2975,7 @@
        mocks: fake ZFS inventory; no live ZFS cleanup exercised
        status: passed
        evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+       file: crates/ah-cli/src/gc.rs
 
      - test_name: zfs_gc_apply_destroys_clones_before_snapshots
        description: Applied local ZFS GC destroys clone datasets before snapshots when fake inventory marks both as old enough
@@ -2968,6 +2983,7 @@
        mocks: fake ZFS inventory and destroy calls; no live ZFS cleanup exercised
        status: passed
        evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+       file: crates/ah-cli/src/gc.rs
 
      - test_name: zfs_gc_apply_skips_too_recent_resources
        description: Applied local ZFS GC protects resources newer than default `--min-age-hours 24`
@@ -2975,6 +2991,7 @@
        mocks: fake ZFS inventory and destroy calls; no live ZFS cleanup exercised
        status: passed
        evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+       file: crates/ah-cli/src/gc.rs
 
      - test_name: zfs_gc_apply_protects_missing_or_unparseable_creation_times
        description: Applied local ZFS GC protects resources with missing or unparseable creation times unless the operator explicitly sets `--min-age-hours 0`
@@ -2982,6 +2999,7 @@
        mocks: fake ZFS inventory; no live ZFS cleanup exercised
        status: passed
        evidence: `just test-rust-single -p ah-cli zfs_gc` passed in verifier
+       file: crates/ah-cli/src/gc.rs
 
      - test_name: zfs_gc_min_age_zero_allows_immediate_destruction
        description: `--min-age-hours 0` is the explicit opt-in path for immediate local ZFS cleanup when creation times are missing or unparseable
@@ -3396,6 +3414,7 @@
        test_type: unit
        mocks: none
        status: completed
+       file: crates/ah-domain-types/src/starting_point.rs
 
      - test_name: test_cli_starting_points_list_json_includes_artifact / e2e_starting_points_rest_workflow
        description: CLI and REST starting-point JSON include artifact metadata without breaking existing filesystem-snapshot starting points
@@ -3444,18 +3463,21 @@
        test_type: unit
        mocks: none
        status: completed
+       file: crates/ah-vm-recipe/src/schema.rs
 
      - test_name: test_recipe_lowering_dockerfile_matches_vm_stage_order
        description: Dockerfile/BuildKit lowering preserves the same semantic stage order and env as VM execution
        test_type: unit
        mocks: none
        status: completed
+       file: crates/ah-vm-recipe/src/docker.rs
 
      - test_name: test_recipe_rejects_nonportable_in_place_cross_os_mount
        description: Cross-OS VM/container recipes cannot use in-place writable host source mounts
        test_type: unit
        mocks: none
        status: completed
+       file: crates/ah-vm-recipe/src/schema.rs
 
 *** Implementation Details
      - Added a provider-neutral recipe IR in `ah-vm-recipe` with explicit
@@ -3527,12 +3549,14 @@
        test_type: unit
        mocks: none
        status: completed
+       file: crates/ah-vm-recipe/src/cache.rs
 
      - test_name: test_layer3_project_image_recorded_in_artifact_store
        description: Successful Layer-3 build creates a durable artifact record with parent base image and recipe metadata
        test_type: integration (mock image backend + SQLite)
        mocks: mock image backend
        status: completed
+       file: crates/ah-local-db/src/lib.rs
 
 *** Implementation Details
      - Added an explicit build target to the shared recipe driver so `ah vm
@@ -3612,18 +3636,21 @@
        test_type: integration (mock recipe executor)
        mocks: mock image backend, mock repo history
        status: passed
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: test_layer4_builder_records_commit_and_parent_layer
        description: Layer-4 artifact record includes resolved commit, source ref, parent artifact id, recipe key, and provider-native image ref
        test_type: integration (SQLite + mock image backend)
        mocks: mock image backend
        status: passed
+       file: crates/ah-local-db/src/lib.rs
 
      - test_name: test_layer4_builder_rebuild_forces_layer3_parent_selection
        description: `--rebuild` ignores a safe cached Layer-4 ancestor, rebuilds from Layer-3, and records the new Layer-4 artifact against the selected Layer-3 parent
        test_type: integration (SQLite + mock recipe executor)
        mocks: mock image backend, mock repo history
        status: passed
+       file: crates/ah-cli/src/vm/recipe.rs
 
 *** Key Source Files
      - crates/ah-cli/src/vm/recipe.rs
@@ -3673,36 +3700,42 @@
        test_type: unit/service (in-memory maintenance service)
        mocks: mock ref resolver, in-memory artifact catalog, and mock artifact builder
        status: passed
+       file: crates/ah-starting-point/src/branch_maintenance.rs
 
      - test_name: test_branch_maintenance_uses_previous_valid_artifact_on_failure
        description: Failed refresh keeps the previous artifact available and reports the failed attempt
        test_type: unit/service (in-memory maintenance service)
        mocks: mock ref resolver, in-memory artifact catalog, and mock artifact builder
        status: passed
+       file: crates/ah-starting-point/src/branch_maintenance.rs
 
      - test_name: branch_maintenance_refresh_uses_configured_refs_when_body_omits_filter
        description: REST refresh uses daemon/server configured refs when the request body does not include a filter
        test_type: unit (REST handler with injected maintenance service)
        mocks: mock ref resolver, artifact catalog, and artifact builder
        status: passed
+       file: crates/ah-rest-server/src/handlers/starting_points.rs
 
      - test_name: branch_maintenance_refresh_rejects_unconfigured_request_ref
        description: REST refresh rejects caller-supplied tracked-ref configs that do not exactly match configured refs
        test_type: unit (REST handler)
        mocks: mock ref resolver, artifact catalog, and artifact builder
        status: passed
+       file: crates/ah-rest-server/src/handlers/starting_points.rs
 
      - test_name: branch_maintenance_status_returns_configured_refs
        description: REST status includes configured tracked refs alongside in-process status count/results
        test_type: unit (REST handler)
        mocks: mock REST server dependencies
        status: passed
+       file: crates/ah-rest-server/src/handlers/starting_points.rs
 
      - test_name: branch_maintenance_refresh_rejects_empty_server_configuration
        description: REST refresh fails clearly when no tracked refs are configured
        test_type: unit (REST handler)
        mocks: mock REST server dependencies
        status: passed
+       file: crates/ah-rest-server/src/handlers/starting_points.rs
 
      - test_name: branch_maintenance_worker_starts_when_tracked_refs_are_configured
        description: Server startup creates and stores a branch-maintenance worker shutdown handle when tracked refs are configured
@@ -3770,12 +3803,14 @@
        test_type: unit
        mocks: mock local image adapter
        status: passed
+       file: crates/ah-starting-point/src/local_image_adapter.rs
 
      - test_name: test_qcow2_adapter_reconciles_interrupted_finalize
        description: Interrupted QEMU image finalization is detected and cleaned without deleting active images
        test_type: integration (temp image directory)
        mocks: none
        status: passed
+       file: crates/ah-starting-point/src/local_image_adapter.rs
 
 *** Key Source Files
      - crates/ah-starting-point/src/local_image_adapter.rs
@@ -3826,18 +3861,21 @@
        test_type: integration (mock cloud API + SQLite)
        mocks: mock cloud API
        status: passed
+       file: crates/ah-starting-point/src/cloud_image_adapter.rs
 
      - test_name: test_cloud_image_adapter_reconciles_orphan_after_crash
        description: Reconciler deletes or adopts a cloud image whose create completed after AH crashed
        test_type: integration (mock cloud API + SQLite)
        mocks: mock cloud API
        status: passed
+       file: crates/ah-starting-point/src/cloud_image_adapter.rs
 
      - test_name: test_cloud_image_adapter_launch_uses_resolved_image
        description: Task VM launch uses the concrete provider-native image produced by the starting-point artifact
        test_type: integration (mock cloud API)
        mocks: mock cloud API
        status: passed
+       file: crates/ah-starting-point/src/cloud_image_adapter.rs
 
 *** Key Source Files
      - crates/ah-cloud-vm/src/
@@ -3965,6 +4003,7 @@
        test_type: integration (mock image backend + task executor)
        mocks: mock image backend
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server test_launch_auto_selects_tracked_branch_image` passed 1 test, 0 ignored.
 
      - test_name: test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host
@@ -3972,6 +4011,7 @@
        test_type: integration (executor-level fake provider-native launch verification)
        mocks: in-memory database, mock image backend, fake provider-native image launcher
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-single test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host` passed 1 test, 0 ignored.
 
      - test_name: test_build_run_args_command_override_after_image_preserves_boundaries
@@ -3979,6 +4019,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-container-runtime/src/docker.rs
        verification: `just test-rust-package ah-container-runtime build_run_args` passed 6 matching tests, 0 failed, 0 ignored; nextest reported 80 skipped by filter.
 
      - test_name: devcontainer_to_container_config_includes_keepalive_command_by_default
@@ -3986,6 +4027,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-devcontainer/src/manager.rs
        verification: `just test-rust-package ah-devcontainer keepalive` passed 1 matching test, 0 failed, 0 ignored; nextest reported 69 skipped by filter.
 
      - test_name: workspace_mount
@@ -3993,6 +4035,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-devcontainer/src/manager.rs
        verification: `just test-rust-package ah-devcontainer workspace_mount` passed 4 matching tests, 0 failed, 0 ignored; nextest reported 67 skipped by filter.
 
      - test_name: container_name
@@ -4000,6 +4043,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-devcontainer/src/manager.rs
        verification: `just test-rust-package ah-devcontainer container_name` passed 3 matching tests, 0 failed, 0 ignored; nextest reported 71 skipped by filter.
 
      - test_name: devcontainer_image_launcher
@@ -4021,6 +4065,7 @@
        test_type: unit
        mocks: temp file-backed SQLite database, fake command runner
        status: passed
+       file: crates/ah-rest-server/src/dependencies.rs
        verification: `just test-rust-package ah-rest-server read_only_file_backed_dependencies` passed 1 matching test, 0 failed, 0 ignored; nextest reported 1192 skipped by filter.
 
      - test_name: test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome
@@ -4028,6 +4073,7 @@
        test_type: integration (executor-level fake provider-native remote REST provisioning handoff)
        mocks: in-memory database, mock image backend, fake provider-native image launcher
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server --lib test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome` passed 1 test, 0 ignored.
 
      - test_name: test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest
@@ -4035,6 +4081,7 @@
        test_type: integration (executor-level remote REST task dispatch verification)
        mocks: in-memory database, mock image backend, fake provider-native image launcher, fake remote REST task dispatcher
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server --lib test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches` passed as part of 4 tests, 0 ignored.
 
      - test_name: test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed
@@ -4042,6 +4089,7 @@
        test_type: integration (executor-level remote REST task dispatch fail-closed verification)
        mocks: in-memory database, mock image backend, fake provider-native image launcher
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server --lib test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches` passed as part of 4 tests, 0 ignored.
 
      - test_name: test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed
@@ -4049,6 +4097,7 @@
        test_type: integration (executor-level remote REST task dispatch fail-closed verification)
        mocks: in-memory database, mock image backend, fake provider-native image launcher, failing fake remote REST task dispatcher
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server --lib test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches` passed as part of 4 tests, 0 ignored.
 
      - test_name: test_launch_clean_builds_layer4_on_miss_and_fails_closed
@@ -4056,6 +4105,7 @@
        test_type: integration (mock launch-time Layer-4 builder + task executor)
        mocks: in-memory database, DB-backed fake Layer-4 catalog, fake branch resolver, fake Layer-4 builder
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server test_launch_clean_builds_layer4_on_miss_and_fails_closed` passed 1 test, 0 ignored.
 
      - test_name: test_launch_clean_same_key_build_requests_share_layer4_artifact
@@ -4063,6 +4113,7 @@
        test_type: integration (mock launch-time Layer-4 builder + task executor)
        mocks: in-memory database, DB-backed fake Layer-4 catalog, gated fake Layer-4 builder
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server test_launch_clean_same_key_build_requests_share_layer4_artifact` passed 1 test, 0 ignored.
 
      - test_name: test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata
@@ -4070,6 +4121,7 @@
        test_type: integration (mock failing launch-time Layer-4 builder + task executor)
        mocks: in-memory database, DB-backed fake Layer-4 catalog, failing fake Layer-4 builder
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-single test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata` passed 1 test, 0 ignored.
 
      - test_name: default_branch_maintenance_service_with_db_reports_already_current
@@ -4077,6 +4129,7 @@
        test_type: unit/integration (REST server branch-maintenance service + in-memory starting-point DB + local Git resolver)
        mocks: in-memory database, local temporary Git repository
        status: passed
+       file: crates/ah-rest-server/src/branch_maintenance_catalog.rs
        verification: `just test-rust-package ah-rest-server branch_maintenance` passed 19 matching tests, 0 failed, 1171 skipped.
 
      - test_name: default_branch_maintenance_service_with_db_builds_on_catalog_miss
@@ -4084,6 +4137,7 @@
        test_type: unit/integration (REST server branch-maintenance service + in-memory starting-point DB + local Git resolver + command-runner seam)
        mocks: in-memory database, local temporary Git repository, fake command runner
        status: passed
+       file: crates/ah-rest-server/src/branch_maintenance_catalog.rs
        verification: `just test-rust-package ah-rest-server branch_maintenance` passed 19 matching tests, 0 failed, 1171 skipped.
 
      - test_name: command_builder_fails_closed_for_remote_repo_without_invoking_command / command_builder_fails_closed_for_unsupported_environment_artifact_kind / command_builder_fails_closed_for_malformed_json / command_builder_fails_closed_for_missing_artifact_metadata / command_builder_fails_closed_for_unshareable_in_memory_database / command_builder_passes_configured_database_url_to_child / command_builder_invokes_safe_argv_and_cwd_for_local_vm
@@ -4098,6 +4152,7 @@
        test_type: unit/integration (REST server DB-backed catalog + in-memory starting-point DB)
        mocks: in-memory database, local temporary Git repository
        status: passed
+       file: crates/ah-rest-server/src/branch_maintenance_catalog.rs
        verification: `just test-rust-package ah-rest-server branch_maintenance` passed 19 matching tests, 0 failed, 1171 skipped.
 
      - test_name: open_starting_point_database_uses_explicit_db_url
@@ -4105,6 +4160,7 @@
        test_type: unit/integration (ah-cli recipe DB-opening helper + SQLite file)
        mocks: isolated temp AH home and temp SQLite path
        status: passed
+       file: crates/ah-cli/src/vm/recipe.rs
        verification: `just test-rust-package ah-cli open_starting_point_database_uses_explicit_db_url` passed 1 matching test, 0 failed, 2237 skipped.
 
      - test_name: default_dependencies_branch_maintenance_service_uses_db_catalog
@@ -4112,6 +4168,7 @@
        test_type: unit/integration (REST server default dependency wiring + in-memory starting-point DB + local Git resolver)
        mocks: in-memory database, local temporary Git repository
        status: passed
+       file: crates/ah-rest-server/src/branch_maintenance_catalog.rs
        verification: `just test-rust-package ah-rest-server branch_maintenance` passed 19 matching tests, 0 failed, 1171 skipped.
 
      - test_name: test_launch_specific_image_backed_starting_point
@@ -4119,6 +4176,7 @@
        test_type: integration
        mocks: mock image backend
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server test_launch_specific_image_backed_starting_point` passed 2 matching tests, 0 ignored.
 
      - test_name: test_launch_specific_image_backed_starting_point_with_injected_launcher
@@ -4126,6 +4184,7 @@
        test_type: integration
        mocks: mock image backend, fake provider-native image launcher
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-single test_launch_specific_image_backed_starting_point_with_injected_launcher` passed 1 test, 0 ignored; `just test-rust-package ah-rest-server test_launch_specific_image_backed_starting_point` passed both the default fail-closed and injected-launcher specific-ID tests.
 
      - test_name: test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces
@@ -4133,6 +4192,7 @@
        test_type: integration (executor-level fake provider-native launch verification)
        mocks: mock image backend, fake provider-native image launcher with per-session workspace paths
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces` passed 1 test, 0 ignored.
 
      - test_name: test_launch_dirty_cross_environment_source_only_delta_success
@@ -4140,6 +4200,7 @@
        test_type: integration (executor-level fake provider-native launcher/applier + temp git repo)
        mocks: mock image backend, fake provider-native image launcher, fake source-only delta applier
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-single test_launch_dirty_cross_environment_source_only_delta_success` passed 1 test, 0 ignored.
 
      - test_name: test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches
@@ -4147,6 +4208,7 @@
        test_type: integration (executor-level remote REST dirty source-only delta + task dispatch verification)
        mocks: in-memory database, mock image backend, fake provider-native image launcher, in-process remote delta endpoint, fake remote REST task dispatcher
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server --lib test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches` passed as part of 4 tests, 0 ignored.
 
      - test_name: test_launch_dirty_cross_environment_source_only_delta_fails_closed
@@ -4154,6 +4216,7 @@
        test_type: integration
        mocks: mock image backend
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-single test_launch_dirty_cross_environment_source_only_delta_fails_closed` passed 1 test, 0 ignored.
 
      - test_name: test_launch_dirty_cross_environment_without_dirty_image_fails_closed
@@ -4161,6 +4224,7 @@
        test_type: integration
        mocks: mock image backend
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server test_launch_dirty_cross_environment` passed this test as part of 5 dirty cross-environment tests, 0 ignored.
 
      - test_name: test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_launcher
@@ -4168,6 +4232,7 @@
        test_type: integration
        mocks: mock image backend
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server test_launch_dirty_cross_environment` passed this test as part of 5 dirty cross-environment tests, 0 ignored.
 
      - test_name: test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_applier
@@ -4175,6 +4240,7 @@
        test_type: integration
        mocks: mock image backend, fake provider-native image launcher
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-package ah-rest-server test_launch_dirty_cross_environment` passed this test as part of 5 dirty cross-environment tests, 0 ignored.
 
      - test_name: rest_task_manager_preserves_starting_point_selectors_for_rest
@@ -4182,6 +4248,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-core/src/rest_task_manager.rs
        verification: `just test-rust-single rest_task_manager_preserves_starting_point_selectors_for_rest` passed 1 test, 0 ignored after preserving full `auto:<repo>` selectors.
 
      - test_name: rest_task_manager_maps_local_auto_selector_to_workspace_path
@@ -4189,6 +4256,7 @@
        test_type: unit
        mocks: recording REST client
        status: passed
+       file: crates/ah-core/src/rest_task_manager.rs
        verification: `just test-rust-single rest_task_manager_maps_local_auto_selector_to_workspace_path` passed 1 test, 0 ignored.
 
      - test_name: database_store_persists_starting_point_fallback_reason_to_rest_session
@@ -4196,6 +4264,7 @@
        test_type: integration
        mocks: in-memory database
        status: passed
+       file: crates/ah-rest-server/src/models.rs
        verification: `just test-rust-single database_store_persists_starting_point_fallback_reason_to_rest_session` passed 1 test, 0 ignored.
 
      - test_name: database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload
@@ -4203,6 +4272,7 @@
        test_type: integration
        mocks: in-memory database
        status: passed
+       file: crates/ah-rest-server/src/models.rs
        verification: `just test-rust-package ah-rest-server database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload` passed 1 test, 0 failed, 0 ignored.
 
      - test_name: persisted_starting_point_build_is_discarded_when_canonical_identity_differs
@@ -4210,6 +4280,7 @@
        test_type: unit/model persistence guard
        mocks: deterministic session metadata
        status: passed
+       file: crates/ah-rest-server/src/models.rs
        verification: `just test-rust-package ah-rest-server persisted_starting_point_build_is_discarded_when_canonical_identity_differs` passed 1 test, 0 failed, 0 ignored.
 
      - test_name: database_store_round_trips_filesystem_starting_point_selection_after_cold_reload
@@ -4217,6 +4288,7 @@
        test_type: integration
        mocks: in-memory database
        status: passed
+       file: crates/ah-rest-server/src/models.rs
        verification: `just test-rust-single database_store_round_trips_filesystem_starting_point_selection_after_cold_reload` passed 1 test, 0 ignored.
 
      - test_name: task_session_info_serializes_starting_point_selection_metadata
@@ -4224,6 +4296,7 @@
        test_type: unit/model serialization
        mocks: none
        status: passed
+       file: crates/ah-rest-server/src/models.rs
        verification: `just test-rust-single task_session_info_serializes_starting_point_selection_metadata` passed 1 test, 0 ignored.
 
      - test_name: test_generated_openapi_output_validates_current_contract_types
@@ -4231,6 +4304,7 @@
        test_type: contract/schema
        mocks: none
        status: passed
+       file: crates/ah-rest-api-contract/tests/public_contract_tests.rs
        verification: `just test-rust-package ah-rest-api-contract test_generated_openapi_output_validates_current_contract_types` passed 1 test, 0 failed, 0 ignored; `just webui-build-libs` also passed with the updated TypeScript REST client declarations.
 
      - test_name: m64_rest_client_types_starting_point_selection
@@ -4282,6 +4356,7 @@
        test_type: integration
        mocks: in-memory database / empty starting-point artifact store
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
        verification: `just test-rust-single test_launch_clean_sets_fallback_reason_when_image_artifact_missing` passed 1 test, 0 ignored after asserting the explicit unconfigured build-on-miss fallback reason.
 
      - test_name: test_cli_task_starting_point_auto_preserves_selector
@@ -4289,6 +4364,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-cli/src/task.rs
        verification: `just test-rust-single test_cli_task_starting_point_auto_preserves_selector` passed 1 test, 0 ignored.
 
      - test_name: starting_point_selector_encodes_modes_and_preserves_specific_ids
@@ -4296,6 +4372,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-core/src/starting_point_selector.rs
        verification: `just test-rust-single starting_point_selector_encodes_modes_and_preserves_specific_ids` passed 1 test, 0 ignored.
 
      - test_name: starting_point_selector_parses_repository_qualified_modes
@@ -4303,6 +4380,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-core/src/starting_point_selector.rs
        verification: `just test-rust-single starting_point_selector_parses_repository_qualified_modes` passed 1 test, 0 ignored.
 
      - test_name: test_cli_agent_start_starting_point
@@ -4317,6 +4395,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-cli/src/agent/start.rs
        verification: `just test-rust-single test_cli_agent_start_from_snapshot_priority` passed 1 test, 0 ignored.
 
      - test_name: exact_selector_returns_provider_ref_for_compatible_image_backed_id / exact_selector_rejects_missing_inactive_non_image_missing_ref_and_runtime_mismatch
@@ -4352,6 +4431,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-cli/src/agent/workspace.rs
        verification: `just test-rust-single workspace_starting_point_selector_decodes_encoded_modes` passed 1 test, 0 ignored.
 
      - test_name: workspace_prepare_in_place_guard_allows_explicit_auto_only
@@ -4359,6 +4439,7 @@
        test_type: unit
        mocks: none
        status: passed
+       file: crates/ah-cli/src/agent/workspace.rs
        verification: `just test-rust-package ah-cli workspace_prepare_in_place_guard_allows_explicit_auto_only` passed 1 test, 0 ignored.
 
      - test_name: devcontainer_default_starting_point_no_match_materializes_clean_image / vm_default_starting_point_no_match_materializes_clean_image
@@ -4380,6 +4461,7 @@
        test_type: CLI integration
        mocks: deterministic local HTTP server
        status: passed
+       file: crates/ah-cli/tests/cli_vm_session_launch.rs
        verification: `just test-rust-package ah-cli cli_thin_client_posts_to_rest_endpoint` passed 1 test, 0 failed, 0 ignored.
 
      - test_name: rest_endpoint_launches_vm_session / rest_endpoint_rejects_non_image_starting_point_provenance_before_launch
@@ -4674,18 +4756,21 @@
        test_type: integration (SQLite + mock image backend)
        mocks: mock image backend
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_image_gc_reclaims_stale_cloud_images
        description: Reconciler deletes stale cloud images and records reclaimed cost/size metadata
        test_type: integration (mock cloud API + SQLite)
        mocks: mock cloud API
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_image_status_reports_actual_and_logical_sizes
        description: Status command reports size fields returned by local image adapters without confusing sparse logical size and disk usage
        test_type: integration (CLI + mock image backend)
        mocks: mock image backend
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: qemu_image_size_maps_structured_actual_and_logical_bytes
        description: QEMU/QCOW2 reports distinct provider-native allocation and virtual capacity and invokes qemu-img with the resolved image path as one argument
@@ -4727,174 +4812,203 @@
        test_type: integration (SQLite + default image backend)
        mocks: none
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_image_status_text_reports_image_only_cache
        description: Text status reports image artifact telemetry when filesystem-provider stats have zero entries
        test_type: formatter regression
        mocks: none
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: command_backed_adapter_persists_create_intent_before_native_mutation
        description: Command-backed local image adapters persist a create intent before native tag/clone mutation and remove it after successful finalize
        test_type: async unit test
        mocks: recording command runner
        status: passing
+       file: crates/ah-starting-point/src/local_image_adapter.rs
 
      - test_name: command_backed_adapter_reconciles_stale_create_intent_staging_reference
        description: Command-backed reconciliation deletes stale provider-native staging images recorded in create-intent JSON before removing stale intent files, while preserving active intents
        test_type: async unit test
        mocks: recording command runner
        status: passing
+       file: crates/ah-starting-point/src/local_image_adapter.rs
 
      - test_name: session_store_detects_active_starting_point_artifact_references
        description: Session store reports persisted image artifact identities as in use for running and paused/resumable sessions and not after terminal status
        test_type: SQLite integration test
        mocks: temporary SQLite database
        status: passing
+       file: crates/ah-local-db/src/models.rs
 
      - test_name: test_image_gc_session_store_checker_protects_active_and_resumable_artifacts
        description: Production GC in-use checker protects image artifact identities referenced by running and paused/resumable session metadata
        test_type: CLI integration test
        mocks: temporary SQLite database
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_local_image_gc_backend_deletes_provider_image_before_db_row
        description: Local production image GC backend calls the matching provider-native adapter before DB row deletion and fails closed on delete errors
        test_type: CLI integration test
        mocks: mock local image adapter
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_cloud_image_gc_uses_configured_cloud_backend
        description: Cloud image GC uses a configured cloud operations backend instead of the fail-closed default and deletes the provider image before dropping the DB ownership row
        test_type: CLI integration test
        mocks: mock cloud image operations
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_cloud_image_gc_keeps_db_row_when_cloud_delete_fails
        description: Cloud image GC preserves the starting-point DB ownership row when provider-native cloud deletion fails
        test_type: CLI integration test
        mocks: mock cloud image operations
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_cloud_image_reconcile_deletes_unfinished_intent_without_unrelated_images
        description: Cloud startup/GC reconciliation deletes only the provider image proven by an unfinished AH cloud image intent and leaves unrelated provider images untouched
        test_type: CLI integration test
        mocks: mock cloud image operations + SQLite intent store
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_cloud_image_gc_deletes_replica_refs_before_primary
        description: Cloud image GC explicitly deletes replica provider refs before deleting the primary image when provider-neutral replica metadata is present
        test_type: CLI integration test
        mocks: mock cloud image operations
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_default_production_image_gc_backend_registers_configured_gcp_cloud_operations
        description: Default production image GC registers cloud image operations when supported GCP configuration is present
        test_type: CLI integration test
        mocks: configured loopback GCP endpoint with dummy bearer token
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_default_cloud_operations_do_not_register_gcp_without_credentials
        description: Default cloud image operation discovery does not register GCP from project plus endpoint when bearer credentials are absent
        test_type: CLI integration test
        mocks: configured loopback GCP endpoint without bearer token
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_default_cloud_operations_register_hetzner_with_credentials
        description: Default cloud image operation discovery registers Hetzner Cloud only when HCLOUD_TOKEN is configured
        test_type: CLI integration test
        mocks: configured loopback Hetzner endpoint with dummy bearer token
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_default_cloud_operations_do_not_register_hetzner_without_credentials
        description: Default cloud image operation discovery does not register Hetzner Cloud from endpoint/location config when HCLOUD_TOKEN is absent
        test_type: CLI integration test
        mocks: configured loopback Hetzner endpoint without bearer token
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_default_cloud_operations_register_digitalocean_with_credentials
        description: Default cloud image operation discovery registers DigitalOcean only when DIGITALOCEAN_TOKEN is configured
        test_type: CLI integration test
        mocks: configured loopback DigitalOcean endpoint with dummy bearer token
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_default_cloud_operations_do_not_register_digitalocean_without_credentials
        description: Default cloud image operation discovery does not register DigitalOcean from endpoint/region config when DIGITALOCEAN_TOKEN is absent
        test_type: CLI integration test
        mocks: configured loopback DigitalOcean endpoint without bearer token
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_production_image_gc_backend_accepts_injected_live_cloud_operations
        description: Production image GC retains injected live cloud image operations instead of leaving the cloud provider registration vector empty
        test_type: CLI integration test
        mocks: fake CloudOrchestrator
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_cloud_orchestrator_image_operations_create_and_resolve_from_vm
        description: CloudOrchestrator-backed cloud image operations create from a VM through finalize_as_image and resolve through image_digest
        test_type: CLI integration test
        mocks: fake CloudOrchestrator
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_live_cloud_operations_delete_removes_db_row_after_provider_delete
        description: Production cloud image GC calls a live CloudOrchestrator-backed delete before removing the stale DB ownership row
        test_type: CLI integration test
        mocks: fake CloudOrchestrator
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_live_cloud_operations_delete_failure_preserves_db_row
        description: Production cloud image GC fails closed and preserves the DB ownership row when live provider deletion returns an error
        test_type: CLI integration test
        mocks: fake CloudOrchestrator
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_live_cloud_operations_missing_image_is_idempotent_noop
        description: CloudOrchestrator-backed image delete treats provider NotFound as an idempotent no-op without reporting a new deletion
        test_type: CLI integration test
        mocks: fake CloudOrchestrator
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_live_cloud_operations_delete_uses_replica_region_before_db_row_removal
        description: CloudOrchestrator-backed image GC passes replica metadata region to the provider delete hook before DB ownership row removal
        test_type: CLI integration test
        mocks: fake CloudOrchestrator
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: delete_image_calls_deregister_image
        description: AWS EC2 image deletion issues a provider-native DeregisterImage request for the AMI id
        test_type: adapter unit test
        mocks: mock EC2 HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/aws.rs
 
      - test_name: delete_image_in_region_uses_requested_aws_region
        description: AWS EC2 image deletion constructs a regional orchestrator and signs DeregisterImage for the explicit replica region
        test_type: adapter unit test
        mocks: mock EC2 HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/aws.rs
 
      - test_name: delete_image_sends_compute_image_delete_with_auth
        description: GCP Compute image deletion sends DELETE to the project custom image endpoint with bearer authorization
        test_type: adapter unit test
        mocks: mock GCP HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/gcp.rs
 
      - test_name: delete_image_in_region_allows_global_image_scope
        description: GCP Compute accepts configured zone/region or global scope as a guarded project-global image delete
        test_type: adapter unit test
        mocks: mock GCP HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/gcp.rs
 
      - test_name: delete_image_in_region_rejects_unrelated_gcp_scope
        description: GCP Compute fails closed for unrelated explicit scopes instead of silently issuing a global project image delete
        test_type: adapter unit test
        mocks: mock GCP HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/gcp.rs
 
      - test_name: hetzner::tests::image_digest_gets_snapshot_with_bearer_auth
        description: Hetzner Cloud resolve uses GET /images/{id}, requires the returned snapshot id to match, and sends bearer authorization
        test_type: adapter unit test
        mocks: mock Hetzner HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/hetzner.rs
 
      - test_name: hetzner::tests::image_digest_maps_404_to_not_found
        description: Hetzner Cloud resolve maps provider 404 responses to `VmError::NotFound`
@@ -4907,6 +5021,7 @@
        test_type: adapter unit test
        mocks: mock Hetzner HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/hetzner.rs
 
      - test_name: hetzner::tests::delete_image_maps_404_to_not_found
        description: Hetzner Cloud image deletion maps provider 404 responses to `VmError::NotFound`
@@ -4919,24 +5034,28 @@
        test_type: adapter unit test
        mocks: mock Hetzner HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/hetzner.rs
 
      - test_name: digitalocean::tests::image_digest_gets_custom_image_with_bearer_auth
        description: DigitalOcean resolve uses GET /v2/images/{id}, requires the returned custom image id/type to match, and sends bearer authorization
        test_type: adapter unit test
        mocks: mock DigitalOcean HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/digitalocean.rs
 
      - test_name: digitalocean::tests::image_digest_falls_back_to_id_without_checksum
        description: DigitalOcean resolve returns the provider checksum when present and falls back to the custom image id when no checksum is available
        test_type: adapter unit test
        mocks: mock DigitalOcean HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/digitalocean.rs
 
      - test_name: digitalocean::tests::image_digest_rejects_non_custom_image_type
        description: DigitalOcean resolve fails closed when GET /v2/images/{id} returns a non-custom image type
        test_type: adapter unit test
        mocks: mock DigitalOcean HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/digitalocean.rs
 
      - test_name: digitalocean::tests::image_digest_maps_404_to_not_found
        description: DigitalOcean resolve maps provider 404 responses to `VmError::NotFound`
@@ -4949,6 +5068,7 @@
        test_type: adapter unit test
        mocks: mock DigitalOcean HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/digitalocean.rs
 
      - test_name: digitalocean::tests::delete_image_maps_404_to_not_found
        description: DigitalOcean image deletion maps provider 404 responses to `VmError::NotFound`
@@ -4961,18 +5081,21 @@
        test_type: adapter unit test
        mocks: mock DigitalOcean HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/digitalocean.rs
 
      - test_name: azure::tests::image_digest_gets_managed_image_with_bearer_auth
        description: Azure managed image resolve uses ARM GET /subscriptions/{subscription}/resourceGroups/{group}/providers/Microsoft.Compute/images/{name}, sends bearer authorization, and returns the stable resource id
        test_type: adapter unit test
        mocks: mock Azure ARM HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/azure.rs
 
      - test_name: azure::tests::image_digest_fails_closed_without_stable_id
        description: Azure managed image resolve rejects successful ARM responses that do not include a stable image id
        test_type: adapter unit test
        mocks: mock Azure ARM HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/azure.rs
 
      - test_name: azure::tests::image_digest_maps_404_to_not_found
        description: Azure managed image resolve maps ARM 404 responses to `VmError::NotFound`
@@ -4985,48 +5108,56 @@
        test_type: adapter unit test
        mocks: mock Azure ARM HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/azure.rs
 
      - test_name: azure::tests::delete_image_maps_204_and_404_to_not_found
        description: Azure managed image deletion maps ARM 204 and 404 responses to `VmError::NotFound` so higher-level GC remains idempotent
        test_type: adapter unit test
        mocks: mock Azure ARM HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/azure.rs
 
      - test_name: azure::tests::delete_image_in_region_allows_global_or_configured_location_only
        description: Azure managed image deletion allows omitted/global/configured-location scope and fails closed for unrelated explicit regions before issuing DELETE
        test_type: adapter unit test
        mocks: mock Azure ARM HTTP server
        status: passing
+       file: crates/ah-cloud-vm/src/azure.rs
 
      - test_name: test_default_cloud_operations_register_azure_with_credentials
        description: Default cloud image operation discovery registers Azure managed image operations only from configured subscription and bearer token
        test_type: CLI integration test
        mocks: configured loopback Azure ARM endpoint with dummy bearer token
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_default_cloud_operations_do_not_register_azure_without_access_token
        description: Default cloud image operation discovery does not register Azure managed image operations without AZURE_ACCESS_TOKEN
        test_type: CLI integration test
        mocks: configured loopback Azure ARM endpoint without bearer token
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_default_cloud_operations_do_not_register_azure_without_subscription
        description: Default cloud image operation discovery does not register Azure managed image operations without AZURE_SUBSCRIPTION_ID
        test_type: CLI integration test
        mocks: configured loopback Azure ARM endpoint without subscription id
        status: passing
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: cloud_image_replica_metadata_round_trips
        description: Provider-neutral cloud image replica metadata encodes and decodes through artifact metadata for GC consumers
        test_type: unit test
        mocks: none
        status: passing
+       file: crates/ah-starting-point/src/cloud_image_adapter.rs
 
      - test_name: test_migration_sqlite
        description: Fresh SQLite migrations create the tenant-scoped cloud_image_intents table used by production cloud image intent persistence
        test_type: local DB migration smoke test
        mocks: in-memory SQLite database
        status: passing
+       file: crates/ah-local-db/src/lib.rs
 
 *** Key Source Files
      - crates/ah-cli/src/gc.rs
@@ -5355,6 +5486,7 @@
        mocks: isolated AH_HOME/local DB; no task-launch runtime
        command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_devcontainer
        status: passed
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: devcontainer_oci_image_launcher_live_smoke_launches_rest_and_cleans_container
        description: Live provider-native devcontainer/OCI launcher smoke builds a tiny local OCI image with an `ah` shim, launches it through the real launcher, verifies remote REST `/workspace` handoff metadata and host `/api/v1/healthz` reachability, retains image/container metadata, and cleans up the container
@@ -5362,6 +5494,7 @@
        mocks: tiny in-image `ah`/`wget`/`nohup` shims only; real Docker/Podman build, launch, port publication, bootstrap, REST health, retention, and cleanup
        command: timeout 300s just test-rust-package ah-rest-server devcontainer_oci_image_launcher_live_smoke_launches_rest_and_cleans_container
        status: passed
+       file: crates/ah-rest-server/tests/devcontainer_image_launcher_live.rs
 
      - test_name: devcontainer_oci_image_task_launch_live_cleans_retained_container_after_remote_terminal
        description: Live executor smoke records a Layer-4 devcontainer OCI artifact, starts a source task through `TaskExecutor::start_task`, launches the real retained devcontainer/OCI target, dispatches to its real target REST URL and `/workspace` identity through a fake remote REST dispatcher, verifies host health and retention while the remote session is running, then marks the fake remote session terminal and waits for monitor-driven cleanup, runtime container removal, registry removal, and the cleanup-completed delegation event
@@ -5369,6 +5502,7 @@
        mocks: tiny in-image `ah`/`wget`/`nohup` shims and fake remote REST task dispatcher/status reads; real Docker/Podman build, launch, port publication, bootstrap, REST health, retention, and cleanup
        command: timeout 420s just test-rust-package ah-rest-server devcontainer_oci_image_task_launch_live_cleans_retained_container_after_remote_terminal
        status: passed
+       file: crates/ah-rest-server/tests/devcontainer_image_task_launch_live.rs
 
      - test_name: devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target
        description: Live executor smoke records a Layer-4 devcontainer OCI artifact, starts a source task through `TaskExecutor::start_task`, launches a retained devcontainer/OCI target image containing the real locally built AH binary/server and deterministic ACP test agent, dispatches to the launched target REST URL through the production `RestClientRemoteRestTaskDispatcher`, verifies the real target AH session uses delegated `/workspace` in-place execution without recursive starting-point selection and preserves the source commit/runtime, waits for that target session to complete through normal target task/session machinery, then waits for monitor-driven cleanup, runtime container removal, registry removal, and the cleanup-completed delegation event
@@ -5376,6 +5510,7 @@
        mocks: deterministic `mock-agent` ACP binary as the target agent only; real locally built AH binary/server, real Docker/Podman build, launch, port publication, bootstrap, production REST client dispatch/status polling, target task/session execution, retention, and cleanup
        command: timeout 420s just test-rust-package ah-rest-server devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target
        status: passed
+       file: crates/ah-rest-server/tests/devcontainer_image_task_launch_live.rs
 
      - test_name: e2e_image_backed_starting_points_qemu
        description: Complete QEMU-style image-backed starting-point workflow through the deterministic mock orchestrator, including persisted Layer-4 provider metadata that carries the recipe SSH user for live local-VM bootstrap
@@ -5383,6 +5518,7 @@
        mocks: ah-vm-recipe MockOrchestrator; no live QEMU/KVM runtime
        command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_qemu
        status: passed
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: driver_resolves_relative_stage_host_files_from_recipe_root
        description: VM recipe driver resolves relative `stage.host_files[].source` paths against the recipe root before `copy_to_vm`, preserving env/tilde expansion and optional missing-file behavior
@@ -5390,6 +5526,7 @@
        mocks: ah-vm-recipe MockOrchestrator; no live QEMU/KVM runtime
        command: just test-rust-single driver_resolves_relative_stage_host_files_from_recipe_root
        status: passed
+       file: crates/ah-vm-recipe/src/driver.rs
 
      - test_name: run_vm_starting_point_clean_linux_vm_recipe_runs_derived_stage
        description: Linux VM starting-point command builds distinct Layer-3 and Layer-4 images through the shared recipe driver, includes the derived `agent-harbor-starting-point` stage and helper host files, and reuses both layers on exact repeat
@@ -5397,6 +5534,7 @@
        mocks: ah-vm-recipe MockOrchestrator; no live QEMU/KVM runtime
        command: timeout 900s just test-rust-package ah-cli run_vm_starting_point_clean_linux_vm_recipe_runs_derived_stage
        status: passed
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: live_qemu_layer3_layer4_build_reuse_launch_and_cleanup
        description: Live QEMU/KVM starting-point fixture builds a Layer-3 image from the AH NixOS base QCOW2, builds a clean Layer-4 image, proves exact repeat cache reuse, advances a child commit from the previous Layer-4 ancestor, enforces `keep_count=1` Layer-4 retention, launches the child image to verify checkout commit/content, then deletes images and verifies no scoped QEMU VMs/images remain
@@ -5404,6 +5542,7 @@
        mocks: none for VM runtime; compact git fixture and production starting-point stage scripts rather than the full Agent Harbor production recipe/dependency build
        command: AH_TEST_LOCAL_VM_IMAGE=$HOME/.ah-vm/qemu/images/ah-linux-nixos-base.qcow2 timeout 3600s just test-rust-package ah-cli live_qemu_layer3_layer4_build_reuse_launch_and_cleanup
        status: passed
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: local_vm_image_rejects_option_like_target_ssh_user_before_vm_create
        description: Local-VM provider-native launcher rejects option-like `targetSshUser` metadata such as a leading hyphen before VM creation so bootstrap values cannot be reinterpreted as command-line flags by guest `sudo` or `chown`
@@ -5411,6 +5550,7 @@
        mocks: ah-vm MockVmOrchestrator; no live QEMU/KVM runtime
        command: timeout 900s just test-rust-single local_vm_image_rejects_option_like_target_ssh_user_before_vm_create
        status: passed
+       file: crates/ah-rest-server/src/local_vm_image_launcher.rs
 
      - test_name: local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup
        description: Local-VM provider-native launcher bootstraps missing explicit REST metadata by passing recipe-provided `targetSshUser=agent` into VM creation/cloud-init, starting guest `ah server start --no-access-point-loop` with user-scoped AH/XDG/daemon socket state and an explicit ACP UDS, opening a loopback SSH tunnel to the guest REST port, and closing the retained tunnel when cleanup deletes the VM
@@ -5418,6 +5558,7 @@
        mocks: ah-vm MockVmOrchestrator and recording SSH tunnel opener; no live QEMU/KVM runtime
        command: timeout 900s just test-rust-package ah-rest-server local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup
        status: passed
+       file: crates/ah-rest-server/src/local_vm_image_launcher.rs
 
      - test_name: local_vm_image_launcher_live_smoke_bootstraps_rest_and_cleans_qemu_vm
        description: Live local-VM provider-native launcher smoke creates a scoped QEMU/KVM VM from the AH NixOS base QCOW2 image, bootstraps guest `ah server start --no-access-point-loop` as the `agent` user via cloud-init with user-scoped AH/XDG/daemon socket state, opens the retained loopback SSH tunnel, verifies host reachability of target `GET /api/v1/healthz`, then cleans up the retained VM/tunnel with no scoped QEMU VMs left
@@ -5425,6 +5566,7 @@
        mocks: none for VM runtime; real local QEMU/KVM, real AH NixOS base QCOW2 image, real SSH tunnel, and guest AH REST health endpoint
        command: AH_TEST_LOCAL_VM_IMAGE=$HOME/.ah-vm/qemu/images/ah-linux-nixos-base.qcow2 timeout 900s just test-rust-package ah-rest-server local_vm_image_launcher_live_smoke_bootstraps_rest_and_cleans_qemu_vm
        status: passed
+       file: crates/ah-rest-server/tests/local_vm_image_launcher_live.rs
 
      - test_name: local_vm_image_task_launch_live_cleans_retained_qemu_vm_after_remote_terminal
        description: Live local-VM TaskExecutor smoke records a Layer-4 `LocalVm`/`local-vm-image` artifact with provider `qemu`, QCOW2 provider reference, and `targetSshUser=agent`, exact-ID selects it from a `RuntimeType::Local` source task, launches the real `LocalVmImageLauncher` through scoped QEMU/KVM state, verifies the live loopback target REST handoff and `/workspace` delegated request through a fake remote REST dispatcher, proves target health and retained VM/tunnel state while the fake remote session is running, then marks the fake remote session terminal and waits for monitor-driven VM/tunnel cleanup, registry removal, and the cleanup-completed delegation event
@@ -5432,6 +5574,7 @@
        mocks: fake remote REST task dispatcher/status reads only; real local QEMU/KVM, real AH NixOS base QCOW2 image, real SSH tunnel, guest AH REST health endpoint, TaskExecutor selection/dispatch, and provider cleanup
        command: AH_TEST_LOCAL_VM_IMAGE=$HOME/.ah-vm/qemu/images/ah-linux-nixos-base.qcow2 timeout 900s just test-rust-package ah-rest-server local_vm_image_task_launch_live_cleans_retained_qemu_vm_after_remote_terminal
        status: passed
+       file: crates/ah-rest-server/tests/local_vm_image_task_launch_live.rs
 
      - test_name: local_vm_image_task_launch_live_uses_production_rest_client_real_ah_target
        description: Live local-VM TaskExecutor smoke records a Layer-4 `LocalVm`/`local-vm-image` artifact with provider `qemu`, launches the real QEMU/KVM-backed `LocalVmImageLauncher`, installs only a deterministic ACP mock-agent fixture into the guest over SSH/SCP, dispatches through production `RestClientRemoteRestTaskDispatcher` to the real guest AH REST server, verifies the target session runs from `/workspace` in-place without recursive source repo provisioning while preserving commit/runtime, waits for terminal target status, and then observes monitor-driven VM/tunnel cleanup plus registry removal
@@ -5439,6 +5582,7 @@
        mocks: deterministic `mock-agent` ACP binary as the target agent only; real local QEMU/KVM, real AH NixOS base QCOW2 image, real guest AH server, real SSH/SCP fixture installation, production REST client dispatch/status polling, target task/session execution, retention, and cleanup
        command: AH_TEST_LOCAL_VM_IMAGE=$HOME/.ah-vm/qemu/images/ah-linux-nixos-base.qcow2 timeout 900s just test-rust-package ah-rest-server local_vm_image_task_launch_live_uses_production_rest_client_real_ah_target
        status: passed
+       file: crates/ah-rest-server/tests/local_vm_image_task_launch_live.rs
 
      - test_name: local_vm provider-native route and launcher seam
        description: REST local-VM provider-native launcher creates/starts VMs through MockVmOrchestrator, preserves explicit target REST metadata without opening a tunnel, bootstraps missing-metadata artifacts with cloud-init user-data plus retained loopback SSH tunneling, returns `http://127.0.0.1:<reservedHostPort>` and `/workspace`, deletes the retained VM and closes the tunnel on cleanup, rejects malformed/unsupported local-VM requests before VM creation, deletes just-created VMs on tunnel-open failure, and proves the generated SSH tunnel argv binds `127.0.0.1` with `ExitOnForwardFailure=yes`
@@ -5453,6 +5597,7 @@
        mocks: ah-vm MockVmOrchestrator and fake remote REST task dispatcher/status reads; no live QEMU/KVM runtime
        command: just test-rust-package ah-rest-server local_vm_task_launch
        status: passed
+       file: crates/ah-rest-server/src/executor.rs
 
      - test_name: local_vm_image_launcher_config_disabled_does_not_probe_qemu / local_vm_image_launcher_config_enabled_launches_and_cleans_mock_qemu
        description: Starting-point local VM launcher config keeps default REST dependency wiring side-effect-free with no QEMU probe when absent/disabled, and the enabled path passes the configured QEMU base dir into the orchestrator factory, launches via the LocalVmImageLauncher seam, and cleans the retained VM through provider cleanup
@@ -5488,6 +5633,7 @@
        mocks: mock cloud APIs
        command: timeout 900s just test-rust-package ah-cli e2e_image_backed_starting_points_cloud_mock
        status: passed
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_local_image_gc_reconcile_preserves_active_refs_and_counts_interrupted_builds
        description: Higher-level image GC reconciliation passes active local image refs to the local adapter, counts stale lock/finalize/create-intent cleanup, and preserves active provider refs
@@ -5495,6 +5641,7 @@
        mocks: mock local image adapter + in-memory SQLite starting-point store
        command: timeout 900s just test-rust-single test_local_image_gc_reconcile_preserves_active_refs_and_counts_interrupted_builds
        status: passed
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: test_cloud_image_gc_reconcile_adopts_active_build_and_deletes_orphan_intent
        description: Production image GC reconciliation adopts an interrupted cloud build referenced by active starting-point state, deletes an orphaned interrupted build, preserves unrelated provider images, and leaves still-running operations unfinished
@@ -5502,6 +5649,7 @@
        mocks: mock cloud image operations + SQLite cloud image intent store
        command: timeout 900s just test-rust-single test_cloud_image_gc_reconcile_adopts_active_build_and_deletes_orphan_intent
        status: passed
+       file: crates/ah-cli/tests/gc_starting_points.rs
 
      - test_name: run_vm_starting_point_same_commit_stale_layer4_key_rebuilds
        description: Same-commit stale Layer-4 artifacts with changed materialization inputs are not reused as exact cache hits
@@ -5509,6 +5657,7 @@
        mocks: ah-vm-recipe MockOrchestrator
        command: just test-rust-single run_vm_starting_point_same_commit_stale_layer4_key_rebuilds
        status: passed
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: starting_point_dirty_payload_content_keys_exact_cache_identity
        description: Dirty Layer-4 identity is deterministic for identical source state, ignores AH-generated carriers/cache roots and VCS-ignored output, is independent of carrier host path, and changes for staged/unstaged content, deletion, binary content, executable mode, non-ignored untracked content, tracked symlink, and staged submodule gitlink changes
@@ -5516,6 +5665,7 @@
        mocks: none
        command: just test-rust-single starting_point_dirty_payload_content_keys_exact_cache_identity
        status: passed in three implementation runs plus two independent review runs (0.39s and 0.49s test bodies) on 2026-07-13
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: devcontainer_dirty_starting_point_validates_delta_through_materializer / devcontainer_dirty_starting_point_materializer_error_propagates / vm_dirty_starting_point_validates_delta_through_materializer / vm_dirty_starting_point_materializer_error_propagates
        description: Legacy VM/devcontainer dirty launch bypasses commit-only artifact selection, invokes the exact-delta materializer once, returns its exact-cache result, and propagates materialization failures
@@ -5530,6 +5680,7 @@
        mocks: ah-vm-recipe MockOrchestrator; real workspace delta, Git bundles, recipe driver, and SQLite starting-point store
        command: just test-rust-single e2e_dirty_starting_point_reuses_only_identical_materialization; just test-rust-single dirty_starting_point
        status: passed in the implementation run and twice in independent review (79.22s and 23.62s test bodies), as well as the 8/8 grouped run, on 2026-07-13
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: stale Layer-4 cache compatibility matrix
        description: Stale same-commit materialization keys and missing Layer-4 ancestor provider images rebuild from Layer 3, while dirty exact-provider misses bypass the lower recipe-stage cache
@@ -5558,6 +5709,7 @@
        mocks: temporary QEMU image store only; real filesystem permissions and path resolution
        command: just test-rust-single test_qemu_image_exists_does_not_read_image_content
        status: passed: final-code focused run passed 1/1 on 2026-07-13 in 0.528s; the skip tracker reported no skipped-tests directory
+       file: crates/ah-vm/src/backends/qemu_kvm.rs
 
      - test_name: starting-point exact-hit availability, lineage invalidation, and dirty delta regressions
        description: Default provider availability lists images without requesting a digest; exact clean reuse rejects changed current base digests and changed Layer-3 host files; malformed/missing/cyclic/mismatched Layer-3 lineage fails closed; exact clean QEMU mock reuse needs no carrier regeneration; and dirty Linux VM materialization still runs its delta stage
@@ -5572,6 +5724,7 @@
        mocks: ah-vm-recipe MockOrchestrator plus an explicit SQLite URL whose parent is a regular file
        command: just test-rust-single run_vm_starting_point_artifact_store_query_failure_fails_closed
        status: passed: final-code package run passed 1/1 on 2026-07-13 (0.073s test body); the earlier focused run also passed with no skip-tracker entries
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds
        description: Layer-3 identity ignores differing development executable bytes when source/build inputs are identical, changes for production source, manifest, lockfile, or compile-time feature changes, parser-verifies the first real terminal test-only module across all 18 embedded implementation sources, rejects raw-string markers, production-enabled cfg predicates, and non-terminal modules, preserves complete attribute runs and interleaved production code, and leaves the public raw-binary self digest semantics unchanged
@@ -5579,6 +5732,7 @@
        mocks: synthetic executable bytes and embedded compile-time source/manifests only
        command: just test-rust-single layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds; just test-rust-package ah-cli --lib
        status: passed: audit final-code run passed 1/1 in 1.636s with no skip-tracker entries and passed within the 1808/1808 ah-cli library gate in 406.244s; the package has 6 pre-existing ignored tests
+       file: crates/ah-cli/src/vm/recipe.rs
 
      - test_name: docker_image_inspect_accepts_nullable_config_fields
        description: Docker inspect parsing tolerates nullable Config/RootFS fields observed in real Docker output
@@ -5586,6 +5740,7 @@
        mocks: none
        command: timeout 900s just test-rust-package ah-vm-recipe docker_image_inspect_accepts_nullable_config_fields
        status: passed
+       file: crates/ah-vm-recipe/src/docker.rs
 
      - test_name: e2e_image_backed_starting_points_tracked_branch_refresh_after_new_commit
        description: Tracked branch maintenance builds a new artifact after a new commit and reuses the cache at the same tip
@@ -5593,6 +5748,7 @@
        mocks: branch resolver, artifact catalog, and Layer-4 builder
        command: timeout 900s just test-rust-package ah-starting-point e2e_image_backed_starting_points_tracked_branch_refresh_after_new_commit
        status: passed
+       file: crates/ah-starting-point/src/branch_maintenance.rs
 
      - test_name: m66_branch_maintenance_status_exposes_build_progress_and_artifact
        description: REST branch maintenance status exposes build result, resolved commit, and selected artifact metadata
@@ -5600,6 +5756,7 @@
        mocks: in-memory branch maintenance service
        command: timeout 900s just test-rust-package ah-rest-server m66_branch_maintenance_status_exposes_build_progress_and_artifact
        status: passed
+       file: crates/ah-rest-server/src/handlers/starting_points.rs
 
      - test_name: task-details-session-resolution-vm.test.ts
        description: Task Details ViewModel preserves image-backed starting-point base snapshot metadata and fallback reasons for standalone parent/child session DAGs
@@ -5649,6 +5806,7 @@
        mocks: in-memory MockControlState
        command: just test-rust-single expectation_overlay_serves_registered_api_response_and_captures_request
        status: passed
+       file: crates/ah-rest-server/src/mock_control.rs
 
      - test_name: rest-client types.test.ts
        description: TypeScript REST client Session and TaskSessionInfo contract types expose starting-point fallback reasons
@@ -5663,6 +5821,7 @@
        mocks: deterministic ACP mock-agent scenario only; real REST server, SQLite session store, task/session executor, AHR recording, git worktree diff fallback, and `ah` CLI binary
        command: timeout 900s just test-rust-package acp-client-runs-scenario m66_live_session_monitoring_surfaces_rest_and_cli
        status: passed
+       file: tests/e2e-tests/acp-client-runs-scenario/tests/m66_live_session_monitoring.rs
 
      - test_name: terminal_executor_inspection_survives_teardown_restart_and_cli_access
        description: Real REST lifecycle and production dispatch/router registration use a retained framed loopback-QUIC mock executor to capture terminal session files/diffs before teardown, remove routes/runtime, survive server restart, preserve exact REST content/range headers and parent/canonical aliases, reject cross-tenant and mismatched-snapshot reads, and remain available through production =ah session diff/files/file= commands; no real guest is booted
@@ -5671,6 +5830,7 @@
        command: just test-rust-package ah-cli terminal_executor_inspection_survives_teardown_restart_and_cli_access
        status: passed
        evidence: The exact focused test passed 1/1 with no ignored or runtime-skipped test; the grouped required selector passed 35/35, and the final-code =ah-rest-server= and =ah-cli= package runs passed 1,867/1,867 and 3,148/3,148 selected tests. The no-argument workspace run completed both legs: root reported 22,744 passed, five failed, one timed out, and 93 static skips; platform passed 505/505. All six root failures passed exact serial reruns: the dependency-warmup, repository-init, AGY, Grok, and Codex cases passed without contention, and the shipped NixOS Layer-2 OCI archive case passed after the two intended new Rust sources were indexed because Git flakes omit untracked files. Final formatting and lint gates passed; the CLI JUnit records both durable-session cases as passed. =check-cargo-lock= passed all 18 root/platform and supported-target metadata checks with Cargo's resolved lock; the pinned =detours-rs= manifest declares only =windows 0.48=, so the stale =detours-rs -> cc= edge is correctly absent. The final bounded commit-verifier pass on =79bab9ceb1= reran the durable, binding, teardown, SingleUser, and production REST/CLI groups at 21/21, 17/17, 11/11, 1/1, and 2/2; =ah-rest-server= passed 1,867/1,867. The =ah-cli= package invocation passed 3,147/3,148 and hit one unrelated SSH ControlMaster startup timeout; that exact test passed 1/1 in 4.36 seconds on an immediate serial rerun. Locked workspace check, all 18 lock checks, formatting, lint, diff check, and the exact 12-path =prek= gate passed. Per the bounded-delta policy, this pass relies on the prior full root/platform baseline above because all intervening changes were independently audited and orthogonal except the Cargo-resolved dependency-list additions.
+       file: crates/ah-cli/tests/durable_session_inspection.rs
 
      - test_name: malformed_terminal_capture_fails_atomically_but_still_tears_down
        description: While the loopback-QUIC executor holds ExecuteAgent open, the test observes production-registered child/parent routes and pending durable aliases; malformed remote base64 then publishes no readable complete child or parent snapshot and still completes exact route removal and provider teardown, while a separately tested parent alias bound to another canonical child remains intact
@@ -5679,6 +5839,7 @@
        command: just test-rust-package ah-cli malformed_terminal_capture_fails_atomically_but_still_tears_down
        status: passed
        evidence: The exact focused test passed 1/1 with no ignored or runtime-skipped test, and the final-code =ah-cli= package run passed all 3,148 selected tests.
+       file: crates/ah-cli/tests/durable_session_inspection.rs
 
      - test_name: single_user_stop_capture_uses_default_tenant_storage_scope
        description: The production stop teardown in single-user mode persists canonical child and parent-alias captures under the middleware's default tenant rather than stale legacy organization metadata, removes both exact routes, and invokes provider cleanup exactly once
@@ -5687,6 +5848,7 @@
        command: just test-rust-single single_user_stop_capture_uses_default_tenant_storage_scope
        status: passed
        evidence: The exact focused test passed 1/1 with no ignored or runtime-skipped test, and the final-code =ah-rest-server= package run passed all 1,867 selected tests.
+       file: crates/ah-rest-server/src/handlers/vm_sessions.rs
 
      - test_name: rustfmt_acp_client_runs_scenario
        description: Package-scoped rustfmt check for the ACP scenario E2E test target changed in this slice
@@ -5699,6 +5861,7 @@
        mocks: temporary QEMU image store only; real filesystem metadata, advisory locks, filename parser, and removal path
        command: just test-rust-single qemu_reconcile_removes_only_stale_unlocked_finalization_residue
        status: passed 1/1 on 2026-07-13
+       file: crates/ah-vm/src/backends/qemu_kvm.rs
 
      - test_name: run_vm_gc_reconciles_backend_owned_image_store_residue / run_vm_gc_rejects_invalid_age_before_reconciling_image_store
        description: CLI GC reports backend-owned residue and per-path failures in JSON, distinguishes image and residue counts, preserves dry-run state, removes apply candidates, reports post-cleanup state, and rejects malformed age arguments before invoking side-effecting reconciliation
@@ -5960,6 +6123,7 @@
        mocks: none
        status: passed
        evidence: `just test-rust-single test_remote_inplace_rejects_managed_starting_point_selector` passed 1 test, 0 ignored
+       file: crates/ah-cli/tests/ah_ssh_m10.rs
 
      - test_name: test_remote_agentfs_starting_point_selector_is_explicit
        description: Remote AgentFS mode either provisions from a supported starting point or returns a typed unsupported error with remediation
@@ -5967,6 +6131,7 @@
        mocks: none
        status: passed
        evidence: `just test-rust-single test_remote_agentfs_starting_point_selector_is_explicit` passed 1 test, 0 ignored
+       file: crates/ah-cli/tests/ah_ssh_m10.rs
 
      - test_name: test_remote_session_metadata_records_starting_point_mode
        description: AHR/session metadata records in-place vs AgentFS/sandbox mode and the resolved starting-point behavior
@@ -6071,6 +6236,7 @@
       mocks: none
       status: passed
       evidence: `just test-rust-single dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs` passed 1 test, 0 failed, 0 ignored on 2026-09-01. The regression additionally requires one dependency-only Layer-3 stage, a checkout-first Layer 4, and Layer-4-only host binary carriers in all three production recipes.
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
 
     - test_name: dependency_only_layer3_identity_excludes_ordinary_source
       description: Mutates ordinary tracked source and a declared dependency in
@@ -6146,6 +6312,7 @@
       mocks: none
       status: passed
       evidence: `just test-vm-recipe-live-docker` passed 1 test, 0 ignored; the unique retained log records BuildKit output for both builds and archive byte counts.
+      file: crates/ah-vm-recipe/tests/dependency_first_docker_live.rs
 
     - test_name: production_host_file_carriers_follow_cargo_target_dir
       description: Runs the public VM recipe driver, public devcontainer
@@ -6159,6 +6326,7 @@
       mocks: VM provider only; filesystem, environment, Docker context lowering, and cache hashing are real
       status: passed
       evidence: `just test-rust-package-focused ah-vm-recipe production_host_file_carriers_follow_cargo_target_dir` passed 1 test with 0 skipped, and the parser-focused interpolation run passed 3 tests with 0 skipped after the independent verifier corrected bare `~` expansion. The unique retained integration log captures successful external, unset fallback, empty-value fallback, and fail-closed subprocess scenarios. With the complete candidate staged so Nix Git-flake capture included `host_file.rs`, `just test-rust-package ah-vm-recipe` ran and passed all 213 tests with 0 skipped, including the real Nix package and OCI archive path. The authoritative `just test-rust` baseline ran 22,668 root tests (22,011 passed, 656 failed, 1 timed out, 93 skipped) and 505 platform tests (505 passed, 0 failed, 0 timed out, 0 skipped). The root run used a shared Cargo target containing binaries built from a deleted temporary checkout; 617 of its 657 failures/timeouts named that deleted path directly. A clean-target exact rerun of all 657 failures/timeouts ran 657 tests: 642 passed, 15 failed, 0 timed out, with 8,052 non-selected tests excluded by the filter. The 15 reproducible failures are outside M68: OpenCode duplicate tool events, hidden AntiGravity harness paths, platform flake/submodule pin drift, test-resource catalog/cleanup drift, loop-daemon namespace isolation, provider loop fixture behavior, and spec-writing checkpoint behavior. All M68 package tests passed in both the package gate and broad root run. The final `just fmt-rust-check`, `just lint-rust`, `git diff --check`, and complete `prek run` gates passed without bypassing a hook. No candidate regression and no live QEMU build are claimed by this test.
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
 
     - test_name: batch_object_validation_checks_every_request_in_one_process
       description: Exercises real SHA-1 and SHA-256 repositories with more than
@@ -6170,6 +6338,7 @@
       mocks: none
       status: passed
       evidence: The independent verifier's three focused `just test-rust-package-focused ah-source-snapshot` runs each passed 1/1 with no ignored tests. The verifier's `just test-rust-package ah-source-snapshot` gate passed all 10 package tests with 0 skipped in 9.972s; the 2048-entry-per-format batch regression completed in 2.03s and the complementary strict parser regression covered truncated, reordered, missing, unexpected-type, malformed, extra, non-UTF-8, unterminated, and collapsed-duplicate output. No post-fix live QEMU timing is claimed by these tests.
+      file: crates/ah-source-snapshot/src/lib.rs
 
     - test_name: batch_check_output_reader_drains_and_rejects_oversized_streams
       description: Proves stdout/stderr capture retains at most its protocol or
@@ -6179,6 +6348,7 @@
       mocks: in-memory reader only
       status: passed
       evidence: The focused verifier run passed 1/1 with 0 ignored tests and the final 10/10 package gate included the same regression with 0 skipped.
+      file: crates/ah-source-snapshot/src/lib.rs
 
     - test_name: test_qemu_build_args_place_root_disk_on_dedicated_iothread
       description: Pins the explicit root-disk drive/device sequence and its
@@ -6563,6 +6733,7 @@
       mocks: Docker provider API only; CLI, database, artifact identity validation, and lineage traversal are production code
       status: passed
       evidence: `just test-rust-single vm_inspect_cli_` passed all 4 selected production-path regressions with 0 failed and 0 ignored tests. A unique retained log per test contains every subprocess stdout/stderr and Docker protocol call.
+      file: crates/ah-cli/tests/vm_inspect.rs
 
     - test_name: vm_inspect_cli_rejects_ignored_projections_and_backend_read_failures
       description: Proves clap rejects conflicting projections, missing recipe provenance is an error with empty stdout, backend read failures retain their diagnostic and never become not-found, corrupted canonical artifact JSON fails before output, and an unreadable oversized recipe is rejected from metadata before an unbounded read can occur.
@@ -6570,6 +6741,7 @@
       mocks: Docker provider API only; CLI and catalog corruption detection are production code
       status: passed
       evidence: `just test-rust-single vm_inspect_cli_` passed all 4 selected production-path regressions with 0 failed and 0 ignored tests.
+      file: crates/ah-cli/tests/vm_inspect.rs
 
     - test_name: vm_inspect_cli_rejects_ambiguous_and_semantically_invalid_catalog_lineage; vm_inspect_cli_rejects_inherited_or_conflicting_recipe_provenance
       description: Exercises duplicate and partially hidden image or parent-identity matches, malformed selectors, canonical/index/cache/image/backend/layer/kind/parent mismatches, missing and cyclic ancestors, invalid ancestor recipe metadata, and selected-versus-inherited recipe conflicts. Every case fails before rendering provenance.

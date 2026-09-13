@@ -37,14 +37,17 @@
     - test_name: e2e_spec_process_emits_authoritative_requirements
       description: quickspec/deepspec on a developer description produce Authoritative-Requirements.md populated from the developer's intent, distinct from the agent-generated PRD
       status: passing
+      file: crates/ah-cli/tests/spec_authoritative.rs
       note: crates/ah-cli/tests/spec_authoritative.rs. Drives the real emit code path (feature parse → catalog write → provenance read → AR emit) with a scripted LLM response, then validates the emitted files with the real Manager reader (ah_manager_agent::decision::AuthoritativeRequirements::read). The LLM boundary is mocked per deliverable 5; the browser/CLI provider transport (query_parallel) is not exercisable in-sandbox and is not part of this assertion.
 
     - test_name: test_feature_origin_provenance_set
       description: Generated features carry :origin: developer|agent; developer-stated features are developer-origin, agent-discovered features are agent-origin
       status: passing
+      file: crates/ah-cli/tests/spec_authoritative.rs
       note: crates/ah-cli/tests/spec_authoritative.rs (+ unit tests in research_cmd.rs and spec_authoritative.rs).
 
     - test_name: test_agent_additions_marked_proposed_until_confirmed
       description: Agent-proposed additions to the authoritative set are not marked developer-origin until the developer confirms
       status: passing
+      file: crates/ah-cli/tests/spec_authoritative.rs
       note: crates/ah-cli/tests/spec_authoritative.rs (+ research_cmd.rs::test_confirm_elevates_only_named_proposals).

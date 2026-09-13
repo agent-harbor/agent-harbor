@@ -90,8 +90,28 @@
       status: passing
       file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
 
-    - test_name: test_executor_summary_vm_empty
-      description: Verifies viewmodel handles zero executors gracefully
+    - test_name: test_create_empty: creates with empty data
+      description: Verifies the viewmodel constructs cleanly from an empty executor summary
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
+
+    - test_name: test_count_text_empty: formats empty summary
+      description: Verifies count text degrades gracefully when there are zero executors
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
+
+    - test_name: test_empty: detects empty fleet
+      description: Verifies availability status reports an empty fleet for zero executors
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
+
+    - test_name: test_color_empty: gray for empty
+      description: Verifies status color is gray rather than an availability color for zero executors
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
+
+    - test_name: test_badges_empty_summary: returns empty array for empty summary
+      description: Verifies OS badges are an empty array rather than a fabricated row for zero executors
       status: passing
       file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
 

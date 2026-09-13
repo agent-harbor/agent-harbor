@@ -160,7 +160,7 @@
 
 *** Verification
     - test_name: TBD — an inode-disjointness property test
-      file: crates/agentfs-fuse-host/src/adapter.rs (tests section)
+      file: crates/agentfs-fuse-host/src/adapter.rs
       description: Asserts the two schemes cannot collide, or that only one scheme is live.
       status: pending
 

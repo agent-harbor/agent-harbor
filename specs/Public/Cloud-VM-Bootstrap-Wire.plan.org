@@ -40,7 +40,7 @@
 
 ** BI1: Per-platform carrier renderer (daemon-side)
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :spec_anchor: Cloud-VM-Bootstrap-Wire.md §§2,3
    :END:
 
@@ -80,7 +80,7 @@
 
 *** Verification
     - test_name: renderer_round_trip_per_platform
-      file: crates/ah-cloud-bootstrap/tests/renderer.rs (NEW)
+      file: crates/ah-cloud-bootstrap/tests/renderer.rs
       description: |
         UNIT TEST. For each platform row in
         Cloud-VM-Bootstrap-Wire.md §3's table (18 rows — the §3
@@ -95,10 +95,10 @@
         in-process simulated in-guest read that parses the carrier
         and asserts the recovered =BootstrapPayload= is byte-equal
         to the input.
-      status: pass
+      status: passing
 
     - test_name: aws_renderer_switches_to_second_stage_when_oversize
-      file: crates/ah-cloud-bootstrap/tests/renderer.rs (NEW)
+      file: crates/ah-cloud-bootstrap/tests/renderer.rs
       description: |
         UNIT TEST. Construct a payload whose serialized form
         exceeds AWS's 16 KiB UserData ceiling. Call the AWS
@@ -108,10 +108,10 @@
         payload. Also confirms that without a =PickupTicket= the
         renderer returns =RenderError::OversizeNoPickupTicket=
         rather than silently truncating.
-      status: pass
+      status: passing
 
     - test_name: tart_provision_writes_bootstrap_share_dir
-      file: crates/ah-vm/src/backends/tart.rs (test in same crate)
+      file: crates/ah-vm/src/backends/tart.rs
       description: |
         INTEGRATION TEST. Without actually booting a VM, call the
         Tart backend's =stage_bootstrap_share= (the bootstrap-side
@@ -123,10 +123,10 @@
         recorded argv contains
         =--mount type=virtio-fs,tag=ah-bootstrap,source=<that-dir>,ro=true=.
         A sibling test exercises =delete_vm='s cleanup branch.
-      status: pass
+      status: passing
 
     - test_name: adapter_capability_bits_declared_consistently
-      file: crates/ah-cloud-adapter-proto/tests/capabilities.rs (NEW)
+      file: crates/ah-cloud-adapter-proto/tests/capabilities.rs
       description: |
         CONTRACT TEST. Per-platform adapter binaries do not yet
         exist; until CV13's full adapter battery lands, this test
@@ -139,7 +139,7 @@
         =bootstrap_user_data_mutable_in_vm= Azure-vs-AWS contrast is
         asserted, as is the IMDS-leakable bit for Hetzner /
         DigitalOcean.
-      status: pass
+      status: passing
 
 *** Key Source Files
     - crates/ah-cloud-bootstrap/Cargo.toml (NEW workspace member)
@@ -214,7 +214,7 @@
 
 ** BI2: In-image bootstrap script `ah-bootstrap.service`
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :spec_anchor: Cloud-VM-Bootstrap-Wire.md §§4,9
    :END:
 
@@ -281,7 +281,7 @@
 
 *** Verification
     - test_name: bootstrap_reads_each_carrier
-      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
       description: |
         INTEGRATION TEST. For each of three carriers (cloud-init
         NoCloud user-data .txt, =fw_cfg= raw JSON, virtio-fs
@@ -478,7 +478,7 @@
       status: passing
 
     - test_name: bootstrap_idempotent_on_second_boot
-      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
       description: |
         INTEGRATION TEST. With the staged service-owned redemption copy already
         present, run the bootstrap binary. Assert it exits 0 with
@@ -489,7 +489,7 @@
       status: passing
 
     - test_name: bootstrap_refuses_unknown_schema_version
-      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
       description: |
         INTEGRATION TEST. Carrier holds a payload with
         =schema_version: 2=. Bootstrap exits non-zero with
@@ -499,7 +499,7 @@
       status: passing
 
     - test_name: ubuntu_enrollment_dry_run_uses_new_bootstrap_chain
-      file: crates/ah-harness-vm/tests/ubuntu_enrollment.rs (EXTEND)
+      file: crates/ah-harness-vm/tests/ubuntu_enrollment.rs
       description: |
         DEFERRED for BI2 — the existing =test_ubuntu_enrollment= is
         already =#[ignore]='d (it times out in CI), and extending
@@ -512,7 +512,7 @@
         a BI3 follow-up; the BI2 sub-component (=ah server
         bootstrap-from-carrier=) is fully exercised by the three
         carrier-specific integration tests above.
-      status: deferred-to-bi3
+      status: pending (deferred to BI3)
 
 *** Key Source Files
     - [[file:../../crates/ah-cli/src/server/bootstrap_from_carrier.rs][crates/ah-cli/src/server/bootstrap_from_carrier.rs]] (NEW)
@@ -557,7 +557,7 @@
 
 ** BI3: IMDS-leak guards (in-image)
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :spec_anchor: Cloud-VM-Bootstrap-Wire.md §6
    :END:
 
@@ -643,7 +643,7 @@
 
 ** BI4: Packer-time guard (no baked-in credentials)
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :spec_anchor: Cloud-VM-Bootstrap-Wire.md §10 (security properties)
    :END:
 
@@ -796,7 +796,7 @@
 
 ** BI5: Second-stage pickup endpoint + in-guest client
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :spec_anchor: Cloud-VM-Bootstrap-Wire.md §5
    :END:
 
@@ -829,7 +829,7 @@
 
 *** Verification
     - test_name: second_stage_round_trip_aws
-      file: crates/ah-cloud-bootstrap/tests/second_stage.rs (NEW)
+      file: crates/ah-cloud-bootstrap/tests/second_stage.rs
       description: |
         INTEGRATION TEST. Spins up a mock HTTPS server backed by a
         rcgen-generated self-signed leaf cert, served via
@@ -844,7 +844,7 @@
       status: passing
 
     - test_name: second_stage_tls_pin_mismatch_rejected
-      file: crates/ah-cloud-bootstrap/tests/second_stage.rs (NEW)
+      file: crates/ah-cloud-bootstrap/tests/second_stage.rs
       description: |
         INTEGRATION TEST. Same mock server as above but the
         descriptor's pin is replaced with all-zeros. The custom
@@ -856,7 +856,7 @@
       status: passing
 
     - test_name: every_bounded_userdata_platform_auto_switches_above_ceiling
-      file: crates/ah-cloud-bootstrap/tests/second_stage.rs (NEW)
+      file: crates/ah-cloud-bootstrap/tests/second_stage.rs
       description: |
         CONFORMANCE TEST. Sweeps every bounded =UserData= platform
         in =PLATFORMS= that advertises
@@ -907,7 +907,7 @@
    land is the green-light for the per-cloud adapter Phase 3
    implementation milestones in Cloud-VM-Adapters.md.
 
-*** Sub-tickets
+*** Deliverables
     - [ ] BI6.aws — AWS EC2 smoke
     - [ ] BI6.gcp — GCP Compute Engine smoke
     - [ ] BI6.azure — Azure VM smoke
@@ -923,7 +923,9 @@
     - [ ] BI6.qemu — QEMU local smoke (both fw_cfg and NoCloud paths)
     - [ ] BI6.hyperv — Hyper-V local smoke (Linux guest first)
 
-*** Verification (per sub-ticket)
+*** Verification
+    *One entry per sub-ticket.*
+
     - test_name: e2e_bootstrap_chain_<platform>
       file: crates/ah-vm/tests/bootstrap_e2e_<platform>.rs (NEW per platform)
       description: |
@@ -934,7 +936,7 @@
         registered exactly one enrollment, =BI3='s leak smoke
         finds no sentinel readable from a non-=ah-enroll= shell,
         destroy the VM.
-      status: not-yet-run
+      status: pending
 
 * References
 

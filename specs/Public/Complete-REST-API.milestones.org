@@ -445,15 +445,19 @@ sandbox-retarget, sandbox-diff, and stash endpoints in its own plan.
 - test_name: test_snapshot_diff_matches_workspace_delta_cases
   description: Snapshot diff covers empty, added, renamed, deleted, and binary file cases with stable file stats and binary markers.
   status: passing
+  file: crates/ah-rest-server/tests/complete_rest_m9_snapshot_diff.rs
 - test_name: test_session_diff_api_uses_snapshot_anchors
   description: Session diff resolves to persisted AgentFS snapshot anchors and stays stable after unrelated live workspace changes.
   status: passing
+  file: crates/ah-rest-server/tests/complete_rest_m9_snapshot_diff.rs
 - test_name: test_legacy_task_diff_deprecation_headers
   description: Legacy task diff remains compatible while returning Deprecation, Sunset, and Warning headers.
   status: passing
+  file: crates/ah-rest-server/tests/complete_rest_m9_snapshot_diff.rs
 - test_name: e2e_complete_rest_m9_task_details_snapshot_diff
   description: Browser-driven Task Details switches between branches and sessions, renders each diff through the snapshot-backed endpoint, and verifies the displayed diff remains stable after unrelated live workspace changes.
   status: passing
+  file: webui/e2e-tests/tests/complete-rest-m9-task-details-snapshot-diff.spec.ts
 
 *** Implementation Details
 Avoid shelling out to =git diff= over the live workspace as the primary
@@ -479,9 +483,11 @@ running sessions and historical moments produce deterministic results.
 - test_name: test_session_branch_from_midpoint_uses_expected_snapshot
   description: Forking from a midpoint moment creates a child session whose base state matches that moment and excludes later parent changes, with parent DAG metadata surviving restart.
   status: passing
+  file: crates/ah-rest-server/tests/complete_rest_m10_session_branching.rs
 - test_name: e2e_complete_rest_m10_session_forking
   description: Scripted task forks at iteration two from a real timeline moment, parent and child continue independently, their workspaces diverge, and REST plus WebUI session DAG views expose the same split.
   status: passing
+  file: crates/ah-rest-server/tests/complete_rest_m10_session_branching.rs
 
 *** Implementation Details
 Do not make this milestone depend on the later full timeline milestone. It
@@ -507,9 +513,11 @@ remain M12.
 - test_name: test_session_file_browsing_range_and_path_safety
   description: File browsing handles pagination, status filters, Range requests, missing files, and traversal rejection.
   status: passing
+  file: crates/ah-rest-server/tests/complete_rest_m11_session_files.rs
 - test_name: e2e_complete_rest_m11_binary_file_preview
   description: Browser-driven Task Details opens metadata and ranged content for text and binary files from a selected session snapshot, while traversal and missing-file cases return safe REST errors.
   status: passing
+  file: webui/e2e-tests/tests/complete-rest-m11-binary-file-preview.spec.ts
 
 *** Implementation Details
 Build one shared path-safety helper for branch and session file reads. The
@@ -535,9 +543,11 @@ from M9 rather than reparsing a full unified diff in the WebUI.
 - test_name: test_session_timeline_seek_round_trip
   description: Seeking to a prior moment reproduces the expected filesystem state and seeking back restores head state.
   status: passed
+  file: crates/ah-rest-server/tests/complete_rest_m12_time_travel.rs
 - test_name: e2e_complete_rest_m12_time_travel_and_branch
   description: Long task records named moments, restarts the server, scrubs the persisted timeline by REST, verifies read-only seek state, and forks from a selected moment without mutating the running branch.
   status: passed
+  file: crates/ah-rest-server/tests/complete_rest_m12_time_travel.rs
 
 *** Implementation Details
 Timeline data should be derived from durable session events and AgentFS
@@ -563,15 +573,18 @@ mutating an active branch without forking.
 - test_name: test_open_ide_deep_link_synthesis
   description: Deep-link helper produces correct local URLs for supported IDE and workspace shapes.
   status: passed
+  file: webui/app/src/viewmodel/__tests__/open-ide-vm.test.ts
 - test_name: story_task_details_open_ide_local_and_remote
   description: Storybook covers local deep-link and remote instructions-popover variants.
   status: passed
 - test_name: e2e_complete_rest_m13_browser_open_ide_modes
   description: Browser-driven Task Details in local mode attempts an agent-harbor://task deep link without server calls, while hosted mode shows copyable SSH/remote IDE instructions and persists IDE preference.
   status: passed
+  file: webui/e2e-tests/tests/complete-rest-m13-open-ide-modes.spec.ts
 - test_name: complete_rest_m13_does_not_define_open_ide_endpoint
   description: Regression guard proves no server-side Open IDE endpoint is registered or added to the coverage matrix.
   status: passed
+  file: tests/unified-e2e/tests/complete_rest_harness.rs
 
 *** Implementation Details
 This milestone is intentionally client-only. The REST spec already rejects a
@@ -602,18 +615,22 @@ handling in the Editor-Support plan.
 - test_name: test_feedback_contract_round_trips_all_types
   description: All feedback request and response variants serialize, validate, and reject invalid payloads.
   status: passed
+  file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
 - test_name: test_feedback_content_serving_security
   description: Content server rejects traversal, applies CSP, enforces size limits, and serves the helper with a stable versioned URL.
   status: passed
+  file: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs
 - test_name: test_feedback_iframe_postmessage_security
   description: WebUI iframe host accepts only valid feedback ids from the sandboxed iframe source and silently drops malicious origins, malformed payloads, and wrong-feedback submissions.
   status: passed
+  file: webui/app/src/components/task-details/__tests__/feedback-postmessage.test.ts
 - test_name: test_rest_client_m17_feedback_wrappers
   description: TypeScript REST client wrappers encode rich feedback CRUD, content, and helper endpoints.
   status: passed
 - test_name: e2e_complete_rest_m17_custom_form_feedback
   description: Agent publishes rich custom-form content and attachments to the real REST server, WebUI renders the sandboxed iframe, submits through the helper postMessage protocol, and the agent-facing REST contract returns typed JSON.
   status: passed
+  file: webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts
 
 *** Implementation Details
 The server feedback CRUD path now supports =custom_form=, rich metadata,
@@ -644,12 +661,15 @@ already owns the TypeScript and Python TaskOrchestrationSDK wrapper work.
 - test_name: test_cli_session_prompt_remote_backend
   description: CLI session prompt sends POST /sessions/{id}/prompt through the remote backend.
   status: passed
+  file: crates/ah-cli/tests/complete_rest_m18_cli.rs
 - test_name: e2e_complete_rest_m18_cli_blackbox_against_server
   description: Spawn the built ah CLI against a running REST server and exercise session prompt, task pause/resume, snapshot diff, branch file preview, feedback respond, and manager channel commands with --json output.
   status: passed
+  file: crates/ah-cli/tests/complete_rest_m18_cli.rs
 - test_name: verify_cli_rest_parity
   description: CLI.md and API.md endpoint-command mappings agree, with planned entries explicitly annotated.
   status: passed
+  file: crates/ah-cli/tests/complete_rest_m18_cli.rs
 
 *** Implementation Details
 Do not revive stale PR #420 diff or feedback shapes. Keep the backend split
@@ -678,15 +698,19 @@ attempting to infer undocumented mappings.
 - test_name: test_sdk_scope_rejects_non_sdk_endpoint
   description: SDK token returns 403 on every endpoint outside the SDK allowlist.
   status: passed
+  file: crates/ah-rest-server/tests/complete_rest_m19_sdk.rs
 - test_name: test_sdk_loop_state_etag_conflict
   description: Concurrent loop-state writes with the same If-Match produce one success and one 412 conflict.
   status: passed
+  file: crates/ah-rest-server/tests/complete_rest_m19_sdk.rs
 - test_name: e2e_complete_rest_m19_sdk_token_inside_manager_agent
   description: Manager agent receives only AH_SDK_TOKEN and AH_SDK_BASE_URL, successfully calls allowed SDK endpoints, and gets 403 from a deliberately attempted full-REST infrastructure endpoint.
   status: passed
+  file: crates/ah-rest-server/tests/complete_rest_m19_sdk.rs
 - test_name: e2e_complete_rest_m19_planning_loop
   description: TypeScript and Python SDK drivers each run the same planning loop, spawn sub-sessions, append milestones, persist loop-state through restart, and never mutate infrastructure knobs.
   status: passed
+  file: crates/ah-rest-server/tests/complete_rest_m19_sdk.rs
 
 *** Implementation Details
 Most M19 endpoints do not exist today. Implement them as a narrow manager API
@@ -749,9 +773,11 @@ annotations and unresolved TODO markers.
 - test_name: verify_complete_rest_coverage_matrix_green
   description: Coverage matrix has no missing implemented REST endpoints or Task Details features.
   status: passed
+  file: tests/unified-e2e/tests/complete_rest_harness.rs
 - test_name: e2e_complete_rest_task_details_full_surface
   description: Fresh server, scripted multi-session task, browser Task Details, CLI spot checks, and final evidence bundle exercise the completed REST-backed surface from task creation through export and feedback completion.
   status: passed
+  file: tests/unified-e2e/tests/complete_rest_m16_final_gate.rs
 
 *** Implementation Details
 The final gate now has a strict coverage-matrix assertion for implemented REST
