@@ -7280,9 +7280,12 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
         collect_rust_files(&root.join(directory), &mut files);
     }
     let mutation_markers = [
+        "crypto_executor: \"ah_crypto_executor\"",
+        "PgNames::with_suffix(",
         "HostedCellUnderTest::boot(",
         "boot_hosted_cell(",
         "boot_hosted_cell_in(",
+        "cleanup_isolated_pg_names(",
         "migrate_hosted_database(",
         "run_migration(",
         "run_postgres_crypto_bootstrap_in(",
@@ -7291,9 +7294,12 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
         "upgrade_legacy_signed_org_context_",
     ];
 
-    // Integration targets map one source file to one nextest binary. The only
-    // unit-test target is kept in its dedicated `request_role_pg_tests.rs`
-    // module, so test-named source files cover both target shapes.
+    // Integration targets map one source file to one nextest binary. Unit-test
+    // modules can live in ordinary production source files, so search the
+    // cfg(test) portion as well as conventionally test-named source files. The
+    // shared-role construction and guarded teardown are conservative mutation
+    // evidence: they catch a fixture that reaches migration through a newly
+    // named wrapper before this catalog learns that wrapper's spelling.
     files
         .into_iter()
         .filter_map(|path| {
@@ -7301,15 +7307,14 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
             if relative == "crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs" {
                 return None;
             }
-            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-            if !relative.contains("/tests/") && !file_name.contains("test") {
-                return None;
-            }
             let source = fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let searchable = searchable_test_source(&relative, &source)
+                .or_else(|| file_name.contains("test").then(|| source.clone()))?;
             mutation_markers
                 .iter()
-                .any(|marker| source.contains(marker))
+                .any(|marker| searchable.contains(marker))
                 .then_some(relative)
         })
         .collect()
@@ -7319,7 +7324,10 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
     let tests = root.join("platform/crates/ah-platform-api/tests");
     let mut discovered = BTreeSet::new();
     let direct_mutation_markers = [
+        "crypto_executor: \"ah_crypto_executor\"",
+        "PgNames::with_suffix(",
         "boot_hosted_cell",
+        "cleanup_isolated_pg_names(",
         "migrate_hosted_database",
         "run_postgres_crypto_bootstrap_in",
         "run_postgres_migrations_in",
@@ -7336,13 +7344,17 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         }
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-        let directly_mutates = direct_mutation_markers.iter().any(|marker| source.contains(marker));
+        let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
+        let searchable = searchable_test_source(&relative, &source)
+            .expect("platform integration source must be searchable");
+        let directly_mutates =
+            direct_mutation_markers.iter().any(|marker| searchable.contains(marker));
         // Generic `run_migrations` is dual-dialect. Treat it as PostgreSQL
         // unless the target proves it only constructs SQLite URLs; this makes a
         // newly added database target fail closed even if it uses a novel
         // PostgreSQL environment-variable or helper name.
         let generic_postgres_migration =
-            source.contains("run_migrations(") && !source.contains("\"sqlite:");
+            searchable.contains("run_migrations(") && !searchable.contains("\"sqlite:");
         if directly_mutates || generic_postgres_migration {
             let binary = path
                 .file_stem()

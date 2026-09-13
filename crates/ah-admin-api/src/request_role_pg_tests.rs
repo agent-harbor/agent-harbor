@@ -202,6 +202,23 @@ async fn assert_login_backends_closed(owner: &AnyPool, login: &str, context: &st
     }
 }
 
+async fn connect_rejected_resolver(
+    database_url: &str,
+    names: PgNames,
+    context: &str,
+) -> Result<HostedApiKeyCredentialResolver, AdminApiError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        HostedApiKeyCredentialResolver::connect(database_url, names),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{context}: a permanent resolver role-switch rejection retried until the test deadline"
+        )
+    })
+}
+
 fn admin_request() -> axum::http::request::Builder {
     Request::builder().header("authorization", format!("Bearer {ADMIN_TOKEN}"))
 }
@@ -332,7 +349,7 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
         ("migration", url.clone()),
         ("request/reused", request_url.clone()),
     ] {
-        let error = HostedApiKeyCredentialResolver::connect(&candidate_url, names.clone())
+        let error = connect_rejected_resolver(&candidate_url, names.clone(), label)
             .await
             .expect_err(&format!(
                 "{label} principal must not become resolver authority"
@@ -365,7 +382,7 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
             ),
         ),
     ] {
-        let error = HostedApiKeyCredentialResolver::connect(&candidate_url, names.clone())
+        let error = connect_rejected_resolver(&candidate_url, names.clone(), label)
             .await
             .expect_err(&format!("{label} must not become resolver authority"));
         assert!(
@@ -404,9 +421,10 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     .execute(&owner)
     .await
     .expect("make isolated owner directly connectable for negative proof");
-    let owner_error = HostedApiKeyCredentialResolver::connect(
+    let owner_error = connect_rejected_resolver(
         &role_url(&url, &names.owner, owner_password),
         names.clone(),
+        "owner resolver rejection",
     )
     .await
     .expect_err("table owner must not become resolver authority");
@@ -424,9 +442,10 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     .execute(&owner)
     .await
     .expect("make isolated worker directly connectable for negative proof");
-    let worker_error = HostedApiKeyCredentialResolver::connect(
+    let worker_error = connect_rejected_resolver(
         &role_url(&url, &names.worker, worker_password),
         names.clone(),
+        "worker resolver rejection",
     )
     .await
     .expect_err("worker must not become resolver authority");
@@ -442,9 +461,10 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     .execute(&owner)
     .await
     .expect("create unsafe maintenance-capable login");
-    let unsafe_error = HostedApiKeyCredentialResolver::connect(
+    let unsafe_error = connect_rejected_resolver(
         &role_url(&url, &unsafe_login, unsafe_password),
         names.clone(),
+        "privileged resolver rejection",
     )
     .await
     .expect_err("CREATEROLE login must not become resolver authority");
@@ -463,9 +483,10 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     .execute(&owner)
     .await
     .expect("create cross-plane maintenance-capable login");
-    let cross_plane_error = HostedApiKeyCredentialResolver::connect(
+    let cross_plane_error = connect_rejected_resolver(
         &role_url(&url, &cross_plane_login, cross_plane_password),
         names.clone(),
+        "cross-plane resolver rejection",
     )
     .await
     .expect_err("worker-reachable login must not become resolver authority");
@@ -535,7 +556,7 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     assert!(catalog_reject_probe.pool().is_closed());
 
     let resolver_catalog_error =
-        HostedApiKeyCredentialResolver::connect(&maintenance_url, names.clone())
+        connect_rejected_resolver(&maintenance_url, names.clone(), "unsafe catalog rejection")
             .await
             .expect_err("resolver accepted a catalog with audit RLS disabled");
     assert!(
