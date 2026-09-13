@@ -644,6 +644,7 @@ dependencies = [
  "agentharborfs-daemon",
  "agentharborfs-proto",
  "ah-ipc",
+ "ah-win-device-map",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "ctor 0.2.9",
@@ -3080,6 +3081,7 @@ dependencies = [
  "ah-proc-contain",
  "ah-sandbox",
  "ah-sandbox-supervisor-proto",
+ "ah-win-device-map",
  "ah-win-image",
  "async-trait",
  "detours-rs",
@@ -3677,6 +3679,10 @@ dependencies = [
  "which 7.0.3",
  "whisper-rs",
 ]
+
+[[package]]
+name = "ah-win-device-map"
+version = "0.4.0"
 
 [[package]]
 name = "ah-win-image"

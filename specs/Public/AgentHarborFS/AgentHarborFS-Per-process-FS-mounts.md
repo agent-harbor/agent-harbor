@@ -177,6 +177,55 @@ Each branch carries its OWN prefix, so a single shared WinFsp host
 process can serve overlays for many different workspaces concurrently
 without the per-host-prefix limitation that an earlier design hit.
 
+##### The device map must be bound per process, not per sandbox
+
+`NtSetInformationProcess(ProcessDeviceMap)` binds the map to **exactly one
+process and is not inherited by its children** — *"This is only used when the
+lookup is occurring within the same process, no other process on the system
+see the new DosDevices map"*
+([Project Zero, "Windows Drivers are True'ly Tricky"](https://projectzero.google/2015/10/windows-drivers-are-truely-tricky.html);
+reproduced on Windows 11 26200).
+
+This matters more in WinFsp mode than anywhere else, because here the device
+map **is** the isolation mechanism: the kernel routes I/O through the WinFsp
+overlay only for paths that resolve through the redirected drive letter. A
+sandbox that binds only the process it launches gives that redirection to the
+shell and to nothing the shell runs — so every compiler, linker and `git`
+invocation in the workload resolves `D:\…` to the real host volume and reads
+and writes the workspace directly. That is an isolation failure, not a
+degradation.
+
+Coverage is obtained by having every process in the sandbox bind the map to
+itself:
+
+1. the launcher publishes the private directory's **absolute** NT object path
+   (`\Sessions\0\DosDevices\<logon-id>\ah-sandbox-<session-id>`) in
+   `AGENTHARBORFS_DEVICE_MAP_DIRECTORY`. It must be the absolute path, not the
+   `\??\…` form: `\??` is rewritten by the object manager against the
+   *reader's* device map, so a `\??\…` name does not resolve in a process that
+   is already bound;
+2. the AgentHarborFS interpose shim — injected in WinFsp mode as well as in
+   interpose mode, and propagated by Detours into every descendant — opens
+   that directory with `DIRECTORY_TRAVERSE` and binds it to itself from its
+   DLL entry point, i.e. before any of the new process's own code runs.
+
+Binding from the DLL entry point is what makes this race-free. Re-binding from
+outside — on a job-object new-process notification, say — cannot be: by the
+time an external watcher learns a process exists, it has already resolved
+paths.
+
+The NT primitive is `crates/ah-win-device-map`
+(`bind_current_process_to_device_map`), whose module documentation carries the
+measurements, including why the private directory must not have a shadow
+directory. Regression coverage lives in
+`crates/ah-sandbox-windows/tests/device_map_lifetime.rs`:
+`per_process_device_map_does_not_reach_descendants_without_a_rebind` pins the
+OS behaviour the design rests on,
+`descendants_see_the_redirected_drive_after_rebinding` proves three process
+levels deep coverage, and
+`interpose_shim_binds_the_device_map_in_its_dll_entry_point` pins the shim's
+half of the contract.
+
 The branch creation API surface: `Request::branch_create_with_prefix`
 on the control protocol; `FsCore::branch_create_from_snapshot_with_prefix`
 on the core; `WinFspOverlayDeviceMap` + `run_in_job_object_with_dlls_and_winfsp_overlay`

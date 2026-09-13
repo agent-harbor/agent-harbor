@@ -236,6 +236,9 @@ members = [
   "crates/ah-vm-provision",
   "crates/ah-vm-recipe",
   "crates/ah-voice",
+  # Windows per-process DOS device-map primitives shared by the sandbox
+  # launcher and the AgentHarborFS interpose shim
+  "crates/ah-win-device-map",
   # Windows PE-image inspection shared by the sandbox launcher and its shim
   "crates/ah-win-image",
   "crates/ah-workflows",
@@ -474,6 +477,7 @@ ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-vm-recipe = { path = "./crates/ah-vm-recipe" }
 ah-voice = { path = "./crates/ah-voice", default-features = false }
+ah-win-device-map = { path = "./crates/ah-win-device-map" }
 ah-win-image = { path = "./crates/ah-win-image" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }

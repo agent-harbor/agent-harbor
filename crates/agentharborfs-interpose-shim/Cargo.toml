@@ -43,6 +43,10 @@ scopeguard = "1.2"
 [target.'cfg(windows)'.dependencies]
 agentharborfs-daemon = { workspace = true }
 ah-ipc = { workspace = true }
+# Per-process DOS device-map primitives. Dependency-free by design (see the
+# crate's Cargo.toml): `bind_current_process_to_device_map` is called from
+# this cdylib's DLL entry point, under the loader lock.
+ah-win-device-map = { workspace = true }
 detours-rs = "0.2.0"
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",

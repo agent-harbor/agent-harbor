@@ -238,6 +238,12 @@ pub fn init() {
     // uses to propagate injection to grandchildren.
     process_hooks::init_child_propagation();
 
+    // Bind this process to the sandbox's private DOS device map, if the
+    // launcher installed one.  MUST happen before any path is resolved in
+    // this process — see `bind_private_device_map` for why the shim, and
+    // not the launcher, is the only place this can be done for descendants.
+    bind_private_device_map();
+
     // Initialise the per-hook log gate from the environment.  This is a
     // single AtomicBool write; every subsequent hook invocation does a
     // relaxed load and short-circuits to no-op when disabled (see
@@ -1344,6 +1350,129 @@ pub fn ensure_connected() -> bool {
                 log::log_line_unconditional(&format!("WARNING: failed to connect to daemon: {e}"));
             }
             false
+        }
+    }
+}
+
+/// Outcome of this process's attempt to bind the sandbox's private DOS
+/// device map, for diagnostics and for tests that need to distinguish
+/// "no device map configured" from "configured and bound" from
+/// "configured and FAILED".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceMapBindStatus {
+    /// The launcher did not publish a device-map directory, so there is
+    /// nothing to bind (e.g. `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0`, or a
+    /// shim loaded outside a sandbox).
+    NotConfigured,
+    /// `NtSetInformationProcess(ProcessDeviceMap)` succeeded for this
+    /// process.
+    Bound,
+    /// A directory was published but binding it failed. The sandbox's
+    /// drive-letter redirection does NOT cover this process.
+    Failed,
+}
+
+/// Set once by [`bind_private_device_map`]; read by
+/// [`device_map_bind_status`].
+///
+/// A plain atomic rather than a `OnceCell`, because MSYS2/Cygwin fork
+/// emulation copies initialised static memory into the child: the child's
+/// own ctor runs again and must be able to overwrite an inherited `Bound`
+/// with its own (independently determined) result.
+static DEVICE_MAP_BIND_STATUS: AtomicU32 = AtomicU32::new(0);
+
+const DEVICE_MAP_STATUS_NOT_CONFIGURED: u32 = 0;
+const DEVICE_MAP_STATUS_BOUND: u32 = 1;
+const DEVICE_MAP_STATUS_FAILED: u32 = 2;
+
+/// Report whether this process is covered by the sandbox's private device
+/// map. See [`bind_private_device_map`].
+pub fn device_map_bind_status() -> DeviceMapBindStatus {
+    match DEVICE_MAP_BIND_STATUS.load(Ordering::Acquire) {
+        DEVICE_MAP_STATUS_BOUND => DeviceMapBindStatus::Bound,
+        DEVICE_MAP_STATUS_FAILED => DeviceMapBindStatus::Failed,
+        _ => DeviceMapBindStatus::NotConfigured,
+    }
+}
+
+/// Bind THIS process to the private DOS device map the sandbox launcher
+/// created, named by [`ah_win_device_map::ENV_DEVICE_MAP_DIRECTORY`].
+///
+/// # Why the shim has to do this
+///
+/// `NtSetInformationProcess(ProcessDeviceMap)` applies to the single
+/// process it is called on and is **not inherited by child processes** —
+/// "This is only used when the lookup is occurring within the same process,
+/// no other process on the system see the new DosDevices map" (James
+/// Forshaw, Google Project Zero,
+/// <https://projectzero.google/2015/10/windows-drivers-are-truely-tricky.html>;
+/// reproduced on Windows 11 26200). The launcher can only bind the one
+/// process it creates, so without this call the sandbox's drive-letter
+/// redirection stops at the top-level child: `bash` sees it, and everything
+/// `bash` runs — the compilers, linkers and git invocations that constitute
+/// the actual workload — resolves the workspace drive letter straight to
+/// the host volume.
+///
+/// The shim is the right place because Detours propagates it into every
+/// descendant (`process_hooks::init_child_propagation`), and because a DLL
+/// entry point runs *before* the new process's own code. That ordering is
+/// what makes this race-free; re-binding from outside, on a job-object
+/// new-process notification, cannot be — by the time the launcher is told a
+/// process exists, it has already resolved paths.
+///
+/// This is read-only with respect to the map: the directory is opened with
+/// `DIRECTORY_TRAVERSE` only (see
+/// [`ah_win_device_map::bind_current_process_to_device_map`]), so a
+/// sandboxed process cannot install its own drive-letter symlinks and
+/// redirect itself back out of the overlay. The named objects are owned by
+/// handles the launcher holds for the sandbox's lifetime.
+///
+/// # Failure policy
+///
+/// A failure is recorded and logged, but does **not** terminate the
+/// process, even under `AGENTHARBORFS_INTERPOSE_FAIL_FAST`. We are inside
+/// `DllMain`, holding the loader lock: calling `ExitProcess` (which
+/// `std::process::exit` does) from there deadlocks against the loader
+/// waiting on DLL-initialisation completion. The daemon-connection
+/// fail-fast path can exit because it runs in the lazy-init phase, after
+/// the loader lock is released. Callers that need to assert coverage read
+/// [`device_map_bind_status`].
+///
+/// # Loader-lock safety
+///
+/// `std::env::var` (already used throughout this ctor) plus two ntdll
+/// syscall stubs and one `GetCurrentProcess`. No module load, no file I/O
+/// unless logging is explicitly enabled.
+fn bind_private_device_map() {
+    let Ok(directory) = std::env::var(ah_win_device_map::ENV_DEVICE_MAP_DIRECTORY) else {
+        DEVICE_MAP_BIND_STATUS.store(DEVICE_MAP_STATUS_NOT_CONFIGURED, Ordering::Release);
+        return;
+    };
+    if directory.trim().is_empty() {
+        DEVICE_MAP_BIND_STATUS.store(DEVICE_MAP_STATUS_NOT_CONFIGURED, Ordering::Release);
+        return;
+    }
+    match ah_win_device_map::bind_current_process_to_device_map(&directory) {
+        Ok(()) => {
+            DEVICE_MAP_BIND_STATUS.store(DEVICE_MAP_STATUS_BOUND, Ordering::Release);
+            if log::is_enabled() {
+                log::log_line(&format!(
+                    "device-map bound pid={} directory={directory}",
+                    std::process::id()
+                ));
+            }
+        }
+        Err(err) => {
+            DEVICE_MAP_BIND_STATUS.store(DEVICE_MAP_STATUS_FAILED, Ordering::Release);
+            // Unconditional: an unbound process is outside the sandbox's
+            // drive-letter redirection, which in WinFsp mode means it
+            // resolves the workspace drive to the HOST volume. That must
+            // never be silent, whatever the log gate says.
+            log::log_line_unconditional(&format!(
+                "WARNING: failed to bind private device map {directory} for pid {}: {err}. \
+                 This process is NOT covered by the sandbox's drive-letter redirection.",
+                std::process::id()
+            ));
         }
     }
 }

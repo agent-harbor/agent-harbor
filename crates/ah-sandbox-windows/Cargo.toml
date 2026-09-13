@@ -24,6 +24,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+ah-win-device-map = { workspace = true }
 detours-rs = "0.2.0"
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",

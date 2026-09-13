@@ -586,8 +586,65 @@ fn run_in_job_object_with_dlls_and_device_map(
         let cwd_wide: Vec<u16> =
             working_dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
 
-        // Build environment block from provided env_vars
+        // Build environment block from provided env_vars.
         let mut sorted_env: Vec<(String, String)> = env_vars.to_vec();
+
+        // Hand the private device-map directory's NT object path to the
+        // sandbox so every process inside it can bind the map to ITSELF.
+        //
+        // This is not a convenience: `NtSetInformationProcess(
+        // ProcessDeviceMap)` applies to exactly one process and is NOT
+        // inherited by its children (see `ah_win_device_map`'s module docs
+        // for the citation and the measurement). Binding only the child we
+        // launch therefore covers the shell and nothing the shell runs —
+        // which is the entire workload. The AgentHarborFS interpose shim,
+        // which Detours propagates into every descendant, re-binds the map
+        // from its DLL entry point, i.e. before any of the new process's own
+        // code executes. Re-binding from the outside instead (on a
+        // job-object new-process notification) cannot be race-free: by the
+        // time an external watcher learns a process exists, it has run.
+        //
+        // The variable is REPLACED, never merged: `env_vars` is often
+        // `std::env::vars()` from a parent that may itself be inside a
+        // sandbox, and inheriting a stale directory name would bind the
+        // child to the wrong session's map. When there is no device map we
+        // strip the variable for the same reason.
+        sorted_env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case(device_map_per_process::ENV_DEVICE_MAP_DIRECTORY)
+        });
+        // The published name is the ABSOLUTE object-namespace path, not the
+        // `\??\…` form the launcher creates the directory under. `\??` is
+        // rewritten per-process by the object manager — to the reader's own
+        // device map if it has one — so a `\??\…` name means something
+        // different in a process that has already bound the map (the
+        // top-level child, which we bind below) than in one that has not.
+        // See `ah_win_device_map::absolute_device_map_directory`.
+        //
+        // All plans in `device_maps` share one session id and therefore one
+        // private directory (see the loop below), so the first is
+        // representative.
+        if let Some(plan) = device_maps.first() {
+            let directory = device_map_per_process::sandbox_device_map_directory(plan.session_id)
+                .map_err(|e| {
+                format!(
+                    "{label} directory name invalid: {e}",
+                    label = plan.diag_label
+                )
+            })?;
+            let published =
+                ah_win_device_map::absolute_device_map_directory(&directory).map_err(|e| {
+                    format!(
+                        "{label}: cannot resolve {directory} to an absolute NT \
+                         object path: {e}",
+                        label = plan.diag_label
+                    )
+                })?;
+            sorted_env.push((
+                device_map_per_process::ENV_DEVICE_MAP_DIRECTORY.to_string(),
+                published,
+            ));
+        }
+
         sorted_env.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
 
         let mut env_block: Vec<u16> = Vec::new();
