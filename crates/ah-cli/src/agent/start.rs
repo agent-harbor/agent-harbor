@@ -3946,6 +3946,19 @@ impl AgentStartArgs {
 
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
+        // Validate before acquiring an external execution boundary, but enter
+        // the delegated scope before credentials, workspace preparation, or
+        // recorder-environment scrubbing can create state that a re-exec would
+        // lose or duplicate. The inner invocation consumes the private scope
+        // marker here and carries this root through to sandbox construction.
+        self.validate_args()?;
+        #[cfg(target_os = "linux")]
+        let delegated_cgroup_root = if self.sandbox && self.sandbox_type == "local" {
+            Some(crate::sandbox::acquire_delegated_cgroup_root()?)
+        } else {
+            None
+        };
+
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = self.resolve_credentials().await?;
 
@@ -3958,9 +3971,6 @@ impl AgentStartArgs {
             resolved_credentials = ?matches!(resolved_credentials, ResolvedCredentials::Account(_)),
             "AgentStartArgs::run() called"
         );
-
-        // Validate command-line arguments
-        self.validate_args()?;
 
         // Desktop session lifecycle — must be created before agent starts
         // and kept alive until agent exits. When this goes out of scope,
@@ -4650,8 +4660,12 @@ impl AgentStartArgs {
                     }
                 });
 
-                #[allow(deprecated)]
-                let mut sandbox = crate::sandbox::create_sandbox_from_args(
+                let delegated_cgroup_root = delegated_cgroup_root.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Linux local sandbox reached construction without a delegated cgroup root"
+                    )
+                })?;
+                let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
                     self.allow_containers.unwrap_or(true),
                     allow_kvm,
@@ -4660,6 +4674,7 @@ impl AgentStartArgs {
                     &extended_mount_rw,
                     &self.overlay,
                     Some(&config.working_dir),
+                    delegated_cgroup_root,
                 )?;
 
                 tracing::debug!("Linux sandbox: sandbox configuration created successfully");
