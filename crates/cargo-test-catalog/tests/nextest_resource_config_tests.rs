@@ -56,6 +56,7 @@ const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
+    "package(ah-admin-api) & binary(hosted_portal_pg)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-migrate) & binary(migration_pg)",
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
@@ -91,6 +92,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-admin-api",
         cargo_target_args: &["--lib"],
         nextest_target: "ah-admin-api",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-admin-api/tests/hosted_portal_pg.rs",
+        package: "ah-admin-api",
+        cargo_target_args: &["--test", "hosted_portal_pg"],
+        nextest_target: "ah-admin-api::hosted_portal_pg",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-m16-redteam-check/tests/m16_redteam.rs",
