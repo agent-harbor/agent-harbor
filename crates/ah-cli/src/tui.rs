@@ -2897,6 +2897,7 @@ mod tests {
     use super::*;
     use ah_core::RepositoriesEnumerator;
     use ah_local_db::connection::Database;
+    use clap::CommandFactory;
     // Only consumed by the `#[cfg(unix)]` `FakeTmuxSessionMultiplexer`
     // `Multiplexer` impl below; gate to match.
     #[cfg(unix)]
@@ -2905,6 +2906,99 @@ mod tests {
     // tmux tests use (those tests drive a real `tmux` subprocess).
     #[cfg(unix)]
     use std::sync::{Mutex, OnceLock};
+
+    const AGENTHARBORFS_WIRE_VALUES: [(&str, FsSnapshotsType); 4] = [
+        ("agentharborfs", FsSnapshotsType::AgentHarborFs),
+        ("agentharborfs-fuse", FsSnapshotsType::AgentHarborFsFuse),
+        (
+            "agentharborfs-interpose",
+            FsSnapshotsType::AgentHarborFsInterpose,
+        ),
+        ("agentharborfs-fskit", FsSnapshotsType::AgentHarborFsFskit),
+    ];
+
+    const ACCIDENTAL_SPLIT_AGENTHARBORFS_VALUES: [&str; 4] = [
+        "agent-harbor-fs",
+        "agent-harbor-fs-fuse",
+        "agent-harbor-fs-interpose",
+        "agent-harbor-fs-fskit",
+    ];
+
+    #[test]
+    fn fs_snapshots_type_parses_documented_agentharborfs_cli_values() {
+        for (wire_value, expected) in AGENTHARBORFS_WIRE_VALUES {
+            assert_eq!(
+                FsSnapshotsType::from_str(wire_value, false),
+                Ok(expected),
+                "documented --fs-snapshots value {wire_value:?} must remain stable"
+            );
+        }
+
+        assert_eq!(
+            FsSnapshotsType::from_str("agentharborfs-winfsp", false),
+            Ok(FsSnapshotsType::AgentHarborFsFuse),
+            "the documented WinFSP compatibility alias must remain accepted"
+        );
+    }
+
+    #[test]
+    fn fs_snapshots_help_exposes_canonical_agentharborfs_values() {
+        let command = crate::Cli::command();
+        let fs_snapshots_arg = command
+            .get_arguments()
+            .find(|argument| argument.get_long() == Some("fs-snapshots"))
+            .expect("root CLI must expose --fs-snapshots");
+        let possible_values: Vec<_> = fs_snapshots_arg
+            .get_possible_values()
+            .into_iter()
+            .map(|value| value.get_name().to_owned())
+            .collect();
+
+        for (wire_value, _) in AGENTHARBORFS_WIRE_VALUES {
+            assert!(
+                possible_values.iter().any(|value| value == wire_value),
+                "--fs-snapshots possible values must include {wire_value:?}: {possible_values:?}"
+            );
+        }
+        for accidental_value in ACCIDENTAL_SPLIT_AGENTHARBORFS_VALUES {
+            assert!(
+                possible_values.iter().all(|value| value != accidental_value),
+                "--fs-snapshots possible values must not expose accidental Rust identifier spelling {accidental_value:?}: {possible_values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fs_snapshots_type_serde_preserves_agentharborfs_wire_values() {
+        for (wire_value, variant) in AGENTHARBORFS_WIRE_VALUES {
+            assert_eq!(
+                serde_json::to_string(&variant).expect("serialize FsSnapshotsType"),
+                format!("\"{wire_value}\""),
+                "serialized FsSnapshotsType value must remain stable"
+            );
+            assert_eq!(
+                serde_json::from_str::<FsSnapshotsType>(&format!("\"{wire_value}\""))
+                    .expect("deserialize documented FsSnapshotsType value"),
+                variant,
+                "documented FsSnapshotsType value {wire_value:?} must deserialize"
+            );
+        }
+    }
+
+    #[test]
+    fn fs_snapshots_type_rejects_accidental_split_agentharborfs_values() {
+        for accidental_value in ACCIDENTAL_SPLIT_AGENTHARBORFS_VALUES {
+            assert!(
+                FsSnapshotsType::from_str(accidental_value, false).is_err(),
+                "accidental CLI spelling {accidental_value:?} must not become public API"
+            );
+            assert!(
+                serde_json::from_str::<FsSnapshotsType>(&format!("\"{accidental_value}\""))
+                    .is_err(),
+                "accidental Serde spelling {accidental_value:?} must not become public API"
+            );
+        }
+    }
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;

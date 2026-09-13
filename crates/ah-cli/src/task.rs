@@ -3672,45 +3672,178 @@ mod tests {
         }
     }
 
-    struct ZfsSnapshotCleanup {
-        snapshots: Vec<ah_fs_snapshots::SnapshotRef>,
+    trait ZfsSnapshotCleanupBackend {
+        fn list_snapshot_ids(&mut self, workspace: &Path) -> Result<HashSet<String>>;
+
+        fn delete_snapshot(&mut self, snapshot: &ah_fs_snapshots::SnapshotRef) -> Result<()>;
     }
 
-    impl ZfsSnapshotCleanup {
-        fn new(snapshots: Vec<ah_fs_snapshots::SnapshotRef>) -> Self {
-            Self { snapshots }
+    struct LiveZfsSnapshotCleanupBackend;
+
+    impl ZfsSnapshotCleanupBackend for LiveZfsSnapshotCleanupBackend {
+        fn list_snapshot_ids(&mut self, workspace: &Path) -> Result<HashSet<String>> {
+            zfs_snapshot_ids_for(workspace)
         }
 
-        fn cleanup(mut self) -> Result<()> {
+        fn delete_snapshot(&mut self, snapshot: &ah_fs_snapshots::SnapshotRef) -> Result<()> {
             use ah_fs_snapshots::FsSnapshotProvider;
 
-            let provider = ah_fs_snapshots::ZfsProvider::new();
-            while let Some(snapshot) = self.snapshots.last() {
-                provider.delete_snapshot(snapshot).map_err(|error| {
-                    anyhow::anyhow!(
-                        "failed to delete test ZFS snapshot {}: {}",
-                        snapshot.id,
-                        error
+            ah_fs_snapshots::ZfsProvider::new()
+                .delete_snapshot(snapshot)
+                .map_err(anyhow::Error::from)
+        }
+    }
+
+    struct ZfsSnapshotCleanup<B: ZfsSnapshotCleanupBackend = LiveZfsSnapshotCleanupBackend> {
+        workspace: PathBuf,
+        baseline_snapshot_ids: HashSet<String>,
+        owned_snapshot_manifest: PathBuf,
+        backend: B,
+        reclaimed_snapshot_ids: HashSet<String>,
+        cleaned: bool,
+    }
+
+    impl ZfsSnapshotCleanup<LiveZfsSnapshotCleanupBackend> {
+        fn arm(workspace: &Path, owned_snapshot_manifest: PathBuf) -> Result<Self> {
+            Self::arm_with_backend(
+                workspace,
+                owned_snapshot_manifest,
+                LiveZfsSnapshotCleanupBackend,
+            )
+        }
+    }
+
+    impl<B: ZfsSnapshotCleanupBackend> ZfsSnapshotCleanup<B> {
+        fn arm_with_backend(
+            workspace: &Path,
+            owned_snapshot_manifest: PathBuf,
+            mut backend: B,
+        ) -> Result<Self> {
+            fs::write(&owned_snapshot_manifest, "").with_context(|| {
+                format!(
+                    "initialize owned ZFS snapshot manifest {}",
+                    owned_snapshot_manifest.display()
+                )
+            })?;
+            Ok(Self {
+                workspace: workspace.to_path_buf(),
+                baseline_snapshot_ids: backend.list_snapshot_ids(workspace)?,
+                owned_snapshot_manifest,
+                backend,
+                reclaimed_snapshot_ids: HashSet::new(),
+                cleaned: false,
+            })
+        }
+
+        fn owned_snapshot_ids(&self) -> Result<Vec<String>> {
+            let contents =
+                fs::read_to_string(&self.owned_snapshot_manifest).with_context(|| {
+                    format!(
+                        "read owned ZFS snapshot manifest {}",
+                        self.owned_snapshot_manifest.display()
                     )
                 })?;
-                self.snapshots.pop();
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for (line_number, line) in contents.lines().enumerate() {
+                let id = line.trim();
+                anyhow::ensure!(
+                    !id.is_empty() && id.contains('@') && !id.chars().any(char::is_control),
+                    "invalid ZFS snapshot ID on line {} of {}",
+                    line_number + 1,
+                    self.owned_snapshot_manifest.display()
+                );
+                anyhow::ensure!(
+                    !self.baseline_snapshot_ids.contains(id),
+                    "owned snapshot manifest {} contains baseline snapshot {id}",
+                    self.owned_snapshot_manifest.display()
+                );
+                if seen.insert(id.to_string()) {
+                    ids.push(id.to_string());
+                }
             }
-            Ok(())
+            Ok(ids)
+        }
+
+        fn cleanup(&mut self) -> Result<()> {
+            if self.cleaned {
+                return Ok(());
+            }
+
+            let owned_snapshot_ids = self.owned_snapshot_ids()?;
+            let mut failures = Vec::new();
+            for id in owned_snapshot_ids.iter().rev() {
+                if self.reclaimed_snapshot_ids.contains(id) {
+                    continue;
+                }
+                let snapshot = ah_fs_snapshots::SnapshotRef {
+                    id: id.clone(),
+                    label: None,
+                    provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+                    meta: HashMap::new(),
+                };
+                match self.backend.delete_snapshot(&snapshot) {
+                    Ok(()) => {
+                        self.reclaimed_snapshot_ids.insert(id.clone());
+                    }
+                    Err(error) => failures.push(format!(
+                        "failed to delete owned ZFS snapshot {id}: {error:#}"
+                    )),
+                }
+            }
+
+            match self.backend.list_snapshot_ids(&self.workspace) {
+                Ok(final_snapshot_ids) => {
+                    let residual_owned: Vec<_> = owned_snapshot_ids
+                        .iter()
+                        .filter(|id| final_snapshot_ids.contains(*id))
+                        .cloned()
+                        .collect();
+                    self.reclaimed_snapshot_ids.extend(
+                        owned_snapshot_ids
+                            .iter()
+                            .filter(|id| !final_snapshot_ids.contains(*id))
+                            .cloned(),
+                    );
+                    if !residual_owned.is_empty() {
+                        failures.push(format!(
+                            "owned ZFS snapshots remain after cleanup: {residual_owned:?}"
+                        ));
+                    }
+                    let missing_baseline: Vec<_> = self
+                        .baseline_snapshot_ids
+                        .difference(&final_snapshot_ids)
+                        .cloned()
+                        .collect();
+                    if !missing_baseline.is_empty() {
+                        failures.push(format!(
+                            "pre-existing ZFS snapshots disappeared during cleanup: {missing_baseline:?}"
+                        ));
+                    }
+                }
+                Err(error) => failures.push(format!(
+                    "failed to verify ZFS snapshot inventory after cleanup: {error:#}"
+                )),
+            }
+
+            if failures.is_empty() {
+                self.cleaned = true;
+                Ok(())
+            } else {
+                anyhow::bail!(failures.join("; "))
+            }
         }
     }
 
-    impl Drop for ZfsSnapshotCleanup {
+    impl<B: ZfsSnapshotCleanupBackend> Drop for ZfsSnapshotCleanup<B> {
         fn drop(&mut self) {
-            use ah_fs_snapshots::FsSnapshotProvider;
-
-            let provider = ah_fs_snapshots::ZfsProvider::new();
-            for snapshot in self.snapshots.drain(..).rev() {
-                if let Err(error) = provider.delete_snapshot(&snapshot) {
-                    eprintln!(
-                        "failed to delete test ZFS snapshot {} during unwind: {}",
-                        snapshot.id, error
-                    );
-                }
+            if let Err(error) = self.cleanup() {
+                tracing::error!(
+                    workspace = %self.workspace.display(),
+                    manifest = %self.owned_snapshot_manifest.display(),
+                    error = %error,
+                    "failed to reclaim owned ZFS snapshots during test cleanup"
+                );
             }
         }
     }
@@ -3812,6 +3945,231 @@ mod tests {
             .list_snapshots(path)
             .map(|snapshots| snapshots.into_iter().map(|snapshot| snapshot.snapshot.id).collect())
             .map_err(|error| anyhow::anyhow!(error))
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeZfsSnapshotCleanupState {
+        inventory: HashSet<String>,
+        attempted_deletes: Vec<String>,
+        delete_failures_remaining: HashMap<String, usize>,
+    }
+
+    #[derive(Clone)]
+    struct FakeZfsSnapshotCleanupBackend {
+        state: std::rc::Rc<std::cell::RefCell<FakeZfsSnapshotCleanupState>>,
+    }
+
+    impl FakeZfsSnapshotCleanupBackend {
+        fn new(inventory: impl IntoIterator<Item = &'static str>) -> Self {
+            Self {
+                state: std::rc::Rc::new(std::cell::RefCell::new(FakeZfsSnapshotCleanupState {
+                    inventory: inventory.into_iter().map(str::to_string).collect(),
+                    ..FakeZfsSnapshotCleanupState::default()
+                })),
+            }
+        }
+    }
+
+    impl ZfsSnapshotCleanupBackend for FakeZfsSnapshotCleanupBackend {
+        fn list_snapshot_ids(&mut self, _workspace: &Path) -> Result<HashSet<String>> {
+            Ok(self.state.borrow().inventory.clone())
+        }
+
+        fn delete_snapshot(&mut self, snapshot: &ah_fs_snapshots::SnapshotRef) -> Result<()> {
+            let mut state = self.state.borrow_mut();
+            state.attempted_deletes.push(snapshot.id.clone());
+            if let Some(remaining) = state.delete_failures_remaining.get_mut(&snapshot.id) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    anyhow::bail!("injected delete failure for {}", snapshot.id);
+                }
+            }
+            state.inventory.remove(&snapshot.id);
+            Ok(())
+        }
+    }
+
+    fn append_owned_zfs_snapshot(manifest: &Path, snapshot_id: &str) -> Result<()> {
+        writeln!(
+            fs::OpenOptions::new().append(true).open(manifest)?,
+            "{snapshot_id}"
+        )?;
+        Ok(())
+    }
+
+    fn write_zfs_snapshot_manifest_wrapper(path: &Path) -> Result<()> {
+        // The wrapper records only the canonical ID emitted by a successful
+        // `ah agent fs snapshot`. This gives the test exact deletion authority
+        // without treating unrelated dataset-wide inventory changes as owned.
+        // SIGKILL cannot run this process's Drop implementation. The durable
+        // intent committed by `take_durable_zfs_snapshot` before allocation
+        // makes such residue attributable, but retained snapshots are held by
+        // automatic reconciliation and require explicit/manual GC. This guard
+        // proves only ordinary return and Drop cleanup.
+        let script = r#"#!/bin/sh
+set -eu
+output_file="${AH_TEST_ZFS_SNAPSHOT_MANIFEST}.output.$$"
+trap 'rm -f "$output_file"' EXIT HUP INT TERM
+if "$AH_TEST_ZFS_SNAPSHOT_BINARY" agent fs snapshot "$@" >"$output_file"; then
+    sed -n 's/^snapshot://p' "$output_file" >>"$AH_TEST_ZFS_SNAPSHOT_MANIFEST"
+    cat "$output_file"
+else
+    status=$?
+    cat "$output_file"
+    exit "$status"
+fi
+"#;
+        fs::write(path, script)
+            .with_context(|| format!("write ZFS snapshot manifest wrapper {}", path.display()))
+    }
+
+    #[test]
+    fn zfs_snapshot_cleanup_deletes_only_manifest_owned_snapshots() -> Result<()> {
+        let log_dir =
+            unique_task_test_log_dir("zfs_snapshot_cleanup_deletes_only_manifest_owned_snapshots");
+        let log_path = log_dir.join("full-output.log");
+        let manifest = log_dir.join("owned-snapshots.txt");
+        let backend = FakeZfsSnapshotCleanupBackend::new(["pool/data@pre-existing"]);
+        let state = backend.state.clone();
+        let mut cleanup = ZfsSnapshotCleanup::arm_with_backend(
+            Path::new("/test/workspace"),
+            manifest.clone(),
+            backend,
+        )?;
+        {
+            let mut state = state.borrow_mut();
+            state.inventory.insert("pool/data@owned".to_string());
+            state.inventory.insert("pool/data@foreign-concurrent".to_string());
+        }
+        append_owned_zfs_snapshot(&manifest, "pool/data@owned")?;
+
+        cleanup.cleanup()?;
+        let state = state.borrow();
+        fs::write(&log_path, format!("state={state:#?}\n"))?;
+        assert_eq!(
+            state.attempted_deletes,
+            ["pool/data@owned"],
+            "cleanup must derive deletion authority only from the owned manifest; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            state.inventory,
+            HashSet::from([
+                "pool/data@pre-existing".to_string(),
+                "pool/data@foreign-concurrent".to_string(),
+            ]),
+            "cleanup must preserve baseline and foreign concurrent snapshots; log={}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zfs_snapshot_cleanup_attempts_all_owned_snapshots_and_reports_residuals() -> Result<()> {
+        let log_dir = unique_task_test_log_dir(
+            "zfs_snapshot_cleanup_attempts_all_owned_snapshots_and_reports_residuals",
+        );
+        let log_path = log_dir.join("full-output.log");
+        let manifest = log_dir.join("owned-snapshots.txt");
+        let backend = FakeZfsSnapshotCleanupBackend::new(["pool/data@pre-existing"]);
+        let state = backend.state.clone();
+        let mut cleanup = ZfsSnapshotCleanup::arm_with_backend(
+            Path::new("/test/workspace"),
+            manifest.clone(),
+            backend,
+        )?;
+        {
+            let mut state = state.borrow_mut();
+            state.inventory.extend([
+                "pool/data@owned-a".to_string(),
+                "pool/data@owned-b".to_string(),
+            ]);
+            state.delete_failures_remaining.insert("pool/data@owned-b".to_string(), 1);
+        }
+        append_owned_zfs_snapshot(&manifest, "pool/data@owned-a")?;
+        append_owned_zfs_snapshot(&manifest, "pool/data@owned-b")?;
+
+        let error =
+            cleanup.cleanup().expect_err("a failed owned deletion must fail normal cleanup");
+        let error_text = format!("{error:#}");
+        drop(cleanup);
+        let state = state.borrow();
+        fs::write(
+            &log_path,
+            format!("first_error={error_text}\nstate={state:#?}\n"),
+        )?;
+        assert_eq!(
+            state.attempted_deletes,
+            [
+                "pool/data@owned-b",
+                "pool/data@owned-a",
+                "pool/data@owned-b",
+            ],
+            "normal cleanup must continue after failure and Drop must retry only the residual; log={}",
+            log_path.display()
+        );
+        assert!(
+            error_text.contains("failed to delete owned ZFS snapshot pool/data@owned-b")
+                && error_text.contains("owned ZFS snapshots remain after cleanup")
+                && error_text.contains("pool/data@owned-b"),
+            "the aggregate error must report both the failed operation and residual inventory; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            state.inventory,
+            HashSet::from(["pool/data@pre-existing".to_string()]),
+            "Drop retry must reclaim the residual without touching the baseline; log={}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zfs_snapshot_cleanup_drop_reclaims_manifest_owned_allocation_after_error() -> Result<()> {
+        let log_dir = unique_task_test_log_dir(
+            "zfs_snapshot_cleanup_drop_reclaims_manifest_owned_allocation_after_error",
+        );
+        let log_path = log_dir.join("full-output.log");
+        let manifest = log_dir.join("owned-snapshots.txt");
+        let backend = FakeZfsSnapshotCleanupBackend::new(["pool/data@pre-existing"]);
+        let state = backend.state.clone();
+
+        let operation = (|| -> Result<()> {
+            let _cleanup = ZfsSnapshotCleanup::arm_with_backend(
+                Path::new("/test/workspace"),
+                manifest.clone(),
+                backend,
+            )
+            .expect("arm cleanup before injected allocation");
+            state.borrow_mut().inventory.insert("pool/data@owned-before-error".to_string());
+            append_owned_zfs_snapshot(&manifest, "pool/data@owned-before-error")
+                .expect("record exact successful allocation");
+            anyhow::bail!("injected operation failure after allocation")
+        })();
+
+        let state = state.borrow();
+        fs::write(
+            &log_path,
+            format!("operation={operation:?}\nstate={state:#?}\n"),
+        )?;
+        assert!(
+            operation.is_err(),
+            "the injected operation must return through the armed guard; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            state.attempted_deletes,
+            ["pool/data@owned-before-error"],
+            "the actual Drop path must reclaim the manifest-owned allocation after error; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            state.inventory,
+            HashSet::from(["pool/data@pre-existing".to_string()]),
+            "error cleanup must preserve the baseline; log={}",
+            log_path.display()
+        );
+        Ok(())
     }
 
     fn base_task_args() -> TaskCreateArgs {
@@ -7045,6 +7403,7 @@ exit {}
 
     /// Tests agent start creates ZFS snapshots during execution.
     #[test]
+    #[serial_test::file_serial(zfs_snapshot_lifecycle)]
     fn integration_test_agent_start_fs_snapshots() -> Result<()> {
         // This exercises the real ZFS SUBSTRATE, not just the write-ahead
         // ledger protocol: it shells out to the `zfs` userland, needs a mounted
@@ -7136,13 +7495,23 @@ exit {}
         // Initialize git repo using the shared helper
         ah_repo::test_helpers::initialize_git_repo(&repo_dir)
             .map_err(|e| anyhow::anyhow!("Failed to initialize git repo: {}", e))?;
-        let baseline_snapshot_ids = zfs_snapshot_ids_for(&repo_dir)?;
+        let owned_snapshot_manifest = log_dir.join("owned-zfs-snapshots.txt");
+        let checkpoint_wrapper = log_dir.join("zfs-checkpoint-wrapper.sh");
+        write_zfs_snapshot_manifest_wrapper(&checkpoint_wrapper)?;
+        // Arm cleanup before the first checkpoint subprocess can allocate a
+        // snapshot. The wrapper records each successful checkpoint's exact ID;
+        // baseline inventory remains verification data, never deletion authority.
+        let mut snapshot_cleanup =
+            ZfsSnapshotCleanup::arm(&repo_dir, owned_snapshot_manifest.clone())?;
+        let baseline_snapshot_ids = snapshot_cleanup.baseline_snapshot_ids.clone();
 
-        // Build the checkpoint command with full path to ah binary
-        let ah_binary_path = get_ah_binary_path().to_string_lossy().to_string();
-        let checkpoint_cmd = format!("{} agent fs snapshot", ah_binary_path);
-        // Also create a simple test file to verify checkpoint is called
-        let checkpoint_cmd = checkpoint_cmd.to_string();
+        // The built-in demo has exactly two agentToolUse events and invokes one
+        // checkpoint after each, making two snapshots an exact fixture contract.
+        let ah_binary_path = get_ah_binary_path();
+        let checkpoint_cmd = format!(
+            "sh {}",
+            shell_words::quote(checkpoint_wrapper.to_string_lossy().as_ref())
+        );
 
         // Run the mock agent directly with checkpoint command
         let mut cmd = std::process::Command::new("python");
@@ -7174,6 +7543,8 @@ exit {}
 
         // Set AH_HOME for database operations
         cmd.env("AH_HOME", ah_home_dir.path());
+        cmd.env("AH_TEST_ZFS_SNAPSHOT_BINARY", &ah_binary_path);
+        cmd.env("AH_TEST_ZFS_SNAPSHOT_MANIFEST", &owned_snapshot_manifest);
 
         // Force the checkpoint hook to exercise the ZFS provider under the
         // test-owned daemon. Leaving provider selection on `auto` can silently
@@ -7181,7 +7552,7 @@ exit {}
         // test verifies the ZFS-backed snapshot path specifically.
         cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
         cmd.env("AH_SNAPSHOT_PROVIDER", "zfs");
-        eprintln!(
+        tracing::debug!(
             "Using daemon socket: {} (daemon log: {})",
             daemon.socket_path().display(),
             daemon.log_path().display()
@@ -7189,7 +7560,6 @@ exit {}
 
         let output = cmd.output()?;
         let status = output.status;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let stdout_log = log_dir.join("mock-agent.stdout.log");
         let stderr_log = log_dir.join("mock-agent.stderr.log");
@@ -7197,14 +7567,6 @@ exit {}
             .with_context(|| format!("write {}", stdout_log.display()))?;
         fs::write(&stderr_log, &output.stderr)
             .with_context(|| format!("write {}", stderr_log.display()))?;
-
-        // Check if test should be skipped due to missing Python dependencies
-        if stderr.contains("PyYAML not available") || stdout.contains("PyYAML not available") {
-            tracing::info!(
-                "Skipping test: PyYAML not available. Run in nix dev shell for full testing."
-            );
-            return Ok(());
-        }
 
         // The command should succeed
         assert!(
@@ -7230,38 +7592,49 @@ exit {}
             "hello.py should contain expected content from demo scenario"
         );
 
-        // Verify that the demo scenario created two new ZFS checkpoints (one
-        // for each agentToolUse step), and don't count stale snapshots that
-        // were already present on the shared test dataset.
+        // Verify the two exact IDs emitted by successful checkpoint commands.
+        // Other processes may create snapshots on this shared dataset while
+        // the scenario runs; those snapshots are neither counted nor deleted.
+        let owned_snapshot_ids = snapshot_cleanup.owned_snapshot_ids()?;
+        assert_eq!(
+            owned_snapshot_ids.len(),
+            2,
+            "Demo scenario should emit exactly 2 successful ZFS snapshot IDs, found {} \
+             (manifest={}, stdout log: {}, stderr log: {}, daemon log: {})",
+            owned_snapshot_ids.len(),
+            owned_snapshot_manifest.display(),
+            stdout_log.display(),
+            stderr_log.display(),
+            daemon.log_path().display()
+        );
+        let owned_snapshot_ids: HashSet<_> = owned_snapshot_ids.into_iter().collect();
         let provider = ah_fs_snapshots::ZfsProvider::new();
         let snapshots = provider.list_snapshots(&repo_dir)?;
-        let new_snapshots: Vec<_> = snapshots
+        let owned_snapshots: Vec<_> = snapshots
             .into_iter()
-            .filter(|snapshot| !baseline_snapshot_ids.contains(&snapshot.snapshot.id))
+            .filter(|snapshot| owned_snapshot_ids.contains(&snapshot.snapshot.id))
             .collect();
-        let cleanup_snapshots: Vec<_> =
-            new_snapshots.iter().map(|snapshot| snapshot.snapshot.clone()).collect();
-        let snapshot_cleanup = ZfsSnapshotCleanup::new(cleanup_snapshots);
 
-        eprintln!(
-            "Found {} new ZFS snapshots for the session (baseline={}, log={})",
-            new_snapshots.len(),
+        tracing::debug!(
+            "Found {} manifest-owned ZFS snapshots for the session (baseline={}, log={})",
+            owned_snapshots.len(),
             baseline_snapshot_ids.len(),
             log_dir.display()
         );
 
-        assert!(
-            new_snapshots.len() >= 2,
-            "Demo scenario should create at least 2 new ZFS snapshots, found {} \
+        assert_eq!(
+            owned_snapshots.len(),
+            2,
+            "Demo scenario should retain exactly 2 manifest-owned ZFS snapshots, found {} \
              (baseline={}, stdout log: {}, stderr log: {}, daemon log: {})",
-            new_snapshots.len(),
+            owned_snapshots.len(),
             baseline_snapshot_ids.len(),
             stdout_log.display(),
             stderr_log.display(),
             daemon.log_path().display()
         );
 
-        for snapshot in &new_snapshots {
+        for snapshot in &owned_snapshots {
             use ah_fs_snapshots::SnapshotProviderKind;
             assert_eq!(
                 snapshot.snapshot.provider,
@@ -7281,9 +7654,26 @@ exit {}
 
         snapshot_cleanup.cleanup()?;
         let final_snapshot_ids = zfs_snapshot_ids_for(&repo_dir)?;
-        assert_eq!(
-            final_snapshot_ids, baseline_snapshot_ids,
-            "the checkpoint integration test must restore the exact baseline ZFS snapshot inventory"
+        let residual_owned: Vec<_> =
+            owned_snapshot_ids.intersection(&final_snapshot_ids).cloned().collect();
+        let missing_baseline: Vec<_> =
+            baseline_snapshot_ids.difference(&final_snapshot_ids).cloned().collect();
+        let final_inventory_log = log_dir.join("final-zfs-inventory.log");
+        fs::write(
+            &final_inventory_log,
+            format!(
+                "baseline={baseline_snapshot_ids:#?}\nowned={owned_snapshot_ids:#?}\nfinal={final_snapshot_ids:#?}\n"
+            ),
+        )?;
+        assert!(
+            residual_owned.is_empty(),
+            "the checkpoint integration test left manifest-owned snapshots {residual_owned:?}; log={}",
+            final_inventory_log.display()
+        );
+        assert!(
+            missing_baseline.is_empty(),
+            "the checkpoint integration test lost pre-existing snapshots {missing_baseline:?}; log={}",
+            final_inventory_log.display()
         );
 
         // Cleanup: remove the test directory

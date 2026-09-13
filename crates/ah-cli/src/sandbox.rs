@@ -142,7 +142,7 @@ fn combine_sandbox_execution_and_cgroup_cleanup<T>(
 /// command status. The private marker is consumed by the inner invocation, so
 /// it cannot recurse and is never inherited by the sandboxed workload.
 #[cfg(target_os = "linux")]
-fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
+pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
     let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
         Some(value) => {
             std::env::remove_var(DELEGATED_SCOPE_ENV);
@@ -3973,8 +3973,40 @@ pub fn create_sandbox_from_args(
     overlay: &[PathBuf],
     working_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
-    let cgroup = cgroup_config_for_limits(
+    create_sandbox_from_args_with_cgroup_root(
+        allow_network,
+        allow_containers,
+        allow_kvm,
+        seccomp,
+        seccomp_debug,
+        mount_rw,
+        overlay,
+        working_dir,
         acquire_delegated_cgroup_root()?,
+    )
+}
+
+/// Build the local namespace sandbox from an already-acquired delegated cgroup.
+///
+/// `ah agent start` acquires delegation before it scrubs recorder-owned
+/// environment variables. Passing the root through avoids re-executing the
+/// command after those values have been removed while retaining the same
+/// mandatory cgroup policy as [`create_sandbox_from_args`].
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_sandbox_from_args_with_cgroup_root(
+    allow_network: bool,
+    allow_containers: bool,
+    allow_kvm: bool,
+    seccomp: bool,
+    seccomp_debug: bool,
+    mount_rw: &[PathBuf],
+    overlay: &[PathBuf],
+    working_dir: Option<&Path>,
+    delegated_cgroup_root: PathBuf,
+) -> Result<sandbox_core::Sandbox> {
+    let cgroup = cgroup_config_for_limits(
+        delegated_cgroup_root,
         &ah_config_types::sandbox::SandboxLimits::default(),
     )?;
     create_sandbox(SandboxArgs {

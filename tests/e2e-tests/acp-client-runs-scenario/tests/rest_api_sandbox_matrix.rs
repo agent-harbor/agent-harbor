@@ -200,7 +200,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 // =============================================================================
 // Test Infrastructure
@@ -254,6 +254,25 @@ fn write_rest_matrix_log(path: &Path, lines: &[String]) -> Result<()> {
 fn rest_matrix_log_hint(path: &Path) -> String {
     let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
     format!("log={} ({} bytes)", path.display(), size)
+}
+
+#[cfg(target_os = "linux")]
+fn rest_matrix_log_bundle_hint(path: &Path, component_dir: &Path) -> String {
+    let mut hints = vec![rest_matrix_log_hint(path)];
+    if let Ok(entries) = std::fs::read_dir(component_dir) {
+        let mut component_logs = entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                metadata
+                    .is_file()
+                    .then(|| format!("{} ({} bytes)", entry.path().display(), metadata.len()))
+            })
+            .collect::<Vec<_>>();
+        component_logs.sort();
+        hints.extend(component_logs);
+    }
+    hints.join(", ")
 }
 
 /// Get the scenarios directory path.
@@ -1026,98 +1045,248 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
 /// This is the most comprehensive test that exercises both features together:
 /// 1. Filesystem isolation via git worktree (writes don't affect source)
 /// 2. Sandbox isolation (network restrictions via Linux namespaces)
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
     init_tracing();
+    let log_path = rest_matrix_log_path("combined-git-worktree-sandbox-acp-recursion")?;
+    let component_log_dir = log_path.with_extension("components");
+    let mut diagnostics = vec!["test=test_rest_api_combined_git_worktree_with_sandbox".to_string()];
+    diagnostics.push(format!("component_logs={}", component_log_dir.display()));
+    write_rest_matrix_log(&log_path, &diagnostics)?;
 
-    if !is_sandbox_available() {
-        warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
-        return Ok(());
+    let result: Result<()> = async {
+        let temp_dir = TempDir::new().context("create combined sandbox test repository")?;
+        init_git_repo(temp_dir.path()).context("initialize combined sandbox test repository")?;
+        info!("Test workspace: {:?}", temp_dir.path());
+        diagnostics.push(format!("source_workspace={}", temp_dir.path().display()));
+
+        let branch_output = Command::new("git")
+            .args(["branch", "-M", "main"])
+            .current_dir(temp_dir.path())
+            .output()
+            .context("rename combined sandbox test branch to main")?;
+        diagnostics.push(format!(
+            "git_branch_status={:?}\ngit_branch_stdout={}\ngit_branch_stderr={}",
+            branch_output.status.code(),
+            String::from_utf8_lossy(&branch_output.stdout),
+            String::from_utf8_lossy(&branch_output.stderr)
+        ));
+        anyhow::ensure!(
+            branch_output.status.success(),
+            "failed to rename combined sandbox test branch to main"
+        );
+
+        std::fs::write(temp_dir.path().join("source.txt"), "Original content")
+            .context("write combined sandbox source fixture")?;
+        let add_output = Command::new("git")
+            .args(["add", "."])
+            .current_dir(temp_dir.path())
+            .output()
+            .context("stage combined sandbox source fixture")?;
+        diagnostics.push(format!(
+            "git_add_status={:?}\ngit_add_stdout={}\ngit_add_stderr={}",
+            add_output.status.code(),
+            String::from_utf8_lossy(&add_output.stdout),
+            String::from_utf8_lossy(&add_output.stderr)
+        ));
+        anyhow::ensure!(add_output.status.success(), "failed to stage combined sandbox fixture");
+
+        let commit_output = Command::new("git")
+            .args(["commit", "-m", "Add source files"])
+            .current_dir(temp_dir.path())
+            .output()
+            .context("commit combined sandbox source fixture")?;
+        diagnostics.push(format!(
+            "git_commit_status={:?}\ngit_commit_stdout={}\ngit_commit_stderr={}",
+            commit_output.status.code(),
+            String::from_utf8_lossy(&commit_output.stdout),
+            String::from_utf8_lossy(&commit_output.stderr)
+        ));
+        anyhow::ensure!(
+            commit_output.status.success(),
+            "failed to commit combined sandbox fixture"
+        );
+
+        let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
+        anyhow::ensure!(
+            scenario_path.is_file(),
+            "required combined scenario is missing: {}",
+            scenario_path.display()
+        );
+        diagnostics.push(format!("scenario={}", scenario_path.display()));
+        write_rest_matrix_log(&log_path, &diagnostics)?;
+
+        // The production REST server and TaskExecutor launch the workspace-built
+        // ah binary; only the deterministic ACP agent is replaced by mock-agent.
+        let mut harness = RestTaskHarnessBuilder::new(scenario_path)
+            .working_dir(temp_dir.path().to_path_buf())
+            .timeout(Duration::from_secs(60))
+            .prompt("Create a file named .fs_test_marker with content 'written_by_agent'")
+            .working_copy_mode("git_worktree")
+            .sandbox_config(sandbox_config_network_isolated())
+            .log_dir(&component_log_dir)
+            .build()
+            .await
+            .context("build production REST harness")?;
+
+        info!("Sending prompt with git_worktree + sandbox...");
+        let events_result = harness
+            .send_prompt("Create a file named .fs_test_marker with content 'written_by_agent'")
+            .await;
+
+        let execution_result = match events_result {
+            Ok(events) => {
+                info!("Received {} events", events.len());
+                let event_types: Vec<String> = events
+                    .iter()
+                    .map(|event| match event {
+                        TestEvent::Status { state, .. } => format!("Status({state:?})"),
+                        TestEvent::ToolUse { name, .. } => format!("ToolUse({name})"),
+                        TestEvent::ToolResult { name, .. } => format!("ToolResult({name})"),
+                        TestEvent::FileEdit { path, .. } => format!("FileEdit({path})"),
+                        _ => "Other".to_string(),
+                    })
+                    .collect();
+                info!("Event sequence: {:?}", event_types);
+                diagnostics.push(format!("event_count={}", events.len()));
+                diagnostics.push(format!("event_types={event_types:?}"));
+                diagnostics.push(format!("events={events:#?}"));
+                write_rest_matrix_log(&log_path, &diagnostics)?;
+
+                (|| -> Result<()> {
+                    // Meaningful output without Completed is insufficient: the
+                    // original re-exec recursion emitted activity but never finished.
+                    anyhow::ensure!(
+                        has_completed_status(&events),
+                        "combined git_worktree + sandbox session did not emit Completed"
+                    );
+                    anyhow::ensure!(
+                        !has_failed_status(&events),
+                        "combined git_worktree + sandbox session emitted Failed"
+                    );
+
+                    const SCENARIO_COMPLETION: &str =
+                        "I've created the marker file .fs_test_marker with the requested content.";
+                    let scenario_completions = events
+                        .iter()
+                        .filter(|event| {
+                            matches!(
+                                event,
+                                TestEvent::Text { content, .. } if content == SCENARIO_COMPLETION
+                            )
+                        })
+                        .count();
+                    anyhow::ensure!(
+                        scenario_completions == 1,
+                        "configured mock-agent response occurred {scenario_completions} times instead of exactly once"
+                    );
+
+                    let marker_edits = events
+                        .iter()
+                        .filter(|event| {
+                            matches!(event, TestEvent::FileEdit { path, .. } if path == ".fs_test_marker")
+                        })
+                        .count();
+                    anyhow::ensure!(
+                        marker_edits == 1,
+                        "configured marker edit occurred {marker_edits} times instead of exactly once"
+                    );
+
+                    let worktree_path = harness
+                        .worktree_path()
+                        .context("REST session did not expose its provisioned git worktree")?;
+                    anyhow::ensure!(
+                        worktree_path != temp_dir.path(),
+                        "REST session used the source repository instead of an isolated worktree"
+                    );
+                    let worktree_marker = worktree_path.join(".fs_test_marker");
+                    let marker_content = std::fs::read_to_string(&worktree_marker).with_context(|| {
+                        format!("read marker from isolated worktree {}", worktree_marker.display())
+                    })?;
+                    anyhow::ensure!(
+                        marker_content == "written_by_agent",
+                        "isolated worktree marker had unexpected content {marker_content:?}"
+                    );
+                    diagnostics.push(format!("isolated_marker={}", worktree_marker.display()));
+
+                    let source_content =
+                        std::fs::read_to_string(temp_dir.path().join("source.txt"))?;
+                    anyhow::ensure!(
+                        source_content == "Original content",
+                        "source file changed despite git worktree isolation"
+                    );
+                    let source_marker = temp_dir.path().join(".fs_test_marker");
+                    anyhow::ensure!(
+                        !source_marker.exists(),
+                        "marker leaked into source repository {}",
+                        source_marker.display()
+                    );
+                    anyhow::ensure!(
+                        temp_dir.path().join("README.md").is_file(),
+                        "README.md disappeared from source repository"
+                    );
+
+                    let status_output = Command::new("git")
+                        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+                        .current_dir(temp_dir.path())
+                        .output()
+                        .context("inspect source repository after sandboxed scenario")?;
+                    diagnostics.push(format!(
+                        "git_status_status={:?}\ngit_status_stdout={}\ngit_status_stderr={}",
+                        status_output.status.code(),
+                        String::from_utf8_lossy(&status_output.stdout),
+                        String::from_utf8_lossy(&status_output.stderr)
+                    ));
+                    anyhow::ensure!(status_output.status.success(), "git status failed");
+                    anyhow::ensure!(
+                        status_output.stdout.is_empty(),
+                        "source repository is dirty after isolated execution: {}",
+                        String::from_utf8_lossy(&status_output.stdout)
+                    );
+                    Ok(())
+                })()
+            }
+            Err(error) => {
+                diagnostics.push(format!("send_prompt_error={error:#}"));
+                Err(error).context("execute combined sandbox scenario")
+            }
+        };
+
+        let cleanup_result = harness.cleanup().await.context("clean up production REST harness");
+        match (execution_result, cleanup_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(cleanup_error)) => Err(cleanup_error),
+            (Err(error), Err(cleanup_error)) => {
+                Err(error.context(format!("REST harness cleanup also failed: {cleanup_error:#}")))
+            }
+        }
     }
+    .await;
 
-    let temp_dir = TempDir::new()?;
-    init_git_repo(temp_dir.path())?;
-    info!("Test workspace: {:?}", temp_dir.path());
+    diagnostics.push(match &result {
+        Ok(()) => "result=passed".to_string(),
+        Err(error) => format!("result=failed\nerror={error:#}"),
+    });
+    let log_result = write_rest_matrix_log(&log_path, &diagnostics);
 
-    // Create source files
-    std::fs::write(temp_dir.path().join("source.txt"), "Original content")?;
-    Command::new("git").args(["add", "."]).current_dir(temp_dir.path()).output()?;
-    Command::new("git")
-        .args(["commit", "-m", "Add source files"])
-        .current_dir(temp_dir.path())
-        .output()?;
-
-    let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
-    if !scenario_path.exists() {
-        warn!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
+    match (result, log_result) {
+        (Ok(()), Ok(())) => {
+            info!("REST API combined git_worktree + sandbox test passed");
+            Ok(())
+        }
+        (Err(error), Ok(())) => {
+            let hint = rest_matrix_log_bundle_hint(&log_path, &component_log_dir);
+            error!("combined REST sandbox regression failed; {hint}");
+            Err(error.context(hint))
+        }
+        (Ok(()), Err(log_error)) => Err(log_error.context("persist final regression diagnostics")),
+        (Err(error), Err(log_error)) => Err(error.context(format!(
+            "failed to persist final regression diagnostics: {log_error:#}; {}",
+            rest_matrix_log_bundle_hint(&log_path, &component_log_dir)
+        ))),
     }
-
-    // Build harness with BOTH git_worktree mode AND sandbox
-    let mut harness = RestTaskHarnessBuilder::new(scenario_path)
-        .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(60))
-        .prompt("Create a file named .fs_test_marker with content 'written_by_agent'")
-        .working_copy_mode("git_worktree")
-        .sandbox_config(sandbox_config_network_isolated())
-        .build()
-        .await
-        .context("Failed to build REST harness")?;
-
-    info!("Sending prompt with git_worktree + sandbox...");
-    let events = harness
-        .send_prompt("Create a file named .fs_test_marker with content 'written_by_agent'")
-        .await
-        .context("Failed to execute scenario")?;
-
-    info!("Received {} events", events.len());
-    assert!(!events.is_empty(), "Should receive at least some events");
-
-    // Log event types for debugging
-    let event_types: Vec<String> = events
-        .iter()
-        .map(|e| match e {
-            TestEvent::Status { state, .. } => format!("Status({:?})", state),
-            TestEvent::ToolUse { name, .. } => format!("ToolUse({})", name),
-            TestEvent::ToolResult { name, .. } => format!("ToolResult({})", name),
-            TestEvent::FileEdit { path, .. } => format!("FileEdit({})", path),
-            _ => "Other".to_string(),
-        })
-        .collect();
-    info!("Event sequence: {:?}", event_types);
-
-    // === Comprehensive Assertions ===
-
-    // 1. Session must complete successfully
-    assert_session_completed(&events, "combined git_worktree + sandbox test");
-
-    // 2. Verify source directory is unchanged (git_worktree isolation)
-    let source_content = std::fs::read_to_string(temp_dir.path().join("source.txt"))?;
-    assert_eq!(
-        source_content, "Original content",
-        "Source file should be unchanged - git_worktree isolation failed"
-    );
-
-    // 3. Verify marker doesn't exist in source (isolation)
-    let marker_path = temp_dir.path().join(".fs_test_marker");
-    assert!(
-        !marker_path.exists(),
-        "Marker should NOT leak to source directory {:?} - \
-        git_worktree isolation should prevent writes to source",
-        marker_path
-    );
-    info!("Verified marker does not exist in source (isolation working)");
-
-    // 4. Verify README.md still exists (baseline sanity check)
-    assert!(
-        temp_dir.path().join("README.md").exists(),
-        "README.md should still exist in source directory"
-    );
-
-    harness.cleanup().await?;
-
-    info!("REST API combined git_worktree + sandbox test passed");
-    Ok(())
 }
 
 // =============================================================================
