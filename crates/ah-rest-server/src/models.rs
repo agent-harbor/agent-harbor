@@ -1687,7 +1687,7 @@ impl DatabaseSessionStore {
     }
 
     /// Convert API contract SessionStatus to database string
-    fn session_status_to_string(status: SessionStatus) -> String {
+    pub(crate) fn session_status_to_string(status: SessionStatus) -> String {
         match status {
             SessionStatus::Queued => "queued".to_string(),
             SessionStatus::Provisioning => "provisioning".to_string(),
@@ -1704,7 +1704,7 @@ impl DatabaseSessionStore {
     }
 
     /// Convert database string to API contract SessionStatus
-    fn string_to_session_status(s: &str) -> SessionStatus {
+    pub(crate) fn string_to_session_status(s: &str) -> SessionStatus {
         match s {
             "queued" => SessionStatus::Queued,
             "provisioning" => SessionStatus::Provisioning,

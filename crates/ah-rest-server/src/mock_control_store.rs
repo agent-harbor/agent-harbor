@@ -14,11 +14,15 @@
 
 use crate::config::DeploymentMode;
 use crate::mock_control::{MockControlState, TenantKey};
-use crate::models::{InternalSession, SessionStore};
-use ah_local_db::DEFAULT_TENANT_ID;
+use crate::models::{DatabaseSessionStore, InternalSession, SessionStore};
+use ah_local_db::{
+    DEFAULT_TENANT_ID, Database, SessionDeliveryStore as DbSessionDeliveryStore,
+    SessionStore as DbSessionRowStore, TenantContext, TenantId,
+};
 use ah_rest_api_contract::LogEntry;
 use ah_rest_api_contract::{FilterQuery, LogQuery, Session, SessionEvent, SessionStatus};
 use async_trait::async_trait;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 /// SessionStore backed by MockControlState with tenant isolation.
@@ -31,6 +35,27 @@ use tokio::sync::broadcast;
 pub struct MockControlSessionStore {
     mock_state: MockControlState,
     deployment_mode: DeploymentMode,
+    /// The mock server's database — the very same `Arc<Database>` that becomes
+    /// [`crate::state::AppState::db`].
+    ///
+    /// This store is a *cache*, not a second database: `POST /tasks` already
+    /// persists a minimal `sessions` row for every session it creates (see
+    /// `crate::handlers::tasks::create_task`, "Create minimal session record in
+    /// the database"), and the feedback / suggestion / session-delivery journals
+    /// all live in this same database. Holding the handle is what lets the mock
+    /// control plane expose the durable delivery inbox those journals require
+    /// instead of degrading session-bound delivery to `501 Not Implemented`.
+    db: Arc<Database>,
+    /// A local/self-hosted [`DatabaseSessionStore`] consulted **only** for its
+    /// durable session-delivery inbox accessors.
+    ///
+    /// Delegating (rather than re-deriving `SessionDeliveryStore::for_database`
+    /// / `::new` here) keeps the mock control plane automatically in step with
+    /// however the local deployment wires its journal access. Its own session
+    /// cache is intentionally never used: session *visibility* stays owned by
+    /// `MockControlState`, whose per-tenant buckets are what keep parallel
+    /// Playwright fixtures isolated (see `list_sessions_for_tenant`).
+    delivery: Arc<DatabaseSessionStore>,
 }
 
 impl MockControlSessionStore {
@@ -39,10 +64,136 @@ impl MockControlSessionStore {
     /// MultiTenant stores accept ownership only from the middleware-rewritten
     /// request tenant. SingleUser stores additionally preserve client-selected
     /// namespaces used to partition mock fixtures.
-    pub fn new(mock_state: MockControlState, deployment_mode: DeploymentMode) -> Self {
+    ///
+    /// `db` must be the same database the surrounding [`crate::state::AppState`]
+    /// uses, because the session rows this store reconciles against and the
+    /// delivery journal it exposes are rows in that database.
+    pub fn new(
+        mock_state: MockControlState,
+        deployment_mode: DeploymentMode,
+        db: Arc<Database>,
+    ) -> Self {
         Self {
             mock_state,
             deployment_mode,
+            delivery: Arc::new(DatabaseSessionStore::new(Arc::clone(&db))),
+            db,
+        }
+    }
+
+    /// Read the authoritative persisted lifecycle status of a session, if the
+    /// session has a durable row at all.
+    ///
+    /// # Why the cache cannot own `status`
+    ///
+    /// Session-Lifecycle's durable inbox mutates `sessions.status` *directly in
+    /// SQL*, outside this store:
+    ///
+    /// * `ah_local_db::SessionDeliveryStore::enqueue*` reserves a dormant resume
+    ///   with `UPDATE sessions SET status = 'resuming'` in the same transaction
+    ///   that appends the input, so a concurrent producer queues behind it
+    ///   instead of launching a second materializer.
+    /// * `ah_local_db::SessionDeliveryStore::activate_session_if_queue_empty`
+    ///   completes the transition with
+    ///   `UPDATE sessions SET status = 'running' WHERE status = 'resuming'`.
+    ///
+    /// `crate::session_delivery::RestSessionResumer::materialize_handle` then
+    /// re-reads the status back through [`SessionStore::get_session`] and
+    /// requires exactly `Resuming` before it materializes a runtime. A store
+    /// that answered that read from an in-memory cache would report the
+    /// pre-reservation status and abort every resume as `NotRunning` — which is
+    /// precisely how the mock control plane used to fail session-bound feedback
+    /// delivery even once it had an inbox.
+    ///
+    /// So: SQL is authoritative for `status`; `MockControlState` remains
+    /// authoritative for everything else (mock namespace partitioning,
+    /// broadcasters, and `__mock__` fixtures, which have no SQL row and are
+    /// therefore left entirely alone by returning `None` here).
+    async fn persisted_status(
+        &self,
+        session_id: &str,
+        org_id: Option<&str>,
+    ) -> Option<SessionStatus> {
+        let store = self.session_row_store(org_id)?;
+        match store.get(session_id).await {
+            Ok(Some(record)) => Some(DatabaseSessionStore::string_to_session_status(
+                &record.status,
+            )),
+            // No durable row: a `__mock__`-seeded fixture. The cache is the only
+            // source of truth for it, exactly as before.
+            Ok(None) => None,
+            Err(error) => {
+                // Never let a transient read failure silently rewrite a
+                // session's status; fall back to the cache and say why.
+                tracing::warn!(
+                    session_id,
+                    %error,
+                    "mock control store could not read persisted session status; using cached value"
+                );
+                None
+            }
+        }
+    }
+
+    /// Build the tenant-scoped durable session-row store for `org_id`.
+    ///
+    /// Returns `None` when the owning organization is not a valid tenant id, in
+    /// which case the session cannot have a durable row to reconcile against
+    /// (`sessions.org_id` is a UUID column).
+    fn session_row_store(&self, org_id: Option<&str>) -> Option<DbSessionRowStore> {
+        let org_id = org_id.filter(|id| !id.is_empty()).unwrap_or(DEFAULT_TENANT_ID);
+        let tenant = TenantId::new(org_id).ok().map(TenantContext::new)?;
+        Some(DbSessionRowStore::for_database(self.db.as_ref(), &tenant))
+    }
+
+    /// Mirror a cached status change into the durable row so the two
+    /// representations cannot drift apart from this store's side.
+    ///
+    /// A missing row is not an error: `__mock__` fixtures are cache-only.
+    async fn persist_status(&self, session_id: &str, session: &Session) {
+        let Some(store) = self.session_row_store(session.org_id.as_deref()) else {
+            return;
+        };
+        let status = DatabaseSessionStore::session_status_to_string(session.status.clone());
+        // Carry `ended_at` through rather than passing `None`: `update_status`
+        // writes the column unconditionally, so dropping it here would clear a
+        // terminal session's end time on the next unrelated status write.
+        let ended_at = session.ended_at.map(|ended| ended.to_rfc3339());
+        if let Err(error) = store.update_status(session_id, &status, ended_at.as_deref()).await {
+            tracing::warn!(
+                session_id,
+                %error,
+                "mock control store could not persist session status"
+            );
+        }
+    }
+
+    /// Adopt the authoritative persisted status into the cached session.
+    ///
+    /// The compare-and-swap runs inside the tenant's write guard so concurrent
+    /// readers cannot both observe "the status changed" and each broadcast a
+    /// duplicate status event. Publishing the transition here is what lets SSE
+    /// subscribers see a resume that the durable inbox performed behind the
+    /// store's back.
+    fn reconcile_cached_status(&self, session_id: &str, persisted: SessionStatus) {
+        let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) else {
+            return;
+        };
+        let Some(mut tenant) = self.mock_state.get_tenant_mut(&tenant_key) else {
+            return;
+        };
+        let adopted = match tenant.get_session_mut(session_id) {
+            Some(cached) if cached.status != persisted => {
+                cached.status = persisted.clone();
+                true
+            }
+            _ => false,
+        };
+        if adopted {
+            tenant.push_event(
+                session_id,
+                SessionEvent::status(persisted, chrono::Utc::now().timestamp_millis() as u64),
+            );
         }
     }
 
@@ -79,6 +230,27 @@ impl MockControlSessionStore {
 
 #[async_trait]
 impl SessionStore for MockControlSessionStore {
+    // The mock control plane runs against a real (in-memory) database, so it
+    // owns a real durable session-delivery inbox. Session-Lifecycle makes that
+    // inbox a *precondition* of session-bound delivery: without these
+    // accessors, `POST /tasks/{id}/feedback/{fid}/respond`,
+    // `POST /sessions/{id}/prompt` and the suggestion-approval path all fail
+    // closed with `501 Not Implemented`. That 501 is a harness capability gap,
+    // not a product limitation — the fix belongs here, never in a "no inbox ->
+    // record directly" fallback, which would reintroduce the non-atomic
+    // finalization `specs/Public/Session-Lifecycle.md` exists to close.
+    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
+        self.delivery.session_delivery_pool()
+    }
+
+    fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
+        self.delivery.session_delivery_store(org_id)
+    }
+
+    fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
+        self.delivery.session_delivery_worker_store()
+    }
+
     async fn create_session(
         &self,
         request: &ah_rest_api_contract::CreateTaskRequest,
@@ -195,7 +367,23 @@ impl SessionStore for MockControlSessionStore {
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
         // O(1) lookup via session index instead of O(T×S) search
-        if let Some((_, session)) = self.mock_state.get_session_by_id(session_id) {
+        if let Some((_, mut session)) = self.mock_state.get_session_by_id(session_id) {
+            // This read is the delivery router's and the resume
+            // materializer's routing authority, so it must report the
+            // authoritative persisted lifecycle status rather than a cached one
+            // the durable inbox has already superseded in SQL. See
+            // [`Self::persisted_status`] for the full mechanism.
+            if let Some(persisted) =
+                self.persisted_status(session_id, session.org_id.as_deref()).await
+            {
+                if persisted != session.status {
+                    // Adopt it into the cache too, so every other read path
+                    // (listings, SSE subscribers) agrees with this one instead
+                    // of reporting a status the session has already left.
+                    self.reconcile_cached_status(session_id, persisted.clone());
+                    session.status = persisted;
+                }
+            }
             return Ok(Some(InternalSession {
                 session,
                 logs: Vec::new(),
@@ -331,6 +519,12 @@ impl SessionStore for MockControlSessionStore {
                 )?;
             }
         }
+
+        // Mirror the status into the durable row. `get_session` reads status
+        // back from SQL (the durable inbox writes it there directly), so
+        // skipping this write-through would let a cache-only status update be
+        // silently reverted by the next read.
+        self.persist_status(session_id, &session.session).await;
 
         Ok(())
     }
@@ -629,6 +823,17 @@ mod tests {
         }
     }
 
+    /// A fresh, migrated in-memory database per test — the same kind of handle
+    /// `MockServerDependencies` gives the store in the real mock server.
+    ///
+    /// These cases seed sessions straight into the cache (no `POST /tasks`), so
+    /// the database stays empty and the store's status reconciliation is a no-op
+    /// for them. It still has to be a real database because the store exposes
+    /// its durable session-delivery inbox.
+    async fn test_db() -> anyhow::Result<Arc<ah_local_db::Database>> {
+        Ok(Arc::new(ah_local_db::Database::open_in_memory().await?))
+    }
+
     async fn listed_ids(store: &MockControlSessionStore, filters: &FilterQuery) -> Vec<String> {
         let mut ids = store
             .list_sessions(filters)
@@ -645,7 +850,7 @@ mod tests {
     async fn task_scoped_list_sessions_uses_inserted_task_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("inserted-task-id")?;
         let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
 
         store
             .insert_session(
@@ -680,7 +885,7 @@ mod tests {
     async fn task_scoped_list_sessions_uses_associated_task_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("associated-task-id")?;
         let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
 
         store.insert_session(make_internal_session("session-one"), None, None).await?;
         store.insert_session(make_internal_session("session-two"), None, None).await?;
@@ -720,7 +925,7 @@ mod tests {
         // org_id is the source of truth for per-test isolation, while the
         // middleware-resolved tenant is the default tenant.
         let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
 
         let default_session = make_internal_session("default-session");
         store.insert_session(default_session, None, None).await?;
@@ -755,7 +960,7 @@ mod tests {
         let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
         let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
         let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::MultiTenant);
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::MultiTenant, test_db().await?);
 
         let mut session_a = make_internal_session("session-a");
         session_a.session.org_id = Some(tenant_a.to_string());
@@ -831,7 +1036,7 @@ mod tests {
         // SingleUser scenario (`allow_unscoped = true`): a legacy/unscoped
         // session (non-UUID tenant) is readable by the default tenant.
         let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
         let mut tenant_session = make_internal_session("tenant-session");
         tenant_session.session.org_id = Some("tenant-e2e".to_string());
         tenant_session.session.project_id = Some("project-e2e".to_string());
@@ -860,7 +1065,7 @@ mod tests {
         let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
         let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
         let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::MultiTenant);
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::MultiTenant, test_db().await?);
 
         let mut session_a = make_internal_session("session-a");
         session_a.session.org_id = Some(tenant_a.to_string());
@@ -897,7 +1102,7 @@ mod tests {
     {
         let mut log = TestLog::new("single-user-cache-only-partitioning")?;
         let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser);
+            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
         let default_session_id = "single-user-default-cache-only-session";
         let namespaced_session_id = "single-user-namespaced-cache-only-session";
         let namespace = "tenant-e2e";
@@ -973,7 +1178,11 @@ mod tests {
         let mut log = TestLog::new("acp-bridge-multi-tenant-scope")?;
         let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
         let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        let store = AcpBridgeSessionStore::new(std::env::temp_dir(), DeploymentMode::MultiTenant);
+        let store = AcpBridgeSessionStore::new(
+            std::env::temp_dir(),
+            DeploymentMode::MultiTenant,
+            test_db().await?,
+        );
 
         let mut session_a = make_internal_session("acp-session-a");
         session_a.session.org_id = Some(tenant_a.to_string());

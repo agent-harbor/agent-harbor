@@ -12,13 +12,19 @@ use std::{
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    SessionStatus,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
-    Server, ServerConfig, dependencies::DefaultServerDependencies, state::AppState,
+    Server, ServerConfig,
+    dependencies::{DefaultServerDependencies, TaskController},
+    mock_dependencies::{MockServerDependencies, ScenarioPlaybackOptions},
+    state::AppState,
 };
+use async_trait::async_trait;
 use reqwest::StatusCode;
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -177,6 +183,158 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         parent_session_id: None,
         requires: Vec::new(),
     }
+}
+
+/// A `TaskController` that records every structured prompt the delivery
+/// boundary hands to the agent.
+///
+/// Session-bound `/respond` must not merely *mark* a feedback answer delivered:
+/// the composed message has to cross the live transport exactly once. Recording
+/// the transport is the only way a test can tell an honest `answered` from a
+/// bookkeeping-only one, and it is what makes the exact-replay assertion below
+/// meaningful (a replay must return the committed answer without re-sending).
+#[derive(Default)]
+struct RecordingController {
+    prompts: Mutex<Vec<(String, String)>>,
+}
+
+impl RecordingController {
+    fn prompts_for(&self, session_id: &str) -> Vec<String> {
+        self.prompts
+            .lock()
+            .expect("prompt recorder is not poisoned")
+            .iter()
+            .filter(|(session, _)| session == session_id)
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl TaskController for RecordingController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        self.prompts
+            .lock()
+            .expect("prompt recorder is not poisoned")
+            .push((session_id.to_string(), message.to_string()));
+        Ok(())
+    }
+}
+
+/// Bring up the real handler stack over the production database-backed session
+/// store (the only store that owns a durable delivery inbox) plus a recording
+/// live-transport double.
+///
+/// `Session-Lifecycle.md` makes the durable inbox a precondition of
+/// session-bound delivery, so these tests deliberately use the production store
+/// rather than a test store that would have to fake the journal.
+async fn create_m17_delivery_server(
+    temp: &Path,
+) -> anyhow::Result<(RunningServer, AppState, Arc<RecordingController>)> {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(temp.join("recordings")),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    let mut state = DefaultServerDependencies::new_read_only(config).await?.into_state();
+    let controller = Arc::new(RecordingController::default());
+    state.task_controller = Some(controller.clone());
+    let server = start_server(state.clone()).await?;
+    Ok((server, state, controller))
+}
+
+/// Create a task over HTTP (so the task + session rows the feedback and
+/// delivery journals reference really exist) and force the session into
+/// `status`, the liveness the delivery router keys off.
+async fn create_task_with_session_status(
+    server: &RunningServer,
+    state: &AppState,
+    workspace: &Path,
+    prompt: &str,
+    status: SessionStatus,
+) -> anyhow::Result<(String, String)> {
+    let rest_client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = rest_client.create_task(&sample_task_request(workspace, prompt)).await?;
+    let session_id = task.session_ids.first().cloned().expect("session id");
+    let mut internal = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .expect("session exists after create_task");
+    internal.session.status = status;
+    state.session_store.update_session(&session_id, &internal).await?;
+    Ok((task.task_id, session_id))
+}
+
+async fn create_session_feedback(
+    http: &reqwest::Client,
+    base_url: &str,
+    task_id: &str,
+    session_id: &str,
+) -> anyhow::Result<String> {
+    let response = http
+        .post(format!("{base_url}/api/v1/tasks/{task_id}/feedback"))
+        .json(&json!({
+            "type": "custom_form",
+            "question": "Provide deployment details",
+            "sessionId": session_id,
+            "context": { "source": "m17-respond-test" },
+            "contentDir": "custom-form",
+        }))
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    assert_eq!(status, StatusCode::OK, "create feedback body={text}");
+    let body: serde_json::Value = serde_json::from_str(&text)?;
+    Ok(body["id"].as_str().expect("feedback id").to_string())
+}
+
+async fn respond_to_feedback(
+    http: &reqwest::Client,
+    base_url: &str,
+    task_id: &str,
+    feedback_id: &str,
+    body: serde_json::Value,
+) -> anyhow::Result<(StatusCode, serde_json::Value)> {
+    let response = http
+        .post(format!(
+            "{base_url}/api/v1/tasks/{task_id}/feedback/{feedback_id}/respond"
+        ))
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    let json = serde_json::from_str(&text)
+        .unwrap_or_else(|_| json!({ "__unparsed_body__": text.clone() }));
+    Ok((status, json))
+}
+
+async fn get_feedback(
+    http: &reqwest::Client,
+    base_url: &str,
+    task_id: &str,
+    feedback_id: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let response =
+        http.get(format!("{base_url}/api/v1/tasks/{task_id}/feedback/{feedback_id}")).send().await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(response.json().await?)
 }
 
 async fn create_m17_server(temp: &Path) -> anyhow::Result<RunningServer> {
@@ -366,6 +524,335 @@ async fn test_feedback_content_serving_security() -> anyhow::Result<()> {
     let missing = http.get(format!("{content_base}/assets/preview.png")).send().await?;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
+    server.stop().await;
+    Ok(())
+}
+
+/// `POST .../respond` for feedback bound to a **live** session must deliver the
+/// composed answer over the live transport and finalize the feedback row in the
+/// same durable transaction that acknowledges the delivery.
+///
+/// This is the documented `answered` outcome
+/// (`specs/Public/REST-Service/API.md`, "Session-bound feedback is finalized by
+/// the durable inbox"), and the atomic finalization required by
+/// `specs/Public/Session-Lifecycle.md`.
+#[tokio::test]
+async fn test_session_feedback_respond_delivers_over_live_transport() -> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-respond-live");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let (server, state, controller) = create_m17_delivery_server(temp.path()).await?;
+    let (task_id, session_id) = create_task_with_session_status(
+        &server,
+        &state,
+        &workspace,
+        "m17 respond over live transport",
+        SessionStatus::Running,
+    )
+    .await?;
+    log.record(format!("task_id={task_id} session_id={session_id}"));
+
+    let http = reqwest::Client::new();
+    let feedback_id =
+        create_session_feedback(&http, &server.base_url, &task_id, &session_id).await?;
+
+    let answer = json!({ "environment": "staging", "release": "m17" });
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": answer, "comment": "ship it" }),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_eq!(status, StatusCode::OK, "respond body={body}");
+    assert_eq!(body["status"], "answered", "respond body={body}");
+    assert_eq!(
+        body["delivery_operation_state"], "delivered",
+        "respond body={body}"
+    );
+    assert!(
+        body["delivery_operation_id"].is_string(),
+        "a delivered session answer must report its durable operation identity: {body}"
+    );
+    assert_eq!(body["response"], answer);
+    assert_eq!(body["comment"], "ship it");
+
+    // The answer is only honest if it actually crossed the transport, and the
+    // composed wire form is answer + blank line + comment.
+    let delivered = controller.prompts_for(&session_id);
+    assert_eq!(
+        delivered.len(),
+        1,
+        "exactly one message must reach the agent, got {delivered:?}"
+    );
+    assert_eq!(delivered[0], format!("{}\n\nship it", answer));
+
+    let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    assert_eq!(stored["status"], "answered", "stored={stored}");
+    assert_eq!(stored["response"], answer);
+    assert_eq!(stored["comment"], "ship it");
+    assert_eq!(stored["sessionId"], session_id);
+
+    // An exact replay (a lost success response) returns the committed decision
+    // without re-sending it to the agent.
+    let (replay_status, replay_body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": answer, "comment": "ship it" }),
+    )
+    .await?;
+    assert_eq!(replay_status, StatusCode::OK, "replay body={replay_body}");
+    assert_eq!(replay_body["status"], "answered");
+    assert_eq!(
+        controller.prompts_for(&session_id).len(),
+        1,
+        "an exact replay must not deliver a second copy"
+    );
+
+    // A different answer for an already-finalized request is a real conflict.
+    let (conflict_status, conflict_body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": { "environment": "production" } }),
+    )
+    .await?;
+    assert_eq!(
+        conflict_status,
+        StatusCode::CONFLICT,
+        "conflict body={conflict_body}"
+    );
+    assert_eq!(
+        controller.prompts_for(&session_id).len(),
+        1,
+        "a conflicting retry must not deliver anything"
+    );
+
+    log.record("live-transport respond verified");
+    server.stop().await;
+    Ok(())
+}
+
+/// `POST .../respond` for feedback bound to a **dormant** session must reserve
+/// the resume durably, materialize the runtime, deliver, and only then finalize
+/// the feedback row -- reaching the same documented `answered` outcome.
+///
+/// This is the path the WebUI E2E `e2e_complete_rest_m17_custom_form_feedback`
+/// exercises: a freshly created (`queued`, therefore dormant) session answers a
+/// custom form. It regression-guards the durable inbox reservation
+/// (`sessions.status -> resuming`) staying visible to the store the resume
+/// materializer re-reads status through.
+#[tokio::test]
+async fn test_session_feedback_respond_resumes_dormant_session() -> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-respond-dormant");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let (server, state, controller) = create_m17_delivery_server(temp.path()).await?;
+    // `Queued` is `Dormant` liveness, exactly what `POST /tasks` leaves behind
+    // when no executor has picked the session up yet.
+    let (task_id, session_id) = create_task_with_session_status(
+        &server,
+        &state,
+        &workspace,
+        "m17 respond resumes dormant session",
+        SessionStatus::Queued,
+    )
+    .await?;
+    log.record(format!("task_id={task_id} session_id={session_id}"));
+
+    let http = reqwest::Client::new();
+    let feedback_id =
+        create_session_feedback(&http, &server.base_url, &task_id, &session_id).await?;
+
+    let answer = json!({ "environment": "staging", "checks": ["database", "cache"] });
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": answer }),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_eq!(status, StatusCode::OK, "respond body={body}");
+    assert_eq!(body["status"], "answered", "respond body={body}");
+    assert_eq!(
+        body["delivery_operation_state"], "delivered",
+        "respond body={body}"
+    );
+
+    let delivered = controller.prompts_for(&session_id);
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the resumed runtime must receive the answer exactly once, got {delivered:?}"
+    );
+    assert_eq!(delivered[0], answer.to_string());
+
+    let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    assert_eq!(stored["status"], "answered", "stored={stored}");
+    assert_eq!(stored["response"], answer);
+
+    // The resume left the session live rather than stranded in `resuming`.
+    let internal =
+        state.session_store.get_session(&session_id).await?.expect("session still exists");
+    assert_eq!(internal.session.status, SessionStatus::Running);
+
+    log.record("dormant-resume respond verified");
+    server.stop().await;
+    Ok(())
+}
+
+/// A session that is already being materialized (`provisioning`, i.e.
+/// `Resuming` liveness) has an owning materializer, so the answer is queued
+/// behind it instead of being delivered inline.
+///
+/// `specs/Public/REST-Service/API.md` documents this as the `pending` success
+/// outcome: the answer is durably committed and will be delivered, and the
+/// feedback row stays `pending` until the materializer acknowledges. Pinning it
+/// keeps the endpoint from being "fixed" by finalizing the feedback row before
+/// delivery is acknowledged, which is precisely what
+/// `specs/Public/Session-Lifecycle.md` forbids.
+#[tokio::test]
+async fn test_session_feedback_respond_reports_pending_when_queued_behind_materializer()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-respond-pending");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let (server, state, controller) = create_m17_delivery_server(temp.path()).await?;
+    let (task_id, session_id) = create_task_with_session_status(
+        &server,
+        &state,
+        &workspace,
+        "m17 respond queues behind materializer",
+        SessionStatus::Provisioning,
+    )
+    .await?;
+    log.record(format!("task_id={task_id} session_id={session_id}"));
+
+    let http = reqwest::Client::new();
+    let feedback_id =
+        create_session_feedback(&http, &server.base_url, &task_id, &session_id).await?;
+
+    let answer = json!({ "environment": "staging" });
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": answer }),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_eq!(status, StatusCode::OK, "respond body={body}");
+    assert_eq!(body["status"], "pending", "respond body={body}");
+    assert_eq!(
+        body["delivery_operation_state"], "pending",
+        "respond body={body}"
+    );
+    assert_eq!(
+        body["message"], "Feedback response queued for the active session materializer",
+        "respond body={body}"
+    );
+    assert!(
+        controller.prompts_for(&session_id).is_empty(),
+        "a queued answer must not be delivered inline"
+    );
+
+    // The feedback row is finalized by the materializer, not by the accepting
+    // request: it stays pending, and the accepted answer is not yet published.
+    let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    assert_eq!(stored["status"], "pending", "stored={stored}");
+
+    log.record("queued-pending respond verified");
+    server.stop().await;
+    Ok(())
+}
+
+/// The mock control plane the WebUI Playwright suite runs against must support
+/// session-bound feedback delivery.
+///
+/// `webui/e2e-tests/start-servers.sh` starts `mock_server
+/// --no-default-scenarios`, which selects `MockControlSessionStore`. When that
+/// store had no durable inbox, `/respond` answered every session-bound
+/// submission with `501 Not Implemented` -- a *harness* capability gap that read
+/// on the wire exactly like a product limitation, and which silently inverted
+/// the endpoint's semantics for the whole browser suite.
+///
+/// This test is the Rust-side guard for that: it drives the same store the E2E
+/// harness uses and asserts the documented outcome, so the browser suite can
+/// never again be the only thing that notices.
+#[tokio::test]
+async fn test_mock_control_plane_delivers_session_feedback() -> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-respond-mock-control-plane");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    // No scenario files => `MockControlSessionStore`, i.e. the exact control
+    // plane `--no-default-scenarios` gives the Playwright suite.
+    let state = MockServerDependencies::with_options(config, ScenarioPlaybackOptions::default())
+        .await?
+        .into_state();
+    let server = start_server(state.clone()).await?;
+
+    let rest_client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = rest_client
+        .create_task(&sample_task_request(
+            &workspace,
+            "m17 mock control plane feedback",
+        ))
+        .await?;
+    let session_id = task.session_ids.first().cloned().expect("session id");
+    log.record(format!("task_id={} session_id={session_id}", task.task_id));
+
+    let http = reqwest::Client::new();
+    let feedback_id =
+        create_session_feedback(&http, &server.base_url, &task.task_id, &session_id).await?;
+
+    let answer = json!({ "environment": "staging", "release": "m17" });
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task.task_id,
+        &feedback_id,
+        json!({ "response": answer }),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_ne!(
+        status,
+        StatusCode::NOT_IMPLEMENTED,
+        "the mock control plane must own a durable delivery inbox: {body}"
+    );
+    assert_eq!(status, StatusCode::OK, "respond body={body}");
+    assert_eq!(body["status"], "answered", "respond body={body}");
+    assert_eq!(
+        body["delivery_operation_state"], "delivered",
+        "respond body={body}"
+    );
+
+    let stored = get_feedback(&http, &server.base_url, &task.task_id, &feedback_id).await?;
+    assert_eq!(stored["status"], "answered", "stored={stored}");
+    assert_eq!(stored["response"], answer);
+
+    log.record("mock control plane respond verified");
     server.stop().await;
     Ok(())
 }
