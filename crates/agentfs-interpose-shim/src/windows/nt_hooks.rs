@@ -36,9 +36,15 @@
 //! start with the DOS-device prefix `\??\` (e.g. `\??\C:\foo\bar`); the
 //! existing `canonicalize_for_daemon` helper strips this and the `\\?\`
 //! long-path prefix before forwarding. Paths whose `RootDirectory` is
-//! non-NULL are relative to that handle; when the base handle is one of
-//! our daemon-proxied workspace handles, the shim resolves the relative
-//! name through the handle map and routes the resulting path to the daemon.
+//! non-NULL are relative to that handle; the shim anchors them via the
+//! handle map when it minted the base handle, and otherwise asks the object
+//! manager (`NtQueryObject`) what that handle names. The second route is not
+//! optional: ntdll lowers every simple relative filename to
+//! `NtCreateFile(RootDirectory = PEB CurrentDirectory.Handle, …)`, and the
+//! current-directory handle is opened by the kernel at process creation, so
+//! it is never in the handle map. Treating that miss as "not ours" let every
+//! relative-path file operation in every sandboxed native process bypass
+//! AgentFS — see the regression tests at the bottom of this file.
 
 #![allow(non_snake_case)]
 #![allow(non_camel_case_types)]
@@ -76,8 +82,9 @@ pub struct UNICODE_STRING {
 
 /// Pointer-attribute container that every NT-API call takes. The path of
 /// interest lives in `ObjectName` (a `UNICODE_STRING`). If `RootDirectory`
-/// is non-NULL the path is relative to that handle; the shim can resolve it
-/// only when that handle was previously registered in the handle map.
+/// is non-NULL the path is relative to that handle; the shim resolves it via
+/// the handle map when it minted the handle, and otherwise falls back to
+/// [`query_handle_dos_path`] (see [`resolve_handle_relative_path`]).
 #[repr(C)]
 pub struct OBJECT_ATTRIBUTES {
     pub Length: u32,
@@ -349,9 +356,132 @@ pub(super) fn lexical_normalize_path(path: std::path::PathBuf) -> std::path::Pat
     }
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    /// `ObjectNameInformation` (class 1) yields the object's full NT name,
+    /// e.g. `\Device\HarddiskVolume7\ah\dev\ws`.
+    /// <https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntqueryobject>
+    fn NtQueryObject(
+        Handle: HANDLE,
+        ObjectInformationClass: u32,
+        ObjectInformation: *mut core::ffi::c_void,
+        ObjectInformationLength: u32,
+        ReturnLength: *mut u32,
+    ) -> NTSTATUS;
+}
+
+/// `OBJECT_INFORMATION_CLASS::ObjectNameInformation`.
+const OBJECT_NAME_INFORMATION: u32 = 1;
+
+/// Ask the object manager for the NT name a `HANDLE` refers to (e.g.
+/// `\Device\HarddiskVolume7\ah\dev\ws`), so a handle-relative NT open can be
+/// anchored even when the shim did not mint the handle itself.
+///
+/// This is the fallback half of [`resolve_handle_relative_path`]. It exists
+/// because the single most important `RootDirectory` a process ever uses —
+/// its **current directory** — is opened by the kernel during process
+/// creation (`RTL_USER_PROCESS_PARAMETERS::CurrentDirectory.Handle`, see
+/// <https://learn.microsoft.com/windows/win32/api/winternl/ns-winternl-rtl_user_process_parameters>)
+/// and is therefore never seen by any of our hooks. Relative opens are
+/// issued against that handle by ntdll's path resolver
+/// (`RtlDosPathNameToRelativeNtPathName_U`, which every CRT `fopen`/`open`
+/// ends up in), so treating an unknown `RootDirectory` as "not ours" made
+/// every relative-path file operation in every sandboxed native process
+/// bypass AgentFS entirely — reading stale host content and leaking writes
+/// into the host workspace.
+///
+/// `NtQueryObject` is deliberately used rather than
+/// `GetFinalPathNameByHandleW`: the latter is a Win32 wrapper that re-enters
+/// the very hooks this function is called from.
+fn query_handle_nt_name(root: HANDLE) -> Option<String> {
+    if root.is_null() {
+        return None;
+    }
+    // OBJECT_NAME_INFORMATION is a UNICODE_STRING header immediately
+    // followed by the characters. A `MAX_PATH`-class buffer is not enough
+    // for deep workspace paths; NT names cap at 32767 UTF-16 units, so
+    // size for the header plus that.
+    const BUF_U16: usize = 32 * 1024;
+    let mut buf = vec![0u16; BUF_U16 + core::mem::size_of::<UNICODE_STRING>()];
+    let mut ret_len: u32 = 0;
+    let status = unsafe {
+        NtQueryObject(
+            root,
+            OBJECT_NAME_INFORMATION,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            (buf.len() * core::mem::size_of::<u16>()) as u32,
+            &mut ret_len,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return None;
+    }
+    // SAFETY: on success ntdll filled the buffer with an
+    // OBJECT_NAME_INFORMATION, i.e. a UNICODE_STRING header whose `Buffer`
+    // points at the characters that follow it inside `buf`.
+    let nt_name = unicode_string_to_string(buf.as_ptr() as *const UNICODE_STRING)?;
+    if nt_name.is_empty() {
+        return None;
+    }
+    Some(nt_name)
+}
+
+/// Translate a handle's NT name into a usable DOS anchor.
+///
+/// Split out from [`query_handle_dos_path`] so the translation + guard can be
+/// unit-tested without the process-global `OnceCell`s that back
+/// `nt_device_path_to_dos_path` and `workspace_absolute`.
+fn dos_anchor_from_nt_name(
+    nt_name: &str,
+    to_dos: impl Fn(&str) -> Option<String>,
+    is_in_workspace: impl Fn(&str) -> bool,
+) -> Option<String> {
+    // Only volume-backed objects can anchor a filesystem path. Pipes,
+    // sockets, console objects and the like must keep passing through, and
+    // `nt_device_path_to_dos_path` returns `None` for anything that is not
+    // one of the interpose session's known volumes.
+    let dos = to_dos(nt_name)?;
+    // Deliberately conservative: adopt the queried anchor ONLY when it lands
+    // inside the workspace. Everything else keeps the historical
+    // pass-through, so this fallback can add coverage but can never turn a
+    // previously-passed-through open into an M4 write-deny.
+    if !is_in_workspace(&dos) {
+        return None;
+    }
+    Some(dos)
+}
+
+/// [`query_handle_nt_name`] plus [`dos_anchor_from_nt_name`], wired to the
+/// live session mappings.
+fn query_handle_dos_path(root: HANDLE) -> Option<String> {
+    let nt_name = query_handle_nt_name(root)?;
+    dos_anchor_from_nt_name(&nt_name, super::nt_device_path_to_dos_path, |p| {
+        super::workspace_absolute(p).is_some()
+    })
+}
+
 fn resolve_handle_relative_path(root: HANDLE, relative: &str) -> Option<String> {
-    let entry = super::handle_map::get().lookup(root)?;
-    let mut joined = std::path::PathBuf::from(entry.original_path);
+    resolve_handle_relative_path_with(root, relative, query_handle_dos_path)
+}
+
+/// Body of [`resolve_handle_relative_path`] with the unknown-handle anchor
+/// resolver injected, so tests can pin the contract that a handle-map MISS
+/// must consult the fallback instead of short-circuiting to a host
+/// pass-through.
+fn resolve_handle_relative_path_with(
+    root: HANDLE,
+    relative: &str,
+    anchor_fallback: impl Fn(HANDLE) -> Option<String>,
+) -> Option<String> {
+    // Prefer the shim's own record: it already holds the *workspace*
+    // (logical) path for handles we minted, which is what the daemon keys
+    // on. Only fall back to asking the object manager when the handle is
+    // one we never saw — most importantly the process current directory.
+    let base = match super::handle_map::get().lookup(root) {
+        Some(entry) => entry.original_path,
+        None => anchor_fallback(root)?.into(),
+    };
+    let mut joined = std::path::PathBuf::from(base);
     // A handle-relative name may carry a leading separator (ConDrv's
     // `\Reference` shape).  `PathBuf::push` treats a rooted component as
     // a full replacement, which would silently discard the root
@@ -3772,5 +3902,329 @@ mod tests {
                 other,
             ),
         }
+    }
+
+    // ─── Regression: handle-relative NT opens must resolve through a
+    // `RootDirectory` the shim never minted (bench-nim `koch boot` failure)
+    //
+    // ntdll turns a plain relative filename into
+    //   NtCreateFile(RootDirectory = PEB CurrentDirectory.Handle,
+    //                ObjectName   = <name>)
+    // via `RtlDosPathNameToRelativeNtPathName_U`, and that is the route every
+    // CRT `fopen`/`open` takes.  The current-directory handle is opened by the
+    // kernel during process creation, so no shim hook ever sees it and it is
+    // never in the handle map.  While `resolve_handle_relative_path` bailed on
+    // a handle-map miss, EVERY relative-path file operation in EVERY sandboxed
+    // native process silently bypassed AgentFS: reads saw stale host content
+    // and writes leaked into the host workspace.
+    //
+    // The observable failure that led here: `just bench-nim` died in
+    // `koch-boot` because nim writes `nim_linkerArgs.txt` (which lands in the
+    // AgentFS branch) and then runs `gcc @nim_linkerArgs.txt`; gcc's libiberty
+    // `expandargv` opens that RELATIVE name, got ENOENT from the host,
+    // silently left `@nim_linkerArgs.txt` in argv, and `ld` — which expands
+    // `@file` itself — reported `unrecognized option '-Wl,-Bstatic'`.
+
+    /// Per the repo test guidelines every test writes its full output to a
+    /// unique log file, stays quiet on success, and prints the log path on
+    /// failure.
+    struct TestLog {
+        path: std::path::PathBuf,
+        buf: String,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "agentfs-interpose-nt-hooks-{name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Self {
+                path,
+                buf: String::new(),
+            }
+        }
+
+        fn line(&mut self, msg: impl AsRef<str>) {
+            self.buf.push_str(msg.as_ref());
+            self.buf.push('\n');
+        }
+
+        /// Flush the captured probe log and return a suffix for an assertion
+        /// message.  Only ever interpolated into a panic, so the path is
+        /// surfaced exactly when a developer needs it.
+        fn fail(&self, extra: &str) -> String {
+            let _ = std::fs::write(&self.path, &self.buf);
+            format!(
+                "{extra}\nfull probe log ({} bytes): {}",
+                self.buf.len(),
+                self.path.display()
+            )
+        }
+    }
+
+    /// Open a directory handle that was NOT produced by any shim hook —
+    /// exactly like a process's kernel-opened current-directory handle.
+    fn open_unregistered_dir_handle(dir: &std::path::Path) -> HANDLE {
+        // Use the canonical windows-sys declarations rather than a local
+        // `extern` block: two divergent extern declarations for the same
+        // symbol trip `-Wclashing-extern-declarations` and can miscompile
+        // the call's stack layout (see the same note in `mod.rs`).
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::GENERIC_READ;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    fn close_handle(h: HANDLE) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(h);
+        }
+    }
+
+    fn handle_is_valid(h: HANDLE) -> bool {
+        !h.is_null() && h as isize != -1
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "agentfs-nt-hooks-{name}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    /// The primitive the fallback rests on: the object manager can name a
+    /// handle the shim never created.
+    #[test]
+    fn query_handle_nt_name_names_a_handle_the_shim_never_minted() {
+        let mut log = TestLog::new("nt-name");
+        let dir = scratch_dir("ntname");
+        log.line(format!("scratch dir: {}", dir.display()));
+
+        let h = open_unregistered_dir_handle(&dir);
+        assert!(
+            handle_is_valid(h),
+            "{}",
+            log.fail("could not open a directory handle for the scratch dir")
+        );
+
+        let nt_name = query_handle_nt_name(h);
+        close_handle(h);
+        log.line(format!("query_handle_nt_name -> {nt_name:?}"));
+
+        let nt_name = match nt_name {
+            Some(name) => name,
+            None => panic!(
+                "{}",
+                log.fail(
+                    "query_handle_nt_name returned None for a live directory handle; \
+                     without it an unregistered RootDirectory cannot be anchored"
+                )
+            ),
+        };
+
+        assert!(
+            nt_name.to_ascii_lowercase().starts_with(r"\device\"),
+            "{}",
+            log.fail(&format!("expected an NT device path, got {nt_name:?}"))
+        );
+        // The volume-relative tail must match the scratch dir minus its drive
+        // letter, so the name really identifies THIS directory.
+        let tail = dir
+            .to_string_lossy()
+            .chars()
+            .skip(2) // drop the `X:` drive prefix
+            .collect::<String>()
+            .to_ascii_lowercase();
+        assert!(
+            nt_name.to_ascii_lowercase().ends_with(&tail),
+            "{}",
+            log.fail(&format!(
+                "NT name {nt_name:?} does not end with the scratch dir tail {tail:?}"
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// THE regression test.
+    ///
+    /// A handle-map MISS must consult the anchor fallback instead of
+    /// short-circuiting.  Before the fix `resolve_handle_relative_path` was
+    /// `let entry = handle_map.lookup(root)?;` — a miss returned `None`, the
+    /// caller passed the open through to ntdll, and the operation landed on
+    /// the HOST filesystem.  Since the process current-directory handle is
+    /// opened by the kernel and is therefore *always* a miss, that made every
+    /// relative-path file operation in every sandboxed native process escape
+    /// the sandbox.
+    ///
+    /// The anchor resolver is injected so the assertion does not depend on
+    /// the process-global `OnceCell`s (`DOS_DEVICE_MAPPINGS`, `WORKDIR_ROOT`)
+    /// that a sibling test in this same binary may have initialised first.
+    #[test]
+    fn handle_map_miss_resolves_through_the_anchor_fallback() {
+        let mut log = TestLog::new("map-miss-fallback");
+        let workspace = scratch_dir("workspace");
+        log.line(format!("workspace: {}", workspace.display()));
+
+        let h = open_unregistered_dir_handle(&workspace);
+        assert!(
+            handle_is_valid(h),
+            "{}",
+            log.fail("could not open a directory handle for the workspace")
+        );
+        // Deliberately NOT registered — this mirrors the kernel-opened
+        // current-directory handle that ntdll uses as `RootDirectory`.
+        assert!(
+            handle_map::get().lookup(h).is_none(),
+            "{}",
+            log.fail("test setup error: handle unexpectedly present in the handle map")
+        );
+
+        let anchor = workspace.to_string_lossy().into_owned();
+        let mut fallback_calls = std::cell::Cell::new(0usize);
+        let resolved = resolve_handle_relative_path_with(h, "nim_linkerArgs.txt", |root| {
+            fallback_calls.set(fallback_calls.get() + 1);
+            assert_eq!(root, h, "fallback must be asked about the handle we passed");
+            Some(anchor.clone())
+        });
+        close_handle(h);
+        log.line(format!(
+            "fallback_calls={} resolved={resolved:?}",
+            fallback_calls.get_mut()
+        ));
+
+        assert_eq!(
+            fallback_calls.get(),
+            1,
+            "{}",
+            log.fail(
+                "a handle-map miss did NOT consult the anchor fallback.  That is the \
+                 exact regression: an unregistered RootDirectory (the process current \
+                 directory) then falls through to the host filesystem, so relative \
+                 reads miss AgentFS-only files and relative writes leak out of the \
+                 sandbox."
+            )
+        );
+
+        let resolved = match resolved {
+            Some(path) => path,
+            None => panic!(
+                "{}",
+                log.fail(
+                    "resolve_handle_relative_path_with returned None despite a \
+                          resolvable anchor"
+                )
+            ),
+        };
+        let expected = workspace.join("nim_linkerArgs.txt");
+        assert_eq!(
+            resolved.to_lowercase().replace('/', "\\"),
+            expected.to_string_lossy().to_lowercase().replace('/', "\\"),
+            "{}",
+            log.fail("resolved path does not point at the workspace-relative target")
+        );
+
+        // And when the fallback cannot name the handle, the historical
+        // pass-through is preserved.
+        let h2 = open_unregistered_dir_handle(&workspace);
+        assert!(handle_is_valid(h2), "{}", log.fail("second dir handle"));
+        let passthrough = resolve_handle_relative_path_with(h2, "whatever.txt", |_| None);
+        close_handle(h2);
+        assert!(
+            passthrough.is_none(),
+            "{}",
+            log.fail("an unresolvable anchor must keep passing the open through")
+        );
+
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// The translation + guard the live fallback applies to an NT name.
+    #[test]
+    fn dos_anchor_adopts_in_workspace_names_and_rejects_the_rest() {
+        let mut log = TestLog::new("dos-anchor");
+        let to_dos = |nt: &str| -> Option<String> {
+            nt.strip_prefix(r"\Device\HarddiskVolume7").map(|tail| format!(r"D:{tail}"))
+        };
+        let in_ws = |p: &str| p.to_lowercase().starts_with(r"d:\ws");
+
+        let inside = dos_anchor_from_nt_name(r"\Device\HarddiskVolume7\ws\proj", to_dos, in_ws);
+        log.line(format!("inside -> {inside:?}"));
+        assert_eq!(
+            inside.as_deref(),
+            Some(r"D:\ws\proj"),
+            "{}",
+            log.fail("an in-workspace NT name must produce a DOS anchor")
+        );
+
+        let outside = dos_anchor_from_nt_name(r"\Device\HarddiskVolume7\other", to_dos, in_ws);
+        log.line(format!("outside -> {outside:?}"));
+        assert!(
+            outside.is_none(),
+            "{}",
+            log.fail("an out-of-workspace NT name must NOT be adopted")
+        );
+
+        // Non-volume objects (pipes, console devices) can never anchor a path.
+        let non_volume = dos_anchor_from_nt_name(r"\Device\NamedPipe\foo", to_dos, in_ws);
+        log.line(format!("non_volume -> {non_volume:?}"));
+        assert!(
+            non_volume.is_none(),
+            "{}",
+            log.fail("a non-volume NT object must NOT be adopted as a path anchor")
+        );
+    }
+
+    /// The fallback must stay conservative: a directory handle OUTSIDE the
+    /// workspace keeps the historical pass-through, so this change can add
+    /// coverage but can never turn a previously passed-through open into an
+    /// M4 write-deny.
+    #[test]
+    fn handle_relative_path_still_passes_through_outside_the_workspace() {
+        let mut log = TestLog::new("outside-workspace");
+        // `C:\Windows\System32` is always present and is never a workspace.
+        let outside = std::path::PathBuf::from(r"C:\Windows\System32");
+        let h = open_unregistered_dir_handle(&outside);
+        if !handle_is_valid(h) {
+            log.line("could not open C:\\Windows\\System32; nothing to assert");
+            return;
+        }
+        let resolved = resolve_handle_relative_path(h, "kernel32.dll");
+        close_handle(h);
+        log.line(format!("resolve_handle_relative_path -> {resolved:?}"));
+        assert!(
+            resolved.is_none(),
+            "{}",
+            log.fail(
+                "an out-of-workspace RootDirectory must not be adopted by the \
+                 NtQueryObject fallback — passing it through is what keeps \
+                 out-of-scope opens out of the daemon and out of the M4 deny"
+            )
+        );
     }
 }
