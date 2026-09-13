@@ -1986,6 +1986,47 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   and emits a `feedback_responded` SSE event on the task's session
   stream.
 
+  **Session-bound feedback is finalized by the durable inbox, so `200 OK`
+  does not always mean `answered`.** When the feedback request carries a
+  `sessionId`, the response is delivered through the durable session
+  delivery inbox required by
+  [Session-Lifecycle.md](../Session-Lifecycle.md), and the feedback row is
+  finalized by that same transaction rather than beforehand. The status
+  therefore reports what actually committed:
+  - `answered` — the durable operation reached `delivered`; the feedback
+    row and the session history were finalized together.
+  - `pending` — the response was accepted and durably reserved, but the
+    operation has not finished yet (typically `pending`, awaiting the
+    active session materializer, e.g. because the session is dormant and
+    is being resumed). This is a success, not an error: the response is
+    committed and will be delivered. Clients that must observe final
+    state should poll `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}`
+    until `status` becomes `answered`.
+
+  Both outcomes additionally carry the durable operation's identity and
+  its honest current state:
+
+  ```json
+  {
+    "id": "fb-01HVZ6...",
+    "taskId": "01HVZ6...",
+    "status": "pending",
+    "delivery_operation_id": "sdo-01HVZ6...",
+    "delivery_operation_state": "pending",
+    "message": "Feedback response queued for the active session materializer",
+    "response": { "memoryBudgetMb": 4096 },
+    "comment": null
+  }
+  ```
+
+  > **Wire-name inconsistency (intentional, and pinned by a test).**
+  > `RespondToFeedbackResponse` serializes these two fields in
+  > `snake_case`, while the otherwise-identical fields on `Suggestion` are
+  > `deliveryOperationId` / `deliveryOperationState`. Both spellings are
+  > asserted in `crates/ah-rest-api-contract/tests/public_contract_tests.rs`,
+  > so this is the current contract rather than a documentation slip.
+  > Unifying them would be a breaking wire change.
+
   Responding to a request that is already `answered`, `expired`, or
   `withdrawn` returns `409 Conflict`.
 
