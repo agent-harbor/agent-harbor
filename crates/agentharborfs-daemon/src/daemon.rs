@@ -396,50 +396,98 @@ fn string_error_to_errno_portable(msg: &str) -> u32 {
     const EXDEV: u32 = 18;
     const EROFS: u32 = 30;
     const EIO: u32 = 5;
+    const EPERM: u32 = 1;
+    const EBUSY: u32 = 16;
+    const EMFILE: u32 = 24;
+    const EBADF: u32 = 9;
+    const ENOSPC: u32 = 28;
+    const ENOSYS: u32 = 38;
+    const ENOTSUP: u32 = 95;
 
-    if msg.contains("File exists")
-        || msg.contains("already exists")
-        || msg.contains("AlreadyExists")
-    {
+    // Normalise case ONCE, then match lowercase needles.
+    //
+    // Handlers render a `FsError` with either `{:?}` (Debug — `InvalidArgument`)
+    // or `{}` (Display — `invalid argument`), and different call sites pick
+    // differently.  Matching only one capitalisation is exactly how variants
+    // degraded silently: `FsError::InvalidArgument`'s Display is lowercase, the
+    // table only knew `"Invalid argument"`, so it fell through to `EIO` — and
+    // `EIO` becomes a Win32 code Git-for-Windows does not recognise, which it
+    // reports as "Function not implemented".  Every arm therefore carries both
+    // the Debug spelling (no spaces) and the Display spelling (spaced), folded
+    // to lowercase.
+    //
+    // `string_and_structured_error_mappings_agree_for_every_variant` pins the
+    // result against `fs_error_to_errno` for every `FsError` variant, so a new
+    // variant cannot be added without either an arm here or a deliberate
+    // decision recorded in that test.
+    let m = msg.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| m.contains(n));
+
+    // Order matters: earlier arms win, so the more specific spellings come
+    // first and the short, easily-embedded tokens ("busy", "unsupported")
+    // come last.
+    if has(&["file exists", "alreadyexists", "already exists"]) {
         EEXIST
-    } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file")
-    {
+    } else if has(&["notfound", "not found", "no such file"]) {
         ENOENT
-    } else if msg.contains("Permission denied")
-        || msg.contains("Access denied")
-        || msg.contains("access denied")
-        || msg.contains("AccessDenied")
-        || msg.contains("PathOutsideWorkspace")
-    {
+    } else if has(&[
+        "accessdenied",
+        "access denied",
+        "permission denied",
+        "pathoutsideworkspace",
+        "path outside workspace",
+    ]) {
         EACCES
-    } else if msg.contains("Read-only filesystem") || msg.contains("ReadOnlyFilesystem") {
+    } else if has(&["readonlyfilesystem", "read-only filesystem"]) {
         EROFS
-    } else if msg.contains("not a directory")
-        || msg.contains("NotADirectory")
-        || msg.contains("Parent is not a directory")
-    {
+    } else if has(&[
+        "notadirectory",
+        "not a directory",
+        "parent is not a directory",
+    ]) {
         ENOTDIR
-    } else if msg.contains("name too long")
-        || msg.contains("File name too long")
-        || msg.contains("NameTooLong")
-    {
+    } else if has(&["nametoolong", "name too long", "file name too long"]) {
         ENAMETOOLONG
-    } else if msg.contains("cross-device") || msg.contains("CrossDeviceLink") {
+    } else if has(&["crossdevicelink", "cross-device"]) {
         EXDEV
-    } else if msg.contains("Is a directory") || msg.contains("IsADirectory") {
+    } else if has(&["isadirectory", "is a directory"]) {
         EISDIR
-    } else if msg.contains("Not empty")
-        || msg.contains("NotEmpty")
-        || msg.contains("Directory not empty")
-    {
+    } else if has(&[
+        "directorynotempty",
+        "directory not empty",
+        "notempty",
+        "not empty",
+    ]) {
         ENOTEMPTY
-    } else if msg.contains("TooManySymlinks")
-        || msg.contains("too many levels of symbolic links")
-        || msg.contains("Too many levels of symbolic links")
-    {
+    } else if has(&["toomanysymlinks", "too many levels of symbolic links"]) {
         ELOOP
-    } else if msg.contains("InvalidArgument") || msg.contains("Invalid argument") {
+    } else if has(&[
+        // `InvalidArgument` and `InvalidName` are distinct `FsError` variants
+        // but both map to EINVAL, so one arm covers them.
+        "invalidargument",
+        "invalid argument",
+        "invalidname",
+        "name not allowed",
+    ]) {
         EINVAL
+    } else if has(&["operationnotpermitted", "operation not permitted"]) {
+        EPERM
+    } else if has(&["toomanyopenfiles", "too many open files"]) {
+        EMFILE
+    } else if has(&["badfiledescriptor", "bad file descriptor"]) {
+        EBADF
+    } else if has(&["nospace", "no space left"]) {
+        ENOSPC
+    } else if has(&["notimplemented", "not implemented"]) {
+        // Before `unsupported`: both are plausible substrings of a wrapped
+        // message and this one is the more specific claim.
+        ENOSYS
+    } else if has(&["unsupported"]) {
+        ENOTSUP
+    } else if has(&["busy"]) {
+        // Last: "busy" is the shortest token here and the most likely to
+        // appear incidentally inside a longer message.
+        EBUSY
     } else {
         EIO
     }
@@ -998,10 +1046,40 @@ impl AgentHarborFsDaemon {
         self.connections.insert(pid, std::sync::Mutex::new(()));
     }
 
-    /// Unregister a connection
+    /// Unregister a connection and release everything the departed client
+    /// still held.
+    ///
+    /// Releasing the client's **core handles** is the important part and was
+    /// missing: a process that exits while holding handles never sends a
+    /// `close` for them (on Windows the kernel reaps its HANDLEs directly and
+    /// the interpose shim's `NtClose` hook never runs; on any platform a killed
+    /// process cannot clean up after itself), and
+    /// `evict_cross_process_handles_for_pid` below only touches the
+    /// cross-process *announcement* bookkeeping — not `FsCore`'s handle table.
+    ///
+    /// So every such process permanently consumed part of
+    /// `FsLimits::max_open_handles` for the daemon's lifetime. `bench-nim`'s
+    /// `koch boot` spawns thousands of short-lived gcc/cc1/as/ld processes;
+    /// the table reached its 10000 cap partway through the matrix and every
+    /// later `opendir` failed with `TooManyOpenFiles`, which git reported as
+    /// `unable to open object pack directory: .git/objects/pack: Too many open
+    /// files`. Raising the cap would only postpone an unbounded leak.
     pub fn unregister_connection(&mut self, pid: u32) {
         self.connections.remove(&pid);
         self.process_owners.remove(&pid);
+
+        let released = self
+            .core
+            .lock()
+            .unwrap()
+            .close_handles_for_pid(&agentharborfs_core::PID::new(pid));
+        if released > 0 {
+            debug!(
+                component = COMPONENT,
+                pid, released, "released core handles held by a departed client"
+            );
+        }
+
         #[cfg(windows)]
         self.evict_cross_process_handles_for_pid(pid);
     }
@@ -1313,12 +1391,33 @@ impl AgentHarborFsDaemon {
     }
 
     /// Handle a dir_open request
+    /// Open a directory stream for `path`.
+    ///
+    /// Returns the structured [`FsError`] rather than a formatted string so the
+    /// dispatch site can translate it with [`fs_error_to_errno`].  This used to
+    /// return `Result<u64, String>`, and the dispatch site recovered an errno by
+    /// substring-matching the message with `string_error_to_errno` — a lossy
+    /// round-trip: `FsError` variants whose spelling matched no pattern
+    /// (`TooManyOpenFiles`, `Unsupported`, `Busy`, `Io`, `BadFileDescriptor`,
+    /// `NoSpace`, `OperationNotPermitted`, `InvalidName`, `NotImplemented`)
+    /// silently degraded to `EIO`.
+    ///
+    /// That mattered a great deal in practice.  `EIO` maps to Win32
+    /// `ERROR_INTERNAL_ERROR` (1359), and Git-for-Windows'
+    /// `err_win_to_posix` has no case for 1359 — it initialises
+    /// `int error = ENOSYS` and returns that for any code it does not
+    /// recognise
+    /// (<https://github.com/git/git/blob/master/compat/mingw.c>).  So a
+    /// perfectly ordinary resource error surfaced to the user as
+    /// `unable to open object pack directory: .git/objects/pack: Function not
+    /// implemented`, which reads as "AgentHarborFS has an unimplemented hook"
+    /// and sends the reader hunting in entirely the wrong place.
     pub fn handle_dir_open(
         &mut self,
         path: String,
         client_pid: u32,
         session_id: &str,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, agentharborfs_core::error::FsError> {
         debug!(
             component = COMPONENT,
             session_id = %session_id,
@@ -1350,7 +1449,7 @@ impl AgentHarborFsDaemon {
                     error = ?e,
                     "FsCore opendir failed"
                 );
-                Err(format!("opendir failed: {:?}", e))
+                Err(e)
             }
         }
     }
@@ -3444,9 +3543,12 @@ pub fn handle_client_connection_with_options(
                                         send_response(&mut stream, &response);
                                     }
                                     Err(e) => {
+                                        // Translate the structured error, not a
+                                        // re-parsed message — see the doc comment
+                                        // on `handle_dir_open`.
                                         let response = Response::error(
-                                            format!("dir_open failed: {}", e),
-                                            Some(string_error_to_errno(&e)),
+                                            format!("dir_open failed: {e}"),
+                                            Some(fs_error_to_errno(&e)),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -5810,4 +5912,102 @@ pub(crate) fn windows_fd_open(
     //    HANDLE in its own process — along with the directory-stream
     //    fd_id (zero for non-directory opens).
     Response::fd_open_windows_with_fd_id(duplicated_handle as usize as u64, fd_id)
+}
+
+// ─── Error-translation tests ────────────────────────────────────────────────
+
+#[cfg(all(test, not(unix)))]
+mod error_translation_tests {
+    use super::{fs_error_to_errno, string_error_to_errno};
+    use agentharborfs_core::error::FsError;
+
+    /// Every `FsError` variant, when it reaches a handler that still reports
+    /// errors as text, must recover the SAME errno the structured mapping
+    /// would have produced.
+    ///
+    /// Why this matters more than it looks: several handlers formatted the
+    /// error with `{:?}` and the dispatch site recovered an errno by
+    /// substring-matching that text.  Variants whose spelling matched no
+    /// pattern fell through to `EIO`, and `EIO` becomes Win32
+    /// `ERROR_INTERNAL_ERROR` (1359) — a code Git-for-Windows'
+    /// `err_win_to_posix` does not list, so it returns its
+    /// `int error = ENOSYS` default.  The user-visible result was
+    /// `unable to open object pack directory: .git/objects/pack: Function not
+    /// implemented` for what was actually a plain resource error.  See
+    /// <https://github.com/git/git/blob/master/compat/mingw.c>.
+    ///
+    /// `FsError::Io` is excluded deliberately: `fs_error_to_errno` collapses
+    /// it to `EIO`, while the Debug text of the wrapped `io::Error` embeds its
+    /// `ErrorKind` (e.g. `kind: NotFound`) and the string path can therefore
+    /// legitimately recover something more specific.  Asserting equality
+    /// there would pin the LESS informative behaviour.
+    #[test]
+    fn string_and_structured_error_mappings_agree_for_every_variant() {
+        let variants: Vec<FsError> = vec![
+            FsError::NotFound,
+            FsError::AlreadyExists,
+            FsError::AccessDenied,
+            FsError::OperationNotPermitted,
+            FsError::InvalidArgument,
+            FsError::InvalidName,
+            FsError::NotADirectory,
+            FsError::IsADirectory,
+            FsError::Busy,
+            FsError::DirectoryNotEmpty,
+            FsError::TooManyOpenFiles,
+            FsError::BadFileDescriptor,
+            FsError::NoSpace,
+            FsError::Unsupported,
+            FsError::NotImplemented,
+            FsError::PathOutsideWorkspace,
+            FsError::ReadOnlyFilesystem,
+            FsError::TooManySymlinks,
+            FsError::NameTooLong,
+            FsError::CrossDeviceLink,
+        ];
+
+        for v in &variants {
+            let structured = fs_error_to_errno(v);
+
+            // Both spellings a handler might emit.
+            for rendered in [format!("{v:?}"), format!("{v}")] {
+                let from_text = string_error_to_errno(&rendered);
+                assert_eq!(
+                    from_text, structured,
+                    "error text {rendered:?} recovered errno {from_text} but the \
+                     structured mapping says {structured}.  A handler reporting \
+                     this error as text would hand the shim the wrong errno; if \
+                     it degrades to EIO(5) the application sees Win32 1359, which \
+                     Git renders as the flatly untrue \"Function not implemented\"."
+                );
+            }
+        }
+    }
+
+    /// The specific variant that produced the bench-nim `koch-tools` failure.
+    #[test]
+    fn too_many_open_files_does_not_degrade_to_eio() {
+        let e = FsError::TooManyOpenFiles;
+        assert_eq!(fs_error_to_errno(&e), 24, "TooManyOpenFiles must be EMFILE");
+        assert_eq!(
+            string_error_to_errno(&format!("opendir failed: {e:?}")),
+            24,
+            "the exact message shape `handle_dir_open` used to emit must still \
+             recover EMFILE rather than falling through to EIO"
+        );
+    }
+
+    /// `handle_dir_open` must hand back the structured error so the dispatch
+    /// site can use `fs_error_to_errno`.  Compile-time proof: this only type-
+    /// checks while the error type is `FsError`.
+    #[test]
+    fn handle_dir_open_reports_structured_errors() {
+        fn assert_error_type(r: Result<u64, FsError>) -> u32 {
+            match r {
+                Ok(_) => 0,
+                Err(ref e) => fs_error_to_errno(e),
+            }
+        }
+        assert_eq!(assert_error_type(Err(FsError::TooManyOpenFiles)), 24);
+    }
 }

@@ -284,6 +284,20 @@ pub(crate) struct Handle {
     pub node_id: NodeId,
     pub path: PathBuf, // Store the path for event emission
     pub kind: HandleType,
+    /// PID of the process this handle was opened for.
+    ///
+    /// Recorded so the handle table can be reaped per process. Without it the
+    /// table could only ever shrink via an explicit `close`, and the kernel
+    /// reaps a dying process's HANDLEs without the interpose shim's
+    /// `NtClose` hook ever running — so every process that exited while
+    /// holding a handle leaked one for the daemon's lifetime. Against
+    /// `FsLimits::max_open_handles` that is an unbounded leak in a long-lived
+    /// daemon: `bench-nim`'s `koch boot` spawns thousands of short-lived
+    /// gcc/cc1/as/ld processes, the table hit its 10000 cap partway through the
+    /// run, and every subsequent `opendir` failed with `TooManyOpenFiles`
+    /// (observed as `unable to open object pack directory: .git/objects/pack:
+    /// Too many open files`).
+    pub owner: u32,
 }
 
 /// Snapshot containing immutable tree state
@@ -6032,6 +6046,7 @@ impl FsCore {
         let handle_id = self.allocate_handle_id();
         let handle = Handle {
             id: handle_id,
+            owner: pid.0,
             node_id: file_node_id,
             path: self.handle_path_for_events(path),
             kind: HandleType::File {
@@ -6111,6 +6126,7 @@ impl FsCore {
         let handle_id = self.allocate_handle_id();
         let handle = Handle {
             id: handle_id,
+            owner: pid.0,
             node_id: file_node_id,
             path: self.handle_path_for_events(path),
             kind: HandleType::File {
@@ -6200,6 +6216,7 @@ impl FsCore {
                 let handle_id = self.allocate_handle_id();
                 let handle = Handle {
                     id: handle_id,
+                    owner: pid.0,
                     node_id,
                     path: self.handle_path_for_events(path),
                     kind: HandleType::File {
@@ -6341,6 +6358,7 @@ impl FsCore {
                 let handle_id = self.allocate_handle_id();
                 let handle = Handle {
                     id: handle_id,
+                    owner: pid.0,
                     node_id,
                     path: self.handle_path_for_events(path),
                     kind: HandleType::File {
@@ -6405,6 +6423,7 @@ impl FsCore {
                 let handle_id = self.allocate_handle_id();
                 let handle = Handle {
                     id: handle_id,
+                    owner: pid.0,
                     node_id,
                     path: self.handle_path_for_events(path),
                     kind: HandleType::File {
@@ -8024,6 +8043,7 @@ impl FsCore {
         let path = self.path_for_node(pid, node_id).unwrap_or_else(|| PathBuf::from("/unknown"));
         let handle = Handle {
             id: handle_id,
+            owner: pid.0,
             node_id,
             path,
             kind: HandleType::File {
@@ -8657,6 +8677,58 @@ impl FsCore {
         }
 
         false
+    }
+
+    /// Number of handles currently in the table.
+    ///
+    /// Exposed for the daemon's diagnostics and for the reaping regression
+    /// test, which asserts the count returns to its baseline after a client
+    /// process's connection is unregistered.
+    pub fn open_handle_count(&self) -> usize {
+        self.handles.lock().unwrap().len()
+    }
+
+    /// Release every handle owned by `pid`, returning how many were released.
+    ///
+    /// Called when a client disconnects (see
+    /// `agentharborfs-daemon`'s `unregister_connection`). A process that exits
+    /// while holding handles never sends a `close` for them — on Windows the
+    /// kernel reaps its HANDLEs directly and the interpose shim's `NtClose`
+    /// hook does not run, and on any platform a killed process cannot clean up
+    /// after itself. Without this reaper those handles occupy
+    /// `FsLimits::max_open_handles` for the daemon's lifetime.
+    ///
+    /// Mirrors [`FsCore::close`]'s bookkeeping: drops the handle and any locks
+    /// it held. It deliberately does NOT run delete-on-close side effects —
+    /// those belong to an orderly `close`, and inferring them from a crashed
+    /// process's leftovers would delete files the process never asked to
+    /// delete.
+    pub fn close_handles_for_pid(&self, pid: &PID) -> usize {
+        let mut handles = self.handles.lock().unwrap();
+        let doomed: Vec<(HandleId, NodeId)> = handles
+            .iter()
+            .filter(|(_, h)| h.owner == pid.0)
+            .map(|(id, h)| (*id, h.node_id))
+            .collect();
+        for (handle_id, _) in &doomed {
+            handles.remove(handle_id);
+        }
+        drop(handles);
+
+        // Release byte-range locks the reaped handles held, so a later opener
+        // is not blocked by a dead process's lock.
+        if !doomed.is_empty() {
+            let mut locks = self.locks.lock().unwrap();
+            for (handle_id, node_id) in &doomed {
+                if let Some(node_locks) = locks.locks.get_mut(node_id) {
+                    node_locks.retain(|lock| lock.handle_id != *handle_id);
+                    if node_locks.is_empty() {
+                        locks.locks.remove(node_id);
+                    }
+                }
+            }
+        }
+        doomed.len()
     }
 
     /// Get the stream name for a handle (empty string for unnamed/default stream)
@@ -9696,6 +9768,7 @@ impl FsCore {
                     let handle_id = self.allocate_handle_id();
                     let handle = Handle {
                         id: handle_id,
+                        owner: pid.0,
                         node_id,
                         path: self.handle_path_for_events(path),
                         kind: HandleType::Directory {
@@ -9760,6 +9833,7 @@ impl FsCore {
         let handle_id = self.allocate_handle_id();
         let handle = Handle {
             id: handle_id,
+            owner: pid.0,
             node_id: node_id.unwrap_or(NodeId(0)),
             path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
@@ -13660,6 +13734,7 @@ impl FsCore {
         let handle_id = self.allocate_handle_id();
         let handle = Handle {
             id: handle_id,
+            owner: pid.0,
             node_id,
             path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
@@ -14807,5 +14882,190 @@ mod tests {
         assert!(fs.acl_set_fd(&pid, invalid_handle, 0x00000004, &[1, 2, 3]).is_err());
 
         assert!(fs.fchflags(&pid, invalid_handle, 0x00000001).is_err());
+    }
+
+    // --- Per-process handle reaping -----------------------------------------
+
+    /// `create_test_fs` with a caller-chosen handle cap.
+    fn create_test_fs_with_handle_cap(max_open_handles: u32) -> FsCore {
+        let config = crate::FsConfig {
+            case_sensitivity: crate::CaseSensitivity::Sensitive,
+            memory: crate::MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: crate::FsLimits {
+                max_open_handles,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: crate::CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+                direct_io: false,
+                enable_passthrough: true,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: true,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: crate::config::BackstoreMode::InMemory,
+            overlay: crate::config::OverlayConfig::default(),
+            interpose: crate::config::InterposeConfig::default(),
+        };
+        FsCore::new(config).unwrap()
+    }
+
+    fn reap_rw_create_opts() -> OpenOptions {
+        OpenOptions {
+            read: true,
+            write: true,
+            create: true,
+            truncate: false,
+            append: false,
+            share: vec![ShareMode::Read, ShareMode::Write],
+            stream: None,
+        }
+    }
+
+    fn reap_read_opts() -> OpenOptions {
+        OpenOptions {
+            read: true,
+            write: false,
+            create: false,
+            truncate: false,
+            append: false,
+            share: vec![ShareMode::Read, ShareMode::Write],
+            stream: None,
+        }
+    }
+
+    /// Handles held by a process that goes away must be released, so the table
+    /// returns to its baseline instead of growing once per process lifetime.
+    ///
+    /// This is the invariant whose absence produced the `bench-nim` failure.
+    /// A sandboxed process that exits while holding handles never sends a
+    /// `close`: on Windows the kernel reaps its HANDLEs directly and the
+    /// interpose shim's `NtClose` hook never runs, and on any platform a killed
+    /// process cannot clean up after itself. `koch boot` spawns thousands of
+    /// short-lived gcc/cc1/as/ld processes, so the table climbed to
+    /// `FsLimits::max_open_handles` (10000) partway through the matrix and
+    /// every later `opendir` returned `TooManyOpenFiles` - surfacing to the
+    /// user as `unable to open object pack directory: .git/objects/pack: Too
+    /// many open files`.
+    ///
+    /// Deliberately asserts the count returns to *baseline* rather than merely
+    /// "stops growing": a reaper that released only some of a process's
+    /// handles would still leak without bound, just more slowly.
+    #[test]
+    fn handles_of_a_departed_process_are_released() {
+        let fs = create_test_fs();
+        let doomed = fs.register_process(4242, 1, 1000, 1000);
+        let survivor = fs.register_process(4243, 1, 1000, 1000);
+
+        let h = fs
+            .create(&doomed, Path::new("/doomed.txt"), &reap_rw_create_opts())
+            .expect("seed doomed file");
+        fs.close(&doomed, h).expect("close seed handle");
+        let h = fs
+            .create(
+                &survivor,
+                Path::new("/survivor.txt"),
+                &reap_rw_create_opts(),
+            )
+            .expect("seed survivor file");
+        fs.close(&survivor, h).expect("close seed handle");
+
+        let baseline = fs.open_handle_count();
+
+        // The survivor holds one handle for the whole test.
+        let keep = fs
+            .open(&survivor, Path::new("/survivor.txt"), &reap_read_opts())
+            .expect("survivor open");
+
+        // The doomed process opens a batch and then "exits" without closing.
+        const LEAKED: usize = 64;
+        for i in 0..LEAKED {
+            fs.open(&doomed, Path::new("/doomed.txt"), &reap_read_opts())
+                .unwrap_or_else(|e| panic!("doomed open #{i} failed: {e:?}"));
+        }
+
+        assert_eq!(
+            fs.open_handle_count(),
+            baseline + 1 + LEAKED,
+            "expected the survivor's handle plus {LEAKED} leaked handles on top \
+             of the baseline"
+        );
+
+        // The client's connection goes away: everything it held is released.
+        let released = fs.close_handles_for_pid(&doomed);
+        assert_eq!(
+            released, LEAKED,
+            "close_handles_for_pid must release exactly the departed process's \
+             handles"
+        );
+        assert_eq!(
+            fs.open_handle_count(),
+            baseline + 1,
+            "the handle table must return to baseline (plus the survivor's own \
+             still-open handle) after the departed process is reaped.  If it \
+             does not, every process that exits while holding handles leaks \
+             them for the daemon's lifetime and the table eventually hits \
+             max_open_handles, after which every open fails with \
+             TooManyOpenFiles."
+        );
+
+        // The survivor's handle must be untouched - reaping is per process.
+        fs.close(&survivor, keep)
+            .expect("the survivor's handle must survive another process being reaped");
+        assert_eq!(fs.open_handle_count(), baseline);
+    }
+
+    /// The cap is reachable, and reaping makes room again.
+    ///
+    /// Pins the actual failure mode end to end: fill the table to
+    /// `max_open_handles` from one process, confirm the next open fails with
+    /// `TooManyOpenFiles` (the error git rendered as "Too many open files"),
+    /// then reap that process and confirm opens succeed again.
+    #[test]
+    fn reaping_a_departed_process_clears_a_full_handle_table() {
+        // Small cap keeps the test fast; the mechanism does not depend on the
+        // magnitude.
+        const CAP: usize = 16;
+        let fs = create_test_fs_with_handle_cap(CAP as u32);
+        let hog = fs.register_process(5150, 1, 1000, 1000);
+
+        let h = fs.create(&hog, Path::new("/hog.txt"), &reap_rw_create_opts()).expect("seed");
+        fs.close(&hog, h).expect("close seed handle");
+
+        let mut opened = 0usize;
+        while fs.open(&hog, Path::new("/hog.txt"), &reap_read_opts()).is_ok() {
+            opened += 1;
+            assert!(opened <= CAP, "opened more handles than the cap allows");
+        }
+        assert_eq!(
+            fs.open_handle_count(),
+            CAP,
+            "the table should be exactly full once opens start failing"
+        );
+        assert!(
+            matches!(
+                fs.open(&hog, Path::new("/hog.txt"), &reap_read_opts()),
+                Err(FsError::TooManyOpenFiles)
+            ),
+            "a full table must report TooManyOpenFiles - this is the error that \
+             reached git as \"unable to open object pack directory: \
+             .git/objects/pack: Too many open files\""
+        );
+
+        // The process goes away; the table must become usable again.
+        assert_eq!(fs.close_handles_for_pid(&hog), CAP);
+        assert_eq!(fs.open_handle_count(), 0);
+        fs.open(&hog, Path::new("/hog.txt"), &reap_read_opts())
+            .expect("after reaping the departed process, opens must work again");
     }
 }
