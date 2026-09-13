@@ -375,13 +375,13 @@ Document-level properties are placed in a `* Document` section at the top of the
 
 ### Milestone Properties
 
-| Property             | Required | Description                                                                                                                                                                               |
-| -------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` (the alias `done` ≡ `completed` is also accepted)                                                         |
-| `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                                                                            |
-| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                    |
-| `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below) |
-| `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                   |
+| Property             | Required | Description                                                                                                                                                                                                               |
+| -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked`, `superseded` (the alias `done` ≡ `completed` is also accepted). See [Terminal statuses](#terminal-statuses-completed-blocked-superseded) |
+| `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                                                                                                            |
+| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                                                    |
+| `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below)                                 |
+| `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                                                   |
 
 The optional `:complexity:` property lets a plan author signal how much work a
 milestone represents so the executor can pick an inner implementation strategy
@@ -395,6 +395,40 @@ See [Long-Horizon Task Execution → Inner Per-Milestone Strategy](Long-Horizon-
 for the full framing. Note this is a coarse _complexity_ hint, not a time/effort
 estimate — the [no time/effort estimates policy](#no-timeeffort-estimates-policy)
 still applies.
+
+#### Terminal statuses: `completed`, `blocked`, `superseded`
+
+Three of the statuses are **terminal** in the sense that a milestone carrying
+them is not part of the default work selection (see
+[Ordered Milestone Extraction](#ordered-milestone-extraction)): omitting a
+selector picks up only `planned`, `in_progress`, `partially_completed`, and
+empty.
+
+`superseded` names a milestone whose **product path was retired** — the work
+will never be done, because a later plan replaced it. It exists because none of
+the other four can say that without lying:
+
+- `completed` would claim the work shipped. It did not.
+- `blocked` would claim something is in the way that could be cleared. Nothing
+  is; the decision was final.
+- `planned` / `partially_completed` would put the retired milestone back into
+  `ah implement`'s default selection set and dispatch an agent to build a
+  product path the project deliberately abandoned.
+
+That last consequence is the concrete cost of NOT having the status, and it is
+the same class of failure the [`:requires:` rationale](#why-this-property-set-which-is-deliberately-minimal-admits-this-one)
+describes: an agent sent to work that was never the right work, with the
+resulting confusion reported as a defect.
+
+A superseded milestone SHOULD say what replaced it, either in prose under the
+heading or in a `:superseded_by:` property naming the spec/section or the
+milestone IDs that took over. A milestone body is kept, not deleted, because it
+remains the record of why the retired approach was tried.
+
+Because `superseded` is terminal-but-not-done, a live milestone MUST NOT
+`:depends_on:` a superseded one — dependency gating requires every named
+dependency to be `completed`/`done`, so such a plan can never start. Re-point
+the dependency at whatever superseded it.
 
 #### Platform requirements (`:requires:`)
 

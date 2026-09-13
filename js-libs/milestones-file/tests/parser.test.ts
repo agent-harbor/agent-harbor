@@ -695,6 +695,33 @@ describe('milestone utilities', () => {
       const m0 = sf.milestones.find(m => m.id === 'M0')!; // completed
       expect(isMilestoneIncomplete(m0)).toBe(false);
     });
+
+    // `superseded` names a retired product path: the work will never be done
+    // because a later plan replaced it. It is terminal, exactly like
+    // `completed`/`blocked` — see `ah-lib/specs/Milestones-Files.md`
+    // §"Terminal statuses". If it ever leaked into the incomplete set, default
+    // work selection would dispatch an agent to build a product path the
+    // project deliberately abandoned, so pin it here rather than relying on
+    // the status merely being absent from a list.
+    it.each(['superseded', 'blocked', 'completed', 'done'] as const)(
+      'treats the terminal status %s as not incomplete',
+      status => {
+        const sf = createTestStatusFile();
+        const m = sf.milestones.find(x => x.id === 'M1')!;
+        m.status = status;
+        expect(isMilestoneIncomplete(m)).toBe(false);
+      },
+    );
+
+    // The companion property: a superseded milestone must never be what
+    // `findFirstIncompleteMilestone` hands back, even when it sorts first.
+    it('never selects a superseded milestone as the next work item', () => {
+      const sf = createTestStatusFile();
+      sf.milestones[0].status = 'superseded'; // M0
+      sf.milestones[1].status = 'superseded'; // M1
+      const first = findFirstIncompleteMilestone(sf);
+      expect(first?.id).toBe('M2');
+    });
   });
 
   describe('findFirstIncompleteMilestone', () => {

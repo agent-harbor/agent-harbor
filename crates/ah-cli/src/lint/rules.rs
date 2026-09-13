@@ -279,12 +279,20 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
             // Canonical milestone statuses plus the accepted `done` alias
             // (≡ completed). Truly ad-hoc values are rejected so files get
             // normalized to the canonical vocabulary.
+            //
+            // `superseded` is terminal like `completed`/`blocked` — see
+            // `ah-lib/specs/Milestones-Files.md` §"Terminal statuses". It is
+            // absent from every INCOMPLETE_MILESTONE_STATUSES list in the
+            // toolchain, so it is excluded from default work selection without
+            // any further change: a retired product path must never be handed
+            // back to `ah implement`.
             let valid_statuses = [
                 "planned",
                 "in_progress",
                 "partially_completed",
                 "completed",
                 "blocked",
+                "superseded",
                 "done",
             ];
             if !valid_statuses.contains(&prop.value.as_str()) {
@@ -1317,6 +1325,49 @@ mod tests {
 "#;
         let result = lint_content(content);
         assert!(result.errors.iter().any(|e| e.message.contains("Invalid milestone status")));
+    }
+
+    /// `superseded` is a canonical milestone status, not an ad-hoc one.
+    ///
+    /// It names a retired product path — work that will never be done because a
+    /// later plan replaced it. None of `completed` / `blocked` / `planned` can
+    /// say that truthfully, and rewriting it to `planned` would put the retired
+    /// milestone back into `ah implement`'s default selection set. See
+    /// `ah-lib/specs/Milestones-Files.md` §"Terminal statuses".
+    #[test]
+    fn test_superseded_is_a_valid_milestone_status() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Retired approach
+   :PROPERTIES:
+   :status: superseded
+   :superseded_by: M1
+   :END:
+
+*** Deliverables
+*** Verification
+"#;
+        let result = lint_content(content);
+        assert!(
+            !result.errors.iter().any(|e| e.message.contains("Invalid milestone status")),
+            "superseded must be accepted, got: {:?}",
+            result.errors
+        );
     }
 
     /// Verifies that passing unit tests require file property.
