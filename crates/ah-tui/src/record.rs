@@ -5874,6 +5874,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::SendPromptOperation(_))
                                 | Ok(TaskManagerMessage::PromptDeliveryAck(_))
                                 | Ok(TaskManagerMessage::PromptSubscriberReady(_))
+                                | Ok(TaskManagerMessage::TerminalStatusPublished(_))
                                 | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
                                     // PTY recorder doesn't handle SendPrompt — that's
                                     // for the ACP launcher's socket reader.

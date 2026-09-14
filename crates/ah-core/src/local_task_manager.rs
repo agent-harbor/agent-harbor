@@ -58,12 +58,16 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
         TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
+        TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
     }
 }
 
 enum TaskManagerConnectionRegistration {
     Recorder(String),
-    EventRunner(String),
+    EventRunner {
+        session_id: String,
+        advertise_terminal_publication: bool,
+    },
     PromptSubscriber(String),
 }
 
@@ -2357,13 +2361,19 @@ impl GenericLocalTaskManager {
             return;
         }
 
-        let (session_id, accepts_recorder_control) = match registration {
-            TaskManagerConnectionRegistration::Recorder(session_id) => (session_id, true),
-            TaskManagerConnectionRegistration::EventRunner(session_id) => (session_id, false),
-            TaskManagerConnectionRegistration::PromptSubscriber(_) => {
-                unreachable!("prompt subscriber returned above")
-            }
-        };
+        let (session_id, accepts_recorder_control, advertise_terminal_publication) =
+            match registration {
+                TaskManagerConnectionRegistration::Recorder(session_id) => {
+                    (session_id, true, false)
+                }
+                TaskManagerConnectionRegistration::EventRunner {
+                    session_id,
+                    advertise_terminal_publication,
+                } => (session_id, false, advertise_terminal_publication),
+                TaskManagerConnectionRegistration::PromptSubscriber(_) => {
+                    unreachable!("prompt subscriber returned above")
+                }
+            };
 
         tracing::debug!(
             session_id = %session_id,
@@ -2374,12 +2384,12 @@ impl GenericLocalTaskManager {
         // Split stream for bidirectional use
         let (mut reader, mut writer) = tokio::io::split(stream);
 
-        // Only the PTY recorder consumes task-manager control messages. Event
-        // runners use the same ingress framing but are write-only producers;
-        // registering one as the control target can replace the recorder and
-        // make an explicit Stop degrade into an unobservable process-tree reap.
-        let (writer_handle, recorder_sender_identity) = if accepts_recorder_control {
-            let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        // Only the PTY recorder is registered as a task-manager control target.
+        // Event runners still receive lifecycle publication acknowledgements on
+        // their own connection, without replacing the recorder control sender.
+        let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        let terminal_status_sender = tx.clone();
+        let recorder_sender_identity = if accepts_recorder_control {
             let identity = tx.downgrade();
             {
                 let mut senders = recorder_senders.lock().unwrap();
@@ -2391,24 +2401,27 @@ impl GenericLocalTaskManager {
                 }
             }
 
-            let writer_session = session_id.clone();
-            let handle = tokio::spawn(async move {
-                while let Some(msg) = rx.recv().await {
-                    if let Err(e) = msg.write_to(&mut writer).await {
-                        tracing::warn!(
-                            "Failed to write message to recorder {}: {}",
-                            writer_session,
-                            e
-                        );
-                        break;
-                    }
-                }
-            });
-            (Some(handle), Some(identity))
+            Some(identity)
         } else {
-            drop(writer);
-            (None, None)
+            drop(tx);
+            None
         };
+        let writer_session = session_id.clone();
+        let writer_handle = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if let Err(e) = msg.write_to(&mut writer).await {
+                    tracing::warn!(
+                        "Failed to write message to recorder {}: {}",
+                        writer_session,
+                        e
+                    );
+                    break;
+                }
+            }
+        });
+        if advertise_terminal_publication {
+            let _ = terminal_status_sender.send(TaskManagerMessage::TerminalStatusPublished(0));
+        }
 
         // Get the broadcast sender for this session
         let sender = {
@@ -2425,12 +2438,26 @@ impl GenericLocalTaskManager {
         let mut pty_lines = PtyLineExtractor::default();
         let mut pty_classifier = PtyStatusClassifier::new(TaskState::Running);
         let mut exit_status_reported = false;
+        let mut last_reported_session_status = None;
+        let mut producer_drained = false;
 
         // Now read events from the stream and broadcast them
         loop {
             let mut len_buf = [0u8; 4];
-            if let Err(e) = reader.read_exact(&mut len_buf).await {
-                tracing::warn!(session_id = %session_id, error = %e, "Recorder socket read error, ending session handler");
+            match reader.read(&mut len_buf[..1]).await {
+                Ok(0) => {
+                    producer_drained = true;
+                    break;
+                }
+                Ok(1) => {}
+                Ok(_) => unreachable!("one-byte read returned more than one byte"),
+                Err(e) => {
+                    tracing::warn!(session_id = %session_id, error = %e, "Recorder socket read error, ending session handler");
+                    break;
+                }
+            }
+            if let Err(e) = reader.read_exact(&mut len_buf[1..]).await {
+                tracing::warn!(session_id = %session_id, error = %e, "Recorder socket frame length was truncated");
                 break;
             }
             let len = u32::from_le_bytes(len_buf) as usize;
@@ -2571,18 +2598,18 @@ impl GenericLocalTaskManager {
                                 TaskState::Completed
                                     | TaskState::Failed
                                     | TaskState::Cancelled
+                                    | TaskState::Stopped
                                     | TaskState::Merged
                             );
-                            if is_final {
-                                exit_status_reported = true;
-                                if let Ok(mut guard) = stop_requested_sessions.lock() {
-                                    guard.remove(&session_id);
-                                }
-                            }
-                            // Update the watch channel so lagged receivers can recover
-                            if let Ok(watchers) = status_watchers.lock() {
-                                if let Some(watch_tx) = watchers.get(&session_id) {
-                                    let _ = watch_tx.send(*status);
+                            last_reported_session_status = Some(*status);
+                            // Terminal-looking ACP turn failures are not process
+                            // termination. Defer the authoritative watch update
+                            // and publication acknowledgement until clean EOF.
+                            if !is_final {
+                                if let Ok(watchers) = status_watchers.lock() {
+                                    if let Some(watch_tx) = watchers.get(&session_id) {
+                                        let _ = watch_tx.send(*status);
+                                    }
                                 }
                             }
                         }
@@ -2945,7 +2972,8 @@ impl GenericLocalTaskManager {
                 }
                 Ok(TaskManagerMessage::SendPromptOperation(_))
                 | Ok(TaskManagerMessage::PromptDeliveryAck(_))
-                | Ok(TaskManagerMessage::PromptSubscriberReady(_)) => {
+                | Ok(TaskManagerMessage::PromptSubscriberReady(_))
+                | Ok(TaskManagerMessage::TerminalStatusPublished(_)) => {
                     // These frames are confined to the dedicated structured-
                     // prompt connection. Treating them as recorder traffic
                     // would conflate raw PTY availability with prompt support.
@@ -2960,6 +2988,24 @@ impl GenericLocalTaskManager {
                     ) {
                         Ok(session_event) => {
                             if let Some(task_event) = convert_api_session_event(session_event) {
+                                if let SessionEvent::Status { status, .. } = &task_event {
+                                    let is_final = matches!(
+                                        status,
+                                        TaskState::Completed
+                                            | TaskState::Failed
+                                            | TaskState::Cancelled
+                                            | TaskState::Stopped
+                                            | TaskState::Merged
+                                    );
+                                    last_reported_session_status = Some(*status);
+                                    if !is_final {
+                                        if let Ok(watchers) = status_watchers.lock() {
+                                            if let Some(watch_tx) = watchers.get(&session_id) {
+                                                let _ = watch_tx.send(*status);
+                                            }
+                                        }
+                                    }
+                                }
                                 let _ = sender.send(task_event);
                             }
                         }
@@ -2983,6 +3029,34 @@ impl GenericLocalTaskManager {
                 tool_execution_id: None,
                 ts: Utc::now(),
             });
+        }
+
+        let final_session_status = producer_drained
+            .then_some(last_reported_session_status)
+            .flatten()
+            .filter(|status| {
+                matches!(
+                    status,
+                    TaskState::Completed
+                        | TaskState::Failed
+                        | TaskState::Cancelled
+                        | TaskState::Stopped
+                        | TaskState::Merged
+                )
+            });
+        if let Some(status) = final_session_status {
+            exit_status_reported = true;
+            if let Ok(mut guard) = stop_requested_sessions.lock() {
+                guard.remove(&session_id);
+            }
+            if let Ok(watchers) = status_watchers.lock() {
+                if let Some(watch_tx) = watchers.get(&session_id) {
+                    let _ = watch_tx.send(status);
+                }
+            }
+            if advertise_terminal_publication {
+                let _ = terminal_status_sender.send(TaskManagerMessage::TerminalStatusPublished(1));
+            }
         }
 
         let owns_current_recorder_control = recorder_sender_identity
@@ -3046,9 +3120,8 @@ impl GenericLocalTaskManager {
         if let Some(identity) = recorder_sender_identity.as_ref() {
             Self::remove_recorder_sender_if_current(&recorder_senders, &session_id, identity);
         }
-        if let Some(writer_handle) = writer_handle {
-            let _ = writer_handle.await;
-        }
+        drop(terminal_status_sender);
+        let _ = writer_handle.await;
 
         tracing::debug!("Recorder connection closed for session: {}", session_id);
     }
@@ -3077,12 +3150,22 @@ impl GenericLocalTaskManager {
             Ok(TaskManagerMessage::RegisterSession(payload)) => {
                 String::from_utf8(payload.session_id)
                     .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
-                    .map(TaskManagerConnectionRegistration::EventRunner)
+                    .map(
+                        |session_id| TaskManagerConnectionRegistration::EventRunner {
+                            session_id,
+                            advertise_terminal_publication: false,
+                        },
+                    )
             }
             Ok(TaskManagerMessage::RegisterRunner(payload)) => {
                 String::from_utf8(payload.session_id)
                     .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
-                    .map(TaskManagerConnectionRegistration::EventRunner)
+                    .map(
+                        |session_id| TaskManagerConnectionRegistration::EventRunner {
+                            session_id,
+                            advertise_terminal_publication: true,
+                        },
+                    )
             }
             Ok(TaskManagerMessage::RegisterPromptSubscriber(session_id)) => {
                 let session_id = String::from_utf8(session_id).map_err(|e| {
@@ -4595,6 +4678,113 @@ mod tests {
         assert_eq!(*status_rx.borrow(), ah_domain_types::TaskState::Completed);
 
         handler.await.expect("handler join");
+    }
+
+    #[tokio::test]
+    async fn event_runner_terminal_publication_waits_for_clean_eof() {
+        let mut log = TestLog::new("event_runner_terminal_publication_waits_for_clean_eof");
+        let (server, mut client) = tokio::io::duplex(4096);
+        let session_id = "event-runner-terminal-publication".to_string();
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), event_tx)]),
+        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (status_tx, status_rx) =
+            tokio::sync::watch::channel(ah_domain_types::TaskState::Running);
+        let status_watchers = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), status_tx)]),
+        ));
+
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            event_senders,
+            status_watchers,
+            recorder_senders,
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        ));
+        TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: crate::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .expect("register event runner");
+        let capability = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication capability timeout")
+        .expect("terminal publication capability missing");
+        assert_eq!(capability, TaskManagerMessage::TerminalStatusPublished(0));
+
+        for status in [
+            ah_rest_api_contract::SessionStatus::Failed,
+            ah_rest_api_contract::SessionStatus::Running,
+            ah_rest_api_contract::SessionStatus::Completed,
+        ] {
+            TaskManagerMessage::SessionEvent(ah_rest_api_contract::SessionEvent::status(
+                status,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ))
+            .write_to(&mut client)
+            .await
+            .expect("write runner status");
+        }
+        for expected in [
+            ah_domain_types::TaskState::Failed,
+            ah_domain_types::TaskState::Running,
+            ah_domain_types::TaskState::Completed,
+        ] {
+            let received = tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+                .await
+                .expect("status event timeout")
+                .expect("status event missing");
+            let _ = writeln!(log.file, "before EOF event: {received:?}");
+            assert!(matches!(
+                received,
+                crate::task_manager::SessionEvent::Status { status, .. } if status == expected
+            ));
+        }
+        assert_eq!(
+            *status_rx.borrow(),
+            ah_domain_types::TaskState::Running,
+            "terminal-looking turn events must not advance authoritative process state"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                TaskManagerMessage::read_from(&mut client),
+            )
+            .await
+            .is_err(),
+            "terminal publication was acknowledged before producer EOF"
+        );
+
+        client.shutdown().await.expect("half-close event runner");
+        let acknowledgement = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication acknowledgement timeout")
+        .expect("terminal publication acknowledgement missing");
+        handler.await.expect("handler join");
+        let _ = writeln!(
+            log.file,
+            "acknowledgement={acknowledgement:?} final_watch={:?}",
+            *status_rx.borrow()
+        );
+
+        assert_eq!(
+            acknowledgement,
+            TaskManagerMessage::TerminalStatusPublished(1)
+        );
+        assert_eq!(*status_rx.borrow(), ah_domain_types::TaskState::Completed);
     }
 
     #[tokio::test]

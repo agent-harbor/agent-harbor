@@ -87,6 +87,7 @@ const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration
 const REMOTE_STARTING_POINT_TOOL_ID: &str = "ah-remote-starting-point";
 const TASK_MANAGER_SOCKET_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const TASK_MANAGER_SOCKET_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const TERMINAL_STATUS_PUBLICATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const ACP_PROMPT_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const ACP_PROMPT_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const ACP_PROMPT_QUEUE_CAPACITY: usize = 8;
@@ -166,6 +167,91 @@ where
                 ),
             )
         })?
+}
+
+async fn await_terminal_status_publication<R>(reader: &mut R) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    tokio::time::timeout(TERMINAL_STATUS_PUBLICATION_TIMEOUT, async {
+        let mut capability_advertised = false;
+        loop {
+            match ah_core::task_manager_wire::TaskManagerMessage::read_from(reader).await {
+                Ok(ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(0)) => {
+                    capability_advertised = true;
+                }
+                Ok(ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(1)) => {
+                    return Ok(());
+                }
+                Ok(ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(
+                    version,
+                )) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unsupported terminal-status publication version {version}"),
+                    ));
+                }
+                Ok(other) => {
+                    tracing::trace!(
+                        ?other,
+                        "Ignoring non-terminal-publication frame during ACP socket shutdown"
+                    );
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+                        && !capability_advertised =>
+                {
+                    tracing::debug!(
+                        "Task manager predates terminal-publication acknowledgements; using legacy shutdown ordering"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "terminal status publication timed out after {} seconds",
+                TERMINAL_STATUS_PUBLICATION_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+}
+
+async fn abort_prompt_socket_reader(
+    socket_reader_task: tokio::task::JoinHandle<()>,
+) -> anyhow::Result<()> {
+    socket_reader_task.abort();
+    match socket_reader_task.await {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_cancelled() => Ok(()),
+        Err(error) => Err(error).context("structured-prompt socket reader task failed"),
+    }
+}
+
+async fn revoke_prompt_subscriber_after_terminal_publication<R>(
+    reader: &mut R,
+    socket_reader_task: tokio::task::JoinHandle<()>,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let publication = await_terminal_status_publication(reader)
+        .await
+        .context("wait for authoritative terminal session status");
+    let revoke = abort_prompt_socket_reader(socket_reader_task).await;
+    match (publication, revoke) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(revoke_error)) => Err(error.context(format!(
+            "structured-prompt subscriber revocation also failed: {revoke_error:#}"
+        ))),
+    }
 }
 
 impl RecorderLifecycleSink {
@@ -8578,7 +8664,7 @@ impl AgentStartArgs {
         .await
         .context("Failed to write task-manager runner registration")?;
 
-        let (primary_socket_reader, writer) = tokio::io::split(socket);
+        let (mut primary_socket_reader, writer) = tokio::io::split(socket);
 
         // Get the ACP agent command from config
         let acp_command = config
@@ -8667,22 +8753,28 @@ impl AgentStartArgs {
             while let Some((sid, event)) = event_rx.recv().await {
                 if let Some(session_event) = task_event_to_session_event(&sid, &event) {
                     let msg = TaskManagerMessage::SessionEvent(session_event);
-                    if let Err(e) = write_task_manager_message_bounded(&mut writer, &msg).await {
-                        tracing::error!("Failed to forward event to task manager socket: {}", e);
-                        break;
-                    }
+                    write_task_manager_message_bounded(&mut writer, &msg).await?;
                 }
             }
 
-            // Explicitly flush the socket to ensure all events are sent before we exit.
-            // Without this, buffered writes might be discarded when the writer is dropped.
-            match tokio::time::timeout(TASK_MANAGER_SOCKET_WRITE_TIMEOUT, writer.flush()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!("Failed to flush task manager socket: {}", e),
-                Err(_) => tracing::warn!(
-                    timeout_seconds = TASK_MANAGER_SOCKET_WRITE_TIMEOUT.as_secs(),
-                    "Timed out flushing task manager socket"
-                ),
+            // Flush every event and then half-close the producer side. The task
+            // manager treats this clean EOF as the publication barrier: only
+            // then can it know that the last status frame is the process-exit
+            // status rather than an earlier turn-level failure.
+            match tokio::time::timeout(TASK_MANAGER_SOCKET_WRITE_TIMEOUT, async {
+                writer.flush().await?;
+                writer.shutdown().await
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "task-manager socket flush/shutdown timed out after {} seconds",
+                        TASK_MANAGER_SOCKET_WRITE_TIMEOUT.as_secs()
+                    ),
+                )),
             }
         });
 
@@ -8736,7 +8828,15 @@ impl AgentStartArgs {
             session.detach_sinks();
             drop(session);
             drop(primary_socket_reader);
-            let _ = socket_writer_task.await;
+            match socket_writer_task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(writer_error)) => {
+                    tracing::warn!(%writer_error, "Socket writer failed during ACP startup cleanup");
+                }
+                Err(writer_error) => {
+                    tracing::warn!(%writer_error, "Socket writer task failed during ACP startup cleanup");
+                }
+            }
             return Err(error).context("Failed to start ACP session");
         }
         info!("ACP session started, waiting for completion or follow-up prompts...");
@@ -8788,8 +8888,14 @@ impl AgentStartArgs {
                     session.detach_sinks();
                     drop(session);
                     drop(primary_socket_reader);
-                    if let Err(writer_error) = socket_writer_task.await {
-                        tracing::warn!(%writer_error, "Socket writer task failed during prompt setup cleanup");
+                    match socket_writer_task.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(writer_error)) => {
+                            tracing::warn!(%writer_error, "Socket writer failed during prompt setup cleanup");
+                        }
+                        Err(writer_error) => {
+                            tracing::warn!(%writer_error, "Socket writer task failed during prompt setup cleanup");
+                        }
                     }
                     return match stop_result {
                         Ok(()) => Err(error).context("establish structured-prompt reverse channel"),
@@ -8987,20 +9093,6 @@ impl AgentStartArgs {
             }
         };
 
-        // Revoke readiness before any fallible session-result propagation.
-        // Dropping the write half closes the connection after the reader is
-        // cancelled, and awaiting the task guarantees it cannot remain as a
-        // detached stale subscriber.
-        if let Some(socket_reader_task) = socket_reader_task {
-            socket_reader_task.abort();
-            if let Err(error) = socket_reader_task.await {
-                if !error.is_cancelled() {
-                    tracing::warn!(%error, "Structured-prompt socket reader task failed");
-                }
-            }
-        }
-        drop(primary_socket_reader);
-
         if session_result.is_ok() {
             info!("ACP session completed");
         } else if let Err(error) = session.stop().await {
@@ -9015,13 +9107,49 @@ impl AgentStartArgs {
         session.detach_sinks();
         drop(session);
 
-        // Wait for the socket writer task to finish flushing all events.
-        // This ensures all events are written to the socket before we return.
-        if let Err(e) = socket_writer_task.await {
-            tracing::warn!("Socket writer task panicked: {:?}", e);
-        }
+        // First flush every recorder event, then wait until the task manager has
+        // applied the terminal status. Only after that authoritative lifecycle
+        // point may the dedicated prompt connection disappear. This prevents an
+        // externally visible Running-without-subscriber interval after exit.
+        let writer_result = match socket_writer_task.await {
+            Ok(result) => result
+                .map_err(anyhow::Error::from)
+                .context("flush terminal ACP session events to the task manager"),
+            Err(error) => {
+                Err(anyhow::Error::from(error).context("task-manager socket writer task failed"))
+            }
+        };
+        let prompt_shutdown_result = match socket_reader_task {
+            Some(socket_reader_task) if writer_result.is_ok() => {
+                revoke_prompt_subscriber_after_terminal_publication(
+                    &mut primary_socket_reader,
+                    socket_reader_task,
+                )
+                .await
+            }
+            Some(socket_reader_task) => abort_prompt_socket_reader(socket_reader_task).await,
+            None => Ok(()),
+        };
+        drop(primary_socket_reader);
 
-        session_result?;
+        let socket_shutdown_result = match (writer_result, prompt_shutdown_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Err(error), Err(prompt_error)) => Err(error.context(format!(
+                "structured-prompt subscriber shutdown also failed: {prompt_error:#}"
+            ))),
+        };
+        match (session_result, socket_shutdown_result) {
+            (Ok(()), Ok(())) => {}
+            (Err(error), Ok(())) => return Err(error),
+            (Ok(()), Err(error)) => return Err(error),
+            (Err(error), Err(shutdown_error)) => {
+                return Err(error.context(format!(
+                    "task-manager socket shutdown also failed: {shutdown_error:#}"
+                )));
+            }
+        }
 
         info!(session_id = %session_id, "ACP session completed, all events flushed");
 
@@ -12719,6 +12847,39 @@ mod tests {
         }
     }
 
+    struct ResultFailureLog {
+        path: PathBuf,
+        completed: bool,
+    }
+
+    impl ResultFailureLog {
+        fn new(path: PathBuf) -> Self {
+            Self {
+                path,
+                completed: false,
+            }
+        }
+
+        fn complete(&mut self) {
+            self.completed = true;
+        }
+    }
+
+    impl Drop for ResultFailureLog {
+        fn drop(&mut self) {
+            if !self.completed && !std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
     fn append_test_log(path: &Path, message: &str) {
         use std::io::Write as _;
 
@@ -13142,6 +13303,152 @@ mod tests {
                 b"acp-session-123".to_vec()
             )
         );
+    }
+
+    #[tokio::test]
+    async fn direct_acp_launcher_keeps_prompt_subscriber_until_terminal_publication()
+    -> anyhow::Result<()> {
+        struct RevocationSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+        impl Drop for RevocationSignal {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let log = create_test_log("direct-acp-terminal-publication-before-prompt-revocation");
+        let _failure_log = FailureLog(log.clone());
+        let mut result_log = ResultFailureLog::new(log.clone());
+        let (mut task_manager, mut launcher_reader) = tokio::io::duplex(256);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (revoked_tx, mut revoked_rx) = tokio::sync::oneshot::channel();
+        let prompt_reader = tokio::spawn(async move {
+            let _revocation_signal = RevocationSignal(Some(revoked_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.expect("prompt reader started");
+
+        let mut shutdown = tokio::spawn(async move {
+            revoke_prompt_subscriber_after_terminal_publication(&mut launcher_reader, prompt_reader)
+                .await
+        });
+        tokio::task::yield_now().await;
+        let retained_before_publication = !shutdown.is_finished()
+            && matches!(
+                revoked_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+        append_test_log(
+            &log,
+            &format!("retained_before_publication={retained_before_publication}"),
+        );
+        assert!(
+            retained_before_publication,
+            "prompt subscriber was revoked before terminal publication; log={}",
+            log.display()
+        );
+
+        ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(0)
+            .write_to(&mut task_manager)
+            .await
+            .expect("advertise terminal publication support");
+        tokio::task::yield_now().await;
+        assert!(
+            !shutdown.is_finished()
+                && matches!(
+                    revoked_rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ),
+            "capability advertisement must not revoke the prompt subscriber"
+        );
+        ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(1)
+            .write_to(&mut task_manager)
+            .await
+            .expect("publish terminal status acknowledgement");
+        let shutdown_result =
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut shutdown)
+                .await
+                .expect("launcher shutdown should finish after publication")
+                .expect("launcher shutdown task should not panic");
+        tokio::time::timeout(std::time::Duration::from_secs(1), revoked_rx)
+            .await
+            .expect("prompt reader should be revoked")
+            .expect("prompt revocation signal should be delivered");
+        append_test_log(&log, &format!("shutdown_result={shutdown_result:?}"));
+        if shutdown_result.is_ok() {
+            result_log.complete();
+        }
+        shutdown_result
+    }
+
+    #[tokio::test]
+    async fn direct_acp_launcher_accepts_legacy_task_manager_eof() -> anyhow::Result<()> {
+        let log = create_test_log("direct-acp-legacy-terminal-publication-fallback");
+        let _failure_log = FailureLog(log.clone());
+        let mut result_log = ResultFailureLog::new(log.clone());
+        let (task_manager, mut launcher_reader) = tokio::io::duplex(64);
+        drop(task_manager);
+
+        let result = await_terminal_status_publication(&mut launcher_reader).await;
+        append_test_log(&log, &format!("legacy_eof_result={result:?}"));
+        if result.is_ok() {
+            result_log.complete();
+        }
+        result.map_err(anyhow::Error::from)
+    }
+
+    #[tokio::test]
+    async fn direct_acp_launcher_rejects_eof_after_publication_capability() -> anyhow::Result<()> {
+        let log = create_test_log("direct-acp-terminal-publication-missing-ack");
+        let _failure_log = FailureLog(log.clone());
+        let mut result_log = ResultFailureLog::new(log.clone());
+        let (mut task_manager, mut launcher_reader) = tokio::io::duplex(64);
+        ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(0)
+            .write_to(&mut task_manager)
+            .await?;
+        drop(task_manager);
+
+        let error = await_terminal_status_publication(&mut launcher_reader)
+            .await
+            .expect_err("negotiated publication requires an acknowledgement");
+        append_test_log(&log, &format!("missing_ack_error={error:?}"));
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        result_log.complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_acp_launcher_bounds_terminal_publication_ack_wait() {
+        let log = create_test_log("direct-acp-terminal-publication-ack-timeout");
+        let _failure_log = FailureLog(log.clone());
+        let (mut task_manager, mut launcher_reader) = tokio::io::duplex(64);
+        ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(0)
+            .write_to(&mut task_manager)
+            .await
+            .expect("advertise terminal publication support");
+
+        let waiter =
+            tokio::spawn(
+                async move { await_terminal_status_publication(&mut launcher_reader).await },
+            );
+        tokio::task::yield_now().await;
+        tokio::time::advance(
+            TERMINAL_STATUS_PUBLICATION_TIMEOUT + std::time::Duration::from_millis(1),
+        )
+        .await;
+        let result = waiter.await.expect("publication waiter task");
+        append_test_log(&log, &format!("timeout_result={result:?}"));
+
+        assert_eq!(
+            result
+                .expect_err("missing terminal publication acknowledgement must time out")
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        drop(task_manager);
     }
 
     #[tokio::test(start_paused = true)]
