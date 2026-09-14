@@ -1353,6 +1353,16 @@
           pkgs.cargo-outdated
           cargoNextest
           pkgs.cargo-insta
+          # Evicts stale build artifacts from the shared target root; driven by
+          # `just sweep-cargo-deps`. Needed because `deps/` is the bulk of that
+          # root and nothing prunes it: the artifacts belong to many checkouts,
+          # and staleness there cannot be inferred from mtime, since Cargo's
+          # fingerprints and `.d` files reference files whose own timestamps say
+          # nothing about whether the current dependency graph still needs them.
+          # cargo-sweep reads those fingerprints, so it is the only safe way to
+          # do this. The measurements behind the sizing and the `--days` default
+          # live in scripts/sweep-cargo-deps.sh, so they are recorded once.
+          pkgs.cargo-sweep
         ];
 
         # Autotools for building C projects

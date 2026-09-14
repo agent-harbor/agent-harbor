@@ -43,8 +43,14 @@
 #      the target dir's own mtime -- see `target_dir_is_idle`.
 #
 # It never deletes anything outside the cargo-target root, and never deletes
-# the `deps/`, `build/` or `release/` artifacts of a live checkout — those are
-# what `cargo clean` is for, and losing them costs a full rebuild.
+# the `deps/`, `build/` or `release/` artifacts of a live checkout: staleness
+# there cannot be inferred from mtime, because a dependency that has not
+# changed in months has a months-old `.rlib` that every build still links.
+# `scripts/sweep-cargo-deps.sh` (`just sweep-cargo-deps`) does that job
+# properly, by reading Cargo's fingerprints instead of guessing from
+# timestamps; `cargo clean` remains the indiscriminate option. The two sweeps
+# have disjoint blast radii — cargo-sweep skips `incremental/` entirely,
+# and this script touches nothing else.
 #
 # Usage:
 #   scripts/sweep-cargo-target.sh [options]

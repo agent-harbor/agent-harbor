@@ -6936,9 +6936,11 @@ bench-ah-self-host-full *args:
 
 # Free disk space by cleaning build artifacts.
 # This is the nuclear option: `cargo clean` deletes THIS checkout's entire
-# target directory and costs a full rebuild. Reach for `sweep-cargo-target`
-# first — it reclaims the accumulated caches without discarding the artifacts
-# you are about to need.
+# target directory and costs a full rebuild. Reach for the two sweeps first —
+# they reclaim the accumulated caches without discarding the artifacts you are
+# about to need. `sweep-cargo-target` prunes stale incremental sessions;
+# `sweep-cargo-deps` evicts dep artifacts no build has read in a fortnight,
+# which is where the bulk of the space actually is.
 free-disk-space:
     cargo clean
 
@@ -6959,6 +6961,31 @@ free-disk-space:
 [doc('Reclaim disk space in the relocated Cargo target root (see --help)')]
 sweep-cargo-target *args:
     "{{root-dir}}/scripts/sweep-cargo-target.sh" {{args}}
+
+# Evict stale `deps/` artifacts from the shared Cargo target root.
+#
+# The companion of `sweep-cargo-target`, not a replacement for it, and the two
+# are separate because they prune disjoint things by incompatible rules. That
+# recipe prunes `incremental/` by session age, which it can do safely because a
+# finalized session's mtime really is its last-written time. `deps/` admits no
+# such rule: a stable dependency's `.rlib` is old and live at the same time. So
+# this recipe hands the job to cargo-sweep, which decides from Cargo's own
+# fingerprints — it keeps every build unit whose `.fingerprint/` entry has been
+# read inside the window and removes only hash-named files outside it, and it
+# never looks at `incremental/` at all.
+#
+# This matters because `deps/` is where the space actually goes: 290 GiB of a
+# measured 371 GiB root, accumulated because many worktrees share one target
+# dir and nothing evicts the artifacts of checkouts that are gone.
+#
+# Reports only by default — `--apply` is required to delete, which is stricter
+# than sweep-cargo-target's default because a discarded dep artifact costs a
+# recompile rather than a cold incremental start. Don't `--apply` during a
+# build. `--days=N` (default 14, chosen from measurements recorded in the
+# script) or `--maxsize=SIZE`. See scripts/sweep-cargo-deps.sh --help.
+[doc('Evict stale deps/ artifacts from the shared Cargo target root (see --help)')]
+sweep-cargo-deps *args:
+    "{{root-dir}}/scripts/sweep-cargo-deps.sh" {{args}}
 
 # Print per-profile cookie status for every Agent Browser Profile.
 # Cross-reference the output against docs/contributors/Browser-Profile-Baseline.md
