@@ -3418,6 +3418,10 @@ async fn prepare_workspace_with_fallback_owned(
                 };
                 let capabilities = provider.detect_capabilities(workspace_path);
 
+                // Carries the provider's own error out of the attempt block so
+                // the returned error can chain it instead of discarding it.
+                let mut interpose_failure: Option<anyhow::Error> = None;
+
                 if capabilities.score > 0 {
                     let mode = WorkingCopyMode::CowOverlay;
                     let result = if let Some(existing_branch) = branch_id {
@@ -3444,18 +3448,32 @@ async fn prepare_workspace_with_fallback_owned(
                             ));
                         }
                         Err(err) => {
+                            // `{:#}` (anyhow's alternate Display) renders the
+                            // whole context chain. Plain `%err` prints only
+                            // the OUTERMOST context, which silently discarded
+                            // every underlying cause: a bench cell reported
+                            // `spawning <path>\agentharborfs-winfsp-host.exe`
+                            // with no OS error at all, so there was nothing to
+                            // diagnose from. See the same class of defect in
+                            // the AgentHarborFS errno mapping.
                             tracing::error!(
                                 target: "ah::sandbox::agentharborfs",
-                                error = %err,
+                                error = %format!("{err:#}"),
                                 "AgentHarborFS interpose mode failed"
                             );
+                            interpose_failure = Some(err.into());
                         }
                     }
                 }
-                return Err(anyhow::anyhow!(
-                    "AgentHarborFS interpose mode explicitly requested but failed. \
-                     Ensure the AgentHarborFS daemon is running: just start-ah-fs-snapshots-daemon"
-                ));
+                // Chain the provider's own error as the source rather than
+                // replacing it with advice. `Ensure the daemon is running` is
+                // a guess; the provider already knows what actually broke.
+                let advice = "AgentHarborFS interpose mode explicitly requested but failed. \
+                     Ensure the AgentHarborFS daemon is running: just start-ah-fs-snapshots-daemon";
+                return Err(match interpose_failure {
+                    Some(err) => err.context(advice),
+                    None => anyhow::anyhow!(advice),
+                });
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {

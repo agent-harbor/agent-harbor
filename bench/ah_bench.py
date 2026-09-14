@@ -318,22 +318,35 @@ def ensure_binary(name: str, override: str | None = None) -> Path:
         # Build the interpose serving binaries alongside ah so LD_PRELOAD
         # and the snapshots-daemon supervisor pick up release artifacts from
         # this checkout instead of stale debug or PATH-installed binaries.
-        extra_pkgs = (
-            [
-                "-p",
+        companion_pkgs: list[str] = []
+        if name == "ah":
+            companion_pkgs = [
                 "agentharborfs-interpose-shim",
-                "-p",
                 "agentharborfs-daemon",
-                "-p",
                 "ah-fs-snapshots-daemon",
             ]
-            if name == "ah"
-            else []
-        )
-        label = f"cargo build --release -p {pkg}" + (
-            " -p agentharborfs-interpose-shim -p agentharborfs-daemon -p ah-fs-snapshots-daemon"
-            if extra_pkgs
-            else ""
+            # The WinFsp adapter host is a separate executable that `ah`
+            # spawns to serve an AgentHarborFS mount, so it is needed by every
+            # `agentharborfs-winfsp*` cell but is NOT pulled in as a
+            # dependency of `ah-cli` -- nothing links it, `ah` locates it on
+            # disk at run time. Omitting it here meant the WinFsp cells only
+            # worked when some earlier build happened to have left the binary
+            # in `target/release`. On a clean tree every one of them failed
+            # with "starting agentharborfs-winfsp-host: locating
+            # agentharborfs-winfsp-host.exe", reported as
+            # "Failed to prepare writable workspace with any provider" --
+            # which reads as an AgentHarborFS defect rather than a missing
+            # build artifact.
+            #
+            # Windows-only: the crate's WinFsp bindings are gated on
+            # `cfg(target_os = "windows")`, and the `agentharborfs-winfsp*`
+            # providers are Windows-only cells, so building it elsewhere would
+            # add cost (or fail) for no benefit.
+            if sys.platform == "win32":
+                companion_pkgs.append("agentharborfs-winfsp-host")
+        extra_pkgs = [arg for p in companion_pkgs for arg in ("-p", p)]
+        label = f"cargo build --release -p {pkg}" + "".join(
+            f" -p {p}" for p in companion_pkgs
         )
         print(f"  Building {name} ({label}) ...")
         cmd = ["cargo", "build", "--release", "-p", pkg] + extra_pkgs
