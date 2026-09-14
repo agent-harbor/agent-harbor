@@ -437,7 +437,7 @@ slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 
 # ── Known contention flakes, MARKED ───────────────────────────────────────
 #
-# These four are green in isolation and fail intermittently only with the rest
+# These three are green in isolation and fail intermittently only with the rest
 # of their package in flight. They were tracked in a milestone's prose, which
 # means a reader of a red run had no way to tell one of them from a real
 # regression without asking someone who remembered — so the same three names
@@ -465,15 +465,6 @@ slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 #                                   provider probe races the other five agents'
 #                                   probes when the group is saturated.
 #
-#   cold_spawns_daemon_and_returns_stream
-#                                   Passes alone and at HEAD; fails under a full
-#                                   `-p ah-cli` run. It is the COLD-start case —
-#                                   it must observe a daemon it spawned write its
-#                                   PID file, and concurrent daemon spawns starve
-#                                   that write. Already pinned to
-#                                   `daemon-spawn-heavy` above; the cap reduced
-#                                   the rate without eliminating it.
-#
 # Removing a name from here is the right move the moment its root cause is
 # fixed. Adding one requires the same thing every entry above has: evidence that
 # it passes in isolation and fails only under contention. A test that fails
@@ -484,7 +475,6 @@ filter = '''
   package(loop-modes-e2e)
   & test(/^loop_mode_(design_fanout_(amp|gemini)|spec_refine_rigid_amp)$/)
 )
-| (package(ah-cli) & binary(daemon_discovery) & test(cold_spawns_daemon_and_returns_stream))
 '''
 retries = 2
 
