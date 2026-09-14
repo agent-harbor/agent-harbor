@@ -476,11 +476,76 @@ fn run_sandbox_with_network(
 /// strictly more readable than the interleaved shared pipe — but the
 /// child's stderr once again carries only the child's own output.
 ///
-/// The directory must be on a drive the sandbox does not redirect (a
-/// launch installs a per-process device map over the workspace's drive
-/// letter), and the shim deliberately does not create it, so we create
-/// it under the system temp dir here.  Returns the directory alongside
-/// the captured output so a failing assertion can point at the traces.
+/// The directory must be on a drive the sandbox does not redirect, and
+/// the shim deliberately does not create it, so [`shim_log_root`] picks
+/// such a drive and we create the directory there.  Returns the directory
+/// alongside the captured output so a failing assertion can point at the
+/// traces.
+/// The uppercase DOS drive letter of `path`, or `None` for a UNC /
+/// driveless path.
+fn drive_letter_of(path: &std::path::Path) -> Option<char> {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(bytes[0].to_ascii_uppercase() as char)
+    } else {
+        None
+    }
+}
+
+/// Pick a base directory for the shim's per-process log files that is on
+/// a drive the sandbox does **not** redirect.
+///
+/// A launch installs a per-process device map over the *workspace's* whole
+/// drive letter, pointing it at the AgentHarborFS branch
+/// (`crates/ah-cli/src/sandbox.rs`), and per
+/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
+/// non-workspace paths on that drive are exposed **read-only** — so a log
+/// directory on the workspace's drive cannot be written by any sandboxed
+/// process. `crates/agentharborfs-interpose-shim/src/windows/log.rs`
+/// ("Sinks", *Where to point it*) states that requirement.
+///
+/// This helper used to be a bare `std::env::temp_dir()`, which satisfies
+/// the requirement only when `%TEMP%` happens to sit on a different drive
+/// from the workspace. Under `scripts/run-test-suite.sh` both the harness
+/// `TEMP` and the `tempfile::tempdir()` workspaces live under the same
+/// `AH_TEMP_DIR` root, i.e. the *same* drive — so every shimmed process
+/// silently failed to open its log file. Before `9d5735213` that only
+/// affected the directly launched child (the only process the device map
+/// covered); once the map reached descendants it affected all of them,
+/// their traces went to the child's stderr, and probes that merge stderr
+/// (`… 2>&1 | grep -c .`) counted the shim's diagnostics as program
+/// output.
+///
+/// Panics rather than degrading when no candidate is on a different
+/// drive: a silent fallback is what hid the problem the first time.
+fn shim_log_root(workspace: &std::path::Path) -> PathBuf {
+    let workspace_drive = drive_letter_of(workspace);
+    let mut candidates: Vec<PathBuf> = vec![std::env::temp_dir()];
+    // `%LOCALAPPDATA%\Temp` is the per-user temp directory on the system
+    // drive; it exists on every Windows install and is writable without
+    // elevation, which `%SystemRoot%\Temp` is not.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Temp"));
+    }
+    for candidate in &candidates {
+        if drive_letter_of(candidate) != workspace_drive {
+            return candidate.clone();
+        }
+    }
+    panic!(
+        "no shim-log directory available on a drive other than the workspace's \
+         ({workspace_drive:?}); tried {candidates:?}.  The shim's log directory \
+         MUST NOT be on the drive the sandbox redirects — see \
+         `crates/agentharborfs-interpose-shim/src/windows/log.rs` (\"Sinks\", \
+         *Where to point it*).  Putting it there makes every shimmed process \
+         fail to open its file, and its hook traces then land on the sandboxed \
+         child's stderr where probes that merge `2>&1` count them as program \
+         output."
+    );
+}
+
 fn run_sandbox_with_shim_log_files(
     ah: &std::path::Path,
     cwd: &std::path::Path,
@@ -490,7 +555,7 @@ fn run_sandbox_with_shim_log_files(
     test_name: &str,
 ) -> (i32, String, String, PathBuf) {
     let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let log_dir = std::env::temp_dir().join(format!(
+    let log_dir = shim_log_root(cwd).join(format!(
         "ah-shim-log-{test_name}-{}-{unique}",
         std::process::id()
     ));
@@ -584,6 +649,59 @@ fn network_posture_guard_flags_remote_probes_and_ignores_local_ones() {
         ["--allow-network", "true"]
     );
     assert!(SandboxNetwork::Isolated.cli_args().is_empty());
+}
+
+/// **Regression gate for the shim-log-directory placement.**
+///
+/// `run_sandbox_with_shim_log_files` exists so a probe that merges stderr
+/// measures only what the child program printed.  It only achieves that if
+/// the log directory is on a drive the sandbox does not redirect.  When it
+/// was `std::env::temp_dir()` unconditionally, and the harness put `TEMP`
+/// and the `tempfile::tempdir()` workspaces on the same drive, every
+/// shimmed process failed to open its log file and fell back to the
+/// child's stderr — `cmd /c dir /b listing 2>&1 | grep -c .` reported 58
+/// lines for a 12-entry directory.
+///
+/// Hermetic and instant: it exercises the chooser, not a sandbox launch.
+#[test]
+fn shim_log_root_never_lands_on_the_workspace_drive() {
+    // Drive-letter extraction, including the extended-length spelling
+    // `ah agent sandbox` may hand around.
+    assert_eq!(drive_letter_of(std::path::Path::new(r"d:\ah-temp\x")), Some('D'));
+    assert_eq!(
+        drive_letter_of(std::path::Path::new(r"\\?\C:\Users\u")),
+        Some('C')
+    );
+    assert_eq!(
+        drive_letter_of(std::path::Path::new(r"\\server\share\x")),
+        None
+    );
+
+    // The property that matters: whatever drive the workspace is on, the
+    // chosen log root is on a different one.
+    let real_workspace = std::env::temp_dir();
+    let root = shim_log_root(&real_workspace);
+    assert_ne!(
+        drive_letter_of(&root),
+        drive_letter_of(&real_workspace),
+        "the shim log directory ({}) must not share a drive with the workspace \
+         ({}): the sandbox redirects the workspace's whole drive letter at the \
+         AgentHarborFS branch, where non-workspace paths are read-only (spec \
+         `Local-Sandboxing-on-Windows.md` §5.2 row 3), so no sandboxed process \
+         could open its log file there and the traces would land on the \
+         child's stderr instead",
+        root.display(),
+        real_workspace.display()
+    );
+
+    // And it must be a directory that actually exists / is creatable, or
+    // the shim silently degrades again.
+    std::fs::create_dir_all(&root).unwrap_or_else(|err| {
+        panic!(
+            "chosen shim log root {} is not usable: {err}",
+            root.display()
+        )
+    });
 }
 
 /// Emit a `[skip]` line for a test that cannot run in this environment.
