@@ -31,6 +31,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 /// Check if development mode is enabled.
 ///
 /// Dev mode enables worktree isolation for paths, allowing multiple daemon
@@ -66,6 +68,26 @@ pub fn path_hash(path: &Path) -> String {
     let hash = hasher.finish();
     // Use first 8 hex chars for a reasonably unique but compact identifier
     format!("{:08x}", hash as u32)
+}
+
+/// Build the stable directory component used for daemon-owned ZFS clone mounts.
+///
+/// The readable prefix is not an identity boundary: it is truncated and
+/// sanitized. The full SHA-256 digest binds the component to the complete ZFS
+/// dataset name and keeps independently built daemon and provider binaries in
+/// agreement without changing the legacy [`path_hash`] format.
+pub fn zfs_clone_mount_component(dataset: &str) -> String {
+    let mut prefix = String::with_capacity(dataset.len());
+    for character in dataset.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+            prefix.push(character);
+        } else {
+            prefix.push('_');
+        }
+    }
+    prefix.truncate(96);
+    let digest = Sha256::digest(dataset.as_bytes());
+    format!("{prefix}-{digest:x}")
 }
 
 /// Generate a workspace identifier from a path.
@@ -333,6 +355,24 @@ mod tests {
         let path1 = Path::new("/home/user/project-a");
         let path2 = Path::new("/home/user/project-b");
         assert_ne!(path_hash(path1), path_hash(path2));
+    }
+
+    #[test]
+    fn zfs_clone_mount_component_separates_a_legacy_hash_collision() {
+        let prefix = format!("pool/{}", "x".repeat(140));
+        let first = format!("{prefix}-50007");
+        let second = format!("{prefix}-55626");
+
+        assert_eq!(
+            path_hash(Path::new(&first)),
+            path_hash(Path::new(&second)),
+            "fixtures must remain in the legacy 32-bit collision domain"
+        );
+        assert_ne!(
+            zfs_clone_mount_component(&first),
+            zfs_clone_mount_component(&second)
+        );
+        assert_eq!(zfs_clone_mount_component(&first).len(), 96 + 1 + 64);
     }
 
     #[test]

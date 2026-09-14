@@ -254,19 +254,19 @@ mod unix_only {
     fn run() -> Result<()> {
         let cli = Cli::parse();
 
-        // Socket-path resolution order:
-        //   1. ``--socket-path`` CLI override.
-        //   2. ``AH_FS_SNAPSHOTS_DAEMON_SOCKET`` env var (set by bench /
-        //      test harnesses to override worktree-derived defaults).
-        //   3. ``get_default_socket_path()`` (worktree-derived).
-        let socket_path = cli.socket_path.unwrap_or_else(|| {
+        // Explicit socket selections remain exact. With no override, control
+        // operations use the client's migration-aware connection path while
+        // PrintSocketPath continues to report the current server/startup path.
+        let socket_path = cli.socket_path.or_else(|| {
             std::env::var(DaemonClient::SOCKET_ENV_VAR)
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(get_default_socket_path()))
         });
-        let client = DaemonClient::with_socket_path(&socket_path);
+        let client = socket_path
+            .as_ref()
+            .map(DaemonClient::with_socket_path)
+            .unwrap_or_else(DaemonClient::new);
 
         // If no command is given, default to ping
         let command = cli.command.unwrap_or(Command::Ping);
@@ -279,7 +279,9 @@ mod unix_only {
             Command::PrintSocketPath => {
                 // Print the computed socket path and exit (useful for scripts that need
                 // to pass the path to sudo, where git worktree detection won't work)
-                writeln!(io::stdout(), "{}", socket_path.display())?;
+                let startup_path =
+                    socket_path.unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
+                writeln!(io::stdout(), "{}", startup_path.display())?;
             }
             Command::PrintMountPoint => {
                 // Print the computed mount point and exit (useful for scripts that need
