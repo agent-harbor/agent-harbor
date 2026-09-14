@@ -153,8 +153,25 @@ fn directory_identity_at(
     if status.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err("protected temporary ZFS mountpoint is no longer a directory".to_string());
     }
+    // `libc::stat::st_dev` is `dev_t`, whose width is platform-specific: it is
+    // `i32` on Apple platforms and `u64` on Linux/glibc. The *expected* identity
+    // this value is compared against is produced by
+    // `CreatedTemporaryZfsMountpoint::identity()`, which goes through
+    // `std::os::unix::fs::MetadataExt::dev()`. That accessor is defined as
+    // `st_dev as u64` on every unix target, so performing the identical widening
+    // cast here keeps the two code paths numerically identical (including the
+    // sign extension Apple's signed `dev_t` implies). Anything else would let
+    // the TOCTOU guard in `remove_created_temporary_zfs_mountpoint` compare two
+    // different encodings of the same device and silently stop guarding a
+    // privileged `unlinkat(AT_REMOVEDIR)`.
+    //
+    // On Linux the cast is a no-op, which clippy flags as `unnecessary_cast`;
+    // the allow is scoped to this one binding because the cast is load-bearing
+    // on Apple targets and value-defining on all of them.
+    #[allow(clippy::unnecessary_cast)]
+    let device = status.st_dev as u64;
     Ok(DirectoryIdentity {
-        device: status.st_dev,
+        device,
         inode: status.st_ino,
     })
 }
@@ -2868,6 +2885,60 @@ exit 1
             "unexpected mountpoint authorization error: {error}; log={}",
             log.display()
         );
+    }
+
+    /// `DirectoryIdentity` is produced by two different syscall paths that are
+    /// compared against each other in the TOCTOU guard protecting a privileged
+    /// `unlinkat(AT_REMOVEDIR)`: `directory_identity_at` reads a raw
+    /// `libc::stat`, while `CreatedTemporaryZfsMountpoint::identity` reads
+    /// `std::os::unix::fs::MetadataExt`. `libc::stat::st_dev` is a
+    /// platform-width `dev_t` (`i32` on Apple, `u64` on Linux), so the two
+    /// paths only agree if the raw value is widened exactly the way std widens
+    /// it. If they ever disagree the guard silently stops guarding, because
+    /// every comparison reports "identity changed" — or, worse under a future
+    /// refactor, fails to notice a real change.
+    #[test]
+    fn directory_identity_agrees_between_the_raw_stat_and_std_metadata_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = write_zfs_operation_test_log(
+            "directory-identity-path-agreement",
+            "verifies fstatat-derived and MetadataExt-derived directory identities are equal\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("create identity agreement tempdir");
+        let mount_root = temp.path().join("ah-zfs-clones");
+        std::fs::create_dir(&mount_root).expect("create protected mount root");
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o700))
+            .expect("protect mount root");
+        let dataset = "pool/work-ah_identity_agreement";
+        let staging = prepare_created_temporary_zfs_mountpoint_in(&mount_root, dataset)
+            .expect("prepare exact staging directory");
+
+        let from_std = staging.identity().expect("std metadata identity");
+        let from_raw_stat = directory_identity_at(&staging.parent, &staging.component)
+            .expect("raw fstatat identity");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "from_std={from_std:?}\nfrom_raw_stat={from_raw_stat:?}"
+                )
+            })
+            .expect("append identity agreement log");
+
+        assert_eq!(
+            from_raw_stat,
+            from_std,
+            "the two directory identity paths disagree, disabling the pre-unlinkat TOCTOU guard; log={}",
+            log.display()
+        );
+        // The guard itself must therefore accept the directory it just staged.
+        staging.remove().expect("identity-guarded removal of the staged directory");
     }
 
     #[test]
