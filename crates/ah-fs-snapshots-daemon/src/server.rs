@@ -3058,7 +3058,8 @@ impl DaemonState {
                                             | TaskManagerMessage::RegisterPromptSubscriber(_)
                                             | TaskManagerMessage::SendPromptOperation(_)
                                             | TaskManagerMessage::PromptDeliveryAck(_)
-                                            | TaskManagerMessage::PromptSubscriberReady(_),
+                                            | TaskManagerMessage::PromptSubscriberReady(_)
+                                            | TaskManagerMessage::TerminalStatusPublished(_),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is

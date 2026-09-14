@@ -5041,7 +5041,6 @@ fn validate_qwen_tui_recording_snapshot_positions(
     );
 
     let mut completed_tool_boundary_count = 0usize;
-    let mut marker_search_start = LineIndex(0);
     for snapshot in tool_result_snapshots.into_iter().take(expected_min_snapshots) {
         let tool_name =
             tool_result_snapshot_tool_name(snapshot.label.as_deref()).with_context(|| {
@@ -5053,13 +5052,12 @@ fn validate_qwen_tui_recording_snapshot_positions(
         let effective_line = snapshot.effective_indicator_line();
         let effective_content = line_content_for_failure(&state, effective_line);
 
-        // Qwen redraws its transcript into virtual scrollback, so the same
-        // completed tool row can appear in several captured frames. Match the
-        // nearest preceding copy for this snapshot instead of the first copy
-        // in the full transcript.
+        // Qwen redraws its transcript in place, so logical snapshot lines can
+        // move backward even though their PTY byte anchors remain ordered.
+        // Match each snapshot against the nearest preceding copy of its named
+        // tool instead of carrying terminal-line order across snapshots.
         let marker_search_end = LineIndex(effective_line.as_usize().saturating_sub(1));
-        let marker_search_distance =
-            marker_search_end.as_usize().saturating_sub(marker_search_start.as_usize());
+        let marker_search_distance = marker_search_end.as_usize();
         let expected_completed_tool_line = find_preceding_line_matching(
             &state,
             marker_search_end,
@@ -5067,8 +5065,7 @@ fn validate_qwen_tui_recording_snapshot_positions(
             |line| {
                 TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(line, tool_name)
             },
-        )
-        .filter(|line| *line >= marker_search_start);
+        );
 
         let expected_tool_line = if let Some(line) = expected_completed_tool_line {
             line
@@ -5083,7 +5080,6 @@ fn validate_qwen_tui_recording_snapshot_positions(
                     )
                 },
             )
-            .filter(|line| *line >= marker_search_start)
             .with_context(|| {
                 format!(
                     "Qwen TUI snapshot {:?} did not have a matching durable tool marker for tool {tool_name:?} in sequence; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
@@ -5159,7 +5155,6 @@ fn validate_qwen_tui_recording_snapshot_positions(
         );
 
         completed_tool_boundary_count += 1;
-        marker_search_start = expected_tool_line + 1;
     }
 
     anyhow::ensure!(
@@ -5217,6 +5212,76 @@ fn qwen_snapshot_validator_replays_late_interior_anchor() -> anyhow::Result<()> 
         LineIndex(1),
         "raw cursor position must reflect only bytes before the anchor"
     );
+
+    Ok(())
+}
+
+/// Qwen can redraw an older transcript frame after a later frame has already
+/// supplied another tool result. Protocol event order therefore must not be
+/// treated as monotonic terminal-line order when validating logical anchors.
+#[test]
+fn qwen_snapshot_validator_accepts_non_monotonic_redraw_anchors() -> anyhow::Result<()> {
+    let log =
+        SnapshotRegressionLog::new("qwen_snapshot_validator_accepts_non_monotonic_redraw_anchors")?;
+    let recording = tempfile::NamedTempFile::new()?;
+    let before_edit_result = concat!(
+        "Qwen Code\r\n",
+        "\r\n",
+        "\r\n",
+        "\r\n",
+        "\u{2502} \u{2713} Edit test.txt\r\n",
+        "\r\n",
+    );
+    let after_edit_result = "\u{1b}[3;1H\u{2502} \u{2713} Shell printf hello\r\n";
+    let terminal_data = format!("{before_edit_result}{after_edit_result}");
+    let edit_anchor = before_edit_result.len();
+    let shell_anchor = terminal_data.len();
+
+    log.replace(&format!(
+        "recording={}\nedit_anchor={edit_anchor}\nshell_anchor={shell_anchor}\nterminal_data={terminal_data:?}\n",
+        recording.path().display()
+    ));
+
+    let mut writer = AhrWriter::create(recording.path(), WriterConfig::default())?;
+    writer.append_record(Record::Resize(RecResize::new(1, 100, 16)))?;
+    writer.append_record(Record::Data(RecData::new(2, 0, terminal_data.into_bytes())))?;
+    for (timestamp, snapshot_id, anchor, label) in [
+        (3, 1, edit_anchor, "shim-tool-result-replace:qwen-edit-test"),
+        (
+            4,
+            2,
+            shell_anchor,
+            "shim-tool-result-run_shell_command:qwen-shell-test",
+        ),
+    ] {
+        writer.append_record(Record::Snapshot(RecSnapshot::new(
+            timestamp,
+            snapshot_id,
+            anchor as u64,
+            Some(0),
+            0,
+            label.to_string(),
+        )))?;
+    }
+    writer.finalize()?;
+
+    let state = replay_terminal_state_from_recording(recording.path())?;
+    let snapshots = state.all_snapshots();
+    anyhow::ensure!(
+        snapshots[0].effective_indicator_line() > snapshots[1].effective_indicator_line(),
+        "fixture did not produce non-monotonic logical lines: {:?}; {}",
+        snapshots
+            .iter()
+            .map(|snapshot| (
+                snapshot.label.as_deref(),
+                snapshot.line,
+                snapshot.effective_indicator_line()
+            ))
+            .collect::<Vec<_>>(),
+        log.hint()
+    );
+    validate_qwen_tui_recording_snapshot_positions(recording.path(), 2)
+        .with_context(|| log.hint())?;
 
     Ok(())
 }

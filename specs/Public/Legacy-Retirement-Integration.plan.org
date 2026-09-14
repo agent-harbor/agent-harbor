@@ -120,7 +120,7 @@
 
 *** Verification
     - test_name: idle_executor_self_terminates_after_window
-      file: crates/ah-cli/tests/idle_shutdown.rs (NEW)
+      file: crates/ah-cli/tests/idle_shutdown.rs
       description: |
         INTEGRATION TEST. Start `ah server enrollment-agent` with a
         tight idle-window override (~500ms). Connect via the control
@@ -131,7 +131,7 @@
       status: passing
 
     - test_name: server_activates_executor_on_session_dispatch
-      file: crates/ah-rest-server/tests/executor_activation.rs (NEW)
+      file: crates/ah-rest-server/tests/executor_activation.rs
       description: |
         INTEGRATION TEST. Server has an enrollment row for a known
         executor; the executor is NOT currently running. Submit a new
@@ -148,7 +148,7 @@
       status: passing
 
     - test_name: idle_shutdown_never_keeps_daemon_alive
-      file: crates/ah-cli/tests/idle_shutdown.rs (NEW)
+      file: crates/ah-cli/tests/idle_shutdown.rs
       description: |
         INTEGRATION TEST. Same setup as `idle_executor_self_terminates`
         but with `--idle-shutdown=never`. After 5x the default window,
@@ -265,7 +265,7 @@
 
 *** Verification
     - test_name: vm_provisioning_mints_jwt_and_stages_share
-      file: crates/ah-cli/tests/vm_provisioning.rs (NEW)
+      file: crates/ah-cli/tests/vm_provisioning.rs
       description: |
         INTEGRATION TEST against the Tart stub backend
         (`TartOrchestrator::for_test_no_tart_binary`). Runs
@@ -284,7 +284,7 @@
       status: passing
 
     - test_name: vm_provisioning_awaits_enrollment_then_dispatches
-      file: crates/ah-cli/tests/vm_provisioning.rs (NEW)
+      file: crates/ah-cli/tests/vm_provisioning.rs
       description: |
         INTEGRATION TEST. Builds an in-process
         `ExecutorPresenceRegistry` + `RecordingDispatcher`, then
@@ -304,7 +304,7 @@
       status: passing
 
     - test_name: legacy_vm_transport_flag_uses_old_path
-      file: crates/ah-cli/tests/vm_provisioning.rs (NEW)
+      file: crates/ah-cli/tests/vm_provisioning.rs
       description: |
         REGRESSION TEST. Sets `args.legacy_vm_transport = true`
         and routes through `run_session_via_enrolled_vm` with a
@@ -381,7 +381,9 @@
    channel for the `ExecuteAgent` RPC) and ships the dev-image build
    script as the best-effort third deliverable.
 
-*** Deliverables (Priority 1: AppState co-location via REST endpoint)
+*** Deliverables
+    *Priority 1: AppState co-location via REST endpoint.*
+
     - [X] New REST endpoint `POST /api/v1/vm-sessions/launch` in
       `crates/ah-rest-server/src/handlers/vm_sessions.rs`. Request
       body carries `{vm_orchestrator, vm_name, agent, prompt, cwd?,
@@ -446,7 +448,7 @@
 
 *** Verification
     - test_name: rest_endpoint_launches_vm_session
-      file: crates/ah-rest-server/tests/vm_session_launch.rs (NEW)
+      file: crates/ah-rest-server/tests/vm_session_launch.rs
       description: |
         INTEGRATION TEST. POST `/api/v1/vm-sessions/launch` against
         a server wired with a known-secret `BootstrapTokenIssuer` +
@@ -462,7 +464,7 @@
       status: passing
 
     - test_name: cli_thin_client_posts_to_rest_endpoint
-      file: crates/ah-cli/tests/cli_vm_session_launch.rs (NEW)
+      file: crates/ah-cli/tests/cli_vm_session_launch.rs
       description: |
         INTEGRATION TEST. Stand up an in-process axum mock server
         mirroring the LR3 endpoint's wire shape. Call
@@ -477,7 +479,7 @@
       status: passing
 
     - test_name: dev_vm_build_smoke_dry_run
-      file: scripts/dev-vm/build-tart-image.test.sh (NEW)
+      file: scripts/dev-vm/build-tart-image.test.sh
       description: |
         SHELL SMOKE TEST. Runs `build-tart-image.sh --dry-run`
         and asserts each canonical STEP log line is present:
@@ -501,7 +503,7 @@
         so a separate `dev_vm_build_produces_valid_image` test
         would be redundant. Tracked as a "covered by LR4"
         item.
-      status: not-yet-run
+      status: pending
 
 *** Key source files
     - crates/ah-executor-control-proto/src/lib.rs (NEW
@@ -622,7 +624,7 @@
 
 *** Verification
     - test_name: live_e2e_session_runs_in_new_vm
-      file: crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs (NEW; #[ignore]d)
+      file: crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
       description: |
         INTEGRATION TEST gated by `#[ignore]` (CI has no
         Tart-capable worker). End-to-end manual procedure
@@ -641,10 +643,10 @@
         GET /api/v1/sessions/<id>/diff returns a non-empty diff
         via pull RPC → after 6 min of inactivity, the in-VM
         enrollment-daemon self-terminates.
-      status: companion-passing; live-Tart manual-only
+      status: pending; the companion unit test passes, the live-Tart run is manual-only
 
     - test_name: legacy_files_are_deleted
-      file: crates/ah-cli/tests/legacy_files_removed.rs (NEW)
+      file: crates/ah-cli/tests/legacy_files_removed.rs
       description: |
         REGRESSION TEST. Asserts via `std::fs::exists()` that
         `legacy_in_vm_tunnel.rs`, `ah-vm-cred-bootstrap`, and

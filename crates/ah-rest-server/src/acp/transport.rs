@@ -2521,7 +2521,8 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::RegisterPromptSubscriber(_)
         | TaskManagerMessage::SendPromptOperation(_)
         | TaskManagerMessage::PromptDeliveryAck(_)
-        | TaskManagerMessage::PromptSubscriberReady(_) => false,
+        | TaskManagerMessage::PromptSubscriberReady(_)
+        | TaskManagerMessage::TerminalStatusPublished(_) => false,
     }
 }
 
@@ -2576,7 +2577,8 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::RegisterPromptSubscriber(_)
         | TaskManagerMessage::SendPromptOperation(_)
         | TaskManagerMessage::PromptDeliveryAck(_)
-        | TaskManagerMessage::PromptSubscriberReady(_) => json!({}),
+        | TaskManagerMessage::PromptSubscriberReady(_)
+        | TaskManagerMessage::TerminalStatusPublished(_) => json!({}),
     }
 }
 

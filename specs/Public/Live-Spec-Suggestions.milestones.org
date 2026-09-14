@@ -34,8 +34,13 @@
     - [x] Create comprehensive unit tests covering all state transitions, edge cases, and helper functions
 
 *** Verification
-    - test_name: test_spec_suggestions_vm_cycle_above_threshold
-      description: Verifies cycling state for items above threshold follows auto→force-excluded→auto
+    - test_name: test_cycle_above_threshold_auto_to_excluded: above-threshold auto -> force-excluded
+      description: Verifies the first half of the above-threshold cycle: auto→force-excluded
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/spec-suggestions-vm.test.ts
+
+    - test_name: test_cycle_above_threshold_excluded_to_auto: force-excluded -> auto
+      description: Verifies the second half of the above-threshold cycle: force-excluded→auto
       status: passing
       file: webui/app/src/viewmodel/__tests__/spec-suggestions-vm.test.ts
 

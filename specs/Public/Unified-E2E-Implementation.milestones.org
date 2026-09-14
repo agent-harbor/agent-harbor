@@ -293,6 +293,7 @@
     - test_name: test_orchestrator_starts_and_stops
       description: Start all processes, verify health checks pass, clean shutdown
       status: passing
+      file: tests/unified-e2e/tests/orchestrator_lifecycle.rs
 
 *** Key Source Files
     - tests/unified-e2e/src/process_orchestrator.rs (extended)
@@ -325,6 +326,7 @@
     - test_name: test_ultimate_e2e
       description: ONE prompt → loop driver spawned → SSE events collected → terminal state verified
       status: passing
+      file: tests/unified-e2e/tests/ultimate_e2e.rs
 
 *** Key Source Files
     - tests/unified-e2e/tests/ultimate_e2e.rs
@@ -607,18 +609,22 @@
     - test_name: test_milestone_progress_api
       description: HTTP GET milestones for seeded workspace returns correct M0/M1 structure with all fields validated
       status: passing
+      file: tests/unified-e2e/tests/milestone_api.rs
 
     - test_name: test_milestone_progress_multiple_files
       description: Two .milestones.org files discovered and parsed with correct summaries (0% and 50% progress)
       status: passing
+      file: tests/unified-e2e/tests/milestone_api.rs
 
     - test_name: test_milestone_progress_pending_feedback_empty
       description: pendingFeedback field present as empty array with correct camelCase JSON format
       status: passing
+      file: tests/unified-e2e/tests/milestone_api.rs
 
     - test_name: test_milestone_progress_task_not_found
       description: Non-existent task_id returns HTTP 404
       status: passing
+      file: tests/unified-e2e/tests/milestone_api.rs
 
 *** Key Source Files
     - tests/unified-e2e/tests/milestone_api.rs (integration tests)

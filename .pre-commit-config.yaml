@@ -409,11 +409,42 @@ repos:
         # vocabulary only); prek appends the matched filenames.
         # Full test verification can be done via `just lint-milestone-files`
         #
-        # The files excluded below are pre-existing, non-conforming milestone
-        # or plan files discovered when enabling the stricter in-process Org
-        # parser for `prek run --all-files`. Keep this baseline explicit so new
-        # conforming milestone files continue to be linted, and remove entries
-        # as each legacy plan is normalized.
+        # Two kinds of entry live in `exclude:` below, and they are NOT
+        # interchangeable. `milestone_lint_exclude_list.rs` enforces the
+        # difference; read it before adding anything here.
+        #
+        #   1. CATEGORY exclusions — paths the milestone-file spec does not
+        #      govern. Exactly one exists: `tests/unified-e2e/fixtures/`. Those
+        #      files are inputs to e2e scenarios, not plans anybody executes, so
+        #      they must stay free to take whatever shape a scenario needs
+        #      (including shapes the linter rejects, to exercise error paths).
+        #      Adding a second category prefix requires editing the test.
+        #
+        #   2. DEBT exclusions — real plans quarantined when the stricter
+        #      in-process Org parser was enabled. Each one is a file the hook
+        #      is NOT gating, so each must be earning it: the test requires
+        #      every debt entry to genuinely fail plain `ah lint` today. That
+        #      is what stops this list from silently regrowing, which is how it
+        #      previously reached thirty-four entries.
+        #
+        # The thirty-three other debt entries were removed once ace997b49
+        # normalized them; each was verified to exit 0 under plain `ah lint`
+        # first. One remains:
+        #
+        #   Managed-Agent-Sandbox-Executor.plan.org — 2 errors. It has no
+        #   `* Milestones` / `* Milestone Index` / `* Milestone Groups`
+        #   section at all, and its line-7 `:current_milestone:` property names
+        #   `MS-PoC (discovery substate)`, which is not a milestone id (ids look
+        #   like M0, F.13, S.2, IP-M1). Both are structural: normalizing it
+        #   means giving the plan a milestones section and renaming its
+        #   substates to real ids, not touching statuses.
+        #
+        # Note that `:status: pending` cannot be used to buy a passing lint
+        # here. Plain `ah lint` (what this hook runs) gates on structure and
+        # vocabulary only; the `file:`-required-for-non-pending rule and test
+        # existence checks are both behind `--check-tests`, which the hook does
+        # not pass. Rewriting every `pending` in the largest quarantined plans
+        # back to `passing` leaves them passing plain `ah lint` unchanged.
         entry: |
           bash -c '
           set -euo pipefail
@@ -439,7 +470,7 @@ repos:
         language: system
         files: \.(milestones|plan)\.org$
         exclude: >-
-          ^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|specs/Public/(Delegated-Agent-Layer\.milestones\.org|Durable-Execution-State-and-HA\.milestones\.org|Browser-Backend-Proxy\.milestones\.org|Browser-Automation/AH-Browser\.milestones\.org|Live-Spec-Suggestions\.milestones\.org|webui-api-parity\.milestones\.org|Installed-Version-Activation\.milestones\.org|AgentHarborFS/Windows-Interpose-Parity\.milestones\.org|Complete-REST-API\.milestones\.org|Daemon-Hot-Upgrades\.milestones\.org|Outbound-Secret-Shielding\.milestones\.org|Unified-Test-Harness\.plan\.org|Harness-Types\.milestones\.org|Computer-Use/Computer-Use\.milestones\.org|Harness-E2E-And-WebUI\.milestones\.org|Notification-Routing\.milestones\.org|AH-Server-Consolidation\.plan\.org|Agent-Harnesses/Agent-Harnesses\.milestones\.org|Iterative-Planning\.milestones\.org|Scheduled-Tasks\.milestones\.org|Executor-Enrollment\.plan\.org|WebUI-Backend-Integration\.milestones\.org|ah-workflow-commands\.milestones\.org|Sandboxing/Sudo-Broker\.milestones\.org|Platform-Login-and-Credential-Sync\.milestones\.org|Multi-Tenant-Access-Point\.plan\.org|shared-session-format\.milestones\.org|Cloud-VM-Bootstrap-Wire\.plan\.org|Legacy-Retirement-Integration\.plan\.org|Managed-Agent-Sandbox-Executor\.plan\.org|Editor-Support/Editor-Support\.milestones\.org|Telegram-Chat\.milestones\.org|long-horizon-execution-gaps\.milestones\.org|UI-Enhancements\.plan\.org))$
+          ^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|specs/Public/(Managed-Agent-Sandbox-Executor\.plan\.org))$
         types: [file]
 
       - id: milestone-status-gate

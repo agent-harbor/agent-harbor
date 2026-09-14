@@ -244,9 +244,9 @@ impl ZfsProvider {
         let token = format!("zfs-retained-snapshot-{operation_id}");
         let (dataset, dataset_mountpoint) =
             self.get_dataset_and_mountpoint_for_path(&workspace.exec_path)?;
-        self.daemon_client.validate_zfs_dataset(&dataset).map_err(|error| {
+        self.daemon_client.validate_zfs_owned_protocol(&dataset).map_err(|error| {
             ah_fs_snapshots_traits::Error::provider(format!(
-                "ZFS daemon cannot manage dataset '{dataset}': {error}"
+                "ZFS daemon cannot perform owned operations on dataset '{dataset}': {error}"
             ))
         })?;
         let workspace_relpath = Self::normalize_dataset_relpath(
@@ -705,9 +705,9 @@ impl ZfsProvider {
         owner: &str,
     ) -> Result<ZfsWorkspaceAllocationPlan> {
         let (dataset, dataset_mountpoint) = self.get_dataset_and_mountpoint_for_path(repo)?;
-        self.daemon_client.validate_zfs_dataset(&dataset).map_err(|error| {
+        self.daemon_client.validate_zfs_owned_protocol(&dataset).map_err(|error| {
             ah_fs_snapshots_traits::Error::provider(format!(
-                "ZFS daemon cannot manage dataset '{dataset}': {error}"
+                "ZFS daemon cannot perform owned operations on dataset '{dataset}': {error}"
             ))
         })?;
         let workspace_relpath = Self::normalize_dataset_relpath(
@@ -747,9 +747,9 @@ impl ZfsProvider {
             .ok_or_else(|| {
                 ah_fs_snapshots_traits::Error::provider("ZFS snapshot has no dataset")
             })?;
-        self.daemon_client.validate_zfs_dataset(&dataset).map_err(|error| {
+        self.daemon_client.validate_zfs_owned_protocol(&dataset).map_err(|error| {
             ah_fs_snapshots_traits::Error::provider(format!(
-                "ZFS daemon cannot manage dataset '{dataset}': {error}"
+                "ZFS daemon cannot perform owned operations on dataset '{dataset}': {error}"
             ))
         })?;
         Ok(ZfsWorkspaceAllocationPlan {
@@ -778,6 +778,7 @@ impl ZfsProvider {
         let mut partial_cleanup =
             PartialZfsCleanup::new_exact(&self.daemon_client, branch, lease_id);
         if let Some(snapshot) = &plan.private_snapshot {
+            partial_cleanup.track_snapshot(snapshot.clone());
             self.daemon_client
                 .snapshot_zfs_owned(&plan.source_dataset, snapshot, plan.identity.clone())
                 .map_err(|error| {
@@ -785,8 +786,8 @@ impl ZfsProvider {
                         "Failed to create or adopt ZFS snapshot: {error}"
                     ))
                 })?;
-            partial_cleanup.track_snapshot(snapshot.clone());
         }
+        partial_cleanup.track_clone(plan.clone.clone());
         let mountpoint = self
             .daemon_client
             .clone_zfs_owned(&plan.origin_snapshot, &plan.clone, plan.identity.clone())
@@ -795,11 +796,26 @@ impl ZfsProvider {
                     "Failed to create or adopt ZFS clone: {error}"
                 ))
             })?;
-        partial_cleanup.track_clone(plan.clone.clone());
-        let clone_mountpoint = match mountpoint {
-            Some(path) if !matches!(path.as_str(), "none" | "legacy") => PathBuf::from(path),
-            _ => Self::mount_clone_dataset(&plan.clone)?,
-        };
+        let returned_mountpoint = mountpoint
+            .map(|path| path.trim().to_string())
+            .filter(|path| {
+                !path.is_empty()
+                    && !matches!(path.as_str(), "-" | "none" | "legacy")
+                    && Path::new(path).is_absolute()
+            })
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Privileged ZFS daemon created or adopted clone '{}' but did not return a usable absolute mountpoint; refusing local privilege fallback",
+                    plan.clone
+                ))
+            })?;
+        let observed_mountpoint = Self::get_mounted_dataset_mountpoint(&plan.clone)?;
+        let clone_mountpoint = Self::validate_daemon_clone_mountpoint(
+            &plan.clone,
+            returned_mountpoint,
+            observed_mountpoint,
+        )?;
         let exec_path = clone_mountpoint.join(&plan.workspace_relpath);
         if !exec_path.is_dir() {
             return Err(ah_fs_snapshots_traits::Error::provider(format!(
@@ -1016,160 +1032,102 @@ impl ZfsProvider {
     }
 
     fn sanitize_mount_dir_component(value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        for c in value.chars() {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                out.push(c);
-            } else {
-                out.push('_');
-            }
-        }
-        out.truncate(128);
-        out
+        ah_domain_types::zfs_clone_mount_component(value)
     }
 
-    fn temporary_clone_mountpoint(clone_dataset: &str) -> PathBuf {
-        PathBuf::from("/tmp/ah-zfs-clones").join(Self::sanitize_mount_dir_component(clone_dataset))
+    fn temporary_clone_mountpoint_in(root: &Path, clone_dataset: &str) -> PathBuf {
+        root.join(Self::sanitize_mount_dir_component(clone_dataset))
     }
 
-    fn zfs_clone_suffix(dataset: &str) -> Option<&str> {
-        dataset
-            .rsplit('-')
-            .next()
-            .filter(|suffix| suffix.starts_with("ah_clone_") || suffix.starts_with("ah_branch_"))
-    }
-
-    fn running_as_root() -> bool {
-        #[cfg(unix)]
-        {
-            unsafe { libc::geteuid() == 0 }
-        }
-
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
-    fn run_privileged_command(program: &str, args: &[&str]) -> Result<std::process::Output> {
-        if Self::running_as_root() {
-            std::process::Command::new(program)
-                .args(args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .output()
-                .map_err(|e| {
-                    ah_fs_snapshots_traits::Error::provider(format!(
-                        "Failed to execute {}: {}",
-                        program, e
-                    ))
-                })
-        } else {
-            let mut full_args: Vec<String> = Vec::with_capacity(args.len() + 2);
-            full_args.push("-n".to_string());
-            full_args.push(program.to_string());
-            full_args.extend(args.iter().map(|s| s.to_string()));
-
-            let output = std::process::Command::new("sudo")
-                .args(&full_args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .output()
-                .map_err(|e| {
-                    ah_fs_snapshots_traits::Error::provider(format!(
-                        "Failed to execute sudo {}: {}",
-                        program, e
-                    ))
-                })?;
-
-            Ok(output)
-        }
-    }
-
+    /// Resolve an already-mounted dataset through the unprivileged ZFS query
+    /// interface. This never changes mount state; all privileged mount
+    /// mutations remain owned daemon operations.
     fn get_mounted_dataset_mountpoint(dataset: &str) -> Result<Option<PathBuf>> {
-        let output = Self::run_privileged_command("zfs", &["mount"])?;
+        let output = std::process::Command::new("zfs")
+            .arg("mount")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to query ZFS mounts: {error}"
+                ))
+            })?;
         if !output.status.success() {
             return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Failed to list ZFS mounts: {}",
+                "Failed to query ZFS mounts: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for (idx, line) in stdout.lines().enumerate() {
+        for (idx, line) in String::from_utf8_lossy(&output.stdout).lines().enumerate() {
             let line = line.trim();
-            if line.is_empty() {
+            if line.is_empty() || (idx == 0 && line.starts_with("Filesystem")) {
                 continue;
             }
-
-            // Skip header line: "Filesystem Mountpoint"
-            if idx == 0 && line.starts_with("Filesystem") {
-                continue;
-            }
-
             let mut parts = line.split_whitespace();
-            let Some(fs) = parts.next() else { continue };
-            let Some(mountpoint) = parts.next() else {
-                continue;
-            };
-
-            if fs == dataset {
-                return Ok(Some(PathBuf::from(mountpoint)));
+            if let (Some(name), Some(mountpoint)) = (parts.next(), parts.next()) {
+                if name == dataset {
+                    return Ok(Some(PathBuf::from(mountpoint)));
+                }
             }
         }
-
         Ok(None)
     }
 
-    fn mount_clone_dataset(clone_dataset: &str) -> Result<PathBuf> {
-        if let Some(mountpoint) = Self::get_mounted_dataset_mountpoint(clone_dataset)? {
-            return Ok(mountpoint);
+    fn validate_daemon_clone_mountpoint(
+        dataset: &str,
+        returned: PathBuf,
+        observed: Option<PathBuf>,
+    ) -> Result<PathBuf> {
+        Self::validate_daemon_clone_mountpoint_in(
+            Path::new("/tmp/ah-zfs-clones"),
+            dataset,
+            returned,
+            observed,
+        )
+    }
+
+    fn validate_daemon_clone_mountpoint_in(
+        root: &Path,
+        dataset: &str,
+        returned: PathBuf,
+        observed: Option<PathBuf>,
+    ) -> Result<PathBuf> {
+        let expected = Self::temporary_clone_mountpoint_in(root, dataset);
+        if returned != expected {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Privileged ZFS daemon returned unauthorized mountpoint '{}' for clone '{dataset}'; expected '{}'",
+                returned.display(),
+                expected.display()
+            )));
         }
-
-        let mountpoint = Self::temporary_clone_mountpoint(clone_dataset);
-
-        std::fs::create_dir_all(&mountpoint).map_err(|e| {
+        let observed = observed.ok_or_else(|| {
             ah_fs_snapshots_traits::Error::provider(format!(
-                "Failed to create ZFS clone mountpoint {}: {}",
-                mountpoint.display(),
-                e
+                "Privileged ZFS daemon returned mountpoint '{}' for clone '{dataset}', but the clone is not present in the authoritative mounted-dataset list",
+                returned.display()
             ))
         })?;
-
-        let mountpoint_arg = format!("mountpoint={}", mountpoint.display());
-        let output = Self::run_privileged_command("zfs", &["set", &mountpoint_arg, clone_dataset])?;
-        if !output.status.success() {
+        if observed != returned {
             return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Failed to set ZFS clone mountpoint: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                "Privileged ZFS daemon returned mountpoint '{}' for clone '{dataset}', but ZFS reports '{}'",
+                returned.display(),
+                observed.display()
             )));
         }
-
-        // Ensure the clone is mountable, then mount it at the configured mountpoint.
-        let _ = Self::run_privileged_command("zfs", &["set", "canmount=on", clone_dataset]);
-
-        let output = Self::run_privileged_command("zfs", &["mount", clone_dataset])?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("filesystem already mounted") {
-                if let Some(mountpoint) = Self::get_mounted_dataset_mountpoint(clone_dataset)? {
-                    return Ok(mountpoint);
-                }
-            }
-
+        let metadata = std::fs::symlink_metadata(&returned).map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS clone '{dataset}' mountpoint '{}' cannot be inspected: {error}",
+                returned.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Failed to mount ZFS clone: {}",
-                stderr.trim()
+                "ZFS clone '{dataset}' mountpoint '{}' is not a real directory",
+                returned.display()
             )));
         }
-
-        Self::get_mounted_dataset_mountpoint(clone_dataset)?
-            .or_else(|| Some(mountpoint.clone()))
-            .ok_or_else(|| {
-                ah_fs_snapshots_traits::Error::provider(
-                    "ZFS clone mounted but mountpoint could not be discovered",
-                )
-            })
+        Ok(returned)
     }
 
     fn normalize_dataset_relpath(relpath: &Path) -> Result<PathBuf> {
@@ -1383,7 +1341,7 @@ impl ZfsProvider {
     }
 
     fn daemon_dataset_access(&self, dataset: &str) -> ZfsDaemonDatasetAccess {
-        match self.daemon_client.validate_zfs_dataset(dataset) {
+        match self.daemon_client.validate_zfs_owned_protocol(dataset) {
             Ok(()) => ZfsDaemonDatasetAccess::Allowed,
             Err(DaemonError::DaemonError(reason)) => ZfsDaemonDatasetAccess::Denied(reason),
             Err(error) => ZfsDaemonDatasetAccess::Unavailable(error.to_string()),
@@ -1810,7 +1768,6 @@ fn parse_zfs_mounts_from_output(output: &str) -> HashMap<String, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ZfsCleanupAction {
     Unmount(String),
-    RemoveDirectory(PathBuf),
     Delete(String),
 }
 
@@ -1872,16 +1829,6 @@ impl ZfsCleanupExecutor for DaemonClient {
                     )));
                 }
             }
-            ZfsCleanupAction::RemoveDirectory(path) => match std::fs::remove_dir_all(path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
-                        "failed to remove temporary ZFS mountpoint {}: {err}",
-                        path.display()
-                    )));
-                }
-            },
             ZfsCleanupAction::Delete(target) => {
                 let result = match exact_identity {
                     Some((branch, lease_id)) => self.delete_zfs_exact(
@@ -1905,14 +1852,10 @@ impl ZfsCleanupExecutor for DaemonClient {
 }
 
 fn zfs_clone_cleanup_actions(clone: &str) -> Vec<ZfsCleanupAction> {
-    let mut actions = vec![ZfsCleanupAction::Unmount(clone.to_string())];
-    if ZfsProvider::zfs_clone_suffix(clone).is_some() {
-        actions.push(ZfsCleanupAction::RemoveDirectory(
-            ZfsProvider::temporary_clone_mountpoint(clone),
-        ));
-    }
-    actions.push(ZfsCleanupAction::Delete(clone.to_string()));
-    actions
+    vec![
+        ZfsCleanupAction::Unmount(clone.to_string()),
+        ZfsCleanupAction::Delete(clone.to_string()),
+    ]
 }
 
 fn zfs_partial_cleanup_plan(
@@ -2446,7 +2389,7 @@ impl FsSnapshotProvider for ZfsProvider {
 mod tests {
     use super::*;
     use ah_local_db::ResourceIntentState;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2792,13 +2735,6 @@ mod tests {
             "log={}",
             log.display()
         );
-        assert!(
-            plan.iter()
-                .all(|action| !matches!(action, ZfsCleanupAction::RemoveDirectory(_))),
-            "starting-point teardown must never use recursive directory deletion; log={}",
-            log.display()
-        );
-
         let executor = RecordingZfsCleanupExecutor::default();
         execute_zfs_cleanup_plan(
             &executor,
@@ -3358,62 +3294,276 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    /// Verifies that cleanup removes the temporary clone mountpoint path used
-    /// by the ZFS daemon/provider fallback even when the fake dataset cannot
-    /// ultimately be destroyed.
+    /// A legacy success response to an owned clone is insufficient because it
+    /// carries no daemon-verified mountpoint. The provider must fail closed and
+    /// reclaim the clone through exact daemon operations without invoking a
+    /// local privileged mount path.
     #[test]
-    fn test_cleanup_removes_temporary_clone_mountpoint() {
-        let test_id = ah_fs_snapshots_traits::generate_unique_id();
-        let unavailable_socket = PathBuf::from(format!(
-            "/tmp/ah-test-zfs-cleanup-unavailable-{test_id}.sock"
-        ));
-        let clone = format!("pool/ds-ah_branch_cleanup_{test_id}");
-        let mountpoint = ZfsProvider::temporary_clone_mountpoint(&clone);
+    fn zfs_workspace_rejects_mountless_daemon_response_and_reclaims_clone() {
+        use ah_fs_snapshots_daemon::types::{Request, Response};
+        use ssz::{Decode as _, Encode as _};
+        use std::os::unix::net::UnixListener;
+
         let log = write_test_log(
-            "cleanup-removes-temporary-clone-mountpoint",
-            &format!(
-                "clone={clone}\nmountpoint={}\ndaemon_socket={}\n",
-                mountpoint.display(),
-                unavailable_socket.display()
-            ),
+            "workspace-rejects-mountless-daemon-response",
+            "starting fake daemon for mountless owned-clone response\n",
         );
         let _failure_log = FailureLog(&log);
-        assert!(
-            !unavailable_socket.exists(),
-            "unique unavailable daemon socket must not exist; log={}",
-            log.display()
-        );
-        let provider = ZfsProvider {
-            daemon_client: DaemonClient::with_socket_path(&unavailable_socket),
-        };
-        std::fs::create_dir_all(&mountpoint).expect("create temporary clone mountpoint");
-        std::fs::write(mountpoint.join("marker"), "temporary mount").expect("write marker");
+        let temp = tempfile::tempdir().expect("create fake daemon tempdir");
+        let socket = temp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon socket");
+        listener.set_nonblocking(true).expect("make fake daemon bounded");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while requests.len() < 3 && std::time::Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("accept daemon request: {error}"),
+                };
+                let mut length = [0_u8; 4];
+                stream.read_exact(&mut length).expect("read request length");
+                let mut bytes = vec![0_u8; u32::from_be_bytes(length) as usize];
+                stream.read_exact(&mut bytes).expect("read request body");
+                requests.push(Request::from_ssz_bytes(&bytes).expect("decode daemon request"));
 
-        let result = provider.cleanup(&format!("zfs:branch:{clone}"));
+                // Success without a mountpoint models the stale response that
+                // previously caused the provider to execute local sudo/zfs.
+                let response = Response::success().as_ssz_bytes();
+                stream
+                    .write_all(&(response.len() as u32).to_be_bytes())
+                    .expect("write response length");
+                stream.write_all(&response).expect("write response body");
+            }
+            requests
+        });
+
+        let branch = "mountless-response";
+        let lease_id = "zfs-workspace:mountless-response";
+        let clone = "pool/work-ah_branch_mountless-response";
+        let origin = "pool/work@starting-point";
+        let identity = ZfsResourceIdentity {
+            owner: ZfsProvider::resource_owner().into_bytes(),
+            branch: branch.as_bytes().to_vec(),
+            lease_id: lease_id.as_bytes().to_vec(),
+            lease_expires_epoch: 4_000_000_000,
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let plan = ZfsWorkspaceAllocationPlan {
+            source_dataset: "pool/work".to_string(),
+            origin_snapshot: origin.to_string(),
+            private_snapshot: None,
+            clone: clone.to_string(),
+            workspace_relpath: PathBuf::new(),
+            identity: identity.clone(),
+        };
+        let provider = ZfsProvider {
+            daemon_client: DaemonClient::with_socket_path(&socket)
+                .with_io_timeout(std::time::Duration::from_secs(2)),
+        };
+
+        let error = provider
+            .allocate_workspace_plan(&plan, WorkingCopyMode::CowOverlay)
+            .expect_err("mountless daemon response must fail closed");
+        let requests = server.join().expect("join fake daemon");
+        let policy =
+            ZfsProvider::exact_resource_policy(ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, branch, lease_id);
+        let expected = vec![
+            Request::clone_zfs_owned(origin.to_string(), clone.to_string(), identity),
+            Request::unmount_zfs_exact(clone.to_string(), policy.clone()),
+            Request::delete_zfs_exact(clone.to_string(), policy),
+        ];
+
         std::fs::write(
             &log,
             format!(
-                "clone={clone}\nmountpoint={}\ndaemon_socket={}\nresult={result:#?}\nmountpoint_exists={}\n",
-                mountpoint.display(),
-                unavailable_socket.display(),
-                mountpoint.exists()
+                "test=workspace-rejects-mountless-daemon-response\n\
+                 socket={}\nerror={error}\nrequests={requests:#?}\n",
+                socket.display()
             ),
         )
-        .expect("write ZFS cleanup regression log");
+        .expect("write mountless daemon response regression log");
+        assert!(
+            error.to_string().contains("did not return a usable absolute mountpoint"),
+            "unexpected failure: {error}; log={}",
+            log.display()
+        );
+        assert!(
+            error.to_string().contains("refusing local privilege fallback"),
+            "failure must document the closed privilege boundary: {error}; log={}",
+            log.display()
+        );
+        assert_eq!(
+            requests,
+            expected,
+            "rollback must use exact daemon operations only; log={}",
+            log.display()
+        );
+    }
 
-        let error = result.expect_err(
-            "an unavailable daemon must fail cleanup instead of being mistaken for an absent clone",
+    #[test]
+    fn zfs_workspace_accepts_only_authoritatively_mounted_real_directory() {
+        use std::os::unix::fs::symlink;
+
+        let log = write_test_log(
+            "workspace-validates-daemon-mountpoint",
+            "verifies daemon mountpoints require an exact authoritative real directory\n",
         );
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("create mountpoint validation tempdir");
+        let dataset = "pool/work-ah_branch_mountpoint-validation";
+        let mounted = ZfsProvider::temporary_clone_mountpoint_in(temp.path(), dataset);
+        std::fs::create_dir(&mounted).expect("create mounted clone directory");
+        let other = temp.path().join("other-clone");
+        std::fs::create_dir(&other).expect("create mismatched clone directory");
+        let mut legacy_component = dataset
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        legacy_component.truncate(96);
+        legacy_component.push('-');
+        legacy_component.push_str(&ah_domain_types::path_hash(Path::new(dataset)));
+        let legacy = temp.path().join(legacy_component);
+        std::fs::create_dir(&legacy).expect("create old-daemon mountpoint");
+        let accepted = ZfsProvider::validate_daemon_clone_mountpoint_in(
+            temp.path(),
+            dataset,
+            mounted.clone(),
+            Some(mounted.clone()),
+        );
+        let mismatched = ZfsProvider::validate_daemon_clone_mountpoint_in(
+            temp.path(),
+            dataset,
+            mounted.clone(),
+            Some(other.clone()),
+        );
+        let missing = ZfsProvider::validate_daemon_clone_mountpoint_in(
+            temp.path(),
+            dataset,
+            mounted.clone(),
+            None,
+        );
+        let unauthorized = ZfsProvider::validate_daemon_clone_mountpoint_in(
+            temp.path(),
+            dataset,
+            other.clone(),
+            Some(other.clone()),
+        );
+        let old_daemon = ZfsProvider::validate_daemon_clone_mountpoint_in(
+            temp.path(),
+            dataset,
+            legacy.clone(),
+            Some(legacy.clone()),
+        );
+        std::fs::remove_dir(&mounted).expect("remove real mountpoint");
+        symlink(&other, &mounted).expect("replace mountpoint with redirect");
+        let symlinked = ZfsProvider::validate_daemon_clone_mountpoint_in(
+            temp.path(),
+            dataset,
+            mounted.clone(),
+            Some(mounted.clone()),
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                writeln!(
+                    file,
+                    "dataset={dataset}\nmounted={}\nother={}\nlegacy={}\naccepted={accepted:#?}\nmismatched={mismatched:#?}\nmissing={missing:#?}\nunauthorized={unauthorized:#?}\nold_daemon={old_daemon:#?}\nsymlinked={symlinked:#?}",
+                    mounted.display(),
+                    other.display(),
+                    legacy.display()
+                )
+            })
+            .expect("append daemon mountpoint validation log");
+
+        assert_eq!(accepted.expect("matching real mountpoint"), mounted);
         assert!(
-            error.to_string().contains("Failed to connect to daemon"),
-            "cleanup should preserve its daemon transport failure: {error}; log={}",
+            mismatched
+                .expect_err("mismatched authoritative mountpoint must fail")
+                .to_string()
+                .contains("but ZFS reports"),
+            "log={}",
             log.display()
         );
         assert!(
-            !mountpoint.exists(),
-            "cleanup must remove temporary ZFS clone mountpoint {}; log={}",
-            mountpoint.display(),
+            missing
+                .expect_err("unmounted dataset must fail")
+                .to_string()
+                .contains("not present in the authoritative mounted-dataset list"),
+            "log={}",
             log.display()
+        );
+        assert!(
+            unauthorized
+                .expect_err("mountpoint outside exact protected path must fail")
+                .to_string()
+                .contains("unauthorized mountpoint"),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            old_daemon
+                .expect_err("old daemon mountpoint naming must fail closed")
+                .to_string()
+                .contains("unauthorized mountpoint"),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            symlinked
+                .expect_err("symlink mountpoint must fail")
+                .to_string()
+                .contains("not a real directory"),
+            "log={}",
+            log.display()
+        );
+    }
+
+    /// A local mountpoint directory must not be touched until the daemon has
+    /// confirmed exact clone deletion. This prevents a transport failure or a
+    /// replacement resource from turning a cleanup attempt into host-path
+    /// deletion authority.
+    #[test]
+    fn zfs_cleanup_preserves_mountpoint_until_exact_delete_succeeds() {
+        let clone = "pool/ds-ah_branch_cleanup_transport";
+        let plan = zfs_branch_cleanup_plan(clone).expect("build exact clone cleanup plan");
+        let executor = FailingZfsCleanupExecutor::new(false, true);
+        let log = write_test_log(
+            "cleanup-preserves-mountpoint-before-exact-delete",
+            &format!("clone={clone}\nplan={plan:#?}\n"),
+        );
+        let _failure_log = FailureLog(&log);
+        let error = execute_zfs_cleanup_plan(
+            &executor,
+            &plan,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            Some(("branch", "lease")),
+        )
+        .expect_err("failed exact deletion must stop cleanup");
+        assert!(
+            error.to_string().contains("simulated delete failure"),
+            "cleanup should preserve its exact delete failure: {error}; log={}",
+            log.display()
+        );
+        assert_eq!(
+            executor.actions(),
+            vec![
+                ZfsCleanupAction::Unmount(clone.to_string()),
+                ZfsCleanupAction::Delete(clone.to_string()),
+            ],
+            "host directory cleanup must not run before exact deletion succeeds; log={}",
+            log.display(),
         );
     }
 
@@ -3474,11 +3624,10 @@ mod tests {
         );
     }
 
-    /// Verifies cleanup executes the whole teardown plan but reports any
-    /// failing action instead of returning success while leaving ZFS resources
-    /// behind.
+    /// Verifies cleanup reports failures and never advances past a failed
+    /// authoritative deletion into local directory removal.
     #[test]
-    fn zfs_cleanup_plan_reports_failures_after_attempting_all_actions() {
+    fn zfs_cleanup_plan_reports_failures_before_local_directory_removal() {
         let log = write_test_log(
             "cleanup-plan-reports-failures",
             "verifies failed cleanup actions are surfaced after the full plan is attempted\n",
@@ -3492,7 +3641,13 @@ mod tests {
             execute_zfs_cleanup_plan(&executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, None)
                 .expect_err("failed unmount/delete actions must make cleanup fail");
 
-        assert_eq!(executor.actions(), plan);
+        assert_eq!(
+            executor.actions(),
+            vec![
+                ZfsCleanupAction::Unmount(clone.to_string()),
+                ZfsCleanupAction::Delete(clone.to_string()),
+            ]
+        );
         let message = error.to_string();
         assert!(
             message.contains("simulated unmount failure"),
@@ -3523,7 +3678,6 @@ mod tests {
             executor.actions(),
             vec![
                 ZfsCleanupAction::Unmount(clone.to_string()),
-                ZfsCleanupAction::RemoveDirectory(ZfsProvider::temporary_clone_mountpoint(clone)),
                 ZfsCleanupAction::Delete(clone.to_string()),
             ],
             "origin delete must not be attempted; log={}",

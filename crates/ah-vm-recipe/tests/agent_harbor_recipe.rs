@@ -3675,6 +3675,276 @@ fn dependency_first_starting_point_preserves_checkout_identity_across_clean_and_
 }
 
 #[cfg(target_os = "linux")]
+const STARTING_POINT_MARKER_VERSION: &str = "ah-layer3-checkout-materialized/v1";
+
+#[cfg(target_os = "linux")]
+fn starting_point_marker_bytes(identity: &str) -> Vec<u8> {
+    format!("{STARTING_POINT_MARKER_VERSION}\n{identity}\n").into_bytes()
+}
+
+#[cfg(target_os = "linux")]
+fn init_starting_point_marker_repo(
+    project: &Path,
+    common_contents: &[u8],
+    log: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let common = project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh");
+    fs::create_dir_all(
+        common
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("starting-point common fixture has no parent"))?,
+    )?;
+    fs::write(&common, common_contents)?;
+    fs::write(project.join("tracked.txt"), b"tracked\n")?;
+    run_dependency_fixture_git(project, &["init"], log)?;
+    run_dependency_fixture_git(project, &["add", "--all"], log)?;
+    run_dependency_fixture_git(
+        project,
+        &[
+            "-c",
+            "user.name=Agent Harbor Tests",
+            "-c",
+            "user.email=tests@agent-harbor.local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "starting-point carrier fixture",
+        ],
+        log,
+    )?;
+    let status = append_command_output(
+        log,
+        "starting-point fixture git status",
+        Command::new("git").arg("-C").arg(project).args([
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+        ]),
+    )?;
+    anyhow::ensure!(
+        status.stdout.is_empty(),
+        "starting-point fixture repository was not clean"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_starting_point_marker_stage(
+    project: &Path,
+    home: &Path,
+    carrier: &Path,
+    side_effect: Option<&Path>,
+    log: &mut Vec<u8>,
+) -> anyhow::Result<std::process::Output> {
+    let stage = repo_root().join("scripts/dev-vm/stages/agent-harbor-starting-point.sh");
+    let spoof_log = home.join("spoofed-provider-functions.log");
+    let mut command = Command::new(stage);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_PROJECT_BUILD_ROOT", project)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .env("AH_TEST_SPOOF_LOG", &spoof_log)
+        .env("AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER", carrier);
+    configure_spoofed_boundary_functions(&mut command);
+    if let Some(path) = side_effect {
+        command.env("AH_TEST_COMMON_SIDE_EFFECT", path);
+    }
+    writeln!(log, "\nstarting-point command={command:?}")?;
+    let output = command.output()?;
+    writeln!(
+        log,
+        "status={}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )?;
+    if let Ok(spoofed) = fs::read_to_string(&spoof_log) {
+        writeln!(log, "spoofed provider functions executed:\n{spoofed}")?;
+    }
+    anyhow::ensure!(
+        !spoof_log.exists(),
+        "starting-point stage executed an inherited provider-boundary function"
+    );
+    Ok(output)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_harbor_starting_point_publishes_valid_private_checkout_marker_carrier() {
+    run_logged_dependency_recipe_test("starting-point-private-marker-publication", |log| {
+        use std::os::unix::fs::MetadataExt as _;
+
+        verify_spoofed_boundary_functions_are_imported(log)?;
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let home = temp.path().join("home");
+        let carrier = temp.path().join("checkout-marker-carrier");
+        fs::create_dir_all(&home)?;
+        init_starting_point_marker_repo(
+            &project,
+            &fs::read(repo_root().join("scripts/dev-vm/stages/agent-harbor-project-common.sh"))?,
+            log,
+        )?;
+
+        let expected = starting_point_marker_bytes(&"0123456789abcdef".repeat(4));
+        fs::write(&carrier, &expected)?;
+        fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+
+        let output = run_starting_point_marker_stage(&project, &home, &carrier, None, log)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "starting-point stage rejected a valid private marker carrier"
+        );
+
+        let marker = project.join(".ah-layer3-checkout-materialized");
+        let metadata = fs::symlink_metadata(&marker)?;
+        anyhow::ensure!(
+            metadata.file_type().is_file(),
+            "published marker was not a file"
+        );
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o7777 == 0o600,
+            "published marker mode was {:o}, expected 600",
+            metadata.permissions().mode() & 0o7777
+        );
+        anyhow::ensure!(
+            metadata.nlink() == 1,
+            "published marker link count was {}, expected 1",
+            metadata.nlink()
+        );
+        anyhow::ensure!(
+            fs::read(&marker)? == expected,
+            "published marker bytes differed from the validated carrier"
+        );
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_harbor_starting_point_rejects_unsafe_checkout_marker_inputs_before_common() {
+    run_logged_dependency_recipe_test("starting-point-unsafe-marker-rejection", |log| {
+        #[derive(Clone, Copy)]
+        enum UnsafeMarkerCase {
+            Mode,
+            Symlink,
+            Hardlink,
+            InvalidBytes,
+            DestinationDirectory,
+        }
+
+        let cases = [
+            (
+                "unsafe-mode",
+                UnsafeMarkerCase::Mode,
+                "owner, mode, size, or link count is unsafe",
+            ),
+            (
+                "carrier-symlink",
+                UnsafeMarkerCase::Symlink,
+                "carrier is missing or unsafe",
+            ),
+            (
+                "carrier-hardlink",
+                UnsafeMarkerCase::Hardlink,
+                "owner, mode, size, or link count is unsafe",
+            ),
+            (
+                "invalid-bytes",
+                UnsafeMarkerCase::InvalidBytes,
+                "provider checkout marker carrier is invalid",
+            ),
+            (
+                "destination-directory",
+                UnsafeMarkerCase::DestinationDirectory,
+                "unsafe directory at reserved checkout marker path",
+            ),
+        ];
+
+        for (label, case, expected_error) in cases {
+            let temp = tempfile::tempdir()?;
+            let project = temp.path().join("project");
+            let home = temp.path().join("home");
+            let carrier = temp.path().join("checkout-marker-carrier");
+            let side_effect = temp.path().join("checkout-common-was-sourced");
+            fs::create_dir_all(&home)?;
+            init_starting_point_marker_repo(
+                &project,
+                b"#!/usr/bin/env bash\nprintf 'sourced\\n' >\"${AH_TEST_COMMON_SIDE_EFFECT:?}\"\nreturn 97\n",
+                log,
+            )?;
+
+            let valid = starting_point_marker_bytes(&"abcdef0123456789".repeat(4));
+            match case {
+                UnsafeMarkerCase::Mode => {
+                    fs::write(&carrier, &valid)?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o4600))?;
+                }
+                UnsafeMarkerCase::Symlink => {
+                    let target = temp.path().join("checkout-marker-target");
+                    fs::write(&target, &valid)?;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+                    std::os::unix::fs::symlink(&target, &carrier)?;
+                }
+                UnsafeMarkerCase::Hardlink => {
+                    fs::write(&carrier, &valid)?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+                    fs::hard_link(&carrier, temp.path().join("checkout-marker-alias"))?;
+                }
+                UnsafeMarkerCase::InvalidBytes => {
+                    fs::write(&carrier, starting_point_marker_bytes(&"g".repeat(64)))?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+                }
+                UnsafeMarkerCase::DestinationDirectory => {
+                    fs::write(&carrier, &valid)?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+                    fs::create_dir(project.join(".ah-layer3-checkout-materialized"))?;
+                }
+            }
+
+            let output = run_starting_point_marker_stage(
+                &project,
+                &home,
+                &carrier,
+                Some(&side_effect),
+                log,
+            )?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::ensure!(
+                !output.status.success(),
+                "{label} unexpectedly passed starting-point carrier validation"
+            );
+            anyhow::ensure!(
+                stderr.contains(expected_error),
+                "{label} did not report {expected_error:?}; stderr={stderr:?}"
+            );
+            anyhow::ensure!(
+                !side_effect.exists(),
+                "{label} sourced checkout-controlled common code before rejecting the marker"
+            );
+            let marker = project.join(".ah-layer3-checkout-materialized");
+            match case {
+                UnsafeMarkerCase::DestinationDirectory => anyhow::ensure!(
+                    marker.is_dir(),
+                    "destination collision fixture was unexpectedly replaced"
+                ),
+                _ => anyhow::ensure!(
+                    !marker.exists(),
+                    "{label} published a marker despite rejecting its carrier"
+                ),
+            }
+        }
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn dependency_first_stage_state_invalidates_on_checkout_marker_change_and_rejects_tampering() {
     run_logged_dependency_recipe_test("dependency-first-stage-state-marker", |log| {

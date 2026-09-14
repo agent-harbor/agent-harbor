@@ -327,9 +327,7 @@
    *TYPESCRIPT TYPES (CRITICAL GAP):*
    - =js-libs/rest-client/src/types.ts= - SEVERELY OUTDATED (see M6 for details)
 
-* Milestones
-
-*** Milestone Dependency Graph and Critical Path (Updated 2026-02-05)
+** Milestone Dependency Graph and Critical Path (Updated 2026-02-05)
 
    #+begin_example
    ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -397,6 +395,8 @@
      - Backend metrics APIs for M22 model performance features
 
    #+end_example
+
+* Milestones
 
 ** M0: ViewModel Foundation for Command Tracing Events
    :PROPERTIES:

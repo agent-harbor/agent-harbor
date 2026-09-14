@@ -1849,8 +1849,17 @@ fn append_stage_host_files(
             "RUN mkdir -p {}\n",
             shell_quote(&dest_parent.display().to_string()),
         ));
+        // Docker COPY defaults to root ownership regardless of USER. A private
+        // carrier must belong to the named user that executes the stage so its
+        // 0600 contract matches VM transfers.
+        let chown = (file.mode == "0600")
+            .then_some(stage.user.as_deref())
+            .flatten()
+            .filter(|user| *user != "root")
+            .map(|owner| format!("--chown={owner} "))
+            .unwrap_or_default();
         s.push_str(&format!(
-            "COPY {}\n",
+            "COPY {chown}{}\n",
             dockerfile_json_array(&[file.context_path.as_str(), file.dest.as_str()])
         ));
         s.push_str(&format!(
@@ -3474,6 +3483,83 @@ tags = ["latest"]
             !outcome.dockerfile.contains("missing-optional"),
             "optional missing host files must not leave broken COPY lines"
         );
+    }
+
+    #[test]
+    fn private_stage_host_files_are_copied_for_the_non_root_stage_user() {
+        run_logged_docker_test("private-host-file-copy-ownership", |log| {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            write_file(&root.join("stages/bootstrap.sh"), "#!/bin/sh\n");
+            write_file(&root.join("helpers/private-carrier"), "private\n");
+            write_file(&root.join("helpers/ordinary-tool"), "#!/bin/sh\n");
+            let recipe = Recipe::from_str(
+                r#"
+[recipe]
+name = "host-file-ownership"
+description = "host file ownership regression fixture"
+output_image_pattern = "host-file-ownership"
+
+[base]
+kind = "devcontainer"
+image = "debian:12-slim"
+family = "linux-debian-12"
+
+[[stage]]
+name = "bootstrap"
+script = "stages/bootstrap.sh"
+user = "agent"
+
+[[stage.host_file]]
+source = "helpers/private-carrier"
+dest = "/tmp/ah-vm-build/private-carrier"
+mode = "0600"
+
+[[stage.host_file]]
+source = "helpers/ordinary-tool"
+dest = "/tmp/ah-vm-build/ordinary-tool"
+mode = "0755"
+
+[output]
+tags = ["latest"]
+"#,
+            )?;
+            let context = tempfile::tempdir()?;
+            let outcome = build_devcontainer_image(
+                &recipe,
+                root,
+                "host-file-ownership:latest",
+                &DockerBuildOptions {
+                    build_context_dir: Some(context.path().to_path_buf()),
+                    render_only: true,
+                    ..Default::default()
+                },
+            )?;
+            writeln!(log, "Dockerfile:\n{}", outcome.dockerfile)?;
+
+            let private_copy = outcome
+                .dockerfile
+                .lines()
+                .find(|line| line.contains("private-carrier\"]"))
+                .context("private carrier COPY instruction was missing")?;
+            anyhow::ensure!(
+                private_copy
+                    == r#"COPY --chown=agent ["_ah_host_files/bootstrap/0/private-carrier","/tmp/ah-vm-build/private-carrier"]"#,
+                "private carrier COPY did not assign ownership to the non-root stage user: {private_copy}"
+            );
+
+            let ordinary_copy = outcome
+                .dockerfile
+                .lines()
+                .find(|line| line.contains("ordinary-tool\"]"))
+                .context("ordinary host-file COPY instruction was missing")?;
+            anyhow::ensure!(
+                ordinary_copy
+                    == r#"COPY ["_ah_host_files/bootstrap/1/ordinary-tool","/tmp/ah-vm-build/ordinary-tool"]"#,
+                "ordinary 0755 host file unexpectedly changed ownership behavior: {ordinary_copy}"
+            );
+            Ok(())
+        });
     }
 
     // The `strip` binary invoked by `strip=true` host_file processing is a

@@ -220,7 +220,7 @@
       description: 2 ZulipFixture instances representing 2 realms; supervisor runs 2 workers; messages in each realm get dispatched only to that realm's install; cross-tenant isolation
       status: passed
     - test_name: zulip_e2e_real_realm_canary
-      file: docs/operations/zulip-cutover.md (manual test plan)
+      file: docs/operations/zulip-cutover.md
       description: Operator-driven manual cutover: install AH into a real Zulip realm (Cloud or self-hosted), send a test message, observe agent reply
       status: passed
     - test_name: chat_matrix_thread_fetch_zulip

@@ -71,15 +71,19 @@
     - test_name: verify_packaging_spec_describes_installed_version_activation
       description: Confirms Packaging.md names the installed-version boundary, storage modes, and package responsibilities.
       status: completed
+      file: crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs
     - test_name: verify_cli_spec_describes_activate_installed_version
       description: Confirms CLI.md documents the package-neutral activation command and its flags.
       status: completed
+      file: crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs
     - test_name: verify_current_state_gap_matrix_is_complete
       description: Confirms this milestone file tracks each package family, installed component, existing test coverage, missing package-upgrade proof, and the milestone that owns the gap.
       status: completed
+      file: crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs
     - test_name: verify_every_planned_package_family_has_vm_or_container_release_gate
       description: Confirms every package family that claims smooth upgrades has a Docker, Incus, VM, or disposable-host integration test in M2-M6.
       status: completed
+      file: crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs
 
 *** Implementation Details
     Baseline repo state at the start of this plan, before M1 renamed the
@@ -174,15 +178,19 @@
     - test_name: daemon_activate_installed_version_cli_parses_contract_flags
       description: Verifies the new command accepts the documented installed-version activation flags.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: daemon_activate_installed_version_rejects_invalid_payload
       description: Verifies activation fails before publishing current metadata when the installed version is incomplete.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: daemon_activate_installed_version_external_immutable_updates_current
       description: Verifies Nix-style immutable store paths are published as current without copying package files.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: daemon_activate_installed_version_managed_updates_current_version
       description: Verifies managed activation-store versions are published atomically and retain live-reference safety.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
 
 *** Implementation Details
     The current code path can be renamed without changing the underlying
@@ -232,15 +240,19 @@
     - test_name: home_manager_module_orchestrates_nix_activate_installed_version
       description: Evaluates the Home Manager module and verifies it creates a GC root before calling the generic activation command.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: nix_wrapper_creates_runner_runtime_pin
       description: Verifies `ah agent record` launched from the wrapper gets a runner GC root and records it in the manifest.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: nixos_module_switch_does_not_restart_live_user_daemon
       description: Verifies the NixOS service configuration does not stop the live user daemon just because the package path changed.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: darwin_activation_uses_launch_agent_without_rust_nix_logic
       description: Verifies nix-darwin activation calls the generic command and LaunchAgent wiring without adding Nix-specific Rust behavior.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: container_nix_home_manager_switch_preserves_live_sessions
       description: Runs Home Manager switch from version N to N+1 inside a Docker or Incus Linux container and verifies live runners survive while new sessions use N+1.
       status: completed
@@ -252,6 +264,7 @@
     - test_name: nixpkgs_package_exports_same_activation_contract
       description: Verifies the nixpkgs fork package and module expose the same activation behavior as the in-repo flake.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: local_dotfiles_agent_harbor_build_uses_tier2_installed_version_contract
       description: Builds Agent Harbor from the committed local checkout with `git+file:`, evaluates the user's dotfiles NixOS host with `AH_DEV_STORE_PATH` and the committed local nixpkgs fork override, and verifies the installed-version activation contract without running a live switch.
       status: completed
@@ -263,6 +276,7 @@
     - test_name: m2_milestone_and_package_docs_track_nix_activation_contract
       description: Verifies the M2 milestone state stays consistent with the public package activation contract and keeps the Darwin runtime proof pending until executed.
       status: completed
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
 
 *** Implementation Details
     Current Nix support is the strongest path but is not yet complete. The
@@ -453,38 +467,47 @@
       description: Runs the native nFPM post-install hook against a versioned package-source payload containing a real `ah` binary, then verifies the managed activation store is current.
       status: completed
       evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_postinstall_stages_and_activates_installed_version`.
+      file: crates/ah-activation-store/tests/m3_native_linux_nfpm_activation.rs
     - test_name: native_linux_upgrade_does_not_stop_daemon_or_runners
       description: Executes the native nFPM upgrade hook path with live process sentinels and verifies the hooks do not stop them while postinstall activates N+1.
       status: completed
       evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_upgrade_does_not_stop_daemon_or_runners`.
+      file: crates/ah-activation-store/tests/m3_native_linux_nfpm_activation.rs
     - test_name: native_linux_launcher_resolves_activation_store_current
       description: Verifies new invocations go through the stable launcher to the activated version and receive exact activation-store, runtime-root, runtime-channel, and runtime-version metadata for current.json and current symlink activation paths.
       status: completed
       evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_launcher_resolves_activation_store_current`.
+      file: crates/ah-activation-store/tests/m3_native_linux_nfpm_activation.rs
     - test_name: native_linux_launcher_exports_metadata_for_package_source_fallback
       description: Verifies package-source fallback invocations receive exact activation-store, runtime-root, runtime-channel, and runtime-version metadata while preserving a pre-set runtime channel.
       status: completed
       evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_launcher_exports_metadata_for_package_source_fallback`.
+      file: crates/ah-activation-store/tests/m3_native_linux_nfpm_activation.rs
     - test_name: native_linux_final_remove_preserves_live_activation_payloads
       description: Verifies final removal leaves live referenced versions in place unless explicitly forced.
       status: completed
       evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_final_remove_preserves_live_activation_payloads`.
+      file: crates/ah-activation-store/tests/m3_native_linux_nfpm_activation.rs
     - test_name: daemon_cleanup_managed_removes_unreferenced_non_current_version
       description: Runs the real `ah daemon cleanup-installed-version --storage-mode managed` binary against an activation store and verifies an unreferenced non-current version directory is removed while the current version remains.
       status: completed
       evidence: Focused CLI test added on 2026-05-27; run with `just test-rust-single daemon_cleanup_managed_removes_unreferenced_non_current_version`.
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: daemon_cleanup_managed_refuses_current_version
       description: Verifies managed cleanup refuses the current activation-store version and leaves its payload directory intact.
       status: completed
       evidence: Focused CLI test added on 2026-05-27; run with `just test-rust-single daemon_cleanup_managed_refuses_current_version`.
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: daemon_cleanup_managed_refuses_live_references_with_blocker_details
       description: Verifies managed cleanup refuses a live old version and prints blocker reference id, kind, PID, root, and GC root when present.
       status: completed
       evidence: Focused CLI test added on 2026-05-27; run with `just test-rust-single daemon_cleanup_managed_refuses_live_references_with_blocker_details`.
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: daemon_cleanup_external_immutable_reports_not_managed_without_deleting_files
       description: Verifies external immutable cleanup probes refuse live blockers, then report the root as not managed without deleting package-owned files after blockers drain.
       status: completed
       evidence: Focused CLI test added on 2026-05-27; run with `just test-rust-single daemon_cleanup_external_immutable_reports_not_managed_without_deleting_files`.
+      file: crates/ah-cli/tests/daemon_installed_version_activation.rs
     - test_name: container_native_linux_deb_upgrade_preserves_live_sessions
       description: Builds real `agent-harbor-fs` and `agent-harbor-cli` DEB packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs and upgrades them with dpkg or apt in an Ubuntu or Debian container; verifies live sessions survive by keeping an old packaged `ah agent record` runner live on N, advancing current metadata and daemon handoff to N+1, starting a new packaged runner on N+1, refusing cleanup while the old runner is live, then removing N after the old runner exits.
       status: completed
@@ -525,6 +548,7 @@
       description: Activates external immutable installed roots N and N+1 locally on Linux, launches real OpenCode, Codex, and Claude ACP adapters through the production nFPM stable launcher, uses the mocked LLM proxy with `multi_turn_basic.yaml`, activates N+1 while an old adapter session is still live, verifies the old session completes the existing file/tool assertions, then starts a new session and verifies wrapper metadata records N+1.
       status: completed
       evidence: `just test-installed-version-real-adapter-activation` added on 2026-05-27. This is a Linux-local proof with real third-party ACP adapter processes and mocked LLM responses. It does not claim package-manager, Docker, Incus, VM, macOS, Windows, AppImage real-adapter sessions, rollback package-manager fault injection, or full release-gate coverage.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/installed_version_real_adapter_activation.rs
     - test_name: portable_linux_tarball_upgrade_preserves_live_sessions
       description: Builds real portable Linux tarballs at versions N and N+1 from Nix portable outputs for `ah`, `ah-fs-snapshots-daemon`, `agentharborfs-fuse`, and `llm-api-proxy`; extracts them side by side in an Ubuntu container with no Nix guest dependency; installs the stable portable launcher as `ah`; activates N and N+1 as external immutable roots; verifies daemon handoff, old runner pinning on N, new runner execution on N+1, runner live references, cleanup refusal while the old runner is live, and not-managed cleanup without deleting the user-owned extracted root after the old runner exits.
       status: completed
@@ -944,10 +968,12 @@
       description: Runs the real `ah daemon activate-installed-version --storage-mode managed` command against a live old daemon and live runner reference, injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into the successor daemon, and verifies the command fails before publishing the N+1 current pointer while daemon N and the live runner remain usable.
       status: completed
       evidence: `just test-rust-single e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption` passed on 2026-05-27 with 1 test passed, 0 failed, and 0 ignored. This is a Linux-local public activation regression; it does not claim package-manager, container, Incus, VM, macOS, Windows, AppImage rollback, or full release rollback coverage.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure
       description: Runs the real `ah daemon activate-installed-version --storage-mode managed` command against a live daemon and live runner reference, injects `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication` after successor takeover, and verifies the command restores daemon N from the previous current root while current_version/current_root remain on N, the live runner and follower stay usable, and a post-failure runner is accepted by daemon N using root N.
       status: completed
       evidence: `just test-rust-single e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure` passed on 2026-05-28 with 1 test passed, 0 failed, and 0 ignored. This is Linux-local public activation coverage only and does not claim package-manager, container, Incus, VM, macOS, Windows, AppImage rollback, or full release rollback coverage.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_linux_local_installed_version_real_acp_adapters_survive_activation_release_gate
       description: Runs real OpenCode, Codex, and Claude ACP adapters through the production nFPM stable launcher with a mocked LLM proxy, activates external immutable root N+1 while an old multi-turn ACP session from N is still live, and verifies a new session launches from N+1 wrapper metadata.
       status: completed
@@ -2109,6 +2135,7 @@
       description: Verifies Daemon-Hot-Upgrades.md documents operator-visible upgrade event semantics and common failure outcomes, Packaging.md documents cleanup/final-uninstall/forced-destructive-uninstall policy for Nix/Home Manager, native Linux packages, Linux AppImage, portable tarball, macOS DMG/cask, Homebrew formula, Windows NSIS/MSI, and Docker image, and M7 remains planned because the package-family activation release gate remains pending.
       evidence: `just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs` passed on 2026-05-28 for this focused documentation status-lint slice.
       status: completed
+      file: crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs
     - test_name: package_activation_release_gate_self_test_fails_closed_for_missing_family_coverage
       description: Verifies the top-level package activation release-gate policy checker and fixture-backed self-test exist, require Nix Home Manager, NixOS system package, agent-harbor/nixpkgs fork, Debian, RPM, APK, Pacman, Linux portable tarball/AppImage, Homebrew, macOS app bundle/DMG or cask, Windows NSIS, Windows MSI, and Docker rolling-replacement package families, and fail closed for missing, malformed, failing, non-release, local-simulator-only, stale, wrong-family, wrong-producer, Linux-only, missing rollback coverage, failing rollback coverage, missing post-takeover publication-failure rollback coverage, failing post-takeover publication-failure rollback coverage, and Docker in-place-hot-upgrade evidence. Standard non-Docker summaries must pass `coverage.activation`, `coverage.upgrade`, `coverage.rollback`, `coverage.post_takeover_rollback`, and `coverage.cleanup`; Docker rolling-replacement summaries remain boundary-only and are not required to provide in-place package rollback coverage. This is fixture evidence only and does not claim the production release gate is satisfied.
       evidence: `just test-package-activation-release-gate-self-test` passed on 2026-05-28 with machine-readable summary `target/test-logs/package-activation-release-gate/<run-id>/self-test-summary.json`. The checker writes `target/test-logs/package-activation-release-gate/<run-id>/gate-summary.json` for release-mode runs and consumes evidence summaries; it does not produce real macOS, Windows, VM, or disposable-host activation evidence, and production macOS, Windows, VM, and disposable-host evidence remains outstanding.
@@ -2117,6 +2144,7 @@
       description: Verifies README.md links the new docs/Installing-And-Upgrading.md guide and that the guide explains the installed-version activation model, Nix/Home Manager smooth-upgrade workflow, native Linux, AppImage, portable tarball, Homebrew/macOS/Windows release-evidence limits, Docker rolling replacement, and cleanup/forced uninstall behavior.
       evidence: `just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs` passed on 2026-05-28 for this focused status-lint documentation slice.
       status: completed
+      file: crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs
     - test_name: verify_all_package_activation_gates_green
       description: Verifies every standard non-Docker release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, rollback, post-takeover publication-failure rollback, and cleanup coverage, and Docker has passing rolling-replacement boundary coverage.
       status: pending
@@ -2124,6 +2152,7 @@
       description: Verifies only M0 and M1 are completed, completed milestones have no unchecked tasks or pending verification entries, M2/M3/M6 remain in progress, M4/M5/M7 remain planned, and M7 keeps the production package-family activation gate pending until real release evidence is present.
       evidence: `just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs` passed on 2026-05-28 for this focused milestone status-consistency audit.
       status: completed
+      file: crates/ah-cli/tests/milestone_lint_installed_version_activation_docs.rs
     - test_name: just test-rust
       description: Runs the complete Rust test suite in the configured Nix dev shell.
       evidence: Review commit `347fad1957487499f87cd65aaef4a4ea0bf2dded` passed `just test-rust` on 2026-05-28 with nextest reporting 13470 passed, 67 skipped, and 2 leaky tests while exiting successfully. This is repository validation evidence only; it does not claim the pending package-family activation release gate, macOS, Windows, VM, disposable-host, or full cross-platform package coverage is complete.

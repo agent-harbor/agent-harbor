@@ -178,24 +178,98 @@ function __ah_value(resp, context) {{
 
 // Session management
 let __ah_session_id = null;
+let __ah_session_app = null;
 
-async function __ah_ensure_session(app) {{
-  if (__ah_session_id) return __ah_session_id;
+async function __ah_create_session(target) {{
   const caps = {{
     capabilities: {{
       alwaysMatch: {{
         platformName: 'linux',
         'appium:automationName': 'linux',
-        'appium:app': app || 'Root',
+        'appium:app': target,
       }},
     }},
   }};
   const resp = await __ah_fetch('/session', 'POST', caps);
   const value = __ah_value(resp, 'create desktop session') || {{}};
-  __ah_session_id = value.sessionId || resp.body.sessionId;
-  if (!__ah_session_id) {{
+  const sessionId = value.sessionId || resp.body.sessionId;
+  if (!sessionId) {{
     throw new Error('create desktop session failed: missing sessionId');
   }}
+  return sessionId;
+}}
+
+function __ah_xpath_literal(value) {{
+  if (!value.includes("'")) return `'${{value}}'`;
+  if (!value.includes('"')) return `"${{value}}"`;
+  const parts = value.split("'");
+  const literals = [];
+  for (let i = 0; i < parts.length; i++) {{
+    if (parts[i]) literals.push(`'${{parts[i]}}'`);
+    if (i + 1 < parts.length) literals.push(`"'"`);
+  }}
+  return `concat(${{literals.join(',')}})`;
+}}
+
+async function __ah_resolve_running_app(app) {{
+  const rootSession = await __ah_create_session('Root');
+  try {{
+    const lower = app.toLowerCase();
+    const translatedName = "translate(@name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
+    const literal = __ah_xpath_literal(lower);
+    const find = async (xpath) => {{
+      const found = __ah_value(
+        await __ah_fetch(`/session/${{rootSession}}/elements`, 'POST', {{ using: 'xpath', value: xpath }}),
+        `resolve running application ${{app}}`,
+      );
+      if (!Array.isArray(found)) {{
+        throw new Error(`resolve running application ${{app}} failed: WebDriver returned an invalid element list`);
+      }}
+      return found;
+    }};
+
+    let matches = await find(`//application[${{translatedName}}=${{literal}}]`);
+    if (matches.length === 0) {{
+      matches = await find(`//application[contains(${{translatedName}},${{literal}})]`);
+    }}
+    if (matches.length === 0) {{
+      throw new Error(`no running accessibility application matches ${{JSON.stringify(app)}}`);
+    }}
+    if (matches.length > 1) {{
+      throw new Error(`running accessibility application name ${{JSON.stringify(app)}} is ambiguous (${{matches.length}} matches)`);
+    }}
+
+    const element = matches[0];
+    const elementId = element && (
+      element['element-6066-11e4-a52e-4f735466cecf'] || element.ELEMENT
+    );
+    if (!elementId) {{
+      throw new Error(`resolve running application ${{app}} failed: missing element id`);
+    }}
+    const rect = __ah_value(
+      await __ah_fetch(`/session/${{rootSession}}/element/${{elementId}}/rect`),
+      `resolve process for running application ${{app}}`,
+    ) || {{}};
+    if (!Number.isInteger(rect['ah:processId']) || rect['ah:processId'] <= 0) {{
+      throw new Error(`resolve running application ${{app}} failed: WebDriver did not report a process ID`);
+    }}
+    return String(rect['ah:processId']);
+  }} finally {{
+    try {{ await __ah_fetch(`/session/${{rootSession}}`, 'DELETE'); }} catch (_) {{}}
+  }}
+}}
+
+async function __ah_ensure_session(app) {{
+  const requestedApp = app === undefined || app === null ? null : String(app).trim();
+  if (app !== undefined && app !== null && !requestedApp) {{
+    throw new Error('target application name must not be empty');
+  }}
+  if (__ah_session_id && __ah_session_app === requestedApp) return __ah_session_id;
+  if (__ah_session_id) await __ah_cleanup_session();
+
+  const target = requestedApp ? await __ah_resolve_running_app(requestedApp) : 'Root';
+  __ah_session_id = await __ah_create_session(target);
+  __ah_session_app = requestedApp;
   return __ah_session_id;
 }}
 
@@ -203,6 +277,7 @@ async function __ah_cleanup_session() {{
   if (__ah_session_id) {{
     try {{ await __ah_fetch(`/session/${{__ah_session_id}}`, 'DELETE'); }} catch (_) {{}}
     __ah_session_id = null;
+    __ah_session_app = null;
   }}
 }}
 
@@ -971,6 +1046,43 @@ mod tests {
         (endpoint, handle)
     }
 
+    fn spawn_script_webdriver_server(
+        responses: Vec<&'static str>,
+    ) -> (
+        String,
+        std::thread::JoinHandle<Result<Vec<HttpRequest>, String>>,
+    ) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind mock server");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        let handle = std::thread::spawn(move || {
+            let timeout = std::time::Duration::from_secs(5);
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut stream, request) = accept_request(&listener, timeout)?;
+                write_http_response(&mut stream, "200 OK", response)?;
+                requests.push(request);
+            }
+            Ok(requests)
+        });
+        (endpoint, handle)
+    }
+
+    fn spawn_running_app_tree_server() -> (
+        String,
+        std::thread::JoinHandle<Result<Vec<HttpRequest>, String>>,
+    ) {
+        spawn_script_webdriver_server(vec![
+            r#"{"value":{"sessionId":"root-1"}}"#,
+            r#"{"value":[{"element-6066-11e4-a52e-4f735466cecf":"running-app"}]}"#,
+            r#"{"value":{"x":0,"y":0,"width":0,"height":0,"ah:processId":4242}}"#,
+            r#"{"value":null}"#,
+            r#"{"value":{"sessionId":"scoped-1"}}"#,
+            r#"{"value":"<application name=\"Chromium\"/>"}"#,
+            r#"{"value":null}"#,
+        ])
+    }
+
     fn spawn_error_server() -> (
         String,
         std::thread::JoinHandle<Result<Vec<HttpRequest>, String>>,
@@ -1115,6 +1227,270 @@ mod tests {
         let stdout: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("stdout JSON");
         assert_eq!(stdout, serde_json::json!({"tree": "<desktop/>"}));
+    }
+
+    #[test]
+    fn desktop_script_attaches_to_friendly_running_app_by_pid() {
+        let mut log = TestLog::new("desktop_script_attaches_to_friendly_running_app_by_pid");
+        let output_dir = tempfile::tempdir().expect("create output dir");
+        let (endpoint, server) = spawn_running_app_tree_server();
+        let script = assemble_script(
+            "const tree = await desktop.getTree({ app: 'Chromium' });\nreturn { tree };",
+            &endpoint,
+            output_dir.path().to_str().expect("utf8 path"),
+        );
+
+        let output = run_node_script(
+            &script,
+            "desktop_script_attaches_to_friendly_running_app_by_pid",
+        );
+        log.record(format!(
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        ));
+        log.record(format!(
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        assert!(
+            output.status.success(),
+            "script failed; log={} size={} bytes",
+            log.path.display(),
+            std::fs::metadata(&log.path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+
+        let requests = server.join().expect("join server").expect("server ok");
+        for request in &requests {
+            log.record(format!("request: {request:?}"));
+        }
+        assert_eq!(requests.len(), 7);
+        let root_create: serde_json::Value =
+            serde_json::from_str(&requests[0].body).expect("root create body JSON");
+        assert_eq!(
+            root_create
+                .pointer("/capabilities/alwaysMatch/appium:app")
+                .and_then(serde_json::Value::as_str),
+            Some("Root")
+        );
+        assert_eq!(requests[1].path, "/session/root-1/elements");
+        assert_eq!(requests[2].path, "/session/root-1/element/running-app/rect");
+        assert_eq!(requests[3].path, "/session/root-1");
+
+        let scoped_create: serde_json::Value =
+            serde_json::from_str(&requests[4].body).expect("scoped create body JSON");
+        assert_eq!(
+            scoped_create
+                .pointer("/capabilities/alwaysMatch/appium:app")
+                .and_then(serde_json::Value::as_str),
+            Some("4242")
+        );
+        assert_ne!(
+            scoped_create
+                .pointer("/capabilities/alwaysMatch/appium:app")
+                .and_then(serde_json::Value::as_str),
+            Some("Chromium")
+        );
+        assert_eq!(requests[5].path, "/session/scoped-1/source");
+        assert_eq!(requests[6].path, "/session/scoped-1");
+
+        let stdout: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("stdout JSON");
+        assert_eq!(
+            stdout,
+            serde_json::json!({"tree": "<application name=\"Chromium\"/>"})
+        );
+    }
+
+    #[test]
+    fn desktop_script_quotes_running_app_names_without_xpath_injection() {
+        let mut log =
+            TestLog::new("desktop_script_quotes_running_app_names_without_xpath_injection");
+        let output_dir = tempfile::tempdir().expect("create output dir");
+        let (endpoint, server) = spawn_script_webdriver_server(vec![
+            r#"{"value":{"sessionId":"root-1"}}"#,
+            r#"{"value":[{"element-6066-11e4-a52e-4f735466cecf":"quoted-app"}]}"#,
+            r#"{"value":{"x":0,"y":0,"width":0,"height":0,"ah:processId":4343}}"#,
+            r#"{"value":null}"#,
+            r#"{"value":{"sessionId":"scoped-1"}}"#,
+            r#"{"value":"<application/>"}"#,
+            r#"{"value":null}"#,
+        ]);
+        let script = assemble_script(
+            r#"const tree = await desktop.getTree({ app: `Bob's "Browser"` });
+return { tree };"#,
+            &endpoint,
+            output_dir.path().to_str().expect("utf8 path"),
+        );
+
+        let output = run_node_script(
+            &script,
+            "desktop_script_quotes_running_app_names_without_xpath_injection",
+        );
+        log.record(format!(
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        ));
+        log.record(format!(
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        assert!(
+            output.status.success(),
+            "script failed; log={} size={} bytes",
+            log.path.display(),
+            std::fs::metadata(&log.path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+
+        let requests = server.join().expect("join server").expect("server ok");
+        for request in &requests {
+            log.record(format!("request: {request:?}"));
+        }
+        let find_body: serde_json::Value =
+            serde_json::from_str(&requests[1].body).expect("find body JSON");
+        assert_eq!(requests[1].path, "/session/root-1/elements");
+        assert_eq!(
+            find_body["value"],
+            r#"//application[translate(@name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')=concat('bob',"'",'s "browser"')]"#,
+            "both quote kinds must remain data inside one XPath literal"
+        );
+        assert_eq!(requests[2].path, "/session/root-1/element/quoted-app/rect");
+        assert_eq!(requests[3].path, "/session/root-1");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[4].body)
+                .expect("scoped create JSON")
+                .pointer("/capabilities/alwaysMatch/appium:app")
+                .and_then(serde_json::Value::as_str),
+            Some("4343")
+        );
+        assert_eq!(requests[6].path, "/session/scoped-1");
+    }
+
+    #[test]
+    fn desktop_script_rejects_ambiguous_running_app_names_and_cleans_root_session() {
+        let mut log = TestLog::new(
+            "desktop_script_rejects_ambiguous_running_app_names_and_cleans_root_session",
+        );
+        let output_dir = tempfile::tempdir().expect("create output dir");
+        let (endpoint, server) = spawn_script_webdriver_server(vec![
+            r#"{"value":{"sessionId":"root-1"}}"#,
+            r#"{"value":[]}"#,
+            r#"{"value":[{"element-6066-11e4-a52e-4f735466cecf":"chrome-stable"},{"element-6066-11e4-a52e-4f735466cecf":"chrome-beta"}]}"#,
+            r#"{"value":null}"#,
+        ]);
+        let script = assemble_script(
+            "return desktop.getTree({ app: 'Chrome' });",
+            &endpoint,
+            output_dir.path().to_str().expect("utf8 path"),
+        );
+
+        let output = run_node_script(
+            &script,
+            "desktop_script_rejects_ambiguous_running_app_names_and_cleans_root_session",
+        );
+        log.record(format!(
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        ));
+        log.record(format!(
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        assert!(
+            !output.status.success(),
+            "ambiguous app name unexpectedly succeeded"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("is ambiguous (2 matches)"),
+            "unexpected error; log={} size={} bytes",
+            log.path.display(),
+            std::fs::metadata(&log.path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+
+        let requests = server.join().expect("join server").expect("server ok");
+        for request in &requests {
+            log.record(format!("request: {request:?}"));
+        }
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1].path, "/session/root-1/elements");
+        assert_eq!(requests[2].path, "/session/root-1/elements");
+        assert_eq!(
+            (requests[3].method.as_str(), requests[3].path.as_str()),
+            ("DELETE", "/session/root-1"),
+            "the temporary root session must be cleaned after resolution fails"
+        );
+    }
+
+    #[test]
+    fn desktop_script_rejects_missing_and_empty_running_app_names() {
+        let mut log = TestLog::new("desktop_script_rejects_missing_and_empty_running_app_names");
+        let output_dir = tempfile::tempdir().expect("create output dir");
+        let (endpoint, server) = spawn_script_webdriver_server(vec![
+            r#"{"value":{"sessionId":"root-1"}}"#,
+            r#"{"value":[]}"#,
+            r#"{"value":[]}"#,
+            r#"{"value":null}"#,
+        ]);
+        let missing_script = assemble_script(
+            "return desktop.getTree({ app: 'Missing' });",
+            &endpoint,
+            output_dir.path().to_str().expect("utf8 path"),
+        );
+
+        let missing = run_node_script(
+            &missing_script,
+            "desktop_script_rejects_missing_running_app_name",
+        );
+        log.record(format!(
+            "missing stdout: {}",
+            String::from_utf8_lossy(&missing.stdout)
+        ));
+        log.record(format!(
+            "missing stderr: {}",
+            String::from_utf8_lossy(&missing.stderr)
+        ));
+        assert!(
+            !missing.status.success(),
+            "missing app unexpectedly succeeded"
+        );
+        assert!(
+            String::from_utf8_lossy(&missing.stderr)
+                .contains("no running accessibility application matches \"Missing\""),
+            "unexpected missing-app error; log={} size={} bytes",
+            log.path.display(),
+            std::fs::metadata(&log.path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        let requests = server.join().expect("join server").expect("server ok");
+        for request in &requests {
+            log.record(format!("missing request: {request:?}"));
+        }
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3].method, "DELETE");
+
+        let empty_script = assemble_script(
+            "return desktop.getTree({ app: '   ' });",
+            "http://127.0.0.1:9",
+            output_dir.path().to_str().expect("utf8 path"),
+        );
+        let empty = run_node_script(
+            &empty_script,
+            "desktop_script_rejects_empty_running_app_name",
+        );
+        log.record(format!(
+            "empty stdout: {}",
+            String::from_utf8_lossy(&empty.stdout)
+        ));
+        log.record(format!(
+            "empty stderr: {}",
+            String::from_utf8_lossy(&empty.stderr)
+        ));
+        assert!(!empty.status.success(), "empty app unexpectedly succeeded");
+        assert!(
+            String::from_utf8_lossy(&empty.stderr)
+                .contains("target application name must not be empty"),
+            "unexpected empty-app error; log={} size={} bytes",
+            log.path.display(),
+            std::fs::metadata(&log.path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
     }
 
     #[test]

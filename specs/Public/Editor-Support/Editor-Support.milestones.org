@@ -173,7 +173,7 @@
 
 ** M0: Extract =webui/shared/= package — ViewModels, services, pure components
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on:
    :END:
 
@@ -224,14 +224,15 @@
       status: passed 2026-05-14
     - test_name: just webui-test
       description: Existing WebUI Vitest + Playwright suite passes against the refactored layout
-      status: browser project failed 2026-05-14 — 27 passed, 1 failed, 3 timed out, 10 skipped; M1/M5/M9/M11 render "Task not found" before the M0 shared components load, matching default-state test setup failures rather than the shared extraction. Targeted M10+M17 browser proof passed separately.
+      status: failed; browser project 2026-05-14 — 27 passed, 1 failed, 3 timed out, 10 skipped; M1/M5/M9/M11 render "Task not found" before the M0 shared components load, matching default-state test setup failures rather than the shared extraction. Targeted M10+M17 browser proof passed separately.
     - test_name: vitest_no_circular_imports
       description: madge --circular over webui/shared/src/ returns no cycles
       status: passed 2026-05-14 via =webui/shared/src/__tests__/no-circular-imports.test.ts=
+      file: webui/shared/src/__tests__/no-circular-imports.test.ts
 
 ** M1: Shared test crate =tests/ide-e2e/harness/= scaffold
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on:
    :END:
 
@@ -265,22 +266,27 @@
     - test_name: test_scenario_harness_lifecycle
       description: Spawn ScenarioHarness with an empty scenario YAML; verify daemon is reachable on the announced port and LlmMockServer responds to /health
       status: passed 2026-05-14
+      file: tests/ide-e2e/harness/tests/m1_verification.rs
     - test_name: test_editor_host_trait_compiles
       description: A no-op MockEditorHost implementation compiles and exposes the full trait surface
       status: passed 2026-05-14
+      file: tests/ide-e2e/harness/tests/m1_verification.rs
     - test_name: test_editor_e2e_evidence_bundle_contract
       description: A deliberately failing editor scenario writes one evidence directory containing daemon logs, editor logs, scenario YAML, request ids, screen/DOM snapshot, and workspace hashes while console output remains compact
       status: passed 2026-05-14
+      file: tests/ide-e2e/harness/tests/m1_verification.rs
     - test_name: test_scenario_harness_uses_real_daemon_not_mock_rest
       description: Harness exposes only a real daemon base URL to editor hosts; tests cannot satisfy REST/SSE assertions by injecting a fake per-test REST surface
       status: passed 2026-05-14
+      file: tests/ide-e2e/harness/tests/m1_verification.rs
     - test_name: test_scenario_test_attribute_macro_wraps_tokio_test
       description: =#[scenario_test]= expands to a Tokio test and provides a live real-daemon ScenarioHarness
       status: passed 2026-05-14
+      file: tests/ide-e2e/harness/tests/m1_verification.rs
 
 ** M2: Initial scenario YAML library — kick-off scenarios
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -321,16 +327,19 @@
     - test_name: test_scenario_yaml_lint_all
       description: Every scenario YAML in tests/ide-e2e/scenarios/ passes the existing scenario linter (specs/Public/Scenario-Format.md rules)
       status: passed 2026-05-14
+      file: tests/ide-e2e/harness/tests/m2_scenarios.rs
     - test_name: test_scenario_loads_in_llm_mock_server
       description: For each scenario YAML, LlmMockServer loads it and serves the first expected response with the correct role tag
       status: passed 2026-05-14
+      file: tests/ide-e2e/harness/tests/m2_scenarios.rs
     - test_name: test_scenario_declares_editor_e2e_assertions
       description: Each editor scenario declares the expected task/session ids, activity-card sequence, branch ids, and file hashes that page-object tests must compare against daemon truth
       status: passed 2026-05-14
+      file: tests/ide-e2e/harness/tests/m2_scenarios.rs
 
 ** M3: REST API extensions — change-manifest endpoints
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M1 M2
    :END:
 
@@ -374,7 +383,7 @@
 
 ** M4: VS Code extension scaffold + daemon discovery + status bar
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M0 M1 M2 M3
    :END:
 
@@ -418,7 +427,7 @@
 
 ** M5: VS Code sidebar webview + Active Tasks accordion + Activity Timeline (read-only)
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M0 M1 M2 M3 M4
    :END:
 
@@ -622,21 +631,25 @@
       result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test smoke test_emacs_rest_client_round_trip= — passed; Emacs called =agent-harbor-rest-list-tasks= against the discovered daemon and matched the direct daemon =GET /api/v1/tasks= response.
     - test_name: emacs_m9_smoke_suite
       file: tests/ide-e2e/emacs/tests/smoke.rs
+      description: The Emacs M9 smoke suite passes against the discovered daemon
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test smoke= — 2 passed, 0 skipped.
     - test_name: emacs_model_mapping_ert
       file: ide-plugins/emacs/tests/agent-harbor-models-test.el
+      description: The Emacs model-mapping ERT suite passes
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs -L ide-plugins/emacs/tests -l ide-plugins/emacs/tests/agent-harbor-models-test.el -f ert-run-tests-batch-and-exit= — 3 passed, 0 unexpected.
-    - test_name: emacs_byte_compile
-      file: ide-plugins/emacs/*.el
+    - test_name: emacs --quick --batch -L ide-plugins/emacs -f batch-byte-compile
+      description: The Emacs package byte-compiles with no diagnostics
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs -f batch-byte-compile ...= — passed with no diagnostics; generated =.elc= artifacts were removed.
     - test_name: task_list_api
       file: crates/ah-rest-server/tests/task_list_api.rs
+      description: GET /api/v1/tasks is tenant-scoped and reports unpaginated totals over real HTTP
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ah-rest-server --test task_list_api= — passed; real HTTP calls verified =GET /api/v1/tasks= is tenant-scoped and reports unpaginated =total= for paginated task lists.
-    - test_name: rust_lint
+    - test_name: just lint-rust
+      description: Workspace Rust lint (clippy) is clean
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp just lint-rust= — passed.
 
@@ -675,17 +688,20 @@
       result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_single_task= — passed; controlled completing-read wrapper selected the second daemon task and reopened the accordion.
     - test_name: m9_emacs_smoke_regression
       file: tests/ide-e2e/emacs/tests/smoke.rs
+      description: The M9 Emacs smoke suite still passes after the M10 side-window work
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test smoke= — passed; 2 tests run, 2 passed, 0 skipped.
     - test_name: emacs_ert
       file: ide-plugins/emacs/tests/*.el
+      description: The Emacs ERT suites pass
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs -L ide-plugins/emacs/tests -l ide-plugins/emacs/tests/agent-harbor-models-test.el -l ide-plugins/emacs/tests/agent-harbor-timeline-test.el -f ert-run-tests-batch-and-exit= — passed; 5 tests, 5 results as expected.
-    - test_name: emacs_byte_compile
-      file: ide-plugins/emacs/*.el
+    - test_name: emacs --quick --batch -L ide-plugins/emacs -f batch-byte-compile
+      description: The Emacs package byte-compiles with no diagnostics
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs --eval '(progn (require '\''bytecomp) (setq byte-compile-error-on-warn t) (dolist (file (directory-files "ide-plugins/emacs" t "[.]el$")) (byte-compile-file file)))'= — passed with no diagnostics; generated =.elc= artifacts were removed.
-    - test_name: rust_lint
+    - test_name: just lint-rust
+      description: Workspace Rust lint (clippy) is clean
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp just lint-rust= — passed.
 
@@ -763,16 +779,19 @@
       result: =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test scenario_branch_switch= — passed; prompt policy opened the modified-buffer dialog, stash-and-switch wrote through =POST /api/v1/sessions/<task-id>/stash=, and switching back restored the exact dirty SHA-256 from daemon stash.
     - test_name: emacs_workspace_ert
       file: ide-plugins/emacs/tests/agent-harbor-workspace-test.el
+      description: The Emacs workspace ERT suite passes
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs -L ide-plugins/emacs/tests -l ide-plugins/emacs/tests/agent-harbor-models-test.el -l ide-plugins/emacs/tests/agent-harbor-timeline-test.el -l ide-plugins/emacs/tests/agent-harbor-task-entry-reply-test.el -l ide-plugins/emacs/tests/agent-harbor-workspace-test.el -f ert-run-tests-batch-and-exit= — passed; 12 tests, 12 results as expected, including deleted clean-buffer and tree-replaced descendant regressions.
-    - test_name: emacs_byte_compile
-      file: ide-plugins/emacs/*.el
+    - test_name: emacs --quick --batch -L ide-plugins/emacs -f batch-byte-compile
+      description: The Emacs package byte-compiles with no diagnostics
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp emacs --quick --batch -L ide-plugins/emacs --eval '(progn (require '\''bytecomp) (setq byte-compile-error-on-warn t) (dolist (file (directory-files "ide-plugins/emacs" t "[.]el$")) (byte-compile-file file)))'= — passed with warnings as errors; generated =.elc= artifacts removed.
     - test_name: emacs_m10_m11_regressions
+      description: The M10/M11 Emacs scenario suites still pass after the current milestone's changes
       status: passed 2026-05-15
       result: =scenario_single_task=, =smoke=, =scenario_feedback_immediate=, and =scenario_feedback_delayed= passed with =TMPDIR=$PWD/.tmp/codex-tmp just test-rust-package ide-e2e-emacs --test <name>=.
-    - test_name: rust_lint
+    - test_name: just lint-rust
+      description: Workspace Rust lint (clippy) is clean
       status: passed 2026-05-15
       result: =TMPDIR=$PWD/.tmp/codex-tmp just lint-rust= — passed; cargo reported only the existing future-incompatibility warning for =sqlx-postgres v0.8.0=.
 
@@ -991,7 +1010,7 @@
 
 ** M19: Emacs Magit / vc integration
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :depends_on: M10 M12
    :END:
 
@@ -1127,7 +1146,7 @@
 
 ** M23: Emacs + Vim cross-task preview (read-only buffer / float)
    :PROPERTIES:
-   :status: needs-update
+   :status: partially_completed
    :depends_on: M3 M10 M14
    :END:
 
@@ -1183,7 +1202,7 @@
 
 ** M24: URI handlers — =agent-harbor://task/...= and =agent-harbor://fs/...=
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M5 M10 M14
    :END:
 
@@ -1262,7 +1281,7 @@
 
 ** M26: VS Code =chatSessionsProvider= integration (Agent HQ)
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M5
    :external_prereqs: vscode.proposed.chatSessionsProvider — must be on Insiders, or stable post-graduation
    :END:
@@ -1308,7 +1327,7 @@
 
 ** M27: Voice input — all three editors
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M7 M11 M15
    :END:
 
@@ -1366,7 +1385,7 @@
 
 ** M28: AgentHarborFS CAS blob store + identifier scheme
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on:
    :END:
 
@@ -1413,7 +1432,7 @@
 
 ** M29: REST: =/agentharborfs/blobs= + =/agentharborfs/branches/<bid>/manifest=
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M28
    :END:
 
@@ -1452,7 +1471,7 @@
 
 ** M30: Daemon import flow + lazy blob fetch + verification
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M29
    :END:
 
@@ -1493,7 +1512,7 @@
 
 ** M31: Editor =agent-harbor://fs/...= URL handling (local-only)
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M24 M30
    :END:
 
@@ -1531,7 +1550,7 @@
 
 ** M32: AHR slim mode — =vcs-delta= payload
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M28 M29
    :END:
 
@@ -1573,7 +1592,7 @@
 
 ** M33: AHR full mode — =full-snapshot= payload
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :depends_on: M32
    :END:
 
@@ -1749,6 +1768,7 @@
     - test_name: verify_retarget_behavior_linux_doc
       description: The characterization report at specs/Public/AgentHarborFS/Retarget-Behavior-Linux.md exists, lints clean, and is cited by VS-Code-Extension-PRD.md / Emacs-Extension-PRD.md / Vim-Extension-PRD.md
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-retarget-probe=; the doc exists, records the blocked preflight evidence, and is cited by the VS Code, Emacs, and Vim PRDs.
+      file: tests/ide-e2e/retarget-probe/tests/linux.rs
 
 ** M35: Retarget-capable sandbox prototype + characterization — Windows
    :PROPERTIES:
@@ -1843,6 +1863,7 @@
     - test_name: verify_retarget_behavior_windows_doc
       description: The characterization report at specs/Public/AgentHarborFS/Retarget-Behavior-Windows.md exists, lints clean, and is cited by the editor PRDs
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-retarget-probe=; the doc exists, records the blocked Linux-host preflight, states that no Windows device-map retarget was exercised, and is cited by the VS Code, Emacs, and Vim PRDs.
+      file: tests/ide-e2e/retarget-probe/tests/windows.rs
 
 ** M36: macOS — Model B not supported (decision record)
    :PROPERTIES:
@@ -1887,6 +1908,7 @@
     - test_name: verify_macos_model_b_decision_recorded
       description: Editor-Support.md, the three editor PRDs, and Cross-Machine-Branch-Sharing.md all consistently state that macOS does not support Model B
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-retarget-probe verify_macos_model_b_decision_recorded=; the test verifies the overview platform table says macOS has no live retarget, the VS Code/Emacs/Vim PRDs cite the shared M36 decision record, Cross-Machine-Branch-Sharing.md resolves the macOS FSKit current-branch/volume-teardown path, no relevant doc claims macOS daemon =sandbox-retarget= or chroot-sub-path mount swap performs live in-window retarget, and no =Retarget-Behavior-macOS.md= report exists.
+      file: tests/ide-e2e/retarget-probe/tests/macos_decision.rs
 
 ** M37: VS Code Model B — retarget-capable graceful refresh (Linux + Windows)
    :PROPERTIES:
@@ -2054,12 +2076,12 @@
       description: Two daemons + a stub rendezvous server; daemon A imports a branch from daemon B via host=<id>; rendezvous lookup succeeds; transfer completes
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_rendezvous_resolves_host= passed. The test starts two real daemon instances, a stub rendezvous directory, and a proxy stub; the receiving daemon imports =agent-harbor://fs/branch/<bid>?host=acme.ah.example.com=, sends the directory bearer token plus proxy source-host headers, prefetches a blob, and records verified import evidence.
-    - test_name: e2e_agentharborfs_import_lazy_fetch
+    - test_name: just test-rust-single e2e_agentharborfs_import_lazy_fetch
       file: crates/ah-rest-server/tests/complete_editor_support_m30_agentharborfs_import.rs
       description: Regression coverage for existing explicit loopback HTTP AgentHarborFS imports through =host=http://127.0.0.1:<port>=
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_agentharborfs_import_lazy_fetch= passed after preserving no-proxy loopback import fetches and hardening the counting proxy readiness/header forwarding.
-    - test_name: e2e_agentharborfs_import_prefetch
+    - test_name: just test-rust-single e2e_agentharborfs_import_prefetch
       file: crates/ah-rest-server/tests/complete_editor_support_m30_agentharborfs_import.rs
       description: Additional explicit-loopback HTTP AgentHarborFS import regression coverage beyond lazy fetch
       status: passed 2026-05-16
@@ -2079,16 +2101,18 @@
       description: Host IDs without =rendezvous.url= fail with actionable configuration guidance; rendezvous proxy responses select proxy endpoint, bearer token, source-host header, and proxy mode
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single import_url_rejects_host_id_without_rendezvous_config= and =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single rendezvous_directory_proxy_response_selects_proxy_endpoint_and_headers= passed.
-    - check_name: rust_lint
+    - test_name: just lint-rust
+      description: Workspace Rust lint (clippy) is clean
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed.
-    - check_name: prek_all_files
-      status: blocked 2026-05-16 dirty-worktree-spdx-hook
+    - test_name: prek run --all-files
+      description: The full pre-commit hook suite passes over every file in the repository
+      status: failing 2026-05-16 (blocked by the dirty-worktree spdx hook)
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file, merge-conflict, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo fmt, and webui type-check, then failed only at =spdx-addlicense= because the hook runs =git diff --exit-code -- "$@"= and M39 files were intentionally dirty before commit. Header inspection found =SPDX-License-Identifier= headers in new and changed hook-covered M39 files, including =crates/ah-config-types/src/rendezvous.rs=, =tests/ide-e2e/harness/tests/rendezvous.rs=, and the corrected =crates/config-core/build.rs= header ordering. Unrelated generated =request.json= files remain dirty and were not staged.
 
 ** M40: Capability tokens for public share URLs
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M39
    :END:
 
@@ -2150,29 +2174,32 @@
       description: CLI rejects non-positive share durations before issuing a REST request
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single test_cli_branch_share_rejects_invalid_duration= passed.
-    - test_name: e2e_rendezvous_resolves_host
+    - test_name: just test-rust-single e2e_rendezvous_resolves_host
       file: tests/ide-e2e/harness/tests/rendezvous.rs
       description: Regression coverage for M39 host-token import URL handling after sharing URLs gained =token=<t>= support
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_rendezvous_resolves_host= passed.
-    - test_name: e2e_agentharborfs_import_lazy_fetch
+    - test_name: just test-rust-single e2e_agentharborfs_import_lazy_fetch
       file: crates/ah-rest-server/tests/complete_editor_support_m30_agentharborfs_import.rs
       description: Regression coverage for existing explicit-loopback AgentHarborFS import lazy fetch behavior
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_agentharborfs_import_lazy_fetch= passed.
-    - check_name: rust_lint
+    - test_name: just lint-rust
+      description: Workspace Rust lint (clippy) is clean
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed with the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning.
-    - check_name: diff_check
+    - test_name: git diff --check
+      description: The patch introduces no whitespace errors or conflict markers
       status: passed 2026-05-16
       evidence: =git diff --check= passed.
-    - check_name: prek_all_files
+    - test_name: prek run --all-files
+      description: The full pre-commit hook suite passes over every file in the repository
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed after staging only M40 files. Before staging, the same command passed every hook except =spdx-addlicense=, which failed only because the M40 source files were intentionally unstaged; the new M40 Rust test files contain SPDX headers. Unrelated generated =request.json= files remained dirty and were not staged.
 
 ** M41: Vim 9 fallback shim
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M14 M16
    :END:
 
@@ -2202,29 +2229,32 @@
       description: Vim 9 reroot applies the daemon manifest, modified-buffer dialog falls back to a plain split, and branch byte/hash evidence matches the daemon-selected branch after switch
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_vim9_branch_switch= passed. The test creates daemon branch manifests, switches through =agent_harbor#focus= under Vim 9, verifies reroot state against the daemon manifest, verifies the modified-buffer plain split prompt buffer and selected action, and compares visible branch-B bytes plus SHA-256 evidence.
-    - test_name: scenario_neovim_renders_single_task
+    - test_name: just test-rust-single scenario_neovim_renders_single_task
       file: tests/ide-e2e/vim/tests/scenario_single_task.rs
       description: Existing Neovim single-task regression still passes with the Vimscript fallback plugin loader guarded out of Neovim.
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_renders_single_task= passed.
-    - test_name: scenario_neovim_branch_switch_modified_prompt
+    - test_name: just test-rust-single scenario_neovim_branch_switch_modified_prompt
       file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
       description: Existing Neovim reroot/workspace modified-buffer regression still passes with the Vim 9 fallback files present on runtimepath.
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_branch_switch_modified_prompt= passed.
-    - check_name: lint_rust
+    - test_name: just lint-rust
+      description: Workspace Rust lint (clippy) is clean
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed with the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning.
-    - check_name: diff_check
+    - test_name: git diff --check
+      description: The patch introduces no whitespace errors or conflict markers
       status: passed 2026-05-16
       evidence: =git diff --check= passed.
-    - check_name: prek_all_files
+    - test_name: prek run --all-files
+      description: The full pre-commit hook suite passes over every file in the repository
       status: failed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, spelling, eslint, markdown, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while reporting the already-reviewed dependency additions in =tests/ide-e2e/vim/Cargo.toml=; that file already contains SPDX headers. Unrelated generated =request.json= files remained dirty and were not staged.
 
 ** M42: VS Code Marketplace + Open VSX publishing pipeline
    :PROPERTIES:
-   :status: degraded-blocked
+   :status: blocked
    :depends_on: M5 M8 M21 M25
    :END:
 
@@ -2279,7 +2309,7 @@
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just ide-publish-vscode --dry-run= validated the manifest, verified =vsce= and =ovsx= publish command availability, built the extension/webview, packaged =ide-plugins/vscode/dist/agent-harbor-vscode.vsix=, and printed the non-secret live publish commands without sending publish requests.
     - test_name: e2e_ah_editor_install_vscode
-      file: tests/ide-e2e/harness/tests/cli_install.rs
+      file: tests/ide-e2e/harness/tests/cli_provisioning.rs
       description: ah editor install vscode downloads the published .vsix, installs it via code --install-extension, launches VS Code, discovers a real daemon, and passes the activation smoke scenario
       status: passed 2026-05-16 with hermetic marketplace/VS Code double
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ah_editor_install_vscode= passed after verifying =ah editor install vscode --vsix-url file://... --code-binary <fixture> --download-dir ... --extension-version 0.1.0 --force= copies the real packaged VSIX, verifies the downloaded artifact is a ZIP-format VSIX, invokes =code --install-extension <downloaded.vsix> --force=, and launches =code --reuse-window=. Real VS Code/daemon activation is covered by the WDIO smoke contract, which now passes locally under Nix with the explicit Chromedriver and repo-local =steam-run= wrapper setup.
@@ -2293,35 +2323,30 @@
       description: VS Code extension build/typecheck/unit coverage for daemon discovery
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension run test:unit= passed after building the shared client/server bundles and running 5 daemon-discovery unit tests.
-    - test_name: e2e_vscode_activation_smoke
+    - test_name: yarn workspace agent-harbor-vscode-extension test:wdio:activation
       file: ide-plugins/vscode/test/wdio/specs/smoke/activation.e2e.ts
       description: Real VS Code activation smoke against a real Agent Harbor daemon
       status: passed 2026-05-17
       evidence: =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh yarn workspace agent-harbor-vscode-extension test:wdio:activation= passed against real VS Code after the WDIO config moved Nix runtime/cache/wrapper paths under =$PWD/.tmp/wd=, wrapped downloaded VS Code with =steam-run=, and selected an executable Chromedriver explicitly.
-    - test_name: lint-rust
+    - test_name: just lint-rust
       file: Justfile
       description: Workspace Rust lint
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed.
-    - test_name: git_diff_check
-      file: repository
+    - test_name: git diff --check
       description: Whitespace/error check for patch handoff
       status: passed 2026-05-16
       evidence: =git diff --check= passed.
-    - test_name: prek_all_files
+    - test_name: prek run --all-files
       file: .pre-commit-config.yaml
       description: Full pre-commit hook suite
-      status: degraded 2026-05-16
+      status: failing (degraded) 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing diffs for already-headered Rust files; no missing SPDX header was identified and =git diff --check= remained clean. Unrelated generated =request.json= files remained dirty and were not touched.
-    - test_name: prek_all_files
-      file: .pre-commit-config.yaml
-      description: Full pre-commit hook suite
-      status: degraded 2026-05-16
-      evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing diffs for already-headered Rust files; no missing SPDX header was identified and =git diff --check= remained clean.
+      notes: A second =prek run --all-files= in the same milestone recorded: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing diffs for already-headered Rust files; no missing SPDX header was identified and =git diff --check= remained clean.
 
 ** M43: Emacs MELPA submission
    :PROPERTIES:
-   :status: degraded-blocked
+   :status: blocked
    :depends_on: M10 M11 M12 M19
    :END:
 
@@ -2365,44 +2390,42 @@
 
 *** Verification
     - test_name: e2e_ah_editor_install_emacs_melpa
-      file: tests/ide-e2e/harness/tests/cli_install.rs
+      file: tests/ide-e2e/harness/tests/cli_provisioning.rs
       description: With a MELPA mirror fixture, ah editor install emacs adds the package, emacs --batch requires it, then a real Emacs daemon-smoke scenario discovers the real daemon
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ah_editor_install_emacs_melpa= passed. The test builds a local package.el/MELPA-style archive from the real =ide-plugins/emacs/*.el= files, runs =ah editor install emacs --method melpa --melpa-url file://...= under a temporary =HOME=, verifies the generated init block, verifies =emacs --batch= can =(require 'agent-harbor)= from the installed package, then starts a real =ScenarioHarness= daemon and verifies the installed package discovers it through the PID-file path and reads capabilities.
-    - test_name: editor_install
+    - test_name: just test-rust-single editor_install
       file: crates/ah-cli/tests/editor_install.rs
       description: CLI parser, install-plan, and local write/copy coverage for Emacs MELPA/direct-clone/Doom/Spacemacs installer modes
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single editor_install= passed 11 tests, including Emacs MELPA plan construction, MELPA Stable default archive selection, Nix-store config symlink refusal, direct-clone plan construction, Doom CLI parsing, direct-clone file/init writes, Doom module copy, Spacemacs layer copy, and the hermetic MELPA E2E.
-    - test_name: emacs_byte_compile
-      file: ide-plugins/emacs/*.el
+    - test_name: emacs --quick --batch -L ide-plugins/emacs -f batch-byte-compile
       description: Existing Emacs package byte-compile check after package metadata changes
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t emacs --quick --batch -L ide-plugins/emacs --eval '(progn (require '\''bytecomp) (setq byte-compile-error-on-warn t) (dolist (file (directory-files "ide-plugins/emacs" t "[.]el$")) (byte-compile-file file)) (load "agent-harbor") (require '\''agent-harbor) (princ "agent-harbor byte-compile/load ok\n"))'= passed; generated =.elc= files were removed.
-    - test_name: scenario_emacs_daemon_smoke
+    - test_name: just test-rust-single scenario_emacs_daemon_smoke
       file: tests/ide-e2e/emacs/tests/smoke.rs
       description: Existing Emacs daemon discovery smoke against the real harness daemon
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_emacs_daemon_smoke= passed; Emacs loaded the package from the repo plugin path, discovered the harness daemon through the PID file, read health/capabilities, and rendered the connected header.
-    - test_name: lint-rust
+    - test_name: just lint-rust
       file: Justfile
       description: Workspace Rust lint
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed with the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning.
-    - test_name: git_diff_check
-      file: repository
+    - test_name: git diff --check
       description: Whitespace/error check for patch handoff
       status: passed 2026-05-16
       evidence: =git diff --check= passed.
-    - test_name: prek_all_files
+    - test_name: prek run --all-files
       file: .pre-commit-config.yaml
       description: Full pre-commit hook suite
-      status: degraded 2026-05-16
+      status: failing (degraded) 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing diffs for dirty files that already contain SPDX headers; no missing SPDX header was identified and =git diff --check= remained clean. After staging only M43 files, =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run= passed.
 
 ** M44: Vim plugin manager docs + =ah editor install vim=
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M14 M15 M16 M20 M41
    :END:
 
@@ -2428,26 +2451,26 @@
 
 *** Verification
     - test_name: e2e_ah_editor_install_vim
-      file: tests/ide-e2e/harness/tests/cli_install.rs
+      file: tests/ide-e2e/harness/tests/cli_provisioning.rs
       description: With a fixture lazy.nvim setup, ah editor install vim adds the snippet, nvim --headless requires it, then a real Neovim daemon-smoke scenario discovers the real daemon
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ah_editor_install_vim= passed. The test creates a temporary lazy.nvim fixture config, runs =ah editor install vim --config <fixture> --plugin-dir <repo>/ide-plugins/nvim --force=, verifies the lazy managed block and plugin path insertion, then runs =nvim --headless= against the generated config and verifies =require("agent-harbor")= discovers the real =ScenarioHarness= daemon via the WebUI PID file.
-    - test_name: editor_install
+    - test_name: just test-rust-single editor_install
       file: crates/ah-cli/tests/editor_install.rs
       description: CLI parser, plan, manager detection, managed config write, native pack copy, and Nix-store symlink protection coverage
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single editor_install= passed 18 tests, including the Vim lazy.nvim detection/write test, packer.nvim and vim-plug auto-detection, =ah editor install vim= parser test, native-pack copy fallback, init.vim Lua-manager heredoc wrapping, and Nix-store config symlink refusal.
-    - test_name: scenario_neovim_daemon_smoke
+    - test_name: just test-rust-single scenario_neovim_daemon_smoke
       file: tests/ide-e2e/vim/tests/smoke.rs
       description: Existing Neovim daemon discovery smoke remains green after installer changes
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_daemon_smoke= passed.
-    - test_name: scenario_neovim_renders_single_task
+    - test_name: just test-rust-single scenario_neovim_renders_single_task
       file: tests/ide-e2e/vim/tests/scenario_single_task.rs
       description: Existing richer Neovim scenario remains green after installer changes
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_renders_single_task= passed.
-    - test_name: lint_rust
+    - test_name: just lint-rust
       file: Justfile
       description: Rust clippy lint target
       status: passed 2026-05-16
@@ -2457,15 +2480,15 @@
       description: Whitespace/error check for patch handoff
       status: passed 2026-05-16
       evidence: =git diff --check= passed.
-    - test_name: prek_all_files
+    - test_name: prek run --all-files
       file: .pre-commit-config.yaml
       description: Full pre-commit hook suite
-      status: degraded 2026-05-16
+      status: failing (degraded) 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= was run twice. The first run applied =cargo fmt=. After accepting that formatter output, the second run passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing dirty-worktree diffs for files that already contain SPDX headers; no missing SPDX header was identified and =git diff --check= remained clean.
 
 ** M45: "Share this task" UX — WebUI, editors, CLI
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :depends_on: M40
    :END:
 
@@ -2540,40 +2563,40 @@
       description: Neovim sidebar row action produces a scoped URL; opening it on a second daemon imports the snapshot and file hashes match
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single scenario_neovim_share_task= passed.
-    - test_name: vscode_share_task_typecheck
+    - test_name: yarn workspace agent-harbor-vscode-extension typecheck
       file: ide-plugins/vscode/src/webview/index.tsx
       description: VS Code share row action compiles against the webview host clipboard and REST bridge contract
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension typecheck= passed.
-    - test_name: webui_share_typecheck
+    - test_name: yarn workspace ah-webui-ssr-sidecar type-check
       file: webui/app/src/components/task-feed/session/SessionCard.tsx
       description: WebUI share dialog and SSR session data transform compile against the app contract
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace ah-webui-ssr-sidecar type-check= passed.
-    - test_name: e2e_capability_token_grants_access
+    - test_name: just test-rust-single e2e_capability_token_grants_access
       file: tests/ide-e2e/harness/tests/capability_tokens.rs
       description: M40 capability tokens still grant only scoped manifest/blob access after the share UX changes
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_capability_token_grants_access= passed.
-    - test_name: e2e_capability_token_revocation
+    - test_name: just test-rust-single e2e_capability_token_revocation
       file: tests/ide-e2e/harness/tests/capability_tokens.rs
       description: M40 capability token revocation still blocks manifest/blob access after the share UX changes
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_capability_token_revocation= passed.
-    - test_name: lint_rust
+    - test_name: just lint-rust
       file: justfile
       description: Rust workspace lint after CLI and IDE E2E share coverage changes
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust= passed.
-    - test_name: prek_all_files
+    - test_name: prek run --all-files
       file: .pre-commit-config.yaml
       description: Full pre-commit hook suite
-      status: degraded 2026-05-16
+      status: failing (degraded) 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files= passed cargo-sort, Windows lock verification, large-file checks, merge-conflict checks, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. It failed only in =spdx-addlicense= while printing dirty-worktree diffs for changed files that already contain SPDX headers; no missing SPDX header was identified and =git diff --check= remained clean.
 
 ** M46: Comprehensive scenario coverage saturation
    :PROPERTIES:
-   :status: degraded
+   :status: partially_completed
    :depends_on: M5 M10 M14 M25 M26 M37 M38
    :END:
 
@@ -2649,34 +2672,32 @@
       file: ide-plugins/vscode/src/webview/scenario-saturation-contract.test.ts
       description: VS Code webview/state contract fixture covering the same 11-scenario matrix, including static checks that the scenario YAML files contain expected task ids, titles, and evidence snippets, plus direct exercise of the VS Code webview grouping, selected-stream timeline, modified-file, status, and channel-route helpers.
       status: passed 2026-05-16 degraded with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension test:unit src/webview/scenario-saturation-contract.test.ts=.
-    - test_name: vscode_typecheck
-      file: ide-plugins/vscode
+    - test_name: yarn workspace agent-harbor-vscode-extension typecheck
       description: Typechecks VS Code extension and WDIO test project after the webview contract addition.
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension typecheck=.
     - test_name: Agent Harbor sidebar single-task scenario
       file: ide-plugins/vscode/test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts
       description: Strongest available VS Code runtime scenario from existing package scripts; no all-11 WDIO saturation adapter exists in this repo patch.
       status: passed 2026-05-17 with =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh yarn workspace agent-harbor-vscode-extension test:wdio:single-task-impl-then-review=. The runtime proof drives real VS Code, a real daemon/scenario harness, SSE updates, sidebar webview DOM state, modified files, and the selected session history. The assertion now compares the sidebar's selected stream to =GET /api/v1/sessions/<selectedSessionId>/history= instead of over-counting sibling sub-agent histories.
-    - test_name: test_scenario_yaml_lint_all
+    - test_name: just test-rust-single test_scenario_yaml_lint_all
       file: tests/ide-e2e/harness/tests/m2_scenarios.rs
       description: Scenario YAML/schema lint for the full scenario library.
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single test_scenario_yaml_lint_all=.
-    - test_name: lint_rust
+    - test_name: just lint-rust
       file: Cargo workspace
       description: Workspace Rust lint pass after M46 saturation harness changes.
       status: passed 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust=.
-    - test_name: git_diff_check
-      file: workspace
+    - test_name: git diff --check
       description: Whitespace/conflict marker sanity for the current patch.
       status: passed 2026-05-16 with =git diff --check=.
-    - test_name: prek_all_files
+    - test_name: prek run --all-files
       file: workspace
       description: Full pre-commit hook sweep with repo-local temp/cache environment.
       status: failed 2026-05-16 only in =spdx-addlicense= with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run --all-files=. Hooks before and after it passed, including cargo-sort, Windows lock verification, large-file check, merge-conflict check, clippy, cspell, eslint, Markdown spec lint, markdownlint, nixfmt, prettier, cargo fmt, shfmt, milestone lint, taplo, and webui type-check. The failure printed dirty-worktree diffs for already changed files such as =tests/ide-e2e/scenarios/two-milestone-with-fleet.yaml=, =ide-plugins/vscode/src/webview/index.tsx=, =tests/ide-e2e/harness/tests/m2_scenarios.rs=, and =tests/ide-e2e/harness/tests/page_object_support/mod.rs=; those files already have SPDX headers, and =git diff --check= remains clean. The staged hook set passed with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home prek run= after formatting the VS Code contract test.
 
 ** M47: Performance benchmarks + budgets
    :PROPERTIES:
-   :status: degraded
+   :status: partially_completed
    :depends_on: M5 M10 M14
    :END:
 
@@ -2743,7 +2764,7 @@
     - test_name: bench_vscode_cold_start records load-to-first-sidebar-paint distribution as warning-only
       file: ide-plugins/vscode/test/wdio/bench/cold-start.bench.ts
       description: VS Code cold-start benchmark records median and p95 over 30 CI runs; hard threshold is warning-only until baseline stabilizes
-      status: degraded 2026-05-16; =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension run typecheck= passed with the new WDIO bench included. Runtime attempt with =AH_IDE_BENCH_RUNS=1= failed at generic Linux Chromedriver startup on Nix. Runtime retry with =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh AH_IDE_BENCH_RUNS=1 just ide-bench-vscode-cold-start= passed and recorded one sidebar-open to first-webview-paint sample, median/p95 277.913657 ms, warning budget unconfigured. This does not satisfy the requested package-load cold-start baseline. Artifact: =ide-plugins/vscode/test-results/wdio/ah-vscode-activation-rkBNFv/bench_vscode_cold_start-1611645-1778930837743.json=.
+      status: pending (degraded) 2026-05-16; =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension run typecheck= passed with the new WDIO bench included. Runtime attempt with =AH_IDE_BENCH_RUNS=1= failed at generic Linux Chromedriver startup on Nix. Runtime retry with =CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh AH_IDE_BENCH_RUNS=1 just ide-bench-vscode-cold-start= passed and recorded one sidebar-open to first-webview-paint sample, median/p95 277.913657 ms, warning budget unconfigured. This does not satisfy the requested package-load cold-start baseline. Artifact: =ide-plugins/vscode/test-results/wdio/ah-vscode-activation-rkBNFv/bench_vscode_cold_start-1611645-1778930837743.json=.
     - test_name: bench_emacs_cold_start
       file: tests/ide-e2e/harness/bench/emacs_cold_start.rs
       description: Emacs cold-start benchmark records median and p95 over 30 CI runs; hard threshold is warning-only until baseline stabilizes
@@ -2755,11 +2776,11 @@
     - test_name: bench_stress_50_tasks
       file: tests/ide-e2e/harness/bench/stress.rs
       description: 50 tasks x 100 events/s for 5 min records frame-time distribution and dropped events; VS Code remains degraded until WDIO stress coverage is added
-      status: degraded 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single bench_stress_50_tasks=; local smoke mode used 5 tasks, 10 events/s, 5 s. Emacs and Neovim each processed 50 events with 0 dropped events and frame-time distributions; VS Code was recorded as =degraded-not-run-by-rust-harness=. Full 50 tasks / 100 events/s / 5 min event volume is enabled by =AH_IDE_BENCH_FULL=1=, but the Rust harness replay is unpaced synthetic render evidence, not a wall-clock 5-minute run. Artifact: =target/ide-e2e-bench/bench_stress_50_tasks-1609909-1778930744047.json=.
+      status: pending (degraded) 2026-05-16 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single bench_stress_50_tasks=; local smoke mode used 5 tasks, 10 events/s, 5 s. Emacs and Neovim each processed 50 events with 0 dropped events and frame-time distributions; VS Code was recorded as =degraded-not-run-by-rust-harness=. Full 50 tasks / 100 events/s / 5 min event volume is enabled by =AH_IDE_BENCH_FULL=1=, but the Rust harness replay is unpaced synthetic render evidence, not a wall-clock 5-minute run. Artifact: =target/ide-e2e-bench/bench_stress_50_tasks-1609909-1778930744047.json=.
 
 ** M48: Documentation site updates + tutorial videos
    :PROPERTIES:
-   :status: degraded
+   :status: partially_completed
    :depends_on: M42 M43 M44 M45
    :END:
 
@@ -2827,15 +2848,13 @@
     - test_name: tutorial_video_storyboards
       file: apps/docs.agent-harbor.com/app/editor-support/videos/page.mdx
       description: Three editor-specific tutorial storyboards are available without storing binary media in Git
-      status: degraded 2026-05-17
+      status: pending (degraded) 2026-05-17
       evidence: The docs site includes VS Code, Emacs, and Vim/Neovim quickstart storyboards. Finished MP4 assets are intentionally not committed and must be hosted externally before this deliverable can be marked complete.
-    - test_name: vscode_typecheck
-      file: ide-plugins/vscode
+    - test_name: yarn workspace agent-harbor-vscode-extension typecheck
       description: VS Code docs command/settings/sidebar link changes typecheck with the extension and WDIO test project
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home yarn workspace agent-harbor-vscode-extension typecheck= passed.
-    - test_name: emacs_byte_compile_docs_links
-      file: ide-plugins/emacs/agent-harbor.el, ide-plugins/emacs/agent-harbor-sidebar.el
+    - test_name: emacs --quick --batch -L ide-plugins/emacs -f batch-byte-compile ide-plugins/emacs/agent-harbor.el ide-plugins/emacs/agent-harbor-sidebar.el
       description: Emacs documentation command/customize/sidebar link changes byte-compile
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home emacs --quick --batch -L ide-plugins/emacs ... -f batch-byte-compile ide-plugins/emacs/agent-harbor.el ide-plugins/emacs/agent-harbor-sidebar.el= passed; generated =.elc= files were removed.
@@ -2844,12 +2863,11 @@
       description: Neovim plugin and Vim fallback load and expose callable docs commands
       status: passed 2026-05-16
       evidence: =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home nvim --headless -u NONE -c 'set rtp+=ide-plugins/nvim' ... vim.cmd("AgentHarborDocs") ...= passed with =vim.ui.open= stubbed to assert the docs URL. =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home vim -Nu NONE -n -es -c 'set rtp+=ide-plugins/nvim' -c 'runtime plugin/agent_harbor.vim' -c 'let g:agent_harbor_docs_url = agent_harbor#open_docs()' ...= passed after correcting the Vimscript fallback from Neovim-style =system(List)= to Vim-compatible string commands.
-    - test_name: git_diff_check
-      file: workspace
+    - test_name: git diff --check
       description: Whitespace/conflict sanity
       status: passed 2026-05-16
       evidence: =git diff --check= passed after the M48 changes.
-    - test_name: prek_all_files
+    - test_name: prek run --all-files
       file: .pre-commit-config.yaml
       description: Full pre-commit hook sweep with repo-local temp/cache environment
       status: passed 2026-05-16
@@ -2866,6 +2884,11 @@
    =GET /api/v1/branches/:id/files/*path= and the VS Code provider is
    read-only. M49 introduces file write, directory creation, delete, and
    rename/move operations with expected-head conflict guards.
+
+*** Deliverables
+    - [X] Ordinary filesystem writes (write, mkdir, delete, rename/move) through REST against a mutable AgentHarborFS branch head, from VS Code, Emacs, and Vim/Neovim
+    - [X] Snapshots, branch-base views, and read-only share tokens stay immutable
+    - [X] Stale editor writes fail with an explicit conflict instead of silently overwriting agent or human changes
 
 *** Goal
 
@@ -2938,6 +2961,11 @@
    Upgrade the VS Code =agentharborfs:= provider from read-only preview to a
    read/write filesystem provider for mutable branch heads, while keeping
    immutable preview URIs read-only.
+
+*** Deliverables
+    - [X] =vscode.workspace.fs= operations and normal editor save flows work against =agentharborfs://branches/<id>/...=
+    - [X] =agentHarbor.workspaceMode = "protocol-branch-workspace"= opens/focuses =agentharborfs://branches/<id>/= as a VS Code virtual workspace
+    - [X] The deprecated =single-window-live-retarget= setting no longer calls =sandbox-retarget=; during migration it aliases to the protocol workspace with a warning
 
 *** Goal
 
@@ -3024,6 +3052,11 @@
    packages. Emacs uses file-name handlers / optional TRAMP-style names;
    Neovim/Vim use protocol autocmds similar to netrw.
 
+*** Deliverables
+    - [X] Emacs can =find-file=, edit, save, rename, delete, and list =agent-harbor://branch/<id>/...= paths through normal file APIs
+    - [X] Neovim/Vim can =:edit= and =:write= =agent-harbor://branch/<id>/...= buffers, and can browse/create/delete/rename via the Agent Harbor explorer
+    - [X] Snapshot/base/read-only share paths are immutable in both editor families
+
 *** Goal
 
     - Emacs can =find-file=, edit, save, rename, delete, and list
@@ -3095,6 +3128,11 @@
    Remove or hard-deprecate the old OS-level retarget feature after the
    read/write BranchFS provider path is green in all editor families.
 
+*** Deliverables
+    - [X] No supported editor workflow calls =sandbox-retarget=
+    - [X] Public docs, settings, tests, and extension code present BranchFS protocol workspaces/handlers as the single-window remote/virtual branch model
+    - [X] Historical retarget research remains findable but cannot be mistaken for a product commitment
+
 *** Goal
 
     - No supported editor workflow calls =sandbox-retarget=.
@@ -3132,7 +3170,7 @@
     - test_name: e2e_vscode_emacs_neovim_branchfs_switch_matrix
       file: tests/ide-e2e/scenarios/branchfs-switch-matrix.yaml
       description: The three real editors switch among local branch path, remote BranchFS branch, and immutable snapshot; writes succeed only on mutable branch heads and all SCM/timeline state follows the selected branch
-      status: partially covered 2026-05-18 by existing focused editor suites: VS Code =protocol-branch-workspace.e2e.ts= passed and asserted the deprecated =single-window-live-retarget= setting aliases to =agentharborfs://branches/<id>/= with zero retarget evidence; =ide-e2e-emacs --test scenario_branchfs_write= passed 3/3 for mutable BranchFS writes/tree operations plus read-only remote/import behavior; =ide-e2e-vim --test scenario_branchfs_write= passed 2/2; =ide-e2e-vim --test scenario_branchfs_vim_fallback= passed 1/1. A single consolidated YAML matrix file was not created in this change.
+      status: pending; partially covered 2026-05-18 by existing focused editor suites: VS Code =protocol-branch-workspace.e2e.ts= passed and asserted the deprecated =single-window-live-retarget= setting aliases to =agentharborfs://branches/<id>/= with zero retarget evidence; =ide-e2e-emacs --test scenario_branchfs_write= passed 3/3 for mutable BranchFS writes/tree operations plus read-only remote/import behavior; =ide-e2e-vim --test scenario_branchfs_write= passed 2/2; =ide-e2e-vim --test scenario_branchfs_vim_fallback= passed 1/1. A single consolidated YAML matrix file was not created in this change.
     - test_name: rest_sandbox_retarget_deprecated
       file: crates/ah-rest-server/tests/editor_retarget_deprecation.rs
       description: sandbox-retarget returns the chosen deprecation response by default and cannot be accidentally used as a success path; legacy gate behavior, if retained, is explicit
@@ -3140,7 +3178,7 @@
     - test_name: full_regression_suite
       file: workspace
       description: =just test-rust=, =just lint-rust=, editor WDIO/PTY suites touched by M50-M52, and =prek run= pass with no ignored/weakened BranchFS tests
-      status: partially passed 2026-05-18. Passed: =cargo fmt -p ah-rest-api-contract -p ah-rest-server -p ide-e2e-harness -p ide-e2e-emacs -p ide-e2e-vim -p ah-rest-client -p ah-cli=, =yarn --cwd ide-plugins/vscode run typecheck=, =AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/protocol-branch-workspace.e2e.ts=, =TMPDIR=$PWD/.tmp/t just test-rust-package ah-rest-server --test editor_retarget_deprecation=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-harness --test no_retarget_calls=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-harness --test rest_api e2e_rest_sandbox_diff_two_branches=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-emacs --test sandboxed_retarget=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-vim --test sandboxed_retarget=, =TMPDIR=$PWD/.tmp/t just lint-rust=, =git diff --check=, and =git diff --cached --check=. =git config= setup printed a recurring non-fatal lock warning for =/home/zahary/blocksense/agent-harbor/main/.git/config= during =just= invocations. =prek run --files $(git diff --cached --name-only)= ran after staging; eslint, cspell, markdownlint, cargo fmt, SPDX, milestone lint, and related non-Rust hooks passed, but the =clippy= hook failed on the existing GTK pkg-config environment gap: missing =gdk-pixbuf-2.0.pc=, =cairo.pc=, =gdk-3.0.pc=, and =pango.pc=.
+      status: failing; partially passed 2026-05-18. Passed: =cargo fmt -p ah-rest-api-contract -p ah-rest-server -p ide-e2e-harness -p ide-e2e-emacs -p ide-e2e-vim -p ah-rest-client -p ah-cli=, =yarn --cwd ide-plugins/vscode run typecheck=, =AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=$PWD/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/workspace/protocol-branch-workspace.e2e.ts=, =TMPDIR=$PWD/.tmp/t just test-rust-package ah-rest-server --test editor_retarget_deprecation=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-harness --test no_retarget_calls=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-harness --test rest_api e2e_rest_sandbox_diff_two_branches=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-emacs --test sandboxed_retarget=, =TMPDIR=$PWD/.tmp/t just test-rust-package ide-e2e-vim --test sandboxed_retarget=, =TMPDIR=$PWD/.tmp/t just lint-rust=, =git diff --check=, and =git diff --cached --check=. =git config= setup printed a recurring non-fatal lock warning for =/home/zahary/blocksense/agent-harbor/main/.git/config= during =just= invocations. =prek run --files $(git diff --cached --name-only)= ran after staging; eslint, cspell, markdownlint, cargo fmt, SPDX, milestone lint, and related non-Rust hooks passed, but the =clippy= hook failed on the existing GTK pkg-config environment gap: missing =gdk-pixbuf-2.0.pc=, =cairo.pc=, =gdk-3.0.pc=, and =pango.pc=.
 
 ** M53: AHR-backed local materialization/native Git proof
    :PROPERTIES:
@@ -3155,6 +3193,13 @@
    Git/editor/tooling behavior. The BranchFS protocol providers remain the
    fallback for virtual workspaces, lazy remote previews, and cases where local
    materialization is not requested or not practical.
+
+*** Deliverables
+    - [X] The source daemon exposes =GET /api/v1/agentharborfs/branches/<id>/ahr= and =GET /api/v1/agentharborfs/snapshots/<id>/ahr=
+    - [X] =includeSnapshot=full= returns =application/vnd.ah.ahr= with a =SNAPSHOT_MANIFEST=, carried =SNAPSHOT_BLOB= records, and =SNAPSHOT_INDEX=
+    - [X] =includeSnapshot=slim= is explicit and rejects with a clear not-implemented response rather than silently omitting blobs
+    - [X] Rust and TypeScript REST clients expose download helpers, so brokers need not shell out to =ah agent record export=
+    - [X] A full exported AHR imported into a second daemon yields a mount path with =.git= metadata that supports =git log= / =git status= while the source daemon is offline
 
 *** Goal
 
@@ -3249,11 +3294,11 @@
       file: crates/ah-rest-server/tests/complete_editor_support_m54_receiver_ahr_import.rs
       description: Receiver calls =POST /agentharborfs/imports= with =materializationMode: "full-ahr"= for a remote branch URL, source daemon is stopped immediately after import, returned mount path exposes dirty working tree plus =.git= metadata, native Git commands work, and import status shows complete local fetch/materialization with snapshot-index evidence and zero source blob requests.
       status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_agentharborfs_import_full_ahr_materialization=; one nextest test passed. The test started source and receiver REST daemons, imported a remote branch URL through =POST /agentharborfs/imports= with =materializationMode: "full-ahr"=, stopped the source daemon before reading the returned mount path, verified dirty working tree contents and =.git= metadata, ran =git log= and =GIT_OPTIONAL_LOCKS=0 git status= from the mount, and asserted complete local fetch/materialization with snapshot-index evidence and zero source blob requests.
-    - test_name: e2e_ahr_export_import_materializes_native_git_repo
+    - test_name: just test-rust-single e2e_ahr_export_import_materializes_native_git_repo
       file: crates/ah-rest-server/tests/complete_editor_support_m53_ahr_materialization.rs
       description: M53 source-side export and offline AHR upload import regression.
       status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_ahr_export_import_materializes_native_git_repo= after preserving exact AHR response metadata through the HTTP compression layer with =Content-Encoding: identity=.
-    - test_name: e2e_agentharborfs_import_lazy_fetch
+    - test_name: just test-rust-single e2e_agentharborfs_import_lazy_fetch
       file: crates/ah-rest-server/tests/complete_editor_support_m30_agentharborfs_import.rs
       description: M30 default lazy import regression proves omitted =materializationMode= still lazy-fetches remote blobs.
       status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single e2e_agentharborfs_import_lazy_fetch=; one nextest test passed and verified default import still fetches the first blob lazily from the source and serves the second read from receiver-local CAS.
@@ -3265,12 +3310,10 @@
       file: js-libs/rest-client/tests/agentharborfs-import.test.ts
       description: TypeScript REST client sends =materializationMode: "full-ahr"= in =createAgentHarborFsImport= JSON.
       status: passed 2026-05-19 with =yarn --cwd js-libs/rest-client test:run tests/agentharborfs-import.test.ts tests/agentharborfs-ahr-export.test.ts=; two Vitest files and two tests passed.
-    - check_name: rest_client_typecheck
-      file: js-libs/rest-client
+    - test_name: yarn --cwd js-libs/rest-client typecheck
       description: TypeScript rest-client typecheck after adding the import materialization mode type.
       status: passed 2026-05-19 with =yarn --cwd js-libs/rest-client typecheck=.
-    - check_name: formatting_and_diff
-      file: repository
+    - test_name: just fmt-rust-check
       description: Formatting and whitespace checks for the M54 patch.
       status: passed 2026-05-19 with =cargo fmt --all=, =just fmt-rust-check=, =yarn prettier --check js-libs/rest-client/src/types.ts js-libs/rest-client/src/index.ts js-libs/rest-client/tests/agentharborfs-import.test.ts=, =git diff --check=, =just lint-rust=, and staged =prek run --files ...= for the M54 files.
 
@@ -3286,6 +3329,12 @@
    =POST /api/v1/agentharborfs/imports= with =materializationMode: "full-ahr"= so the
    returned path carries the source workspace, =.git= metadata, and working tree
    state without depending on lazy blob fetches from the source daemon.
+
+*** Deliverables
+    - [X] VS Code, Emacs, and Neovim URI handlers request =materializationMode: "full-ahr"= for =agent-harbor://fs/branch/...= and =agent-harbor://fs/snapshot/...= routes
+    - [X] Lower-level REST helpers keep lazy import as the default when callers omit the materialization mode
+    - [X] Editor remote-import E2Es prove native =git log= / =git status= from the receiver mount path
+    - [X] After the source daemon is stopped, reads through the opened receiver mount still succeed, with zero source blob requests
 
 *** Goal
 
@@ -3319,32 +3368,28 @@
 
 *** Verification
 
-    - test_name: e2e_vscode_remote_branch_import
+    - test_name: yarn workspace agent-harbor-vscode-extension wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/remote-branch-import.e2e.ts
       file: ide-plugins/vscode/test/wdio/specs/scenarios/remote-branch-import.e2e.ts
       description: VS Code opens a remote =agent-harbor://fs/branch/<id>?host=<loopback>= URL through the URI handler, receives a local full-AHR mount path, verifies dirty tracked file contents plus =.git= metadata, runs native =git log= and =git status= at the mount, stops the source daemon, reads files through the mount while offline, and asserts complete materialization with zero source blob requests.
       status: passed 2026-05-19 with =TMPDIR=/home/zahary/blocksense/agent-harbor/2/.tmp/t WEBDRIVER_CACHE_DIR=/home/zahary/blocksense/agent-harbor/2/.tmp/t PREK_HOME=/home/zahary/blocksense/agent-harbor/2/.tmp/prek-home AH_VSCODE_E2E_BROWSER_VERSION=1.107.0 CHROMEDRIVER_PATH=/home/zahary/blocksense/agent-harbor/2/.tmp/t/chromedriver-142-steam-run.sh TS_NODE_COMPILER_OPTIONS='{"module":"CommonJS","moduleResolution":"Node"}' ../../scripts/xvfb-run-test.sh yarn wdio run ./test/wdio/wdio.conf.ts --spec ./test/wdio/specs/scenarios/remote-branch-import.e2e.ts= from =ide-plugins/vscode= after =yarn --cwd ide-plugins/vscode run build:extension=; one WDIO spec passed. An initial run before rebuilding =dist/extension.js= failed with lazy-import evidence, confirming the test rejects the old behavior.
-    - test_name: scenario_emacs_remote_branch_import
+    - test_name: just test-rust-single scenario_emacs_remote_branch_import
       file: tests/ide-e2e/emacs/tests/scenario_remote_import.rs
       description: Emacs opens the remote branch URL through =agent-harbor-uri-open=, receives a local full-AHR mount path, verifies dirty tracked content, stops the source daemon, reads carried files through Emacs while offline, runs native Git history/status at the mount, and asserts zero source blob requests plus full-AHR snapshot-index evidence.
       status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-emacs --test scenario_remote_import=; one nextest test passed.
-    - test_name: scenario_neovim_remote_branch_import
+    - test_name: just test-rust-single scenario_neovim_remote_branch_import
       file: tests/ide-e2e/vim/tests/scenario_remote_import.rs
       description: Neovim opens the remote branch URL through =:AgentHarborGoto=, =:tcd= roots the local full-AHR mount path, verifies dirty tracked content, stops the source daemon, reads carried files while offline, runs native Git history/status at the mount, and asserts zero source blob requests plus full-AHR snapshot-index evidence.
       status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-package ide-e2e-vim --test scenario_remote_import=; one nextest test passed.
-    - check_name: vscode_typecheck
-      file: ide-plugins/vscode
+    - test_name: yarn --cwd ide-plugins/vscode run typecheck
       description: VS Code extension and WDIO TypeScript typecheck after passing the full-AHR import request through the URI handler.
       status: passed 2026-05-19 with =yarn --cwd ide-plugins/vscode run typecheck=.
-    - check_name: formatting
-      file: repository
+    - test_name: cargo fmt --check -p ide-e2e-emacs -p ide-e2e-vim
       description: Formatter pass for touched Rust and TypeScript files.
       status: passed 2026-05-19 with =cargo fmt -p ide-e2e-emacs -p ide-e2e-vim=, =cargo fmt --check -p ide-e2e-emacs -p ide-e2e-vim=, =yarn prettier --write ide-plugins/vscode/src/uri-handler.ts ide-plugins/vscode/test/wdio/specs/scenarios/remote-branch-import.e2e.ts=, and =git diff --check=.
-    - check_name: rust_lint
-      file: repository
+    - test_name: just lint-rust
       description: Workspace Rust lint after the editor URI handler and E2E updates.
       status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just lint-rust=.
-    - check_name: full_rust_suite
-      file: repository
+    - test_name: just test-rust
       description: Full workspace Rust suite was attempted after focused M55 checks.
       status: failed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust=; summary was 12,944 passed, 35 failed, 5 timed out, 67 nextest skipped, with failures in unrelated CLI parity, ACP/session, provider-environment, retarget-probe, and other non-M55 suites. Focused M55 editor URI tests passed separately.
 
@@ -3360,6 +3405,12 @@
    scenarios, the matrix must also stay complete for the already-registered
    AgentHarborFS/editor/workspace routes parsed by the checker, and the tracked public
    OpenAPI artifact must match =ah_rest_api_contract::openapi_schema()=.
+
+*** Deliverables
+    - [X] The AHR export/import routes appear in =tests/unified-e2e/complete-rest-coverage.yaml= mapped to the M53/M33/M32 focused tests that exercise them
+    - [X] The same matrix carries truthful mappings for the other implemented AgentHarborFS/editor/workspace routes
+    - [X] =public-repo/api/openapi.json= is regenerated from the workspace contract generator and matches =ah_rest_api_contract::openapi_schema()=
+    - [X] =specs/Public/REST-Service/API.md= lists the AHR export endpoints beside the existing AgentHarborFS manifest/import endpoints
 
 *** Goal
 
@@ -3391,7 +3442,6 @@
       file: public-repo/api/openapi.json
       description: Published OpenAPI artifact exactly equals the current generated contract schema.
       status: passed 2026-05-19 with =TMPDIR=$PWD/.tmp/t WEBDRIVER_CACHE_DIR=$PWD/.tmp/t PREK_HOME=$PWD/.tmp/prek-home just test-rust-single test_generated_openapi_output_validates_current_contract_types=; one nextest test passed, confirming the drift was stale generated JSON rather than missing contract schema registration.
-    - check_name: diff_check
-      file: repository
+    - test_name: git diff --check
       description: Whitespace check for the scoped generated artifact and documentation patch.
       status: passed 2026-05-19 with =git diff --check=.

@@ -245,7 +245,7 @@
 
 *** Verification
     - test_name: cargo-test-catalog::execution_tests::test_execute_with_special_chars_in_args
-      file: crates/cargo-test-catalog/src/bin/print-args.rs
+      file: crates/cargo-test-catalog/tests/execution_tests.rs
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
@@ -2512,7 +2512,7 @@
 
 *** Verification
     - test_name: ah-tui::scenario_tests::scenarios::user_input::test_user_input
-      file: crates/ah-tui/src/view/card_rendering.rs
+      file: crates/ah-tui/tests/scenarios/user_input.rs
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 

@@ -47,38 +47,47 @@
     - test_name: test_metric_rollup_session_to_project_to_global
       description: Counters sum and series re-bucket correctly across session, project, and global tiers
       status: passing
+      file: crates/ah-analytics/tests/verification.rs
 
     - test_name: test_cpu_io_ratio_from_resource_sampler
       description: CPU-time vs I/O-bytes ratio is derived per process from existing samples; if delayacct is added, CPU-time vs I/O-wait-seconds is verified instead
       status: passing
+      file: crates/ah-analytics/tests/verification.rs
 
     - test_name: test_context_heatmap_bucketed_by_role
       description: Historized context occupancy series are bucketed by project and by the persisted agent role
       status: passing
+      file: crates/ah-analytics/tests/verification.rs
 
     - test_name: test_activity_model_idle_nonidle_turn_intervals
       description: Idle/non-idle/turn intervals are reconstructed from lifecycle events; a Manager-resolved question keeps the session non-idle and does not close a turn, while an unanswered request for human input counts as idle
       status: passing
+      file: crates/ah-analytics/tests/verification.rs
 
     - test_name: test_average_nonidle_turn_idle_rollups
       description: Average session non-idle time, average turn time, and average idle time roll up correctly per project and globally
       status: passing
+      file: crates/ah-analytics/tests/verification.rs
 
     - test_name: test_average_human_response_time_to_feedback
       description: Average human response time is measured per feedback request, excludes Manager-resolved questions and non-responses (cancel/expiry/termination), reports response rate, and rolls up per project and globally
       status: passing
+      file: crates/ah-analytics/tests/verification.rs
 
     - test_name: test_agent_wait_time_from_request_timing
       description: Model-wait and proxy-wait are derived from captured request start/latency and structured proxy wait durations, not from a response-receipt timestamp alone
       status: passing
+      file: crates/ah-analytics/tests/verification.rs
 
     - test_name: raw_tls_mitm_emits_live_request_timing
       description: A request driven end-to-end through the raw TLS MITM listener (mocked, delayed upstream) yields an emitted LlmApiCallData with real non-zero request_started_at_ns and latency_ms (>= injected delay), proving the live emit path carries measured timing rather than hardcoded zeros; proxy_wait_ms is 0 and model_wait_ms equals latency for a single-send forward
       status: passing
+      file: crates/llm-api-proxy/tests/raw_tls_mitm.rs
 
     - test_name: llm_api_call_data_carries_capture_request_timing
       description: The MITM emit reads per-request timing off MitmCapture; a capture with a simulated credential+rate-limit wait surfaces proxy_wait_ms > 0 on the record with model_wait_ms = latency - proxy_wait
       status: passing
+      file: crates/llm-api-proxy/src/mitm.rs
 
 ** M1: Prevented-Halts Metric & Source Events
    :PROPERTIES:
@@ -99,14 +108,17 @@
     - test_name: test_prevented_halts_counting_rule
       description: The processor selects qualifying objective events and excludes non-qualifying ones (e.g. # Stop halts, routine Manager instructions the agent was not blocked on)
       status: passing
+      file: crates/ah-analytics/tests/prevented_halts.rs
 
     - test_name: test_prevented_halts_idempotent_episode
       description: Repeated retries of one logical recovery fold into a single count via the per-source dedup key
       status: passing
+      file: crates/ah-analytics/tests/prevented_halts.rs
 
     - test_name: e2e_prevented_halts_counted_per_source
       description: Each implemented source (anti-halting resume-confirmed, proxy rotation, proxy rate-limit absorb, dispatcher restart, and the Manager SessionResumed{deliverer=Manager}) contributes exactly one count for one episode, driven through each real source subsystem's emission code and counted through the real M0 processor + dedup
       status: passing
+      file: crates/ah-analytics/tests/prevented_halts.rs
 
 *** Outstanding Tasks
     - [X] =manager_reply= is built by the [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making]] initiative (which itself depends on [[file:Session-Lifecycle.milestones.org][Session Lifecycle]]); this milestone consumes its event — the metric reads the existing =SessionResumed{deliverer=Manager}= event (MDM M1 emits it); attribution/wiring from the Manager side is asserted by MDM M4
@@ -129,14 +141,17 @@
     - test_name: test_snapshot_reclaimable_bytes_per_provider
       description: Reclaimable bytes reflect CoW sharing and are <= nominal on ZFS/btrfs; git and AgentHarborFS-interpose are reported nominal-only / not-reportable
       status: passing
+      file: crates/ah-fs-snapshots-traits/tests/reclaimable.rs
 
     - test_name: test_pinned_snapshots_not_deletable
       description: Active snapshot and live branch points are rejected by the reclaim operation
       status: passing
+      file: crates/ah-rest-server/tests/session_snapshot_reclaim.rs
 
     - test_name: e2e_snapshot_delete_reclaims_disk
       description: Deleting selected snapshots frees disk and updates the session footprint
       status: passing
+      file: crates/ah-rest-server/tests/session_snapshot_reclaim.rs
 
 ** M3: Session-Viewer Indicators & Changes Modal (TUI)
    :PROPERTIES:
@@ -155,10 +170,12 @@
     - test_name: test_status_bar_viewmodel_indicators
       description: Lowest layer (=crates/ah-tui/src/view_model/=) — the status-bar viewmodel derives the halts-prevented count, the changes-recorded count + disk, and a scroll indicator that is present only when scrollable and docked to the opposite edge, from model state
       status: passing
+      file: crates/ah-tui/tests/session_viewer_indicators_tests.rs
 
     - test_name: test_changes_modal_viewmodel_selection_and_pins
       description: Lowest layer — the recorded-changes modal viewmodel supports multi-select, marks pinned rows non-selectable, and computes reclaimable/total bytes
       status: passing
+      file: crates/ah-tui/tests/session_viewer_indicators_tests.rs
 
     - test_name: snapshot_session_viewer_status_bar
       description: Golden snapshot (=crates/ah-tui/tests/snapshot_*.rs=, TestBackend) — the status bar renders the halts/changes indicators and a docked scroll indicator that does not shift them
@@ -167,14 +184,17 @@
     - test_name: e2e_session_viewer_shows_halts_prevented
       description: Higher layer — the status bar shows "N halts prevented" instead of the raw snapshot count, and "N changes recorded"
       status: passing
+      file: crates/ah-tui/tests/session_viewer_indicators_tests.rs
 
     - test_name: e2e_session_viewer_scroll_indicator_docked
       description: The scroll indicator appears only when scrolling is possible and is docked to the opposite edge without shifting the halts/changes indicators
       status: passing
+      file: crates/ah-tui/tests/session_viewer_indicators_tests.rs
 
     - test_name: e2e_changes_modal_reclaims_disk
       description: The TUI modal deletes selected recorded changes, skips pinned rows, and live-updates the footprint indicator
       status: passing
+      file: crates/ah-tui/tests/session_viewer_indicators_tests.rs
 
 ** M4: WebUI Task Details Indicators & Changes Reclamation
    :PROPERTIES:
@@ -192,16 +212,19 @@
       description: Lowest layer (=webui/app/src/**/__tests__/= Vitest) — the store/viewmodel derives the halts-prevented and changes-recorded+disk chips and their deep-link targets from session data
       status: passing
       evidence: =webui/app/src/viewmodel/__tests__/task-health-chips-vm.test.ts= (8 tests) — =yarn vitest run= green
+      file: webui/app/src/viewmodel/__tests__/task-health-chips-vm.test.ts
 
     - test_name: test_webui_snapshot_browser_store_delete_reclaim
       description: Lowest layer — the snapshot-browser store handles multi-select + delete/reclaim and rejects pinned rows, updating the storage bar
       status: passing
       evidence: =webui/app/src/viewmodel/__tests__/snapshot-browser-store.test.ts= (10 tests) — =yarn vitest run= green
+      file: webui/app/src/viewmodel/__tests__/snapshot-browser-store.test.ts
 
     - test_name: scenario_webui_task_details_chips_and_reclaim
       description: Scenario layer (=webui/app/src/test/__tests__/=, fake time) — multi-step flow: chips render, opening the browser, selecting and reclaiming updates the chip
       status: passing
       evidence: =webui/app/src/test/__tests__/session-analytics-m4-scenario.test.ts= — fake-timer flow (chips → open browser → select + reclaim → chip updates), =yarn vitest run= green
+      file: webui/app/src/test/__tests__/session-analytics-m4-scenario.test.ts
 
     - test_name: e2e_webui_task_details_health_chips
       description: Higher layer (Playwright, =webui/e2e-tests/=) — Task Details shows the chips with correct values and links
@@ -229,6 +252,7 @@
       description: Lowest layer (=crates/ah-tui/src/view_model/= + =webui/app/src/**/__tests__/=) — the session/project/global Analytics viewmodels derive the correct metric series/heatmap buckets from rolled-up data
       status: passing
       evidence: Rust =crates/ah-tui/src/view_model/analytics_model.rs= (=test_analytics_views_viewmodel_session_project_global=, =global_only_when_no_scope_ids=) — =cargo test -p ah-tui --lib analytics_model= green (2 tests); WebUI =webui/app/src/viewmodel/__tests__/analytics-view-vm.test.ts= (4 tests) — =yarn vitest run= green. Shared derivation also covered by =crates/ah-analytics/src/views.rs= unit tests (3) — =cargo test -p ah-analytics views= green.
+      file: webui/app/src/viewmodel/__tests__/analytics-view-vm.test.ts
 
     - test_name: snapshot_tui_analytics_screen
       description: Golden snapshot (=crates/ah-tui/tests/snapshot_*.rs=) — the TUI Analytics screen renders the session/project/global views
@@ -239,6 +263,7 @@
       description: Scenario layer (=webui/app/src/test/__tests__/=) — the WebUI Analytics screen renders metrics for a scoped context
       status: passing
       evidence: =webui/app/src/test/__tests__/session-analytics-m5-scenario.test.tsx= — renders =AnalyticsScreen= (jsdom) across session→project→global scope switches with the analytics network boundary mocked; =yarn vitest run= green.
+      file: webui/app/src/test/__tests__/session-analytics-m5-scenario.test.tsx
 
     - test_name: e2e_tui_analytics_screen_from_dashboard
       description: Higher layer — the Analytics screen opens from the dashboard and renders session/project/global views

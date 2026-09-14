@@ -260,7 +260,28 @@ NEXTEST_BUILD_JOBS := if os_family() == "windows" { "--build-jobs 1" } else { ""
 # Full debug info (level 2) makes large test binaries several GiB larger and
 # exhausts disk on full-suite runs. Tests do not depend on DWARF debug info, so
 # default to level 0 while allowing developers to override it when debugging.
-CARGO_DEBUG_ENV := env('AH_CARGO_DEBUG_ENV', 'CARGO_PROFILE_DEV_DEBUG=0')
+#
+# CARGO_INCREMENTAL=0 is here for the same reason, and applies only to cargo
+# invocations made through these recipes — a bare `cargo build`/`cargo check`
+# in the dev shell still gets incremental compilation. A suite run is a
+# one-shot build whose incremental cache is written and then never read again,
+# so the cache is pure cost. Measured on the relocated target root when this was
+# written (2026-09-13, macOS/aarch64): `debug/incremental` held 64 GB across
+# 2937 crate directories and 3785 session directories, inside a 301 GB target
+# root. `debug/deps` is larger still at 230 GB, but those are the actual build
+# outputs; incremental is the largest category that buys nothing for the
+# workload that writes it.
+#
+# Toggling this does NOT invalidate existing artifacts — Cargo excludes
+# `-C incremental` from its fingerprints — so it costs no rebuild either way.
+# Verified rather than assumed: eight consecutive `cargo build -p
+# cargo-test-catalog` runs alternating CARGO_INCREMENTAL=0 and =1 recompiled
+# nothing in either direction.
+#
+# Both are overridden together, because AH_CARGO_DEBUG_ENV replaces the whole
+# string rather than appending to it:
+#   AH_CARGO_DEBUG_ENV='CARGO_PROFILE_DEV_DEBUG=2 CARGO_INCREMENTAL=1' just test-rust-single foo
+CARGO_DEBUG_ENV := env('AH_CARGO_DEBUG_ENV', 'CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0')
 
 CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
 RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { RUST_TEST_EXCLUDES_WINDOWS } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { RUST_TEST_EXCLUDES_LINUX }
@@ -3398,6 +3419,10 @@ test-production-webui-deploy-workflow:
 # Validate least-privilege Attic reads and the two explicit Nix CI publishers.
 test-attic-workflow-contract:
     @"{{root-dir}}/tests/attic-workflow-contract-test"
+
+# Validate the shared CI repository identity and benchmark workflow boundary.
+test-devops-modules-ci-contract:
+    @"{{root-dir}}/tests/devops-modules-ci-contract-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -6731,6 +6756,21 @@ bench-ah-env:
 bench-ah-ci *args:
     python3 bench/ah_bench.py --tier ci --mode sandbox {{args}}
 
+# Build the exact release binaries consumed by the benchmark workflow. AgentHarborFS
+# and Git support are unconditional; ZFS and Btrfs come from ah-cli's default features.
+ci-benchmark-build:
+    cargo build --release -p ah-cli
+    cargo build --release -p llm-api-proxy
+
+# Preserve the release-mode throughput contract while entering through the shared
+# test resource guard used by every canonical test target.
+test-benchmark-throughput-contracts:
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo test --release -p ah-cli --lib cloud_coding::performance_tests -- --test-threads=1 --nocapture
+
+# Parse workflow-dispatch inputs as data and run the fixed CI-tier benchmark.
+ci-benchmark-run:
+    "{{root-dir}}/scripts/run-ci-benchmarks.sh"
+
 # Run report-tier benchmarks (~10 min): ci + httpie, flask
 bench-ah-report *args:
     python3 bench/ah_bench.py --tier report --mode sandbox --html bench-results.html {{args}}
@@ -6926,9 +6966,58 @@ bench-ah-self-host-full *args:
       --detailed-output agent-harbor-full-bench-detailed.json \
       {{args}}
 
-# Free disk space by cleaning build artifacts
+# Free disk space by cleaning build artifacts.
+# This is the nuclear option: `cargo clean` deletes THIS checkout's entire
+# target directory and costs a full rebuild. Reach for the two sweeps first —
+# they reclaim the accumulated caches without discarding the artifacts you are
+# about to need. `sweep-cargo-target` prunes stale incremental sessions;
+# `sweep-cargo-deps` evicts dep artifacts no build has read in a fortnight,
+# which is where the bulk of the space actually is.
 free-disk-space:
     cargo clean
+
+# Reclaim disk space in the relocated Cargo target root.
+#
+# The dev shell moves Cargo's output to
+# `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<workspace-id>`, which
+# `just clean` (git clean, inside the worktree) cannot see and `cargo clean`
+# only ever prunes one checkout's worth of. Left alone it grows until the host
+# hits ENOSPC, and ENOSPC does not present as a disk error — it presents as a
+# truncated object file or an opaque linker failure. Run this instead of
+# improvising `rm -rf`.
+#
+# Defaults are safe to run while other builds are in flight: only finalized
+# incremental sessions older than 24h are pruned. `--dry-run` reports first;
+# `--orphans` additionally removes target dirs belonging to checkouts that no
+# longer exist. See scripts/sweep-cargo-target.sh --help.
+[doc('Reclaim disk space in the relocated Cargo target root (see --help)')]
+sweep-cargo-target *args:
+    "{{root-dir}}/scripts/sweep-cargo-target.sh" {{args}}
+
+# Evict stale `deps/` artifacts from the shared Cargo target root.
+#
+# The companion of `sweep-cargo-target`, not a replacement for it, and the two
+# are separate because they prune disjoint things by incompatible rules. That
+# recipe prunes `incremental/` by session age, which it can do safely because a
+# finalized session's mtime really is its last-written time. `deps/` admits no
+# such rule: a stable dependency's `.rlib` is old and live at the same time. So
+# this recipe hands the job to cargo-sweep, which decides from Cargo's own
+# fingerprints — it keeps every build unit whose `.fingerprint/` entry has been
+# read inside the window and removes only hash-named files outside it, and it
+# never looks at `incremental/` at all.
+#
+# This matters because `deps/` is where the space actually goes: 290 GiB of a
+# measured 371 GiB root, accumulated because many worktrees share one target
+# dir and nothing evicts the artifacts of checkouts that are gone.
+#
+# Reports only by default — `--apply` is required to delete, which is stricter
+# than sweep-cargo-target's default because a discarded dep artifact costs a
+# recompile rather than a cold incremental start. Don't `--apply` during a
+# build. `--days=N` (default 14, chosen from measurements recorded in the
+# script) or `--maxsize=SIZE`. See scripts/sweep-cargo-deps.sh --help.
+[doc('Evict stale deps/ artifacts from the shared Cargo target root (see --help)')]
+sweep-cargo-deps *args:
+    "{{root-dir}}/scripts/sweep-cargo-deps.sh" {{args}}
 
 # Print per-profile cookie status for every Agent Browser Profile.
 # Cross-reference the output against docs/contributors/Browser-Profile-Baseline.md

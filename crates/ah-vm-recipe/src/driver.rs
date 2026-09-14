@@ -1051,11 +1051,31 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                         hf.dest
                     )
                 })?;
-                let _ = self.orch.exec(
-                    &vm_id,
-                    &["chmod", hf.mode.as_str(), hf.dest.as_str()],
-                    &ExecOptions::default(),
-                );
+                let chmod = self
+                    .orch
+                    .exec(
+                        &vm_id,
+                        &["chmod", hf.mode.as_str(), hf.dest.as_str()],
+                        &ExecOptions::default(),
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "stage '{}': chmod host_file '{}' to mode '{}': {e}",
+                            stage.name,
+                            hf.dest,
+                            hf.mode
+                        )
+                    })?;
+                if chmod.exit_code != 0 {
+                    return Err(anyhow::anyhow!(
+                        "stage '{}': chmod host_file '{}' to mode '{}' failed: exit {}: {}",
+                        stage.name,
+                        hf.dest,
+                        hf.mode,
+                        chmod.exit_code,
+                        String::from_utf8_lossy(&chmod.stderr).trim()
+                    ));
+                }
             }
 
             // Resolve secrets on the host. Build the env map.
@@ -3695,6 +3715,104 @@ tags = ["latest"]
             "copy_to_vm should receive an absolute recipe-root path for relative host_file sources; diagnostic log: {}",
             log_path.display()
         );
+    }
+
+    #[test]
+    fn driver_rejects_failed_host_file_chmod_before_executing_stage() {
+        run_logged_driver_test("host-file-chmod-fails-closed", |log| {
+            let source = tempfile::tempdir()?;
+            let root = source.path();
+            write(&root.join("stages/bootstrap.sh"), "#!/bin/sh\nexit 0\n");
+            write(&root.join("private-carrier"), "private\n");
+            let recipe_toml = r#"
+[recipe]
+name = "host-file-chmod"
+description = "host file chmod regression fixture"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "stages/bootstrap.sh"
+user = "agent"
+
+[[stage.host_file]]
+source = "private-carrier"
+dest = "/tmp/ah-vm-build/private-carrier"
+mode = "0600"
+
+[output]
+tags = ["latest"]
+"#;
+            let recipe = Recipe::from_str(recipe_toml)?;
+            let mock = Arc::new(MockOrchestrator::new());
+            mock.inner.push_exec_response(ExecResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+            mock.inner.push_exec_response(ExecResult {
+                exit_code: 73,
+                stdout: Vec::new(),
+                stderr: b"synthetic chmod denial\n".to_vec(),
+            });
+            let work_dir = tempfile::tempdir()?;
+            let cache_dir = tempfile::tempdir()?;
+            let driver: RecipeDriver<MockOrchestrator> =
+                RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                    .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf())?);
+
+            let error = driver
+                .build(
+                    &recipe,
+                    recipe_toml.as_bytes(),
+                    root.to_path_buf(),
+                    BuildOptions::default(),
+                    "sha256:test-ah",
+                )
+                .expect_err("a failed host-file chmod must abort the build");
+            let calls = mock.inner.calls();
+            writeln!(log, "error={error:#}\ncalls={calls:#?}")?;
+
+            let message = format!("{error:#}");
+            anyhow::ensure!(
+                message.contains(
+                    "stage 'bootstrap': chmod host_file '/tmp/ah-vm-build/private-carrier' to mode '0600' failed: exit 73: synthetic chmod denial"
+                ),
+                "driver did not preserve the chmod failure diagnostics: {message}"
+            );
+            anyhow::ensure!(
+                calls.iter().any(|call| {
+                    call.method == "exec"
+                        && call.args.get(1).is_some_and(|arg| arg == "chmod")
+                        && call.args.get(2).is_some_and(|arg| arg == "0600")
+                        && call
+                            .args
+                            .get(3)
+                            .is_some_and(|arg| arg == "/tmp/ah-vm-build/private-carrier")
+                }),
+                "driver did not attempt the required host-file chmod"
+            );
+            anyhow::ensure!(
+                !calls.iter().any(|call| {
+                    call.method == "copy_to_vm"
+                        && call.args.get(2).is_some_and(|path| path.ends_with("/script.sh"))
+                }),
+                "driver copied the stage action after the host-file chmod failed"
+            );
+            anyhow::ensure!(
+                !calls.iter().any(|call| {
+                    call.method == "exec"
+                        && call.args.len() == 2
+                        && call.args[1].ends_with("/script.sh")
+                }),
+                "driver executed the stage after the host-file chmod failed"
+            );
+            Ok(())
+        });
     }
 
     #[test]

@@ -198,7 +198,7 @@
       description: Two DendriteFixtures (each a distinct "homeserver" from AH's POV); two installs.  Supervisor spawns two workers.  Each alice posts a unique canary mention in her homeserver's room; per-install recorder asserts each install's dispatcher saw ONLY its own message (cross-homeserver isolation)
       status: passed
     - test_name: matrix_e2e_real_homeserver_canary
-      file: docs/operations/matrix-cutover.md (manual test plan)
+      file: docs/operations/matrix-cutover.md
       description: Operator-driven manual cutover: install AH into a real Matrix homeserver (matrix.org or self-hosted), invite the bot to a canary room, observe agent reply
       status: passed
     - test_name: chat_matrix_flow_b_matrix

@@ -1277,7 +1277,7 @@ fn workspace_terms_suggestions_prioritize_case_sensitive_prefix_matches() {
     let mut vm = common::build_view_model_with_terms(vec![
         "AgentHarborFS".to_string(),
         "agentharborfs".to_string(),
-        "AgentFile".to_string(),
+        "AgentHarborFilesystemExtension".to_string(),
     ]);
     vm.focus_element = DashboardFocusState::DraftTask(0);
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
@@ -1294,7 +1294,7 @@ fn workspace_terms_suggestions_prioritize_case_sensitive_prefix_matches() {
     let mut vm = common::build_view_model_with_terms(vec![
         "AgentHarborFS".to_string(),
         "agentharborfs".to_string(),
-        "AgentFile".to_string(),
+        "AgentHarborFilesystemExtension".to_string(),
     ]);
     vm.focus_element = DashboardFocusState::DraftTask(0);
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
@@ -1312,7 +1312,7 @@ async fn workspace_terms_tab_accept_replaces_entire_token_including_case() {
     vm.focus_element = DashboardFocusState::DraftTask(0);
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
 
-    for ch in "agentf".chars() {
+    for ch in "agenth".chars() {
         vm.handle_char_input(ch);
     }
 

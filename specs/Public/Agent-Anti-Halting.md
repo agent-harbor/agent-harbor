@@ -378,10 +378,22 @@ stronger than
 about termination. What it does not cover is a process that **double-forks and is
 reparented before the snapshot is taken**: by then no PPID link connects it to the
 root, and nothing short of a real containment boundary would find it. macOS has no
-such boundary — there is no macOS implementation of the containment traits to
-have one, only the Linux cgroup and Windows Job Object ones — which is why the
-tier stays `ProcessGroupOnly` even though this kill path does not signal a
-process group.
+such boundary — only the Linux cgroup and Windows Job Object implementations
+have one — which is why the tier stays `ProcessGroupOnly` even though this kill
+path does not signal a process group.
+
+This algorithm is implemented twice, for two different owners of the process
+tree, and both are normative against this section:
+
+- `ah_proc_contain::macos::ProcessTreeContainer` implements the `ProcessContainer`
+  / `ContainedProcess` traits for macOS. Its `kill()` is the SIGKILL sweep; the
+  SIGTERM → SIGKILL escalation of step 2 is its `terminate()`, kept separate
+  because the trait documents `kill` as sending SIGKILL. It extends step 1 with
+  _cumulative_ membership: every process it has ever observed remains a walk
+  root, so a helper that daemonized away from the root stays reachable, as do
+  processes that helper starts after being reparented.
+- `ah_mux_ah::AhPane::kill` implements the same escalation against a pane's PTY
+  and owned `Child` handle.
 
 ### Diagnostic Escalation Ladder
 

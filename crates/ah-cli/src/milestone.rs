@@ -1740,6 +1740,63 @@ mod tests {
         assert!(updated.contains(":complexity: large"));
     }
 
+    /// Work selection must skip every terminal status, `superseded` included.
+    ///
+    /// `superseded` names a retired product path — the work will never be done
+    /// because a later plan replaced it (see `ah-lib/specs/Milestones-Files.md`
+    /// §"Terminal statuses"). The selector in [`current_milestone_for_path`] is
+    /// an allow-list, so the status is excluded by construction; this test
+    /// pins that, because a future edit that turned the allow-list into a
+    /// deny-list (`!= "completed"`) would silently dispatch an agent to build
+    /// a product path the project deliberately abandoned. That failure is
+    /// silent by nature, so it needs an explicit regression test rather than
+    /// review attention.
+    #[test]
+    fn current_milestone_skips_terminal_statuses_including_superseded() {
+        fn ms(id: &str, status: &str) -> Milestone {
+            Milestone {
+                id: id.to_string(),
+                title: format!("{id} title"),
+                status: status.to_string(),
+                depends_on: String::new(),
+                complexity: String::new(),
+                requires: Vec::new(),
+                deliverables: Vec::new(),
+                verifications: Vec::new(),
+            }
+        }
+
+        // A file with no `:current_milestone:` pointer, so selection falls
+        // through to the status scan rather than short-circuiting.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("plan.milestones.org");
+        std::fs::write(&path, "#+TITLE: Test Milestones\n").unwrap();
+
+        // Every terminal status precedes the only live milestone.
+        let milestones = vec![
+            ms("M0", "completed"),
+            ms("M1", "done"),
+            ms("M2", "blocked"),
+            ms("M3", "superseded"),
+            ms("M4", "planned"),
+        ];
+        assert_eq!(
+            current_milestone_for_path(&path, &milestones).unwrap(),
+            "M4",
+            "selection must skip superseded (and the other terminal statuses) \
+             and pick the first genuinely incomplete milestone"
+        );
+
+        // A plan whose only non-completed milestone is superseded has no work
+        // left: selection must report none rather than offering the retired one.
+        let retired = vec![ms("M0", "completed"), ms("M1", "superseded")];
+        assert_eq!(
+            current_milestone_for_path(&path, &retired).unwrap(),
+            "",
+            "a superseded milestone must never be offered as the current work item"
+        );
+    }
+
     #[test]
     fn heading_matches_milestone_matches_only_exact_id() {
         assert!(heading_matches_milestone("** M1: Foo", "M1"));

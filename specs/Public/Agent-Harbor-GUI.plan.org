@@ -273,17 +273,17 @@
 
 *** Verification
     - test_name: should find available port starting from default
-      file: crates/ah-cli/src/webui.rs (unit tests)
+      file: crates/ah-cli/src/webui.rs
       description: Verifies port discovery increments until free port found
       status: pending
 
     - test_name: should write PID file after binding
-      file: crates/ah-cli/src/webui.rs (unit tests)
+      file: crates/ah-cli/src/webui.rs
       description: Verifies PID file is created with correct format
       status: pending
 
     - test_name: should clean up PID file on shutdown
-      file: crates/ah-cli/src/webui.rs (unit tests)
+      file: crates/ah-cli/src/webui.rs
       description: Verifies PID file removed on SIGTERM/SIGINT
       status: pending
 

@@ -226,7 +226,7 @@
       description: An operator POSTs to /webhook-rescue/{install_id} for a permanently-disabled webhook; the adapter calls DELETE then POST /groups/{id}/hooks to re-create with a fresh secret; the install row is updated with the new secret; subsequent webhooks deliver successfully
       status: passed
     - test_name: gitlab_e2e_real_instance_canary
-      file: docs/operations/gitlab-cutover.md (manual test plan)
+      file: docs/operations/gitlab-cutover.md
       description: Operator-driven manual cutover test: install the AH OAuth app + GAT into a real gitlab.com group, create a test issue, @-mention the bot, observe the agent's reply note, verify chat_webhook_deliveries has the webhook-id row, revoke the install, verify chat_org_installs.revoked_at is set
       status: passed
 

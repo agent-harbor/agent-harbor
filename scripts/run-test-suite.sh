@@ -72,6 +72,13 @@
 #                           is normalized.
 #   TMPDIR / TEMP / TMP     Exported to the per-run temp root. All three are
 #                           needed on Windows — see the block that sets them.
+#   AH_TEST_MIN_FREE_DISK_GB
+#                           Minimum free space, in GiB, required on the volumes
+#                           holding the Cargo target directory and the test temp
+#                           root before the suite is allowed to start (default:
+#                           20). Set to "0" or "none" to disable the check. See
+#                           the disk-space pre-flight block below for why this
+#                           is a hard error rather than a tracked skip.
 
 set -euo pipefail
 
@@ -581,6 +588,136 @@ probe_fuse_allow_other_linux
 # the general host wrapper's tracked-skip behavior unless that explicit guest
 # contract is present.
 ah_require_fuse_if_requested || exit $?
+
+# ── Pre-flight: free disk space ───────────────────────────────────────────
+# A full Rust suite writes tens of GB into $CARGO_TARGET_DIR and the per-run
+# temp root before a single assertion executes. When the volume fills part-way
+# through, the failure does NOT announce itself as a disk problem:
+#   * rustc aborts with `LLVM ERROR: IO failure on output stream`, and the
+#     truncated object file it leaves behind surfaces later as an unrelated
+#     link error — one real occurrence was misread as `Permission denied` and
+#     nearly attributed to a genuine defect;
+#   * the run's own log files and JUnit report are themselves writes, so the
+#     evidence needed to diagnose it is among the first things lost.
+# Checking up front converts an afternoon of misattribution into one line.
+#
+# This is a hard error, not a tracked skip like the FUSE and agent-CLI probes
+# above. Those degrade the suite to a smaller trustworthy subset; a full volume
+# leaves no subset that can be trusted, because any test may be the one whose
+# artifact was silently truncated.
+#
+# The threshold is a floor, not a prediction of the run's footprint. It only has
+# to be large enough that the run fails on this message instead of on a corrupt
+# object file, so err on the small side and let hosts that deliberately run
+# close to the line opt out.
+_min_free_disk_gb="${AH_TEST_MIN_FREE_DISK_GB:-20}"
+
+# Free space, in whole MiB, on the volume holding $1. Prints nothing and
+# returns non-zero when it cannot be determined, so callers can degrade to a
+# warning rather than blocking a run over an unreadable `df`.
+free_space_mib() {
+  local probe="$1"
+  # The path may not exist yet (the target dir is created lazily by some
+  # callers), and `df` on a missing path is an error rather than a lookup of
+  # its future volume. Walk up to the nearest existing ancestor, which is on
+  # the same filesystem in every layout this script supports.
+  while [[ -n "$probe" && "$probe" != "/" && "$probe" != "." && ! -e "$probe" ]]; do
+    probe="$(dirname "$probe")"
+  done
+  [[ -e "$probe" ]] || return 1
+  # POSIX `df -P` guarantees a single-line, six-field record per operand whose
+  # fourth field is the available space in 1024-byte units. That holds on
+  # macOS, GNU coreutils and MSYS alike, which is why the portable `-P` form is
+  # used instead of `--output=avail`.
+  # https://pubs.opengroup.org/onlinepubs/9699919799/utilities/df.html
+  df -Pk "$probe" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d\n", $4 / 1024; found = 1 }
+                                     END { exit !found }'
+}
+
+# Filesystem identifier for $1, used only to avoid reporting the same volume
+# twice when the target dir and the temp root live together (the common case).
+filesystem_of() {
+  local probe="$1"
+  while [[ -n "$probe" && "$probe" != "/" && "$probe" != "." && ! -e "$probe" ]]; do
+    probe="$(dirname "$probe")"
+  done
+  [[ -e "$probe" ]] || return 1
+  df -Pk "$probe" 2>/dev/null | awk 'NR == 2 { print $1; found = 1 } END { exit !found }'
+}
+
+require_free_disk_space() {
+  local label="$1" path="$2" min_mib="$3"
+  local avail_mib=""
+  avail_mib="$(free_space_mib "$path")" || avail_mib=""
+  if [[ -z "$avail_mib" ]]; then
+    echo "WARN: disk-space pre-flight: could not determine free space for $label ($path); proceeding unchecked" >&2
+    return 0
+  fi
+  echo "disk-preflight: $label=$path free=$((avail_mib / 1024))GiB required=$((min_mib / 1024))GiB"
+  if ((avail_mib >= min_mib)); then
+    return 0
+  fi
+  cat >&2 <<EOF
+ERROR: refusing to start the test suite — not enough free disk space.
+
+  $label
+    path:      $path
+    free:      $((avail_mib / 1024)) GiB
+    required:  $((min_mib / 1024)) GiB  (AH_TEST_MIN_FREE_DISK_GB=$_min_free_disk_gb)
+
+  A suite started here would not fail with this message. It would fail with a
+  truncated rustc object file, an opaque linker error, or a missing log — see
+  the disk-space pre-flight comment in scripts/run-test-suite.sh.
+
+  To reclaim space:
+    just sweep-cargo-target --dry-run            # report what is reclaimable
+    just sweep-cargo-target                      # prune incremental sessions older than 24h
+    just sweep-cargo-target --max-age-hours=0 --orphans
+                                                 # also prune every finalized session and
+                                                 # target dirs of deleted checkouts
+    just free-disk-space                         # last resort: \`cargo clean\` wipes this
+                                                 # checkout's target dir entirely
+
+  To proceed anyway (the suite may still fail opaquely):
+    AH_TEST_MIN_FREE_DISK_GB=none just <target>
+EOF
+  # 78 (EX_CONFIG) is already this repo's "the host cannot supply a resource
+  # this run needs" status — see the host-starvation guard in
+  # crates/ah-harness-vm/src/test_isolation.rs, which exits 78 for the same
+  # class of condition. Reusing it keeps callers from having to learn a second
+  # code for the same meaning.
+  exit 78
+}
+
+if [[ "$_min_free_disk_gb" == "none" || "$_min_free_disk_gb" == "0" ]]; then
+  echo "disk-preflight: disabled (AH_TEST_MIN_FREE_DISK_GB=$_min_free_disk_gb)"
+elif [[ ! "$_min_free_disk_gb" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: AH_TEST_MIN_FREE_DISK_GB must be a whole number of GiB, \"0\", or \"none\"; got \"$_min_free_disk_gb\"" >&2
+  exit 78
+elif ! command -v df >/dev/null 2>&1; then
+  echo "WARN: disk-space pre-flight: \`df\` is unavailable; proceeding unchecked" >&2
+else
+  # `10#` forces base 10. Without it bash reads a leading-zero literal as octal,
+  # so `AH_TEST_MIN_FREE_DISK_GB=0020` would quietly mean 16 GiB — a silently
+  # wrong threshold, which is the same failure the malformed-value branch above
+  # exists to rule out.
+  _min_free_disk_mib=$((10#$_min_free_disk_gb * 1024))
+  # Check each distinct volume once. Both paths usually resolve to the same
+  # filesystem, and repeating one number under two labels reads like two
+  # separate findings.
+  _checked_filesystems=""
+  for _disk_check in "Cargo target directory|$TARGET_ROOT" "test temp root|${AH_TEST_TMPDIR:-${TMPDIR:-/tmp}}"; do
+    _disk_label="${_disk_check%%|*}"
+    _disk_path="${_disk_check#*|}"
+    [[ -n "$_disk_path" ]] || continue
+    _disk_fs="$(filesystem_of "$_disk_path" || true)"
+    if [[ -n "$_disk_fs" && " $_checked_filesystems " == *" $_disk_fs "* ]]; then
+      continue
+    fi
+    _checked_filesystems="$_checked_filesystems $_disk_fs"
+    require_free_disk_space "$_disk_label" "$_disk_path" "$_min_free_disk_mib"
+  done
+fi
 
 # ── Resource limits via cgroups ───────────────────────────────────────────
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully

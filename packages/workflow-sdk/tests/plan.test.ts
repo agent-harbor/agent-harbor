@@ -178,7 +178,7 @@ describe('validateMilestonesOutput', () => {
     const badStatus = COMPLETE.replace(':status: planned', ':status: todo');
     expect(validateMilestonesOutput(badStatus)).toEqual([
       "Milestone 'M0: Bootstrap' has invalid :status: 'todo' " +
-        '(one of: planned, in_progress, partially_completed, completed, blocked, done)',
+        '(one of: planned, in_progress, partially_completed, completed, blocked, superseded, done)',
     ]);
   });
 });

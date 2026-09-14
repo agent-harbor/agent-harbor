@@ -648,69 +648,108 @@ ResumeThread(pi.hThread);
 
 ---
 
-## Milestone 8: Process Containment — macOS Process Groups
+## Milestone 8: Process Containment — macOS Process-Tree Termination
 
-**Status**: Not Started
+**Status**: Complete
 
 **Target Crate**: `crates/ah-proc-contain` (macOS module)
 
 **Dependencies**: M4
 
-Implement macOS process group-based containment (limited compared to cgroups/jobs).
+Implement macOS containment (limited compared to cgroups/jobs).
+
+### Scope correction: this milestone is no longer "process groups"
+
+As originally written, every deliverable below built termination on `killpg()`.
+That is the one mechanism a `setsid()` descendant escapes, and real descendants
+escape it routinely — a language server daemonizing out of an editor's session
+is the ordinary case, not an adversarial one. Shipping a `killpg` container
+would have meant a container that demonstrably fails to terminate the trees it
+exists to terminate.
+
+The spec was corrected first (see
+[Agent-Anti-Halting.md](Agent-Anti-Halting.md), "macOS: Process-Tree Snapshot
+Termination", and the note under the tier table); this milestone is the code
+catching up. The process group is still established — it is free, it is what
+the tier records, and it keeps a stray `kill(-pgid, …)` off the invoking shell
+— but **termination walks PPID links**, which `setsid()` does not break.
 
 ### Deliverables
 
-- [ ] Implement `ProcessGroupContainer` struct
-- [ ] Always report `ContainmentTier::ProcessGroupOnly`
-- [ ] Spawn in new process group via fork + `setpgid(0, 0)` in child
-- [ ] Parent also calls `setpgid(child, child)` to handle race
-- [ ] `killpg()` wrapper for group termination
-- [ ] PID enumeration via `proc_listpids(PROC_PGRP_ONLY)`
-- [ ] Document limitation: processes can escape via `setsid()`
+- [x] Implement `ProcessTreeContainer` / `ProcessTreeContainedProcess`
+      (supersedes the planned `ProcessGroupContainer`)
+- [x] Always report `ContainmentTier::ProcessGroupOnly`
+- [x] Spawn in new process group via pre-`exec` `setpgid(0, 0)`
+      (`Command::process_group(0)`, which performs it in the forked child)
+- [x] ~~Parent also calls `setpgid(child, child)` to handle race~~ — not needed.
+      `process_group(0)` runs `setpgid` in the child between `fork` and `exec`,
+      so no window exists in which the child is outside its own group. The
+      parent-side call existed only to close a race a hand-rolled
+      `fork`/`execvp` would have.
+- [x] ~~`killpg()` wrapper for group termination~~ — **deliberately not
+      implemented.** Replaced by PPID-tree termination: snapshot the tree
+      deepest-first with each process identified by PID _and_ start time, then
+      escalate SIGTERM → SIGKILL over the snapshot. See the scope correction
+      above.
+- [x] ~~PID enumeration via `proc_listpids(PROC_PGRP_ONLY)`~~ — replaced by PPID
+      enumeration, so that `list_pids()` reports exactly the set `kill()` acts
+      on. Reporting group membership while killing a tree would make the two
+      methods describe different containers.
+- [x] Document limitation: processes can escape via `setsid()` — documented,
+      and also _defeated_ at termination time. The limitation that genuinely
+      remains is narrower and is documented in its place: a descendant that
+      double-forks and is reparented **between two observations** is never seen,
+      and macOS offers no mechanism that would find it.
 
 ### Implementation Notes
 
-**Process group limitations**:
+**What this container can and cannot do**:
 
-- No atomic kill — processes can escape via `setsid()`
-- No freeze capability
+- No atomic kill — membership must be enumerated, which races with `fork()`
+- No freeze capability — `freeze`/`thaw` return `FreezeNotSupported` rather
+  than pretending a non-atomic `SIGSTOP` sweep is a freeze
 - No cgroup-like resource accounting
-- Best-effort containment only
+- A `setsid()` escapee that ignores SIGTERM/SIGHUP/SIGINT **is** terminated
+- A descendant reparented before it was ever observed is not
 
-**Spawn pattern**:
-
-```rust
-match unsafe { fork() } {
-    Ok(ForkResult::Child) => {
-        // Create new process group with child as leader
-        setpgid(Pid::from_raw(0), Pid::from_raw(0))?;
-        execvp(&argv[0], &argv)?;
-    }
-    Ok(ForkResult::Parent { child }) => {
-        // Parent also sets pgid to handle race
-        let _ = setpgid(child, child);
-        Ok(child)
-    }
-    Err(e) => Err(e.into()),
-}
-```
+**Why the tier stays `ProcessGroupOnly`**: all three of the tier's capability
+predicates are correct for this container (`supports_atomic_freeze() == false`,
+`is_escape_proof() == false`, `requires_pid_enumeration() == true`).
+`PartialContainment` is unavailable because its contract includes "processes
+cannot escape containment". A fourth variant was considered and rejected: it
+would answer all three predicates identically to `ProcessGroupOnly`, giving
+consumers nothing new while splitting the code from the spec's three-variant
+tier table. The vocabulary defect is in the _name_ — the two sibling variants
+are named for capability, this one for a mechanism — and is addressed in the
+variant's own documentation.
 
 ### Key Source Files
 
-- `crates/ah-proc-contain/src/macos/mod.rs`
-- `crates/ah-proc-contain/src/macos/pgroup/mod.rs`
-- `crates/ah-proc-contain/src/macos/pgroup/container.rs`
-- `crates/ah-proc-contain/src/macos/pgroup/spawn.rs`
-- `crates/ah-proc-contain/src/macos/pgroup/enumerate.rs`
+- `crates/ah-proc-contain/src/macos/mod.rs` — module docs; the tier argument
+- `crates/ah-proc-contain/src/macos/tree.rs` — PPID discovery and
+  identity-checked signal delivery
+- `crates/ah-proc-contain/src/macos/container.rs` — the trait implementation
+- `crates/ah-proc-contain/src/macos/tests.rs` — tests, including the
+  session-escaping fixture
 
 ### Verification
 
-- [ ] `cargo test -p ah-proc-contain --features macos` — All macOS tests pass
-- [ ] `cargo test -p ah-proc-contain test_pgroup_tier` — Reports ProcessGroupOnly tier
-- [ ] `cargo test -p ah-proc-contain test_pgroup_spawn` — Process starts in new group
-- [ ] `cargo test -p ah-proc-contain test_pgroup_child_inherits` — Child inherits group
-- [ ] `cargo test -p ah-proc-contain test_pgroup_killpg` — killpg terminates group
-- [ ] `cargo test -p ah-proc-contain test_pgroup_enumerate` — Lists PIDs in group
+- [x] `just test-rust-package ah-proc-contain` — All macOS tests pass
+- [x] `the_macos_container_reports_process_group_only` — Reports ProcessGroupOnly tier
+- [x] `the_reported_tier_describes_this_containers_real_capabilities` — The
+      reported tier's predicates match what the container actually does
+- [x] `the_spawned_tree_is_enumerated_and_killed` — Process starts in a new
+      group, its grandchild is enumerated, and `kill()` removes both
+- [x] `a_setsid_escapee_that_ignores_graceful_signals_is_still_terminated` — A
+      descendant in a different session **and** process group that ignores
+      SIGTERM/SIGHUP/SIGINT is terminated
+- [x] `a_reparented_helper_observed_before_the_root_died_is_still_terminated` —
+      Membership survives the root's death
+- [x] `a_recycled_pid_is_not_signalled_in_place_of_the_process_that_left` — A
+      stale (PID, start-time) identity is never signalled
+- [x] `freeze_and_thaw_refuse_rather_than_pretending` — `FreezeNotSupported`
+- [x] `attaching_to_an_illegal_or_dead_root_is_refused` — PID 0, PID 1 and self
+      are rejected as container roots
 
 ---
 

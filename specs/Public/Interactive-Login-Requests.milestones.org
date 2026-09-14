@@ -42,12 +42,15 @@
     - test_name: test_login_status_lifecycle_transitions
       description: LoginStatus permits Pending→Completed|Expired|Withdrawn and rejects transitions out of terminal states
       status: passing
+      file: crates/ah-rest-api-contract/src/types.rs
     - test_name: test_create_login_request_record
       description: A top-level LoginRequest can be created without a task or session and round-trips through the tenant-scoped store
       status: passing
+      file: crates/ah-local-db/src/models.rs
     - test_name: e2e_login_request_rest_resource
       description: REST create/get/list/transition endpoints behave like the feedback resource for a LoginRequest
       status: passing
+      file: crates/ah-rest-server/tests/login_request_rest_resource.rs
 
 ** M1: Detection Raises The Request + Requester Park/Resume
    :PROPERTIES:
@@ -67,12 +70,15 @@
     - test_name: test_session_await_login_parks_and_emits_login_required
       description: Session::await_login goes Dormant, sets awaiting_input, and emits SessionAwaitingInput plus LoginRequired correlated by request id
       status: passing
+      file: crates/ah-running-agent/tests/login_required_park_release.rs
     - test_name: test_ensure_authenticated_raises_login_request_on_fallback
       description: When the fast path fails, ensure_authenticated raises a LoginRequest instead of driving the interactive tail
       status: passing
+      file: crates/ah-cli/src/login_acquisition/tests.rs
     - test_name: e2e_ah_ask_blocks_on_login_request_and_retries
       description: A task-less ah ask hitting an auth error raises a LoginRequest, blocks on it, and retries the provider query once the request completes
       status: passing
+      file: crates/ah-cli/src/login_acquisition/tests.rs
 
 ** M2: Request-Owned Surface Registry + Browser-Lifetime-Tied-To-Request
    :PROPERTIES:
@@ -92,15 +98,19 @@
     - test_name: test_surface_registry_keyed_by_request_id
       description: Concurrent LoginRequests each own an isolated surface entry keyed by request id with no global collision
       status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/login_surface_registry.rs
     - test_name: test_login_surface_engine_is_real_chromium_for_all_providers
       description: Every LoginSurface, regardless of provider class, is hosted in a real system Chromium and never in Electron
       status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/login_surface_registry.rs
     - test_name: test_surface_torn_down_on_terminal_transition
       description: The owned surface is alive while Pending and torn down exactly on Completed/Expired/Withdrawn, with no timeout-driven teardown
       status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/login_surface_registry.rs
     - test_name: e2e_login_surface_outlives_arbitrary_timeout
       description: A login surface stays alive past any former AH_LOGIN_TIMEOUT_SECS bound as long as the request remains Pending
       status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/login_surface_registry.rs
 
 ** M3: WebUI Inbox Login Card + Live Surface Embed
    :PROPERTIES:
@@ -117,18 +127,22 @@
     - [ ] On completion render an explicit "✓ Signed in to <provider> — login complete" success state **in place** on the card before it resolves; on carry failure show the inline error and keep the card Pending (never a silent teardown or empty state)
 
 *** Verification
-    - test_name: e2e_login_required_card_appears_in_blocked_bucket
+    - test_name: e2e_login_required_card_appears_in_blocked_bucket: a pending LoginRequest surfaces as a LOGIN REQUIRED card sorted ahead of a later request
       description: A Pending LoginRequest surfaces as a LOGIN REQUIRED blocked-bucket card sorted ahead of async feedback requests
       status: passing
-    - test_name: e2e_login_card_embeds_live_surface
+      file: webui/app/src/components/task-details/cards/__tests__/LoginRequiredCard.test.tsx
+    - test_name: e2e_login_card_embeds_live_surface: the card body embeds the request-scoped noVNC iframe, not a static placeholder
       description: The card body embeds the request-scoped live login surface (novnc iframe / window handoff) rather than a static iframe
       status: passing
-    - test_name: e2e_login_card_shows_explicit_success_state_on_completion
+      file: webui/app/src/components/task-details/cards/__tests__/LoginRequiredCard.test.tsx
+    - test_name: e2e_login_card_shows_explicit_success_state_on_completion: on Completed the card renders an explicit ✓ success state in place, never collapsing to an empty "no active session" state
       description: "On Completed the card renders an explicit ✓ success confirmation in place on the same card before resolving — never collapsing to a bare 'No active remote-view session' empty state (regression for the 2026-07-15 empty-state-on-success observation)"
       status: passing
-    - test_name: e2e_login_card_cancel_withdraws_request
+      file: webui/app/src/components/task-details/cards/__tests__/LoginRequiredCard.test.tsx
+    - test_name: e2e_login_card_cancel_withdraws_request: Cancel transitions the request to Withdrawn and removes the card
       description: Cancelling from the card transitions the LoginRequest to Withdrawn and tears down the surface
       status: passing
+      file: webui/app/src/components/task-details/cards/__tests__/LoginRequiredCard.test.tsx
 
 ** M4: Completion Auto-Detect → Resume Seam
    :PROPERTIES:
@@ -160,9 +174,11 @@
     - test_name: e2e_login_completion_resumes_parked_session
       description: Completion delivers through Session::deliver, resuming the parked session which retries the provider call successfully
       status: passing
+      file: crates/ah-rest-server/tests/login_completion_resume.rs
     - test_name: e2e_login_completion_unblocks_long_poll
       description: A task-less ah ask waiting on the request unblocks and retries when the request completes
       status: passing
+      file: crates/ah-rest-server/tests/login_completion_resume.rs
 
 ** M5: Per-Request Auth + Hosted/Viewer-Centric Surface
    :PROPERTIES:
@@ -181,12 +197,15 @@
     - test_name: test_login_surface_authorized_to_request_owner_only
       description: A non-owner (different WebUI session/tenant) cannot drive or reach another request's login surface
       status: passing
+      file: crates/ah-rest-server/src/handlers/novnc_proxy.rs
     - test_name: e2e_headless_requester_viewer_gets_remote_view
       description: A headless requester with no display raises a LoginRequest and the user opening the Inbox is served a viewer-reachable RemoteView surface
       status: passing
+      file: crates/ah-rest-server/tests/login_viewer_centric_surface.rs
     - test_name: e2e_login_request_survives_process_death
       description: A login-parked session whose process dies is resumable once the durable LoginRequest completes
       status: passing
+      file: crates/ah-running-agent/tests/login_survives_process_death.rs
 
 ** M6: Remove Ad-Hoc /remote-view + Migrate
    :PROPERTIES:
@@ -205,12 +224,15 @@
     - test_name: verify_no_global_remote_view_state_remains
       description: No code path reads or writes the global ah-remote-view-state.json; surface state is request-id-keyed only
       status: passing
+      file: crates/ah-cli/tests/login_request_m6.rs
     - test_name: e2e_no_globally_reachable_remote_view
       description: There is no globally reachable remote-view session; every surface is created, scoped, authorized, and torn down through a LoginRequest
       status: passing
+      file: crates/ah-rest-server/tests/novnc_proxy_auth.rs
     - test_name: e2e_desktop_login_session_uses_login_request
       description: ah desktop login-session drives a LoginRequest end to end with no AH_LOGIN_TIMEOUT_SECS and no global state file
       status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs
 
 * References
   - [[file:Interactive-Login-Requests.md][Interactive-Login-Requests.md]] — the design this plan implements.

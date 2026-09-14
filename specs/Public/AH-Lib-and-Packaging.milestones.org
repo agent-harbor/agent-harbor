@@ -109,6 +109,7 @@
     - test_name: codebase_prompt_uses_repo_local_ah_lib_overlay_by_convention
       description: ah review includes project review fragments from .ah/ah-lib-overlay when no explicit overlay is configured
       status: passed
+      file: crates/ah-cli/src/review.rs
 
 ** M2: Package consolidation — retire CLI/GUI split
    :PROPERTIES:

@@ -1204,6 +1204,25 @@ impl Driver {
                     "executorId": client_id,
                     "registeredToolCount": 0,
                     "guidanceInventory": [],
+                    // Answering `false` makes amp run the FULL bootstrap on
+                    // every handshake, including the re-handshakes its own ping
+                    // watchdog causes (see the `_amp` override in
+                    // `.config/nextest.toml` for the measurement). amp computes
+                    //   k = allowResumeBootstrap === true && resumeBootstrap === true
+                    // and skips buildEnvironmentSnapshot + sendGuidanceSnapshot +
+                    // sendSkillSnapshot when `k`, passing
+                    // `allowResumeBootstrap: hasCompletedBootstrap` — true on the
+                    // second handshake. Answering `true` once this `clientId` has
+                    // completed a bootstrap on this session would therefore delete
+                    // the duplicated block (~64s in the one timestamped e2e
+                    // capture). It would NOT remove the stall that trips the
+                    // watchdog in the first place, which is inside amp's own
+                    // guidance-snapshot filesystem scan.
+                    //
+                    // Left at `false` until someone can produce the e2e
+                    // before/after the change deserves: this host's run-to-run
+                    // spread on the quantity being optimised is larger than the
+                    // effect, so a measurement taken here would not be one.
                     "resumeBootstrap": false,
                     "rejectedTools": []
                 });

@@ -75,11 +75,19 @@
     - [x] Specs: Session-Acquisition strategy + rationale, Login-Acquisition Workflow, "version not pinnable at runtime — detect + support a range"
 
 *** Verification
-    - test_name: gemini-adapter unit suite
-      description: Adapter selectors/verifyLogin/response-extraction against the mock, incl. UI-variant fallbacks
+    - test_name: GeminiAdapter - Selectors
+      description: Adapter selectors against the mock, incl. UI-variant fallbacks
       status: passing
       file: electron-app/src/main/browser-automation/adapters/__tests__/gemini-adapter.test.ts
-    - test_name: automation-rpc unit suite
+    - test_name: GeminiAdapter - verifyLogin with mock Frame
+      description: verifyLogin precedence (logged-out wall first) against a mock Frame
+      status: passing
+      file: electron-app/src/main/browser-automation/adapters/__tests__/gemini-adapter.test.ts
+    - test_name: GeminiAdapter - Integration with mock server
+      description: Response extraction (enumerateMessages/submitPrompt/submitAndWait) against the mock server
+      status: passing
+      file: electron-app/src/main/browser-automation/adapters/__tests__/gemini-adapter.test.ts
+    - test_name: modern browser automation path
       description: awaitLogin params + submit path (stealth init + reload) against mock pages
       status: passing
       file: electron-app/src/main/__tests__/automation-rpc.test.ts
@@ -145,7 +153,6 @@
     - test_name: manual_google_oauth_accepted_linux
       description: Manual/live — Google OAuth completes in the real-browser login window (not rejected as insecure). Validated 2026-07-04: an operator completed a live Google login via =ah desktop login-session --service gemini= (real non-Electron Chromium, surfaced through the WebUI remote view); Google accepted the browser and =verifyLogin= reported authenticated.
       status: passing
-      file: (manual — live, credentialed)
 
 ** M5: Local vs remote surfacing — Linux
    :PROPERTIES:
@@ -164,7 +171,7 @@
     - test_name: local_desktop_detector_matrix_linux
       description: Unit test the detector across {local/remote} × {display present/absent} × {headless/desktop}
       status: passing
-      file: crates/ah-cli/src/display_session.rs (tests)
+      file: crates/ah-cli/src/display_session.rs
 
 ** M6: Best-effort session import (fail-closed) — Linux
    :PROPERTIES:

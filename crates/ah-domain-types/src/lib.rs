@@ -77,5 +77,5 @@ pub use task::{
 pub use workspace::{
     DaemonPaths, detect_workspace_root, get_default_fuse_runtime_dir, get_default_log_dir,
     get_default_mount_point, get_default_socket_path, get_worktree_suffix, is_dev_mode, path_hash,
-    workspace_identifier,
+    workspace_identifier, zfs_clone_mount_component,
 };

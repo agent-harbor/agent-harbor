@@ -182,7 +182,7 @@
 
 ** M0.d: macOS managed-image viability and doctor
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :depends_on: M0.a2 M0.c
    :END:
 
@@ -283,6 +283,7 @@
     - test_name: test_with_desktop_schema_validates
       description: Unit test. Construct valid and invalid DesktopSession JSON payloads and assert the schema validator accepts/rejects them correctly.
       status: passing
+      file: crates/ah-domain-types/src/desktop_session.rs
 
 *** Implementation Details
     The =DesktopSession= struct and its supporting enums (=ExecutionMode=,
@@ -321,6 +322,7 @@
     - test_name: e2e_linux_session_identity_survives_appium_restart
       description: Integration test. Create a Linux desktop session, record its sessionId, kill the Appium process, wait for the session supervisor to restart it, and assert the sessionId is unchanged and a subsequent tree query succeeds.
       status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/session_supervisor.rs
 
 *** Implementation Details
     SessionSupervisor in =session_supervisor.rs= manages DesktopSession objects
@@ -349,10 +351,12 @@
     - test_name: test_error_payload_schema_validates
       description: Unit test. Construct error payloads for each known failure mode and assert they validate against the provisional error schema.
       status: passing
+      file: crates/ah-domain-types/src/desktop_protocol.rs
 
     - test_name: test_read_node_contract_validates
       description: Unit test. Construct read-node JSON payloads for each platform's fixture and assert they validate against the canonical read-node schema.
       status: passing
+      file: crates/ah-domain-types/src/desktop_protocol.rs
 
 *** Implementation Details
     Implemented in =crates/ah-domain-types/src/desktop_protocol.rs=:
@@ -379,6 +383,7 @@
     - test_name: test_artifact_manifest_schema_validates
       description: Unit test. Construct artifact manifests for screenshots, videos, and OCR results and assert they validate against the provisional schema.
       status: passing
+      file: crates/ah-domain-types/src/desktop_artifacts.rs
 
 *** Implementation Details
     - =ArtifactType= enum with =screenshot=, =video=, =ocr= variants (snake_case serialization).
@@ -431,7 +436,8 @@
 *** Verification
     - test_name: e2e_linux_appium_crash_recovery_preserves_session
       description: Integration test. Create a Linux desktop session, perform one successful read, kill the Appium process, and assert that the session supervisor restarts Appium and a second read succeeds within the timeout without creating a new sessionId.
-      status: pass
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/appium_manager.rs
 
 *** Implementation Details
     AppiumManager (appium_manager.rs) provides per-session Appium process
@@ -1063,6 +1069,7 @@
     - test_name: test_agent_owned_profile_contract_schema_validates
       description: Unit test. Construct valid agent-owned profile configurations and login-continuation request/response payloads and assert they validate against the contract schema.
       status: passing
+      file: crates/ah-domain-types/src/browser_profile.rs
 
 *** Implementation Details
     Agent-owned browser profile types (AgentBrowserProfile, BrowserEngine, ProfileState) and
@@ -1373,30 +1380,37 @@
     - test_name: typing_cadence_opts_resolve_uses_preset_when_empty
       description: =TypingCadenceOpts::default()= resolves to the Thoughtful preset sampler bit-for-bit.
       status: completed
+      file: crates/ah-domain-types/src/desktop_cadence.rs
 
     - test_name: typing_cadence_opts_resolve_applies_overrides
       description: Layering =target_wpm = Some(100.0)= over the Texting preset overrides only that field; every other Texting field is preserved.
       status: completed
+      file: crates/ah-domain-types/src/desktop_cadence.rs
 
     - test_name: typing_cadence_opts_serde_round_trip
       description: A fully-populated =TypingCadenceOpts= JSON-round-trips without losing any field, including the backend-strictness hint.
       status: completed
+      file: crates/ah-domain-types/src/desktop_cadence.rs
 
     - test_name: mouse_motion_opts_resolve_uses_preset_when_empty
       description: =MouseMotionOpts::default()= resolves to the Default preset sampler bit-for-bit.
       status: completed
+      file: crates/ah-domain-types/src/desktop_cadence.rs
 
     - test_name: mouse_motion_opts_resolve_applies_overrides
       description: Layering =duration_ms = Some((50, 80))= over the Careful preset overrides only that field; every other Careful field is preserved.
       status: completed
+      file: crates/ah-domain-types/src/desktop_cadence.rs
 
     - test_name: mouse_motion_opts_serde_round_trip
       description: A fully-populated =MouseMotionOpts= JSON-round-trips without losing any field.
       status: completed
+      file: crates/ah-domain-types/src/desktop_cadence.rs
 
     - test_name: test_cadence_motion_round_trip_through_request
       description: =DesktopRequest::{Type,Click,Drag}= variants carrying populated cadence/motion JSON-round-trip without losing any field; guards the =#[serde(default, skip_serializing_if = "Option::is_none")]= wiring on the new variants' fields.
       status: completed
+      file: crates/ah-domain-types/src/desktop_requests.rs
 
     - test_name: test_{type,click,drag}_request_backward_compat_without_{cadence,motion}
       description: Pre-M8.a clients that send a =desktop_type= / =desktop_click= / =desktop_drag= request without the new optional field continue to deserialize, with the new field set to =None=.
@@ -1533,11 +1547,13 @@
     - test_name: test_desktop_request_human_attention_publishes_notification
       description: Script call results in a persisted Notification with correct kind, source, urgency, and visual_handoff_url pointing at the active RustDesk session.
       status: passing
+      file: crates/ah-notification-routing/src/request_attention.rs
       note: =ah-notification-routing::request_attention::tests::test_desktop_request_human_attention_publishes_notification= drives the wrapper through =MockNotificationRouter= and asserts the recorded =NewNotification= carries =NotificationKind::AutomationTwoFactor=, =NotificationSource::Automation= with the desktop session id / script as audit fields, =Urgency::High=, and =payload.extras.visual_handoff_url= populated by the =DesktopHandoffUrlResolver= mock.
 
     - test_name: test_desktop_request_human_attention_session_pause
       description: Idle reaper does not fire on the session while requestHumanAttention is pending.
       status: passing
+      file: crates/ah-notification-routing/src/request_attention.rs
       note: =ah-notification-routing::request_attention::tests::test_desktop_request_human_attention_session_pause= threads a =CountingTtlGuard= through the wrapper and asserts the pause / resume call counts come out balanced on the success path (the same =TtlPauseGuard= RAII guard from Phase C M11 covers the timeout / panic exit paths).
 
     - test_name: e2e_desktop_login_handoff
@@ -1599,6 +1615,7 @@
     - test_name: test_desktop_session_bind_metadata
       description: bind sets platform_bindings; show returns the bound platform; existing sessions without bindings still load.
       status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/session_supervisor.rs
       note: Covered in two places. The pure-supervisor path is
         =ah_cli::use_cmd::desktop::session_supervisor::tests::test_desktop_session_bind_metadata=
         — drives =set_platform_account= / =add_platform_binding= /

@@ -119,6 +119,9 @@ const MILESTONE_STATUSES = [
   'partially_completed',
   'completed',
   'blocked',
+  // Terminal: the milestone's product path was retired and will never be
+  // implemented. See `ah-lib/specs/Milestones-Files.md` §"Terminal statuses".
+  'superseded',
   'done',
 ];
 

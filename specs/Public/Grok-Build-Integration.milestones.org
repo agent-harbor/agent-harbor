@@ -330,6 +330,7 @@
     - test_name: test_grok_wrappable_by_record
       description: ah grok --help exposes --non-interactive, --no-sandbox, --cwd, --llm-api
       status: done
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
 
 ** M7: ACP Mode Test Infrastructure
    :PROPERTIES:
@@ -354,15 +355,18 @@
     - test_name: e2e_grok_acp_handshake
       description: ACP initialize/handshake completes with grok agent stdio
       status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs
 
     - test_name: e2e_grok_simple_prompt_response
       description: Basic prompt/response flow against LLM API Proxy scenario
       status: done
       notes: Strengthened 2026-06-30 to require EndTurn and exact assistant text from the Grok LLM API Proxy scenario; verified live with real grok binary/auth.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs
 
     - test_name: test_agent_capabilities_grok
       description: AgentCapabilities correctly reports Grok feature flags
       status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs
 
 ** M8: Session File Watcher
    :PROPERTIES:
@@ -398,7 +402,7 @@
     - test_name: test_grok_infer_agent_type_from_path
       description: infer_agent_type_from_path recognizes Grok session directories
       status: done
-      file: crates/ah-agents/src/session_watchers/mod.rs
+      file: crates/ah-agents/src/session_watchers/grok.rs
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
@@ -791,14 +795,17 @@
     - test_name: test_grok_monitoring_capability_full
       description: ah agent record + ah grok records monitoring.event_fusion full when monitoring enabled
       status: passed 2026-07-02 — =just test-rust-single test_grok_monitoring_capability_full= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
+      file: crates/ah-tui/tests/snapshot_indicator_integration.rs
 
     - test_name: test_grok_monitoring_capability_degraded
       description: ah grok --no-monitoring records event_fusion session-files-only without claiming LlmRequest capture
       status: passed 2026-07-02 — =just test-rust-single test_grok_monitoring_capability_degraded= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
+      file: crates/ah-tui/tests/snapshot_indicator_integration.rs
 
     - test_name: verify_just_test_mitm_grok_documented
       description: just test-mitm-grok target exists and Monitoring Transport doc lists Grok findings
       status: passed 2026-07-02 — =just test-rust-single verify_just_test_mitm_grok_documented= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
+      file: crates/ah-cli/tests/milestone_lint_grok_session_format_docs.rs
 
 ** M18: Full Credentials Management Parity
    :PROPERTIES:
@@ -939,6 +946,7 @@
     - test_name: session_format_roundtrip_grok
       description: Session format roundtrip tests pass for Grok session files
       status: passed — =just test-rust-package acp-client-runs-scenario -E '"test(/session_format_roundtrip_grok|matrix_harness_parity_grok_acp_and_native_tui|test_grok_openai_tool_call_format|test_timeline_construction_all_agent_types|test_agent_type_properties|test_agent_type_serialization|native_session_home_uses_isolated_ah_home_agent_dir|multi_role_agreement_scenarios_use_main_agent_api_key/)"'=; =session_format_roundtrip_grok= passed with Grok JSONL structure and tool-call/tool-result correlation assertions.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_format_roundtrip.rs
 
     - test_name: review_agent_grok_cli_selection
       description: ah review command parsing, launcher argv, and credential preservation support Grok

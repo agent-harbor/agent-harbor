@@ -225,6 +225,33 @@ fn lint_file(path: &Path, check_tests: bool, check_paths: bool) -> anyhow::Resul
     Ok(result)
 }
 
+/// The pre-commit `milestone-lint` hook's verdict on one file, as error
+/// messages. An empty vector means the hook would accept the file.
+///
+/// This reproduces exactly what the hook runs — plain `ah lint <file>`, i.e.
+/// `--check-tests` and `--check-paths` OFF — because the hook's gate is that
+/// command's exit code, and `run` above exits non-zero on errors only
+/// (warnings are informational). Callers that need the stricter modes should
+/// invoke `run` with the corresponding `LintArgs`.
+///
+/// Exposed so the repository can assert properties of its own lint
+/// configuration in-process rather than by shelling out to a built `ah`
+/// binary; see `crates/ah-cli/tests/milestone_lint_exclude_list.rs`, which
+/// holds `.pre-commit-config.yaml`'s `milestone-lint` exclude list to the set
+/// of files that genuinely fail. Returns only the messages, not the internal
+/// diagnostic types, so the rule structs stay private.
+pub fn plain_lint_errors(path: &Path) -> anyhow::Result<Vec<String>> {
+    let result = lint_file(path, false, false)?;
+    Ok(result
+        .errors
+        .into_iter()
+        .map(|error| match error.line {
+            Some(line) => format!("line {}: {}", line, error.message),
+            None => error.message,
+        })
+        .collect())
+}
+
 /// Print lint results for a file.
 fn print_result(path: &Path, result: &LintResult) {
     if result.errors.is_empty() && result.warnings.is_empty() {

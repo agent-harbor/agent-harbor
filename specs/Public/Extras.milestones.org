@@ -1346,9 +1346,24 @@
       description: (D10) The TypeScript `ApiClient.browseMarketplace({ registry, q })` method issues a GET to `/api/v1/marketplace/extras` with the registry + search query params (and omits the query string entirely when no options are given), and round-trips the capability-audit surface (MCP host, credential scopes, plugins) through the typed `MarketplaceBrowseResponse`. Two Vitest cases against a fetch mock, passing (full rest-client suite: 155 tests green, typecheck clean).
       status: passing
       notes: D10 landed. Mirrors the D9 `listExtras` idiom; new `MarketplaceExtraSummary` / `MarketplaceBrowseResponse` types exported from the package index.
-    - test_name: marketplace catalog render (node --import tsx --test)
+    - test_name: catalog renders each Extra with its declared capability + credential-scope review
       file: apps/agent-harbor.com/test/marketplace-page.test.tsx
-      description: (D10) The `/marketplace` page's presentational `MarketplaceCatalog` component renders each published Extra with its capability/credential-scope review panel (privileged badge, MCP host, credential scope + inject target, plugin, publisher), filters by a case-insensitive search query, and shows the empty-result / no-Extras-published notices. Four `renderToStaticMarkup` tests via the app's existing `node --import tsx --test` harness, all passing; the app also type-checks (`tsc --noEmit`) and builds (`next build` — `/marketplace` prerenders static).
+      description: (D10) The `/marketplace` page's presentational `MarketplaceCatalog` component renders each published Extra with its capability/credential-scope review panel (privileged badge, MCP host, credential scope + inject target, plugin, publisher), and the plain Extra shows the no-capabilities notice. A `renderToStaticMarkup` test via the app's existing `node --import tsx --test` harness.
+      status: passing
+    - test_name: search query filters the catalog by name/description (case-insensitive)
+      file: apps/agent-harbor.com/test/marketplace-page.test.tsx
+      description: (D10) A case-insensitive search query narrows the rendered catalog to the matching Extra and updates the catalog count.
+      status: passing
+    - test_name: a non-matching search shows the empty-result notice
+      file: apps/agent-harbor.com/test/marketplace-page.test.tsx
+      description: (D10) A search term that matches no published Extra renders the empty-result notice instead of a catalog count.
+      status: passing
+    - test_name: an empty registry shows the no-Extras-published notice
+      file: apps/agent-harbor.com/test/marketplace-page.test.tsx
+      description: (D10) A registry with no published Extras renders the no-Extras-published notice.
+      status: passing
+    - test_name: yarn workspace @agent-harbor/agent-harbor.com build
+      description: (D10) The static-export marketing app builds (`next build`) with the marketplace page included — `/marketplace` prerenders static.
       status: passing
       notes: D10 landed. The static-export marketing app has no Vitest/RTL runner; rather than add one (and churn `yarn.lock`), the page test mirrors the app's pre-existing `renderToStaticMarkup` node:test pattern with zero new dependencies. The live-fetch wrapper `MarketplaceBrowser` (`'use client'`, fetches `GET /api/v1/marketplace/extras` directly) is a thin shell over the tested catalog; its data path is the browse endpoint + client method proven above.
 
