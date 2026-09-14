@@ -822,6 +822,40 @@
         shellHook = mkDevShellHook "lean development environment";
       };
 
+      # Unit/HTTP fixtures that do not launch agents or GUI/helper binaries can
+      # use the normal just test-rust-package-focused wrapper without first
+      # downloading the entire historical agent-version matrix. Keep compiler,
+      # nextest and native libraries shared with the full development shell.
+      # Full workspace and agent integration checks still require .#default.
+      devShells.rust-focused = pkgs.mkShell {
+        buildInputs =
+          cargoTools
+          ++ autotoolsBuildDeps
+          ++ nativeBuildTools
+          ++ [
+            rustToolchain
+            pythonEnv
+            pkgs.just
+            pkgs.git
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.findutils
+            pkgs.gnused
+            pkgs.gnugrep
+            pkgs.gawk
+            pkgs.jq
+            pkgs.tmux
+            pkgs.postgresql_16
+            pkgs.cmake
+            pkgs.fontconfig
+            pkgs.freetype
+          ];
+        shellHook = ''
+          export AH_DEV_MODE=1
+          echo "Agent Harbor focused Rust development environment loaded. Use just test-* targets."
+        '';
+      };
+
       devShells.ci = ciShell;
 
       # Compatibility alias for existing recipes or long-lived session

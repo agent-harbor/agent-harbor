@@ -445,6 +445,23 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
+    /// Serve one locally owned Codex subscription without exporting its login
+    CodexCredentialHolder {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:18083")]
+        listen: std::net::SocketAddr,
+    },
+    /// Route personal-first Codex Responses requests through shared credential holders
+    CredentialPool {
+        /// Operator-owned JSON policy; keys are read from private files
+        #[arg(long)]
+        config: PathBuf,
+
+        /// Bind address (use loopback behind an authenticated HTTPS/Tailnet front door)
+        #[arg(long, default_value = "127.0.0.1:18082")]
+        listen: std::net::SocketAddr,
+    },
     /// Run a proxy server that forwards requests to real LLM APIs
     Proxy {
         /// Port to bind the proxy server to
@@ -744,6 +761,83 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::CodexCredentialHolder { config, listen } => {
+            let holder = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let policy = serde_json::from_slice(&std::fs::read(config)?)?;
+                llm_api_proxy::credential_pool::holder::CodexCredentialHolder::open(policy)
+            })
+            .await??;
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            tracing::info!(address = %listener.local_addr()?, "Codex credential holder listening");
+            axum::serve(listener, holder.router()).await?;
+        }
+        Commands::CredentialPool { config, listen } => {
+            #[cfg(unix)]
+            let policy_path = config.clone();
+            let pool = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let policy = serde_json::from_slice(&std::fs::read(config)?)?;
+                llm_api_proxy::credential_pool::CredentialPool::open(policy)
+            })
+            .await??;
+            // SIGHUP re-reads the policy and swaps it in without dropping a
+            // connection, the conventional reload signal for a daemon. Only the
+            // process owner or root can send it, so it adds no remote management
+            // surface. A rejected policy is logged and the previous one kept.
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut hangups = signal(SignalKind::hangup())?;
+                // SIGUSR1 forgets recorded exhaustion and broken-account
+                // cooldowns, for accounts that recovered ahead of schedule.
+                let mut user1 = signal(SignalKind::user_defined1())?;
+                let faults_pool = pool.clone();
+                tokio::spawn(async move {
+                    while user1.recv().await.is_some() {
+                        let pool = faults_pool.clone();
+                        match tokio::task::spawn_blocking(move || pool.forget_recorded_faults())
+                            .await
+                        {
+                            Ok(Ok(cleared)) => tracing::info!(
+                                accounts = %cleared.join(","),
+                                "Credential pool forgot recorded faults"
+                            ),
+                            Ok(Err(error)) => tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "Credential pool could not forget recorded faults"
+                            ),
+                            Err(error) => {
+                                tracing::warn!(%error, "Credential pool fault reset task failed")
+                            }
+                        }
+                    }
+                });
+                let reload_pool = pool.clone();
+                tokio::spawn(async move {
+                    while hangups.recv().await.is_some() {
+                        let pool = reload_pool.clone();
+                        let path = policy_path.clone();
+                        let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                            let policy = serde_json::from_slice(&std::fs::read(&path)?)?;
+                            pool.reload(policy)
+                        })
+                        .await;
+                        match outcome {
+                            Ok(Ok(())) => tracing::info!("Credential pool policy reloaded"),
+                            Ok(Err(error)) => tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "Credential pool reload rejected; still serving the previous policy"
+                            ),
+                            Err(error) => {
+                                tracing::warn!(%error, "Credential pool reload task failed")
+                            }
+                        }
+                    }
+                });
+            }
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            tracing::info!(address = %listener.local_addr()?, "Credential pool listening");
+            axum::serve(listener, pool.router()).await?;
+        }
         Commands::Proxy {
             port,
             host,

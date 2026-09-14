@@ -6,6 +6,7 @@ pub mod backends;
 pub mod browser_backend;
 pub mod config;
 pub mod converters;
+pub mod credential_pool;
 pub mod cursor_proto;
 pub mod error;
 pub mod expected_events;

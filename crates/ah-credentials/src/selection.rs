@@ -33,7 +33,7 @@
 //!    policy for its agent without touching the framework.
 
 use crate::rotation::RotationState;
-use crate::types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo};
+use crate::types::{Account, AccountStatus, AgentSoftware, RateLimitInfo};
 use chrono::{DateTime, Utc};
 
 /// Per-account runtime input to the policy. Pairs registry state with
@@ -139,32 +139,7 @@ pub fn score_account(
         }
     }
 
-    let mut score = 0.0;
-
-    // -------- weekly_pressure --------
-    // "How urgent is it to use this account before its window resets?"
-    // Requires both a known cap and a known reset time. Until a provider
-    // adapter populates these, the pressure term is silently 0 — which
-    // is the right neutral default for "we don't know".
-    score += weekly_pressure_score(&candidate.account.telemetry, weights, now);
-
-    // -------- new_window_bonus --------
-    // "Was this account's window reset recently? Burning a fresh window
-    // early is the highest-EV thing we can do for weekly depletion."
-    // Approximated from `reset_at - <typical window length>` once an
-    // adapter records the window length; today only zero-contribution.
-    score += new_window_bonus_score(&candidate.account.telemetry, weights, now);
-
-    // -------- five_hour_risk (rolling-cap risk) --------
-    // Penalises low headroom × current concurrent load. Quadratic in
-    // inverse headroom matches the observed shape where the last 10%
-    // of the cap is where 429s appear in clusters.
-    score -= five_hour_risk_score(candidate, weights);
-
-    // -------- failure_backoff --------
-    // Outside the hard back-off window, soft-penalise accounts that have
-    // recently misbehaved so the policy prefers a healthy alternative.
-    score -= failure_backoff_score(&candidate.account.telemetry, weights);
+    let mut score = score_observed(&ObservedCapacity::from_candidate(candidate), weights, now);
 
     // -------- rotation jitter --------
     if Some(candidate_index) == preferred_index {
@@ -174,91 +149,139 @@ pub fn score_account(
     Some(score)
 }
 
-fn weekly_pressure_score(
-    telemetry: &HealthTelemetry,
+/// The inputs every scoring term needs, independent of where they came from.
+///
+/// [`score_account`] derives these from a registry [`Account`]. Callers that
+/// observe capacity themselves, such as the credential pool reading provider
+/// rate-limit headers off live traffic, supply them directly to
+/// [`score_observed`] instead of fabricating a registry account.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ObservedCapacity {
+    /// Remaining share of the current window, in `[0, 1]`, when known.
+    pub remaining_fraction: Option<f64>,
+    /// When the current window resets, when known.
+    pub reset_at: Option<DateTime<Utc>>,
+    /// Length of the window that `reset_at` ends, when known.
+    pub window_seconds: Option<u32>,
+    /// Requests or sessions currently using the account.
+    pub concurrent_sessions: u32,
+    /// Consecutive failures attributed to the account itself.
+    pub consecutive_failures: u32,
+}
+
+impl ObservedCapacity {
+    fn from_candidate(candidate: &AccountCandidate) -> Self {
+        let telemetry = &candidate.account.telemetry;
+        let rl = telemetry.rate_limits.as_ref();
+        Self {
+            remaining_fraction: rl.and_then(remaining_fraction),
+            reset_at: rl.and_then(|rl| rl.reset_at),
+            window_seconds: rl.and_then(|rl| rl.window_seconds),
+            concurrent_sessions: candidate.concurrent_sessions,
+            consecutive_failures: telemetry.consecutive_failures,
+        }
+    }
+}
+
+/// Remaining share of an account's window from whichever telemetry its
+/// provider supplies.
+///
+/// Anthropic reports request counts; the ChatGPT Codex backend reports only a
+/// consumed percentage (`x-codex-primary-used-percent`). Every term below used
+/// to require counts, so for Codex accounts they silently contributed nothing
+/// and selection degraded to round-robin even with telemetry flowing. Counts
+/// still win when present, keeping count-based scoring exactly as before.
+fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
+    match (rl.requests_limit, rl.requests_remaining) {
+        (Some(limit), Some(remaining)) if limit > 0 => {
+            Some((remaining as f64 / limit as f64).clamp(0.0, 1.0))
+        }
+        _ => rl.usage_percent.map(|used| (1.0 - f64::from(used) / 100.0).clamp(0.0, 1.0)),
+    }
+}
+
+/// Score an account from directly observed capacity. Higher is better.
+///
+/// This is the whole soft policy, without the registry-specific hard exclusions
+/// (inactive status, back-off windows, credential expiry, the concurrency cap)
+/// and without rotation jitter; callers apply those in their own terms.
+pub fn score_observed(
+    capacity: &ObservedCapacity,
     weights: &PolicyWeights,
     now: DateTime<Utc>,
 ) -> f64 {
-    let Some(rl) = telemetry.rate_limits.as_ref() else {
+    // "How urgent is it to use this account before its window resets?"
+    weekly_pressure_score(capacity, weights, now)
+        // "Was this window reset recently? Burning a fresh window early is the
+        // highest-value thing for depletion."
+        + new_window_bonus_score(capacity, weights, now)
+        // Low headroom under concurrent load is where limit errors cluster.
+        - five_hour_risk_score(capacity, weights)
+        // Prefer healthy alternatives to accounts that recently misbehaved.
+        - failure_backoff_score(capacity, weights)
+}
+
+fn weekly_pressure_score(
+    capacity: &ObservedCapacity,
+    weights: &PolicyWeights,
+    now: DateTime<Utc>,
+) -> f64 {
+    // Requires remaining share, a reset time, and the window it ends. Until an
+    // adapter supplies all three, the neutral "we don't know" is zero.
+    let (Some(remaining_quota_fraction), Some(reset_at), Some(total_window_secs)) = (
+        capacity.remaining_fraction,
+        capacity.reset_at,
+        window_total_seconds(capacity),
+    ) else {
         return 0.0;
     };
-    // Need cap, remaining, and reset_at to compute pressure.
-    let (limit, remaining, reset_at) = match (rl.requests_limit, rl.requests_remaining, rl.reset_at)
-    {
-        (Some(l), Some(r), Some(reset)) if l > 0 => (l as f64, r as f64, reset),
-        _ => return 0.0,
-    };
-    let remaining_quota_fraction = (remaining / limit).clamp(0.0, 1.0);
-    let total_window_secs = window_total_seconds(rl, reset_at).unwrap_or(0.0);
-    if total_window_secs <= 0.0 {
-        return 0.0;
-    }
     let remaining_time_secs = (reset_at - now).num_seconds().max(0) as f64;
     let remaining_time_fraction = (remaining_time_secs / total_window_secs).max(EPS);
     let pressure = remaining_quota_fraction / remaining_time_fraction;
     if pressure <= 0.0 {
         return 0.0;
     }
-    let log_pressure = pressure.log2().clamp(-2.0, 5.0);
-    log_pressure * weights.w_pressure
+    pressure.log2().clamp(-2.0, 5.0) * weights.w_pressure
 }
 
 fn new_window_bonus_score(
-    telemetry: &HealthTelemetry,
+    capacity: &ObservedCapacity,
     weights: &PolicyWeights,
     now: DateTime<Utc>,
 ) -> f64 {
-    let Some(rl) = telemetry.rate_limits.as_ref() else {
+    let (Some(reset_at), Some(total_window_secs)) =
+        (capacity.reset_at, window_total_seconds(capacity))
+    else {
         return 0.0;
     };
-    let Some(reset_at) = rl.reset_at else {
-        return 0.0;
-    };
-    let Some(total_window_secs) = window_total_seconds(rl, reset_at) else {
-        return 0.0;
-    };
-    if total_window_secs <= 0.0 {
-        return 0.0;
-    }
     // Window started at reset_at - total_window_secs (single billing window).
     let window_started_at = reset_at - chrono::Duration::seconds(total_window_secs as i64);
     let time_into_window = (now - window_started_at).num_seconds().max(0) as f64;
     if time_into_window >= weights.fresh_window_seconds {
         return 0.0;
     }
-    let freshness = 1.0 - (time_into_window / weights.fresh_window_seconds);
-    freshness * weights.w_fresh
+    (1.0 - time_into_window / weights.fresh_window_seconds) * weights.w_fresh
 }
 
-fn five_hour_risk_score(candidate: &AccountCandidate, weights: &PolicyWeights) -> f64 {
-    let rl = match candidate.account.telemetry.rate_limits.as_ref() {
-        Some(rl) => rl,
-        None => {
-            // No telemetry → the only risk signal we have is concurrent
-            // session count. Light linear penalty so that two accounts
-            // with no telemetry but different loads still rank correctly.
-            return (candidate.concurrent_sessions as f64) * weights.w_risk * 0.1;
-        }
+fn five_hour_risk_score(capacity: &ObservedCapacity, weights: &PolicyWeights) -> f64 {
+    let Some(headroom_fraction) = capacity.remaining_fraction else {
+        // No headroom signal: the only risk visible is concurrent load. A light
+        // linear penalty still ranks two unobserved accounts by their load.
+        return f64::from(capacity.concurrent_sessions) * weights.w_risk * 0.1;
     };
-    let headroom_fraction = match (rl.requests_limit, rl.requests_remaining) {
-        (Some(limit), Some(remaining)) if limit > 0 => {
-            (remaining as f64 / limit as f64).clamp(0.0, 1.0)
-        }
-        _ => {
-            return (candidate.concurrent_sessions as f64) * weights.w_risk * 0.1;
-        }
-    };
+    // Quadratic in inverse headroom: the last tenth of a cap is where limit
+    // errors arrive in clusters.
     let inv_headroom = 1.0 / headroom_fraction.max(EPS);
-    inv_headroom * inv_headroom * (candidate.concurrent_sessions as f64 + 1.0) * weights.w_risk
+    inv_headroom * inv_headroom * (f64::from(capacity.concurrent_sessions) + 1.0) * weights.w_risk
 }
 
-fn failure_backoff_score(telemetry: &HealthTelemetry, weights: &PolicyWeights) -> f64 {
-    let failures = telemetry.consecutive_failures as f64;
+fn failure_backoff_score(capacity: &ObservedCapacity, weights: &PolicyWeights) -> f64 {
+    let failures = f64::from(capacity.consecutive_failures);
     failures * failures * weights.w_backoff
 }
 
-fn window_total_seconds(rl: &RateLimitInfo, _reset_at: DateTime<Utc>) -> Option<f64> {
-    rl.window_seconds.map(|seconds| seconds as f64).filter(|seconds| *seconds > 0.0)
+fn window_total_seconds(capacity: &ObservedCapacity) -> Option<f64> {
+    capacity.window_seconds.map(f64::from).filter(|seconds| *seconds > 0.0)
 }
 
 const EPS: f64 = 1e-6;
@@ -692,6 +715,116 @@ mod tests {
             }],
             "Auto selection should consume explicit window pressure, not input order"
         );
+    }
+
+    /// Codex reports only a consumed percentage, never request counts.
+    fn percent_only(used: u8, resets_in: chrono::Duration) -> RateLimitInfo {
+        RateLimitInfo {
+            requests_used: None,
+            requests_limit: None,
+            requests_remaining: None,
+            reset_at: Some(now() + resets_in),
+            window_seconds: Some(7 * 24 * 60 * 60),
+            observed_at: now(),
+            usage_percent: Some(used),
+        }
+    }
+
+    #[test]
+    fn percentage_only_telemetry_drives_window_pressure() {
+        // Regression: every soft term used to require request counts, so Codex
+        // accounts contributed nothing and selection fell back to input order.
+        let weights = PolicyWeights::default();
+        // Waste means a lot left and little time to use it. 70% of a weekly
+        // allowance with a day to go will mostly expire unused at any normal
+        // pace, so it must be spent before 90% that has six more days.
+        let mut expiring = cand("resets-tomorrow", 0);
+        expiring.account.telemetry.rate_limits = Some(percent_only(30, chrono::Duration::days(1)));
+        let mut fresh = cand("resets-in-six-days", 0);
+        fresh.account.telemetry.rate_limits = Some(percent_only(10, chrono::Duration::days(6)));
+
+        let expiring_score = score_account(&expiring, &weights, now(), None, 0).unwrap();
+        let fresh_score = score_account(&fresh, &weights, now(), None, 1).unwrap();
+        assert!(
+            expiring_score > fresh_score,
+            "70% left that expires tomorrow must be spent before 90% left for six more days: \
+             expiring={expiring_score} fresh={fresh_score}"
+        );
+
+        // By contrast 20% left with a day to go is roughly on pace and near its
+        // cap, so the policy rightly does not chase it: that is not waste.
+        let mut on_pace = cand("on-pace", 0);
+        on_pace.account.telemetry.rate_limits = Some(percent_only(80, chrono::Duration::days(1)));
+        assert!(score_account(&on_pace, &weights, now(), None, 0).unwrap() < fresh_score);
+
+        assert_eq!(
+            select_assignments(
+                &[fresh, expiring],
+                1,
+                &weights,
+                &RotationState::new(),
+                &AgentSoftware::Codex,
+                now(),
+            ),
+            vec![AccountAssignment {
+                slot: 0,
+                account_name: "resets-tomorrow".to_string(),
+            }],
+        );
+    }
+
+    #[test]
+    fn percentage_only_telemetry_drives_headroom_risk() {
+        let weights = PolicyWeights::default();
+        let low = ObservedCapacity {
+            remaining_fraction: Some(0.05),
+            concurrent_sessions: 1,
+            ..Default::default()
+        };
+        let ample = ObservedCapacity {
+            remaining_fraction: Some(0.9),
+            concurrent_sessions: 1,
+            ..Default::default()
+        };
+        assert!(score_observed(&low, &weights, now()) < score_observed(&ample, &weights, now()));
+
+        let mut near_cap = cand("near-cap", 1);
+        near_cap.account.telemetry.rate_limits = Some(percent_only(95, chrono::Duration::days(3)));
+        let mut unobserved = cand("unobserved", 1);
+        unobserved.account.telemetry.rate_limits = None;
+        assert!(
+            score_account(&near_cap, &weights, now(), None, 0).unwrap()
+                < score_account(&unobserved, &weights, now(), None, 1).unwrap(),
+            "an account at 95% of its cap under load is riskier than one with no signal"
+        );
+    }
+
+    #[test]
+    fn request_counts_take_precedence_over_percentage() {
+        // Both supplied and disagreeing: counts are the more precise source and
+        // must keep scoring exactly as it was before percentages were read.
+        let rl = RateLimitInfo {
+            requests_used: Some(10),
+            requests_limit: Some(100),
+            requests_remaining: Some(90),
+            reset_at: None,
+            window_seconds: None,
+            observed_at: now(),
+            usage_percent: Some(99),
+        };
+        assert_eq!(remaining_fraction(&rl), Some(0.9));
+        let percent_only = RateLimitInfo {
+            requests_limit: None,
+            requests_remaining: None,
+            ..rl.clone()
+        };
+        assert_eq!(percent_only.usage_percent, Some(99));
+        assert!((remaining_fraction(&percent_only).unwrap() - 0.01).abs() < 1e-9);
+        let nothing = RateLimitInfo {
+            usage_percent: None,
+            ..percent_only
+        };
+        assert_eq!(remaining_fraction(&nothing), None);
     }
 
     // Sanity that VerifyResult is wired through HealthTelemetry without
