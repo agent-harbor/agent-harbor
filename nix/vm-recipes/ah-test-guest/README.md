@@ -102,10 +102,10 @@ consumer flake:
 
 ```nix
 {
-  inputs.nixos-modules.url = "github:metacraft-labs/nixos-modules";
+  inputs.nixos-modules.url = "github:metacraft-labs/devops-modules";
 
   inputs.agent-harbor.url = "github:agent-harbor/agent-harbor";
-  inputs.nixos-modules.url = "github:metacraft-labs/nixos-modules";
+  inputs.nixos-modules.url = "github:metacraft-labs/devops-modules";
 
   outputs = { nixpkgs, agent-harbor, nixos-modules, ... }:
     let
@@ -205,7 +205,7 @@ guest, follow this update procedure:
    toolchains:
 
    ```
-   cd /Users/zahary/metacraft/nixos-modules
+   cd /path/to/devops-modules
    nix flake update nixpkgs-unstable
    nix build .#packages.aarch64-linux.nixos-ah-test-guest
    ```

@@ -1038,7 +1038,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         reusable_steps[1]
         == {
             "name": "Setup Nix",
-            "uses": "metacraft-labs/nixos-modules/.github/setup-nix@main",
+            "uses": "metacraft-labs/devops-modules/.github/setup-nix@main",
             "with": {
                 "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
                 "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",

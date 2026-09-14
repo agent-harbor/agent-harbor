@@ -156,7 +156,7 @@ def validate_authenticated_checkout(
         f"{source}: submodule credentials escaped their token/checkout steps",
     )
     require(
-        "uses: metacraft-labs/nixos-modules/.github/setup-nix@main" in setup_step,
+        "uses: metacraft-labs/devops-modules/.github/setup-nix@main" in setup_step,
         f"{source}: authenticated checkout must precede the shared setup action",
     )
     require(

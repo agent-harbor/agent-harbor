@@ -2042,13 +2042,13 @@
         "lastModified": 1780549582,
         "narHash": "sha256-u6tlcTJ8h8mygg8lrjMby22qIgjnJYvYGOa8hdm3Bb0=",
         "owner": "metacraft-labs",
-        "repo": "nixos-modules",
+        "repo": "devops-modules",
         "rev": "d78fb213e44a742c3c13f9a67203c15d354ebaf4",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
-        "repo": "nixos-modules",
+        "repo": "devops-modules",
         "type": "github"
       }
     },
@@ -2339,11 +2339,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1789337710,
-        "narHash": "sha256-nH8c8OENZYMiDnUNaV8kJeJaW/hHlfuu1GV3qFUVE4U=",
+        "lastModified": 1789412384,
+        "narHash": "sha256-IxpHrfDxXQMGXyY3HjilfTwqEJQvWaqiH9xtv5/A6R8=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "a3531c5afadff8ff4810b9e0cd923f6d19c1a388",
+        "rev": "78b084a7a85c651dc0c85d5496bab895e844c7c1",
         "type": "github"
       },
       "original": {

@@ -21,10 +21,11 @@ REAL_MKTEMP = shutil.which("mktemp")
 REAL_MV = shutil.which("mv")
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 HELPER_PATH = ROOT / "scripts" / "nix-pkg-build.sh"
-SETUP_ACTION = "uses: metacraft-labs/nixos-modules/.github/setup-nix@main"
+SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
 
 EXPECTED_CALLERS = {
     "agent-version-matrix.yml": 2,
+    "benchmarks.yml": 1,
     "ci.yml": 14,
     "cloud-adapter-mocks.yml": 1,
     "durable-ha-ci.yml": 2,
@@ -346,7 +347,7 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
         f"setup-nix caller inventory changed: {actual_callers}",
     )
     require(
-        total_calls == 49, f"expected 49 active setup-nix calls, found {total_calls}"
+        total_calls == 50, f"expected 50 active setup-nix calls, found {total_calls}"
     )
 
     nix_ci = workflows["nix-ci.yml"]
@@ -506,6 +507,25 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
     mutations = 0
 
     for name, expected_count in EXPECTED_CALLERS.items():
+        start = 0
+        for call_number in range(1, expected_count + 1):
+            index = workflows[name].find(SETUP_ACTION, start)
+            require(
+                index >= 0,
+                f"test fixture could not find {name} setup call {call_number}",
+            )
+            mutated = copy.deepcopy(workflows)
+            mutated[name] = (
+                workflows[name][:index]
+                + "uses: actions/setup-node@v4"
+                + workflows[name][index + len(SETUP_ACTION) :]
+            )
+            expect_rejected(
+                mutated, helper_text, f"remove {name} setup call {call_number}"
+            )
+            mutations += 1
+            start = index + len(SETUP_ACTION)
+
         for key, value in READ_INPUTS.items():
             needle = f"          {key}: {value}"
             start = 0
@@ -524,6 +544,13 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
                 )
                 mutations += 1
                 start = index + len(needle)
+
+    mutated = {
+        name: text.replace(SETUP_ACTION, "uses: actions/setup-node@v4")
+        for name, text in workflows.items()
+    }
+    expect_rejected(mutated, helper_text, "remove every setup-nix call")
+    mutations += 1
 
     first_name = next(iter(EXPECTED_CALLERS))
     first_text = workflows[first_name]

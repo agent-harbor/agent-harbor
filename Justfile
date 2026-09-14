@@ -3420,6 +3420,10 @@ test-production-webui-deploy-workflow:
 test-attic-workflow-contract:
     @"{{root-dir}}/tests/attic-workflow-contract-test"
 
+# Validate the shared CI repository identity and benchmark workflow boundary.
+test-devops-modules-ci-contract:
+    @"{{root-dir}}/tests/devops-modules-ci-contract-test"
+
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
@@ -6751,6 +6755,21 @@ bench-ah-env:
 # Run CI-tier benchmarks (~2 min): lua, synthetic-read, synthetic-write
 bench-ah-ci *args:
     python3 bench/ah_bench.py --tier ci --mode sandbox {{args}}
+
+# Build the exact release binaries consumed by the benchmark workflow. AgentHarborFS
+# and Git support are unconditional; ZFS and Btrfs come from ah-cli's default features.
+ci-benchmark-build:
+    cargo build --release -p ah-cli
+    cargo build --release -p llm-api-proxy
+
+# Preserve the release-mode throughput contract while entering through the shared
+# test resource guard used by every canonical test target.
+test-benchmark-throughput-contracts:
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo test --release -p ah-cli --lib cloud_coding::performance_tests -- --test-threads=1 --nocapture
+
+# Parse workflow-dispatch inputs as data and run the fixed CI-tier benchmark.
+ci-benchmark-run:
+    "{{root-dir}}/scripts/run-ci-benchmarks.sh"
 
 # Run report-tier benchmarks (~10 min): ci + httpie, flask
 bench-ah-report *args:
