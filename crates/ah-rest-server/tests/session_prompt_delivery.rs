@@ -3,9 +3,12 @@
 
 //! Production HTTP boundary regressions for honest structured-prompt delivery.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use ah_local_db::{
@@ -31,6 +34,57 @@ mod failure_log;
 use common::rest_harness::RestHarness;
 use failure_log::FailureLog;
 
+const COMPLETE_REST_RECONCILIATION_ENDPOINT: &str =
+    "POST /api/v1/sessions/{param}/delivery-operations/{param}/reconcile";
+const COMPLETE_REST_RECONCILIATION_SCENARIOS: &[&str] = &[
+    "rest_reconciliation_finalizes_without_transport_and_records_audit",
+    "not_delivered_reconciliation_revokes_stale_launcher_replay_state",
+    "durable_reconciliation_requires_task_steer_and_preserves_uncertain_on_denial",
+];
+
+fn verify_complete_rest_reconciliation_linkage() -> anyhow::Result<()> {
+    let matrix_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/unified-e2e/complete-rest-coverage.yaml");
+    let matrix: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&matrix_path)?)?;
+    let endpoints = matrix["endpoints"]
+        .as_sequence()
+        .ok_or_else(|| anyhow::anyhow!("{} has no endpoint sequence", matrix_path.display()))?;
+    let entry = endpoints
+        .iter()
+        .find(|entry| entry["endpoint"].as_str() == Some(COMPLETE_REST_RECONCILIATION_ENDPOINT))
+        .ok_or_else(|| {
+            anyhow::anyhow!("coverage matrix is missing {COMPLETE_REST_RECONCILIATION_ENDPOINT}")
+        })?;
+    let linked = entry["scenarios"].as_sequence().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{COMPLETE_REST_RECONCILIATION_ENDPOINT} has no executable scenario linkage"
+        )
+    })?;
+    let linked_names = linked
+        .iter()
+        .map(|scenario| {
+            scenario.as_str().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{COMPLETE_REST_RECONCILIATION_ENDPOINT} has a non-string scenario: {scenario:?}"
+                )
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let linked_set = linked_names.iter().copied().collect::<BTreeSet<_>>();
+    let expected_set =
+        COMPLETE_REST_RECONCILIATION_SCENARIOS.iter().copied().collect::<BTreeSet<_>>();
+    anyhow::ensure!(
+        linked_names.len() == linked_set.len(),
+        "{COMPLETE_REST_RECONCILIATION_ENDPOINT} has duplicate scenario linkage: {linked_names:?}"
+    );
+    anyhow::ensure!(
+        linked_set == expected_set,
+        "{COMPLETE_REST_RECONCILIATION_ENDPOINT} scenario linkage differs: expected \
+         {expected_set:?}, found {linked_set:?}"
+    );
+    Ok(())
+}
+
 struct RecorderOnlyController;
 
 #[async_trait]
@@ -43,6 +97,7 @@ impl TaskController for RecorderOnlyController {
 #[derive(Default)]
 struct ReconciliationController {
     revocations: AtomicUsize,
+    prompts: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -54,6 +109,19 @@ impl TaskController for ReconciliationController {
     async fn revoke_structured_prompt(&self, _session_id: &str) -> bool {
         self.revocations.fetch_add(1, Ordering::SeqCst);
         true
+    }
+
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    async fn send_prompt(
+        &self,
+        _session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        self.prompts.lock().expect("prompt recorder lock").push(message.to_string());
+        Ok(())
     }
 }
 
@@ -806,12 +874,23 @@ async fn concurrent_exact_feedback_response_reports_the_in_flight_operation() {
     harness.shutdown();
 }
 
+/// Complete REST coverage for evidence-backed `delivered` reconciliation.
+///
+/// @tag complete-rest
+/// @tag rest
+/// @tag security
 #[tokio::test]
 async fn rest_reconciliation_finalizes_without_transport_and_records_audit() {
     let mut log = FailureLog::new("session-prompt-delivery", "reconciliation-finalize-audit");
-    let harness = RestHarness::start(Arc::new(RecorderOnlyController)).await;
+    verify_complete_rest_reconciliation_linkage()
+        .expect("Complete REST reconciliation scenarios must remain linked");
+    let controller = Arc::new(AcceptingController::default());
+    let harness = RestHarness::start(controller.clone()).await;
     let session_id = harness.create_session().await;
+    let other_session_id = harness.create_session().await;
     let operation_id = format!("uncertain-operation-{}", uuid::Uuid::new_v4());
+    let evidence = "consumer incident log confirms the stable operation id";
+    let client = reqwest::Client::new();
     let pool = harness
         .session_store
         .session_delivery_pool()
@@ -856,14 +935,91 @@ async fn rest_reconciliation_finalizes_without_transport_and_records_audit() {
         .expect("expire in-flight lease");
     store.recover_stale_claims().await.expect("quarantine uncertain fixture");
 
-    let response = reqwest::Client::new()
+    let cross_session = client
+        .post(format!(
+            "{}/api/v1/sessions/{other_session_id}/delivery-operations/{operation_id}/reconcile",
+            harness.rest_url
+        ))
+        .json(&json!({
+            "outcome": "delivered",
+            "evidence": evidence
+        }))
+        .send()
+        .await
+        .expect("send cross-session reconciliation request");
+    let cross_session_status = cross_session.status();
+    let cross_session_body: serde_json::Value =
+        cross_session.json().await.expect("cross-session reconciliation problem JSON");
+    let after_cross_session = store
+        .get(&operation_id)
+        .await
+        .expect("load operation after cross-session reconciliation")
+        .expect("operation remains after cross-session reconciliation");
+    log.record(format_args!(
+        "cross_session_status={cross_session_status} cross_session_body={cross_session_body} \
+         after_cross_session={after_cross_session:?}"
+    ));
+    assert_eq!(cross_session_status, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(cross_session_body["title"], "Not Found");
+    assert_eq!(cross_session_body["status"], 404);
+    assert!(
+        cross_session_body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("operation not found")),
+        "cross-session denial must not disclose another session's operation: {cross_session_body}"
+    );
+    assert_eq!(
+        after_cross_session.state,
+        SessionDeliveryState::Uncertain,
+        "a session path must not authorize reconciliation of another session's operation"
+    );
+
+    let invalid = client
         .post(format!(
             "{}/api/v1/sessions/{session_id}/delivery-operations/{operation_id}/reconcile",
             harness.rest_url
         ))
         .json(&json!({
             "outcome": "delivered",
-            "evidence": "ACP consumer incident log confirms the stable operation id"
+            "evidence": "   "
+        }))
+        .send()
+        .await
+        .expect("send invalid reconciliation request");
+    let invalid_status = invalid.status();
+    let invalid_body: serde_json::Value =
+        invalid.json().await.expect("invalid reconciliation problem JSON");
+    let after_invalid = store
+        .get(&operation_id)
+        .await
+        .expect("load operation after invalid reconciliation")
+        .expect("operation remains after invalid reconciliation");
+    log.record(format_args!(
+        "invalid_status={invalid_status} invalid_body={invalid_body} after_invalid={after_invalid:?}"
+    ));
+    assert_eq!(invalid_status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_body["title"], "Bad Request");
+    assert_eq!(invalid_body["status"], 400);
+    assert!(
+        invalid_body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("evidence")),
+        "validation response must identify the invalid evidence: {invalid_body}"
+    );
+    assert_eq!(
+        after_invalid.state,
+        SessionDeliveryState::Uncertain,
+        "invalid evidence must not resolve the durable ambiguity"
+    );
+
+    let response = client
+        .post(format!(
+            "{}/api/v1/sessions/{session_id}/delivery-operations/{operation_id}/reconcile",
+            harness.rest_url
+        ))
+        .json(&json!({
+            "outcome": "delivered",
+            "evidence": evidence
         }))
         .send()
         .await
@@ -880,41 +1036,150 @@ async fn rest_reconciliation_finalizes_without_transport_and_records_audit() {
         .get_session_events(&session_id)
         .await
         .expect("read reconciled history");
-    let audit_count: i64 =
-        sqlx::query("SELECT COUNT(*) AS count FROM audit_events WHERE session_id = ? AND path = ?")
+    let audit_rows =
+        sqlx::query("SELECT details FROM audit_events WHERE session_id = ? AND path = ?")
             .bind(&session_id)
             .bind(format!("session-delivery:{operation_id}"))
-            .fetch_one(&pool)
+            .fetch_all(&pool)
             .await
-            .expect("count reconciliation audit records")
-            .try_get("count")
-            .expect("decode audit count");
+            .expect("load reconciliation audit records");
+    let audit_details: serde_json::Value = serde_json::from_str(
+        audit_rows
+            .first()
+            .expect("reconciliation audit record")
+            .try_get::<String, _>("details")
+            .expect("decode reconciliation audit details")
+            .as_str(),
+    )
+    .expect("parse reconciliation audit details");
     log.record(format_args!(
-        "status={status} body={body} operation={operation:?} events={events:?} audit_count={audit_count}"
+        "status={status} body={body} operation={operation:?} events={events:?} \
+         audit_details={audit_details} transport_prompts={:?}",
+        controller.prompts.lock().expect("prompt recorder lock")
     ));
 
     assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(body["sessionId"], session_id);
+    assert_eq!(body["operationId"], operation_id);
+    assert_eq!(body["state"], "delivered");
+    assert_eq!(body["outcome"], "delivered");
+    assert_eq!(body["finalized"], true);
+    assert_eq!(operation.state, SessionDeliveryState::Delivered);
     assert_eq!(
-        body.get("state").and_then(serde_json::Value::as_str),
+        operation.reconciliation_outcome.as_deref(),
         Some("delivered")
     );
-    assert_eq!(operation.state, SessionDeliveryState::Delivered);
+    assert_eq!(operation.last_error.as_deref(), Some(evidence));
+    assert!(operation.projection_completed_at.is_some());
     assert_eq!(
         events.iter().filter(|candidate| **candidate == event).count(),
         1,
         "reconciliation must finalize durable history exactly once"
     );
-    assert_eq!(audit_count, 1, "operator reconciliation must be audited");
+    assert_eq!(
+        audit_rows.len(),
+        1,
+        "operator reconciliation must be audited once"
+    );
+    assert_eq!(audit_details["action"], "session_delivery_reconcile");
+    assert_eq!(audit_details["actor"], tenant.org_id().as_str());
+    assert_eq!(audit_details["operation_id"], operation_id);
+    assert_eq!(audit_details["session_id"], session_id);
+    assert_eq!(audit_details["org_id"], tenant.org_id().as_str());
+    assert_eq!(audit_details["outcome"], "delivered");
+    assert_eq!(audit_details["evidence"], evidence);
+    assert!(
+        controller.prompts.lock().expect("prompt recorder lock").is_empty(),
+        "delivered reconciliation must finalize durable state without repeating transport"
+    );
+
+    let replay = client
+        .post(format!(
+            "{}/api/v1/sessions/{session_id}/delivery-operations/{operation_id}/reconcile",
+            harness.rest_url
+        ))
+        .json(&json!({
+            "outcome": "delivered",
+            "evidence": evidence
+        }))
+        .send()
+        .await
+        .expect("replay reconciliation request");
+    let replay_status = replay.status();
+    let replay_body: serde_json::Value =
+        replay.json().await.expect("reconciliation conflict problem JSON");
+    let events_after_replay = harness
+        .session_store
+        .get_session_events(&session_id)
+        .await
+        .expect("read history after reconciliation replay");
+    let audit_count_after_replay: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE session_id = ? AND path = ?")
+            .bind(&session_id)
+            .bind(format!("session-delivery:{operation_id}"))
+            .fetch_one(&pool)
+            .await
+            .expect("count audit records after reconciliation replay");
+    log.record(format_args!(
+        "replay_status={replay_status} replay_body={replay_body} \
+         events_after_replay={events_after_replay:?} \
+         audit_count_after_replay={audit_count_after_replay}"
+    ));
+    assert_eq!(replay_status, reqwest::StatusCode::CONFLICT);
+    assert_eq!(replay_body["title"], "Conflict");
+    assert_eq!(replay_body["status"], 409);
+    assert!(
+        replay_body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("not uncertain")),
+        "replay conflict must explain the state precondition: {replay_body}"
+    );
+    assert_eq!(
+        events_after_replay.iter().filter(|candidate| **candidate == event).count(),
+        1,
+        "a reconciliation replay must not duplicate durable history"
+    );
+    assert_eq!(
+        audit_count_after_replay, 1,
+        "a rejected reconciliation replay must not create another accepted audit record"
+    );
     harness.shutdown();
 }
 
+/// Complete REST coverage for evidence-backed `not_delivered` reconciliation.
+///
+/// @tag complete-rest
+/// @tag rest
 #[tokio::test]
 async fn not_delivered_reconciliation_revokes_stale_launcher_replay_state() {
     let mut log = FailureLog::new("session-prompt-delivery", "reconciliation-revokes-launcher");
+    verify_complete_rest_reconciliation_linkage()
+        .expect("Complete REST reconciliation scenarios must remain linked");
     let controller = Arc::new(ReconciliationController::default());
     let harness = RestHarness::start(controller.clone()).await;
     let session_id = harness.create_session().await;
+    let mut session = harness
+        .session_store
+        .get_session(&session_id)
+        .await
+        .expect("load retry session")
+        .expect("retry session exists");
+    session.session.status = SessionStatus::Running;
+    harness
+        .session_store
+        .update_session(&session_id, &session)
+        .await
+        .expect("mark retry session running");
     let operation_id = format!("not-delivered-operation-{}", uuid::Uuid::new_v4());
+    let evidence = "consumer transcript has no matching operation";
+    let message = "retry only after evidence";
+    let idempotency_key = serde_json::to_string(&json!({
+        "version": 1,
+        "prompt": message,
+        "from": null
+    }))
+    .expect("serialize production prompt identity");
+    let client = reqwest::Client::new();
     let pool = harness
         .session_store
         .session_delivery_pool()
@@ -926,8 +1191,8 @@ async fn not_delivered_reconciliation_revokes_stale_launcher_replay_state() {
             operation_id: operation_id.clone(),
             session_id: session_id.clone(),
             org_id: tenant.org_id().as_str().to_string(),
-            message: "retry only after evidence".to_string(),
-            idempotency_key: "direct:retry only after evidence".to_string(),
+            message: message.to_string(),
+            idempotency_key,
             events: Vec::new(),
             completion: SessionDeliveryCompletion::Direct,
         })
@@ -950,14 +1215,14 @@ async fn not_delivered_reconciliation_revokes_stale_launcher_replay_state() {
         .await
         .expect("quarantine reconciliation fixture");
 
-    let response = reqwest::Client::new()
+    let response = client
         .post(format!(
             "{}/api/v1/sessions/{session_id}/delivery-operations/{operation_id}/reconcile",
             harness.rest_url
         ))
         .json(&json!({
             "outcome": "not_delivered",
-            "evidence": "consumer transcript has no matching operation"
+            "evidence": evidence
         }))
         .send()
         .await
@@ -969,20 +1234,83 @@ async fn not_delivered_reconciliation_revokes_stale_launcher_replay_state() {
         .await
         .expect("load reconciled operation")
         .expect("reconciled operation exists");
+    let audit_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE session_id = ? AND path = ?")
+            .bind(&session_id)
+            .bind(format!("session-delivery:{operation_id}"))
+            .fetch_one(&pool)
+            .await
+            .expect("count not-delivered reconciliation audit records");
     let revocations = controller.revocations.load(Ordering::SeqCst);
+    let prompts_after_reconciliation =
+        controller.prompts.lock().expect("prompt recorder lock").clone();
     log.record(format_args!(
-        "status={status} body={body} operation={operation:?} revocations={revocations}"
+        "status={status} body={body} operation={operation:?} \
+         audit_count={audit_count} revocations={revocations} \
+         prompts_after_reconciliation={prompts_after_reconciliation:?}"
     ));
 
     assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(body["sessionId"], session_id);
+    assert_eq!(body["operationId"], operation_id);
+    assert_eq!(body["state"], "reconciled");
+    assert_eq!(body["outcome"], "not_delivered");
+    assert_eq!(body["finalized"], false);
     assert_eq!(operation.state, SessionDeliveryState::Reconciled);
     assert_eq!(
         operation.reconciliation_outcome.as_deref(),
         Some("not_delivered")
     );
+    assert_eq!(operation.last_error.as_deref(), Some(evidence));
+    assert_eq!(
+        audit_count, 1,
+        "not-delivered reconciliation must be audited"
+    );
     assert_eq!(
         revocations, 1,
         "not-delivered evidence must revoke the launcher's stale replay cache before retry"
+    );
+    assert!(
+        prompts_after_reconciliation.is_empty(),
+        "reconciliation itself must not repeat transport"
+    );
+
+    let retry = client
+        .post(format!(
+            "{}/api/v1/sessions/{session_id}/prompt",
+            harness.rest_url
+        ))
+        .json(&json!({
+            "prompt": message,
+            "operationId": operation_id
+        }))
+        .send()
+        .await
+        .expect("send exact stable-id retry");
+    let retry_status = retry.status();
+    let retry_body: serde_json::Value = retry.json().await.expect("stable-id retry response JSON");
+    let retried_operation = store
+        .get(&operation_id)
+        .await
+        .expect("load stable-id retry operation")
+        .expect("stable-id retry operation exists");
+    let retry_prompts = controller.prompts.lock().expect("prompt recorder lock").clone();
+    log.record(format_args!(
+        "retry_status={retry_status} retry_body={retry_body} \
+         retried_operation={retried_operation:?} retry_prompts={retry_prompts:?}"
+    ));
+    assert_eq!(retry_status, reqwest::StatusCode::OK);
+    assert_eq!(retry_body["sessionId"], session_id);
+    assert_eq!(retry_body["operationId"], operation_id);
+    assert_eq!(retry_body["accepted"], true);
+    assert_eq!(retry_body["deliveryState"], "delivered");
+    assert_eq!(retried_operation.state, SessionDeliveryState::Delivered);
+    assert_eq!(retried_operation.reconciliation_outcome, None);
+    assert_eq!(retry_prompts, vec![message.to_string()]);
+    assert_eq!(
+        controller.revocations.load(Ordering::SeqCst),
+        1,
+        "the exact retry must use the one reconciliation revocation"
     );
     harness.shutdown();
 }

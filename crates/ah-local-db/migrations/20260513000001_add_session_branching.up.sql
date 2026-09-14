@@ -8,12 +8,12 @@ ALTER TABLE sessions ADD COLUMN continues_from TEXT;
 ALTER TABLE sessions ADD COLUMN forked_from_session_id TEXT;
 ALTER TABLE sessions ADD COLUMN forked_from_moment_id TEXT;
 ALTER TABLE sessions ADD COLUMN forked_from_snapshot_id TEXT;
-ALTER TABLE sessions ADD COLUMN agentharborfs_branch_id TEXT;
+ALTER TABLE sessions ADD COLUMN agentfs_branch_id TEXT;
 ALTER TABLE sessions ADD COLUMN base_snapshot_id TEXT;
 ALTER TABLE sessions ADD COLUMN head_snapshot_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_sessions_forked_from_session_id
     ON sessions(forked_from_session_id);
 
-CREATE INDEX IF NOT EXISTS idx_sessions_agentharborfs_branch_id
-    ON sessions(agentharborfs_branch_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_agentfs_branch_id
+    ON sessions(agentfs_branch_id);

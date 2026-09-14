@@ -1823,6 +1823,28 @@ trait ZfsCleanupExecutor {
     ) -> Result<()>;
 }
 
+/// Only legacy cleanup may treat an authoritative daemon response as proof
+/// that a ZFS target is already absent. Exact-identity cleanup must fail closed
+/// so its caller can confirm absence through the daemon's fenced exact probe.
+/// Transport errors may contain the same phrases (for example, a missing Unix
+/// socket reports "No such file or directory") but mean that cleanup never
+/// reached the substrate.
+fn zfs_cleanup_error_is_idempotent_absence(
+    error: &DaemonError,
+    exact_identity: Option<(&str, &str)>,
+) -> bool {
+    if exact_identity.is_some() {
+        return false;
+    }
+
+    match error {
+        DaemonError::DaemonError(message) => crate::resource_provider::is_absent_error(message),
+        DaemonError::ConnectionError(_)
+        | DaemonError::CommunicationError(_)
+        | DaemonError::ProtocolError(_) => false,
+    }
+}
+
 impl ZfsCleanupExecutor for DaemonClient {
     fn execute_zfs_cleanup_action(
         &self,
@@ -1842,9 +1864,7 @@ impl ZfsCleanupExecutor for DaemonClient {
                     }
                 };
                 if let Err(err) = result {
-                    if exact_identity.is_none()
-                        && crate::resource_provider::is_absent_error(&err.to_string())
-                    {
+                    if zfs_cleanup_error_is_idempotent_absence(&err, exact_identity) {
                         return Ok(());
                     }
                     return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
@@ -1871,9 +1891,7 @@ impl ZfsCleanupExecutor for DaemonClient {
                     None => self.delete_zfs_owned(target, ZfsProvider::resource_policy(lifecycle)),
                 };
                 if let Err(err) = result {
-                    if exact_identity.is_none()
-                        && crate::resource_provider::is_absent_error(&err.to_string())
-                    {
+                    if zfs_cleanup_error_is_idempotent_absence(&err, exact_identity) {
                         return Ok(());
                     }
                     return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
@@ -3345,27 +3363,114 @@ mod tests {
     /// ultimately be destroyed.
     #[test]
     fn test_cleanup_removes_temporary_clone_mountpoint() {
-        let _log = std::fs::File::create(format!(
-            "/tmp/ah-test-zfs-cleanup-mountpoint-{}.log",
-            std::process::id()
-        ))
-        .expect("create test log");
-        let provider = ZfsProvider::new();
-        let clone = format!("pool/ds-ah_branch_cleanup_{}", std::process::id());
+        let test_id = ah_fs_snapshots_traits::generate_unique_id();
+        let unavailable_socket = PathBuf::from(format!(
+            "/tmp/ah-test-zfs-cleanup-unavailable-{test_id}.sock"
+        ));
+        let clone = format!("pool/ds-ah_branch_cleanup_{test_id}");
         let mountpoint = ZfsProvider::temporary_clone_mountpoint(&clone);
+        let log = write_test_log(
+            "cleanup-removes-temporary-clone-mountpoint",
+            &format!(
+                "clone={clone}\nmountpoint={}\ndaemon_socket={}\n",
+                mountpoint.display(),
+                unavailable_socket.display()
+            ),
+        );
+        let _failure_log = FailureLog(&log);
+        assert!(
+            !unavailable_socket.exists(),
+            "unique unavailable daemon socket must not exist; log={}",
+            log.display()
+        );
+        let provider = ZfsProvider {
+            daemon_client: DaemonClient::with_socket_path(&unavailable_socket),
+        };
         std::fs::create_dir_all(&mountpoint).expect("create temporary clone mountpoint");
         std::fs::write(mountpoint.join("marker"), "temporary mount").expect("write marker");
 
         let result = provider.cleanup(&format!("zfs:branch:{clone}"));
+        std::fs::write(
+            &log,
+            format!(
+                "clone={clone}\nmountpoint={}\ndaemon_socket={}\nresult={result:#?}\nmountpoint_exists={}\n",
+                mountpoint.display(),
+                unavailable_socket.display(),
+                mountpoint.exists()
+            ),
+        )
+        .expect("write ZFS cleanup regression log");
 
+        let error = result.expect_err(
+            "an unavailable daemon must fail cleanup instead of being mistaken for an absent clone",
+        );
         assert!(
-            result.is_err(),
-            "fake ZFS clone deletion should fail instead of being silently ignored"
+            error.to_string().contains("Failed to connect to daemon"),
+            "cleanup should preserve its daemon transport failure: {error}; log={}",
+            log.display()
         );
         assert!(
             !mountpoint.exists(),
-            "cleanup must remove temporary ZFS clone mountpoint {}",
-            mountpoint.display()
+            "cleanup must remove temporary ZFS clone mountpoint {}; log={}",
+            mountpoint.display(),
+            log.display()
+        );
+    }
+
+    #[test]
+    fn zfs_legacy_cleanup_only_accepts_daemon_reported_absence() {
+        let daemon_absent = DaemonError::DaemonError(
+            "cannot open 'pool/missing': dataset does not exist".to_string(),
+        );
+        let denied = DaemonError::DaemonError("permission denied".to_string());
+        let transport_errors = [
+            DaemonError::ConnectionError(
+                "Failed to connect to daemon socket /tmp/missing.sock: No such file or directory"
+                    .to_string(),
+            ),
+            DaemonError::CommunicationError(
+                "Failed to read daemon response: No such file or directory".to_string(),
+            ),
+            DaemonError::ProtocolError("invalid response: dataset does not exist".to_string()),
+        ];
+        let exact_identity = Some(("branch-id", "lease-id"));
+        let daemon_absent_legacy = zfs_cleanup_error_is_idempotent_absence(&daemon_absent, None);
+        let daemon_absent_exact =
+            zfs_cleanup_error_is_idempotent_absence(&daemon_absent, exact_identity);
+        let denied_result = zfs_cleanup_error_is_idempotent_absence(&denied, None);
+        let transport_results = transport_errors
+            .iter()
+            .map(|error| {
+                (
+                    zfs_cleanup_error_is_idempotent_absence(error, None),
+                    zfs_cleanup_error_is_idempotent_absence(error, exact_identity),
+                )
+            })
+            .collect::<Vec<_>>();
+        let log = write_test_log(
+            "legacy-cleanup-daemon-reported-absence",
+            &format!(
+                "daemon_absent={daemon_absent:#?}\n\
+                 daemon_absent_legacy={daemon_absent_legacy}\n\
+                 daemon_absent_exact={daemon_absent_exact}\n\
+                 denied={denied:#?} => {denied_result}\n\
+                 transport_errors={transport_errors:#?}\n\
+                 transport_results_legacy_exact={transport_results:#?}\n"
+            ),
+        );
+        let _failure_log = FailureLog(&log);
+
+        assert!(daemon_absent_legacy, "log={}", log.display());
+        assert!(
+            !daemon_absent_exact,
+            "exact-identity cleanup must not convert daemon-reported absence into success; log={}",
+            log.display()
+        );
+        assert!(!denied_result, "log={}", log.display());
+        assert!(
+            transport_results.iter().all(|(legacy, exact)| !legacy && !exact),
+            "transport and protocol failures must never become cleanup success; log={}",
+            log.display()
         );
     }
 

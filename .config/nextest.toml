@@ -196,7 +196,10 @@ daemon-spawn-heavy = { max-threads = 1 }
 # PostgreSQL security layer must therefore share one runner slot, including
 # platform crates compiled as root path dependencies. Fixtures still use unique
 # databases/schemas/roles and must clean up their own edge; this group prevents
-# valid live fixtures from making each other's exact catalog checks fail.
+# valid live fixtures from making each other's exact catalog checks fail. A
+# fixture killed at its test deadline cannot run teardown, so permanent
+# authorization failures inside this group must also fail promptly rather than
+# consuming the deadline in connection retries.
 shared-pgcrypto-authority = { max-threads = 1 }
 # Scheduled task runtime integration tests share a serial_test file lock across
 # binaries. Let nextest queue them before process start so lock wait time does
