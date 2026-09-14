@@ -105,6 +105,10 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_IO",
   "Win32_System_JobObjects",
   "Win32_System_Memory",
+  # `CreateToolhelp32Snapshot`/`Process32FirstW`, used to name the live
+  # `agentharborfs-winfsp-host.exe` processes in a spawn-failure diagnostic —
+  # a failed spawn is almost always explained by a host that is still around.
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Threading",
 ] }
 

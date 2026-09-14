@@ -2631,8 +2631,9 @@ fn build_config_from_cli(args: &Args) -> Result<agentharborfs_core::FsConfig> {
 // Startup diagnostics
 //
 // This binary is spawned detached, with stdout on `NUL` and stderr
-// redirected into `target/<profile>/agentharborfs-winfsp-host.log`
-// (`ah_fs_snapshots::winfsp_host::spawn_host_isolated`).  The caller only
+// redirected into `target/<profile>/agentharborfs-winfsp-host-<mount-hash>.log`
+// (`ah_fs_snapshots::winfsp_host::{host_log_path, open_host_log}` — one log
+// per MOUNT, because one binary serves several mounts at once).  The caller only
 // learns "the host exited before the control file appeared" plus the tail
 // of that log, so anything the host does not write to stderr before dying
 // is lost.
@@ -2974,8 +2975,8 @@ fn main() -> Result<()> {
         let args = Args::parse();
 
         // This process is normally spawned detached with stderr redirected
-        // into `target/<profile>/agentharborfs-winfsp-host.log` (see
-        // `ah_fs_snapshots::winfsp_host::spawn_host_isolated`).  That log is
+        // into `target/<profile>/agentharborfs-winfsp-host-<mount-hash>.log` (see
+        // `ah_fs_snapshots::winfsp_host::host_log_path`).  That log is
         // the ONLY artifact anyone gets when the host dies during startup,
         // so record what we were asked to do before anything can fail.
         eprintln!("{}", startup_banner(&args));

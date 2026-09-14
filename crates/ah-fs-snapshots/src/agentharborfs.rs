@@ -1370,7 +1370,20 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
             // continue to work without spawning or joining anything.
             if std::env::var_os("AGENTHARBORFS_CONTROL_PATH").is_none() {
                 ensure_process_winfsp_host(repo).map_err(|e| {
-                    Error::provider(format!("starting agentharborfs-winfsp-host: {e}"))
+                    // `{e:#}` — NOT `{e}`.  `ensure_process_winfsp_host` returns
+                    // an `anyhow::Error` whose interesting part is always the
+                    // *source* chain: the outermost layer is a bland
+                    // "spawning <exe>" / "preparing mount point <path>" context
+                    // added by `winfsp_host::spawn_host_and_wait`, and the
+                    // actual cause (`CreateFileW(...) failed: <os error>`,
+                    // `CreateProcessW failed: <os error>`) sits underneath it.
+                    // Crossing the provider boundary flattens the error into a
+                    // String, so using the default `Display` here discards
+                    // every cause permanently — which is how a bench-matrix
+                    // failure reported only
+                    //   "starting agentharborfs-winfsp-host: spawning D:\...\host.exe"
+                    // with the OS error that explained it nowhere to be found.
+                    Error::provider(format!("starting agentharborfs-winfsp-host: {e:#}"))
                 })?;
             }
             return self.prepare_writable_workspace_with_socket(repo, mode, &control_path);
