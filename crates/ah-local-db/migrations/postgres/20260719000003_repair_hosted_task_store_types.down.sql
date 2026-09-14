@@ -9,11 +9,11 @@ ALTER TABLE sessions
     ALTER COLUMN agent_config TYPE JSONB USING agent_config::JSONB,
     ALTER COLUMN runtime_config TYPE JSONB USING runtime_config::JSONB;
 
-DROP INDEX IF EXISTS idx_sessions_agentharborfs_branch_id;
+DROP INDEX IF EXISTS idx_sessions_agentfs_branch_id;
 DROP INDEX IF EXISTS idx_sessions_forked_from_session_id;
 ALTER TABLE sessions DROP COLUMN IF EXISTS head_snapshot_id;
 ALTER TABLE sessions DROP COLUMN IF EXISTS base_snapshot_id;
-ALTER TABLE sessions DROP COLUMN IF EXISTS agentharborfs_branch_id;
+ALTER TABLE sessions DROP COLUMN IF EXISTS agentfs_branch_id;
 ALTER TABLE sessions DROP COLUMN IF EXISTS forked_from_snapshot_id;
 ALTER TABLE sessions DROP COLUMN IF EXISTS forked_from_moment_id;
 ALTER TABLE sessions DROP COLUMN IF EXISTS forked_from_session_id;

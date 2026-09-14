@@ -19,6 +19,20 @@ Approach: Build a reusable Rust core (`agentharborfs-core`) with a strict API an
 
 All crates target stable Rust. Platform‑specific hosts are conditionally compiled or built under platform CI.
 
+### Database migration compatibility repair (2026-09-14) — COMPLETED
+
+- Restored every SQLite and PostgreSQL migration changed by the AgentFS-to-AgentHarborFS rebrand in `d82e9111` / `ba125869` to its exact pre-rebrand bytes, including the corresponding down migrations. A SHA-384 manifest now pins all 12 affected migration files so applied SQLx history cannot be rewritten again.
+- Added forward migration `20260914000001` for both database engines. It renames the legacy session branch column to `sessions.agentharborfs_branch_id` without copying or dropping branch values, removes the legacy index, and creates `idx_sessions_agentharborfs_branch_id`. SQLite relies on SQLx's migration transaction plus the existing serialized `Database::open` retry path. PostgreSQL accepts either the legacy-only or already-canonical schema, is idempotent for the latter, and fails closed if both or neither column exists.
+- Kept the repair limited to the session branch compatibility hazard. Provider tags and tokens remain a separate follow-up rather than being folded into applied migration history.
+- Added non-ignored upgrade regressions that construct databases by applying the real pre-rebrand migration history, seed a non-null legacy branch ID, and then use the current migrator. The SQLite and real ephemeral-PostgreSQL cases verify the upgrade has no SQLx checksum mismatch, preserves the legacy value, supports current session read/insert/update/upsert paths, creates the canonical index, and still provisions a fresh database. The PostgreSQL case additionally verifies canonical-schema reruns and rejection of an ambiguous two-column schema without changing either value.
+
+**Verification Results:**
+
+- [x] Immutable migration byte-manifest regression: 1 passed, 0 failed, 0 ignored.
+- [x] SQLite pre-rebrand upgrade and fresh-database regression: 1 passed, 0 failed, 0 ignored.
+- [x] Real PostgreSQL pre-rebrand upgrade, idempotence, fail-closed, and fresh-database regression: 1 passed, 0 failed, 0 ignored using the repository's ephemeral PostgreSQL harness.
+- [x] Complete focused `tenant_to_org_migration` regression binary: 16 passed, 0 failed, 0 skipped.
+
 ### Milestones and tasks (with automated success criteria)
 
 **M1. Project Bootstrap** COMPLETED (1–2d)
