@@ -376,6 +376,80 @@ slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
 # siblings send one HTTP request per session and finish the same mode in a
 # third of the time.
 #
+# WHY IT RE-HANDSHAKES: measured, and it is NOT provoked by our mock.
+#
+# The reconnect is amp's own client-side ping watchdog firing. Read it out of
+# the shipped binary (`libexec/amp-cli/amp`, symbol-free but not minified past
+# recognition); `startPingInterval` is:
+#
+#     let i = R - this.lastServerFrameAt, r = this.config.pingIntervalMs * 2;
+#     if (i > r) { this.recordLifecycleEvent("ping_timeout", …);
+#                  this.reconnectAfterPingTimeout({ code: 4000,
+#                    reason: "Pong timeout",
+#                    error: `No server frame received for ${i}ms (threshold ${r}ms)` }); return }
+#     try { this.ws?.send("ping") } catch {}
+#
+# `pingIntervalMs` is hard-coded to 5000 at all four construction sites,
+# including the `requiredRole:"executor"` one, so the threshold is 10000ms. The
+# preceding line is a clock-jump guard that resets `lastServerFrameAt` when the
+# interval itself was late by more than `pingIntervalMs * 3`, so only a stall in
+# the band (10s, 15s) trips it.
+#
+# An earlier pass concluded this was "not a pong timeout" because every ping was
+# answered and `lastServerFrameAt` is updated on every received frame, including
+# the literal "pong". Both observations are correct and the conclusion does not
+# follow: during the stall amp sends NO ping and receives NO frame, because its
+# event loop is blocked. `lastServerFrameAt` freezes, and when the loop resumes
+# the interval callback measures the whole stall against its own clock and trips.
+# Confirmed on the wire — zero `ping` text frames appear in the framelog across
+# the stall — and in amp's per-thread log, which records
+# `"reconnectCause":{"type":"ping_timeout","code":4000,"reason":"Pong timeout",
+# "error":"No server frame received for 13802ms (threshold 10000ms)"}`. Our mock
+# answers every RPC in under a millisecond and never closes a socket; amp closes
+# it. There is nothing mock-side to fix here.
+#
+# WHAT BLOCKS THE LOOP: the guidance-snapshot phase, and it is wait, not work.
+#
+# `sendGuidanceSnapshotMs` is not a name in this repo — it is synthesised by
+# amp's bootstrap timer (`s[`${S}Ms`] = Math.round(performance.now() - c)`), and
+# it brackets exactly the window between the `executor_environment_snapshot` and
+# the first `executor_guidance_snapshot` frame, which is how it is measurable
+# from the mock's framelog without touching amp. The phase crosses the workspace
+# roots and every ancestor directory with the seven `AGENTS.md`-family
+# filenames, `stat`s each candidate and registers an `fs.watch` per candidate
+# (the parent directory, when the file is absent). In every run measured here it
+# discovered zero files and then sent one empty snapshot.
+#
+# Over runs taking 10.7-40.9s of wall clock, the amp process used 0.44-0.52s of
+# user CPU: ~95% of the phase is the main thread parked in `__ulock_wait2` under
+# a Bun-internal lock on its file open/stat path, with all eight worker threads
+# idle. Twenty-five standalone runs put the intrinsic cost on a quiet host at
+# ~0.7s and the same configuration's spread at 0.70s-24.23s; ancestor depth
+# (3 vs 10) and parent-directory size (0 / 2000 / 20000 entries) both moved the
+# median far less than that spread. There is no workspace-shape signal, and the
+# "~11s" figure is the ~0.7s inflated by CPU oversubscription on the host.
+#
+# So the cost is inherent to amp, the 900s budget below is the right answer, and
+# the largest lever on `spec_refine_smart_amp`'s 469s is not running it next to
+# other builds.
+#
+# ONE UNAPPLIED LEVER, recorded so it is not rediscovered from scratch:
+# `crates/amp-poc-backend/src/amp_proto.rs` hard-codes `"resumeBootstrap": false`
+# in the `executor_connect` reply. amp computes
+# `k = T.allowResumeBootstrap === true && p.resumeBootstrap === true` and skips
+# `buildEnvironmentSnapshot` + `sendGuidanceSnapshot` + `sendSkillSnapshot`
+# entirely when `k`; the caller passes `allowResumeBootstrap: hasCompletedBootstrap`,
+# i.e. true on the SECOND handshake. Answering `true` for a `clientId` that
+# already completed a bootstrap on this session would therefore delete the
+# duplicated block — 64s in the one real e2e capture that was timestamped. It
+# would NOT prevent the first stall, which is what trips the watchdog.
+#
+# It is deliberately not applied. The rule for changing the mock is an e2e
+# before/after on `implement_rigid_amp` and `spec_refine_smart_amp` with
+# `implement_rigid_codex` as a control, and this host's run-to-run spread for the
+# very quantity being optimised is 35x the effect. A before/after taken against
+# a noise floor that large would not be evidence, only the shape of it.
+#
 # The package-wide 480s budget below was sized while amp's sessions were NOT
 # completing at all: the amp cases hung — no `tool_lease` was ever served — so
 # the numbers its comment cites (`spec_refine_rigid_amp` at 224s,
