@@ -1163,11 +1163,21 @@ fn the_known_contention_flakes_are_marked_with_retries() {
         .expect("the flake override must carry a filter");
     // Each name is listed individually rather than matched by a wildcard, so a
     // newly flaky sibling cannot join the quarantine without someone saying so.
+    //
+    // `cold_spawns_daemon_and_returns_stream` used to be on this list and is
+    // deliberately gone. `2cff4b8c0` ("test(daemon): isolate discovery protocol
+    // timing") replaced full daemon startup in the discovery suite with a real
+    // IPC listener and an atomic PID-file peer, so the strict readiness
+    // deadline now measures discovery rather than unrelated database
+    // migrations. That removed the contention the retry marking existed to
+    // absorb, and the same commit dropped both the filter clause and its
+    // comment-block entry. This list is what asserts the quarantine's contents,
+    // so it has to follow -- exactly what the panic message below prescribes
+    // for a flake whose root cause was fixed.
     for expected in [
         "loop_mode_",
         "design_fanout_(amp|gemini)",
         "spec_refine_rigid_amp",
-        "cold_spawns_daemon_and_returns_stream",
     ] {
         assert!(
             filter.contains(expected),
