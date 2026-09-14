@@ -99,6 +99,114 @@ use std::ffi::c_void;
 /// directory — it must never create or delete anything in it.
 pub const ENV_DEVICE_MAP_DIRECTORY: &str = "AGENTHARBORFS_DEVICE_MAP_DIRECTORY";
 
+/// Environment variable through which the sandbox launcher hands the
+/// **pre-redirect volume identity** of every drive letter it re-points, so a
+/// process inside the sandbox can still answer "which volume is this drive?"
+/// the way it would outside.
+///
+/// # Why this has to come from the launcher
+///
+/// Redirecting a drive letter makes that letter stop naming a volume root:
+/// `GetVolumeNameForVolumeMountPointW("D:\\")` fails once `D:` points at a
+/// directory inside another volume. Measured inside a sandbox on Windows 11
+/// 26200 — `mountvol D: /L` (which is a thin wrapper over that API) reports
+/// *"Incorrect function."*, while `mountvol C: /L` on the un-redirected drive
+/// returns `\\?\Volume{…}\` normally.
+///
+/// There is no in-process way back: the query resolves through the caller's
+/// own device map, which is precisely the thing that has been replaced. The
+/// launcher, by contrast, runs *before* and *outside* the redirect, so it can
+/// resolve the real identity once and publish it.
+///
+/// The consumer is the AgentHarborFS interpose shim's
+/// `GetFinalPathNameByHandleW` hook, which must report
+/// `VOLUME_NAME_GUID` / `VOLUME_NAME_NT` forms of a workspace path in the
+/// **workspace-side** spelling (the same reason it reports the DOS form as
+/// `\\?\D:\…` rather than the branch's backing path). Without this it fails
+/// those two forms with `ERROR_GEN_FAILURE`.
+///
+/// # Format
+///
+/// Semicolon-separated records, one per redirected drive:
+///
+/// ```text
+/// D:=\\?\Volume{5a3c…}|\Device\HarddiskVolume3;E:=\\?\Volume{9f21…}|\Device\HarddiskVolume7
+/// ```
+///
+/// Semicolon and `|` are used as separators (not `:` or `,`) because a DOS
+/// drive spec contains a colon and NT object paths contain backslashes;
+/// neither separator can appear in a volume GUID name or an NT device path.
+/// See [`format_drive_volume_identities`] and [`parse_drive_volume_identities`]
+/// for the single encoder/decoder pair both sides share.
+pub const ENV_DRIVE_VOLUME_IDENTITIES: &str = "AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES";
+
+/// The pre-redirect identity of one DOS drive letter, in the two forms
+/// `GetFinalPathNameByHandleW` can be asked for besides the DOS one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveVolumeIdentity {
+    /// Uppercase drive letter, without the colon (e.g. `'D'`).
+    pub drive_letter: char,
+    /// Volume-GUID form **without** a trailing backslash, e.g.
+    /// `\\?\Volume{5a3c…}`.
+    pub guid_form: String,
+    /// NT device path, e.g. `\Device\HarddiskVolume3`.
+    pub nt_form: String,
+}
+
+/// Encode drive volume identities for [`ENV_DRIVE_VOLUME_IDENTITIES`].
+///
+/// Records whose GUID or NT form is empty are skipped rather than emitted
+/// half-populated: a consumer that reads a blank form would substitute it
+/// into a path and produce a name that resolves to something unintended.
+pub fn format_drive_volume_identities(identities: &[DriveVolumeIdentity]) -> String {
+    identities
+        .iter()
+        .filter(|i| !i.guid_form.is_empty() && !i.nt_form.is_empty())
+        .map(|i| {
+            format!(
+                "{}:={}|{}",
+                i.drive_letter.to_ascii_uppercase(),
+                i.guid_form,
+                i.nt_form
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Decode [`ENV_DRIVE_VOLUME_IDENTITIES`].
+///
+/// Malformed records are skipped, never guessed at: this value crosses a
+/// trust-irrelevant but correctness-critical boundary (the shim substitutes
+/// the forms into paths it hands back to the application), so a record that
+/// does not parse exactly is better dropped — the consumer then falls back to
+/// its own kernel query and reports a clean failure if that also fails.
+pub fn parse_drive_volume_identities(value: &str) -> Vec<DriveVolumeIdentity> {
+    value
+        .split(';')
+        .filter_map(|record| {
+            let (drive, forms) = record.split_once('=')?;
+            let drive = drive.trim();
+            // `D:` — exactly one ASCII letter followed by a colon.
+            let mut chars = drive.chars();
+            let letter = chars.next()?;
+            if !letter.is_ascii_alphabetic() || chars.next() != Some(':') || chars.next().is_some()
+            {
+                return None;
+            }
+            let (guid_form, nt_form) = forms.split_once('|')?;
+            if guid_form.is_empty() || nt_form.is_empty() {
+                return None;
+            }
+            Some(DriveVolumeIdentity {
+                drive_letter: letter.to_ascii_uppercase(),
+                guid_form: guid_form.to_string(),
+                nt_form: nt_form.to_string(),
+            })
+        })
+        .collect()
+}
+
 /// `PROCESSINFOCLASS::ProcessDeviceMap`.
 ///
 /// Undocumented-but-stable information class; value 23 has been fixed since
@@ -726,5 +834,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn identity(letter: char, guid: &str, nt: &str) -> DriveVolumeIdentity {
+        DriveVolumeIdentity {
+            drive_letter: letter,
+            guid_form: guid.to_string(),
+            nt_form: nt.to_string(),
+        }
+    }
+
+    /// The encoder and decoder are one contract crossing a process
+    /// boundary; a round-trip is the property that matters.
+    #[test]
+    fn drive_volume_identities_round_trip() {
+        let input = vec![
+            identity(
+                'D',
+                r"\\?\Volume{5a3c1f22-0000-0000-0000-100000000000}",
+                r"\Device\HarddiskVolume3",
+            ),
+            identity(
+                'E',
+                r"\\?\Volume{9f21aa01-0000-0000-0000-200000000000}",
+                r"\Device\HarddiskVolume7",
+            ),
+        ];
+        let encoded = format_drive_volume_identities(&input);
+        assert_eq!(
+            encoded,
+            r"D:=\\?\Volume{5a3c1f22-0000-0000-0000-100000000000}|\Device\HarddiskVolume3;E:=\\?\Volume{9f21aa01-0000-0000-0000-200000000000}|\Device\HarddiskVolume7"
+        );
+        assert_eq!(parse_drive_volume_identities(&encoded), input);
+    }
+
+    /// Lowercase letters normalise on the way in, because every consumer
+    /// keys on an uppercase letter.
+    #[test]
+    fn drive_letters_normalise_to_uppercase() {
+        let encoded = format_drive_volume_identities(&[identity(
+            'd',
+            r"\\?\Volume{1}",
+            r"\Device\HarddiskVolume1",
+        )]);
+        assert!(encoded.starts_with("D:="), "got {encoded}");
+        assert_eq!(
+            parse_drive_volume_identities(r"d:=\\?\Volume{1}|\Device\HarddiskVolume1")[0]
+                .drive_letter,
+            'D'
+        );
+    }
+
+    /// A half-populated record must never be emitted: a consumer that
+    /// substituted a blank volume form into a path would produce a name
+    /// resolving to something other than the intended object.
+    #[test]
+    fn records_missing_a_form_are_not_emitted() {
+        assert_eq!(
+            format_drive_volume_identities(&[
+                identity('D', "", r"\Device\HarddiskVolume3"),
+                identity('E', r"\\?\Volume{2}", ""),
+            ]),
+            ""
+        );
+    }
+
+    /// And a malformed record is dropped rather than guessed at, so the
+    /// consumer falls back to its own query instead of fabricating a path.
+    #[test]
+    fn malformed_records_are_dropped() {
+        for hostile in [
+            "",
+            "D",
+            "D:",
+            "D:=",
+            r"D:=\\?\Volume{1}",
+            r"D:=|\Device\X",
+            r"D:=\\?\Volume{1}|",
+            r"DD:=\\?\Volume{1}|\Device\X",
+            r"1:=\\?\Volume{1}|\Device\X",
+        ] {
+            assert!(
+                parse_drive_volume_identities(hostile).is_empty(),
+                "{hostile:?} must not decode to an identity"
+            );
+        }
+    }
+
+    /// One good record among broken ones still survives — the variable is
+    /// written by the launcher, so a partially-resolvable set of drives
+    /// must not cost the drives that did resolve.
+    #[test]
+    fn a_valid_record_survives_alongside_broken_ones() {
+        let decoded =
+            parse_drive_volume_identities(r"bogus;D:=\\?\Volume{1}|\Device\HarddiskVolume1;also-bogus");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].drive_letter, 'D');
     }
 }

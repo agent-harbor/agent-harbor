@@ -693,7 +693,45 @@ fn lookup_volume_info(_drive_letter: char) -> Option<std::sync::Arc<VolumeInfo>>
     None
 }
 
-/// Resolve a drive letter's GUID + NT-device forms by issuing the
+/// The volume identity the sandbox launcher published for a redirected
+/// drive letter, if any.
+///
+/// # Why this takes priority over the kernel queries below
+///
+/// A sandbox launch re-points the workspace's whole drive letter, and a
+/// redirected letter no longer names a volume root — so
+/// `GetVolumeNameForVolumeMountPointW("D:\")` fails *inside* the sandbox,
+/// because it resolves through the caller's own device map, which is the
+/// very thing that was replaced. Measured: `mountvol D: /L` inside a
+/// sandbox reports "Incorrect function." while `mountvol C: /L` on the
+/// un-redirected drive returns `\\?\Volume{…}\`.
+///
+/// The launcher runs before and outside the redirect, resolves the real
+/// identity there, and hands it over in
+/// [`ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES`]. Using it keeps the
+/// non-DOS forms in the same **workspace-side** spelling the DOS form
+/// already uses (`\\?\D:\…`, not the branch's backing path), which is the
+/// whole point of this hook.
+///
+/// Read from the environment on the cold path only — `lookup_volume_info`
+/// caches the result per drive letter for the life of the process.
+///
+/// Un-redirected drives are absent from the variable and fall through to
+/// the kernel queries, so nothing about `C:` changes.
+#[cfg(windows)]
+fn published_volume_info(drive_letter: char) -> Option<VolumeInfo> {
+    let value = std::env::var(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES).ok()?;
+    ah_win_device_map::parse_drive_volume_identities(&value)
+        .into_iter()
+        .find(|identity| identity.drive_letter == drive_letter.to_ascii_uppercase())
+        .map(|identity| VolumeInfo {
+            guid_form: identity.guid_form,
+            nt_form: identity.nt_form,
+        })
+}
+
+/// Resolve a drive letter's GUID + NT-device forms — from the identity the
+/// launcher published for a redirected drive, else by issuing the
 /// `GetVolumeNameForVolumeMountPointW` and `QueryDosDeviceW` kernel
 /// calls.  Called at most once per drive letter per process (the
 /// outer `lookup_volume_info` caches the result).
@@ -702,6 +740,12 @@ fn resolve_volume_info_uncached(drive_letter: char) -> Option<VolumeInfo> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetVolumeNameForVolumeMountPointW, QueryDosDeviceW,
     };
+
+    // The launcher's answer wins for a drive the sandbox redirected: the
+    // kernel queries below cannot succeed for such a letter.
+    if let Some(published) = published_volume_info(drive_letter) {
+        return Some(published);
+    }
 
     // ── GUID form ────────────────────────────────────────────────
     // `GetVolumeNameForVolumeMountPointW` expects the mount point WITH
@@ -1042,6 +1086,86 @@ mod tests {
         let (volume, name) = decode_flags(VOLUME_NAME_NT | FILE_NAME_OPENED);
         assert_eq!(volume, VolumeForm::Nt);
         assert_eq!(name, NameForm::Opened);
+    }
+
+    /// **Regression gate for `GetFinalPathNameByHandleW`'s non-DOS forms
+    /// inside a sandbox.**
+    ///
+    /// A sandbox launch re-points the workspace's whole drive letter, after
+    /// which `GetVolumeNameForVolumeMountPointW("<drive>:\")` fails in every
+    /// process bound to that map — measured as `mountvol D: /L` reporting
+    /// "Incorrect function." inside a sandbox. `resolve_volume_info_uncached`
+    /// then returned `None` and the hook failed `VOLUME_NAME_GUID` /
+    /// `VOLUME_NAME_NT` with `ERROR_GEN_FAILURE` (31), which is exactly what
+    /// `e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants`
+    /// reported (`RESOLVED_GUID_NORMALIZED_ERR=probe-size GLE=31`). The
+    /// launcher publishes the pre-redirect identity instead; this pins that
+    /// the shim prefers it.
+    #[cfg(windows)]
+    #[test]
+    fn published_volume_identity_wins_for_a_redirected_drive() {
+        // A letter that no real volume is expected to occupy, so the kernel
+        // fallback cannot accidentally satisfy the assertion.
+        const LETTER: char = 'Q';
+        let published = ah_win_device_map::format_drive_volume_identities(&[
+            ah_win_device_map::DriveVolumeIdentity {
+                drive_letter: LETTER,
+                guid_form: r"\\?\Volume{deadbeef-0000-0000-0000-000000000001}".to_string(),
+                nt_form: r"\Device\HarddiskVolume42".to_string(),
+            },
+        ]);
+        let prior = std::env::var_os(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES);
+        // SAFETY: process-wide env mutation, restored below; the value is
+        // only read on this crate's cold volume-resolution path.
+        unsafe {
+            std::env::set_var(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES, &published);
+        }
+        let resolved = resolve_volume_info_uncached(LETTER);
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES, v),
+                None => std::env::remove_var(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES),
+            }
+        }
+
+        let resolved = resolved.expect(
+            "a published identity must satisfy the lookup even though the \
+             kernel queries cannot: a redirected drive letter no longer names \
+             a volume root, so GetVolumeNameForVolumeMountPointW fails and the \
+             hook would answer ERROR_GEN_FAILURE",
+        );
+        assert_eq!(
+            resolved.guid_form,
+            r"\\?\Volume{deadbeef-0000-0000-0000-000000000001}"
+        );
+        assert_eq!(resolved.nt_form, r"\Device\HarddiskVolume42");
+    }
+
+    /// The complement: a drive the launcher did NOT publish must still go
+    /// to the kernel, so nothing changes for `C:` and friends.
+    #[cfg(windows)]
+    #[test]
+    fn an_unpublished_drive_is_not_served_from_the_environment() {
+        let prior = std::env::var_os(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES);
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var(
+                ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES,
+                r"Q:=\\?\Volume{1}|\Device\HarddiskVolume42",
+            );
+        }
+        let published_for_other = published_volume_info('Z');
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES, v),
+                None => std::env::remove_var(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES),
+            }
+        }
+        assert!(
+            published_for_other.is_none(),
+            "only the drives the launcher redirected may be answered from the \
+             environment; every other letter must keep using the kernel query"
+        );
     }
 
     #[test]
