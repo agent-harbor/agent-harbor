@@ -7,11 +7,11 @@
 //!
 //! `branch_file_read_write_routes_to_executor`
 //!
-//! GET /api/v1/agentfs/branches/{id}/files/{path} → asserts a
+//! GET /api/v1/agentharborfs/branches/{id}/files/{path} → asserts a
 //! `ReadBranchFile` RPC rides the QUIC channel, the response body and
 //! `x-ah-*` headers carry through the executor-supplied content.
 //!
-//! PUT /api/v1/agentfs/branches/{id}/files/{path} → asserts a
+//! PUT /api/v1/agentharborfs/branches/{id}/files/{path} → asserts a
 //! `WriteBranchFile` RPC rides the QUIC channel, the executor mock
 //! records the bytes verbatim, and a subsequent GET round-trips the
 //! same bytes.

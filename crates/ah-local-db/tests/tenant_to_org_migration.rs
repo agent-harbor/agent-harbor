@@ -5,7 +5,7 @@
 //! database upgrade.
 
 use ah_local_db::{
-    Database, PoolConfig, PostgresConfig, SessionStore, TenantContext, TenantId,
+    Database, PoolConfig, PostgresConfig, SessionRecord, SessionStore, TenantContext, TenantId,
     expand_postgres_org_schema,
 };
 use sha2::{Digest, Sha384};
@@ -26,6 +26,8 @@ use tempfile::TempDir;
 
 const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
 const RENAME_VERSION: i64 = 20260721000001;
+const PRE_AGENTHARBORFS_RENAME_MAX_VERSION: i64 = 20260909000001;
+const AGENTHARBORFS_RENAME_VERSION: i64 = 20260914000001;
 const POSTGRES_START_ATTEMPTS: usize = 8;
 const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
 const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
@@ -34,6 +36,7 @@ const ORG_D: &str = "44444444-4444-4444-8444-444444444444";
 const RELEASED_INITIAL_SQLITE_SHA384: &str = "14f9c7b560dec7c3efea53ea623eff2f526c2723ab75b64ab8120ad62101022891613ef0859c559b30eda0e590a004ca";
 const RELEASED_POSTGRES_M2_SHA384: &str = "0649a8fa7ba857ad55077aece11f48c5faa6cc4143ea651d8a6b5d3f5a4ca87c313bcfd2141e4584ef2e6bfa6fe75dad";
 const RELEASED_MIGRATION_MANIFEST_SHA384: &str = "14ae1edd24c239671e7cd62164e23996273b0f249a66c767f74f641e3ee415ef5066d51a2d69596b27094a37ff521d90";
+const PRE_AGENTHARBORFS_REBRAND_MIGRATION_MANIFEST_SHA384: &str = "d43fbf31a521cf93524b4b91d359443cb23bf6e3c3ee3c93085e9a436e27cdd0aeb64a9b9bf71174804c965ae405d5c1";
 const E7D_SQLITE_CHECKSUM_MANIFEST: &str =
     include_str!("../migration-compatibility/e7d62955a-sqlite.sha384");
 const E7D_POSTGRES_CHECKSUM_MANIFEST: &str =
@@ -2827,4 +2830,479 @@ async fn short_lived_e7d_postgres_mixed_checksums_reject_without_partial_repair(
         "mixed-checksum rejection recorded the rename migration"
     );
     log.record("mixed e7d/current PostgreSQL checksums were rejected without metadata mutation");
+}
+
+fn test_session_record(id: &str, branch_id: &str) -> SessionRecord {
+    SessionRecord {
+        id: id.to_string(),
+        task_id: None,
+        role: Some("implementer".to_string()),
+        project_id: None,
+        repo_id: None,
+        workspace_id: None,
+        agent_id: None,
+        runtime_id: None,
+        multiplexer_kind: None,
+        mux_session: None,
+        mux_window: None,
+        pane_left: None,
+        pane_right: None,
+        pid_agent: None,
+        status: "running".to_string(),
+        log_path: None,
+        workspace_path: None,
+        started_at: "2026-09-14T00:00:00Z".to_string(),
+        ended_at: None,
+        agent_config: None,
+        runtime_config: None,
+        parent_session_ids: Some("[]".to_string()),
+        continues_from: None,
+        forked_from_session_id: None,
+        forked_from_moment_id: None,
+        forked_from_snapshot_id: None,
+        agentharborfs_branch_id: Some(branch_id.to_string()),
+        base_snapshot_id: None,
+        head_snapshot_id: None,
+        starting_point_selection_kind: None,
+        starting_point_artifact_identity: None,
+        starting_point_fallback_reason: None,
+    }
+}
+
+async fn seed_current_org(database: &Database, org_id: &str, postgres: bool) {
+    let query = if postgres {
+        "INSERT INTO orgs (id, name, slug) VALUES ($1::uuid, $2, $3)"
+    } else {
+        "INSERT INTO orgs (id, name, slug) VALUES (?, ?, ?)"
+    };
+    sqlx::query(query)
+        .bind(org_id)
+        .bind("AgentHarborFS migration org")
+        .bind(format!("agentharborfs-migration-{}", &org_id[..8]))
+        .execute(database.pool())
+        .await
+        .expect("seed current AgentHarborFS migration org");
+}
+
+async fn exercise_current_session_paths(
+    database: &Database,
+    org_id: &str,
+    legacy_session_id: &str,
+    session_prefix: &str,
+) {
+    let tenant = TenantContext::new(TenantId::new(org_id).expect("fixture org id must be a UUID"));
+    let store = SessionStore::new(database.pool(), &tenant);
+
+    let mut legacy = store
+        .get(legacy_session_id)
+        .await
+        .expect("read upgraded legacy session")
+        .expect("upgraded legacy session exists");
+    assert_eq!(
+        legacy.agentharborfs_branch_id.as_deref(),
+        Some("legacy-branch"),
+        "the forward rename lost the non-null branch id"
+    );
+
+    legacy.status = "completed".to_string();
+    legacy.agentharborfs_branch_id = Some("updated-legacy-branch".to_string());
+    store.update(&legacy).await.expect("update upgraded legacy session");
+    let updated = store
+        .get(legacy_session_id)
+        .await
+        .expect("read updated legacy session")
+        .expect("updated legacy session exists");
+    assert_eq!(updated.status, "completed");
+    assert_eq!(
+        updated.agentharborfs_branch_id.as_deref(),
+        Some("updated-legacy-branch")
+    );
+
+    let inserted_id = format!("{session_prefix}-inserted");
+    let inserted = test_session_record(&inserted_id, "inserted-branch");
+    store.insert(&inserted).await.expect("insert current session");
+    assert_eq!(
+        store
+            .get(&inserted_id)
+            .await
+            .expect("read inserted current session")
+            .expect("inserted current session exists")
+            .agentharborfs_branch_id
+            .as_deref(),
+        Some("inserted-branch")
+    );
+
+    let mut upserted = inserted;
+    upserted.status = "stopped".to_string();
+    upserted.agentharborfs_branch_id = Some("upserted-branch".to_string());
+    store.insert(&upserted).await.expect("upsert current session");
+    let upserted = store
+        .get(&inserted_id)
+        .await
+        .expect("read upserted current session")
+        .expect("upserted current session exists");
+    assert_eq!(upserted.status, "stopped");
+    assert_eq!(
+        upserted.agentharborfs_branch_id.as_deref(),
+        Some("upserted-branch")
+    );
+}
+
+async fn assert_current_agentharborfs_sqlite_schema(pool: &AnyPool) {
+    let columns = sqlite_columns(pool, "sessions").await;
+    assert!(columns.iter().any(|column| column == "agentharborfs_branch_id"));
+    assert!(!columns.iter().any(|column| column == "agentfs_branch_id"));
+
+    let canonical_index: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'index' AND name = 'idx_sessions_agentharborfs_branch_id'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect canonical SQLite session branch index");
+    let legacy_index: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'index' AND name = 'idx_sessions_agentfs_branch_id'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect legacy SQLite session branch index");
+    assert_eq!((canonical_index, legacy_index), (1, 0));
+}
+
+async fn assert_current_agentharborfs_postgres_schema(pool: &AnyPool) {
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'sessions' \
+           AND column_name IN ('agentfs_branch_id', 'agentharborfs_branch_id') \
+         ORDER BY column_name",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect PostgreSQL session branch columns");
+    assert_eq!(columns, vec!["agentharborfs_branch_id".to_string()]);
+
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes \
+         WHERE schemaname = current_schema() \
+           AND indexname IN ('idx_sessions_agentfs_branch_id', \
+                             'idx_sessions_agentharborfs_branch_id') \
+         ORDER BY indexname",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect PostgreSQL session branch indexes");
+    assert_eq!(
+        indexes,
+        vec!["idx_sessions_agentharborfs_branch_id".to_string()]
+    );
+}
+
+#[test]
+fn test_pre_agentharborfs_rebrand_migrations_are_byte_immutable() {
+    let mut log = TestLog::new("pre-agentharborfs-rebrand-migration-checksums");
+    let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("canonicalize repository root");
+    let manifest = include_str!("fixtures/pre_agentharborfs_rebrand_migration_checksums.sha384");
+    assert_eq!(
+        checksum_hex(&Sha384::digest(manifest.as_bytes())),
+        PRE_AGENTHARBORFS_REBRAND_MIGRATION_MANIFEST_SHA384,
+        "the immutable pre-AgentHarborFS migration manifest changed"
+    );
+
+    let mut checked = 0;
+    let mut seen = HashSet::new();
+    for line in manifest.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let (expected, relative_path) =
+            line.split_once("  ").expect("migration manifest line must use two spaces");
+        assert!(
+            seen.insert(relative_path),
+            "duplicate migration path: {relative_path}"
+        );
+        let path = repository_root.join(relative_path);
+        let canonical_path = path
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonicalize {}: {error}", path.display()));
+        assert!(
+            canonical_path.starts_with(&repository_root),
+            "migration path escapes the repository: {relative_path}"
+        );
+        let actual = checksum_hex(&Sha384::digest(
+            std::fs::read(&canonical_path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", canonical_path.display())),
+        ));
+        log.record(format!("{actual}  {relative_path}"));
+        assert_eq!(
+            actual, expected,
+            "already-issued migration changed: {relative_path}; add a forward migration instead"
+        );
+        checked += 1;
+    }
+    assert_eq!(
+        checked, 12,
+        "the immutable rebrand manifest must pin every touched up/down file"
+    );
+}
+
+#[tokio::test]
+async fn test_pre_agentfs_sqlite_upgrade_preserves_branch_and_current_session_paths() {
+    let mut log = TestLog::new("pre-agentfs-sqlite-branch-upgrade");
+    let temp = tempfile::tempdir().expect("create pre-AgentFS SQLite tempdir");
+    let path = temp.path().join("pre-agentfs.sqlite");
+    let url = format!("sqlite:{}", path.display());
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::from_str(&url)
+                .expect("parse pre-AgentFS SQLite URL")
+                .create_if_missing(true),
+        )
+        .await
+        .expect("open pre-AgentFS SQLite fixture");
+    migrator_through(&SQLITE_MIGRATOR, PRE_AGENTHARBORFS_RENAME_MAX_VERSION)
+        .run(&pool)
+        .await
+        .expect("apply real pre-rebrand SQLite migration history");
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES (?, ?, ?)")
+        .bind(ORG_A)
+        .bind("Pre-rebrand SQLite")
+        .bind("pre-rebrand-sqlite")
+        .execute(&pool)
+        .await
+        .expect("seed pre-rebrand SQLite org");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at, agentfs_branch_id) \
+         VALUES (?, ?, 'running', '2026-09-14T00:00:00Z', ?)",
+    )
+    .bind("sqlite-legacy-session")
+    .bind(ORG_A)
+    .bind("legacy-branch")
+    .execute(&pool)
+    .await
+    .expect("seed non-null pre-rebrand SQLite session branch");
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('sessions')")
+        .fetch_all(&pool)
+        .await
+        .expect("inspect pre-rebrand SQLite columns");
+    assert!(columns.iter().any(|column| column == "agentfs_branch_id"));
+    assert!(!columns.iter().any(|column| column == "agentharborfs_branch_id"));
+    pool.close().await;
+    log.record("built a real pre-rebrand SQLite history with a non-null legacy branch id");
+
+    let first_open = Database::open(&url, &PoolConfig::default());
+    let second_open = Database::open(&url, &PoolConfig::default());
+    let (first, second) = tokio::join!(first_open, second_open);
+    let first =
+        first.expect("first current SQLite migrator must upgrade without a checksum mismatch");
+    let second =
+        second.expect("concurrent current SQLite migrator must observe the completed transaction");
+    assert_current_agentharborfs_sqlite_schema(first.pool()).await;
+    assert_current_agentharborfs_sqlite_schema(second.pool()).await;
+    exercise_current_session_paths(&first, ORG_A, "sqlite-legacy-session", "sqlite-current").await;
+
+    let applied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ? AND success = 1",
+    )
+    .bind(AGENTHARBORFS_RENAME_VERSION)
+    .fetch_one(first.pool())
+    .await
+    .expect("inspect SQLite AgentHarborFS rename metadata");
+    assert_eq!(applied, 1);
+
+    let fresh = Database::open_in_memory()
+        .await
+        .expect("fresh SQLite database must apply the complete current manifest");
+    seed_current_org(&fresh, ORG_B, false).await;
+    let fresh_record = test_session_record("sqlite-fresh-session", "fresh-branch");
+    let fresh_store = SessionStore::new(
+        fresh.pool(),
+        &TenantContext::new(TenantId::new(ORG_B).expect("fixture org id must be a UUID")),
+    );
+    fresh_store
+        .insert(&fresh_record)
+        .await
+        .expect("insert session into fresh SQLite database");
+    assert_eq!(
+        fresh_store
+            .get(&fresh_record.id)
+            .await
+            .expect("read fresh SQLite session")
+            .expect("fresh SQLite session exists")
+            .agentharborfs_branch_id
+            .as_deref(),
+        Some("fresh-branch")
+    );
+    assert_current_agentharborfs_sqlite_schema(fresh.pool()).await;
+    log.record("upgraded and fresh SQLite session paths retained canonical branch data");
+}
+
+#[tokio::test]
+async fn test_pre_agentfs_postgres_upgrade_preserves_branch_and_current_session_paths() {
+    let mut log = TestLog::new("pre-agentfs-postgres-branch-upgrade");
+    let postgres = EphemeralPostgres::start(&mut log);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&postgres.url)
+        .await
+        .expect("connect to pre-AgentFS PostgreSQL fixture");
+    migrator_through(&POSTGRES_MIGRATOR, PRE_AGENTHARBORFS_RENAME_MAX_VERSION)
+        .run(&pool)
+        .await
+        .expect("apply real pre-rebrand PostgreSQL migration history");
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES ($1::uuid, $2, $3)")
+        .bind(ORG_A)
+        .bind("Pre-rebrand PostgreSQL")
+        .bind("pre-rebrand-postgres")
+        .execute(&pool)
+        .await
+        .expect("seed pre-rebrand PostgreSQL org");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at, agentfs_branch_id) \
+         VALUES ($1, $2::uuid, 'running', '2026-09-14T00:00:00Z', $3)",
+    )
+    .bind("postgres-legacy-session")
+    .bind(ORG_A)
+    .bind("legacy-branch")
+    .execute(&pool)
+    .await
+    .expect("seed non-null pre-rebrand PostgreSQL session branch");
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'sessions' \
+           AND column_name IN ('agentfs_branch_id', 'agentharborfs_branch_id')",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("inspect pre-rebrand PostgreSQL columns");
+    assert_eq!(columns, vec!["agentfs_branch_id".to_string()]);
+    pool.close().await;
+    log.record("built a real pre-rebrand PostgreSQL history with a non-null legacy branch id");
+
+    let upgraded = Database::open_postgres(&postgres.url, &PostgresConfig::default())
+        .await
+        .expect("current PostgreSQL migrator must upgrade without a checksum mismatch");
+    assert_current_agentharborfs_postgres_schema(upgraded.pool()).await;
+    exercise_current_session_paths(
+        &upgraded,
+        ORG_A,
+        "postgres-legacy-session",
+        "postgres-current",
+    )
+    .await;
+
+    let applied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = $1 AND success = TRUE",
+    )
+    .bind(AGENTHARBORFS_RENAME_VERSION)
+    .fetch_one(upgraded.pool())
+    .await
+    .expect("inspect PostgreSQL AgentHarborFS rename metadata");
+    assert_eq!(applied, 1);
+
+    let idempotence_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&postgres.url)
+        .await
+        .expect("open PostgreSQL idempotence connection");
+    let mut idempotence_connection = idempotence_pool
+        .acquire()
+        .await
+        .expect("acquire PostgreSQL idempotence connection");
+    idempotence_connection
+        .execute(include_str!(
+            "../migrations/postgres/20260914000001_rename_session_agentharborfs_branch.up.sql"
+        ))
+        .await
+        .expect("canonical-only PostgreSQL migration rerun must be idempotent");
+    drop(idempotence_connection);
+    idempotence_pool.close().await;
+    assert_current_agentharborfs_postgres_schema(upgraded.pool()).await;
+
+    let fresh = Database::open_postgres(&postgres.fresh_url, &PostgresConfig::default())
+        .await
+        .expect("fresh PostgreSQL database must apply the complete current manifest");
+    seed_current_org(&fresh, ORG_B, true).await;
+    let fresh_record = test_session_record("postgres-fresh-session", "fresh-branch");
+    let fresh_store = SessionStore::new(
+        fresh.pool(),
+        &TenantContext::new(TenantId::new(ORG_B).expect("fixture org id must be a UUID")),
+    );
+    fresh_store
+        .insert(&fresh_record)
+        .await
+        .expect("insert session into fresh PostgreSQL database");
+    assert_eq!(
+        fresh_store
+            .get(&fresh_record.id)
+            .await
+            .expect("read fresh PostgreSQL session")
+            .expect("fresh PostgreSQL session exists")
+            .agentharborfs_branch_id
+            .as_deref(),
+        Some("fresh-branch")
+    );
+    assert_current_agentharborfs_postgres_schema(fresh.pool()).await;
+
+    let hostile = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&postgres.rollback_url)
+        .await
+        .expect("connect to ambiguous PostgreSQL fixture");
+    migrator_through(&POSTGRES_MIGRATOR, PRE_AGENTHARBORFS_RENAME_MAX_VERSION)
+        .run(&hostile)
+        .await
+        .expect("apply pre-rebrand PostgreSQL history to ambiguous fixture");
+    sqlx::query("ALTER TABLE sessions ADD COLUMN agentharborfs_branch_id TEXT")
+        .execute(&hostile)
+        .await
+        .expect("inject ambiguous canonical PostgreSQL column");
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES ($1::uuid, $2, $3)")
+        .bind(ORG_C)
+        .bind("Ambiguous PostgreSQL")
+        .bind("ambiguous-postgres")
+        .execute(&hostile)
+        .await
+        .expect("seed ambiguous PostgreSQL org");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at, agentfs_branch_id, \
+                               agentharborfs_branch_id) \
+         VALUES ($1, $2::uuid, 'running', '2026-09-14T00:00:00Z', $3, $4)",
+    )
+    .bind("postgres-ambiguous-session")
+    .bind(ORG_C)
+    .bind("legacy-value")
+    .bind("canonical-value")
+    .execute(&hostile)
+    .await
+    .expect("seed conflicting PostgreSQL branch values");
+    let mut hostile_connection =
+        hostile.acquire().await.expect("acquire ambiguous PostgreSQL connection");
+    let error = hostile_connection
+        .execute(include_str!(
+            "../migrations/postgres/20260914000001_rename_session_agentharborfs_branch.up.sql"
+        ))
+        .await
+        .expect_err("ambiguous PostgreSQL branch columns must fail closed");
+    assert!(
+        error.to_string().contains("refusing an ambiguous migration"),
+        "unexpected ambiguous PostgreSQL rejection: {error}"
+    );
+    drop(hostile_connection);
+    let preserved: (String, String) = sqlx::query_as(
+        "SELECT agentfs_branch_id, agentharborfs_branch_id FROM sessions WHERE id = $1",
+    )
+    .bind("postgres-ambiguous-session")
+    .fetch_one(&hostile)
+    .await
+    .expect("inspect rejected ambiguous PostgreSQL session");
+    assert_eq!(
+        preserved,
+        ("legacy-value".to_string(), "canonical-value".to_string()),
+        "the failed migration changed ambiguous branch data"
+    );
+    log.record(
+        "upgraded and fresh PostgreSQL session paths passed; idempotent rerun succeeded and ambiguous data failed closed",
+    );
 }

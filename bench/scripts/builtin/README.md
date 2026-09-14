@@ -12,11 +12,11 @@ compilation workload (rather than the agent-driven scenarios under
 `bench/scenarios/`). They are driven by `python3 bench/ah_bench.py
 --run-script` over a 3-way matrix:
 
-| Axis               | Values                                                                                               |
-| ------------------ | ---------------------------------------------------------------------------------------------------- |
-| `--sandbox`        | `no` (vanilla worktree) · `yes` (AH sandbox)                                                         |
-| `--fs`             | `disable` (sandbox, no FS overlay) · `agentfs` (CoW overlay; WinFSP on Windows, FUSE on Linux/macOS) |
-| `--snapshot-modes` | `none` (no per-phase `ah agent fs snapshot`) · `taken` (snapshot after each phase)                   |
+| Axis               | Values                                                                                                     |
+| ------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `--sandbox`        | `no` (vanilla worktree) · `yes` (AH sandbox)                                                               |
+| `--fs`             | `disable` (sandbox, no FS overlay) · `agentharborfs` (CoW overlay; WinFSP on Windows, FUSE on Linux/macOS) |
+| `--snapshot-modes` | `none` (no per-phase `ah agent fs snapshot`) · `taken` (snapshot after each phase)                         |
 
 The full matrix runs each cell of `{sandbox} × {fs} × {snapshot-modes}` —
 with `snapshot-modes=taken` skipped for any cell that can't snapshot
@@ -47,7 +47,7 @@ and surfaces them in `bench-results-detailed.json` under each cell's
 - calls `ah agent fs snapshot --label <label>` when enabled;
 - swallows snapshot errors so a benchmark run never aborts just
   because the snapshot couldn't be created (e.g. running outside a
-  sandbox where there's no AgentFS mount).
+  sandbox where there's no AgentHarborFS mount).
 
 `ah_phase_end` calls `ah_snapshot` automatically, so the per-phase
 snapshot is implicit in the phase structure of each script.
@@ -72,13 +72,13 @@ provider that silently passes writes through to the host source tree shows
 up immediately in that field.
 
 If you bypass the harness and invoke `ah agent sandbox` directly against a
-project repo — e.g. `cd <project> && ah agent sandbox --fs-snapshots agentfs-winfsp -- bash bench-<x>.sh` —
+project repo — e.g. `cd <project> && ah agent sandbox --fs-snapshots agentharborfs-winfsp -- bash bench-<x>.sh` —
 no Python wrapper is in the loop, so the integrity check does NOT fire. Use
 `bench/scripts/check-workspace-isolation.sh` to wrap the call:
 
 ```bash
 ./bench/scripts/check-workspace-isolation.sh both <workspace> -- \
-  ah agent sandbox --fs-snapshots agentfs-winfsp -- bash bench-x.sh
+  ah agent sandbox --fs-snapshots agentharborfs-winfsp -- bash bench-x.sh
 ```
 
 The wrapper records `git status` before the sandbox starts, runs the

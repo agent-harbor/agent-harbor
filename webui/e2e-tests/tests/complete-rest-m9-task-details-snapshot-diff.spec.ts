@@ -103,7 +103,7 @@ function sessionBody(id: string, prompt: string, branch: string, workspacePath: 
     endedAt: '2026-05-13T10:05:00Z',
     prompt,
     task: { prompt, attachments: {}, labels: {} },
-    workspace: { snapshotProvider: 'agentfs', mountPath: workspacePath },
+    workspace: { snapshotProvider: 'agentharborfs', mountPath: workspacePath },
     vcs: { repo_url: 'https://github.com/acme/project', branch },
     runtime: { type: 'local' },
     agent: { type: 'claude-code', version: 'latest' },
@@ -173,7 +173,7 @@ test.describe('Complete REST M9 Task Details Snapshot Diff', () => {
         startedAt: '2026-05-13T10:01:00Z',
         endedAt: '2026-05-13T10:06:00Z',
         parentSessionIds: ['rest-m9-manager'],
-        workspace: { snapshotProvider: 'agentfs', mountPath: sessionAState.workspace },
+        workspace: { snapshotProvider: 'agentharborfs', mountPath: sessionAState.workspace },
       },
       {
         id: sessionB,
@@ -182,7 +182,7 @@ test.describe('Complete REST M9 Task Details Snapshot Diff', () => {
         startedAt: '2026-05-13T10:02:00Z',
         endedAt: '2026-05-13T10:08:00Z',
         parentSessionIds: ['rest-m9-manager'],
-        workspace: { snapshotProvider: 'agentfs', mountPath: sessionBState.workspace },
+        workspace: { snapshotProvider: 'agentharborfs', mountPath: sessionBState.workspace },
       },
     ];
 

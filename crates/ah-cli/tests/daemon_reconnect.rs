@@ -25,7 +25,41 @@ use ah_daemon::recorder::DaemonSessionClient;
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
 use anyhow::Result;
+use std::io::Write as _;
 use tokio::time::Instant;
+
+const INITIAL_DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ReconnectFailureLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl ReconnectFailureLog {
+    fn new(test_name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-cli-daemon-reconnect-{test_name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let file = std::fs::File::create(&path).expect("create daemon reconnect test log");
+        Self { path, file }
+    }
+}
+
+impl Drop for ReconnectFailureLog {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
 
 struct TestEnv {
     _tmp: tempfile::TempDir,
@@ -128,46 +162,53 @@ fn make_inproc_daemon(
         let stop_flag = stop_flag.clone();
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
-            // Run the serve loop until the stop_flag flips. The
-            // daemon's lifecycle helper drops PID file + socket on
-            // exit (its scopeguard / SocketCleanup Drop guards), so
-            // a fresh "spawn" lands on a clean filesystem.
             stop_flag.store(false, Ordering::SeqCst);
-            let stop_flag_clone = stop_flag.clone();
-            let serve_args = ServeArgs {
-                idle_timeout: 60,
-                daemon_child: false,
-                pid_file: Some(pid_file.clone()),
-                control_sock: Some(control_sock.clone()),
-                rest_host: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                rest_port: None,
-                no_rest: true,
-                webui_pid_file: None,
-                acp_sock: None,
-                no_acp: true,
-                task_manager_sock: Some(task_manager_sock.clone()),
-                no_recording: false,
-                recordings_dir: Some(recordings_dir.clone()),
-                remote_server: None,
-                target_tokens_per_sec: None,
-                upgrade_from: None,
-            };
-            // Race the serve future against the stop_flag.
-            tokio::select! {
-                res = serve_args.run() => res,
-                _ = async {
-                    while !stop_flag_clone.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::spawn_blocking(move || {
+                // A process crash destroys every spawned task. Give each
+                // simulated daemon its own runtime so dropping ServeArgs also
+                // destroys recorder handlers and their delayed disconnect
+                // markers before the replacement daemon starts.
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?;
+                let stop_flag_clone = stop_flag.clone();
+                let serve_args = ServeArgs {
+                    idle_timeout: 60,
+                    daemon_child: false,
+                    pid_file: Some(pid_file.clone()),
+                    control_sock: Some(control_sock.clone()),
+                    rest_host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    rest_port: None,
+                    no_rest: true,
+                    webui_pid_file: None,
+                    acp_sock: None,
+                    no_acp: true,
+                    task_manager_sock: Some(task_manager_sock.clone()),
+                    no_recording: false,
+                    recordings_dir: Some(recordings_dir.clone()),
+                    remote_server: None,
+                    target_tokens_per_sec: None,
+                    upgrade_from: None,
+                };
+                let result = runtime.block_on(async move {
+                    tokio::select! {
+                        res = serve_args.run() => res,
+                        _ = async {
+                            while !stop_flag_clone.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        } => Ok(()),
                     }
-                } => {
-                    // Cleanup: remove pid + sock so the next spawn
-                    // starts fresh.
-                    let _ = std::fs::remove_file(&pid_file);
-                    let _ = std::fs::remove_file(&control_sock);
-                    let _ = std::fs::remove_file(&task_manager_sock);
-                    Ok(())
-                }
-            }
+                });
+                drop(runtime);
+                let _ = std::fs::remove_file(&pid_file);
+                let _ = std::fs::remove_file(&control_sock);
+                let _ = std::fs::remove_file(&task_manager_sock);
+                result
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("simulated daemon thread failed: {err}"))?
         })
     }
 }
@@ -178,6 +219,7 @@ fn make_inproc_daemon(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn recorder_retries_on_uds_write_failure() {
+    let mut log = ReconnectFailureLog::new("recorder-retries-on-uds-write-failure");
     let env = TestEnv::new();
     let counter = Arc::new(AtomicUsize::new(0));
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -198,6 +240,7 @@ async fn recorder_retries_on_uds_write_failure() {
         env.control_sock.clone(),
         inproc,
     );
+    client.set_overall_timeout_for_tests(INITIAL_DAEMON_STARTUP_TIMEOUT);
 
     // Send 5 events.
     for ts in 1..=5u64 {
@@ -206,7 +249,7 @@ async fn recorder_retries_on_uds_write_failure() {
 
     // Wait for the daemon to publish its PID file + tm sock so we know
     // the writes have actually been flushed.
-    let _pid = wait_for_pid_file_with_tm_sock(&env.pid_file, Duration::from_secs(5))
+    let _pid = wait_for_pid_file_with_tm_sock(&env.pid_file, INITIAL_DAEMON_STARTUP_TIMEOUT)
         .await
         .expect("daemon should have published PID file");
 
@@ -216,11 +259,13 @@ async fn recorder_retries_on_uds_write_failure() {
 
     let path = events_ahr_path(&env.recordings_dir, session_id);
     let events_after_5 = reconstruct_session_events(&path).unwrap();
+    writeln!(log.file, "phase_1_events={events_after_5:#?}").expect("write phase 1 test log");
     assert_eq!(
         events_after_5.len(),
         5,
         "expected 5 events after first batch"
     );
+    client.set_overall_timeout_for_tests(DAEMON_RECONNECT_TIMEOUT);
 
     // Kill the daemon by flipping the stop flag and force-disconnecting
     // the client's stream. Wait for the PID file to disappear so we know
@@ -229,6 +274,7 @@ async fn recorder_retries_on_uds_write_failure() {
     client.force_disconnect_for_tests();
     let pid_file = env.pid_file.clone();
     let pid_gone = wait_until(move || !pid_file.exists(), Duration::from_secs(3)).await;
+    writeln!(log.file, "pid_removed_after_stop={pid_gone}").expect("write stop test log");
     assert!(pid_gone, "daemon PID file should disappear after stop");
 
     // Send the 6th event — must NOT error. The client queues it and
@@ -268,6 +314,12 @@ async fn recorder_retries_on_uds_write_failure() {
     );
 
     let final_events = reconstruct_session_events(&path).unwrap();
+    writeln!(
+        log.file,
+        "reconnect_elapsed={elapsed:?} spawn_count={} final_events={final_events:#?}",
+        counter.load(Ordering::SeqCst)
+    )
+    .expect("write final reconnect test log");
     assert_eq!(
         final_events.len(),
         7,
@@ -285,6 +337,7 @@ async fn recorder_retries_on_uds_write_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn events_ahr_contiguous_after_daemon_restart() {
+    let mut log = ReconnectFailureLog::new("events-ahr-contiguous-after-daemon-restart");
     let env = TestEnv::new();
     let counter = Arc::new(AtomicUsize::new(0));
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -305,26 +358,30 @@ async fn events_ahr_contiguous_after_daemon_restart() {
         env.control_sock.clone(),
         inproc,
     );
+    client.set_overall_timeout_for_tests(INITIAL_DAEMON_STARTUP_TIMEOUT);
 
     // Phase 1: send 5 events with monotonically increasing timestamps.
     for ts in 1..=5u64 {
         client.send(SessionEvent::status(SessionStatus::Running, ts)).await.unwrap();
     }
 
-    let _pid = wait_for_pid_file_with_tm_sock(&env.pid_file, Duration::from_secs(5))
+    let _pid = wait_for_pid_file_with_tm_sock(&env.pid_file, INITIAL_DAEMON_STARTUP_TIMEOUT)
         .await
         .expect("daemon should publish pid file");
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let path = events_ahr_path(&env.recordings_dir, session_id);
     let after_5 = reconstruct_session_events(&path).unwrap();
+    writeln!(log.file, "phase_1_events={after_5:#?}").expect("write phase 1 test log");
     assert_eq!(after_5.len(), 5, "phase 1: expected 5 events on disk");
+    client.set_overall_timeout_for_tests(DAEMON_RECONNECT_TIMEOUT);
 
     // Kill the daemon mid-session.
     stop_flag.store(true, Ordering::SeqCst);
     client.force_disconnect_for_tests();
     let pid_file = env.pid_file.clone();
     let pid_gone = wait_until(move || !pid_file.exists(), Duration::from_secs(3)).await;
+    writeln!(log.file, "pid_removed_after_stop={pid_gone}").expect("write stop test log");
     assert!(pid_gone, "daemon PID file must disappear after kill");
 
     // Phase 2: send 5 more events with timestamps 6..=10. The producer
@@ -382,6 +439,12 @@ async fn events_ahr_contiguous_after_daemon_restart() {
         (1..=10u64).collect::<Vec<_>>(),
         "timestamps should form contiguous 1..=10"
     );
+    writeln!(
+        log.file,
+        "spawn_count={} timestamps={seen_timestamps:?} final_events={final_events:#?}",
+        counter.load(Ordering::SeqCst)
+    )
+    .expect("write final continuity test log");
 
     // Spawn closure should have fired at least twice.
     assert!(

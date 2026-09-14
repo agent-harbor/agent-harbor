@@ -101,7 +101,7 @@ pub struct DaemonStatus {
 
 pub struct FskitStatus {
     pub activated: bool,           // System extension approved
-    pub extension_bundle_id: String, // com.agentharbor.AgentFSKitExtension
+    pub extension_bundle_id: String, // com.agentharbor.AgentHarborFSKitExtension
 }
 
 pub struct OnboardingConfig {
@@ -162,7 +162,7 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
   },
   "fskit_extension": {
     "activated": false,
-    "bundle_id": "com.agentharbor.AgentFSKitExtension"
+    "bundle_id": "com.agentharbor.AgentHarborFSKitExtension"
   },
 
   // Detected tools

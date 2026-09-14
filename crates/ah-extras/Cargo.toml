@@ -42,7 +42,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 toml = { workspace = true }
 
-# blake3 content-addressing for provenance (same idiom as agentfs-cas).
+# blake3 content-addressing for provenance (same idiom as agentharborfs-cas).
 blake3 = { workspace = true }
 
 # Ed25519 signing/verification for the Marketplace publish path (reuses the

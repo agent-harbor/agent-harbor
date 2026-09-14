@@ -1,0 +1,52 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentharborfs"
+description = "High-level AgentHarborFS client library with transport abstraction (interpose/FUSE)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+agentharborfs-core = { workspace = true }
+agentharborfs-proto = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+dirs = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["process", "time", "fs", "sync"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+agentharborfs-client = { workspace = true }
+agentharborfs-concurrency-stress-tests = { workspace = true }
+ah-test-paths = { workspace = true }
+ci-skip-tracker = { workspace = true }
+rstest = { workspace = true }
+sandbox-core = { workspace = true, features = [
+  "cgroups",
+  "seccomp",
+  "net",
+  "devices",
+] }
+serial_test = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+ah-fs-snapshots-daemon = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+agentharborfs-daemon = { workspace = true }
+ah-ipc = { workspace = true }

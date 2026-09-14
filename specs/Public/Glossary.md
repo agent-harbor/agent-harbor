@@ -194,7 +194,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: Post-transcription correction of domain-specific terms that ASR engines mis-recognize. Uses the Semantic Index's vocabulary table to match garbled terms to known project terminology via edit distance, phonetic similarity, and contextual disambiguation.
 - **Code**: `DomainErrorCorrector` interface.
-- **Notes**: Key examples: “agent office” → “AgentFS”, “a seep” → “ACP”, “sequel light vec” → “sqlite-vec”.
+- **Notes**: Key examples: “agent office” → “AgentHarborFS”, “a seep” → “ACP”, “sequel light vec” → “sqlite-vec”.
 
 **Notification Preference**
 
@@ -284,15 +284,16 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Definition**: A git branch (or branch-like construct) associated with a task's workspace. Agents work on workspace branches; the supervisor merges completed work.
 - **Notes**: Each task typically gets its own branch to isolate changes.
 
-**AgentFS**
+**AgentHarborFS**
 
 - **Definition**: Agent Harbor's filesystem abstraction layer. Provides sandboxed, observable file access for agents. Supports FUSE-based mounting for transparent interception of file operations.
+- **Former name**: AgentFS.
 - **Notes**: Enables features like copy-on-write snapshots and file access auditing.
 
 **Copy-on-Write**
 
 - **Definition**: A storage optimization where filesystem snapshots share unchanged data with their parent. Only modified blocks/files are physically copied. Enables cheap, fast snapshots.
-- **Notes**: Implementation varies by platform: APFS clones on macOS, btrfs/ZFS snapshots on Linux, or file-level CoW via AgentFS.
+- **Notes**: Implementation varies by platform: APFS clones on macOS, btrfs/ZFS snapshots on Linux, or file-level CoW via AgentHarborFS.
 
 ## Organizations, Teams & Tenancy
 

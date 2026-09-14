@@ -72,7 +72,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--non-interactive`: Fail instead of prompting when user input is required.
   - `--quiet`: Reduce output
   - `--log-level <debug|info|warn|error>`: Defaults to `info` in release builds and `debug` in debug builds.
-  - `--fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-winfsp|agentfs-interpose|agentfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentfs` value auto-selects the best AgentFS transport for the platform — **FSKit on macOS 15.4+, WinFSP on Windows, FUSE on Linux**. `agentfs-fuse` forces FUSE (Linux and macOS-via-macFUSE); `agentfs-winfsp` forces the Windows File System Proxy backend (Windows only); `agentfs-interpose` forces library injection (macOS and Linux); `agentfs-fskit` forces Apple FSKit (macOS 15.4+). On Windows, `agentfs-fuse` is accepted as a deprecated alias for `agentfs-winfsp` since the two share the AgentFS overlay code path. With `--fs-snapshots auto` on Windows, AgentFS/WinFSP is preferred over Git because the bench-nim measurements show it running at parity with vanilla wall-clock (vs. Git's worktree-copy cost).
+  - `--fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentharborfs` value auto-selects the best AgentHarborFS transport for the platform — **FSKit on macOS 15.4+, WinFSP on Windows, FUSE on Linux**. `agentharborfs-fuse` forces FUSE (Linux and macOS-via-macFUSE); `agentharborfs-winfsp` forces the Windows File System Proxy backend (Windows only); `agentharborfs-interpose` forces library injection (macOS and Linux); `agentharborfs-fskit` forces Apple FSKit (macOS 15.4+). On Windows, `agentharborfs-fuse` is accepted as a deprecated alias for `agentharborfs-winfsp` since the two share the AgentHarborFS overlay code path. With `--fs-snapshots auto` on Windows, AgentHarborFS/WinFSP is preferred over Git because the bench-nim measurements show it running at parity with vanilla wall-clock (vs. Git's worktree-copy cost).
   - `--experimental-features <gemini|copilot|cursor-cli|goose|managed-sandbox>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent), `managed-sandbox` (gates the provisional `ah agent inject-into-parent` and `ah managed-sandbox …` commands; see [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md)).
   - `--static-syscall-interception-method <supervisor|hybrid>`: Mechanism used to intercept tool-command `execve`s from a static (LD_PRELOAD-immune) agent under remote command routing. `supervisor` (default) is the persistent ptrace exec-supervisor (robust, linkage-agnostic); `hybrid` injects a shim + body-patches the agent's execve sites + arms a seccomp backstop, then detaches (near-zero steady-state overhead, x86_64-linux only; falls back to supervisor if arming fails). Precedence-participating (declared as `Option<T>` with no clap default; default applied after config merge). ENV: `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`; TOML: top-level `static-syscall-interception-method`. See [Configuration.md](Configuration.md#static-syscall-interception).
   - `--ah-lib <PATH>`: Replace the built-in ah-lib runtime asset directory.
@@ -439,7 +439,7 @@ ah ssh <user@host[:port]> \
        [--key <PATH> | --password | --agent-auth] \
        [--os <linux|macos|windows>] \
        [--workdir <PATH>] \
-       [--agentfs | --sandbox <PROFILE>] \
+       [--agentharborfs | --sandbox <PROFILE>] \
        [--starting-point <MODE|ID> | --from-snapshot <ID>] \
        --agent <AGENT> -- "<TASK>"
 
@@ -463,21 +463,21 @@ in M6.
 the remote's real filesystem under `--workdir` (default: the remote login
 directory). No overlay, no workspace population.
 
-| Flag                            | Meaning                                                                                                         |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `<user@host[:port]>`            | Remote target (positional). Port defaults to 22.                                                                |
-| `--key <PATH>`                  | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                                    |
-| `--password`                    | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).                      |
-| `--agent-auth`                  | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                                       |
-| `--os <OS>`                     | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                                                |
-| `--workdir <PATH>`              | Remote working directory the session operates in (in-place root / overlay root).                                |
-| `--agentfs`                     | Mode knob: select the AgentFS overlay backend (copy-on-write + snapshots) instead of in-place.                  |
-| `--sandbox <PROFILE>`           | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.                     |
-| `--starting-point <MODE or ID>` | Managed starting-point selector. Rejected in in-place mode; explicitly deferred in remote AgentFS/sandbox mode. |
-| `--from-snapshot <ID>`          | Managed snapshot selector. Same remote boundary behavior as `--starting-point`.                                 |
+| Flag                            | Meaning                                                                                                               |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `<user@host[:port]>`            | Remote target (positional). Port defaults to 22.                                                                      |
+| `--key <PATH>`                  | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                                          |
+| `--password`                    | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).                            |
+| `--agent-auth`                  | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                                             |
+| `--os <OS>`                     | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                                                      |
+| `--workdir <PATH>`              | Remote working directory the session operates in (in-place root / overlay root).                                      |
+| `--agentharborfs`               | Mode knob: select the AgentHarborFS overlay backend (copy-on-write + snapshots) instead of in-place.                  |
+| `--sandbox <PROFILE>`           | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.                           |
+| `--starting-point <MODE or ID>` | Managed starting-point selector. Rejected in in-place mode; explicitly deferred in remote AgentHarborFS/sandbox mode. |
+| `--from-snapshot <ID>`          | Managed snapshot selector. Same remote boundary behavior as `--starting-point`.                                       |
 
-**Mode knobs (off by default).** `--agentfs` runs the remote daemon with the
-AgentFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
+**Mode knobs (off by default).** `--agentharborfs` runs the remote daemon with the
+AgentHarborFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
 mutually exclusive. NOTE: `--sandbox` currently enables the overlay backend and
 records the requested profile, but **applying the platform sandbox profile on the
 remote is not yet implemented** — the session runs in overlay mode without the
@@ -488,11 +488,11 @@ a later milestone.
 administration commands, and default in-place mode is not a managed dirty
 starting point. With no selector, in-place mode means "use the existing remote
 workdir." Supplying `--starting-point auto|clean|dirty|ID` or `--from-snapshot
-ID` in in-place mode is rejected with a typed error. In remote `--agentfs` or
+ID` in in-place mode is rejected with a typed error. In remote `--agentharborfs` or
 `--sandbox` mode, omitting a selector is accepted and recorded as an overlay
 session with no managed starting point; explicit selectors are currently
 deferred with a typed unsupported error that tells the user to omit the selector
-or use local/VM/devcontainer managed starting points until remote AgentFS
+or use local/VM/devcontainer managed starting points until remote AgentHarborFS
 provider support is wired.
 
 #### ah task --remote (alias)
@@ -845,7 +845,7 @@ ah snapshot diff <SNAPSHOT_ID> <AGAINST_SNAPSHOT_ID> [--remote-server <URL>]
 `ah branch` is the **provider-agnostic** entry point for creating, inspecting,
 and reclaiming isolated branches/workspaces. `create` provisions an isolated
 working copy (using **any** snapshot provider — ZFS, Btrfs, Git worktrees,
-AgentFS, …) and reports where the agent should run plus how to reclaim it
+AgentHarborFS, …) and reports where the agent should run plus how to reclaim it
 later; `list`/`show`/`diff`/`file`/`delete` inspect and manage existing
 branches. It works locally (against the local state DB and the selected
 snapshot provider) and, when `--remote-server` is given, against a server's
@@ -860,7 +860,7 @@ machine-readable output.
 
 ```text
 ah branch create [--from-snapshot <SNAPSHOT_ID>] [--name <NAME>]
-                 [--fs-snapshots <auto|git|zfs|btrfs|agentfs|agentfs-fuse|agentfs-fskit|disable>]
+                 [--fs-snapshots <auto|git|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-fskit|disable>]
                  [--working-copy <auto|cow-overlay|worktree|in-place>]
                  [--cwd <PATH>] [--task-id <ID>] [--exec <CMD>...]
                  [--session <SESSION_ID>] [--remote-server <URL>] [--json]
@@ -1121,16 +1121,16 @@ must include a note and are not treated as implemented mappings.
 | planned     | DELETE /api/v1/branches/{id}/files/{path}               | ah branch file delete <BRANCH_ID> <PATH>                                    | REST endpoint is implemented; CLI delete command is not wired in M18                       |
 | planned     | POST /api/v1/branches/{id}/directories/{path}           | ah branch mkdir <BRANCH_ID> <PATH>                                          | REST endpoint is implemented; CLI mkdir command is not wired in M18                        |
 | planned     | POST /api/v1/branches/{id}/moves                        | ah branch mv <BRANCH_ID> <FROM> <TO>                                        | REST endpoint is implemented; CLI move command is not wired in M18                         |
-| implemented | GET /api/v1/agentfs/blobs/{algorithm}/{hash}            | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                                   |
-| implemented | GET /api/v1/agentfs/branches/{id}/manifest              | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
-| implemented | GET /api/v1/agentfs/snapshots/{id}/manifest             | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
-| implemented | GET /api/v1/agentfs/branches/{id}/ahr                   | none                                                                        | Exports branch head as snapshot-carrying AHR; supports `includeSnapshot`                   |
-| implemented | GET /api/v1/agentfs/snapshots/{id}/ahr                  | none                                                                        | Exports snapshot as snapshot-carrying AHR; supports `includeSnapshot`                      |
-| implemented | GET /api/v1/agentfs/branches/{id}/status                | none                                                                        | Local/import materialization, fetch progress, and import evidence                          |
-| implemented | POST /api/v1/agentfs/imports                            | none                                                                        | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path              |
-| implemented | POST /api/v1/agentfs/imports/ahr                        | ah agent record import <FILE.ahr>                                           | Imports AHR snapshot payload and returns mount path                                        |
-| implemented | DELETE /api/v1/agentfs/imports/{id}                     | none                                                                        | Removes local import mount and releases CAS pins                                           |
-| implemented | POST /api/v1/agentfs/branches/{id}/prefetch             | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
+| implemented | GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}      | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                                   |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/manifest        | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentharborfs/snapshots/{id}/manifest       | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/ahr             | none                                                                        | Exports branch head as snapshot-carrying AHR; supports `includeSnapshot`                   |
+| implemented | GET /api/v1/agentharborfs/snapshots/{id}/ahr            | none                                                                        | Exports snapshot as snapshot-carrying AHR; supports `includeSnapshot`                      |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/status          | none                                                                        | Local/import materialization, fetch progress, and import evidence                          |
+| implemented | POST /api/v1/agentharborfs/imports                      | none                                                                        | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path              |
+| implemented | POST /api/v1/agentharborfs/imports/ahr                  | ah agent record import <FILE.ahr>                                           | Imports AHR snapshot payload and returns mount path                                        |
+| implemented | DELETE /api/v1/agentharborfs/imports/{id}               | none                                                                        | Removes local import mount and releases CAS pins                                           |
+| implemented | POST /api/v1/agentharborfs/branches/{id}/prefetch       | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
 | implemented | GET /api/v1/tasks/{id}/feedback                         | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                   | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond          | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
@@ -1463,7 +1463,7 @@ flowchart TD
     %% In-place: snapshots may still be enabled
     wc_in_place -->|Yes| in_place_snapshots_disabled{fs_snapshots == disable?}
     in_place_snapshots_disabled -->|Yes| run_in_place_no_snaps["Run in-place; snapshots disabled"]
-    in_place_snapshots_disabled -->|No| run_in_place_with_snaps["Run in-place; capture snapshots per provider (Git/ZFS/Btrfs/AgentFS)"]
+    in_place_snapshots_disabled -->|No| run_in_place_with_snaps["Run in-place; capture snapshots per provider (Git/ZFS/Btrfs/AgentHarborFS)"]
 
     %% Not in-place: workspace preparation may depend on snapshots
     wc_in_place -->|No| not_in_place_snaps_disabled{fs_snapshots == disable?}
@@ -2356,7 +2356,7 @@ OPTIONS
 Behavior:
 
 - **Installation Self-Test** (`--self-test`): Runs quick verification that all installed components work correctly. This is ideal for verifying package installation. Tests include:
-  - Binary execution tests (ah, ah-fs-snapshots-daemon, agentfs-fuse, codex, codex-acp, claude-code-acp)
+  - Binary execution tests (ah, ah-fs-snapshots-daemon, agentharborfs-fuse, codex, codex-acp, claude-code-acp)
   - Node.js availability check for claude-code-acp
   - FUSE availability check (fusermount3)
   - Sandbox smoke test (verifies namespace creation and libseccomp work)
@@ -4748,11 +4748,11 @@ OPTIONS
   --blacklist <PATH>...             Always denied: reads and writes both fail with access-denied
   --env <KEY=VALUE>...              Inject environment variables (policy filtered)
   --timeout <DURATION>              Auto-terminate sandbox after wall-clock timeout
-  --fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|git|disable>
+  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-interpose|agentharborfs-fskit|git|disable>
                                     Filesystem snapshot provider (default: auto)
   --overlay-materialization <lazy|eager>
-                                    When to copy files from base layer to AgentFS overlay (default: lazy)
-  --agentfs-socket <PATH>           Use an existing AgentFS daemon socket
+                                    When to copy files from base layer to AgentHarborFS overlay (default: lazy)
+  --agentharborfs-socket <PATH>           Use an existing AgentHarborFS daemon socket
 ```
 
 BEHAVIOR:
@@ -4792,7 +4792,7 @@ This command enables safe experimentation with agent workflows while preserving 
 
 **Filesystem Path Classes:**
 
-`--mount-rw`, `--overlay`, and `--blacklist` compile into a per-session AgentFS path-policy tree that classifies every filesystem access into one of six classes from [Local-Sandboxing-on-Windows.md §5.2](Sandboxing/Local-Sandboxing-on-Windows.md) (the semantics generalise unchanged to Linux and macOS):
+`--mount-rw`, `--overlay`, and `--blacklist` compile into a per-session AgentHarborFS path-policy tree that classifies every filesystem access into one of six classes from [Local-Sandboxing-on-Windows.md §5.2](Sandboxing/Local-Sandboxing-on-Windows.md) (the semantics generalise unchanged to Linux and macOS):
 
 | Class                     | Source                                                                                                                                         | Read                           | Write                                | Persists past teardown |
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ | ------------------------------------ | ---------------------- |
@@ -4803,7 +4803,7 @@ This command enables safe experimentation with agent workflows while preserving 
 | **Blacklisted**           | `--blacklist <PATH>` + per-platform sensitive defaults (`~/.ssh`, `~/.gnupg`, `~/.aws`, gcloud, `~/.kube`, `~/.netrc`, `~/.password-store`, …) | denied                         | denied                               | n/a                    |
 | **Default-deny**          | when default-outside-policy = `deny`                                                                                                           | denied                         | denied                               | n/a                    |
 
-Per-platform cache and sensitive-path defaults are emitted by `ah-sandbox::PathPolicyBuilder` (`crates/ah-sandbox/src/path_policy_builder.rs`). The policy is recorded on the AgentFS branch at session prep and consulted by every VFS access; on Windows the sandbox additionally installs a per-process device map (`NtSetInformationProcess(ProcessDeviceMap)`) that redirects every drive letter mentioned by a classified path into the branch root, so the child sees its CWD at the original host path while all I/O routes through the overlay. See [AgentFS-Per-process-FS-mounts.md](AgentFS/AgentFS-Per-process-FS-mounts.md).
+Per-platform cache and sensitive-path defaults are emitted by `ah-sandbox::PathPolicyBuilder` (`crates/ah-sandbox/src/path_policy_builder.rs`). The policy is recorded on the AgentHarborFS branch at session prep and consulted by every VFS access; on Windows the sandbox additionally installs a per-process device map (`NtSetInformationProcess(ProcessDeviceMap)`) that redirects every drive letter mentioned by a classified path into the branch root, so the child sees its CWD at the original host path while all I/O routes through the overlay. See [AgentHarborFS-Per-process-FS-mounts.md](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md).
 
 Example:
 
@@ -4813,7 +4813,7 @@ Example:
 #   - carve out a persistent build-output dir on D:
 #   - deny access to a sensitive secrets dir even though it's under home
 ah agent sandbox \
-  --fs-snapshots agentfs \
+  --fs-snapshots agentharborfs \
   --overlay ~/.cargo \
   --mount-rw D:/persistent-build-out \
   --blacklist ~/Documents/secrets \
@@ -4946,7 +4946,7 @@ OPTIONS
   --repo <PATH>                 Repository path (auto-detected if omitted)
   --working-copy <auto|cow-overlay|worktree|in-place>
                                  Working copy mode for isolation (default: auto)
-  --fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|git|disable>
+  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-interpose|agentharborfs-fskit|git|disable>
                                  Filesystem snapshot provider (default: auto)
   --sandbox <local|devcontainer|vm|disabled>
                                  Sandbox profile to use (default: local)
@@ -5700,9 +5700,9 @@ to avoid that reserved-word dispatch.
 Snapshot-carrying export modes:
 
 - `--include-snapshot=none` preserves the default non-snapshot export behavior.
-- `--include-snapshot=slim` writes AgentFS `SNAPSHOT_MANIFEST`,
+- `--include-snapshot=slim` writes AgentHarborFS `SNAPSHOT_MANIFEST`,
   `SNAPSHOT_BLOB`, and `SNAPSHOT_INDEX` AHR records for the selected/latest
-  session AgentFS branch or snapshot. Slim mode carries only VCS-tracked dirty
+  session AgentHarborFS branch or snapshot. Slim mode carries only VCS-tracked dirty
   or modified blobs after `.gitignore` and generated/cache exclusions
   (`target/`, `node_modules/`, `.cache/`, `__pycache__/`, etc.). The manifest
   still exposes omitted paths; reads of omitted blobs after import report a
@@ -5715,7 +5715,7 @@ Snapshot-carrying export modes:
   workspace payload in memory before writing.
 
 `record import` uploads an AHR to the local/remote daemon and returns the
-read-only AgentFS import mount path. Snapshot-carrying imports consult the
+read-only AgentHarborFS import mount path. Snapshot-carrying imports consult the
 embedded `SNAPSHOT_INDEX` to load carried blobs by hash and expose index
 evidence through imported branch status.
 
@@ -5898,8 +5898,8 @@ NOTES
 > **`ah branch` vs `ah agent branch`.** [`ah branch`](#ah-branch) is the
 > provider-agnostic, script-first surface for provisioning and managing branches
 > across **any** snapshot provider (and, with `--remote-server`, on a server) —
-> prefer it for task-manager/automation use and for non-AgentFS providers.
-> `ah agent branch` is the interactive, **AgentFS-specific** convenience that
+> prefer it for task-manager/automation use and for non-AgentHarborFS providers.
+> `ah agent branch` is the interactive, **AgentHarborFS-specific** convenience that
 > _enters_ a branch shell by default and is tuned for hands-on local use. Both
 > create branches through the same resource-intent ledger, both honor the
 > `[branch]` lifecycle hooks, and both stack with `ah agent sandbox`.
@@ -5908,7 +5908,7 @@ NOTES
 ah agent branch [SUBCOMMAND] [OPTIONS]
 
 DESCRIPTION
-  Interactive branch management for AgentFS filesystem branches. Creates,
+  Interactive branch management for AgentHarborFS filesystem branches. Creates,
   enters, lists, and deletes branches. When invoked without a subcommand,
   opens an interactive fuzzy selector to choose and enter an existing branch.
 
@@ -5924,7 +5924,7 @@ SUBCOMMANDS
   delete    Delete a branch and reclaim its storage
 
 GLOBAL OPTIONS
-  --mount <PATH>     AgentFS mount point (default: $XDG_RUNTIME_DIR/agentfs)
+  --mount <PATH>     AgentHarborFS mount point (default: $XDG_RUNTIME_DIR/agentharborfs)
 ```
 
 ##### ah agent branch create
@@ -5933,7 +5933,7 @@ GLOBAL OPTIONS
 ah agent branch create [SNAPSHOT_ID] [OPTIONS]
 
 DESCRIPTION
-  Create a new AgentFS branch, optionally from a specific snapshot. If no
+  Create a new AgentHarborFS branch, optionally from a specific snapshot. If no
   snapshot ID is given, the most recent snapshot is used. By default, enters
   the branch by spawning the user's $SHELL.
 
@@ -5972,7 +5972,7 @@ Exit codes:
 ah agent branch enter [BRANCH] [--] [COMMAND...]
 
 DESCRIPTION
-  Enter an existing AgentFS branch. If no branch ID or name is given, opens
+  Enter an existing AgentHarborFS branch. If no branch ID or name is given, opens
   an interactive fuzzy selector. Spawns $SHELL by default, or the specified
   command. Sets the AH_BRANCH_ID environment variable in the spawned process
   for integration with `ah agent sandbox`.
@@ -6005,7 +6005,7 @@ Exit codes:
 ah agent branch list [OPTIONS]
 
 DESCRIPTION
-  List all active AgentFS branches.
+  List all active AgentHarborFS branches.
 
 OPTIONS
   --json                     Emit machine-readable JSON output
@@ -6020,7 +6020,7 @@ ah agent branch list --json
 
 Exit codes:
 
-- 0 success; non-zero on communication errors with the AgentFS daemon.
+- 0 success; non-zero on communication errors with the AgentHarborFS daemon.
 
 ##### ah agent branch delete
 
@@ -6028,7 +6028,7 @@ Exit codes:
 ah agent branch delete [BRANCH] [OPTIONS]
 
 DESCRIPTION
-  Delete an AgentFS branch and reclaim its storage. If no branch ID or name
+  Delete an AgentHarborFS branch and reclaim its storage. If no branch ID or name
   is given, opens an interactive fuzzy selector. Prompts for confirmation
   unless --yes is given.
 
@@ -6071,7 +6071,7 @@ Branches and sandboxes are designed to be stackable. The recommended workflow is
 
 The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable. The `ah agent sandbox` command auto-detects this variable and reuses the branch, enabling seamless stacking without requiring the `--branch` flag explicitly.
 
-- Filesystem (AgentFS) snapshot/branch utilities:
+- Filesystem (AgentHarborFS) snapshot/branch utilities:
   - `ah agent fs status [OPTIONS]` — Run filesystem detection and report capabilities, provider selection, and mount point information.
   - `ah agent fs snapshot [--recorder-socket <PATH>]` — Create a snapshot of the enclosing repository session.
 
@@ -6887,7 +6887,7 @@ EXAMPLES:
 ah milestone create My-Feature
 
 # Create with custom location and milestone count
-ah milestone create --dir specs/Public/AgentFS --milestones 5 Branch-Support
+ah milestone create --dir specs/Public/AgentHarborFS --milestones 5 Branch-Support
 ```
 
 ### 17) Manager Agent (`ah manager`)
@@ -7573,7 +7573,7 @@ EXAMPLES
 ### 24) System Configuration (`ah system`)
 
 Platform-level system configuration. These commands operate on the host
-operating system and the AgentFS FSKit extension; on non-macOS platforms
+operating system and the AgentHarborFS FSKit extension; on non-macOS platforms
 the FSKit-related subcommands return an error.
 
 #### ah system enable-extensions
@@ -7583,7 +7583,7 @@ ah system enable-extensions
 
 DESCRIPTION
   Enable platform-specific system extensions. On macOS 15.4+ this kicks
-  fskit_agent so it picks up the AgentFS FSKit extension installed in
+  fskit_agent so it picks up the AgentHarborFS FSKit extension installed in
   /Applications. Idempotent. On other platforms this is a no-op.
 
 EXIT CODES
@@ -7603,7 +7603,7 @@ DESCRIPTION
   out of kernel-offloaded I/O — without the marker, FSKit routes all I/O
   through `blockmapFile` into the DeviceAllocator, which defeats the
   in-memory backstore entirely. The marker bytes are defined by
-  `agentfs::modes::FSKIT_INMEMORY_BACKSTORE_MARKER` in Rust and the
+  `agentharborfs::modes::FSKIT_INMEMORY_BACKSTORE_MARKER` in Rust and the
   matching `inMemoryBackstoreMarker` constant in the Swift extension; the
   two MUST stay in sync.
 
@@ -7744,7 +7744,7 @@ Devcontainers:
 
 ### Runtime and Workspace Behavior
 
-- Snapshot selection (auto): ZFS → Btrfs → AgentFS → Git. See [FS-Snapshots-Overview](../Public/FS Snapshots/FS-Snapshots-Overview.md).
+- Snapshot selection (auto): ZFS → Btrfs → AgentHarborFS → Git. See [FS-Snapshots-Overview](../Public/FS Snapshots/FS-Snapshots-Overview.md).
 - In-place runs: `--working-copy in-place` (or `working-copy = "in-place"`) executes directly on the user’s working copy. Snapshots remain available when the selected provider supports in‑place capture (e.g., Git shadow commits, ZFS/Btrfs snapshots). If `--fs-snapshots disable` is set, snapshots are off regardless of working-copy mode. The updated flow above reflects that `fs-snapshots` can still be enabled in in‑place mode.
 
 Commit step details:
@@ -7758,10 +7758,10 @@ Commit step details:
 
 Before spawning the agent process (local mode), AH writes to the local state DB:
 
-- provider (zfs|btrfs|agentfs|git|disable)
+- provider (zfs|btrfs|agentharborfs|git|disable)
 - working-copy (auto|cow-overlay|worktree|in-place) — resolved value
 - workspace_path (if prepared)
-- provider metadata (JSON): e.g., for Git, `shadowRepoPath` and `worktreesDir`; for AgentFS, branch id; for ZFS/Btrfs, dataset/subvolume identifiers
+- provider metadata (JSON): e.g., for Git, `shadowRepoPath` and `worktreesDir`; for AgentHarborFS, branch id; for ZFS/Btrfs, dataset/subvolume identifiers
 
 Subsequent FsSnapshots are appended to `fs_snapshots` with provider/ref/path/metadata.
 

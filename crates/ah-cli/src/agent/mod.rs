@@ -3,7 +3,7 @@
 
 pub mod access_point;
 pub mod account_resolution;
-pub mod agentfs_helpers;
+pub mod agentharborfs_helpers;
 pub mod audit;
 pub mod branch;
 pub mod cloud_vm_session_launcher;

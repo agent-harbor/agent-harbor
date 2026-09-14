@@ -47,12 +47,12 @@ A new session created from a snapshot:
 
 ## Snapshot Providers
 
-| Provider | Platform | Snapshots    | Branches           | Performance |
-| -------- | -------- | ------------ | ------------------ | ----------- |
-| ZFS      | Linux    | Instant      | Native clone       | Excellent   |
-| Btrfs    | Linux    | Instant      | Subvolume snapshot | Excellent   |
-| AgentFS  | All      | Instant      | Branch directory   | Good        |
-| Git      | All      | Commit-based | Worktree           | Moderate    |
+| Provider      | Platform | Snapshots    | Branches           | Performance |
+| ------------- | -------- | ------------ | ------------------ | ----------- |
+| ZFS           | Linux    | Instant      | Native clone       | Excellent   |
+| Btrfs         | Linux    | Instant      | Subvolume snapshot | Excellent   |
+| AgentHarborFS | All      | Instant      | Branch directory   | Good        |
+| Git           | All      | Commit-based | Worktree           | Moderate    |
 
 ### Provider Selection
 
@@ -63,7 +63,7 @@ ah agent start --agent claude --fs-snapshots auto --prompt "Task"
 # Force specific provider
 ah agent start --agent claude --fs-snapshots zfs --prompt "Task"
 ah agent start --agent claude --fs-snapshots btrfs --prompt "Task"
-ah agent start --agent claude --fs-snapshots agentfs --prompt "Task"
+ah agent start --agent claude --fs-snapshots agentharborfs --prompt "Task"
 ah agent start --agent claude --fs-snapshots git --prompt "Task"
 ```
 
@@ -209,7 +209,7 @@ Snapshots share unchanged data:
 
 ### Path Stability
 
-Unlike git worktrees, AgentFS maintains the same file paths:
+Unlike git worktrees, AgentHarborFS maintains the same file paths:
 
 - Build caches remain valid
 - IDE configurations preserved

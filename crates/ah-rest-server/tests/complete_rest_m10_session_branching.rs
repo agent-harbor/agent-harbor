@@ -271,7 +271,7 @@ async fn test_session_branch_from_midpoint_uses_expected_snapshot() -> anyhow::R
     assert_eq!(child.parent_session_ids, vec![parent_session_id.clone()]);
     assert_eq!(child.forked_from.as_ref().unwrap().snapshot.id, midpoint.id);
     assert_eq!(
-        child.agentfs_branch_id.as_deref(),
+        child.agentharborfs_branch_id.as_deref(),
         Some(branch.branch_id.as_str())
     );
     assert_eq!(child.workspace.mount_path, branch.workspace_mount);
@@ -401,7 +401,8 @@ async fn e2e_complete_rest_m10_session_forking() -> anyhow::Result<()> {
     assert!(!child_diff.diff.contains("parent-path"));
     assert!(!child_diff.diff.contains("parent diverged"));
 
-    let child_branch_file = client.read_agentfs_branch_file(&child.branch_id, "task.txt").await?;
+    let child_branch_file =
+        client.read_agentharborfs_branch_file(&child.branch_id, "task.txt").await?;
     assert_eq!(
         String::from_utf8(child_branch_file.bytes)?,
         "start\niteration-one\niteration-two\nchild-path\n"
@@ -428,7 +429,7 @@ async fn e2e_complete_rest_m10_session_forking() -> anyhow::Result<()> {
         Some(fork_snapshot.id.as_str())
     );
     assert_eq!(
-        child_summary.agentfs_branch_id.as_deref(),
+        child_summary.agentharborfs_branch_id.as_deref(),
         Some(child.branch_id.as_str())
     );
 

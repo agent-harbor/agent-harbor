@@ -255,7 +255,10 @@ fn spec_refine_subtools_take_precedence_over_the_loop_mode() {
 
     // The agentic supervisor drives review and apply as separate rigid tools;
     // asking for either must not start a whole campaign.
-    let (stdout, _, ok) = run_workflow("spec", &["refine", "--review-only", "--bundles=agentfs"]);
+    let (stdout, _, ok) = run_workflow(
+        "spec",
+        &["refine", "--review-only", "--bundles=agentharborfs"],
+    );
     assert!(ok);
     assert!(directive(&stdout).contains("loops/subcommands/spec-review-only.js"));
 

@@ -4,7 +4,7 @@ status: Complete
 last_updated: 2026-05-20
 ---
 
-<!-- cspell:words fontconfig AgentFS WebUI WebRTC webrtc Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip hotplug Lessac addlicense unskipped Nemotron nemotron Parakeet parakeet Kokoro kokoro Kitten kitten -->
+<!-- cspell:words fontconfig AgentHarborFS WebUI WebRTC webrtc Slint ZFS BLAKE3 ASR TTS VAD ONNX WER CER ggml Piper piper espeak pico2wave Sherpa Zipformer bzip hotplug Lessac addlicense unskipped Nemotron nemotron Parakeet parakeet Kokoro kokoro Kitten kitten -->
 
 # Voice Local Backends Status
 
@@ -802,11 +802,11 @@ Verification commands run:
   - Result: failed after running the full Rust suite. Nextest summary:
     12976 tests run, 12952 passed, 24 failed.
   - Failing/timed-out tests were outside the L1 voice backend scope and were
-    concentrated in ACP/e2e matrix, REST/OpenAPI coverage, AgentFS provider
+    concentrated in ACP/e2e matrix, REST/OpenAPI coverage, AgentHarborFS provider
     matrix, TUI snapshot indicator, IDE e2e/retarget, and unified e2e harness
     areas:
     `ah-cli::complete_rest_m18_cli verify_cli_rest_parity`,
-    `ah-fs-snapshots::provider_core_behavior_agentfs`,
+    `ah-fs-snapshots::provider_core_behavior_agentharborfs`,
     `ah-rest-api-contract::public_contract_tests test_generated_openapi_output_validates_current_contract_types`,
     `acp-client-runs-scenario::matrix_advanced matrix_file_edits`,
     `cargo-test-catalog::nextest_resource_config_tests detected_pty_test_sources_are_accounted_for_by_resource_group`,
@@ -840,7 +840,7 @@ Implemented:
 - Added a reusable synthetic voice fixture manifest and deterministic fixture
   generation API that writes clean fixture TTS WAV artifacts.
 - Added the default L2 clean fixture phrase set covering `Harbor, please ...`
-  leader stripping, project terms (`AgentFS`, `ACP`, `MCP`, `Slint`, `ZFS`,
+  leader stripping, project terms (`AgentHarborFS`, `ACP`, `MCP`, `Slint`, `ZFS`,
   and `WebUI`), feedback responses, and manager task kickoff prompts.
 - Added BLAKE3 hash manifests, WAV integrity metadata, aggregate evidence
   hashes, and stable pretty JSON evidence output for fixture generation runs.
@@ -914,7 +914,7 @@ Independent review verification on 2026-05-18:
   - Result: failed outside L2 logic after running 12983 tests: 12967 passed,
     11 failed, 5 timed out, and 67 were reported skipped by nextest. The
     failing/time-out tests were outside `ah-voice`: REST parity/OpenAPI/coverage
-    gates, AgentFS provider support, PTY resource catalog coverage, editor
+    gates, AgentHarborFS provider support, PTY resource catalog coverage, editor
     retarget documentation/e2e tests, and ACP model merge coverage.
 
 ## L3 Completion Notes
@@ -1021,7 +1021,7 @@ Independent review verification on 2026-05-18:
   - Result: failed outside L3 logic after running 12994 tests: 12976 passed, 14
     failed, 4 timed out, 67 skipped, 3 slow, and 18 leaky. The failures and
     timeouts were outside `ah-voice` and the L3 CLI/task voice tests: REST/API
-    parity and OpenAPI contract coverage, AgentFS provider availability, PTY
+    parity and OpenAPI contract coverage, AgentHarborFS provider availability, PTY
     resource catalog coverage, editor retarget documentation gates, unified
     REST coverage gates, Neovim/Emacs editor e2e scenarios, `ah-mux` wezterm
     GUI setup, and ACP model merge coverage.
@@ -1095,7 +1095,7 @@ Verification commands run:
 - `just test-rust`
   - Result: completed and reproduced unrelated repository-wide failures:
     12990 passed, 13 failed, 5 timed out, 67 skipped, 3 slow, and 15 leaky.
-    The failures/timeouts are in REST parity/OpenAPI, AgentFS provider
+    The failures/timeouts are in REST parity/OpenAPI, AgentHarborFS provider
     availability, PTY resource catalog, editor retarget docs/e2e, ACP model
     merge, and unified e2e recording/replay paths; no `ah-voice` or L4 voice
     CLI tests failed.
@@ -1209,11 +1209,11 @@ Independent review verification on 2026-05-18:
 - `just test-rust`
   - Result: failed outside L5 voice logic after 13013 tests: 12996 passed, 13
     failed, 4 timed out, and 67 were skipped. Failing/time-out tests were in
-    CLI/API parity, AgentFS provider support, OpenAPI contract freshness, PTY
+    CLI/API parity, AgentHarborFS provider support, OpenAPI contract freshness, PTY
     resource catalog coverage, editor retarget docs, Complete REST coverage,
     editor e2e scenarios, and unified recording/replay paths:
     `ah-cli::complete_rest_m18_cli::verify_cli_rest_parity`,
-    `ah-fs-snapshots::provider_core_behavior_agentfs::provider_core_behavior_agentfs`,
+    `ah-fs-snapshots::provider_core_behavior_agentharborfs::provider_core_behavior_agentharborfs`,
     `ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types`,
     `cargo-test-catalog::nextest_resource_config_tests::detected_pty_test_sources_are_accounted_for_by_resource_group`,
     `ide-e2e-retarget-probe::{linux::verify_retarget_behavior_linux_doc,macos_decision::verify_macos_model_b_decision_recorded,windows::verify_retarget_behavior_windows_doc}`,
@@ -1360,7 +1360,7 @@ Independent review verification on 2026-05-18:
 - `just test-rust`
   - Result: failed outside L6 after running 13019 tests: 13002 passed, 12
     failed, 5 timed out, and 67 were reported skipped by nextest. The failing
-    and timed-out tests were outside `ah-voice`: REST CLI/API parity, AgentFS
+    and timed-out tests were outside `ah-voice`: REST CLI/API parity, AgentHarborFS
     provider support, OpenAPI contract drift, anti-halting fixture
     classification, PTY resource catalog coverage, editor retarget docs,
     complete REST coverage gates, ACP model merge coverage, IDE e2e timeouts,
@@ -1496,7 +1496,7 @@ Independent review commands run:
 - `just test-rust`
   - Result: failed after running 13025 tests: 13007 passed, 67 skipped, 13
     failed, 5 timed out, and 1 failed+leaky. The failures are unrelated to L7:
-    CLI/API parity docs, AgentFS provider/daemon availability, generated
+    CLI/API parity docs, AgentHarborFS provider/daemon availability, generated
     OpenAPI contract drift, ACP Codex matrix tool completion, PTY resource
     catalog coverage, IDE retarget documentation gates, complete REST coverage
     gates, IDE e2e timeouts/marker extraction, and unified recording replay.
@@ -1597,7 +1597,7 @@ Independent review on 2026-05-18:
     The SPDX hook reported the unstaged L8 diff but did not change the new L8
     Rust files, which already contain SPDX headers.
   - `just test-rust`: failed outside L8 after 13032 tests ran: 13010 passed, 17
-    failed, 5 timed out, 67 skipped. Failures were in AgentFS, REST/OpenAPI
+    failed, 5 timed out, 67 skipped. Failures were in AgentHarborFS, REST/OpenAPI
     coverage/parity, ACP/e2e, IDE retarget/e2e, ah-cli ACP model merge,
     snapshot indicator, and recording replay tests; no L8 voice benchmark test
     failed.
@@ -1688,7 +1688,7 @@ Independent review verification on 2026-05-18:
     failed, 5 timed out, and 67 were reported skipped by nextest. No L9
     `ah-voice`, `ah-cli voice_budget`, Tier-1 voice, or WebUI voice view-model
     test failed. Failures were concentrated in existing REST parity/OpenAPI and
-    coverage gates, AgentFS provider support, ACP matrix Codex tool-completion
+    coverage gates, AgentHarborFS provider support, ACP matrix Codex tool-completion
     scenarios, PTY resource catalog coverage, IDE retarget documentation/e2e
     tests, and unified recording replay.
 
@@ -1776,7 +1776,7 @@ Verification commands run:
   - Result: failed outside L10 voice scope after running the full workspace
     suite: 13045 tests run, 13024 passed, 16 failed, 5 timed out, 67 nextest
     skipped. The failures were in existing non-voice areas: CLI/API parity docs,
-    AgentFS provider socket availability, generated OpenAPI output, ACP scenario
+    AgentHarborFS provider socket availability, generated OpenAPI output, ACP scenario
     matrix behavior, PTY resource-group coverage, editor retarget docs, unified
     REST coverage matrix, IDE E2E scenarios/timeouts, and unified recording
     replay. No `ah-voice` failures were reported.

@@ -654,7 +654,10 @@ kind = "fixture"
     log.record(format!("response={response}"));
 
     assert_eq!(response["transcript"], "check agent office metadata");
-    assert_eq!(response["correctedTranscript"], "check AgentFS metadata");
+    assert_eq!(
+        response["correctedTranscript"],
+        "check AgentHarborFS metadata"
+    );
     assert_eq!(response["backendId"], "fixture-asr");
     assert_eq!(response["correction"]["applied"], true);
     assert!(response["artifacts"]["inputAudioId"].as_str().is_some());

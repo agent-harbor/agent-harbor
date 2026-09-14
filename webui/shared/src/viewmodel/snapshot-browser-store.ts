@@ -4,9 +4,9 @@
  *
  * Snapshot Browser reclamation store (Session-Analytics M4).
  *
- * Encapsulates the multi-select + delete/reclaim state of the AgentFS Snapshot
+ * Encapsulates the multi-select + delete/reclaim state of the AgentHarborFS Snapshot
  * Browser's recorded-changes management surface
- * (`specs/Public/WebUI-PRD.md` §AgentFS Snapshot Browser). It operates on the
+ * (`specs/Public/WebUI-PRD.md` §AgentHarborFS Snapshot Browser). It operates on the
  * SA M2 `SessionFsSnapshot` + `SessionSnapshotFootprint` shapes and drives the
  * reclaim through `POST /api/v1/sessions/:id/fs-snapshots/reclaim` (injected as
  * an async callback so the store stays framework/transport agnostic and

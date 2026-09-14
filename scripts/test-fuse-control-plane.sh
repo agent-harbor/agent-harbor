@@ -14,7 +14,7 @@ LOG_FILE="$RUN_DIR/control-plane.log"
 STATE_DIR="$RUN_DIR/state"
 BACKSTORE_DIR="$STATE_DIR/backstore"
 CONFIG_PATH="$RUN_DIR/fuse-config.json"
-MOUNTPOINT="${1:-/tmp/agentfs-control-plane}"
+MOUNTPOINT="${1:-/tmp/agentharborfs-control-plane}"
 TESTDIR="$MOUNTPOINT/control_plane"
 USER_ID="$(id -u)"
 GROUP_ID="$(id -g)"
@@ -51,7 +51,7 @@ trap cleanup EXIT
 
 run_control() {
   local output
-  output=$(RUST_LOG=info sudo -E "$TARGET_ROOT/debug/agentfs-control-cli" --mount "$MOUNTPOINT" "$@" 2>&1)
+  output=$(RUST_LOG=info sudo -E "$TARGET_ROOT/debug/agentharborfs-control-cli" --mount "$MOUNTPOINT" "$@" 2>&1)
   local status=$?
   echo "[$(date +%H:%M:%S)] [control] $* (status=$status)" >>"$LOG_FILE"
   echo "$output" >>"$LOG_FILE"
@@ -102,17 +102,17 @@ SKIP_CONTROL_CLI_BUILD="${SKIP_CONTROL_CLI_BUILD:-}"
 (
   cd "$REPO_ROOT"
   if [[ -z "$SKIP_FUSE_BUILD" ]]; then
-    log "Building agentfs-fuse-host (fuse feature)"
-    cargo build -p agentfs-fuse-host --features fuse >>"$LOG_FILE" 2>&1
+    log "Building agentharborfs-fuse-host (fuse feature)"
+    cargo build -p agentharborfs-fuse-host --features fuse >>"$LOG_FILE" 2>&1
   else
-    log "SKIP_FUSE_BUILD set; reusing existing agentfs-fuse-host"
+    log "SKIP_FUSE_BUILD set; reusing existing agentharborfs-fuse-host"
   fi
 
   if [[ -z "$SKIP_CONTROL_CLI_BUILD" ]]; then
-    log "Building agentfs-control-cli"
-    cargo build -p agentfs-control-cli >>"$LOG_FILE" 2>&1
+    log "Building agentharborfs-control-cli"
+    cargo build -p agentharborfs-control-cli >>"$LOG_FILE" 2>&1
   else
-    log "SKIP_CONTROL_CLI_BUILD set; reusing existing agentfs-control-cli"
+    log "SKIP_CONTROL_CLI_BUILD set; reusing existing agentharborfs-control-cli"
   fi
 )
 
@@ -176,8 +176,8 @@ fi
 rm -rf "$MOUNTPOINT"
 mkdir -p "$MOUNTPOINT"
 
-log "Mounting AgentFS"
-AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$CONFIG_PATH" "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
+log "Mounting AgentHarborFS"
+AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_CONFIG="$CONFIG_PATH" "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
 wait_state "$MOUNTPOINT" mounted
 
 log "Creating workspace"
@@ -278,9 +278,9 @@ if run_control snapshot-list >/dev/null; then
   exit 1
 fi
 
-log "Remounting AgentFS for snapshot-list recovery"
+log "Remounting AgentHarborFS for snapshot-list recovery"
 mkdir -p "$MOUNTPOINT"
-AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$CONFIG_PATH" "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
+AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_CONFIG="$CONFIG_PATH" "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
 wait_state "$MOUNTPOINT" mounted
 if ! REMOUNT_LIST=$(run_control snapshot-list); then
   log "snapshot-list failed after remount"

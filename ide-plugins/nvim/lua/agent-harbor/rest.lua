@@ -454,11 +454,11 @@ local function query_string(params)
   return #parts > 0 and ("?" .. table.concat(parts, "&")) or ""
 end
 
-function M.agentfs_branch_manifest(base_url, branch_id, opts)
+function M.agentharborfs_branch_manifest(base_url, branch_id, opts)
   opts = opts or {}
   return M.get_json(
     M.api_base_url(base_url)
-      .. "/agentfs/branches/"
+      .. "/agentharborfs/branches/"
       .. path_escape(branch_id)
       .. "/manifest"
       .. query_string({
@@ -471,11 +471,11 @@ function M.agentfs_branch_manifest(base_url, branch_id, opts)
   )
 end
 
-function M.agentfs_snapshot_manifest(base_url, snapshot_id, opts)
+function M.agentharborfs_snapshot_manifest(base_url, snapshot_id, opts)
   opts = opts or {}
   return M.get_json(
     M.api_base_url(base_url)
-      .. "/agentfs/snapshots/"
+      .. "/agentharborfs/snapshots/"
       .. path_escape(snapshot_id)
       .. "/manifest"
       .. query_string({
@@ -488,12 +488,12 @@ function M.agentfs_snapshot_manifest(base_url, snapshot_id, opts)
   )
 end
 
-function M.agentfs_blob(base_url, algorithm, hash, opts)
+function M.agentharborfs_blob(base_url, algorithm, hash, opts)
   opts = opts or {}
   return M.bytes_request(
     "GET",
     M.api_base_url(base_url)
-      .. "/agentfs/blobs/"
+      .. "/agentharborfs/blobs/"
       .. path_escape(algorithm or "b3")
       .. "/"
       .. path_escape(hash)
@@ -503,10 +503,10 @@ function M.agentfs_blob(base_url, algorithm, hash, opts)
   )
 end
 
-function M.agentfs_branch_prefetch(base_url, branch_id, opts)
+function M.agentharborfs_branch_prefetch(base_url, branch_id, opts)
   opts = opts or {}
   return M.post_json(
-    M.api_base_url(base_url) .. "/agentfs/branches/" .. path_escape(branch_id) .. "/prefetch",
+    M.api_base_url(base_url) .. "/agentharborfs/branches/" .. path_escape(branch_id) .. "/prefetch",
     {
       prefixes = opts.prefixes,
       globs = opts.globs,
@@ -636,7 +636,7 @@ function M.get_snapshot(base_url, snapshot_id, opts)
   return M.get_json(M.api_base_url(base_url) .. "/snapshots/" .. path_escape(snapshot_id), opts)
 end
 
-function M.create_agentfs_import(base_url, source_url, token, opts)
+function M.create_agentharborfs_import(base_url, source_url, token, opts)
   local body = { url = source_url }
   if token then
     body.token = token
@@ -644,11 +644,11 @@ function M.create_agentfs_import(base_url, source_url, token, opts)
   if opts and opts.materialization_mode then
     body.materializationMode = opts.materialization_mode
   end
-  return M.post_json(M.api_base_url(base_url) .. "/agentfs/imports", body, opts)
+  return M.post_json(M.api_base_url(base_url) .. "/agentharborfs/imports", body, opts)
 end
 
-function M.create_agentfs_share(base_url, identifier, scope, ttl, opts)
-  return M.post_json(M.api_base_url(base_url) .. "/agentfs/share", {
+function M.create_agentharborfs_share(base_url, identifier, scope, ttl, opts)
+  return M.post_json(M.api_base_url(base_url) .. "/agentharborfs/share", {
     identifier = identifier,
     scope = scope,
     ttl = ttl,
@@ -656,7 +656,7 @@ function M.create_agentfs_share(base_url, identifier, scope, ttl, opts)
 end
 
 function M.branch_status(base_url, branch_id, opts)
-  return M.get_json(M.api_base_url(base_url) .. "/agentfs/branches/" .. path_escape(branch_id) .. "/status", opts)
+  return M.get_json(M.api_base_url(base_url) .. "/agentharborfs/branches/" .. path_escape(branch_id) .. "/status", opts)
 end
 
 function M.sandbox_diff(base_url, task_id, from_branch_id, to_branch_id, opts)

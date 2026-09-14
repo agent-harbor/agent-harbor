@@ -447,10 +447,10 @@ fn e2e_activation_store_cleanup_refuses_every_live_reference_kind() {
             v1_root.join("share/agent-harbor/ah-lib"),
         ),
         (
-            "agentfs-mount-8",
+            "agentharborfs-mount-8",
             LiveReferenceKind::Mount,
             Some(8103),
-            v1_root.join("libexec/agentfs-fuse-host"),
+            v1_root.join("libexec/agentharborfs-fuse-host"),
         ),
         (
             "mapped-shim-8",
@@ -486,7 +486,7 @@ fn e2e_activation_store_cleanup_refuses_every_live_reference_kind() {
     assert_live_blockers_exactly(
         store.cleanup_version(&v1),
         &[
-            ("agentfs-mount-8", LiveReferenceKind::Mount),
+            ("agentharborfs-mount-8", LiveReferenceKind::Mount),
             ("daemon-generation-8", LiveReferenceKind::Daemon),
             ("mapped-shim-8", LiveReferenceKind::MappedShim),
             ("runner-session-8", LiveReferenceKind::Runner),

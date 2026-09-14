@@ -13,7 +13,7 @@
 # The build process follows Apple's inside-out code signing requirements:
 #   1. Build CLI binaries (ah, ah-fs-snapshots-daemon)
 #   2. Build webui static files
-#   3. Build AgentFSKitExtension.appex
+#   3. Build AgentHarborFSKitExtension.appex
 #   4. Build AgentHarbor.app host application
 #   5. Assemble app bundle (copy CLI binaries to Resources/cli/)
 #   6. Sign extension FIRST, then host app (inside-out signing)
@@ -40,7 +40,7 @@
 #   PROVISION_PROFILE_APP       Path to host app provisioning profile (.provisionprofile)
 #                               If set, embeds at Contents/embedded.provisionprofile
 #   PROVISION_PROFILE_EXTENSION Path to FSKit extension provisioning profile (.provisionprofile)
-#                               If set, embeds at Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile
+#                               If set, embeds at Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/embedded.provisionprofile
 #
 # Signing Modes:
 #   - Apple Development: Used for local development (requires SIP disabled for FSKit)
@@ -275,8 +275,8 @@ configure_paths() {
   APP_BUNDLE="$OUTPUT_DIR/AgentHarbor.app"
 
   # Source paths
-  FSKIT_EXTENSION_SRC="$PROJECT_ROOT/adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex"
-  FSKIT_ENTITLEMENTS="$PROJECT_ROOT/adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements"
+  FSKIT_EXTENSION_SRC="$PROJECT_ROOT/adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex"
+  FSKIT_ENTITLEMENTS="$PROJECT_ROOT/adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements"
   HOST_ENTITLEMENTS="$PROJECT_ROOT/apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements"
   INFO_PLIST_TEMPLATE="$PROJECT_ROOT/apps/macos/AgentHarbor/AgentHarbor/Info.plist"
   WEBUI_DIST="$PROJECT_ROOT/webui/app/dist/client"
@@ -380,21 +380,21 @@ step_build_cli_binaries() {
 }
 
 step_build_fskit_extension() {
-  blue "[3/6] Building AgentFSKitExtension..."
+  blue "[3/6] Building AgentHarborFSKitExtension..."
 
   cd "$PROJECT_ROOT"
 
   # The extension is built as part of the adapters/macos build
   # Use the existing just target which handles the Rust FFI library build
   if [[ "$BUILD_CONFIG" == "release" ]]; then
-    just build-agentfs-extension-release
+    just build-agentharborfs-extension-release
   else
-    just build-agentfs-extension-debug
+    just build-agentharborfs-extension-debug
   fi
 
   if [[ ! -d "$FSKIT_EXTENSION_SRC" ]]; then
     red "Error: FSKit extension not found at $FSKIT_EXTENSION_SRC"
-    red "Expected AgentFSKitExtension.appex to be built by 'just build-agentfs-extension-*'"
+    red "Expected AgentHarborFSKitExtension.appex to be built by 'just build-agentharborfs-extension-*'"
     exit 1
   fi
 
@@ -530,11 +530,11 @@ embed_provisioning_profiles() {
   if [[ -n "$PROVISION_PROFILE_EXTENSION" ]]; then
     if [[ -f "$PROVISION_PROFILE_EXTENSION" ]]; then
       echo "Embedding FSKit extension provisioning profile..."
-      local ext_contents="$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex/Contents"
+      local ext_contents="$APP_BUNDLE/Contents/Extensions/AgentHarborFSKitExtension.appex/Contents"
       if [[ -d "$ext_contents" ]]; then
         cp "$PROVISION_PROFILE_EXTENSION" "$ext_contents/embedded.provisionprofile"
         embedded_any=true
-        green "  Embedded: Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile"
+        green "  Embedded: Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/embedded.provisionprofile"
       else
         yellow "Warning: Extension Contents directory not found: $ext_contents"
       fi
@@ -638,13 +638,13 @@ step_code_sign() {
   # Step 3: Sign the FSKit extension (MUST be signed before host app)
   # The extension has its own entitlements file that includes FSKit capabilities.
   echo "Signing FSKit extension..."
-  if ! sign_with_retry "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex" "$FSKIT_ENTITLEMENTS"; then
+  if ! sign_with_retry "$APP_BUNDLE/Contents/Extensions/AgentHarborFSKitExtension.appex" "$FSKIT_ENTITLEMENTS"; then
     exit 1
   fi
 
   # Verify extension signature with strict validation
   echo "  Verifying extension signature..."
-  if ! codesign --verify --deep --strict "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex" 2>&1; then
+  if ! codesign --verify --deep --strict "$APP_BUNDLE/Contents/Extensions/AgentHarborFSKitExtension.appex" 2>&1; then
     red "Error: FSKit extension signature verification failed"
     exit 1
   fi
@@ -669,7 +669,7 @@ step_code_sign() {
   echo ""
   echo "Signed components:"
   echo "  - CLI binaries (ah, ah-fs-snapshots-daemon)"
-  echo "  - FSKit extension (AgentFSKitExtension.appex)"
+  echo "  - FSKit extension (AgentHarborFSKitExtension.appex)"
   echo "  - Host application (AgentHarbor.app)"
 
   if [[ "$IS_DEVELOPER_ID" == true ]]; then
@@ -702,7 +702,7 @@ print_summary() {
   echo ""
   echo "Bundle contents:"
   echo "  Contents/MacOS/AgentHarbor"
-  echo "  Contents/Extensions/AgentFSKitExtension.appex"
+  echo "  Contents/Extensions/AgentHarborFSKitExtension.appex"
   echo "  Contents/Resources/cli/ah"
   echo "  Contents/Resources/cli/ah-fs-snapshots-daemon"
 
@@ -710,8 +710,8 @@ print_summary() {
   if [[ -f "$APP_BUNDLE/Contents/embedded.provisionprofile" ]]; then
     echo "  Contents/embedded.provisionprofile"
   fi
-  if [[ -f "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile" ]]; then
-    echo "  Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile"
+  if [[ -f "$APP_BUNDLE/Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/embedded.provisionprofile" ]]; then
+    echo "  Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/embedded.provisionprofile"
   fi
 
   echo ""

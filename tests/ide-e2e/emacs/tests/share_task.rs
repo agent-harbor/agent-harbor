@@ -23,8 +23,10 @@ static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
 async fn scenario_emacs_share_task() -> Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
-        ci_skip_tracker::skip!("Emacs AgentFS share import tests require loaded macFUSE on macOS");
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "Emacs AgentHarborFS share import tests require loaded macFUSE on macOS"
+        );
     }
     configure_short_socket_dir()?;
     let mut source = ScenarioHarness::start(scenario_path("remote-branch-import.yaml")).await?;
@@ -51,7 +53,7 @@ async fn scenario_emacs_share_task() -> Result<()> {
   (puthash "task-share-1"
            (list `((id . "session-share-1")
                    (status . "completed")
-                   (agentfsBranchId . ,{branch_json})))
+                   (agentharborfsBranchId . ,{branch_json})))
            agent-harbor-sidebar--task-sessions)
   (setq agent-harbor-sidebar--selected-task-id "task-share-1")
   (with-current-buffer (get-buffer-create agent-harbor-buffer-name)
@@ -75,7 +77,7 @@ async fn scenario_emacs_share_task() -> Result<()> {
         .context("Emacs share command should return lastShare.url")?;
     assert!(
         share_url.starts_with("agent-harbor://fs/branch/"),
-        "Emacs share URL should be an AgentFS branch URL: {shared}"
+        "Emacs share URL should be an AgentHarborFS branch URL: {shared}"
     );
     assert!(
         share_url.contains("token="),
@@ -102,7 +104,7 @@ async fn scenario_emacs_share_task() -> Result<()> {
                       (insert-file-contents (expand-file-name "imports/remote.txt" mount-path))
                       (buffer-string)))
          (status (agent-harbor-rest-branch-status-raw branch-id))
-         (manifest (agent-harbor-rest-agentfs-branch-manifest branch-id)))
+         (manifest (agent-harbor-rest-agentharborfs-branch-manifest branch-id)))
     (agent-harbor-e2e-print-json
      `((result . ,result)
        (readText . ,read-text)
@@ -189,7 +191,7 @@ async fn create_remote_branch(base_url: &str, name: &str) -> Result<RemoteBranch
         &client,
         base_url,
         &format!(
-            "/api/v1/agentfs/branches/{}/manifest",
+            "/api/v1/agentharborfs/branches/{}/manifest",
             url_escape(&branch_id)
         ),
     )

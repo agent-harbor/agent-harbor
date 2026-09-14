@@ -4,8 +4,8 @@
 #
 # Package the portable and musl-static Linux CLI binaries into distributable
 # tarballs. Expects the Nix build result symlinks to already exist in the CWD
-# (result-agentfs-fuse-portable, result-agentfs-daemon-portable,
-# result-agentfs-interpose-shim-portable, result-ah-portable,
+# (result-agentharborfs-fuse-portable, result-agentharborfs-daemon-portable,
+# result-agentharborfs-interpose-shim-portable, result-ah-portable,
 # result-ah-fs-snapshots-daemon-portable, result-ah-musl), i.e. run after the
 # corresponding `just build-*portable*` / `just build-musl-ah` targets.
 #
@@ -26,11 +26,11 @@ echo "==> Portable tarball (${portable_dir})"
 # accident (the `share/` parent must already exist) — masking missing setup.
 rm -rf "${portable_dir}"
 mkdir -p "${portable_dir}/bin" "${portable_dir}/lib" "${portable_dir}/share"
-cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${portable_dir}/bin/"
-cp -L result-agentfs-daemon-portable/bin/agentfs-daemon "${portable_dir}/bin/"
+cp -L result-agentharborfs-fuse-portable/bin/agentharborfs-fuse "${portable_dir}/bin/"
+cp -L result-agentharborfs-daemon-portable/bin/agentharborfs-daemon "${portable_dir}/bin/"
 cp -L result-ah-portable/bin/ah "${portable_dir}/bin/"
 cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${portable_dir}/bin/"
-cp -L result-agentfs-interpose-shim-portable/lib/libagentfs_interpose_shim.so "${portable_dir}/lib/"
+cp -L result-agentharborfs-interpose-shim-portable/lib/libagentharborfs_interpose_shim.so "${portable_dir}/lib/"
 # M3: bundle the ah-lib standard library.
 cp -r ah-lib "${portable_dir}/share/ah-lib"
 echo "Binary types:"

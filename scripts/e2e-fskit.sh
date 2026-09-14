@@ -23,9 +23,9 @@ echo "Verifying macOS FSKit prerequisites..." | tee -a "$RUN_LOG"
 "$REPO_ROOT/scripts/verify-macos-fskit-prereqs.sh" | tee -a "$RUN_LOG"
 
 echo "Building FSKit extension (Rust libs + Swift appex)..." | tee -a "$RUN_LOG"
-just build-agentfs-extension | tee -a "$RUN_LOG"
+just build-agentharborfs-extension | tee -a "$RUN_LOG"
 
-EXT_BUNDLE="${REPO_ROOT}/adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex"
+EXT_BUNDLE="${REPO_ROOT}/adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension.appex"
 if [[ ! -d "$EXT_BUNDLE" ]]; then
   echo "Extension bundle not found at $EXT_BUNDLE" | tee -a "$RUN_LOG"
   exit 1

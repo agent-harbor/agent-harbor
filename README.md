@@ -18,7 +18,7 @@ Each in its own isolated workspace — so they can autonomously refactor, test, 
 
 ### Start tasks instantly
 
-Tasks start in milliseconds by using **copy-on-write filesystem** snapshots (ZFS, Btrfs or own cross-platform **AgentFS**). Agents get fast **incremental builds** with much **lower disk usage** and **zero configuration hassles** caused by path differences in git worktrees.
+Tasks start in milliseconds by using **copy-on-write filesystem** snapshots (ZFS, Btrfs or own cross-platform **AgentHarborFS**). Agents get fast **incremental builds** with much **lower disk usage** and **zero configuration hassles** caused by path differences in git worktrees.
 
 ### Enjoy secure YOLO mode that can keep going for hours
 
@@ -235,7 +235,7 @@ just test-rust-package ah-rest-server
 just test-rust-single some_test_name
 
 # Or scope to a single crate. Same isolation, fast feedback.
-AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm agentfs
+AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm agentharborfs
 AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm electron-app
 
 # Use VM execution only when validating the VM isolation harness or
@@ -281,7 +281,7 @@ For finer-grained iteration on a single crate that you've already
 proven safe on the host (e.g. a small library crate with no FUSE /
 heavy parallel cargo behaviour), `just test-rust-package <name>` runs
 directly on the host inside the Nix devshell — that's the right tool
-for unit-level work. For anything workspace-wide or involving AgentFS,
+for unit-level work. For anything workspace-wide or involving AgentHarborFS,
 electron, the sandbox helpers, or the loop driver, stay in
 `just test-in-vm`.
 
@@ -297,7 +297,7 @@ the prompt.
 
 - **[User Documentation](https://blocksense.network/agent-harbor)**: Comprehensive guides on every feature of Agent Harbor.
 - **[Installing and Upgrading](./docs/Installing-And-Upgrading.md)**: User-facing install and upgrade notes for installed-version activation, including the Nix/Home Manager smooth-upgrade workflow.
-- **[Project Specifications](./specs)**: Agent Harbor follows a rigorous **spec-driven development** process. You can read the engineering specifications for every component (AgentFS, Protocol designs, etc.) in the `specs/` directory.
+- **[Project Specifications](./specs)**: Agent Harbor follows a rigorous **spec-driven development** process. You can read the engineering specifications for every component (AgentHarborFS, Protocol designs, etc.) in the `specs/` directory.
 
 ## Supported Agents and TUI environments
 

@@ -66,7 +66,7 @@ pub struct RemoteSessionConfig {
     pub ssh_config: SshConfig,
     /// Local path of the `ah-remote-session-daemon` binary to deploy.
     pub daemon_binary: PathBuf,
-    /// Local path of the `agentfs-interpose-shim` shared library to deploy
+    /// Local path of the `agentharborfs-interpose-shim` shared library to deploy
     /// alongside the daemon. When set, it is uploaded to the remote scratch dir
     /// and wired into the daemon via `--fs-shim-path` so command-exec children
     /// preload it and share the agent's `FsCore` over the daemon's loopback FS
@@ -76,7 +76,7 @@ pub struct RemoteSessionConfig {
     /// **In-place mode (the default) ignores this**: the shim is NOT deployed,
     /// because the command-exec children act directly on the real remote FS and
     /// need no FS interpose (SSH-Remote-Sessions §1.1). It is deployed only for
-    /// `agentfs`/`sandbox` modes.
+    /// `agentharborfs`/`sandbox` modes.
     pub fs_shim_binary: Option<PathBuf>,
     /// Idle timeout override in seconds for the managed remote daemon.
     ///
@@ -165,14 +165,14 @@ impl RemoteSession {
 
         // In-place mode (the default, §1.1) does NOT deploy the interpose shim:
         // command-exec children act directly on the real remote FS, so no FS
-        // interpose is needed. Only the agentfs/sandbox overlay modes deploy it.
+        // interpose is needed. Only the agentharborfs/sandbox overlay modes deploy it.
         let fs_shim_binary = match mode {
             ServerMode::InPlace => None,
-            ServerMode::Agentfs => fs_shim_binary,
+            ServerMode::AgentHarborFs => fs_shim_binary,
         };
         let mode_flag = match mode {
             ServerMode::InPlace => "in-place",
-            ServerMode::Agentfs => "agentfs",
+            ServerMode::AgentHarborFs => "agentharborfs",
         };
 
         // ControlMaster is mandatory: the forwards ride it.
@@ -249,14 +249,14 @@ impl RemoteSession {
         // remote child, so we deploy the same artifact the local agent preloads.
         let remote_fs_shim = match &fs_shim_binary {
             Some(shim) => {
-                let remote_shim = format!("{scratch_dir}/agentfs-interpose-shim");
+                let remote_shim = format!("{scratch_dir}/agentharborfs-interpose-shim");
                 // The shim provisions from its local path (see
                 // `shim_provision_source`); the daemon's download checksum cannot
                 // be reused for the shim artifact.
                 let shim_source = deploy::shim_provision_source(&provision_source);
                 let method = deploy::provision_daemon(
                     &executor,
-                    "agentfs-interpose-shim",
+                    "agentharborfs-interpose-shim",
                     Some(shim.as_path()),
                     &shim_source,
                     &remote_shim,

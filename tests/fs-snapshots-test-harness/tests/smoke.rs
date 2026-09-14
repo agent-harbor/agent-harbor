@@ -26,12 +26,12 @@ use tracing::info;
 use tracing::warn;
 
 #[cfg(target_os = "linux")]
-use ah_fs_snapshots_daemon::client::{AgentfsFuseState, DaemonClient};
+use ah_fs_snapshots_daemon::client::{AgentHarborFsFuseState, DaemonClient};
 #[cfg(target_os = "linux")]
-use fs_snapshots_test_harness::agentfs;
+use fs_snapshots_test_harness::agentharborfs;
 
 #[cfg(target_os = "macos")]
-fn configure_agentfs_env(
+fn configure_agentharborfs_env(
     command: &mut StdCommand,
     driver_path: &std::path::Path,
 ) -> tempfile::TempDir {
@@ -39,22 +39,22 @@ fn configure_agentfs_env(
 
     // Query the daemon for the interpose socket path BEFORE spawning the subprocess.
     // This is critical: the interpose shim (loaded via DYLD_INSERT_LIBRARIES) needs
-    // AGENTFS_INTERPOSE_SOCKET to be set at process startup. If it's not set, the shim
+    // AGENTHARBORFS_INTERPOSE_SOCKET to be set at process startup. If it's not set, the shim
     // falls back to native syscalls (violating the "no fallback" invariant in the spec).
     let client = DaemonClient::new();
-    if let Ok(status) = client.status_agentfs_interpose() {
+    if let Ok(status) = client.status_agentharborfs_interpose() {
         let socket_path = String::from_utf8_lossy(&status.socket_path);
         if !socket_path.is_empty() {
             info!(
                 socket = %socket_path,
-                "Setting AGENTFS_INTERPOSE_SOCKET for subprocess from daemon status"
+                "Setting AGENTHARBORFS_INTERPOSE_SOCKET for subprocess from daemon status"
             );
-            command.env("AGENTFS_INTERPOSE_SOCKET", socket_path.as_ref());
+            command.env("AGENTHARBORFS_INTERPOSE_SOCKET", socket_path.as_ref());
         }
         // Also set the runtime dir if available
         let runtime_dir = String::from_utf8_lossy(&status.runtime_dir);
         if !runtime_dir.is_empty() {
-            command.env("AGENTFS_INTERPOSE_RUNTIME_DIR", runtime_dir.as_ref());
+            command.env("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", runtime_dir.as_ref());
         }
         // Pass the repo root so the driver can create temp directories inside the workspace.
         // This is required because under interpose mode, ALL filesystem operations are
@@ -63,9 +63,9 @@ fn configure_agentfs_env(
         if !repo_root.is_empty() {
             info!(
                 repo_root = %repo_root,
-                "Setting AGENTFS_INTERPOSE_REPO_ROOT for subprocess from daemon status"
+                "Setting AGENTHARBORFS_INTERPOSE_REPO_ROOT for subprocess from daemon status"
             );
-            command.env("AGENTFS_INTERPOSE_REPO_ROOT", repo_root.as_ref());
+            command.env("AGENTHARBORFS_INTERPOSE_REPO_ROOT", repo_root.as_ref());
         }
     } else {
         warn!(
@@ -74,28 +74,28 @@ fn configure_agentfs_env(
     }
 
     command.env(
-        "AGENTFS_INTERPOSE_EXE",
+        "AGENTHARBORFS_INTERPOSE_EXE",
         driver_path.canonicalize().unwrap_or_else(|_| driver_path.to_path_buf()),
     );
-    command.env("AGENTFS_INTERPOSE_PRELOADED", "1");
+    command.env("AGENTHARBORFS_INTERPOSE_PRELOADED", "1");
     // Return a temp dir for compatibility, but it's not used for socket setup anymore
     tempfile::Builder::new()
-        .prefix("agentfs-test-")
+        .prefix("agentharborfs-test-")
         .tempdir()
         .expect("failed to create temporary directory")
 }
 
 #[cfg(target_os = "macos")]
-fn parse_agentfs_fskit_mounts(mount_output: &str) -> Vec<String> {
+fn parse_agentharborfs_fskit_mounts(mount_output: &str) -> Vec<String> {
     mount_output
         .lines()
-        .filter(|line| line.contains("AgentHarborFS") && line.contains("agentfs-fskit"))
+        .filter(|line| line.contains("AgentHarborFS") && line.contains("agentharborfs-fskit"))
         .map(str::to_string)
         .collect()
 }
 
 #[cfg(target_os = "macos")]
-fn agentfs_fskit_mounts() -> anyhow::Result<Vec<String>> {
+fn agentharborfs_fskit_mounts() -> anyhow::Result<Vec<String>> {
     let output = StdCommand::new("mount")
         .output()
         .context("failed to enumerate mounted filesystems")?;
@@ -106,20 +106,23 @@ fn agentfs_fskit_mounts() -> anyhow::Result<Vec<String>> {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_agentfs_fskit_mounts(&stdout))
+    Ok(parse_agentharborfs_fskit_mounts(&stdout))
 }
 
 #[cfg(target_os = "macos")]
-fn assert_no_new_agentfs_fskit_mounts(context: &str, baseline: &[String]) -> anyhow::Result<()> {
+fn assert_no_new_agentharborfs_fskit_mounts(
+    context: &str,
+    baseline: &[String],
+) -> anyhow::Result<()> {
     let baseline: std::collections::HashSet<&str> = baseline.iter().map(String::as_str).collect();
-    let new_mounts: Vec<_> = agentfs_fskit_mounts()?
+    let new_mounts: Vec<_> = agentharborfs_fskit_mounts()?
         .into_iter()
         .filter(|mount| !baseline.contains(mount.as_str()))
         .collect();
 
     anyhow::ensure!(
         new_mounts.is_empty(),
-        "{context}: found {} new mounted agentfs-fskit filesystems:\n{}",
+        "{context}: found {} new mounted agentharborfs-fskit filesystems:\n{}",
         new_mounts.len(),
         new_mounts.join("\n")
     );
@@ -303,14 +306,14 @@ fn git_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
     scenarios::git_snapshot_scenario()
 }
 
-/// Verifies AgentFS FUSE daemon is running and control file exists.
+/// Verifies AgentHarborFS FUSE daemon is running and control file exists.
 #[cfg(target_os = "linux")]
 #[test]
-fn agentfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
-    let harness = match agentfs::FuseHarness::new() {
+fn agentharborfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
+    let harness = match agentharborfs::FuseHarness::new() {
         Ok(harness) => harness,
         Err(err) => {
-            info!("Skipping AgentFS readiness check: {err}");
+            info!("Skipping AgentHarborFS readiness check: {err}");
             return Ok(());
         }
     };
@@ -318,30 +321,30 @@ fn agentfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
     if !harness.socket_path().exists() {
         info!(
             socket = %harness.socket_path().display(),
-            "Skipping AgentFS readiness check: daemon socket missing"
+            "Skipping AgentHarborFS readiness check: daemon socket missing"
         );
         return Ok(());
     }
 
     let client = DaemonClient::with_socket_path(harness.socket_path());
-    let status = match client.status_agentfs_fuse() {
+    let status = match client.status_agentharborfs_fuse() {
         Ok(status) => status,
         Err(err) => {
-            info!("Skipping AgentFS readiness check: {err}");
+            info!("Skipping AgentHarborFS readiness check: {err}");
             return Ok(());
         }
     };
 
-    if AgentfsFuseState::from_code(status.state) != AgentfsFuseState::Running {
+    if AgentHarborFsFuseState::from_code(status.state) != AgentHarborFsFuseState::Running {
         info!(
             state = status.state,
-            "AgentFS daemon not running; readiness check skipped"
+            "AgentHarborFS daemon not running; readiness check skipped"
         );
         return Ok(());
     }
 
     let mount_point = PathBuf::from(String::from_utf8_lossy(&status.mount_point).to_string());
-    let control = mount_point.join(".agentfs").join("control");
+    let control = mount_point.join(".agentharborfs").join("control");
     // The daemon reports Running before the kernel namespace has finished
     // exposing the FUSE control file, and a concurrent test may have just
     // remounted between our status query above and this existence check.
@@ -350,19 +353,21 @@ fn agentfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut last_state = status.state;
     while std::time::Instant::now() < deadline {
-        match client.status_agentfs_fuse() {
+        match client.status_agentharborfs_fuse() {
             Ok(s) => {
                 last_state = s.state;
-                if AgentfsFuseState::from_code(s.state) != AgentfsFuseState::Running {
+                if AgentHarborFsFuseState::from_code(s.state) != AgentHarborFsFuseState::Running {
                     info!(
                         state = s.state,
-                        "AgentFS daemon transitioned out of Running during readiness check; treating as skip"
+                        "AgentHarborFS daemon transitioned out of Running during readiness check; treating as skip"
                     );
                     return Ok(());
                 }
             }
             Err(err) => {
-                info!("Skipping AgentFS readiness check: status query failed mid-check: {err}");
+                info!(
+                    "Skipping AgentHarborFS readiness check: status query failed mid-check: {err}"
+                );
                 return Ok(());
             }
         }
@@ -372,7 +377,7 @@ fn agentfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     Err(anyhow::anyhow!(
-        "AgentFS control file missing at {} after 10s while daemon state remained {}",
+        "AgentHarborFS control file missing at {} after 10s while daemon state remained {}",
         control.display(),
         last_state
     ))
@@ -552,15 +557,15 @@ fn btrfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
     scenarios::btrfs_snapshot_scenario()
 }
 
-/// Shared validation logic for AgentFS provider-matrix subprocess results.
+/// Shared validation logic for AgentHarborFS provider-matrix subprocess results.
 #[cfg(target_os = "macos")]
-fn validate_agentfs_matrix_result(
+fn validate_agentharborfs_matrix_result(
     result: fs_snapshots_test_harness::SubprocessResult,
     label: &str,
 ) -> anyhow::Result<()> {
     if result.timed_out {
         anyhow::bail!(
-            "AgentFS {label} provider-matrix subprocess timed out.\n\
+            "AgentHarborFS {label} provider-matrix subprocess timed out.\n\
              This may indicate the daemon is not responding or the test is hanging.\n\
              STDOUT:\n{}\n\
              STDERR:\n{}",
@@ -571,7 +576,7 @@ fn validate_agentfs_matrix_result(
 
     let status = result.status.ok_or_else(|| {
         anyhow::anyhow!(
-            "AgentFS {label} provider-matrix subprocess did not produce an exit status.\n\
+            "AgentHarborFS {label} provider-matrix subprocess did not produce an exit status.\n\
                  STDOUT:\n{}\n\
                  STDERR:\n{}",
             result.stdout,
@@ -580,15 +585,15 @@ fn validate_agentfs_matrix_result(
     })?;
 
     if !status.success() {
-        if label.eq_ignore_ascii_case("FSKit") && agentfs_fskit_module_disabled(&result) {
+        if label.eq_ignore_ascii_case("FSKit") && agentharborfs_fskit_module_disabled(&result) {
             info!(
-                "Skipping AgentFS FSKit provider matrix: AgentHarborFS module is registered but disabled"
+                "Skipping AgentHarborFS FSKit provider matrix: AgentHarborFS module is registered but disabled"
             );
             return Ok(());
         }
 
         anyhow::bail!(
-            "AgentFS {label} provider-matrix failed with status {status} (code {:?}).\n\
+            "AgentHarborFS {label} provider-matrix failed with status {status} (code {:?}).\n\
              STDOUT:\n{}\n\
              STDERR:\n{}",
             status.code(),
@@ -609,14 +614,16 @@ fn validate_agentfs_matrix_result(
 }
 
 #[cfg(target_os = "macos")]
-fn agentfs_fskit_module_disabled(result: &fs_snapshots_test_harness::SubprocessResult) -> bool {
+fn agentharborfs_fskit_module_disabled(
+    result: &fs_snapshots_test_harness::SubprocessResult,
+) -> bool {
     const DISABLED_MODULE: &str = "Module com.agentharbor.AgentHarbor.AgentHarborFS is disabled!";
     result.stdout.contains(DISABLED_MODULE) || result.stderr.contains(DISABLED_MODULE)
 }
 
 #[cfg(target_os = "macos")]
 #[cfg(test)]
-mod agentfs_matrix_result_validation_tests {
+mod agentharborfs_matrix_result_validation_tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
 
@@ -625,15 +632,15 @@ mod agentfs_matrix_result_validation_tests {
     ) -> fs_snapshots_test_harness::SubprocessResult {
         fs_snapshots_test_harness::SubprocessResult {
             status,
-            stdout: "AgentFS provider matrix completed successfully".to_string(),
+            stdout: "AgentHarborFS provider matrix completed successfully".to_string(),
             stderr: String::new(),
             timed_out: false,
         }
     }
 
     #[test]
-    fn validate_agentfs_matrix_result_accepts_clean_success_with_marker() {
-        validate_agentfs_matrix_result(
+    fn validate_agentharborfs_matrix_result_accepts_clean_success_with_marker() {
+        validate_agentharborfs_matrix_result(
             subprocess_result(Some(std::process::ExitStatus::from_raw(0))),
             "interpose",
         )
@@ -641,8 +648,8 @@ mod agentfs_matrix_result_validation_tests {
     }
 
     #[test]
-    fn validate_agentfs_matrix_result_rejects_success_marker_without_exit_status() {
-        let err = validate_agentfs_matrix_result(subprocess_result(None), "interpose")
+    fn validate_agentharborfs_matrix_result_rejects_success_marker_without_exit_status() {
+        let err = validate_agentharborfs_matrix_result(subprocess_result(None), "interpose")
             .expect_err("missing exit status must fail even when stdout contains success marker");
 
         assert!(
@@ -652,8 +659,8 @@ mod agentfs_matrix_result_validation_tests {
     }
 
     #[test]
-    fn validate_agentfs_matrix_result_rejects_success_marker_after_nonzero_exit() {
-        let err = validate_agentfs_matrix_result(
+    fn validate_agentharborfs_matrix_result_rejects_success_marker_after_nonzero_exit() {
+        let err = validate_agentharborfs_matrix_result(
             subprocess_result(Some(std::process::ExitStatus::from_raw(1 << 8))),
             "interpose",
         )
@@ -666,26 +673,26 @@ mod agentfs_matrix_result_validation_tests {
     }
 
     #[test]
-    fn validate_agentfs_matrix_result_skips_disabled_fskit_module() {
+    fn validate_agentharborfs_matrix_result_skips_disabled_fskit_module() {
         let mut result = subprocess_result(Some(std::process::ExitStatus::from_raw(1 << 8)));
         result.stdout.clear();
         result.stderr =
             "mount failed: Module com.agentharbor.AgentHarbor.AgentHarborFS is disabled!\n"
                 .to_string();
 
-        validate_agentfs_matrix_result(result, "FSKit")
+        validate_agentharborfs_matrix_result(result, "FSKit")
             .expect("disabled AgentHarborFS module should be treated as host-unavailable");
     }
 
     #[test]
-    fn validate_agentfs_matrix_result_does_not_skip_disabled_fskit_for_interpose() {
+    fn validate_agentharborfs_matrix_result_does_not_skip_disabled_fskit_for_interpose() {
         let mut result = subprocess_result(Some(std::process::ExitStatus::from_raw(1 << 8)));
         result.stdout.clear();
         result.stderr =
             "mount failed: Module com.agentharbor.AgentHarbor.AgentHarborFS is disabled!\n"
                 .to_string();
 
-        let err = validate_agentfs_matrix_result(result, "interpose")
+        let err = validate_agentharborfs_matrix_result(result, "interpose")
             .expect_err("disabled FSKit module should not mask interpose failures");
         assert!(
             err.to_string().contains("failed with status"),
@@ -694,8 +701,8 @@ mod agentfs_matrix_result_validation_tests {
     }
 
     #[test]
-    fn validate_agentfs_matrix_result_rejects_success_marker_after_signal_exit() {
-        let err = validate_agentfs_matrix_result(
+    fn validate_agentharborfs_matrix_result_rejects_success_marker_after_signal_exit() {
+        let err = validate_agentharborfs_matrix_result(
             subprocess_result(Some(std::process::ExitStatus::from_raw(11))),
             "interpose",
         )
@@ -708,29 +715,29 @@ mod agentfs_matrix_result_validation_tests {
     }
 
     #[test]
-    fn parse_agentfs_fskit_mounts_selects_temp_fskit_mounts() {
+    fn parse_agentharborfs_fskit_mounts_selects_temp_fskit_mounts() {
         let output = "\
 /dev/disk1 on /System/Volumes/Data type apfs (local)\n\
-/dev/disk9 on /private/var/folders/t/agentfs-fskit-abcd/mount type AgentHarborFS (local, fskit)\n\
+/dev/disk9 on /private/var/folders/t/agentharborfs-fskit-abcd/mount type AgentHarborFS (local, fskit)\n\
 /dev/disk10 on /Volumes/Other type AgentHarborFS (local, fskit)\n";
 
-        let mounts = parse_agentfs_fskit_mounts(output);
+        let mounts = parse_agentharborfs_fskit_mounts(output);
 
         assert_eq!(mounts.len(), 1);
-        assert!(mounts[0].contains("agentfs-fskit-abcd"));
+        assert!(mounts[0].contains("agentharborfs-fskit-abcd"));
     }
 }
 
-/// Tests AgentFS interpose provider against the full provider-matrix suite on macOS.
+/// Tests AgentHarborFS interpose provider against the full provider-matrix suite on macOS.
 ///
 /// The interpose shim is injected via `DYLD_INSERT_LIBRARIES` **only** in this
 /// subprocess.  The FSKit transport gets its own test
-/// (`agentfs_fskit_provider_matrix_runs_successfully`) which launches a separate
+/// (`agentharborfs_fskit_provider_matrix_runs_successfully`) which launches a separate
 /// subprocess **without** the shim so that FSKit syscalls are not intercepted.
 #[cfg(target_os = "macos")]
-#[serial_test::file_serial(agentfs)]
+#[serial_test::file_serial(agentharborfs)]
 #[test]
-fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
+fn agentharborfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     use std::time::Duration;
 
     // Check if daemon socket exists before running test
@@ -738,18 +745,18 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     let client = DaemonClient::new();
     if !client.socket_exists() {
         info!(
-            "Skipping AgentFS provider matrix smoke test: daemon socket not available. Start daemon with: just start-ah-fs-snapshots-daemon"
+            "Skipping AgentHarborFS provider matrix smoke test: daemon socket not available. Start daemon with: just start-ah-fs-snapshots-daemon"
         );
         return Ok(());
     }
 
     // Check if interpose mode is fully functional (not just daemon running)
-    match client.status_agentfs_interpose() {
+    match client.status_agentharborfs_interpose() {
         Ok(status) => {
             let socket_path = String::from_utf8_lossy(&status.socket_path);
             if socket_path.is_empty() {
                 info!(
-                    "Skipping AgentFS provider matrix smoke test: interpose socket path not configured. The daemon may not have an active branch bound."
+                    "Skipping AgentHarborFS provider matrix smoke test: interpose socket path not configured. The daemon may not have an active branch bound."
                 );
                 return Ok(());
             }
@@ -757,7 +764,7 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
             let socket_file = std::path::Path::new(socket_path.as_ref());
             if !socket_file.exists() {
                 info!(
-                    "Skipping AgentFS provider matrix smoke test: interpose socket file does not exist at {}. The interpose daemon may have crashed or been cleaned up.",
+                    "Skipping AgentHarborFS provider matrix smoke test: interpose socket file does not exist at {}. The interpose daemon may have crashed or been cleaned up.",
                     socket_path
                 );
                 return Ok(());
@@ -765,7 +772,7 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
         }
         Err(e) => {
             info!(
-                "Skipping AgentFS provider matrix smoke test: could not query interpose status: {}",
+                "Skipping AgentHarborFS provider matrix smoke test: could not query interpose status: {}",
                 e
             );
             return Ok(());
@@ -779,38 +786,38 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     command
         .arg("provider-matrix")
         .arg("--provider")
-        .arg("agentfs")
+        .arg("agentharborfs")
         // Force interpose transport so the driver doesn't auto-select FSKit on
         // macOS 15.4+.  FSKit gets its own test without the shim.
-        .env("AGENTFS_TRANSPORT", "interpose")
+        .env("AGENTHARBORFS_TRANSPORT", "interpose")
         .env("DYLD_INSERT_LIBRARIES", &shim_path);
-    let _socket_dir = configure_agentfs_env(&mut command, driver.as_path());
+    let _socket_dir = configure_agentharborfs_env(&mut command, driver.as_path());
 
     // Use internal timeout shorter than nextest's per-test timeout (240s via slow-timeout override)
     // to ensure we capture and print output before being killed externally.
-    // AgentFS interpose mode has significant IPC overhead so needs a longer timeout.
+    // AgentHarborFS interpose mode has significant IPC overhead so needs a longer timeout.
     let result = run_subprocess_with_timeout(
         command,
         Duration::from_secs(180),
-        "AgentFS interpose provider-matrix",
+        "AgentHarborFS interpose provider-matrix",
     )?;
 
-    validate_agentfs_matrix_result(result, "interpose")
+    validate_agentharborfs_matrix_result(result, "interpose")
 }
 
-/// Tests AgentFS FSKit provider against the full provider-matrix suite on macOS.
+/// Tests AgentHarborFS FSKit provider against the full provider-matrix suite on macOS.
 ///
 /// This test spawns the driver binary **without** `DYLD_INSERT_LIBRARIES` so
 /// that FSKit setup syscalls are not intercepted by the interpose shim.
 #[cfg(target_os = "macos")]
-#[serial_test::file_serial(agentfs)]
+#[serial_test::file_serial(agentharborfs)]
 #[test]
-fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
-    use fs_snapshots_test_harness::agentfs;
+fn agentharborfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
+    use fs_snapshots_test_harness::agentharborfs;
     use std::time::Duration;
 
-    if !agentfs::is_fskit_extension_active() {
-        info!("Skipping AgentFS FSKit provider matrix: FSKit extension not active");
+    if !agentharborfs::is_fskit_extension_active() {
+        info!("Skipping AgentHarborFS FSKit provider matrix: FSKit extension not active");
         return Ok(());
     }
 
@@ -819,40 +826,43 @@ fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     command
         .arg("provider-matrix")
         .arg("--provider")
-        .arg("agentfs")
-        .env("AGENTFS_TRANSPORT", "fskit")
-        .env("AH_ENABLE_AGENTFS_PROVIDER", "1");
+        .arg("agentharborfs")
+        .env("AGENTHARBORFS_TRANSPORT", "fskit")
+        .env("AH_ENABLE_AGENTHARBORFS_PROVIDER", "1");
     // Explicitly remove DYLD_INSERT_LIBRARIES to ensure the interpose shim is
     // NOT loaded — FSKit must operate with native syscalls.
     command.env_remove("DYLD_INSERT_LIBRARIES");
 
-    let baseline_mounts = agentfs_fskit_mounts()?;
+    let baseline_mounts = agentharborfs_fskit_mounts()?;
     let result = run_subprocess_with_timeout(
         command,
         Duration::from_secs(180),
-        "AgentFS FSKit provider-matrix",
+        "AgentHarborFS FSKit provider-matrix",
     )?;
-    let validation = validate_agentfs_matrix_result(result, "FSKit");
-    assert_no_new_agentfs_fskit_mounts("after AgentFS FSKit provider matrix", &baseline_mounts)?;
+    let validation = validate_agentharborfs_matrix_result(result, "FSKit");
+    assert_no_new_agentharborfs_fskit_mounts(
+        "after AgentHarborFS FSKit provider matrix",
+        &baseline_mounts,
+    )?;
 
     validation
 }
 
-/// Verifies AgentFS FUSE provider matrix exits successfully on Linux.
+/// Verifies AgentHarborFS FUSE provider matrix exits successfully on Linux.
 /// On Linux this may still skip internally when the FUSE daemon is unavailable.
 #[cfg(target_os = "linux")]
 #[test]
-fn agentfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
-    skip_in_ci_result!("AgentFS FUSE daemon not available in CI");
+fn agentharborfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
+    skip_in_ci_result!("AgentHarborFS FUSE daemon not available in CI");
 
     let driver = assert_driver_exists()?;
     let output = StdCommand::new(driver)
         .arg("provider-matrix")
         .arg("--provider")
-        .arg("agentfs")
-        .env("AGENTFS_TRANSPORT", "fuse")
+        .arg("agentharborfs")
+        .env("AGENTHARBORFS_TRANSPORT", "fuse")
         .output()
-        .context("failed to run harness driver provider-matrix agentfs (fuse)")?;
+        .context("failed to run harness driver provider-matrix agentharborfs (fuse)")?;
 
     assert!(
         output.status.success(),
@@ -863,11 +873,11 @@ fn agentfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Regression test for bench-nim's `--fs-snapshots agentfs-interpose` cell.
+/// Regression test for bench-nim's `--fs-snapshots agentharborfs-interpose` cell.
 ///
 /// Reproduces a SIGSEGV that surfaces when any common Unix tool (`git
 /// init`, `tar`, `find`, …) walks a directory through the interpose
-/// shim. The shim's `opendir()` hook returns the AgentFS FsCore handle
+/// shim. The shim's `opendir()` hook returns the AgentHarborFS FsCore handle
 /// directly cast as `*mut libc::DIR` (a small integer like `0xb`). The
 /// `readdir()` hook is not enough — programs reach into the `DIR`
 /// struct via:
@@ -879,7 +889,7 @@ fn agentfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
 ///
 /// any of which dereferences the small integer and crashes with
 /// `SIGSEGV` at `si_addr=0xc` (offset into address `0xb`). The existing
-/// `agentfs_provider_matrix` codepath works around this by calling
+/// `agentharborfs_provider_matrix` codepath works around this by calling
 /// `TempDir::keep()` to skip the recursive removal pass — but real
 /// workloads (git, build systems, language toolchains) can't avoid
 /// directory traversal.
@@ -891,7 +901,7 @@ fn agentfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
 /// test fails loudly.
 #[cfg(target_os = "linux")]
 #[test]
-fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
+fn agentharborfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
     use std::time::Duration;
 
     let target_dir = paths::workspace_target_dir();
@@ -905,7 +915,7 @@ fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
         .context("system clock before UNIX_EPOCH")?
         .as_nanos();
     let test_log = log_dir.join(format!(
-        "agentfs-interpose-git-init-{}-{unique}.log",
+        "agentharborfs-interpose-git-init-{}-{unique}.log",
         std::process::id()
     ));
     let mut transcript = String::new();
@@ -922,7 +932,7 @@ fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
 
         // Interpose is entirely user mode. Own a unique daemon and socket so
         // the test neither depends on nor mutates a developer's ambient daemon.
-        let harness = agentfs::FuseHarness::new_isolated()?;
+        let harness = agentharborfs::FuseHarness::new_isolated()?;
         let tmp = tempfile::Builder::new()
             .prefix("ah-interpose-git-init-")
             .tempdir()
@@ -950,7 +960,7 @@ fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
                     .arg("agent")
                     .arg("sandbox")
                     .arg("--fs-snapshots")
-                    .arg("agentfs-interpose")
+                    .arg("agentharborfs-interpose")
                     .arg("--allow-network")
                     .arg("yes")
                     .arg("--")
@@ -961,20 +971,20 @@ fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
                     // socket and use the mount response it receives from it.
                     // Clear every ambient transport/runtime hint that could
                     // silently route this regression through a developer daemon.
-                    .env_remove("AGENTFS_INTERPOSE_SOCKET")
-                    .env_remove("AGENTFS_INTERPOSE_RUNTIME_DIR")
-                    .env_remove("AGENTFS_INTERPOSE_SOCKET_HINT")
-                    .env_remove("AGENTFS_INTERPOSE_RUNTIME_DIR_HINT")
-                    .env_remove("AGENTFS_INTERPOSE_EXE")
-                    .env_remove("AGENTFS_BRANCH_ID")
-                    .env_remove("AGENTFS_INTERPOSE_REPO_ROOT")
-                    .env_remove("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
-                    .env_remove("AGENTFS_INTERPOSE_BACKSTORE_ROOT")
+                    .env_remove("AGENTHARBORFS_INTERPOSE_SOCKET")
+                    .env_remove("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR")
+                    .env_remove("AGENTHARBORFS_INTERPOSE_SOCKET_HINT")
+                    .env_remove("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR_HINT")
+                    .env_remove("AGENTHARBORFS_INTERPOSE_EXE")
+                    .env_remove("AGENTHARBORFS_BRANCH_ID")
+                    .env_remove("AGENTHARBORFS_INTERPOSE_REPO_ROOT")
+                    .env_remove("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT")
+                    .env_remove("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT")
                     .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", harness.socket_path());
                 cmd
             },
             Duration::from_secs(90),
-            "ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'git init -q'",
+            "ah agent sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'git init -q'",
         );
 
         match &result {
@@ -1019,7 +1029,7 @@ fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
             );
         }
         if let Some(error) = cleanup_error {
-            return Err(error).context("failed to clean up isolated AgentFS daemon");
+            return Err(error).context("failed to clean up isolated AgentHarborFS daemon");
         }
         Ok(())
     })();
@@ -1045,30 +1055,33 @@ fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies AgentFS interpose provider matrix exits successfully on Linux.
+/// Verifies AgentHarborFS interpose provider matrix exits successfully on Linux.
 /// Skips if the interpose shim library is not built.
 #[cfg(target_os = "linux")]
 #[test]
-fn agentfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
-    skip_in_ci_result!("AgentFS interpose shim not available in CI");
+fn agentharborfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
+    skip_in_ci_result!("AgentHarborFS interpose shim not available in CI");
 
     let shim_path = match assert_interpose_shim_exists() {
         Ok(path) => path,
         Err(e) => {
-            info!("Skipping AgentFS interpose provider matrix on Linux: {}", e);
+            info!(
+                "Skipping AgentHarborFS interpose provider matrix on Linux: {}",
+                e
+            );
             return Ok(());
         }
     };
 
     // The interpose shim is loaded via LD_PRELOAD and connects to the daemon
     // in its constructor. An external daemon must be running and the socket
-    // configured via AGENTFS_INTERPOSE_SOCKET before the driver process
+    // configured via AGENTHARBORFS_INTERPOSE_SOCKET before the driver process
     // starts — otherwise the shim's ctor cannot connect and all interposed
     // syscalls fail in the driver process itself.
-    if std::env::var("AGENTFS_INTERPOSE_SOCKET").is_err() {
+    if std::env::var("AGENTHARBORFS_INTERPOSE_SOCKET").is_err() {
         info!(
-            "AGENTFS_INTERPOSE_SOCKET not set; skipping interpose provider matrix \
-             (requires a running agentfs daemon)"
+            "AGENTHARBORFS_INTERPOSE_SOCKET not set; skipping interpose provider matrix \
+             (requires a running agentharborfs daemon)"
         );
         return Ok(());
     }
@@ -1077,11 +1090,11 @@ fn agentfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
     let output = StdCommand::new(driver)
         .arg("provider-matrix")
         .arg("--provider")
-        .arg("agentfs")
-        .env("AGENTFS_TRANSPORT", "interpose")
+        .arg("agentharborfs")
+        .env("AGENTHARBORFS_TRANSPORT", "interpose")
         .env("LD_PRELOAD", &shim_path)
         .output()
-        .context("failed to run harness driver provider-matrix agentfs (interpose)")?;
+        .context("failed to run harness driver provider-matrix agentharborfs (interpose)")?;
 
     assert!(
         output.status.success(),
@@ -1094,20 +1107,20 @@ fn agentfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies AgentFS provider matrix on Windows through a WinFSP control path.
+/// Verifies AgentHarborFS provider matrix on Windows through a WinFSP control path.
 #[cfg(target_os = "windows")]
 #[test]
-fn agentfs_provider_matrix_windows() -> anyhow::Result<()> {
+fn agentharborfs_provider_matrix_windows() -> anyhow::Result<()> {
     use std::path::PathBuf;
 
     let cwd = std::env::current_dir().context("failed to resolve current directory")?;
-    let control_path = std::env::var("AGENTFS_CONTROL_PATH")
+    let control_path = std::env::var("AGENTHARBORFS_CONTROL_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| cwd.join(".agentfs").join("control"));
+        .unwrap_or_else(|_| cwd.join(".agentharborfs").join("control"));
 
     if !control_path.exists() {
         info!(
-            "Skipping AgentFS provider matrix on Windows: missing control file at {}",
+            "Skipping AgentHarborFS provider matrix on Windows: missing control file at {}",
             control_path.display()
         );
         return Ok(());
@@ -1117,11 +1130,11 @@ fn agentfs_provider_matrix_windows() -> anyhow::Result<()> {
     let output = StdCommand::new(driver)
         .arg("provider-matrix")
         .arg("--provider")
-        .arg("agentfs")
-        .env("AGENTFS_TRANSPORT", "fuse")
-        .env("AGENTFS_CONTROL_PATH", control_path.as_os_str())
+        .arg("agentharborfs")
+        .env("AGENTHARBORFS_TRANSPORT", "fuse")
+        .env("AGENTHARBORFS_CONTROL_PATH", control_path.as_os_str())
         .output()
-        .context("failed to run harness driver provider-matrix agentfs (windows)")?;
+        .context("failed to run harness driver provider-matrix agentharborfs (windows)")?;
 
     assert!(
         output.status.success(),

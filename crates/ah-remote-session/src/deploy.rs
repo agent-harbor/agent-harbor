@@ -244,7 +244,7 @@ pub async fn deploy_daemon(
 /// Deploy the FS interpose shared library to the remote, skipping the upload
 /// when the remote already holds a byte-identical copy.
 ///
-/// This is the [`deploy_daemon`] flow applied to the `agentfs-interpose-shim`
+/// This is the [`deploy_daemon`] flow applied to the `agentharborfs-interpose-shim`
 /// shared object: the command-exec service preloads this library into every
 /// remote child so the child's file I/O interposes to the daemon's loopback FS
 /// socket and shares the agent's `FsCore` (SSH-Remote-Sessions §4.6). For a

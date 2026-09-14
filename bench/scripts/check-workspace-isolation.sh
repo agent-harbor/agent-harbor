@@ -11,13 +11,13 @@
 #
 # This script is for the bypass case: when a user runs
 #
-#     ah agent sandbox --fs-snapshots agentfs-fuse -- bash some-workload.sh
+#     ah agent sandbox --fs-snapshots agentharborfs-fuse -- bash some-workload.sh
 #
 # directly (without the harness), no Python wrapper is in the loop and no
 # integrity check fires. Wrap that pattern with:
 #
 #     ./bench/scripts/check-workspace-isolation.sh before <workspace>
-#     ah agent sandbox --fs-snapshots agentfs-fuse \
+#     ah agent sandbox --fs-snapshots agentharborfs-fuse \
 #         -- bash some-workload.sh
 #     ./bench/scripts/check-workspace-isolation.sh after <workspace>
 #

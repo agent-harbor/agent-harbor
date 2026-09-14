@@ -11,7 +11,7 @@ TS="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$LOG_ROOT/fuse-advanced-io-$TS"
 SUMMARY_FILE="$RUN_DIR/summary.json"
 RESULTS_TMP="$RUN_DIR/results.tmp"
-MOUNT_POINT="/tmp/agentfs-advanced-$TS"
+MOUNT_POINT="/tmp/agentharborfs-advanced-$TS"
 WORK_DIR="$MOUNT_POINT/.advanced-io"
 CURRENT_MOUNT=""
 
@@ -52,7 +52,7 @@ cleanup_mount() {
 wait_for_mount_ready() {
   local mnt="$1"
   for _ in {1..20}; do
-    if mountpoint -q "$mnt" 2>/dev/null && [[ -d "$mnt/.agentfs" ]]; then
+    if mountpoint -q "$mnt" 2>/dev/null && [[ -d "$mnt/.agentharborfs" ]]; then
       return 0
     fi
     sleep 0.2
@@ -103,8 +103,8 @@ mount_filesystem() {
   cleanup_mount "$MOUNT_POINT"
   mkdir -p "$MOUNT_POINT"
   CURRENT_MOUNT="$MOUNT_POINT"
-  log "Mounting AgentFS for advanced I/O tests"
-  (cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$cfg" just mount-fuse "$MOUNT_POINT") >>"$RUN_DIR/advanced-io.log" 2>&1
+  log "Mounting AgentHarborFS for advanced I/O tests"
+  (cd "$REPO_ROOT" && AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_CONFIG="$cfg" just mount-fuse "$MOUNT_POINT") >>"$RUN_DIR/advanced-io.log" 2>&1
   wait_for_mount_ready "$MOUNT_POINT"
   sudo chown "$(id -u)":"$(id -g)" "$MOUNT_POINT" >>"$RUN_DIR/advanced-io.log" 2>&1 || true
   log "Advanced mount root meta: $(stat -c '%u:%g:%a' "$MOUNT_POINT" 2>/dev/null || echo 'stat-failed')"
@@ -252,7 +252,7 @@ PY
   fi
 }
 
-log "Building agentfs-fuse-host"
+log "Building agentharborfs-fuse-host"
 (cd "$REPO_ROOT" && just build-fuse-host) >>"$RUN_DIR/advanced-io.log" 2>&1
 
 mount_filesystem

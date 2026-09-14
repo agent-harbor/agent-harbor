@@ -173,8 +173,8 @@ if [ -b "$BTRFS_LOOP" ] || mountpoint -q "$BTRFS_MOUNT" 2>/dev/null; then
   sudo losetup -d "$BTRFS_LOOP" 2>/dev/null || true
 fi
 
-# Clean up FUSE/AgentFS
-echo "Cleaning up FUSE/AgentFS test filesystem..."
+# Clean up FUSE/AgentHarborFS
+echo "Cleaning up FUSE/AgentHarborFS test filesystem..."
 if [ -f "$FUSE_PID_FILE" ]; then
   FUSE_PID=$(cat "$FUSE_PID_FILE" 2>/dev/null || echo "")
   if [ -n "$FUSE_PID" ] && kill -0 "$FUSE_PID" 2>/dev/null; then
@@ -220,9 +220,9 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   rm -f "$APFS_FILE"
 fi
 
-# Clean up FSKit/AgentFS (macOS only)
+# Clean up FSKit/AgentHarborFS (macOS only)
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  echo "Cleaning up FSKit/AgentFS test filesystems..."
+  echo "Cleaning up FSKit/AgentHarborFS test filesystems..."
 
   # The teardown uses `ah system unmount-fskit`, which handles unmount
   # (with force fallback), hdiutil detach (using the saved device path),
@@ -249,7 +249,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   rm -f "$FSKIT_MOUNT_POINTER" "$FSKIT_BUMP_MOUNT_POINTER" 2>/dev/null || true
   rmdir "$FSKIT_MOUNT_BASE" "$FSKIT_BUMP_MOUNT_BASE" 2>/dev/null || true
 
-  # --- Clean up orphaned agentfs-fskit-* attachments ---
+  # --- Clean up orphaned agentharborfs-fskit-* attachments ---
   # FSKitMode::setup() attaches a raw disk image per mount; a test process that
   # is killed before teardown runs leaks the attachment (and its backing image).
   # These leaks are attached-but-not-mounted, so they are invisible to mount(8);
@@ -262,7 +262,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   # Also clean up any leftover temp directories under $TMPDIR (the sweep removes
   # the per-attachment backing dirs, but a directory whose attachment was
   # already gone is only cleaned here).
-  find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'agentfs-fskit-*' -type d -exec rm -rf {} + 2>/dev/null || true
+  find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'agentharborfs-fskit-*' -type d -exec rm -rf {} + 2>/dev/null || true
 
   # Escalation: if the FSKit stack is wedged — phantom livefsd registrations
   # left by unclean teardown (which fail future mounts with LiveFS error 516),
@@ -272,30 +272,30 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   "$SCRIPT_DIR/reset-fskitd.sh" || true
 
   # Clean up capacity-mode BumpAllocator backing files. New development/test
-  # builds place them under the worktree-local AGENTFS_BUMP_BACKING_DIR. Older
+  # builds place them under the worktree-local AGENTHARBORFS_BUMP_BACKING_DIR. Older
   # installed FSKit extensions created them in the app-extension container temp
   # directory, so remove that legacy pattern as well to recover from interrupted
   # test runs.
-  if [[ -n "${AGENTFS_BUMP_BACKING_DIR:-}" ]]; then
-    case "$AGENTFS_BUMP_BACKING_DIR" in
+  if [[ -n "${AGENTHARBORFS_BUMP_BACKING_DIR:-}" ]]; then
+    case "$AGENTHARBORFS_BUMP_BACKING_DIR" in
     "$REPO_ROOT"/target/*)
-      rm -rf "$AGENTFS_BUMP_BACKING_DIR"
-      mkdir -p "$AGENTFS_BUMP_BACKING_DIR"
+      rm -rf "$AGENTHARBORFS_BUMP_BACKING_DIR"
+      mkdir -p "$AGENTHARBORFS_BUMP_BACKING_DIR"
       ;;
     *)
-      echo "WARNING: refusing to clean non-worktree AGENTFS_BUMP_BACKING_DIR=$AGENTFS_BUMP_BACKING_DIR" >&2
+      echo "WARNING: refusing to clean non-worktree AGENTHARBORFS_BUMP_BACKING_DIR=$AGENTHARBORFS_BUMP_BACKING_DIR" >&2
       ;;
     esac
   fi
   LEGACY_BUMP_TMP="$HOME/Library/Containers/com.agentharbor.AgentHarbor.AgentHarborFS/Data/tmp"
   if [[ -d "$LEGACY_BUMP_TMP" ]]; then
-    find "$LEGACY_BUMP_TMP" -maxdepth 1 -name 'agentfs-bump-*.raw' -type f -delete 2>/dev/null || true
+    find "$LEGACY_BUMP_TMP" -maxdepth 1 -name 'agentharborfs-bump-*.raw' -type f -delete 2>/dev/null || true
   fi
 fi
 
-# Clean up WinFsp/AgentFS (Windows/MSYS only)
+# Clean up WinFsp/AgentHarborFS (Windows/MSYS only)
 if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
-  echo "Cleaning up WinFsp/AgentFS test filesystem..."
+  echo "Cleaning up WinFsp/AgentHarborFS test filesystem..."
   if [ -f "$WIN_WINFSP_PID_FILE" ]; then
     WINFSP_PID=$(cat "$WIN_WINFSP_PID_FILE" 2>/dev/null || echo "")
     if [ -n "$WINFSP_PID" ]; then

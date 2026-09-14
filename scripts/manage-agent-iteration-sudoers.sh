@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Manage a per-worktree sudoers drop-in granting passwordless sudo on the
-# AgentFS daemon start/stop/restart scripts.  Used by
+# AgentHarborFS daemon start/stop/restart scripts.  Used by
 # `just enable-agent-iteration-on-daemon` /
 # `just disable-agent-iteration-on-daemon` so an AI coding agent can
 # restart the daemon across iterations of a debugging loop without the
@@ -44,7 +44,7 @@ fi
 
 # Workspace identifier — extract from the daemon socket path so both we
 # and the daemon agree on the value.  Path looks like
-# /run/user/1000/agentfsd/<identifier>/ah-fs-snapshots-daemon; we want
+# /run/user/1000/agentharborfsd/<identifier>/ah-fs-snapshots-daemon; we want
 # the directory component just before the basename.
 SOCKET_PATH="$("$DAEMONCTL" print-socket-path)"
 WORKSPACE_ID="$(basename "$(dirname "$SOCKET_PATH")")"
@@ -87,11 +87,11 @@ enable)
 # alias collisions.
 Cmnd_Alias AH_ITER_${WORKSPACE_ID_ALIAS} = $REPO_ROOT/scripts/start-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/stop-ah-fs-snapshots-daemon.sh, $REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh
 # Preserve AH_DEV_MODE through sudo so the daemon binds its socket
-# at the worktree-suffixed path (\`/run/user/<uid>/agentfsd/<id>/\`)
+# at the worktree-suffixed path (\`/run/user/<uid>/agentharborfsd/<id>/\`)
 # that the user's daemonctl resolves to.  Without this, the daemon
 # would bind at the un-suffixed system-wide path while the user's
 # tools query the worktree-suffixed one — a silent split-brain.
-Defaults!AH_ITER_${WORKSPACE_ID_ALIAS} env_keep += "AH_DEV_MODE AH_DAEMON_LOG_LEVEL AH_DAEMON_RUST_LOG AGENTFS_FUSE_PASSTHROUGH AGENTFS_FUSE_PROFILE_OPS_FILE AGENTFS_FUSE_BACKSTORE AGENTFS_FUSE_HOSTFS_ROOT"
+Defaults!AH_ITER_${WORKSPACE_ID_ALIAS} env_keep += "AH_DEV_MODE AH_DAEMON_LOG_LEVEL AH_DAEMON_RUST_LOG AGENTHARBORFS_FUSE_PASSTHROUGH AGENTHARBORFS_FUSE_PROFILE_OPS_FILE AGENTHARBORFS_FUSE_BACKSTORE AGENTHARBORFS_FUSE_HOSTFS_ROOT"
 $USER_NAME ALL=(root) NOPASSWD: AH_ITER_${WORKSPACE_ID_ALIAS}
 EOF
 

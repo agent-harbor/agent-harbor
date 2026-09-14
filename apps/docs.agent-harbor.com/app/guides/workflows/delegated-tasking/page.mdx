@@ -79,7 +79,7 @@ At milestone boundaries, specialized review agents validate code quality.
 # Enable automated code review
 enabled = true
 
-# Run reviews in parallel (requires AgentFS or similar)
+# Run reviews in parallel (requires AgentHarborFS or similar)
 parallel = true
 
 # Reviewers to run
@@ -99,7 +99,7 @@ reviewers = [
 - Later reviewers see fixes from earlier ones
 - Simpler but slower
 
-**Parallel Mode** (recommended with AgentFS):
+**Parallel Mode** (recommended with AgentHarborFS):
 
 - All reviewers run simultaneously
 - Each gets isolated copy-on-write workspace

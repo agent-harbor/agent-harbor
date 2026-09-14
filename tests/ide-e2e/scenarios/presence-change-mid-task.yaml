@@ -157,7 +157,7 @@ editorAssertions:
   branches:
     - id: branch-presence-telegram
       taskId: ide-task-presence-change
-      mountPath: /agentfs/branches/branch-presence-telegram
+      mountPath: /agentharborfs/branches/branch-presence-telegram
       expectedFiles:
         - path: .ah/notifications/route.txt
           hashAlgorithm: sha256

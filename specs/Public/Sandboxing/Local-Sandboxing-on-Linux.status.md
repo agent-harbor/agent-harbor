@@ -650,7 +650,7 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - ✅ Integrate `sandbox-net` crate with `ah agent sandbox` CLI command
   - ✅ Add `CLONE_NEWNET` to namespace creation in sandbox-core
   - ✅ Wire slirp4netns to `--allow-network` flag in CLI
-  - ✅ Ensure network isolation works in AgentFS sandbox context
+  - ✅ Ensure network isolation works in AgentHarborFS sandbox context
 
 - Verification:
   - [x] `ah agent sandbox` creates network namespace by default
@@ -673,12 +673,12 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - `crates/sandbox-core/src/lib.rs` - Default network namespace enabled in `Sandbox::new()`
   - `crates/ah-cli/src/sandbox.rs` - CLI integration with network namespace and slirp4netns
   - `crates/sbx-helper/src/main.rs` - Updated to include network config fields
-  - `scripts/test-agentfs-sandbox.sh` - Updated T16.6 and T16.7 tests to expect network isolation
+  - `scripts/test-agentharborfs-sandbox.sh` - Updated T16.6 and T16.7 tests to expect network isolation
 
 - Verification Commands:
   - `cargo test -p sandbox-core` - Unit tests for namespace and process management
-  - `just test-agentfs-sandbox` - Run F16 integration tests including network isolation
-  - `./scripts/test-agentfs-sandbox.sh test_network_isolation test_network_egress_enabled` - Run specific network tests
+  - `just test-agentharborfs-sandbox` - Run F16 integration tests including network isolation
+  - `./scripts/test-agentharborfs-sandbox.sh test_network_isolation test_network_egress_enabled` - Run specific network tests
 
 **Phase 4: Security Hardening & Test Quality** (4-6 weeks total, incremental milestones)
 

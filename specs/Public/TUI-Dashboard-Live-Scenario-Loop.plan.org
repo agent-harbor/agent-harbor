@@ -135,7 +135,7 @@
    :END:
 
 *** Deliverables
-    - [x] Execute the full loop for every non-SUPERSEDED scenario in TUI-Dashboard-Test-Scenarios.md (with explicit skip handling for user-directed branch/options scenarios and platform-limited Linux AgentFS scenario).
+    - [x] Execute the full loop for every non-SUPERSEDED scenario in TUI-Dashboard-Test-Scenarios.md (with explicit skip handling for user-directed branch/options scenarios and platform-limited Linux AgentHarborFS scenario).
     - [x] Keep scenario statuses synchronized with evidence and automated test coverage.
     - [ ] Run full validation (`just test-rust`) alongside `just lint-rust` and `prek run` after each fix batch when host-side nextest execution is stable.
 
@@ -164,9 +164,9 @@
       description: Re-run completed on 2026-02-10 with isolated target-dir settings; result `1 test run: 1 passed` (651 skipped).
       status: passing
 
-    - test_name: just test-rust-package cargo-test-catalog ext::agentfs_
+    - test_name: just test-rust-package cargo-test-catalog ext::agentharborfs_
       file: Justfile
-      description: Re-run completed on 2026-02-10 with isolated target-dir settings; external harness now honors scenario `platform`/`requires` preconditions and reports explicit skip reasons instead of failing when `agentfs-daemon` prerequisites are absent (`27 passed`, `744 skipped`).
+      description: Re-run completed on 2026-02-10 with isolated target-dir settings; external harness now honors scenario `platform`/`requires` preconditions and reports explicit skip reasons instead of failing when `agentharborfs-daemon` prerequisites are absent (`27 passed`, `744 skipped`).
       status: passing
 
     - test_name: just test-rust-package agent-activity-integration
@@ -176,7 +176,7 @@
 
     - test_name: post-rebase focused gate sweep (origin/tui-linux-dashboard b9f0b2b0)
       file: Justfile
-      description: After rebasing this branch onto latest `origin/tui-linux-dashboard` on 2026-02-10, reran focused package gates with isolated target-dir settings (`STACKABLE_PROPAGATION_HOOKS=0 CARGO_TARGET_DIR=/tmp/ah-target-continue2 ...`): `just test-rust-package ah-command-trace-e2e-tests` (`49 passed`, `1 skipped`), `just test-rust-package cargo-test-catalog ext::agentfs_` (`27 passed`, `744 skipped`), `just test-rust-package agent-activity-integration` (`214 passed`), `just test-rust-package ah-mux test_iterm2_multiplexer_creation` (`1 passed`, `218 skipped`), and `just test-rust-package ah-cli tmux_binary::tests` (`5 passed`, `198 skipped`).
+      description: After rebasing this branch onto latest `origin/tui-linux-dashboard` on 2026-02-10, reran focused package gates with isolated target-dir settings (`STACKABLE_PROPAGATION_HOOKS=0 CARGO_TARGET_DIR=/tmp/ah-target-continue2 ...`): `just test-rust-package ah-command-trace-e2e-tests` (`49 passed`, `1 skipped`), `just test-rust-package cargo-test-catalog ext::agentharborfs_` (`27 passed`, `744 skipped`), `just test-rust-package agent-activity-integration` (`214 passed`), `just test-rust-package ah-mux test_iterm2_multiplexer_creation` (`1 passed`, `218 skipped`), and `just test-rust-package ah-cli tmux_binary::tests` (`5 passed`, `198 skipped`).
       status: passing
 
     - test_name: cargo nextest run -p ah-command-trace-e2e-tests flaky-cluster replay x3
@@ -238,7 +238,7 @@
       status: passing
 
     - test_name: trace bundle ds-078 ds-084
-      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-078/2026-02-08T19-59-28Z through artifacts/tui-dashboard-trace-loops/DS-084/2026-02-08T19-59-28Z, covering AgentFS cleanup/restart readiness, title-summary heuristics, task-window mouse handoff, and tmux background-style launch stability.
+      description: Trace bundles captured at artifacts/tui-dashboard-trace-loops/DS-078/2026-02-08T19-59-28Z through artifacts/tui-dashboard-trace-loops/DS-084/2026-02-08T19-59-28Z, covering AgentHarborFS cleanup/restart readiness, title-summary heuristics, task-window mouse handoff, and tmux background-style launch stability.
       status: passing
 
     - test_name: trace bundle ds-001 ds-010
@@ -440,7 +440,7 @@
 
     - test_name: just test-rust (2026-02-12 full gate rerun)
       file: Justfile
-      description: Full rerun under isolated settings (`STACKABLE_PROPAGATION_HOOKS=0 CARGO_TARGET_DIR=/tmp/ah-target-full-20260212 CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 ... just test-rust --hide-progress-bar --status-level fail`) failed on this macOS host with repeated `agent-activity-integration::*` 60s timeouts plus `agentfs-daemon-backstore-integration::tests::test_daemon_connection_inmemory` (`No such file or directory`) and `agentfs-daemon::handshake_smoke::macos::handshake_smoke` (socket not created within 5s).
+      description: Full rerun under isolated settings (`STACKABLE_PROPAGATION_HOOKS=0 CARGO_TARGET_DIR=/tmp/ah-target-full-20260212 CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 ... just test-rust --hide-progress-bar --status-level fail`) failed on this macOS host with repeated `agent-activity-integration::*` 60s timeouts plus `agentharborfs-daemon-backstore-integration::tests::test_daemon_connection_inmemory` (`No such file or directory`) and `agentharborfs-daemon::handshake_smoke::macos::handshake_smoke` (socket not created within 5s).
       status: pending
 
     - test_name: just lint-rust (2026-02-12 full gate rerun)
@@ -477,7 +477,7 @@
     - [x] Complete trace-evidence closure for all non-SUPERSEDED scenarios in TUI-Dashboard-Test-Scenarios.md.
     - [x] Execute exhaustive 5-round live loops for sections A..K on rebased head and publish row-integrity audit evidence.
     - [x] Close DS-097 tmux startup regression (`server exited unexpectedly` on PATH-leading tmux) with fallback selection and smoke-launch verification.
-    - [ ] Deflake/fix full-workspace `just test-rust` on this host (`agent-activity-integration` timeouts + `agentfs-daemon` handshake/socket failures) and rerun to green.
+    - [ ] Deflake/fix full-workspace `just test-rust` on this host (`agent-activity-integration` timeouts + `agentharborfs-daemon` handshake/socket failures) and rerun to green.
     - [x] Run full validation gates under isolated target-dir settings and record outcomes (`just test-rust`, `just lint-rust`, `prek run`).
     - [x] Triage/fix previously failing integration buckets surfaced by full-gate retries (`acp-client-runs-scenario` initialize flake, `cargo-test-catalog` external harness preconditions, `agent-activity-integration` package regressions) and verify with targeted package runs.
     - [x] Re-check whether any direct fallback command still reproduces nextest silent/stalled execution after the target-dir isolation change (still reproducible on this host during full workspace runs).

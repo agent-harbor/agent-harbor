@@ -13,7 +13,9 @@ pub mod process;
 mod tests;
 
 pub use namespaces::{NamespaceConfig, NamespaceManager};
-pub use process::{AgentFsOverlayConfig, ProcessConfig, ProcessEnvironmentPolicy, ProcessManager};
+pub use process::{
+    AgentHarborFsOverlayConfig, ProcessConfig, ProcessEnvironmentPolicy, ProcessManager,
+};
 
 #[cfg(feature = "cgroups")]
 pub use sandbox_cgroups::{

@@ -9,7 +9,7 @@ impl agent (no commits) → review agent (verifies + commits).
 
 **Status:** INCONCLUSIVE (could not reproduce on healthy disk)
 
-**Symptom.** `sandbox-agentfs-interpose / snap=taken` failed at 569ms
+**Symptom.** `sandbox-agentharborfs-interpose / snap=taken` failed at 569ms
 in the full matrix (csources-clone phase elapsed=4ms = ghost-state
 pattern) but passed solo at 255s OK on a freshly-restarted daemon.
 Initial hypothesis was that run order matters — back-to-back cells
@@ -21,11 +21,11 @@ healthy disk, re-ran the matrix:
 
 ```
 sandbox-zfs                  snap=none       262637ms (OK)
-sandbox-agentfs-fuse         snap=none       375386ms (OK)
-sandbox-agentfs-interpose    snap=none       412383ms (OK)
+sandbox-agentharborfs-fuse         snap=none       375386ms (OK)
+sandbox-agentharborfs-interpose    snap=none       412383ms (OK)
 sandbox-zfs                  snap=taken      749961ms (OK)
-sandbox-agentfs-fuse         snap=taken      325742ms (OK)
-sandbox-agentfs-interpose    snap=taken      350762ms (OK)
+sandbox-agentharborfs-fuse         snap=taken      325742ms (OK)
+sandbox-agentharborfs-interpose    snap=taken      350762ms (OK)
 ```
 
 Interpose snap=taken passed at 350s. No ghost-state pattern.
@@ -47,11 +47,11 @@ plausible but unverified.
 
 **Commits:** none (no code change required)
 
-## Issue 2 — AgentFS-FUSE snapshot-usage marker missing from bench
+## Issue 2 — AgentHarborFS-FUSE snapshot-usage marker missing from bench
 
 **Status:** DONE
 
-**Symptom.** Bench JSON for `sandbox-agentfs-fuse / snap=taken` has
+**Symptom.** Bench JSON for `sandbox-agentharborfs-fuse / snap=taken` has
 `phase_snap_usage_keys=[]` even though Milestone 3
 (commit `12ecb5c44`) wired `snapshot_usage` via the new SnapshotInfo
 RPC. Other backends (btrfs, ZFS, interpose) emit 5 phase markers
@@ -73,7 +73,7 @@ doesn't print the `snapshot-usage:` line at all.
 - Manual repro inside a FUSE sandbox: `ah agent fs snapshot --label
 X` should print BOTH `snapshot:<id>` and `snapshot-usage:id=<id>
 used=<bytes|-> referenced=<bytes|-> captures_content=1`.
-- Unit test in `crates/ah-fs-snapshots/src/agentfs.rs` that mocks
+- Unit test in `crates/ah-fs-snapshots/src/agentharborfs.rs` that mocks
   the SnapshotInfo RPC response and asserts the FUSE
   `snapshot_usage` returns non-None bytes when the RPC returns
   non-zero counts.
@@ -84,18 +84,18 @@ captures_content: true`.
 **Commits:** _populated after commit_
 
 **Root cause (2026-06-02).** Same class as the M1 interpose env-fallback:
-`ah agent fs snapshot` runs in a fresh process whose `AgentFsProvider`
+`ah agent fs snapshot` runs in a fresh process whose `AgentHarborFsProvider`
 session table is empty. For interpose mode commit `0139f6092` added
 `try_snapshot_via_interpose_env`; FUSE had no equivalent fallback, so
-`provider.snapshot_now` failed with "Unknown AgentFS workspace cleanup
+`provider.snapshot_now` failed with "Unknown AgentHarborFS workspace cleanup
 token: ...", the CLI returned non-zero, and the bench's `ah_snapshot`
 helper logged a (invisible) `fail rc=1` without ever printing the
 `snapshot-usage:` line.
 
 **Fix.** Add `try_snapshot_via_fuse_env(exec_path, label)` next to the
 interpose fallback. Walks up from `exec_path` looking for
-`.agentfs/control`; on hit, builds a `fuse::ControlClient`, calls
-`snapshot_create(label, AGENTFS_BRANCH_ID)`, and returns a
+`.agentharborfs/control`; on hit, builds a `fuse::ControlClient`, calls
+`snapshot_create(label, AGENTHARBORFS_BRANCH_ID)`, and returns a
 SnapshotRef populated with `META_MOUNT_ROOT` so the downstream
 `snapshot_usage` probe (M3) can find the control endpoint. Wired
 into the same Err branch as the interpose fallback.

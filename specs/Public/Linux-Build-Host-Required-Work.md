@@ -403,8 +403,8 @@ The suites involved:
 - **`acp_*`, `enrollment_*`, `agent_*_parity_test`,
   `standalone_binary_parity_test`, `m13c_tray_feed`,
   `daemon_deployed_version_activation`,
-  `sandbox_workspace_agentfs_macos`** — same pattern;
-  `sandbox_workspace_agentfs_macos` is explicitly macOS-only and the
+  `sandbox_workspace_agentharborfs_macos`** — same pattern;
+  `sandbox_workspace_agentharborfs_macos` is explicitly macOS-only and the
   Linux run will simply skip it.
 - **`integration_test_codex_*`** — surfaces as
   `start_mock_llm_api_server` shelling out to
@@ -438,8 +438,8 @@ on a Linux CI runner with the standard nestedvirt budget.
 >   `daemon_lifecycle` 10s waits → that suite cluster went 27→0 in the
 >   affected-suite run.
 > - **Host-config requirement (not a test bug):** the 14
->   `sandbox_workspace_agentfs_linux` tests request `--fs-provider
-agentfs-fuse`, which needs `user_allow_other` in `/etc/fuse.conf`
+>   `sandbox_workspace_agentharborfs_linux` tests request `--fs-provider
+agentharborfs-fuse`, which needs `user_allow_other` in `/etc/fuse.conf`
 >   (NixOS: `programs.fuse.userAllowOther = true;`). They fail closed
 >   with that remediation message until the host enables it.
 > - **Intentional (out of scope):** the 12 `sandbox_path_classes` cells
@@ -449,7 +449,7 @@ agentfs-fuse`, which needs `user_allow_other` in `/etc/fuse.conf`
 >   3 QUIC-enrollment timing tests (`enrollment_daemon_reconnect`,
 >   `enrollment_pool_multiplexer`).
 
-## 9. SC31 — In-VM AgentFS live verification
+## 9. SC31 — In-VM AgentHarborFS live verification
 
 **Status on macOS dev host (2026-06-16).** All SC31 work landed and
 the per-crate cargo + nextest suites pass (25 tests in
@@ -463,41 +463,41 @@ SC29 §3 + §4 lay out.
 **What "done" looks like:** with the new base images loaded into the
 SC15 incus harness (`./tests/sc15-incus/run.sh
 --base-family={nixos,ubuntu} devcontainer-direct` or any other
-scenario), an `ah codex --sandbox vm --fs-snapshots agentfs-fuse`
+scenario), an `ah codex --sandbox vm --fs-snapshots agentharborfs-fuse`
 invocation against an enrolled in-VM session must:
 
-1. **Show `agentfs-daemon` running inside the guest.**
-   `incus exec <guest> -- ps -p $(incus exec <guest> -- pgrep agentfs-daemon)`
+1. **Show `agentharborfs-daemon` running inside the guest.**
+   `incus exec <guest> -- ps -p $(incus exec <guest> -- pgrep agentharborfs-daemon)`
    prints the daemon command line with the
-   `/var/lib/agentfs-daemon/agentfs.sock` socket arg.
+   `/var/lib/agentharborfs-daemon/agentharborfs.sock` socket arg.
 
-2. **Show the AgentFS overlay mount on the agent process.** While
+2. **Show the AgentHarborFS overlay mount on the agent process.** While
    the agent is mid-run,
-   `incus exec <guest> -- cat /proc/<pid>/mounts | grep agentfs`
+   `incus exec <guest> -- cat /proc/<pid>/mounts | grep agentharborfs`
    shows the FUSE mount at the dispatcher's session-rooted path.
 
-3. **Return an AgentFS branch diff from the host REST.**
+3. **Return an AgentHarborFS branch diff from the host REST.**
    `curl <host>/api/v1/sessions/<id>/diff` returns the CoW upper
    layer's diff (the prelaunch git HEAD vs the branch HEAD) instead
    of the host workspace's git diff.
 
-4. **Fire AgentFS snapshots from the trace-shim `FileWrite` events.**
+4. **Fire AgentHarborFS snapshots from the trace-shim `FileWrite` events.**
    `curl <host>/api/v1/sessions/<id>/recording/events` (or the
    sidecar `cmdtrace.ahr` file) contains one AHR snapshot record per
    file the agent wrote, with the label prefix
    `shim-file-write:<path>:<bytes>` matching the
-   `AgentFsSnapshotTrigger` label format.
+   `AgentHarborFsSnapshotTrigger` label format.
 
 **Blockers carried over from SC29 §3 + §4:**
 
 - Building the SC27 Family A image with the new
-  `services.agentfs-daemon` module requires a remote Linux builder
+  `services.agentharborfs-daemon` module requires a remote Linux builder
   (or a Linux build host) per the SC29 §3 commands. The macOS host
   can `nix eval` the configuration but cannot produce the rootfs.
 - Building the SC27 Family B image requires a populated local APT
   mirror with the updated `agent-harbor-fs` .deb (which itself
   needs a Linux build host to produce the static-musl
-  `agentfs-daemon` binary that the `agent-harbor-fs`
+  `agentharborfs-daemon` binary that the `agent-harbor-fs`
   symlinkJoin bundles).
 - The SC28 Family A devcontainer image (`pkgs.dockerTools.buildLayeredImage`)
   has the same cross-arch closure constraint as SC27 Family A.
@@ -505,7 +505,7 @@ invocation against an enrolled in-VM session must:
 When a contributor lands on a Linux build host, the SC31 verification
 recipe is exactly the four `curl` / `incus exec` commands above
 against any one of the SC15 scenarios with `--base-family` set to a
-flavour whose base image carries the agentfs-daemon bake.
+flavour whose base image carries the agentharborfs-daemon bake.
 
 ## See also
 

@@ -12,15 +12,18 @@
 //! for each phase of the loop (implementation, coordinator, reviewer, supervisor).
 
 use crate::ServerResult;
-use crate::agentfs_snapshots::{
-    CreateAgentFsBranch, CreateAgentFsSnapshot, safe_agentfs_snapshot_relative_path,
+use crate::agentharborfs_snapshots::{
+    CreateAgentHarborFsBranch, CreateAgentHarborFsSnapshot,
+    safe_agentharborfs_snapshot_relative_path,
 };
 use crate::ahr_events;
 use crate::config::DeploymentMode;
 use crate::conversation_export;
 use crate::durable_session_inspection::{DurableSessionInspectionStore, LoadedSessionInspection};
 use crate::error::ServerError;
-use crate::handlers::agentfs::{require_agentfs_branch_access, require_agentfs_snapshot_access};
+use crate::handlers::agentharborfs::{
+    require_agentharborfs_branch_access, require_agentharborfs_snapshot_access,
+};
 use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
@@ -96,7 +99,7 @@ const ORDINARY_SESSION_ROUTE: &str = "/api/v1/sessions/:id";
 /// live-membership authorization.
 fn is_ordinary_session_route(matched_path: &str) -> bool {
     // The active sandbox-diff and stash editor routes accept either a task id
-    // or a session id and perform their own tenant + AgentFS authorization in
+    // or a session id and perform their own tenant + AgentHarborFS authorization in
     // `resolve_editor_scope`. Treating their `:id` capture as unconditionally
     // session-owned would reject the supported task-id form before its handler.
     // Sandbox-retarget is a separate historical exclusion: its handler ignores
@@ -411,14 +414,14 @@ fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
 /// Normalize a session's configured workspace provider into the storage
 /// provider that actually owns its timeline snapshots (Session-Analytics M2).
 ///
-/// Session timeline snapshots are persisted through the AgentFS
+/// Session timeline snapshots are persisted through the AgentHarborFS
 /// content-addressed store, so unknown / `in_place` / `none` providers
-/// resolve to `agentfs`. Interpose is surfaced distinctly because its
+/// resolve to `agentharborfs`. Interpose is surfaced distinctly because its
 /// snapshots are metadata-only and therefore not byte-reportable.
 fn session_snapshot_provider_label(workspace_provider: &str) -> String {
     let provider = workspace_provider.trim().to_ascii_lowercase();
     if provider.contains("interpose") {
-        "agentfs-interpose".to_string()
+        "agentharborfs-interpose".to_string()
     } else if provider.starts_with("zfs") {
         "zfs".to_string()
     } else if provider.starts_with("btrfs") {
@@ -426,7 +429,7 @@ fn session_snapshot_provider_label(workspace_provider: &str) -> String {
     } else if provider.starts_with("git") {
         "git".to_string()
     } else {
-        "agentfs".to_string()
+        "agentharborfs".to_string()
     }
 }
 
@@ -496,12 +499,12 @@ struct MaterializedBranchSnapshotProvider {
 
 impl FsSnapshotProvider for MaterializedBranchSnapshotProvider {
     fn kind(&self) -> SnapshotProviderKind {
-        SnapshotProviderKind::AgentFs
+        SnapshotProviderKind::AgentHarborFs
     }
 
     fn detect_capabilities(&self, _repo: &FsPath) -> ProviderCapabilities {
         ProviderCapabilities {
-            kind: SnapshotProviderKind::AgentFs,
+            kind: SnapshotProviderKind::AgentHarborFs,
             score: 100,
             supports_cow_overlay: true,
             notes: vec!["materialized REST session branch workspace".to_string()],
@@ -525,7 +528,7 @@ impl FsSnapshotProvider for MaterializedBranchSnapshotProvider {
         Ok(SnapshotRef {
             id: "materialized-rest-branch".to_string(),
             label: label.map(str::to_string),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: HashMap::new(),
         })
     }
@@ -559,7 +562,7 @@ impl MaterializedBranchSnapshotProvider {
         PreparedWorkspace {
             exec_path: self.workspace_path.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: format!("rest-branch:{}", self.workspace_path.display()),
         }
     }
@@ -600,7 +603,7 @@ async fn seed_native_session_for_branch(
     let snapshot_ref = SnapshotRef {
         id: snapshot.id.clone(),
         label: snapshot.name.clone(),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
     let forked = forker
@@ -626,7 +629,7 @@ fn seek_workspace_path(
     snapshot_id: &str,
     state: &AppState,
 ) -> ServerResult<PathBuf> {
-    let safe_snapshot_id = safe_agentfs_snapshot_relative_path(snapshot_id)?;
+    let safe_snapshot_id = safe_agentharborfs_snapshot_relative_path(snapshot_id)?;
     if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
         return Ok(recordings_dir.join(&session.id).join("seek").join(safe_snapshot_id));
     }
@@ -1306,7 +1309,7 @@ pub(crate) async fn legacy_session_material_exists(
         }
     }
 
-    let snapshots = state.agentfs_snapshots.list_snapshots_for_tenant(
+    let snapshots = state.agentharborfs_snapshots.list_snapshots_for_tenant(
         &ListSnapshotsQuery {
             workspace_path: None,
             session_id: Some(session_id.to_string()),
@@ -2042,7 +2045,7 @@ fn legacy_internal_session_from_summary(
             parent_session_ids: Vec::new(),
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,
@@ -2350,7 +2353,7 @@ async fn persist_timeline_snapshot_record(
         id: 0,
         session_id: session_id.to_string(),
         ts: snapshot.created_at.to_rfc3339(),
-        provider: "agentfs".to_string(),
+        provider: "agentharborfs".to_string(),
         ref_: Some(snapshot.id.clone()),
         path: Some(snapshot.workspace_path.clone()),
         parent_id: None,
@@ -2391,7 +2394,7 @@ async fn build_timeline_data(
     events.sort_by_key(SessionEvent::timestamp);
 
     let mut snapshots = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_snapshots_for_tenant(
             &ListSnapshotsQuery {
                 workspace_path: None,
@@ -2715,14 +2718,14 @@ async fn resolve_branch_snapshot(
         .snapshot_id
         .as_deref()
         .map(|id| {
-            require_agentfs_snapshot_access(state, tenant_ctx, id)?;
-            state.agentfs_snapshots.get_snapshot(id)
+            require_agentharborfs_snapshot_access(state, tenant_ctx, id)?;
+            state.agentharborfs_snapshots.get_snapshot(id)
         })
         .transpose()?;
 
     let snapshot_by_moment = if let Some(moment_id) = request.moment_id.as_deref() {
         let snapshots = state
-            .agentfs_snapshots
+            .agentharborfs_snapshots
             .list_snapshots_for_tenant(
                 &ListSnapshotsQuery {
                     workspace_path: None,
@@ -2943,7 +2946,7 @@ pub async fn create_session(
         forked_from_session_id: request.parent_session_id.clone(),
         forked_from_moment_id: None,
         forked_from_snapshot_id: None,
-        agentfs_branch_id: None,
+        agentharborfs_branch_id: None,
         base_snapshot_id: None,
         head_snapshot_id: None,
         starting_point_selection_kind: None,
@@ -3023,7 +3026,7 @@ pub async fn create_session(
             parent_session_ids: parent_session_ids.clone(),
             continues_from: request.continues_from.clone(),
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,
@@ -3558,7 +3561,7 @@ pub async fn get_session(
 ///
 /// The two jobs share one route because they share the whole of what the route
 /// does: resolve a snapshot from a named parent, materialise it into a distinct
-/// workspace, create the AgentFS branch, and start the child session there.
+/// workspace, create the AgentHarborFS branch, and start the child session there.
 /// Splitting the route would have duplicated all of that to attach two checks
 /// to one of the copies. What differs is only the ENVELOPE, and that is this
 /// enum.
@@ -3806,14 +3809,16 @@ async fn create_session_branch_from_request(
         child_workspace_path(&parent.session.workspace.mount_path, &child_session_id)?;
     let workspace_mount = workspace_path.to_string_lossy().to_string();
 
-    state.agentfs_snapshots.materialize_snapshot(&snapshot.id, &workspace_path)?;
+    state
+        .agentharborfs_snapshots
+        .materialize_snapshot(&snapshot.id, &workspace_path)?;
 
     let branch_name = request
         .name
         .clone()
         .or_else(|| request.moment_id.as_ref().map(|moment| format!("branch-{moment}")))
         .unwrap_or_else(|| format!("branch-{}", &child_session_id[..8]));
-    let branch = state.agentfs_snapshots.create_branch(CreateAgentFsBranch {
+    let branch = state.agentharborfs_snapshots.create_branch(CreateAgentHarborFsBranch {
         from_snapshot: snapshot.id.clone(),
         session_id: Some(child_session_id.clone()),
         name: Some(branch_name.clone()),
@@ -3891,7 +3896,7 @@ async fn create_session_branch_from_request(
             snapshot: snapshot_reference(&snapshot),
             branch_id: Some(branch.id.clone()),
         }),
-        agentfs_branch_id: Some(branch.id.clone()),
+        agentharborfs_branch_id: Some(branch.id.clone()),
         base_snapshot: Some(base_snapshot.clone()),
         starting_point_selection: None,
         starting_point_fallback_reason: None,
@@ -3981,11 +3986,11 @@ async fn create_session_branch_from_request(
     })
 }
 
-/// Create a child session from a persisted AgentFS snapshot or minimal moment ID.
+/// Create a child session from a persisted AgentHarborFS snapshot or minimal moment ID.
 ///
 /// `POST /api/v1/sessions/{id}/branch`
 ///
-/// The child workspace is restored from that snapshot before an AgentFS branch
+/// The child workspace is restored from that snapshot before an AgentHarborFS branch
 /// is created, so later parent workspace changes cannot leak into the fork.
 ///
 /// **Two callers, one route (M35).** `sdk` is `Option` because that extension is
@@ -4020,7 +4025,7 @@ pub async fn branch_session(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-/// Return the durable session timeline from persisted events and AgentFS snapshots.
+/// Return the durable session timeline from persisted events and AgentHarborFS snapshots.
 pub async fn get_session_timeline(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -4102,11 +4107,11 @@ pub async fn reclaim_session_fs_snapshots(
             continue;
         }
 
-        // Guard passed — perform the physical delete through the AgentFS
+        // Guard passed — perform the physical delete through the AgentHarborFS
         // snapshot service (the wired reclaim backend for session
         // timeline snapshots; ZFS/btrfs route through the provider's
         // trait-level delete verb).
-        state.agentfs_snapshots.delete_snapshot(id)?;
+        state.agentharborfs_snapshots.delete_snapshot(id)?;
         deleted.push(id.clone());
     }
 
@@ -4139,10 +4144,10 @@ pub async fn create_session_fs_snapshot(
         .label
         .filter(|label| !label.trim().is_empty())
         .unwrap_or_else(|| format!("Snapshot {}", Utc::now().format("%H:%M:%S")));
-    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
         workspace_path: internal_session.session.workspace.mount_path.clone(),
         session_id: Some(session_id.clone()),
-        branch_id: internal_session.session.agentfs_branch_id.clone(),
+        branch_id: internal_session.session.agentharborfs_branch_id.clone(),
         name: Some(label.clone()),
         org_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
@@ -4197,10 +4202,10 @@ pub async fn create_session_moment(
         slugify_label(&label),
         Utc::now().timestamp_millis()
     );
-    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
         workspace_path: internal_session.session.workspace.mount_path.clone(),
         session_id: Some(session_id.clone()),
-        branch_id: internal_session.session.agentfs_branch_id.clone(),
+        branch_id: internal_session.session.agentharborfs_branch_id.clone(),
         name: Some(moment_id.clone()),
         org_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
@@ -4258,7 +4263,7 @@ pub async fn create_session_checkpoint(
         slugify_label(&message),
         Utc::now().timestamp_millis()
     );
-    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
         workspace_path: internal_session.session.workspace.mount_path.clone(),
         session_id: Some(session_id.clone()),
         branch_id: branch_id.clone(),
@@ -4267,7 +4272,7 @@ pub async fn create_session_checkpoint(
     })?;
 
     let snapshot_ref = snapshot_reference(&snapshot);
-    internal_session.session.agentfs_branch_id = branch_id.clone();
+    internal_session.session.agentharborfs_branch_id = branch_id.clone();
     if internal_session.session.base_snapshot.is_none() {
         internal_session.session.base_snapshot = base_snapshot.clone();
     }
@@ -4320,16 +4325,16 @@ async fn resolve_session_checkpoint_branch(
     state: &AppState,
     tenant_ctx: &TenantContext,
     internal_session: &InternalSession,
-) -> ServerResult<Option<AgentFsBranchInfo>> {
-    if let Some(branch_id) = internal_session.session.agentfs_branch_id.as_deref() {
-        require_agentfs_branch_access(state, tenant_ctx, branch_id)?;
-        return Ok(Some(state.agentfs_snapshots.get_branch(branch_id)?));
+) -> ServerResult<Option<AgentHarborFsBranchInfo>> {
+    if let Some(branch_id) = internal_session.session.agentharborfs_branch_id.as_deref() {
+        require_agentharborfs_branch_access(state, tenant_ctx, branch_id)?;
+        return Ok(Some(state.agentharborfs_snapshots.get_branch(branch_id)?));
     }
 
     let branches = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_branches_for_tenant(
-            &ListAgentFsBranchesQuery {
+            &ListAgentHarborFsBranchesQuery {
                 workspace_path: None,
                 session_id: Some(internal_session.session.id.clone()),
             },
@@ -4364,7 +4369,7 @@ pub async fn seek_session(
     )
     .await?;
     let mount_path = seek_workspace_path(&data.session, &snapshot.id, &state)?;
-    state.agentfs_snapshots.materialize_snapshot(&snapshot.id, &mount_path)?;
+    state.agentharborfs_snapshots.materialize_snapshot(&snapshot.id, &mount_path)?;
     Ok(Json(SessionSeekResponse {
         seek_time,
         fs_snapshot_id: snapshot.id.clone(),
@@ -4464,7 +4469,7 @@ pub async fn list_session_branches(
             parent_session_ids: session.parent_session_ids.clone(),
             moment_id: fork.moment_id.clone(),
             snapshot_id: fork.snapshot.id.clone(),
-            branch_id: session.agentfs_branch_id.clone().or_else(|| fork.branch_id.clone()),
+            branch_id: session.agentharborfs_branch_id.clone().or_else(|| fork.branch_id.clone()),
             status: session.status.clone(),
             workspace_mount: session.workspace.mount_path.clone(),
         });
@@ -4605,14 +4610,14 @@ pub async fn download_session_recording(
 ///
 /// `GET /api/v1/sessions/{id}/diff`
 ///
-/// Resolves the session to AgentFS snapshot identities and computes the diff
+/// Resolves the session to AgentHarborFS snapshot identities and computes the diff
 /// from those persisted snapshots. It never shells out against the live
 /// workspace as the primary source of truth.
 ///
 /// M15: when the session is executor-resident (i.e. the
 /// [`AppState::executor_session_router`] resolves the id to a remote
 /// executor), the handler dispatches a `GetSessionDiff` pull-RPC over the
-/// enrollment QUIC channel instead of reading local AgentFS state. If the
+/// enrollment QUIC channel instead of reading local AgentHarborFS state. If the
 /// executor's presence is `Lost`/`Reaped` it returns
 /// `503 Service Unavailable` with the structured `executor_unreachable`
 /// body.
@@ -4869,9 +4874,9 @@ async fn local_session_diff(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let branches = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_branches_for_tenant(
-            &ListAgentFsBranchesQuery {
+            &ListAgentHarborFsBranchesQuery {
                 workspace_path: None,
                 session_id: Some(session_id.clone()),
             },
@@ -4886,7 +4891,7 @@ async fn local_session_diff(
             .then_with(|| left.created_at.cmp(&right.created_at))
             .then_with(|| left.id.cmp(&right.id))
     }) {
-        let diff = state.agentfs_snapshots.diff_branch(&branch.id)?;
+        let diff = state.agentharborfs_snapshots.diff_branch(&branch.id)?;
         return Ok(redacted_json_response(
             SessionDiffResponse {
                 subject: SessionReference {
@@ -4907,7 +4912,7 @@ async fn local_session_diff(
     }
 
     let snapshots = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_snapshots_for_tenant(
             &ListSnapshotsQuery {
                 workspace_path: None,
@@ -4940,7 +4945,7 @@ async fn local_session_diff(
         ));
     };
     let last = snapshots.last().unwrap_or(first);
-    let diff = state.agentfs_snapshots.diff_snapshots(&last.id, &first.id)?;
+    let diff = state.agentharborfs_snapshots.diff_snapshots(&last.id, &first.id)?;
 
     Ok(redacted_json_response(
         SessionDiffResponse {
@@ -5087,7 +5092,7 @@ async fn list_session_files_scoped(
         Err(err) => return Err(err),
     };
     let diff = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
     let status_filters = status_filters(query.status.as_deref());
     let path_filter = query.path.as_deref();
@@ -5603,7 +5608,7 @@ pub async fn get_session_file_metadata(
         Err(err) => return Err(err),
     };
     let diff = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
     let stat = find_session_diff_file(&diff.files, &requested_path).ok_or_else(|| {
         ServerError::NotFound(format!(
@@ -5698,7 +5703,7 @@ async fn read_session_file_content_scoped(
     // A5 fail-closed: the executor-dispatched raw body is an opaque `Response`
     // that is NOT redaction-aware, so it is only taken on the owner path
     // (`None`). An external (redacting) policy skips it and falls through to the
-    // AgentFS snapshot path below, which IS redacted — an un-redacted body never
+    // AgentHarborFS snapshot path below, which IS redacted — an un-redacted body never
     // reaches an external audience.
     if query.snapshot_id.is_none() && policy == RedactionPolicy::None {
         if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
@@ -5787,7 +5792,7 @@ async fn read_session_file_content_scoped(
         Err(err) => return Err(err),
     };
     let file = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .read_snapshot_file(&context.snapshot.id, &requested_path)?;
 
     // Owner path (`None`) is byte-identical to pre-change: same bytes, same
@@ -5913,7 +5918,7 @@ async fn get_session_file_diff_scoped(
         Err(err) => return Err(err),
     };
     let diff = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
     let stat = find_session_diff_file(&diff.files, &requested_path).ok_or_else(|| {
         ServerError::NotFound(format!(
@@ -5958,7 +5963,7 @@ async fn resolve_session_file_context(
     require_tenant_session(state, tenant_ctx, session_id).await?;
 
     let snapshots = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_snapshots_for_tenant(
             &ListSnapshotsQuery {
                 workspace_path: None,
@@ -5971,14 +5976,14 @@ async fn resolve_session_file_context(
         .snapshots;
     let first = snapshots.first().ok_or_else(|| {
         ServerError::NotFound(format!(
-            "session '{}' has no AgentFS snapshots for file browsing",
+            "session '{}' has no AgentHarborFS snapshots for file browsing",
             session_id
         ))
     })?;
 
     if let Some(snapshot_id) = snapshot_id {
-        require_agentfs_snapshot_access(state, tenant_ctx, snapshot_id)?;
-        let snapshot = state.agentfs_snapshots.get_snapshot(snapshot_id)?;
+        require_agentharborfs_snapshot_access(state, tenant_ctx, snapshot_id)?;
+        let snapshot = state.agentharborfs_snapshots.get_snapshot(snapshot_id)?;
         if snapshot.session_id.as_deref() != Some(session_id) {
             return Err(ServerError::BadRequest(format!(
                 "snapshot '{}' does not belong to session '{}'",
@@ -5987,8 +5992,8 @@ async fn resolve_session_file_context(
         }
 
         let base_snapshot = if let Some(branch_id) = snapshot.branch_id.as_deref() {
-            require_agentfs_branch_access(state, tenant_ctx, branch_id)?;
-            state.agentfs_snapshots.get_branch(branch_id)?.base_snapshot
+            require_agentharborfs_branch_access(state, tenant_ctx, branch_id)?;
+            state.agentharborfs_snapshots.get_branch(branch_id)?.base_snapshot
         } else {
             snapshot_reference(first)
         };
@@ -6001,9 +6006,9 @@ async fn resolve_session_file_context(
     }
 
     let branches = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_branches_for_tenant(
-            &ListAgentFsBranchesQuery {
+            &ListAgentHarborFsBranchesQuery {
                 workspace_path: None,
                 session_id: Some(session_id.to_string()),
             },
@@ -6033,7 +6038,9 @@ async fn resolve_session_file_context(
 }
 
 fn normalize_session_request_path(path: &str) -> ServerResult<String> {
-    Ok(safe_agentfs_snapshot_relative_path(path)?.to_string_lossy().replace('\\', "/"))
+    Ok(safe_agentharborfs_snapshot_relative_path(path)?
+        .to_string_lossy()
+        .replace('\\', "/"))
 }
 
 async fn load_matching_durable_session_inspection(
@@ -6442,7 +6449,7 @@ fn git_worktree_workspace(session: &Session) -> ServerResult<PathBuf> {
     }
     if !workspace.join(".git").exists() {
         return Err(ServerError::NotFound(format!(
-            "session '{}' has no AgentFS snapshots and workspace '{}' is not a git worktree",
+            "session '{}' has no AgentHarborFS snapshots and workspace '{}' is not a git worktree",
             session.id,
             workspace.display()
         )));
@@ -6470,7 +6477,7 @@ fn read_git_worktree_regular_file(
     workspace: &FsPath,
     relative_path: &str,
 ) -> ServerResult<Vec<u8>> {
-    let path = safe_agentfs_snapshot_relative_path(relative_path)?;
+    let path = safe_agentharborfs_snapshot_relative_path(relative_path)?;
     let display_path = workspace.join(&path);
     match read_regular_file_no_follow(workspace, &path) {
         Ok(Some(bytes)) => Ok(bytes),
@@ -6499,7 +6506,7 @@ fn try_read_git_worktree_regular_file(
     workspace: &FsPath,
     relative_path: &str,
 ) -> ServerResult<Option<Vec<u8>>> {
-    let path = safe_agentfs_snapshot_relative_path(relative_path)?;
+    let path = safe_agentharborfs_snapshot_relative_path(relative_path)?;
     let display_path = workspace.join(&path);
     match read_regular_file_no_follow(workspace, &path) {
         Ok(bytes) => Ok(bytes),
@@ -6699,7 +6706,10 @@ fn session_file_metadata(
     let content = if stat.status == "deleted" {
         None
     } else {
-        match state.agentfs_snapshots.read_snapshot_file(&context.snapshot.id, &stat.path) {
+        match state
+            .agentharborfs_snapshots
+            .read_snapshot_file(&context.snapshot.id, &stat.path)
+        {
             Ok(file) => Some(file),
             Err(ServerError::NotFound(_)) => None,
             Err(err) => return Err(err),
@@ -7333,6 +7343,30 @@ pub async fn prompt_session(
 /// holder for the addressed session. Single-user mode treats the local user as
 /// the operator. The state decision and audit record commit atomically; a
 /// proven-delivered operation is finalized without repeating transport.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions/{session_id}/delivery-operations/{operation_id}/reconcile",
+    params(
+        ("session_id" = String, Path, description = "Session that owns the delivery operation"),
+        ("operation_id" = String, Path, description = "Stable delivery operation identifier")
+    ),
+    request_body = SessionDeliveryReconciliationRequest,
+    responses(
+        (status = 200, description = "Delivery operation reconciled", body = SessionDeliveryReconciliationResponse),
+        (status = 400, description = "Invalid operation identifier or reconciliation evidence"),
+        (status = 401, description = "Authentication required in multi-tenant mode"),
+        (status = 403, description = "Authenticated caller lacks a bound task.steer grant"),
+        (status = 404, description = "Session or session-owned delivery operation not found"),
+        (status = 409, description = "Delivery operation is no longer uncertain"),
+        (status = 500, description = "Durable reconciliation or projection failed"),
+        (status = 501, description = "Durable session delivery inbox is unavailable")
+    ),
+    security(
+        (),
+        ("bearer_jwt" = [])
+    ),
+    tag = "sessions"
+)]
 pub async fn reconcile_session_delivery(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -10317,8 +10351,8 @@ mod tests {
             .await
             .unwrap();
         let snapshot = state
-            .agentfs_snapshots
-            .create_snapshot(CreateAgentFsSnapshot {
+            .agentharborfs_snapshots
+            .create_snapshot(CreateAgentHarborFsSnapshot {
                 workspace_path: workspace.path().to_string_lossy().to_string(),
                 session_id: Some(parent_id.to_string()),
                 branch_id: None,
@@ -10369,7 +10403,7 @@ mod tests {
             );
         }
         // These are the two active task-or-session editor routes. Their
-        // handlers retain resolve_editor_scope plus tenant/AgentFS ownership.
+        // handlers retain resolve_editor_scope plus tenant/AgentHarborFS ownership.
         for matched_path in [
             "/api/v1/sessions/:id/sandbox-diff",
             "/api/v1/sessions/:id/stash",
@@ -10735,7 +10769,7 @@ mod tests {
             parent_session_ids: Vec::new(),
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,

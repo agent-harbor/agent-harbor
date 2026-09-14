@@ -160,6 +160,13 @@ pub enum TaskManagerMessage {
     /// Task manager -> ACP launcher: registration was validated and the reverse
     /// channel is ready. A launcher must receive this before waiting for prompts.
     PromptSubscriberReady(u8),
+    /// Task manager -> ACP launcher: a terminal session status has reached the
+    /// task manager's authoritative lifecycle state. The launcher keeps its
+    /// structured-prompt subscriber registered until this acknowledgement so
+    /// clients cannot observe a live session after its only prompt consumer was
+    /// removed. `0` advertises support for this publication barrier and `1`
+    /// acknowledges that terminal publication completed.
+    TerminalStatusPublished(u8),
 }
 
 /// Stable structured-prompt operation carried across the launcher socket.
@@ -1121,6 +1128,7 @@ mod tests {
         let mut log = WireFailureLog::new("stable-prompt-round-trip");
         let frames = [
             TaskManagerMessage::PromptSubscriberReady(1),
+            TaskManagerMessage::TerminalStatusPublished(1),
             TaskManagerMessage::SendPromptOperation(PromptOperationPayload {
                 operation_id: b"operation-123".to_vec(),
                 prompt: b"continue".to_vec(),

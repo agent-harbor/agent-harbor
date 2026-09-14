@@ -28,14 +28,14 @@
 //!
 //! File-isolation coverage for the `ah agent sandbox` CLI lives in:
 //!
-//!   * `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs`
+//!   * `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`
 //!     (Windows-gated, asserts host workspace stays clean after
-//!     `--fs-snapshots agentfs-interpose` writes a marker)
-//!   * `crates/ah-cli/tests/sandbox_workspace_agentfs_linux.rs`
+//!     `--fs-snapshots agentharborfs-interpose` writes a marker)
+//!   * `crates/ah-cli/tests/sandbox_workspace_agentharborfs_linux.rs`
 //!     (Linux-gated counterpart)
-//!   * `crates/ah-cli/tests/sandbox_workspace_agentfs_macos.rs`
+//!   * `crates/ah-cli/tests/sandbox_workspace_agentharborfs_macos.rs`
 //!     (macOS-gated counterpart)
-//!   * `crates/ah-cli/tests/sandbox_workspace_agentfs.rs`
+//!   * `crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs`
 //!     (Unix-gated, additional macOS coverage)
 
 // Use structured logging
@@ -95,8 +95,8 @@ async fn test_sandbox_integration() {
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
-        agentfs_overlay: None,
-        agentfs_interpose_runtime_dir: None,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
@@ -260,8 +260,8 @@ async fn test_cgroups_integration() {
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
-        agentfs_overlay: None,
-        agentfs_interpose_runtime_dir: None,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
@@ -542,8 +542,8 @@ async fn test_filesystem_isolation_overlay() {
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
-        agentfs_overlay: None,
-        agentfs_interpose_runtime_dir: None,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
@@ -694,8 +694,8 @@ async fn test_filesystem_isolation_readonly_mount() {
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
-        agentfs_overlay: None,
-        agentfs_interpose_runtime_dir: None,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
@@ -871,8 +871,8 @@ async fn test_init_files_visible_in_sandbox() {
         tmpfs_size: None,
         net_isolation: true,
         allow_internet: false,
-        agentfs_overlay: None,
-        agentfs_interpose_runtime_dir: None,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![(context_path.to_string(), context_content.to_string())],
         egress_allowlist_ips: vec![],
@@ -918,7 +918,7 @@ fn test_init_files_not_on_host() {
 /// `/etc/resolv.conf` through `/etc/static/resolv.conf`), so every
 /// sandboxed `git fetch` / `curl` failed with `Could not resolve host`
 /// — the surface symptom observed in `just bench-nim` cells under
-/// `--fs-snapshots agentfs` and `--fs-snapshots agentfs-interpose`.
+/// `--fs-snapshots agentharborfs` and `--fs-snapshots agentharborfs-interpose`.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_init_files_do_not_shadow_host_run() {
@@ -1001,8 +1001,8 @@ async fn test_init_files_do_not_shadow_host_run() {
         // resolv.conf chain is *visible*, not that the slirp4netns
         // pipe is up.
         allow_internet: false,
-        agentfs_overlay: None,
-        agentfs_interpose_runtime_dir: None,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![(context_path.to_string(), context_content.to_string())],
         egress_allowlist_ips: vec![],

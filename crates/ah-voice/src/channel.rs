@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn test_voice_channel_with_corrector() {
-        let corrector = DomainErrorCorrector::new(vec!["AgentFS".to_string()]);
+        let corrector = DomainErrorCorrector::new(vec!["AgentHarborFS".to_string()]);
         let channel = VoiceChannel::with_corrector(corrector);
         assert!(channel.corrector.is_some());
     }

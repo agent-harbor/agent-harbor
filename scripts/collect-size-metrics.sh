@@ -32,7 +32,7 @@ usage() {
 Usage: $0 [--binaries|--packages]
 
 Options:
-  --binaries    Measure release binaries (ah, agentfs-fuse, etc.)
+  --binaries    Measure release binaries (ah, agentharborfs-fuse, etc.)
   --packages    Measure distribution packages (deb, rpm, tarball)
   --help        Show this help message
 
@@ -111,7 +111,7 @@ collect_binaries() {
   # Format: "Display Name (platform)" "binary_name"
   local -a binaries=(
     "ah CLI (x86_64-linux)" "ah"
-    "agentfs-fuse (x86_64-linux)" "agentfs-fuse"
+    "agentharborfs-fuse (x86_64-linux)" "agentharborfs-fuse"
     "ah-fs-snapshots-daemon (x86_64-linux)" "ah-fs-snapshots-daemon"
     "sbx-helper (x86_64-linux)" "sbx-helper"
   )

@@ -1,0 +1,53 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentharborfs-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "AgentHarborFS FUSE filesystem host binary for mounting agent workspaces"
+
+# This is a binary-only crate that provides the agentharborfs-fuse command.
+# The actual FUSE implementation lives in agentharborfs-fuse-host.
+
+[features]
+default = []
+# Enable FUSE support on macOS (requires macFUSE).  On Linux this is a no-op
+# because the Linux target dep always enables agentharborfs-fuse-host/fuse.
+fuse = ["agentharborfs-fuse-host/fuse"]
+
+[[bin]]
+name = "agentharborfs-fuse"
+path = "src/main.rs"
+
+[dependencies]
+agentharborfs-core = { workspace = true }
+# The actual FUSE implementation lives in agentharborfs-fuse-host behind its "fuse"
+# feature gate.  On Linux the feature is always enabled (libfuse is expected).
+# On macOS it is opt-in because macFUSE may not be installed — the Justfile
+# already excludes this package from macOS workspace builds.
+agentharborfs-fuse-host = { workspace = true }
+
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+# --- Platform-specific dependencies -----------------------------------------
+# On Linux: always enable the FUSE adapter (libfuse is required).
+[target.'cfg(target_os = "linux")'.dependencies]
+agentharborfs-fuse-host = { workspace = true, features = ["fuse"] }
+fuser = { workspace = true, features = ["abi-7-40"] }
+
+# On macOS: FUSE is optional (requires macFUSE).  The "fuse" feature is NOT
+# enabled here — pass `--features agentharborfs-fuse-host/fuse` when macFUSE is
+# available.  The Justfile excludes this package from macOS builds entirely.
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { workspace = true, features = ["libfuse"] }

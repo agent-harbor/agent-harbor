@@ -889,7 +889,7 @@ def main():
     )
     parser.add_argument(
         "--fs-snapshots",
-        choices=["auto", "zfs", "btrfs", "agentfs", "git", "disable"],
+        choices=["auto", "zfs", "btrfs", "agentharborfs", "git", "disable"],
         default="auto",
         help="Filesystem snapshot provider (default: auto)",
     )

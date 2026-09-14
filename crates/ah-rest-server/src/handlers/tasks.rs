@@ -24,7 +24,7 @@ use crate::executor_routing::{ExecutorRoute, ExecutorSessionRouter};
 use crate::fleet_assignment::{
     AvailableHost, FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet,
 };
-use crate::handlers::agentfs::require_agentfs_branch_access;
+use crate::handlers::agentharborfs::require_agentharborfs_branch_access;
 use crate::handlers::sessions::{
     legacy_session_material_exists, load_session_events, load_session_events_batch,
     public_session_event_json, require_tenant_session,
@@ -43,7 +43,7 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{
     AgentChoice, CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
-    CreateTaskResponse, FilterQuery, FleetAssignment, ListAgentFsBranchesQuery, LlmApiStyle,
+    CreateTaskResponse, FilterQuery, FleetAssignment, ListAgentHarborFsBranchesQuery, LlmApiStyle,
     LlmProviderConfig, LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest,
     ResumeTaskRequest, Session, SessionEvent, SessionLinks, SessionLogLevel, SessionStatus,
     SnapshotDiffFileStat, TaskControlAffectedSession, TaskControlFailedSession,
@@ -178,7 +178,7 @@ async fn create_hosted_byo_session(
             parent_session_ids: request.parent_session_id.iter().cloned().collect(),
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,
@@ -528,7 +528,7 @@ async fn create_executor_startup_anchor_session(
             parent_session_ids: vec![],
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,
@@ -1823,7 +1823,7 @@ pub async fn create_task(
             forked_from_session_id: None,
             forked_from_moment_id: None,
             forked_from_snapshot_id: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
             starting_point_selection_kind: None,
@@ -3832,7 +3832,7 @@ pub async fn get_task_sessions(
                 parent_session_ids: s.parent_session_ids,
                 continues_from: s.continues_from,
                 forked_from: s.forked_from,
-                agentfs_branch_id: s.agentfs_branch_id,
+                agentharborfs_branch_id: s.agentharborfs_branch_id,
                 base_snapshot: s.base_snapshot,
                 starting_point_selection: s.starting_point_selection,
                 starting_point_fallback_reason: s.starting_point_fallback_reason,
@@ -4050,9 +4050,9 @@ fn read_loop_state_parent_session_id(
 ///
 /// `GET /api/v1/tasks/{id}/diff`
 ///
-/// For AgentFS-backed tasks, this aggregates the snapshot-backed branch diffs
+/// For AgentHarborFS-backed tasks, this aggregates the snapshot-backed branch diffs
 /// from every task session so multi-session tasks surface files across branches.
-/// Tasks without AgentFS branches fall back to the legacy live-workspace git diff.
+/// Tasks without AgentHarborFS branches fall back to the legacy live-workspace git diff.
 pub async fn get_task_diff(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -4082,7 +4082,7 @@ pub async fn get_task_diff(
     }
 
     let diff = if let Some(diff) =
-        agentfs_task_branch_diff(&state, &tenant_ctx, &task_id, &workspace_path).await?
+        agentharborfs_task_branch_diff(&state, &tenant_ctx, &task_id, &workspace_path).await?
     {
         diff
     } else {
@@ -4215,7 +4215,7 @@ async fn legacy_workspace_task_diff(
     })
 }
 
-async fn agentfs_task_branch_diff(
+async fn agentharborfs_task_branch_diff(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -4238,12 +4238,12 @@ async fn agentfs_task_branch_diff(
 
     let mut branch_ids: BTreeSet<String> = sessions
         .iter()
-        .filter_map(|session| session.agentfs_branch_id.clone())
+        .filter_map(|session| session.agentharborfs_branch_id.clone())
         .collect();
 
     for session in &sessions {
-        let branches = state.agentfs_snapshots.list_branches_for_tenant(
-            &ListAgentFsBranchesQuery {
+        let branches = state.agentharborfs_snapshots.list_branches_for_tenant(
+            &ListAgentHarborFsBranchesQuery {
                 workspace_path: None,
                 session_id: Some(session.id.clone()),
             },
@@ -4262,16 +4262,16 @@ async fn agentfs_task_branch_diff(
     let mut files_by_path: BTreeMap<String, SnapshotDiffFileStat> = BTreeMap::new();
 
     for branch_id in branch_ids {
-        if let Err(err) = require_agentfs_branch_access(state, tenant_ctx, &branch_id) {
+        if let Err(err) = require_agentharborfs_branch_access(state, tenant_ctx, &branch_id) {
             tracing::debug!(
                 task_id = %task_id,
                 branch_id = %branch_id,
                 error = %err,
-                "Skipping unauthorized AgentFS branch while aggregating task diff"
+                "Skipping unauthorized AgentHarborFS branch while aggregating task diff"
             );
             continue;
         }
-        match state.agentfs_snapshots.diff_branch(&branch_id) {
+        match state.agentharborfs_snapshots.diff_branch(&branch_id) {
             Ok(branch_diff) => {
                 if !branch_diff.diff.trim().is_empty() {
                     diff_chunks.push(branch_diff.diff);
@@ -4295,7 +4295,7 @@ async fn agentfs_task_branch_diff(
                     task_id = %task_id,
                     branch_id = %branch_id,
                     error = %err,
-                    "Skipping unavailable AgentFS branch while aggregating task diff"
+                    "Skipping unavailable AgentHarborFS branch while aggregating task diff"
                 );
             }
         }
@@ -4314,7 +4314,7 @@ async fn agentfs_task_branch_diff(
         files_changed,
         lines_added,
         lines_removed,
-        "Task diff computed from AgentFS branch snapshots"
+        "Task diff computed from AgentHarborFS branch snapshots"
     );
 
     Ok(Some(TaskDiffResponse {

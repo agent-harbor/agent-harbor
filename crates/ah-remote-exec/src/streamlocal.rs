@@ -8,7 +8,7 @@
 //! connection. It is the transport primitive behind SSH remote sessions
 //! (`specs/Public/SSH-Remote-Sessions.md`, §4.3): a daemon listens on a
 //! *remote* Unix socket, and we forward it to a *local* Unix socket so a local
-//! client (the interpose shim, an `agentfs-client`, …) connects to the local
+//! client (the interpose shim, an `agentharborfs-client`, …) connects to the local
 //! socket exactly as it would to a local daemon.
 //!
 //! # Why a separate `ssh -L` process

@@ -120,7 +120,7 @@ local function session_id(session)
 end
 
 local function session_branch_id(session)
-  return get(session, "agentfsBranchId") or get(session, "agentfs_branch_id")
+  return get(session, "agentharborfsBranchId") or get(session, "agentharborfs_branch_id")
 end
 
 local function branch_id(branch)
@@ -232,7 +232,7 @@ local function import_fs_route(route)
     label = "Fetching " .. (route.kind == "fs-branch" and "branch" or "snapshot") .. "...",
     sourceUrl = source_url,
   }
-  local imported = rest.create_agentfs_import(daemon.endpoint, source_url, route.token, {
+  local imported = rest.create_agentharborfs_import(daemon.endpoint, source_url, route.token, {
     timeout_ms = 50000,
     materialization_mode = "full-ahr",
   })
@@ -240,7 +240,7 @@ local function import_fs_route(route)
   local import_id = get(imported, "importId") or get(imported, "import_id")
   local branch_id_value = get(imported, "branchId") or get(imported, "branch_id")
   if type(mount_path) ~= "string" or mount_path == "" then
-    error("AgentFS import " .. tostring(import_id) .. " did not return a mount path")
+    error("AgentHarborFS import " .. tostring(import_id) .. " did not return a mount path")
   end
   open_root(mount_path)
   local result = {
@@ -270,7 +270,7 @@ local function open_route(route)
     local root = branch and branch_root(branch) or nil
     local selected_branch_id = branch and branch_id(branch) or nil
     if not selected_branch_id or not root then
-      error("task " .. route.taskId .. " does not have a local AgentFS branch path")
+      error("task " .. route.taskId .. " does not have a local AgentHarborFS branch path")
     end
     vim.cmd("AgentHarbor")
     require("agent-harbor.panel").focus_task_session(route.taskId, selected_session_id, sessions)

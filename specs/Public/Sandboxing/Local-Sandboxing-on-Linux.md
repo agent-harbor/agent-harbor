@@ -73,7 +73,7 @@
 
   - Additional team/project‑specific paths as required.
 
-- **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience.
+- **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentHarborFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience.
 
 - **Smart tmpfs mounting**: Conditional tmpfs mounting on `/tmp` to prevent shadowing of snapshot provider mounts that may exist under `/tmp` (e.g., `/tmp/ah_zfs_mount_*`).
 

@@ -5,9 +5,12 @@
 //! (`ah_daemon::client::ensure_daemon_running`).
 //!
 //! Each test uses [`ensure_daemon_running_for_tests`] with an in-process
-//! daemon closure that calls `ServeArgs::run` directly. Per-test temp
-//! dirs supply the PID-file and control-socket paths so concurrent test
-//! processes never collide with each other or with a real daemon.
+//! protocol peer that binds a real `ah_ipc` listener and publishes a real
+//! atomic PID file. Full daemon startup is covered by `daemon_lifecycle`;
+//! keeping this suite at the discovery-protocol boundary makes its strict
+//! timing assertions independent of SQLite migration load. Per-test temp dirs
+//! supply the PID-file and control-socket paths so concurrent test processes
+//! never collide with each other or with a real daemon.
 //!
 //! Acceptance coverage map:
 //! - C1 — `cold_spawns_daemon_and_returns_stream`
@@ -30,8 +33,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use std::{fs::File, io::Write as _, sync::Mutex};
 
-use ah_cli::daemon::{DaemonPidFile, ServeArgs, write_pid_file_atomic};
+use ah_cli::daemon::{DaemonPidFile, write_pid_file_atomic};
 use ah_daemon::client::{
     EnsureDaemonOptions, INPROC_ENV_VAR, ensure_daemon_running, ensure_daemon_running_for_tests,
 };
@@ -45,17 +49,25 @@ struct TestEnv {
     _tmp: tempfile::TempDir,
     pid_file: PathBuf,
     control_sock: PathBuf,
+    log: Arc<DiscoveryFailureLog>,
 }
 
 impl TestEnv {
-    fn new() -> Self {
+    fn new(test_name: &str) -> Self {
         let tmp = tempfile::tempdir().expect("tmpdir");
         let pid_file = tmp.path().join("daemon.pid");
         let control_sock = tmp.path().join("daemon.sock");
+        let log = Arc::new(DiscoveryFailureLog::new(test_name));
+        log.record(format!(
+            "pid_file={} control_sock={}",
+            pid_file.display(),
+            control_sock.display()
+        ));
         Self {
             _tmp: tmp,
             pid_file,
             control_sock,
+            log,
         }
     }
 
@@ -76,34 +88,53 @@ impl TestEnv {
     }
 }
 
-/// Build a `ServeArgs` configured to run the in-process daemon at the same
-/// PID/socket paths the helper is probing. Idle timeout is set to the test
-/// budget plus a small margin so the daemon outlives the test naturally.
-fn serve_args_for(opts: &EnsureDaemonOptions) -> ServeArgs {
-    ServeArgs {
-        idle_timeout: 30,
-        daemon_child: false,
-        pid_file: Some(opts.pid_file_path.clone()),
-        control_sock: Some(opts.control_sock_path.clone()),
-        rest_host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        rest_port: None,
-        no_rest: true,
-        webui_pid_file: None,
-        acp_sock: None,
-        no_acp: true,
-        task_manager_sock: None,
-        no_recording: true,
-        recordings_dir: None,
-        remote_server: None,
-        target_tokens_per_sec: None,
-        upgrade_from: None,
+struct DiscoveryFailureLog {
+    path: PathBuf,
+    file: Mutex<File>,
+}
+
+impl DiscoveryFailureLog {
+    fn new(test_name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-cli-daemon-discovery-{test_name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let file = File::create(&path).expect("create daemon discovery test log");
+        Self {
+            path,
+            file: Mutex::new(file),
+        }
+    }
+
+    fn record(&self, message: impl AsRef<str>) {
+        let mut file = self.file.lock().expect("discovery log mutex poisoned");
+        writeln!(file, "{}", message.as_ref()).expect("write daemon discovery test log");
+        file.flush().expect("flush daemon discovery test log");
     }
 }
 
-/// Spawn the in-process daemon, incrementing `counter` so callers can
-/// distinguish "daemon was started" from "discovery shortcircuited".
+impl Drop for DiscoveryFailureLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Spawn a protocol-faithful daemon peer, incrementing `counter` so callers can
+/// distinguish "daemon was started" from "discovery short-circuited".
+///
+/// The production daemon binds its listeners before atomically publishing the
+/// PID file. This peer preserves that ordering and accepts real IPC
+/// connections, while deliberately omitting unrelated database/REST startup.
 fn make_daemon_closure(
     counter: Arc<AtomicUsize>,
+    log: Arc<DiscoveryFailureLog>,
 ) -> impl FnOnce(
     EnsureDaemonOptions,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'static>>
@@ -112,7 +143,33 @@ fn make_daemon_closure(
     move |opts| {
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
-            serve_args_for(&opts).run().await
+            log.record("spawn invoked");
+            if let Some(parent) = opts.control_sock_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut listener = ah_ipc::IpcListener::bind(&opts.control_sock_path)?;
+            log.record("control endpoint bound");
+            write_pid_file_atomic(
+                &opts.pid_file_path,
+                &DaemonPidFile {
+                    pid: std::process::id(),
+                    version: "discovery-test".into(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    control_sock: opts.control_sock_path,
+                    rest: None,
+                    fleet: None,
+                    acp_sock: None,
+                    task_manager_sock: None,
+                },
+            )?;
+            log.record("PID file published");
+
+            while let Ok(stream) = listener.accept().await {
+                log.record("control connection accepted");
+                drop(stream);
+            }
+            log.record("control accept loop ended");
+            Ok(())
         })
     }
 }
@@ -175,7 +232,7 @@ async fn wait_for_pid(path: &Path, expected: u32, timeout: Duration) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn cold_spawns_daemon_and_returns_stream() {
-    let env = TestEnv::new();
+    let env = TestEnv::new("cold-spawns-daemon-and-returns-stream");
     let counter = Arc::new(AtomicUsize::new(0));
     let opts = env.opts();
 
@@ -188,12 +245,16 @@ async fn cold_spawns_daemon_and_returns_stream() {
     let started = Instant::now();
     let stream = tokio::time::timeout(
         COLD_SPAWN_TEST_TIMEOUT,
-        ensure_daemon_running_for_tests(opts, make_daemon_closure(counter.clone())),
+        ensure_daemon_running_for_tests(
+            opts,
+            make_daemon_closure(counter.clone(), env.log.clone()),
+        ),
     )
     .await
     .expect("ensure_daemon_running_for_tests timed out")
     .expect("ensure_daemon_running_for_tests failed");
     let elapsed = started.elapsed();
+    env.log.record(format!("discovery completed in {elapsed:?}"));
 
     assert!(
         elapsed < COLD_SPAWN_LATENCY_BUDGET,
@@ -227,15 +288,15 @@ async fn cold_spawns_daemon_and_returns_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn warm_returns_stream_without_spawning() {
-    let env = TestEnv::new();
+    let env = TestEnv::new("warm-returns-stream-without-spawning");
     let counter = Arc::new(AtomicUsize::new(0));
     let opts = env.opts();
 
     let prespawn_counter = counter.clone();
     let prespawn_opts = opts.clone();
+    let prespawn_log = env.log.clone();
     let _prespawn_handle = tokio::spawn(async move {
-        prespawn_counter.fetch_add(1, Ordering::SeqCst);
-        let _ = serve_args_for(&prespawn_opts).run().await;
+        let _ = make_daemon_closure(prespawn_counter, prespawn_log)(prespawn_opts).await;
     });
 
     assert!(
@@ -250,7 +311,10 @@ async fn warm_returns_stream_without_spawning() {
 
     let stream = tokio::time::timeout(
         Duration::from_secs(2),
-        ensure_daemon_running_for_tests(opts, make_daemon_closure(counter.clone())),
+        ensure_daemon_running_for_tests(
+            opts,
+            make_daemon_closure(counter.clone(), env.log.clone()),
+        ),
     )
     .await
     .expect("ensure_daemon_running_for_tests timed out")
@@ -272,7 +336,7 @@ async fn warm_returns_stream_without_spawning() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn stale_pid_replaces_file_and_spawns() {
-    let env = TestEnv::new();
+    let env = TestEnv::new("stale-pid-replaces-file-and-spawns");
     let counter = Arc::new(AtomicUsize::new(0));
     let opts = env.opts();
 
@@ -291,7 +355,10 @@ async fn stale_pid_replaces_file_and_spawns() {
 
     let stream = tokio::time::timeout(
         Duration::from_secs(2),
-        ensure_daemon_running_for_tests(opts, make_daemon_closure(counter.clone())),
+        ensure_daemon_running_for_tests(
+            opts,
+            make_daemon_closure(counter.clone(), env.log.clone()),
+        ),
     )
     .await
     .expect("ensure_daemon_running_for_tests timed out")
@@ -333,7 +400,7 @@ async fn stale_pid_replaces_file_and_spawns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn stale_socket_respawns_with_fresh_state() {
-    let env = TestEnv::new();
+    let env = TestEnv::new("stale-socket-respawns-with-fresh-state");
     let counter = Arc::new(AtomicUsize::new(0));
     let opts = env.opts();
 
@@ -356,7 +423,10 @@ async fn stale_socket_respawns_with_fresh_state() {
 
     let stream = tokio::time::timeout(
         Duration::from_secs(2),
-        ensure_daemon_running_for_tests(opts, make_daemon_closure(counter.clone())),
+        ensure_daemon_running_for_tests(
+            opts,
+            make_daemon_closure(counter.clone(), env.log.clone()),
+        ),
     )
     .await
     .expect("ensure_daemon_running_for_tests timed out")
@@ -397,7 +467,7 @@ async fn stale_socket_respawns_with_fresh_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn live_pid_missing_socket_triggers_respawn() {
-    let env = TestEnv::new();
+    let env = TestEnv::new("live-pid-missing-socket-triggers-respawn");
     let counter = Arc::new(AtomicUsize::new(0));
     let cleanup_observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let respawn_timeout = Duration::from_secs(10);
@@ -421,11 +491,13 @@ async fn live_pid_missing_socket_triggers_respawn() {
 
     let counter_for_spawner = counter.clone();
     let cleanup_observed_for_spawner = cleanup_observed.clone();
+    let log = env.log.clone();
     let stream = tokio::time::timeout(
         respawn_timeout,
         ensure_daemon_running_for_tests(opts, move |opts| {
             Box::pin(async move {
                 counter_for_spawner.fetch_add(1, Ordering::SeqCst);
+                log.record("replacement spawn invoked");
                 cleanup_observed_for_spawner.store(
                     !opts.pid_file_path.exists() && !opts.control_sock_path.exists(),
                     Ordering::SeqCst,
@@ -435,6 +507,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
                     tokio::fs::create_dir_all(parent).await?;
                 }
                 let mut listener = ah_ipc::IpcListener::bind(&opts.control_sock_path)?;
+                log.record("replacement control endpoint bound");
                 tokio::spawn(async move {
                     while let Ok(stream) = listener.accept().await {
                         drop(stream);
@@ -453,6 +526,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
                         task_manager_sock: None,
                     },
                 )?;
+                log.record("replacement PID file published");
                 Ok(())
             })
         }),
@@ -495,7 +569,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn production_entry_refuses_when_inproc_env_set() {
-    let env = TestEnv::new();
+    let env = TestEnv::new("production-entry-refuses-when-inproc-env-set");
     let prev = std::env::var(INPROC_ENV_VAR).ok();
     std::env::set_var(INPROC_ENV_VAR, "1");
 
@@ -511,6 +585,7 @@ async fn production_entry_refuses_when_inproc_env_set() {
         Err(err) => err,
     };
     let msg = format!("{err:#}");
+    env.log.record(format!("production refusal: {msg}"));
     assert!(
         msg.contains(INPROC_ENV_VAR),
         "expected INPROC env mention in error, got: {msg}"

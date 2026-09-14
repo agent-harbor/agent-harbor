@@ -367,12 +367,12 @@ Legend:
   Test: `in_place_launch_uses_selected_draft_branch_as_starting_point` (`crates/ah-tui/tests/task_launch_defaults_tests.rs`)
   Live QA: All tasks launched with "main" branch — agents operated on correct repo state.
 
-## J) Branch History Regression Scenarios (AgentFS Blocker Workstream)
+## J) Branch History Regression Scenarios (AgentHarborFS Blocker Workstream)
 
-- `DS-078` AgentFS orphan cleanup on restart mount readiness. `AUTO-PASS`
-  Test: `agentfs_orphan_cleanup_on_restart`
+- `DS-078` AgentHarborFS orphan cleanup on restart mount readiness. `AUTO-PASS`
+  Test: `agentharborfs_orphan_cleanup_on_restart`
   Note: Requires FUSE kernel support. Automated test only (pre-existing FUSE failures in CI).
-- `DS-079` AgentFS mount/unmount stub host restart path. `AUTO-PASS`
+- `DS-079` AgentHarborFS mount/unmount stub host restart path. `AUTO-PASS`
   Test: `mount_and_unmount_stub_host`
   Note: Requires FUSE kernel support. Automated test only (pre-existing FUSE failures in CI).
 

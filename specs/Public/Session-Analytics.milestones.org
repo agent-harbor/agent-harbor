@@ -131,15 +131,15 @@
    :END:
 
 *** Deliverables
-    - [X] Thread the existing =SnapshotUsage{used_bytes,referenced_bytes}= (reclaimable vs nominal) through REST — =GET /api/v1/sessions/:id/fs-snapshots= now reports each snapshot's real provider plus =nominalBytes=, =reclaimableBytes=, and a =reportability= label instead of a hardcoded =provider:"agentfs"= + nominal-only shape
-    - [X] Report reclaimable bytes only where the provider supports it (ZFS, btrfs-with-quotas); git and AgentFS-interpose are labeled nominal-only / not-reportable via =SnapshotUsage::reportability= rather than showing a wrong figure
-    - [X] Generalize reclaim beyond AgentFS: added a trait-level =FsSnapshotProvider::delete_snapshot= verb routing ZFS through =delete_zfs= and btrfs through =delete_btrfs= (git rejects; AgentFS session snapshots reclaim through the snapshot service)
+    - [X] Thread the existing =SnapshotUsage{used_bytes,referenced_bytes}= (reclaimable vs nominal) through REST — =GET /api/v1/sessions/:id/fs-snapshots= now reports each snapshot's real provider plus =nominalBytes=, =reclaimableBytes=, and a =reportability= label instead of a hardcoded =provider:"agentharborfs"= + nominal-only shape
+    - [X] Report reclaimable bytes only where the provider supports it (ZFS, btrfs-with-quotas); git and AgentHarborFS-interpose are labeled nominal-only / not-reportable via =SnapshotUsage::reportability= rather than showing a wrong figure
+    - [X] Generalize reclaim beyond AgentHarborFS: added a trait-level =FsSnapshotProvider::delete_snapshot= verb routing ZFS through =delete_zfs= and btrfs through =delete_btrfs= (git rejects; AgentHarborFS session snapshots reclaim through the snapshot service)
     - [X] Enforce pinning of the active snapshot and branch points with live descendants (=snapshot_pin_reason= over =used_in_branches=); the reclaim endpoint rejects pinned snapshots
     - [X] Reclaim operation recomputes the footprint (=SessionSnapshotFootprint=) and returns it live from =POST /api/v1/sessions/:id/fs-snapshots/reclaim=
 
 *** Verification
     - test_name: test_snapshot_reclaimable_bytes_per_provider
-      description: Reclaimable bytes reflect CoW sharing and are <= nominal on ZFS/btrfs; git and AgentFS-interpose are reported nominal-only / not-reportable
+      description: Reclaimable bytes reflect CoW sharing and are <= nominal on ZFS/btrfs; git and AgentHarborFS-interpose are reported nominal-only / not-reportable
       status: passing
       file: crates/ah-fs-snapshots-traits/tests/reclaimable.rs
 
@@ -204,7 +204,7 @@
 
 *** Deliverables
     - [X] Add "N halts prevented" and "N changes recorded · S MB" chips to the Task Details header per [[file:WebUI-PRD.md][WebUI PRD]] — =webui/shared/src/viewmodel/task-health-chips-vm.ts= (=deriveTaskHealthChips=; =countPreventedHaltEvents= mirrors =crates/ah-analytics/src/prevented_halts.rs= dedup over the =session_resumed{deliverer=manager}=/=proxy_*=/=dispatcher_restarted=/=anti_halting_resume_confirmed= source events) rendered by =webui/shared/src/components/task-details/TaskHealthChips.tsx=; wired into =webui/app/src/routes/(app)/tasks/[id].tsx= header (changes count + disk from the =listSessionFsSnapshots= footprint)
-    - [X] Extend the AgentFS Snapshot Browser with multi-select, reclaimable display, pinned rows, and delete/reclaim — =webui/shared/src/viewmodel/snapshot-browser-store.ts= (=SnapshotBrowserStore=: multi-select rejecting pinned rows, bytes-to-free, =reclaimSelected= via =POST /sessions/:id/fs-snapshots/reclaim=, live footprint/storage-bar update) rendered by the extended =webui/shared/src/components/task-details/SnapshotBrowser.tsx= (=snapshot-reclamation= panel); reclaim client method added in =js-libs/rest-client/src/client.ts= (=reclaimSessionFsSnapshots=)
+    - [X] Extend the AgentHarborFS Snapshot Browser with multi-select, reclaimable display, pinned rows, and delete/reclaim — =webui/shared/src/viewmodel/snapshot-browser-store.ts= (=SnapshotBrowserStore=: multi-select rejecting pinned rows, bytes-to-free, =reclaimSelected= via =POST /sessions/:id/fs-snapshots/reclaim=, live footprint/storage-bar update) rendered by the extended =webui/shared/src/components/task-details/SnapshotBrowser.tsx= (=snapshot-reclamation= panel); reclaim client method added in =js-libs/rest-client/src/client.ts= (=reclaimSessionFsSnapshots=)
     - [X] Chips deep-link: halts-prevented to the Analytics session view, changes-recorded to the Snapshot Browser — =task-health-chips-vm.ts= (=haltsPreventedNavIntent= → =/analytics/sessions/:id=, the SA M5 destination seam mirroring the TUI =SessionViewerNavIntent::OpenAnalyticsForSession=; =changesRecordedNavIntent= → Snapshot Browser); the halts route resolves to a documented placeholder view =webui/app/src/routes/(app)/analytics/sessions/[id].tsx= (full Analytics screen lands in SA M5), and the changes chip opens the Snapshot Browser panel in the Task Details route
 
 *** Verification

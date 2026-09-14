@@ -2,7 +2,7 @@
 
 This document tracks the implementation status and plan for Local Sandboxing on macOS and serves as the single source of truth for milestones, automated success criteria, and cross‑team integration points.
 
-Goal: deliver a production‑ready macOS sandbox for agents with an FSKit‑backed AgentFS overlay filesystem, process‑scoped branch binding, chroot+Seatbelt hardening, and Endpoint Security (ES)‑based interactive file/network approvals, surfaced via the AH CLI and supervisor.
+Goal: deliver a production‑ready macOS sandbox for agents with an FSKit‑backed AgentHarborFS overlay filesystem, process‑scoped branch binding, chroot+Seatbelt hardening, and Endpoint Security (ES)‑based interactive file/network approvals, surfaced via the AH CLI and supervisor.
 
 Total estimated timeline: 6–8 months (phased with parallel tracks)
 
@@ -23,7 +23,7 @@ Total estimated timeline: 6–8 months (phased with parallel tracks)
 
 **In Progress / Partially Complete**:
 
-- ⚠️ AgentFS FSKit integration: Standalone FSKit works; daemon integration pending (M2)
+- ⚠️ AgentHarborFS FSKit integration: Standalone FSKit works; daemon integration pending (M2)
 
 **Not Started (Future Milestones)**:
 
@@ -53,22 +53,22 @@ Total estimated timeline: 6–8 months (phased with parallel tracks)
 
 ### Components
 
-- FSKit adapter and XPC control service: `adapters/macos/xcode/AgentFSKitExtension/` (filesystem and control plane)
+- FSKit adapter and XPC control service: `adapters/macos/xcode/AgentHarborFSKitExtension/` (filesystem and control plane)
 - Host app for extension registration: `apps/macos/AgentHarbor/`
-- AgentFS Rust core and FFI: `crates/agentfs-core/`, `crates/agentfs-ffi/`, `crates/agentfs-proto/`
+- AgentHarborFS Rust core and FFI: `crates/agentharborfs-core/`, `crates/agentharborfs-ffi/`, `crates/agentharborfs-proto/`
 - Sandbox launcher (macOS): new target to orchestrate FSKit mount → chroot → Seatbelt → `exec(2)`
 - Endpoint Security system extension: new target providing file/process/network authorization
 - Supervisor UI/daemon: prompts, policy store, and audit, integrated with AH CLI
 
 ### Key design clarifications (macOS)
 
-- FSKit‑based AgentFS provides a per‑process mount overlay covering the entire system view. AgentFS enforces read/write policy and branch isolation. ES is used to block the agent thread while awaiting user approval for out‑of‑policy file accesses (dynamic allow‑list).
-- Entry into AgentFS is performed via a chroot. Seatbelt (custom SBPL profile) is applied to ensure the launched process cannot touch anything outside the AgentFS view. Seatbelt rules remain in effect inside the AgentFS mount namespace.
+- FSKit‑based AgentHarborFS provides a per‑process mount overlay covering the entire system view. AgentHarborFS enforces read/write policy and branch isolation. ES is used to block the agent thread while awaiting user approval for out‑of‑policy file accesses (dynamic allow‑list).
+- Entry into AgentHarborFS is performed via a chroot. Seatbelt (custom SBPL profile) is applied to ensure the launched process cannot touch anything outside the AgentHarborFS view. Seatbelt rules remain in effect inside the AgentHarborFS mount namespace.
 - Endpoint Security is the primary enforcement hook for dynamic approvals (filesystem reads/exec, signals, network connects), auditing, and defense‑in‑depth where it helps.
 
 ### Parallel development tracks
 
-- AgentFS/FSKit track: FSKit adapter, XPC control, per‑process binding; chroot handoff flows.
+- AgentHarborFS/FSKit track: FSKit adapter, XPC control, per‑process binding; chroot handoff flows.
 - Endpoint Security track: authorization clients for file open/exec, signal, and connect; supervisor prompt; policy cache.
 - Seatbelt/profile track: SBPL authoring, launcher integration, and code signing.
 - Supervisor/UX track: prompts, policy persistence, audit, AH CLI.
@@ -139,12 +139,12 @@ M0.4 Chroot environment preparation and mirroring ✅ COMPLETED
 
 - Deliverables:
   - Chroot environment with sandbox-tools binaries at `/bin` and `/usr/bin`.
-  - Runtime mirroring of workspace paths and AgentFS interpose socket into chroot.
+  - Runtime mirroring of workspace paths and AgentHarborFS interpose socket into chroot.
   - macOS compatibility: `/var` → `private/var` symlink for macOS path conventions.
 - Verification:
   - [x] Sandbox-tools binaries accessible at standard paths within chroot.
   - [x] Workspace paths mirrored correctly (bind mounts or copies).
-  - [x] AgentFS interpose socket accessible within chroot.
+  - [x] AgentHarborFS interpose socket accessible within chroot.
   - [x] macOS symlink compatibility verified.
 - Implementation details:
   - `crates/ah-cli/src/sandbox.rs`: Chroot environment preparation, workspace mirroring, socket mirroring, macOS symlink creation.
@@ -173,20 +173,20 @@ M1. Project bootstrap (macOS sandbox) ✅ COMPLETED (1–2d)
   - CI lanes for macOS build/lints; lint‑specs for documentation.
 - Verification:
   - `xcodebuild` builds ES extension, FSKit extension, and host app (without signing) on CI.
-  - `cargo check --workspace` succeeds for AgentFS crates.
+  - `cargo check --workspace` succeeds for AgentHarborFS crates.
 - Implementation details:
-  - Established Xcode targets and Rust build glue per [AgentFS status](AgentFS/AgentFS.status.md).
+  - Established Xcode targets and Rust build glue per [AgentHarborFS status](AgentHarborFS/AgentHarborFS.status.md).
   - Added initial SBPL profile template and launcher stub.
 
-M2. AgentFS mount + chroot handoff (FSKit) ⚠️ PARTIALLY COMPLETED (see [AgentFS status](AgentFS/AgentFS.status.md))
+M2. AgentHarborFS mount + chroot handoff (FSKit) ⚠️ PARTIALLY COMPLETED (see [AgentHarborFS status](AgentHarborFS/AgentHarborFS.status.md))
 
 - Deliverables:
-  - FSKit volume mounts AgentFS; process‑scoped branch binding; XPC control plane. ✅ COMPLETED (standalone)
+  - FSKit volume mounts AgentHarborFS; process‑scoped branch binding; XPC control plane. ✅ COMPLETED (standalone)
   - Daemon integration: daemon mounts FSKit volume, chroots to mount point, ensures correct file ownership after privilege drop. ❌ NOT STARTED
-  - Launcher: spawn workload in AgentFS branch, enter chroot to AgentFS root, pass environment and cwd. ✅ COMPLETED (with AgentFS interpose via chroot)
+  - Launcher: spawn workload in AgentHarborFS branch, enter chroot to AgentHarborFS root, pass environment and cwd. ✅ COMPLETED (with AgentHarborFS interpose via chroot)
 - Verification:
-  - [x] Smoke: create/open/read/write/unlink under AgentFS succeeds; host paths outside AgentFS not visible after chroot. (AgentFS interpose)
-  - [x] Branch binding shows divergent views for two processes. (AgentFS interpose)
+  - [x] Smoke: create/open/read/write/unlink under AgentHarborFS succeeds; host paths outside AgentHarborFS not visible after chroot. (AgentHarborFS interpose)
+  - [x] Branch binding shows divergent views for two processes. (AgentHarborFS interpose)
   - [ ] FSKit mount created by daemon with correct user ownership of files.
   - [ ] Daemon chroots to FSKit mount point and execs workload.
   - [ ] Files created in FSKit overlay owned by user, not root.
@@ -206,10 +206,10 @@ Phase 2: macOS sandbox policy (3–4 weeks)
 M3. Seatbelt profile hardening (SBPL) ✅ COMPLETED (3–5d)
 
 - Deliverables:
-  - Custom SBPL profile enforcing: deny default; allow file‑read/write only within AgentFS mounts; deny Apple Events, debug/inspection of outside processes, and sensitive services; allow needed system calls for normal dev tools inside AgentFS.
+  - Custom SBPL profile enforcing: deny default; allow file‑read/write only within AgentHarborFS mounts; deny Apple Events, debug/inspection of outside processes, and sensitive services; allow needed system calls for normal dev tools inside AgentHarborFS.
   - Launcher applies Seatbelt to target after chroot, before `exec(2)`.
 - Verification:
-  - E2E: writes outside AgentFS return EPERM/EACCESS under `sandbox-exec`/libsandbox.
+  - E2E: writes outside AgentHarborFS return EPERM/EACCESS under `sandbox-exec`/libsandbox.
   - E2E: process‑info to others denied; Apple Events/XPC to unknown services denied.
   - Static analyzer check for profile syntax; golden snapshot of SBPL shipped.
 
@@ -242,11 +242,11 @@ M4. Endpoint Security: filesystem gating (AUTH_OPEN/EXEC) ❌ NOT STARTED (estim
 - Status: Future work. Current implementation uses Seatbelt for filesystem restrictions; ES will add dynamic approval flow.
 - Deliverables:
   - ES system extension subscribes to AUTH_OPEN, AUTH_EXEC, NOTIFY_CLOSE, NOTIFY_RENAME.
-  - Authorization flow: block thread, canonicalize path within AgentFS root, consult policy cache, prompt via supervisor, return allow/deny; audit log.
+  - Authorization flow: block thread, canonicalize path within AgentHarborFS root, consult policy cache, prompt via supervisor, return allow/deny; audit log.
   - Policy cache with TTL and scope (session/user/project/org).
 - Verification:
   - E2E: first read of a non‑allowed path blocks until approval; approve unblocks without relaunch; deny returns EACCES.
-  - Unit: correct path resolution across symlinks relative to AgentFS root.
+  - Unit: correct path resolution across symlinks relative to AgentHarborFS root.
   - Load/perf: prompt coalescing works for directory scopes; LRU cache hit rate measured.
 - Dependencies:
   - Requires ES system extension scaffolding (M1 has initial template).
@@ -297,7 +297,7 @@ M8. AH CLI integration & acceptance suite ⚠️ PARTIALLY COMPLETED (3–5d)
 
 - Deliverables:
   - `ah sandbox` orchestration with daemon: CLI → daemon → chroot → Seatbelt → exec workload. ✅ COMPLETED
-  - `ah sandbox` orchestration with FSKit: create AgentFS branch → mount FSKit → chroot → apply Seatbelt → exec workload. ❌ NOT STARTED (pending M2 outstanding work)
+  - `ah sandbox` orchestration with FSKit: create AgentHarborFS branch → mount FSKit → chroot → apply Seatbelt → exec workload. ❌ NOT STARTED (pending M2 outstanding work)
   - ES integration: dynamic approval flow active during sandbox execution. ❌ NOT STARTED (pending M4-M7)
   - `ah session audit` shows ES/FS decisions; config keys wired. ❌ NOT STARTED (pending M4-M7)
 - Verification (current daemon-based implementation):
@@ -395,14 +395,14 @@ M11. Code signing and entitlements ❌ NOT STARTED (estimated 3–5d)
 
 ### Test strategy & tooling
 
-- Unit: ES client authorization handlers, path canonicalization (relative to AgentFS root), policy cache.
+- Unit: ES client authorization handlers, path canonicalization (relative to AgentHarborFS root), policy cache.
 - Integration: FSKit mount + chroot + Seatbelt flow; ES gating end‑to‑end prompts; network/signal gating.
 - Acceptance: scripted workflows covering dynamic approvals, static RO policy, debugging constraints, and teardown cleanliness.
 - Performance: prompt coalescing, decision cache hit rates, worst‑case denial latency.
 
 ### Deliverables
 
-- FSKit AgentFS mount flow with chroot handoff and per‑process binding.
+- FSKit AgentHarborFS mount flow with chroot handoff and per‑process binding.
 - ES system extension implementing file/process/network authorization gates with supervisor prompts.
 - Seatbelt SBPL profile and launcher integration.
 - Supervisor app with policy stores and audit.
@@ -413,15 +413,15 @@ M11. Code signing and entitlements ❌ NOT STARTED (estimated 3–5d)
 - ES/NE entitlements and approval flow: plan for developer provisioning profiles; fallback to reduced functionality without signing.
 - Performance of ES gating: use directory‑granularity approvals, pre‑seed standard toolchain paths, and cache decisions with TTL.
 - Seatbelt fragility: keep minimal allow‑list; comprehensive tests; ship diagnostics for profile failures.
-- FSKit maturity: rely on AgentFS per‑process binding and integration milestones; incremental rollout.
+- FSKit maturity: rely on AgentHarborFS per‑process binding and integration milestones; incremental rollout.
 
 ### Parallelization notes
 
-- M3 (Seatbelt), M4/M5/M6 (ES), and M7 (Supervisor) can proceed in parallel once M2 (AgentFS mount+chroot) is stable.
+- M3 (Seatbelt), M4/M5/M6 (ES), and M7 (Supervisor) can proceed in parallel once M2 (AgentHarborFS mount+chroot) is stable.
 - CLI (M8) follows after ES and Supervisor provide stable APIs.
 
 ### References
 
-- [AgentFS status](AgentFS/AgentFS.status.md)
+- [AgentHarborFS status](AgentHarborFS/AgentHarborFS.status.md)
 - [Sandboxing Strategies](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md)
 - [Local Sandboxing on Linux (status)](Sandboxing/Local-Sandboxing-on-Linux.status.md)

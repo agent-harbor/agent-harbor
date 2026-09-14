@@ -9,7 +9,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 # Populates AH_TEST_FUSE_UNAVAILABLE when FUSE can't be used on this host so the
-# FUSE/AgentFS mount section below is skipped instead of building a FUSE host
+# FUSE/AgentHarborFS mount section below is skipped instead of building a FUSE host
 # and failing at mount time (e.g. macOS without macFUSE).
 source "$SCRIPT_DIR/lib/detect-fuse.sh"
 # Defines and enforces the complete delegation required by the ZFS test
@@ -223,19 +223,19 @@ else
   echo "Btrfs not available, skipping Btrfs setup."
 fi
 
-# Set up persistent FUSE/AgentFS mount
-if ah_fuse_skip "FUSE/AgentFS test filesystem setup"; then
+# Set up persistent FUSE/AgentHarborFS mount
+if ah_fuse_skip "FUSE/AgentHarborFS test filesystem setup"; then
   : # FUSE unavailable on this host — skip building the host and mounting.
 else
-  echo "Setting up FUSE/AgentFS test filesystem..."
+  echo "Setting up FUSE/AgentHarborFS test filesystem..."
 
-  # Build agentfs-fuse-host binary (always rebuild to avoid stale binaries)
+  # Build agentharborfs-fuse-host binary (always rebuild to avoid stale binaries)
   WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-  echo "Building agentfs-fuse-host..."
-  cargo build -p agentfs-fuse-host --features fuse --manifest-path "$WORKSPACE_ROOT/Cargo.toml"
+  echo "Building agentharborfs-fuse-host..."
+  cargo build -p agentharborfs-fuse-host --features fuse --manifest-path "$WORKSPACE_ROOT/Cargo.toml"
   FUSE_HOST=""
   for profile in debug release; do
-    candidate="$TARGET_ROOT/$profile/agentfs-fuse-host"
+    candidate="$TARGET_ROOT/$profile/agentharborfs-fuse-host"
     if [ -x "$candidate" ]; then
       FUSE_HOST="$candidate"
       break
@@ -243,10 +243,10 @@ else
   done
 
   if [ -z "$FUSE_HOST" ]; then
-    echo "❌ Failed to build agentfs-fuse-host"
+    echo "❌ Failed to build agentharborfs-fuse-host"
     echo "   Skipping FUSE setup."
   else
-    echo "Found agentfs-fuse-host: $FUSE_HOST"
+    echo "Found agentharborfs-fuse-host: $FUSE_HOST"
 
     # Kill any stale fuse host on this mount point
     if [ -f "$FUSE_PID_FILE" ]; then
@@ -282,8 +282,8 @@ else
 }
 FUSE_EOF
 
-    # Start agentfs-fuse-host as a background process
-    echo "Starting agentfs-fuse-host..."
+    # Start agentharborfs-fuse-host as a background process
+    echo "Starting agentharborfs-fuse-host..."
     "$FUSE_HOST" "$FUSE_MOUNT_POINT" --auto-unmount --config "$FUSE_CONFIG_FILE" &
     FUSE_PID=$!
     echo "$FUSE_PID" >"$FUSE_PID_FILE"
@@ -292,7 +292,7 @@ FUSE_EOF
     # Wait for the mount to become ready (control file appears)
     FUSE_READY=false
     for i in $(seq 1 30); do
-      if [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
+      if [ -f "$FUSE_MOUNT_POINT/.agentharborfs/control" ]; then
         FUSE_READY=true
         break
       fi
@@ -300,7 +300,7 @@ FUSE_EOF
     done
 
     if $FUSE_READY; then
-      echo "✅ FUSE/AgentFS test filesystem mounted at $FUSE_MOUNT_POINT (PID $FUSE_PID)"
+      echo "✅ FUSE/AgentHarborFS test filesystem mounted at $FUSE_MOUNT_POINT (PID $FUSE_PID)"
     else
       echo "❌ Error: FUSE mount did not become ready within 15 seconds"
       kill "$FUSE_PID" 2>/dev/null || true
@@ -348,17 +348,17 @@ else
   echo "APFS setup skipped on $(uname -s) (macOS only)."
 fi
 
-# Set up FSKit/AgentFS test filesystem (macOS only)
+# Set up FSKit/AgentHarborFS test filesystem (macOS only)
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  echo "Setting up FSKit/AgentFS test filesystem..."
+  echo "Setting up FSKit/AgentHarborFS test filesystem..."
 
-  # Check if AgentFS FSKit extension is activated
+  # Check if AgentHarborFS FSKit extension is activated
   if ! pluginkit -m -p com.apple.fskit.fsmodule 2>/dev/null | grep -q "com.agentharbor.AgentHarbor.AgentHarborFS"; then
-    echo "⚠️  Warning: AgentFS FSKit extension is not activated"
+    echo "⚠️  Warning: AgentHarborFS FSKit extension is not activated"
     echo "   Please activate it in System Settings → General → Login Items & Extensions"
     echo "   Skipping FSKit setup."
   else
-    echo "✅ AgentFS FSKit extension is activated"
+    echo "✅ AgentHarborFS FSKit extension is activated"
 
     # The FSKit setup uses the agent-harbor CLI for every operation that
     # production code understands (image creation w/ marker, attach + mount,
@@ -381,14 +381,14 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
       --mount-point "$FSKIT_MOUNT_POINT" \
       --device-file "$FSKIT_DEVICE_FILE"
     write_fskit_mount_pointer "$FSKIT_MOUNT_POINTER" "$FSKIT_MOUNT_POINT"
-    # AgentFS uses synthetic inodes; chown -R confuses it. Set ownership on
+    # AgentHarborFS uses synthetic inodes; chown -R confuses it. Set ownership on
     # the mount point only.
     sudo chown "$USER:$GID" "$FSKIT_MOUNT_POINT" 2>/dev/null || true
     echo "✅ FSKit InMemory test filesystem ready at $FSKIT_MOUNT_POINT"
 
     # --- FSKit BumpAllocator mount (kernel-assisted I/O) ------------------
     echo ""
-    echo "Setting up FSKit/AgentFS BumpAllocator test filesystem..."
+    echo "Setting up FSKit/AgentHarborFS BumpAllocator test filesystem..."
     # Unique per-mount path + pointer, as for the InMemory mount above (M6).
     FSKIT_BUMP_MOUNT_POINT="$(allocate_fskit_mount_point "$FSKIT_BUMP_MOUNT_BASE")"
     mkdir -p "$FSKIT_BUMP_MOUNT_POINT"
@@ -415,7 +415,7 @@ else
   echo "FSKit setup skipped on $(uname -s) (macOS only)."
 fi
 
-# Set up WinFsp/AgentFS test filesystem (Windows/MSYS only)
+# Set up WinFsp/AgentHarborFS test filesystem (Windows/MSYS only)
 #
 # On Windows, the WinFsp host runs as a child of the current shell. When the
 # shell exits the host dies and the drive letter disappears. With one dev shell
@@ -424,7 +424,7 @@ fi
 # The backing store is a directory inside the current git worktree so data
 # persists across test runs but stays isolated per worktree.
 if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
-  echo "Setting up WinFsp/AgentFS test filesystem..."
+  echo "Setting up WinFsp/AgentHarborFS test filesystem..."
 
   # Check if WinFsp is installed
   if [ ! -d "/c/Program Files (x86)/WinFsp" ] && [ ! -d "/c/Program Files/WinFsp" ]; then
@@ -433,12 +433,12 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
     echo "Or download manually from https://winfsp.dev"
     echo "Skipping WinFsp setup."
   else
-    WINFSP_HOST="$TARGET_ROOT/debug/agentfs-winfsp-host.exe"
+    WINFSP_HOST="$TARGET_ROOT/debug/agentharborfs-winfsp-host.exe"
 
-    # Stop any running AgentFS host first — the running process locks the
+    # Stop any running AgentHarborFS host first — the running process locks the
     # exe so cargo cannot overwrite it during a rebuild.
-    if [ -d "${WIN_TEST_DRIVE}/" ] && [ -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
-      echo "Stopping previous AgentFS WinFsp host at ${WIN_TEST_DRIVE}..."
+    if [ -d "${WIN_TEST_DRIVE}/" ] && [ -f "${WIN_TEST_DRIVE}/.agentharborfs/control" ]; then
+      echo "Stopping previous AgentHarborFS WinFsp host at ${WIN_TEST_DRIVE}..."
       if [ -f "$WIN_WINFSP_PID_FILE" ]; then
         OLD_PID=$(cat "$WIN_WINFSP_PID_FILE")
         taskkill //f //t //pid "$OLD_PID" >/dev/null 2>&1 || true
@@ -446,7 +446,7 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
       fi
       # Wait for the drive to disappear
       for i in $(seq 1 10); do
-        if [ ! -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
+        if [ ! -f "${WIN_TEST_DRIVE}/.agentharborfs/control" ]; then
           break
         fi
         sleep 1
@@ -454,17 +454,17 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
     fi
 
     # Always rebuild to pick up latest code changes
-    echo "Building agentfs-winfsp-host..."
-    cargo build -p agentfs-winfsp-host
+    echo "Building agentharborfs-winfsp-host..."
+    cargo build -p agentharborfs-winfsp-host
 
     if [ -f "$WINFSP_HOST" ]; then
-      # Worktree-local backing directory for AgentFS hostfs backstore
-      BACKING_DIR="$REPO_ROOT/tmp/agentfs-hostfs"
+      # Worktree-local backing directory for AgentHarborFS hostfs backstore
+      BACKING_DIR="$REPO_ROOT/tmp/agentharborfs-hostfs"
       mkdir -p "$BACKING_DIR"
 
       # Copy the freshly-built binary so the running host never locks the
       # cargo output and future rebuilds always succeed.
-      WINFSP_HOST_COPY="$BACKING_DIR/agentfs-winfsp-host.exe"
+      WINFSP_HOST_COPY="$BACKING_DIR/agentharborfs-winfsp-host.exe"
       cp -f "$WINFSP_HOST" "$WINFSP_HOST_COPY"
 
       # Write config JSON with spill_directory pointing to the worktree backing dir
@@ -486,8 +486,8 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
 }
 JSONEOF
 
-      # Bail out if the drive letter is occupied by something other than AgentFS
-      if [ -d "${WIN_TEST_DRIVE}/" ] && [ ! -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
+      # Bail out if the drive letter is occupied by something other than AgentHarborFS
+      if [ -d "${WIN_TEST_DRIVE}/" ] && [ ! -f "${WIN_TEST_DRIVE}/.agentharborfs/control" ]; then
         echo "Warning: ${WIN_TEST_DRIVE} is already in use by something else."
         echo "Set AH_WIN_TEST_DRIVE to use a different drive letter."
       else
@@ -496,7 +496,7 @@ JSONEOF
         # runtime fails to resolve api-ms-win-* API-set DLLs during
         # fork+exec.  PowerShell creates the process through Windows APIs
         # which handle API sets correctly.
-        echo "Launching AgentFS WinFsp host at ${WIN_TEST_DRIVE}..."
+        echo "Launching AgentHarborFS WinFsp host at ${WIN_TEST_DRIVE}..."
         echo "  Backing dir: $BACKING_DIR"
         echo "  Config: $WIN_CONFIG_FILE"
         WINFSP_HOST_COPY_WIN="$(cygpath -w "$WINFSP_HOST_COPY")"
@@ -506,14 +506,14 @@ JSONEOF
 
         # Wait for mount to appear
         for i in $(seq 1 30); do
-          if [ -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
-            echo "AgentFS WinFsp host mounted at ${WIN_TEST_DRIVE} (PID $WINFSP_PID)"
+          if [ -f "${WIN_TEST_DRIVE}/.agentharborfs/control" ]; then
+            echo "AgentHarborFS WinFsp host mounted at ${WIN_TEST_DRIVE} (PID $WINFSP_PID)"
             break
           fi
           sleep 1
         done
 
-        if [ ! -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
+        if [ ! -f "${WIN_TEST_DRIVE}/.agentharborfs/control" ]; then
           echo "Error: WinFsp host failed to mount within 30s"
           taskkill //f //t //pid "$WINFSP_PID" >/dev/null 2>&1 || true
           rm -f "$WIN_WINFSP_PID_FILE"
@@ -522,9 +522,9 @@ JSONEOF
 
       echo ""
       echo "To use overlay mode in tests, set:"
-      echo "  export AGENTFS_FUSE_MOUNT_POINT=${WIN_TEST_DRIVE}\\"
+      echo "  export AGENTHARBORFS_FUSE_MOUNT_POINT=${WIN_TEST_DRIVE}\\"
     else
-      echo "Warning: Failed to build agentfs-winfsp-host"
+      echo "Warning: Failed to build agentharborfs-winfsp-host"
     fi
   fi
 else
@@ -533,7 +533,7 @@ fi
 
 echo ""
 echo "Test filesystems setup complete!"
-echo "You can now run tests that use ZFS, Btrfs, FUSE, APFS, FSKit/AgentFS, and WinFsp/AgentFS providers."
+echo "You can now run tests that use ZFS, Btrfs, FUSE, APFS, FSKit/AgentHarborFS, and WinFsp/AgentHarborFS providers."
 echo ""
 echo "To clean up later, run:"
 echo "  just cleanup-test-filesystems"

@@ -550,7 +550,7 @@
       evidence: `just test-installed-version-real-adapter-activation` added on 2026-05-27. This is a Linux-local proof with real third-party ACP adapter processes and mocked LLM responses. It does not claim package-manager, Docker, Incus, VM, macOS, Windows, AppImage real-adapter sessions, rollback package-manager fault injection, or full release-gate coverage.
       file: tests/e2e-tests/acp-client-runs-scenario/tests/installed_version_real_adapter_activation.rs
     - test_name: portable_linux_tarball_upgrade_preserves_live_sessions
-      description: Builds real portable Linux tarballs at versions N and N+1 from Nix portable outputs for `ah`, `ah-fs-snapshots-daemon`, `agentfs-fuse`, and `llm-api-proxy`; extracts them side by side in an Ubuntu container with no Nix guest dependency; installs the stable portable launcher as `ah`; activates N and N+1 as external immutable roots; verifies daemon handoff, old runner pinning on N, new runner execution on N+1, runner live references, cleanup refusal while the old runner is live, and not-managed cleanup without deleting the user-owned extracted root after the old runner exits.
+      description: Builds real portable Linux tarballs at versions N and N+1 from Nix portable outputs for `ah`, `ah-fs-snapshots-daemon`, `agentharborfs-fuse`, and `llm-api-proxy`; extracts them side by side in an Ubuntu container with no Nix guest dependency; installs the stable portable launcher as `ah`; activates N and N+1 as external immutable roots; verifies daemon handoff, old runner pinning on N, new runner execution on N+1, runner live references, cleanup refusal while the old runner is live, and not-managed cleanup without deleting the user-owned extracted root after the old runner exits.
       status: completed
       evidence: `just test-portable-linux-tarball-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/portable-linux-tarball-upgrade/<run-id>/`, including launcher-contract logs, portable build logs, tarball contents, Docker logs, runner manifests, `/proc/<pid>/exe` captures, daemon PID evidence, cleanup refusal/not-managed logs, live-reference snapshots, extracted payload tree snapshots, and `assertions.json`.
     - test_name: appimage_linux_upgrade_preserves_live_sessions
@@ -616,7 +616,7 @@
     `agent-harbor-cli` packages for deterministic versions `0.0.100` and
     `0.0.101` from the production nFPM YAML files, production
     postinstall/preremove scripts, production stable launcher, and real
-    portable Nix outputs for `ah`, `ah-fs-snapshots-daemon`, `agentfs-fuse`,
+    portable Nix outputs for `ah`, `ah-fs-snapshots-daemon`, `agentharborfs-fuse`,
     and `llm-api-proxy`.
 
     The DEB, RPM, APK, and Pacman guest drivers use Ubuntu `apt-get`/`dpkg`,
@@ -707,7 +707,7 @@
 *** Key Source Files
     - packaging/nfpm/agent-harbor.yaml - Full native Linux package manifest and lifecycle hooks.
     - packaging/nfpm/agent-harbor-cli.yaml - CLI package manifest.
-    - packaging/nfpm/agent-harbor-fs.yaml - AgentFS package manifest.
+    - packaging/nfpm/agent-harbor-fs.yaml - AgentHarborFS package manifest.
     - packaging/nfpm/agent-harbor-ai-tools.yaml - AI tools package manifest.
     - packaging/nfpm/scripts - Native package hook scripts.
     - packaging/appimage/ah-launcher - Stable AppImage launcher for side-by-side AppImage roots.

@@ -320,7 +320,7 @@ mount paths to the standard ah-agents source paths.
    `~/Library/Caches/agent-harbor/sessions/<id>/events.ahr` on the
    host with PTY + LLM + cmd-trace + session-file events.
 7. **Dogfood scenario**: same flow but prompt = "fix the Interpose
-   `mode_t` reading bug in `crates/agentfs-interpose-shim` on
+   `mode_t` reading bug in `crates/agentharborfs-interpose-shim` on
    darwin-aarch64; run the targeted nextest until green". The success
    criterion is the same nextest invocation passing inside the VM
    (the host operator sees everything via `ah session view`).

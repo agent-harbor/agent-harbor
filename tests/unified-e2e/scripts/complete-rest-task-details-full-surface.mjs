@@ -228,7 +228,7 @@ try {
 
   const branchSelector = page.locator('[data-testid="task-details-branch-selector"]');
   if ((await branchSelector.count()) === 0) {
-    throw new Error('Task Details did not render the AgentFS branch selector');
+    throw new Error('Task Details did not render the AgentHarborFS branch selector');
   }
 
   await page.screenshot({

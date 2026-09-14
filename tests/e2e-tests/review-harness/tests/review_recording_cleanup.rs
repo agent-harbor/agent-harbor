@@ -396,7 +396,8 @@ fn assert_llm_traffic_was_mocked(result: &ReviewCommandResult) -> Result<()> {
         log_hint(&result.log)
     );
 
-    let agents: Vec<&str> = requests.iter().filter_map(|request| request.attributed_agent()).collect();
+    let agents: Vec<&str> =
+        requests.iter().filter_map(|request| request.attributed_agent()).collect();
     anyhow::ensure!(
         agents.contains(&AGENT),
         "no upstream request was attributable to `{AGENT}`; the mock heard from \
@@ -461,14 +462,20 @@ fn assert_reviewer_committed_its_fix(
 ) -> Result<()> {
     let fixed_path = "src/input_validation.rs";
 
-    let fixes = report
-        .get("fixes_applied")
-        .and_then(serde_json::Value::as_array)
-        .with_context(|| format!("report must carry a fixes_applied array; {}", log_hint(&result.log)))?;
+    let fixes =
+        report
+            .get("fixes_applied")
+            .and_then(serde_json::Value::as_array)
+            .with_context(|| {
+                format!(
+                    "report must carry a fixes_applied array; {}",
+                    log_hint(&result.log)
+                )
+            })?;
     anyhow::ensure!(
-        fixes.iter().any(|fix| {
-            fix.get("path").and_then(serde_json::Value::as_str) == Some(fixed_path)
-        }),
+        fixes
+            .iter()
+            .any(|fix| { fix.get("path").and_then(serde_json::Value::as_str) == Some(fixed_path) }),
         "the report must claim the fix the reviewer actually made at {fixed_path}; \
          report={report}; {}",
         log_hint(&result.log)

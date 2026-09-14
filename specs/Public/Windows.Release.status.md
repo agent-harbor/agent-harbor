@@ -2,14 +2,14 @@
 
 ## Overview
 
-- Goal: deliver a Windows build of Agent Harbor (CLI, AgentFS via WinFSP, Electron app).
+- Goal: deliver a Windows build of Agent Harbor (CLI, AgentHarborFS via WinFSP, Electron app).
 - Methodology: mirror the status file structure used elsewhere in `specs/Public/`, emphasizing concrete deliverables, automated verification, and companion manual testing utilities so engineers can iteratively validate Windows behavior.
 
 ### Outstanding Windows Tasks
 
 - [x] W1. Windows development environment bootstrap
 - [x] W2. Native build toolchain
-- [x] W3. Windows packaging (CLI, AgentFS, Electron)
+- [x] W3. Windows packaging (CLI, AgentHarborFS, Electron)
 - [ ] W4. End-to-end validation (automated + manual)
 
 ## W1. Windows development environment bootstrap
@@ -48,13 +48,13 @@ unnecessary since native Windows builds work and CI can use Windows runners.
 
 - [x] Native Rust compilation on Windows ARM64/x64 via MSVC + Clang
 - [x] Electron packaging targets: `build-electron-windows-x64`, `build-electron-windows-nsis`, `build-electron-windows-msi`
-- [x] CLI and AgentFS WinFSP host binaries build natively
+- [x] CLI and AgentHarborFS WinFSP host binaries build natively
 
-## W3. Windows packaging (CLI, AgentFS, Electron)
+## W3. Windows packaging (CLI, AgentHarborFS, Electron)
 
 **Status:** Done — the native CLI build, the NSIS + MSI installers, the
 verification contract, and the tag-push CI release job all work.
-`ah.exe`, `llm-api-proxy.exe`, `agentfs-winfsp-host.exe`, and
+`ah.exe`, `llm-api-proxy.exe`, `agentharborfs-winfsp-host.exe`, and
 `ah_sandbox_interpose_shim.dll` build for `x86_64-pc-windows-msvc` via
 `just build-cli-windows-x64`; `just build-electron-windows-nsis` produces
 a 103 MB `Agent Harbor Setup <version>.exe` with the full CLI payload
@@ -64,7 +64,7 @@ bundled under `resources/cli/`.
 
 - [x] `electron-builder.yml` Windows section with NSIS and MSI targets
 - [x] CLI extras declared in `extraResources`: `ah.exe`, `llm-api-proxy.exe`,
-      `agentfs-winfsp-host.exe`, `ah_sandbox_interpose_shim.dll`
+      `agentharborfs-winfsp-host.exe`, `ah_sandbox_interpose_shim.dll`
 - [x] WinFsp dependency check (`build-resources/installer.nsh` referenced from
       `nsis.include`) — surfaces the official download URL when WinFsp is
       missing at install time

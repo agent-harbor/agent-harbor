@@ -30,8 +30,8 @@
 //! server, daemon, shims, recorder, and ACP client all run for real.
 //!
 //! The agent's *own* forwarded-FS leg (the FD-less path `remote_agent_env`'s
-//! `LD_PRELOAD`/`AGENTFS_INTERPOSE_*` entries drive) is proven by the M8 Part-1
-//! test `remote_session_child_shares_agent_fs_view`; applying those entries to
+//! `LD_PRELOAD`/`AGENTHARBORFS_INTERPOSE_*` entries drive) is proven by the M8 Part-1
+//! test `remote_session_child_shares_agent_harbor_fs_view`; applying those entries to
 //! this recorder stack would (absent a daemon-side workspace overlay, with
 //! `ALLOWLIST=*`) interpose the recorder's own local `.ahr` write into the empty
 //! remote `FsCore` and fail, so this focused cell scopes the applied env to the
@@ -52,7 +52,7 @@
 //!
 //! The real external ACP agents (OpenCode/Codex/ClaudeCode/Goose) cannot run at
 //! the *M8* focused layer — they require the full LLM API Proxy stack *and* a
-//! real remote workspace the daemon serves. The M8 `Agentfs`-overlay cell served
+//! real remote workspace the daemon serves. The M8 `AgentHarborFs`-overlay cell served
 //! a fresh in-memory `FsCore` rooted at `/`, which has no workspace for an agent
 //! to edit. **M12** removes both blockers by switching to the spec-default
 //! **in-place** server backend (M9): the daemon serves the remote's *real*
@@ -170,7 +170,7 @@
 //!   * **opencode-local** SIGILLs (CPU baseline).
 //!
 //! The agent's own forwarded-FS leg is separately proven by the M8 Part-1 test
-//! `remote_session_child_shares_agent_fs_view` and the M9
+//! `remote_session_child_shares_agent_harbor_fs_view` and the M9
 //! `ah_ssh_inplace_agent_edits_real_remote_fs` loopback test.
 //!
 //! A cell is skipped ONLY when the agent binary is genuinely absent on this host
@@ -200,7 +200,7 @@ use tokio::net::UnixStream;
 /// The execution-location dimension of the matrix (Appendix A sketch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteMode {
-    /// Agent + AgentFS + command execution all run locally — the parity oracle.
+    /// Agent + AgentHarborFS + command execution all run locally — the parity oracle.
     Local,
     /// Agent runs locally; its filesystem + launched commands are forwarded to a
     /// daemon reached over `ssh localhost` (the M1 `LocalSshd` fixture).
@@ -502,7 +502,7 @@ fn require_daemon() -> PathBuf {
     })
 }
 
-/// Locate the built `agentfs-interpose-shim` shared library — the same artifact
+/// Locate the built `agentharborfs-interpose-shim` shared library — the same artifact
 /// the local agent preloads and that `RemoteSession` deploys to the remote.
 fn require_shim() -> PathBuf {
     #[cfg(target_os = "macos")]
@@ -510,7 +510,7 @@ fn require_shim() -> PathBuf {
     #[cfg(not(target_os = "macos"))]
     const EXT: &str = "so";
 
-    if let Some(p) = std::env::var_os("AGENTFS_INTERPOSE_SHIM").map(PathBuf::from) {
+    if let Some(p) = std::env::var_os("AGENTHARBORFS_INTERPOSE_SHIM").map(PathBuf::from) {
         if p.exists() {
             return p;
         }
@@ -518,7 +518,7 @@ fn require_shim() -> PathBuf {
     let target_dir = cargo_target_dir();
     for profile in ["debug", "release"] {
         let dir = target_dir.join(profile);
-        let direct = dir.join(format!("libagentfs_interpose_shim.{EXT}"));
+        let direct = dir.join(format!("libagentharborfs_interpose_shim.{EXT}"));
         if direct.exists() {
             return direct;
         }
@@ -526,7 +526,7 @@ fn require_shim() -> PathBuf {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("libagentfs_interpose_shim")
+                    if name.starts_with("libagentharborfs_interpose_shim")
                         && name.ends_with(&format!(".{EXT}"))
                     {
                         return path;
@@ -536,17 +536,17 @@ fn require_shim() -> PathBuf {
         }
     }
     panic!(
-        "agentfs-interpose-shim not found; build it with `just build-rust-test-binaries` \
-         or set AGENTFS_INTERPOSE_SHIM."
+        "agentharborfs-interpose-shim not found; build it with `just build-rust-test-binaries` \
+         or set AGENTHARBORFS_INTERPOSE_SHIM."
     )
 }
 
-/// Locate the AgentFS e2e helper binary built by `just build-rust-test-binaries`.
-fn require_agentfs_helper() -> PathBuf {
+/// Locate the AgentHarborFS e2e helper binary built by `just build-rust-test-binaries`.
+fn require_agentharborfs_helper() -> PathBuf {
     #[cfg(windows)]
-    const BIN: &str = "agentfs-e2e-test-helper.exe";
+    const BIN: &str = "agentharborfs-e2e-test-helper.exe";
     #[cfg(not(windows))]
-    const BIN: &str = "agentfs-e2e-test-helper";
+    const BIN: &str = "agentharborfs-e2e-test-helper";
 
     let target_dir = cargo_target_dir();
     for profile in ["debug", "release"] {
@@ -559,7 +559,9 @@ fn require_agentfs_helper() -> PathBuf {
             return deps;
         }
     }
-    panic!("agentfs-e2e-test-helper not found; build it with `just build-rust-test-binaries`");
+    panic!(
+        "agentharborfs-e2e-test-helper not found; build it with `just build-rust-test-binaries`"
+    );
 }
 
 #[test]
@@ -665,7 +667,11 @@ timeline:
     path
 }
 
-fn write_agentfs_canonical_scenario(dir: &Path, marker_path: &str, helper_path: &Path) -> PathBuf {
+fn write_agentharborfs_canonical_scenario(
+    dir: &Path,
+    marker_path: &str,
+    helper_path: &Path,
+) -> PathBuf {
     let scenario = format!(
         r#"# Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -781,7 +787,7 @@ async fn read_via_remote_command_exec(
     local_command_exec_socket: &Path,
     path: &str,
 ) -> (Option<u32>, String) {
-    let helper = require_agentfs_helper();
+    let helper = require_agentharborfs_helper();
     let args = vec!["m3-read".to_string(), path.to_string()];
 
     let mut last_err = String::new();
@@ -953,9 +959,12 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             let workdir = tmp.path().join("ws");
             std::fs::create_dir_all(&workdir).unwrap();
             let marker = workdir.join("ah_m8_marker.txt");
-            let helper = require_agentfs_helper();
-            let scenario =
-                write_agentfs_canonical_scenario(&scen_dir, &marker.to_string_lossy(), &helper);
+            let helper = require_agentharborfs_helper();
+            let scenario = write_agentharborfs_canonical_scenario(
+                &scen_dir,
+                &marker.to_string_lossy(),
+                &helper,
+            );
             let envelope = run_mock_agent_recorded(&scenario, &workdir, &ahr, &[]);
             assert!(
                 marker.exists(),
@@ -988,10 +997,10 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
                 fs_shim_binary: Some(shim.clone()),
                 // Bound cleanup if a matrix cell aborts before explicit close.
                 idle_timeout_secs: Some(60),
-                // The production agent-env matrix exercises the AgentFS overlay
+                // The production agent-env matrix exercises the AgentHarborFS overlay
                 // backend (shim-injected command-exec); in-place is covered by
                 // the M9 loopback test.
-                mode: ServerMode::Agentfs,
+                mode: ServerMode::AgentHarborFs,
                 workdir: None,
                 provision_source: Default::default(),
                 command_exec_nonce: Some(exec_nonce.clone()),
@@ -1009,9 +1018,9 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             let env = remote_agent_env(session.local_fs_socket(), &redirect, Some(&shim));
             let agent_connected_to_remote_daemon =
                 env.iter().any(|(k, v)| {
-                    k == "AGENTFS_INTERPOSE_SOCKET"
+                    k == "AGENTHARBORFS_INTERPOSE_SOCKET"
                         && v == session.local_fs_socket().to_string_lossy().as_ref()
-                }) && env.iter().any(|(k, v)| k == "AGENTFS_INTERPOSE_REMOTE" && v == "1")
+                }) && env.iter().any(|(k, v)| k == "AGENTHARBORFS_INTERPOSE_REMOTE" && v == "1")
                     && env.iter().any(|(k, v)| {
                         k == "AH_REMOTE_COMMAND_EXEC_SOCKET"
                             && v == session.local_command_exec_socket().to_string_lossy().as_ref()
@@ -1025,20 +1034,20 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
             let marker = format!("/ah_m8_marker_{}.txt", std::process::id());
             let workdir = tmp.path().join("ws");
             std::fs::create_dir_all(&workdir).unwrap();
-            let helper = require_agentfs_helper();
-            let scenario = write_agentfs_canonical_scenario(&scen_dir, &marker, &helper);
+            let helper = require_agentharborfs_helper();
+            let scenario = write_agentharborfs_canonical_scenario(&scen_dir, &marker, &helper);
 
             // Apply ONLY the command-exec routing (`AH_REMOTE_COMMAND_EXEC_SOCKET`)
             // to the recorder stack. This is the env entry that makes the agent's
             // launched command (the shim-rewritten `ah agent record --passthrough`
             // child) route through the *forwarded* command-exec service and run
             // remote-local. We deliberately do NOT apply the FS interpose
-            // `LD_PRELOAD`/`AGENTFS_INTERPOSE_*` entries to the recorder process:
+            // `LD_PRELOAD`/`AGENTHARBORFS_INTERPOSE_*` entries to the recorder process:
             // with `ALLOWLIST=*` and no daemon-side workspace overlay they would
             // interpose the recorder's own local `.ahr` write into the empty
             // remote `FsCore` and fail. The agent's *own* forwarded-FS leg (the
             // path those entries drive) is proven by the M8 Part-1 test
-            // `remote_session_child_shares_agent_fs_view`; here we pin the
+            // `remote_session_child_shares_agent_harbor_fs_view`; here we pin the
             // command leg, which is the part that runs remote-local. The full
             // `remote_agent_env` shape (asserted above) is the production wiring.
             let cmd_exec_env: Vec<(String, String)> = env
@@ -2159,7 +2168,7 @@ fn isolated_acp_session_home(fallback: &Path) -> PathBuf {
 ///   -- ah agent start --headless --agent <sw>
 ///        --acp-agent-cmd "env <provider-env> <bin> <acp-args>"
 ///        --agent-flags LD_PRELOAD=<fs-shim>
-///        --agent-flags AGENTFS_INTERPOSE_SOCKET=<fs-sock>  (… etc)
+///        --agent-flags AGENTHARBORFS_INTERPOSE_SOCKET=<fs-sock>  (… etc)
 ///        --agent-flags AH_REMOTE_COMMAND_EXEC_SOCKET=<cmd-sock>
 /// ```
 ///
@@ -2182,7 +2191,7 @@ fn isolated_acp_session_home(fallback: &Path) -> PathBuf {
 ///     service — executed in-place on the **real remote FS** under `--workdir`.
 ///
 /// `interpose_env` is the `remote_agent_env(...)` output (incl. the
-/// `LD_PRELOAD=<fs-shim>` entry and the `AGENTFS_INTERPOSE_*` /
+/// `LD_PRELOAD=<fs-shim>` entry and the `AGENTHARBORFS_INTERPOSE_*` /
 /// `AH_REMOTE_COMMAND_EXEC_SOCKET` entries); it is forwarded to the agent as
 /// `ah agent start --agent-flags KEY=VALUE` (the production
 /// `agent_executor::get_agent_command` mechanism). Returns the recording
@@ -2271,7 +2280,7 @@ fn run_real_agent_recorded(
     //   * `AH_CMDTRACE_*` passthrough-rewrite env (so `build_agent_config` injects
     //     the command-trace shim and the agent's launched command is rewritten);
     //   * the remote-session routing (`AH_REMOTE_COMMAND_EXEC_SOCKET` +
-    //     `AGENTFS_INTERPOSE_*`) so the rewritten nested `ah agent record
+    //     `AGENTHARBORFS_INTERPOSE_*`) so the rewritten nested `ah agent record
     //     --passthrough` routes to the daemon's command-exec service;
     //   * the agent's provider/HOME env (URLs/paths, no whitespace).
     // Process-env inheritance (set via `ah agent record --env`) carries them down
@@ -3185,7 +3194,7 @@ async fn run_real_agent_cell_inner(
 
     // The PRODUCTION agent env for an IN-PLACE remote session: the
     // `AH_REMOTE_COMMAND_EXEC_SOCKET` command-exec routing (and the FD-less
-    // `AGENTFS_INTERPOSE_*` selection vars), but NO FS-interpose `LD_PRELOAD`
+    // `AGENTHARBORFS_INTERPOSE_*` selection vars), but NO FS-interpose `LD_PRELOAD`
     // (shim_path = None, mirroring in-place mode). This is passed to
     // `ah agent start` via a single `--agent-flags "K=V …"`; `ah agent start`
     // then injects the command-trace shim into the agent's `LD_PRELOAD` (the
@@ -5040,7 +5049,7 @@ async fn run_native_tui_cell_inner(expect_routing: bool) -> anyhow::Result<Nativ
 
     // The PRODUCTION agent env for an IN-PLACE remote session: the
     // `AH_REMOTE_COMMAND_EXEC_SOCKET` command-exec routing (+ FD-less
-    // `AGENTFS_INTERPOSE_*` selection vars), NO FS-interpose `LD_PRELOAD`
+    // `AGENTHARBORFS_INTERPOSE_*` selection vars), NO FS-interpose `LD_PRELOAD`
     // (shim_path = None). `ah agent start` then injects the command-trace shim
     // and sets `AH_CMDTRACE_PASSTHROUGH` from the recorder's session socket.
     let redirect = ah_running_agent::CommandRedirect::Remote {

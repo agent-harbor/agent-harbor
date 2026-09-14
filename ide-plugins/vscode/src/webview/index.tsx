@@ -28,7 +28,7 @@ import type {
   FeedbackResponseItem,
   RespondToFeedbackRequest,
   SessionEvent,
-  CreateAgentFsShareResponse,
+  CreateAgentHarborFsShareResponse,
 } from '@agent-harbor/webui-shared/api';
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { render } from 'solid-js/web';
@@ -278,8 +278,8 @@ function normalizeSession(rawSession: unknown): SidebarSession {
     agentCount: numberValue(agent['count'], 1),
   };
   const branchId =
-    optionalString(raw['agentfsBranchId']) ??
-    optionalString(raw['agentfs_branch_id']) ??
+    optionalString(raw['agentharborfsBranchId']) ??
+    optionalString(raw['agentharborfs_branch_id']) ??
     optionalString(labels['agentHarbor.branchId']) ??
     optionalString(labels['agentHarborBranchId']) ??
     optionalString(labels['branchId']) ??
@@ -340,17 +340,17 @@ function encodePathSegments(value: string): string {
   return value.split('/').map(encodeURIComponent).join('/');
 }
 
-function normalizeAgentFsUri(value: string): string {
+function normalizeAgentHarborFsUri(value: string): string {
   try {
     const parsed = new URL(value);
-    if (parsed.protocol !== 'agentfs:') {
+    if (parsed.protocol !== 'agentharborfs:') {
       return value;
     }
     if (parsed.hostname === 'branches') {
       const pathSegments = parsed.pathname.split('/').filter(Boolean);
       const branchId = pathSegments.shift();
       if (branchId !== undefined) {
-        return `agentfs://${encodeURIComponent(branchId)}/${pathSegments
+        return `agentharborfs://${encodeURIComponent(branchId)}/${pathSegments
           .map(segment => encodeURIComponent(decodeURIComponent(segment)))
           .join('/')}`;
       }
@@ -361,9 +361,9 @@ function normalizeAgentFsUri(value: string): string {
   return value;
 }
 
-function agentFsUriFromText(text: string): string | undefined {
-  const match = /\bagentfs:\/\/[^\s)>'"]+/.exec(text);
-  return match?.[0] ? normalizeAgentFsUri(match[0]) : undefined;
+function agentHarborFsUriFromText(text: string): string | undefined {
+  const match = /\bagentharborfs:\/\/[^\s)>'"]+/.exec(text);
+  return match?.[0] ? normalizeAgentHarborFsUri(match[0]) : undefined;
 }
 
 function filePathFromCardText(text: string): string | undefined {
@@ -375,7 +375,7 @@ function previewUriForCard(
   card: Omit<TimelineCard, 'previewUri'>,
   session: SidebarSession,
 ): string | undefined {
-  const explicit = agentFsUriFromText(card.text);
+  const explicit = agentHarborFsUriFromText(card.text);
   if (explicit !== undefined) {
     return explicit;
   }
@@ -386,7 +386,7 @@ function previewUriForCard(
   if (filePath === undefined) {
     return undefined;
   }
-  return `agentfs://${encodeURIComponent(session.branchId)}/${encodePathSegments(filePath)}`;
+  return `agentharborfs://${encodeURIComponent(session.branchId)}/${encodePathSegments(filePath)}`;
 }
 
 function withPreviewUri(
@@ -729,9 +729,9 @@ function App() {
   const [activeTasksExpanded, setActiveTasksExpanded] = createSignal(true);
   const [diagnostics, setDiagnostics] = createSignal<unknown>();
   const [error, setError] = createSignal<string | undefined>();
-  const [lastAgentFsPreviewUri, setLastAgentFsPreviewUri] = createSignal('');
-  const [lastAgentFsPreviewStatus, setLastAgentFsPreviewStatus] = createSignal('');
-  const [lastAgentFsPreviewError, setLastAgentFsPreviewError] = createSignal('');
+  const [lastAgentHarborFsPreviewUri, setLastAgentHarborFsPreviewUri] = createSignal('');
+  const [lastAgentHarborFsPreviewStatus, setLastAgentHarborFsPreviewStatus] = createSignal('');
+  const [lastAgentHarborFsPreviewError, setLastAgentHarborFsPreviewError] = createSignal('');
   const [lastShareTaskId, setLastShareTaskId] = createSignal('');
   const [lastShareStatus, setLastShareStatus] = createSignal('');
   const [isRefreshing, setIsRefreshing] = createSignal(false);
@@ -1063,21 +1063,21 @@ function App() {
     }
   };
 
-  const openAgentFsPreview = async (card: TimelineCard) => {
+  const openAgentHarborFsPreview = async (card: TimelineCard) => {
     if (card.previewUri === undefined) {
       return;
     }
-    setLastAgentFsPreviewUri(card.previewUri);
-    setLastAgentFsPreviewStatus('pending');
-    setLastAgentFsPreviewError('');
+    setLastAgentHarborFsPreviewUri(card.previewUri);
+    setLastAgentHarborFsPreviewStatus('pending');
+    setLastAgentHarborFsPreviewError('');
     try {
-      await bridge.request('openAgentFsPreview', { uri: card.previewUri });
-      setLastAgentFsPreviewStatus('opened');
+      await bridge.request('openAgentHarborFsPreview', { uri: card.previewUri });
+      setLastAgentHarborFsPreviewStatus('opened');
       setError(undefined);
     } catch (openError) {
       const message = openError instanceof Error ? openError.message : String(openError);
-      setLastAgentFsPreviewStatus('failed');
-      setLastAgentFsPreviewError(message);
+      setLastAgentHarborFsPreviewStatus('failed');
+      setLastAgentHarborFsPreviewError(message);
       setError(message);
     }
   };
@@ -1088,14 +1088,14 @@ function App() {
     if (request === undefined) {
       setLastShareTaskId(group.taskId);
       setLastShareStatus('failed');
-      setError(`Task ${group.taskId} does not have an AgentFS branch to share`);
+      setError(`Task ${group.taskId} does not have an AgentHarborFS branch to share`);
       return;
     }
     try {
       setLastShareTaskId(group.taskId);
       setLastShareStatus('creating');
-      const response = await bridge.request<CreateAgentFsShareResponse>(
-        'createAgentFsShare',
+      const response = await bridge.request<CreateAgentHarborFsShareResponse>(
+        'createAgentHarborFsShare',
         request,
       );
       await bridge.request('copyTextToClipboard', response.url);
@@ -1389,9 +1389,9 @@ function App() {
       data-refreshing={isRefreshing() ? 'true' : 'false'}
       data-sidebar-mode={mode()}
       data-agent-harbor-error={error() ?? ''}
-      data-agentfs-last-preview-uri={lastAgentFsPreviewUri()}
-      data-agentfs-last-preview-status={lastAgentFsPreviewStatus()}
-      data-agentfs-last-preview-error={lastAgentFsPreviewError()}
+      data-agentharborfs-last-preview-uri={lastAgentHarborFsPreviewUri()}
+      data-agentharborfs-last-preview-status={lastAgentHarborFsPreviewStatus()}
+      data-agentharborfs-last-preview-error={lastAgentHarborFsPreviewError()}
       data-last-share-task-id={lastShareTaskId()}
       data-last-share-status={lastShareStatus()}
     >
@@ -1636,14 +1636,14 @@ function App() {
                         data-card-id={card.id}
                         data-card-type={card.type}
                         data-session-id={card.sessionId}
-                        data-agentfs-uri={card.previewUri ?? ''}
+                        data-agentharborfs-uri={card.previewUri ?? ''}
                         role={card.previewUri !== undefined ? 'button' : undefined}
                         tabIndex={card.previewUri !== undefined ? 0 : undefined}
-                        onClick={() => void openAgentFsPreview(card)}
+                        onClick={() => void openAgentHarborFsPreview(card)}
                         onKeyDown={event => {
                           if (event.key === 'Enter' || event.key === ' ') {
                             event.preventDefault();
-                            void openAgentFsPreview(card);
+                            void openAgentHarborFsPreview(card);
                           }
                         }}
                       >

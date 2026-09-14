@@ -27,7 +27,7 @@ just build-sandbox-tools-darwin
 # @rpath/libonnxruntime.<ver>.dylib is unresolved and afterPack.cjs's bundle guard
 # fails the build (0.5.0 M2).
 just build-onnxruntime-portable-darwin
-just build-agentfs-extension-release
+just build-agentharborfs-extension-release
 
 # Stamp the electron-app version, build the renderer/main bundle, then package the
 # unsigned .app in a single directory scope.

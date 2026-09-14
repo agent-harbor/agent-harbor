@@ -3,7 +3,7 @@
 
 //! Session-Analytics M2 — snapshot disk-footprint accounting + reclamation.
 //!
-//! Exercises the reclaim REST surface end-to-end against the AgentFS
+//! Exercises the reclaim REST surface end-to-end against the AgentHarborFS
 //! provider (the provider testable in this environment):
 //!
 //! - `test_pinned_snapshots_not_deletable` — the active snapshot and a
@@ -380,11 +380,11 @@ async fn e2e_snapshot_delete_reclaims_disk() -> anyhow::Result<()> {
     assert_eq!(snapshots.len(), 3);
     assert_eq!(before.footprint.snapshot_count, 3);
 
-    // The AgentFS provider reports nominal-only figures for content-hashed
+    // The AgentHarborFS provider reports nominal-only figures for content-hashed
     // session snapshots: no reclaimable byte count, and the aggregate is a
     // lower bound rather than authoritative.
     for snapshot in &snapshots {
-        assert_eq!(snapshot.provider, "agentfs");
+        assert_eq!(snapshot.provider, "agentharborfs");
         assert_eq!(snapshot.reportability, "nominalOnly");
         assert!(snapshot.reclaimable_bytes.is_none());
         assert!(

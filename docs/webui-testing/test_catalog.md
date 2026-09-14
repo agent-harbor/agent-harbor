@@ -68,7 +68,7 @@ Reference specs directly in the description to keep things DRY - don't duplicate
 /// Verifies branch binding prevents concurrent modifications.
 ///
 /// This test validates the mutual exclusion guarantees specified in
-/// specs/AgentFS/Control-Plane.md#R4.1 (Branch Binding Semantics).
+/// specs/AgentHarborFS/Control-Plane.md#R4.1 (Branch Binding Semantics).
 ///
 /// The test:
 /// 1. Creates a snapshot and branch
@@ -77,11 +77,11 @@ Reference specs directly in the description to keep things DRY - don't duplicate
 /// 4. Verifies the second bind fails with ConflictError
 ///
 /// This prevents data corruption from concurrent writes to the same
-/// branch, which is critical for AgentFS integrity.
+/// branch, which is critical for AgentHarborFS integrity.
 ///
-/// @tag agentfs
+/// @tag agentharborfs
 /// @tag integration
-/// @spec specs/AgentFS/Control-Plane.md#R4.1
+/// @spec specs/AgentHarborFS/Control-Plane.md#R4.1
 #[test]
 fn test_branch_binding_mutual_exclusion() {
     // ...
@@ -172,9 +172,9 @@ Follow these conventions for consistent tag usage across the codebase:
 Link tests to specification files and requirements using the `@spec` directive. This provides traceability between tests and the requirements they verify.
 
 ```rust
-/// Verifies branch creation follows the AgentFS specification.
-/// @tag agentfs
-/// @spec specs/AgentFS/Control-Plane.md#R3.2
+/// Verifies branch creation follows the AgentHarborFS specification.
+/// @tag agentharborfs
+/// @spec specs/AgentHarborFS/Control-Plane.md#R3.2
 #[test]
 fn test_branch_creation() { }
 ```
@@ -579,10 +579,10 @@ Lock files are stored in `$CARGO_TARGET_DIR/test-catalog-locks/` (or
 `/tmp/cargo-test-catalog/locks/` when `CARGO_TARGET_DIR` is not set). They are
 automatically released when the test finishes or the process exits.
 
-#### Example: AgentFS Sandbox Tests
+#### Example: AgentHarborFS Sandbox Tests
 
-All AgentFS sandbox tests use `serial_group: agentfs-sandbox` because they share the same
-FUSE daemon and mount infrastructure. See `tests/catalog/agentfs-sandbox.yml` for a
+All AgentHarborFS sandbox tests use `serial_group: agentharborfs-sandbox` because they share the same
+FUSE daemon and mount infrastructure. See `tests/catalog/agentharborfs-sandbox.yml` for a
 real-world example.
 
 ### Typical Workflow
@@ -706,9 +706,9 @@ fn test_auth_valid_credentials() { }
 For tests that verify specific requirements, add spec references:
 
 ```rust
-/// Verifies branch creation follows the AgentFS specification.
-/// @tag agentfs
-/// @spec specs/AgentFS/Control-Plane.md#R3.2
+/// Verifies branch creation follows the AgentHarborFS specification.
+/// @tag agentharborfs
+/// @spec specs/AgentHarborFS/Control-Plane.md#R3.2
 #[test]
 fn test_branch_creation() { }
 ```
@@ -765,7 +765,7 @@ Based on common patterns in the codebase, the following tag conventions are reco
 | `fs`       | Filesystem operation tests       | File I/O, path handling tests |
 | `network`  | Tests requiring network access   | HTTP client tests             |
 | `sandbox`  | Sandbox/isolation tests          | Security boundary tests       |
-| `fuse`     | FUSE filesystem tests            | AgentFS FUSE tests            |
+| `fuse`     | FUSE filesystem tests            | AgentHarborFS FUSE tests      |
 | `cli`      | Command-line interface tests     | CLI argument parsing tests    |
 | `tui`      | Terminal UI tests                | TUI component tests           |
 
@@ -784,7 +784,7 @@ Based on common patterns in the codebase, the following tag conventions are reco
 /// @tag fuse
 /// @tag integration
 /// @tag smoke
-/// @spec specs/AgentFS/FUSE-Operations.md#Mount
+/// @spec specs/AgentHarborFS/FUSE-Operations.md#Mount
 #[test]
 fn test_fuse_mount_success() { }
 

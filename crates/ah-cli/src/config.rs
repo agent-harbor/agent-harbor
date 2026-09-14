@@ -149,7 +149,7 @@ pub struct Config {
     /// See `ah ask --help` for usage details.
     pub ask: Option<AskConfig>,
 
-    /// Rendezvous directory configuration for cross-machine AgentFS imports.
+    /// Rendezvous directory configuration for cross-machine AgentHarborFS imports.
     pub rendezvous: Option<RendezvousConfig>,
 
     /// Starting-point configuration for session workspace persistence.

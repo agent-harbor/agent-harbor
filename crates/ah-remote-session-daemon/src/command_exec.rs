@@ -14,7 +14,7 @@
 //! 2. launches the child with the **loopback FS interpose shim** pointed at the
 //!    daemon's own (local) FS socket, so the remote child's file I/O shares the
 //!    agent's `FsCore` over a fast same-machine socket — *normal* FD-passing
-//!    interpose, **not** `AGENTFS_INTERPOSE_REMOTE` (§4.6);
+//!    interpose, **not** `AGENTHARBORFS_INTERPOSE_REMOTE` (§4.6);
 //! 3. replies with a [`ah_recorder::command_exec::SpawnAck`];
 //! 4. relays the PTY event stream as
 //!    [`ah_core::task_manager_wire::TaskManagerMessage`] frames (`PtyData`,
@@ -170,11 +170,11 @@ pub struct LoopbackFsEnv {
 impl LoopbackFsEnv {
     /// Build the `(KEY, VALUE)` env entries that wire a child to the loopback
     /// FS interpose. The shim is preloaded via the platform dynamic-loader var
-    /// and `AGENTFS_INTERPOSE_SOCKET` points at the *local* FS socket, so the
+    /// and `AGENTHARBORFS_INTERPOSE_SOCKET` points at the *local* FS socket, so the
     /// child shares the agent's `FsCore` over a fast same-machine socket with no
     /// network round-trip (§4.6 consistency).
     ///
-    /// **Mode:** the entries set `AGENTFS_INTERPOSE_REMOTE=1` (FD-less mode).
+    /// **Mode:** the entries set `AGENTHARBORFS_INTERPOSE_REMOTE=1` (FD-less mode).
     /// The original §4.6 sketch envisioned *normal FD-passing* loopback
     /// interpose, but the unified `ah-remote-session-daemon` serves its single
     /// `FsCore` to *every* FS client in FD-less remote mode (it refuses any
@@ -192,14 +192,20 @@ impl LoopbackFsEnv {
         };
         let mut env = Vec::new();
         env.push((
-            "AGENTFS_INTERPOSE_SOCKET".to_string(),
+            "AGENTHARBORFS_INTERPOSE_SOCKET".to_string(),
             socket.display().to_string(),
         ));
         // FD-less mode: matches the remote-session daemon's uniform FS service.
-        env.push(("AGENTFS_INTERPOSE_REMOTE".to_string(), "1".to_string()));
+        env.push((
+            "AGENTHARBORFS_INTERPOSE_REMOTE".to_string(),
+            "1".to_string(),
+        ));
         // Serve every path through the interpose so the child's writes land in
         // the shared FsCore (the daemon's session enforces real authz).
-        env.push(("AGENTFS_INTERPOSE_ALLOWLIST".to_string(), "*".to_string()));
+        env.push((
+            "AGENTHARBORFS_INTERPOSE_ALLOWLIST".to_string(),
+            "*".to_string(),
+        ));
         if let Some(ref shim) = self.fs_shim_path {
             #[cfg(target_os = "macos")]
             {
@@ -212,7 +218,7 @@ impl LoopbackFsEnv {
                 // re-exports DYLD_INSERT_LIBRARIES from it right before exec'ing the
                 // unrestricted child (see `wrap_argv_with_extra_fds`).
                 env.push((
-                    "AGENTFS_INTERPOSE_DYLD".to_string(),
+                    "AGENTHARBORFS_INTERPOSE_DYLD".to_string(),
                     shim.display().to_string(),
                 ));
                 env.push((
@@ -267,7 +273,7 @@ impl LoopbackFsEnv {
 /// same PID (the daemon's tracking/reaping is unaffected).
 ///
 /// `interpose_active` is true when the command-exec child is wired to the
-/// daemon's loopback `FsCore` (agentfs mode — `LoopbackFsEnv::fs_socket` is
+/// daemon's loopback `FsCore` (agentharborfs mode — `LoopbackFsEnv::fs_socket` is
 /// `Some`). On macOS that flips the wrapper onto a **non-SIP toolchain** (see
 /// [`sip_safe_tools_bin`]): the wrapper shell, an inner shell program, and the
 /// child's `PATH` are all pointed at nix `sandbox-tools` binaries so that
@@ -294,7 +300,7 @@ fn wrap_argv_with_extra_fds(
         // NON-SIP, or the shim never loads and the write bypasses FsCore. Resolve
         // a nix `sandbox-tools` toolchain and (a) run the wrapper under its shell,
         // (b) rewrite an inner shell program to it, and (c) prepend its `bin` to
-        // PATH so bare coreutils resolve non-SIP too. The AGENTFS_INTERPOSE_DYLD
+        // PATH so bare coreutils resolve non-SIP too. The AGENTHARBORFS_INTERPOSE_DYLD
         // carrier (set by `LoopbackFsEnv::env_entries`) is re-exported as a
         // belt-and-suspenders in case the wrapper shell is still SIP (no toolchain
         // found). System `wc -c` also pads its output (`   65536`) where GNU's does
@@ -314,7 +320,7 @@ fn wrap_argv_with_extra_fds(
 
         let mut prologue = String::from(
             "exec 3</dev/null 4>/dev/null; \
-             [ -n \"${AGENTFS_INTERPOSE_DYLD:-}\" ] && export DYLD_INSERT_LIBRARIES=\"$AGENTFS_INTERPOSE_DYLD\"; ",
+             [ -n \"${AGENTHARBORFS_INTERPOSE_DYLD:-}\" ] && export DYLD_INSERT_LIBRARIES=\"$AGENTHARBORFS_INTERPOSE_DYLD\"; ",
         );
         if let Some(bin) = tools_bin.as_ref() {
             // Nix store paths carry no shell metacharacters, so plain quoting is
@@ -431,7 +437,7 @@ fn command_exec_drop_env_key(key: &str) -> bool {
         || key.starts_with("AH_CMDTRACE_CONNECT_REDIRECT")
         || key.starts_with("AH_NODE_CONNECT_REDIRECT")
         || key.starts_with("AH_REQUEST_CAPTURE")
-        || key.starts_with("AGENTFS_INTERPOSE_")
+        || key.starts_with("AGENTHARBORFS_INTERPOSE_")
         || key.starts_with("STACKABLE_HOOKS_")
 }
 
@@ -500,8 +506,8 @@ fn is_agent_harbor_preload_entry(entry: &str) -> bool {
     let lower = entry.to_ascii_lowercase();
     lower.contains("libah_command_trace_shim")
         || lower.contains("ah-command-trace-shim")
-        || lower.contains("libagentfs_interpose")
-        || lower.contains("agentfs-interpose-shim")
+        || lower.contains("libagentharborfs_interpose")
+        || lower.contains("agentharborfs-interpose-shim")
         || lower.contains("ah_sandbox_interpose")
         || lower.contains("ah-sandbox-interpose")
         || lower.contains("stackable-hooks")
@@ -829,7 +835,7 @@ mod tests {
             ("AH_NODE_CONNECT_REDIRECTS".to_string(), "rules".to_string()),
             ("AH_REQUEST_CAPTURE_ACTIVE".to_string(), "1".to_string()),
             (
-                "AGENTFS_INTERPOSE_SOCKET".to_string(),
+                "AGENTHARBORFS_INTERPOSE_SOCKET".to_string(),
                 "/tmp/local-fs.sock".to_string(),
             ),
             ("STACKABLE_HOOKS_LOG".to_string(), "1".to_string()),
@@ -845,7 +851,7 @@ mod tests {
         let mut env = vec![
             (
                 "LD_PRELOAD".to_string(),
-                "/opt/user/libcustom.so:/nix/store/x-libah_command_trace_shim.so:/nix/store/y-agentfs-interpose-shim.so:/nix/store/z-stackable-hooks.so".to_string(),
+                "/opt/user/libcustom.so:/nix/store/x-libah_command_trace_shim.so:/nix/store/y-agentharborfs-interpose-shim.so:/nix/store/z-stackable-hooks.so".to_string(),
             ),
             (
                 "DYLD_INSERT_LIBRARIES".to_string(),
@@ -986,7 +992,7 @@ mod tests {
         // Wrapper shell is the non-SIP toolchain `sh`, never SIP `/bin/sh`.
         assert_eq!(prog, tools_bin.join("sh").to_string_lossy());
         // Prologue re-exports the DYLD carrier and prepends the toolchain to PATH.
-        assert!(args[1].contains("DYLD_INSERT_LIBRARIES=\"$AGENTFS_INTERPOSE_DYLD\""));
+        assert!(args[1].contains("DYLD_INSERT_LIBRARIES=\"$AGENTHARBORFS_INTERPOSE_DYLD\""));
         assert!(
             args[1].contains(&format!("export PATH=\"{tools_bin_str}:$PATH\"")),
             "prologue must prepend the non-SIP toolchain to PATH; got {:?}",
@@ -999,8 +1005,8 @@ mod tests {
 
         // A non-SIP absolute program (e.g. a built helper) is left untouched.
         assert_eq!(
-            rewrite_inner_program_to_non_sip("/opt/build/agentfs-helper", Some(&tools_bin)),
-            "/opt/build/agentfs-helper"
+            rewrite_inner_program_to_non_sip("/opt/build/agentharborfs-helper", Some(&tools_bin)),
+            "/opt/build/agentharborfs-helper"
         );
     }
 }

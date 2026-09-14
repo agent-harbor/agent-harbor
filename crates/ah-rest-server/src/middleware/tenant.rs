@@ -210,7 +210,7 @@ pub async fn tenant_middleware(
     }
 
     if matches!(config.deployment_mode, DeploymentMode::MultiTenant)
-        && is_agentfs_share_bearer_request(
+        && is_agentharborfs_share_bearer_request(
             req.method(),
             path,
             req.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
@@ -397,7 +397,7 @@ fn is_public_social_path(path: &str) -> bool {
     rest.ends_with("/start") || rest.ends_with("/callback")
 }
 
-fn is_agentfs_share_bearer_request(
+fn is_agentharborfs_share_bearer_request(
     method: &Method,
     path: &str,
     authorization: Option<&str>,
@@ -405,7 +405,7 @@ fn is_agentfs_share_bearer_request(
     if !matches!(method, &Method::GET | &Method::HEAD) {
         return false;
     }
-    if !is_agentfs_share_capability_path(path) {
+    if !is_agentharborfs_share_capability_path(path) {
         return false;
     }
     let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")).map(str::trim)
@@ -415,8 +415,8 @@ fn is_agentfs_share_bearer_request(
     token.starts_with("ahct_")
 }
 
-fn is_agentfs_share_capability_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/api/v1/agentfs/") else {
+fn is_agentharborfs_share_capability_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/agentharborfs/") else {
         return false;
     };
     let parts: Vec<_> = rest.split('/').collect();
@@ -1301,36 +1301,36 @@ mod tests {
     }
 
     #[test]
-    fn test_agentfs_share_bearer_exemption_is_narrow() {
-        assert!(is_agentfs_share_bearer_request(
+    fn test_agentharborfs_share_bearer_exemption_is_narrow() {
+        assert!(is_agentharborfs_share_bearer_request(
             &Method::GET,
-            "/api/v1/agentfs/branches/branch-1/manifest",
+            "/api/v1/agentharborfs/branches/branch-1/manifest",
             Some("Bearer ahct_share-token")
         ));
-        assert!(is_agentfs_share_bearer_request(
+        assert!(is_agentharborfs_share_bearer_request(
             &Method::HEAD,
-            "/api/v1/agentfs/blobs/b3/abc123",
+            "/api/v1/agentharborfs/blobs/b3/abc123",
             Some("Bearer ahct_share-token")
         ));
 
-        assert!(!is_agentfs_share_bearer_request(
+        assert!(!is_agentharborfs_share_bearer_request(
             &Method::POST,
-            "/api/v1/agentfs/branches/branch-1/manifest",
+            "/api/v1/agentharborfs/branches/branch-1/manifest",
             Some("Bearer ahct_share-token")
         ));
-        assert!(!is_agentfs_share_bearer_request(
+        assert!(!is_agentharborfs_share_bearer_request(
             &Method::GET,
             "/api/v1/tasks",
             Some("Bearer ahct_share-token")
         ));
-        assert!(!is_agentfs_share_bearer_request(
+        assert!(!is_agentharborfs_share_bearer_request(
             &Method::GET,
-            "/api/v1/agentfs/branches/branch-1/status",
+            "/api/v1/agentharborfs/branches/branch-1/status",
             Some("Bearer ahct_share-token")
         ));
-        assert!(!is_agentfs_share_bearer_request(
+        assert!(!is_agentharborfs_share_bearer_request(
             &Method::GET,
-            "/api/v1/agentfs/branches/branch-1/manifest",
+            "/api/v1/agentharborfs/branches/branch-1/manifest",
             Some("Bearer regular-jwt")
         ));
     }

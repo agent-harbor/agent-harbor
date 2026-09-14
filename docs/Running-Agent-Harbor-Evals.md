@@ -218,7 +218,7 @@ Control snapshot behavior:
 ```bash
 just evals-run --benchmark swe-bench --test <test_id> --agent claude --fs-snapshots zfs
 
-# Options: auto, zfs, btrfs, agentfs, git, disable
+# Options: auto, zfs, btrfs, agentharborfs, git, disable
 ```
 
 ### Working Copy Mode

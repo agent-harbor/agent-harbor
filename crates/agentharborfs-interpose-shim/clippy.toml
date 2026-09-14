@@ -1,0 +1,19 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Clippy configuration for agentharborfs-interpose-shim
+#
+# This crate builds a DLL/dylib that is injected into arbitrary target
+# processes (via Detours on Windows, DYLD_INSERT_LIBRARIES on macOS,
+# LD_PRELOAD on Linux). The host process has no tracing subscriber
+# initialised, so the shim uses `eprintln!` directly for its
+# structured per-hook log (see `src/windows/log.rs` for the design).
+# Override the workspace-level ban on `println!`/`eprintln!`.
+
+disallowed-methods = []
+
+# Allow expect in tests (commonly needed)
+allow-expect-in-tests = true
+
+# Allow unwrap in tests (commonly needed)
+allow-unwrap-in-tests = true

@@ -28,7 +28,7 @@ tokio-test = "0.4"
 libsystemd = "0.7"
 
 [target.'cfg(unix)'.dependencies]
-agentfs-core = { workspace = true }
+agentharborfs-core = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-logging = { workspace = true }

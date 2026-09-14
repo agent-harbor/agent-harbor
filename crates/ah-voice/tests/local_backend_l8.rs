@@ -52,11 +52,11 @@ enabled = true
 config_id = "parser-fixture"
 sample_rate_hz = 8000
 suites = ["asr", "tts", "vad", "pipeline"]
-domain_terms = ["AgentFS", "WebUI"]
+domain_terms = ["AgentHarborFS", "WebUI"]
 
 [[voice.bench.cases]]
-id = "agentfs-webui"
-text = "AgentFS checks WebUI"
+id = "agentharborfs-webui"
+text = "AgentHarborFS checks WebUI"
 "#,
     )
     .expect("parse benchmark config");
@@ -74,8 +74,8 @@ text = "AgentFS checks WebUI"
         "log={}",
         log.path.display()
     );
-    assert_eq!(config.domain_terms, ["AgentFS", "WebUI"]);
-    assert_eq!(config.cases[0].id, "agentfs-webui");
+    assert_eq!(config.domain_terms, ["AgentHarborFS", "WebUI"]);
+    assert_eq!(config.cases[0].id, "agentharborfs-webui");
 }
 
 #[test]
@@ -170,7 +170,7 @@ suites = ["asr"]
 
 [[voice.bench.cases]]
 id = "missing-model"
-text = "AgentFS checks WebUI"
+text = "AgentHarborFS checks WebUI"
 "#,
         // Escape backslashes so Windows temp paths are valid TOML basic strings.
         temp_dir.path().display().to_string().replace('\\', "\\\\")
@@ -215,7 +215,7 @@ default_vad = "fixture-vad"
 [[voice.backends.asr]]
 id = "fixture-asr"
 kind = "fixture"
-transcript = "AgentFS checks WebUI"
+transcript = "AgentHarborFS checks WebUI"
 
 [[voice.backends.tts]]
 id = "fixture-tts"
@@ -237,11 +237,11 @@ fn fixture_benchmark_config() -> VoiceBenchmarkConfig {
 config_id = "l8-fixture-golden"
 sample_rate_hz = 16000
 suites = ["asr", "tts", "vad", "pipeline"]
-domain_terms = ["AgentFS", "WebUI"]
+domain_terms = ["AgentHarborFS", "WebUI"]
 
 [[voice.bench.cases]]
-id = "agentfs-webui"
-text = "AgentFS checks WebUI"
+id = "agentharborfs-webui"
+text = "AgentHarborFS checks WebUI"
 "#,
     )
     .expect("parse fixture benchmark config")
@@ -253,8 +253,8 @@ fn fixed_sampler() -> FixedBenchmarkResourceSampler {
 
 fn expected_fixture_json() -> String {
     let case = VoiceBenchmarkCase {
-        id: "agentfs-webui".to_string(),
-        text: "AgentFS checks WebUI".to_string(),
+        id: "agentharborfs-webui".to_string(),
+        text: "AgentHarborFS checks WebUI".to_string(),
     };
     VoiceBenchmarkReport {
         schema_version: 1,
@@ -268,7 +268,7 @@ fn expected_fixture_json() -> String {
             VoiceBenchmarkSuite::Pipeline,
         ],
         cases: vec![case.clone()],
-        domain_terms: vec!["AgentFS".to_string(), "WebUI".to_string()],
+        domain_terms: vec!["AgentHarborFS".to_string(), "WebUI".to_string()],
         runs: vec![
             VoiceBenchmarkRunReport {
                 suite: VoiceBenchmarkSuite::Asr,
@@ -406,7 +406,7 @@ fn expected_domain_recovery() -> DomainTermRecoveryMetrics {
     DomainTermRecoveryMetrics {
         terms: vec![
             DomainTermRecoveryEntry {
-                term: "AgentFS".to_string(),
+                term: "AgentHarborFS".to_string(),
                 in_reference: true,
                 raw_recovered: true,
                 corrected_recovered: true,
@@ -428,5 +428,5 @@ fn expected_domain_recovery() -> DomainTermRecoveryMetrics {
 }
 
 fn expected_fixture_markdown() -> &'static str {
-    "# Voice Benchmark Report\n\n- Config: `l8-fixture-golden`\n- Measurement mode: `Deterministic`\n- Sample rate: `16000` Hz\n- Runs: `4`\n\n| Suite | Backend | Case | Availability | Latency RTF | WER | CER | Domain Recall | TTS RTF | VAD Speech | RSS Δ | CPU Δ ms | Threads Δ | FD Δ |\n| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |\n| asr | `fixture-asr` | `agentfs-webui` | available | 0.010 | 0.000 | 0.000 | 1.000 | - | - | 0 | 0 | 0 | 0 |\n| tts | `fixture-tts` | `agentfs-webui` | available | 0.100 | - | - | - | 0.100 | - | 0 | 0 | 0 | 0 |\n| vad | `fixture-vad` | `agentfs-webui` | available | 0.004 | - | - | - | - | true | 0 | 0 | 0 | 0 |\n| pipeline | `pipeline:fixture-asr+fixture-tts+fixture-vad` | `agentfs-webui` | available | 0.012 | 0.000 | 0.000 | 1.000 | - | true | 0 | 0 | 0 | 0 |\n"
+    "# Voice Benchmark Report\n\n- Config: `l8-fixture-golden`\n- Measurement mode: `Deterministic`\n- Sample rate: `16000` Hz\n- Runs: `4`\n\n| Suite | Backend | Case | Availability | Latency RTF | WER | CER | Domain Recall | TTS RTF | VAD Speech | RSS Δ | CPU Δ ms | Threads Δ | FD Δ |\n| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |\n| asr | `fixture-asr` | `agentharborfs-webui` | available | 0.010 | 0.000 | 0.000 | 1.000 | - | - | 0 | 0 | 0 | 0 |\n| tts | `fixture-tts` | `agentharborfs-webui` | available | 0.100 | - | - | - | 0.100 | - | 0 | 0 | 0 | 0 |\n| vad | `fixture-vad` | `agentharborfs-webui` | available | 0.004 | - | - | - | - | true | 0 | 0 | 0 | 0 |\n| pipeline | `pipeline:fixture-asr+fixture-tts+fixture-vad` | `agentharborfs-webui` | available | 0.012 | 0.000 | 0.000 | 1.000 | - | true | 0 | 0 | 0 | 0 |\n"
 }

@@ -67,7 +67,7 @@ default_vad = "fixture-vad"
 [[voice.backends.asr]]
 id = "fixture-asr"
 kind = "fixture"
-transcript = "Harbor please file the private AgentFS incident"
+transcript = "Harbor please file the private AgentHarborFS incident"
 
 [[voice.backends.vad]]
 id = "fixture-vad"
@@ -108,7 +108,7 @@ kind = "fixture"
     let metadata = read_to_string(&metadata_path).expect("read redacted metadata");
     log.record(&metadata);
 
-    assert!(!metadata.contains("private AgentFS incident"));
+    assert!(!metadata.contains("private AgentHarborFS incident"));
     assert!(!metadata.contains("\"transcript\""));
     assert!(metadata.contains("transcript_hash"));
     assert!(metadata.contains("input_audio_blake3"));
@@ -128,7 +128,7 @@ kind = "fixture"
         "disabled in test",
     );
     let structured = serde_json::to_string(&log_entry).expect("serialize structured log");
-    assert!(!structured.contains("private AgentFS incident"));
+    assert!(!structured.contains("private AgentHarborFS incident"));
     assert!(structured.contains("blake3"));
 }
 

@@ -3,19 +3,19 @@
 #
 # nfpm configuration for agent-harbor-fs (FUSE filesystem host only)
 #
-# This produces a minimal lightweight package containing AgentFS filesystem
+# This produces a minimal lightweight package containing AgentHarborFS filesystem
 # components. Use this package when you need workspace mount/interpose support
 # without the full Agent Harbor CLI and GUI.
 #
 # Contents:
-#   /usr/bin/agentfs-fuse      - Stable launcher for activated payload
-#   /usr/bin/agentfs-daemon    - Stable launcher for activated payload
-#   /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse
+#   /usr/bin/agentharborfs-fuse      - Stable launcher for activated payload
+#   /usr/bin/agentharborfs-daemon    - Stable launcher for activated payload
+#   /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-fuse
 #                          Versioned package-source FUSE host
-#   /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-daemon
-#                          Versioned AgentFS control-plane daemon
-#   /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so
-#                          Versioned LD_PRELOAD shim for AgentFS interpose
+#   /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-daemon
+#                          Versioned AgentHarborFS control-plane daemon
+#   /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentharborfs_interpose_shim.so
+#                          Versioned LD_PRELOAD shim for AgentHarborFS interpose
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-fs.yaml -p deb -t dist/
@@ -34,7 +34,7 @@ maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
 description: |
   Agent Harbor Filesystem Support
 
-  Provides AgentFS mount and interpose components for Agent Harbor
+  Provides AgentHarborFS mount and interpose components for Agent Harbor
   workspaces. This is the base layer for Agent Harbor installations.
 vendor: 'Schelling Point Labs Inc'
 homepage: 'https://github.com/agent-harbor/agent-harbor-public'
@@ -49,27 +49,27 @@ depends:
 # Package contents
 contents:
   - src: ${LAUNCHER_DIR}/agent-harbor-launcher
-    dst: /usr/bin/agentfs-fuse
+    dst: /usr/bin/agentharborfs-fuse
     file_info:
       mode: 0755
 
   - src: ${LAUNCHER_DIR}/agent-harbor-launcher
-    dst: /usr/bin/agentfs-daemon
+    dst: /usr/bin/agentharborfs-daemon
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/agentfs-fuse
-    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse
+  - src: ${BINDIR}/agentharborfs-fuse
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-fuse
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/agentfs-daemon
-    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-daemon
+  - src: ${BINDIR}/agentharborfs-daemon
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-daemon
     file_info:
       mode: 0755
 
-  - src: ${LIBDIR}/libagentfs_interpose_shim.so
-    dst: /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so
+  - src: ${LIBDIR}/libagentharborfs_interpose_shim.so
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentharborfs_interpose_shim.so
     file_info:
       mode: 0644
 

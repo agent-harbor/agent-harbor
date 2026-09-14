@@ -957,7 +957,7 @@ impl Server {
             .route("/tasks/:id/features", get(handlers::tasks::get_features))
             // Task diff (accumulated workspace changes)
             .route("/tasks/:id/diff", get(handlers::tasks::get_task_diff))
-            // AgentFS task-management snapshots
+            // AgentHarborFS task-management snapshots
             .route("/snapshots", get(handlers::snapshots::list_snapshots))
             .route("/snapshots", post(handlers::snapshots::create_snapshot))
             .route(
@@ -978,7 +978,7 @@ impl Server {
                 "/snapshots/:id/directories/*path",
                 post(handlers::snapshots::reject_snapshot_mutation),
             )
-            // AgentFS task-management branches
+            // AgentHarborFS task-management branches
             .route("/branches", get(handlers::branches::list_branches))
             .route("/branches", post(handlers::branches::create_branch))
             .route("/branches/:id/diff", get(handlers::branches::diff_branch))
@@ -999,49 +999,55 @@ impl Server {
             )
             .route("/branches/:id", get(handlers::branches::get_branch))
             .route("/branches/:id", delete(handlers::branches::delete_branch))
-            // AgentFS cross-machine sync: manifests and CAS blobs
+            // AgentHarborFS cross-machine sync: manifests and CAS blobs
             .route(
-                "/agentfs/blobs/:algorithm/:hash",
-                get(handlers::agentfs::read_blob),
+                "/agentharborfs/blobs/:algorithm/:hash",
+                get(handlers::agentharborfs::read_blob),
             )
             .route(
-                "/agentfs/branches/:id/manifest",
-                get(handlers::agentfs::branch_manifest),
+                "/agentharborfs/branches/:id/manifest",
+                get(handlers::agentharborfs::branch_manifest),
             )
             .route(
-                "/agentfs/branches/:id/ahr",
-                get(handlers::agentfs::branch_ahr),
+                "/agentharborfs/branches/:id/ahr",
+                get(handlers::agentharborfs::branch_ahr),
             )
             .route(
-                "/agentfs/snapshots/:id/manifest",
-                get(handlers::agentfs::snapshot_manifest),
+                "/agentharborfs/snapshots/:id/manifest",
+                get(handlers::agentharborfs::snapshot_manifest),
             )
             .route(
-                "/agentfs/snapshots/:id/ahr",
-                get(handlers::agentfs::snapshot_ahr),
+                "/agentharborfs/snapshots/:id/ahr",
+                get(handlers::agentharborfs::snapshot_ahr),
             )
             .route(
-                "/agentfs/branches/:id/status",
-                get(handlers::agentfs::branch_status),
+                "/agentharborfs/branches/:id/status",
+                get(handlers::agentharborfs::branch_status),
             )
-            .route("/agentfs/imports", post(handlers::agentfs::create_import))
             .route(
-                "/agentfs/imports/ahr",
-                post(handlers::agentfs::create_ahr_import)
+                "/agentharborfs/imports",
+                post(handlers::agentharborfs::create_import),
+            )
+            .route(
+                "/agentharborfs/imports/ahr",
+                post(handlers::agentharborfs::create_ahr_import)
                     .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
             )
             .route(
-                "/agentfs/imports/:id",
-                delete(handlers::agentfs::delete_import),
+                "/agentharborfs/imports/:id",
+                delete(handlers::agentharborfs::delete_import),
             )
             .route(
-                "/agentfs/branches/:id/prefetch",
-                post(handlers::agentfs::prefetch_branch),
+                "/agentharborfs/branches/:id/prefetch",
+                post(handlers::agentharborfs::prefetch_branch),
             )
-            .route("/agentfs/share", post(handlers::agentfs::create_share))
             .route(
-                "/agentfs/share/:id",
-                delete(handlers::agentfs::delete_share),
+                "/agentharborfs/share",
+                post(handlers::agentharborfs::create_share),
+            )
+            .route(
+                "/agentharborfs/share/:id",
+                delete(handlers::agentharborfs::delete_share),
             )
             // Editor window focus broker
             .route(

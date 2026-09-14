@@ -237,7 +237,7 @@ test_app_bundle_structure() {
   done
 
   # FSKit extension
-  if [[ -d "$app_path/Contents/Extensions/AgentFSKitExtension.appex" ]]; then
+  if [[ -d "$app_path/Contents/Extensions/AgentHarborFSKitExtension.appex" ]]; then
     pass "FSKit extension present"
   else
     fail "FSKit extension present" "Not found in Contents/Extensions/"
@@ -266,7 +266,7 @@ test_code_signatures() {
   fi
 
   # Check extension signature
-  local ext_path="$app_path/Contents/Extensions/AgentFSKitExtension.appex"
+  local ext_path="$app_path/Contents/Extensions/AgentHarborFSKitExtension.appex"
   if [[ -d "$ext_path" ]]; then
     if codesign -vvv "$ext_path" 2>&1 | grep -q "valid on disk\|satisfies"; then
       pass "FSKit extension signature valid"

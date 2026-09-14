@@ -86,7 +86,7 @@
       names within an Extra, transport-field consistency, unique
       injection targets, and payload paths that stay under the Extra root).
     - Content-addressing computes a `blake3` digest with tagged,
-      length-prefixed framing (the `agentfs-cas` idiom) over the manifest
+      length-prefixed framing (the `agentharborfs-cas` idiom) over the manifest
       and — for `load_extra` — the payload bytes, so `content_address()`
       changes when a skill file changes. `VersionIdentity` combines
       `name` + `version` + content hash and renders as

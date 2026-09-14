@@ -300,7 +300,7 @@ test_extension_signature() {
   local app_path="$1"
   blue "Checking FSKit extension signature..."
 
-  local extension_path="$app_path/Contents/Extensions/AgentFSKitExtension.appex"
+  local extension_path="$app_path/Contents/Extensions/AgentHarborFSKitExtension.appex"
 
   if [[ ! -d "$extension_path" ]]; then
     warn "FSKit extension not found at $extension_path"
@@ -317,7 +317,7 @@ test_extension_signature() {
   fi
 
   if [[ $verify_exit -eq 0 ]]; then
-    pass "Extension signature valid (AgentFSKitExtension.appex)"
+    pass "Extension signature valid (AgentHarborFSKitExtension.appex)"
   else
     fail "Extension signature valid" "$verify_output"
     return 1
@@ -497,7 +497,7 @@ test_entitlements() {
   fi
 
   # Check extension entitlements
-  local extension_path="$app_path/Contents/Extensions/AgentFSKitExtension.appex"
+  local extension_path="$app_path/Contents/Extensions/AgentHarborFSKitExtension.appex"
   if [[ -d "$extension_path" ]]; then
     local ext_entitlements
     ext_entitlements=$(codesign -d --entitlements - "$extension_path" 2>&1 || true)
@@ -652,7 +652,7 @@ test_provisioning_profiles() {
   fi
 
   # Check extension provisioning profile
-  local ext_profile="$app_path/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile"
+  local ext_profile="$app_path/Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/embedded.provisionprofile"
   if [[ -f "$ext_profile" ]]; then
     has_ext_profile=true
     pass "FSKit extension provisioning profile present"
@@ -668,7 +668,7 @@ test_provisioning_profiles() {
       fi
     fi
   else
-    if [[ -d "$app_path/Contents/Extensions/AgentFSKitExtension.appex" ]]; then
+    if [[ -d "$app_path/Contents/Extensions/AgentHarborFSKitExtension.appex" ]]; then
       warn "No FSKit extension provisioning profile"
       info "(Required for production distribution with FSKit entitlements)"
     fi
@@ -700,7 +700,7 @@ test_consistent_signing() {
   local all_consistent=true
 
   # Check extension Team ID
-  local extension_path="$app_path/Contents/Extensions/AgentFSKitExtension.appex"
+  local extension_path="$app_path/Contents/Extensions/AgentHarborFSKitExtension.appex"
   if [[ -d "$extension_path" ]]; then
     local ext_team
     ext_team=$(codesign -dvv "$extension_path" 2>&1 | grep "^TeamIdentifier=" | cut -d= -f2-)

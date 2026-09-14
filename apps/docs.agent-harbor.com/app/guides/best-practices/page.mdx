@@ -152,7 +152,7 @@ ah task create --agent claude --instances 3 --prompt "Find and fix all memory le
 | -------------------------- | -------------------- |
 | Linux with ZFS             | `zfs`                |
 | Linux with Btrfs           | `btrfs`              |
-| Cross-platform consistency | `agentfs`            |
+| Cross-platform consistency | `agentharborfs`      |
 | Simple/universal fallback  | `git`                |
 
 ### Use Eager Mode on User Machines
@@ -160,7 +160,7 @@ ah task create --agent claude --instances 3 --prompt "Find and fix all memory le
 When working on your development machine with background processes:
 
 ```bash
-ah agent start --agent claude --fs-snapshots agentfs --overlay-materialization eager --prompt "Task"
+ah agent start --agent claude --fs-snapshots agentharborfs --overlay-materialization eager --prompt "Task"
 ```
 
 This prevents background file sync or IDE indexing from affecting the agent's view.

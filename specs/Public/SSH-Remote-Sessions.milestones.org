@@ -10,21 +10,21 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Run an Agent Harbor agentic session locally while its filesystem operations and launched commands execute on a remote machine reached over SSH, by pointing the AgentFS interpose shim and the command-trace passthrough recorder at a remote daemon instead of a local one. Cover Linux, macOS, and Windows SSH servers.
-  :related_specs: SSH-Remote-Sessions.md, Command-Execution-Tracing.md, ah-agent-record.md, AgentFS/AgentFS.md, AgentFS/AgentFS-Control-Messages.md, AgentFS/AgentFS-Per-process-FS-mounts.md, Managed-Agent-Sandbox-Executor.md, Executor-Enrollment.md, CLI.md
+  :initiative_goals: Run an Agent Harbor agentic session locally while its filesystem operations and launched commands execute on a remote machine reached over SSH, by pointing the AgentHarborFS interpose shim and the command-trace passthrough recorder at a remote daemon instead of a local one. Cover Linux, macOS, and Windows SSH servers.
+  :related_specs: SSH-Remote-Sessions.md, Command-Execution-Tracing.md, ah-agent-record.md, AgentHarborFS/AgentHarborFS.md, AgentHarborFS/AgentHarborFS-Control-Messages.md, AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md, Managed-Agent-Sandbox-Executor.md, Executor-Enrollment.md, CLI.md
   :END:
 
   This initiative implements the design in ~SSH-Remote-Sessions.md~: an
   ~ah task --remote user@host~ session where the local agent's file syscalls and
-  command launches are forwarded to a remote AgentFS daemon over an SSH-tunneled
+  command launches are forwarded to a remote AgentHarborFS daemon over an SSH-tunneled
   channel. The remote machine is the source of truth for both files and process
   execution; the local machine runs only the agent and the two interpose shims.
 
   The plan reuses the existing building blocks heavily — ~ah-remote-exec~ (SSH),
-  ~agentfs-proto~/~agentfs-daemon~ (FS interpose), ~ah-recorder~ (PTY spawn +
+  ~agentharborfs-proto~/~agentharborfs-daemon~ (FS interpose), ~ah-recorder~ (PTY spawn +
   stream + recording) — and introduces three genuinely new pieces:
 
-  1. A *remote-session daemon* binary/mode bundling the AgentFS FS service and a
+  1. A *remote-session daemon* binary/mode bundling the AgentHarborFS FS service and a
      command-exec service.
   2. An *FD-less proxy mode* for the FS interpose path (SCM_RIGHTS cannot cross
      SSH), wiring the already-defined ~FsRequest::Read/Write~ verbs end-to-end.
@@ -48,14 +48,14 @@
    :END:
 
    Stand up the binary that the remote host will run, bundling the existing
-   AgentFS daemon as a FS service plus a command-exec service placeholder, with a
+   AgentHarborFS daemon as a FS service plus a command-exec service placeholder, with a
    handshake capability that advertises remote/FD-less mode. No SSH yet — exercise
    it over a local Unix socket.
 
 *** Deliverables
-    - [ ] New crate/binary ~ah-remote-session-daemon~ (or an ~agentfs-daemon --mode remote-session~ flag — choose during M0) that embeds ~AgentFsDaemon~ (~crates/agentfs-daemon~) for the FS service and reserves a second listener for the command-exec service.
-    - [ ] CLI surface: ~<socket-path>~, ~--workdir~, ~--lower-dir/--upper-dir~ (passthrough to AgentFS), ~--command-exec-socket <path>~, ~--log-file~, ~--idle-timeout~; prints a machine-readable "ready" line (socket paths) on stdout for the launcher to parse.
-    - [ ] Extend ~HandshakeData~ (~crates/agentfs-proto~) with a ~remote~ capability/feature flag; daemon advertises FD-less FS mode + command-exec availability; shim/client reject a mismatch with a clear error instead of attempting SCM_RIGHTS.
+    - [ ] New crate/binary ~ah-remote-session-daemon~ (or an ~agentharborfs-daemon --mode remote-session~ flag — choose during M0) that embeds ~AgentHarborFsDaemon~ (~crates/agentharborfs-daemon~) for the FS service and reserves a second listener for the command-exec service.
+    - [ ] CLI surface: ~<socket-path>~, ~--workdir~, ~--lower-dir/--upper-dir~ (passthrough to AgentHarborFS), ~--command-exec-socket <path>~, ~--log-file~, ~--idle-timeout~; prints a machine-readable "ready" line (socket paths) on stdout for the launcher to parse.
+    - [ ] Extend ~HandshakeData~ (~crates/agentharborfs-proto~) with a ~remote~ capability/feature flag; daemon advertises FD-less FS mode + command-exec availability; shim/client reject a mismatch with a clear error instead of attempting SCM_RIGHTS.
     - [ ] Per-session scratch dir + socket creation at mode ~0600~; clean teardown (remove sockets/scratch, reap children) on signal and on idle timeout.
     - [ ] Peer-credential check (~SO_PEERCRED~/~getpeereid~) on each accepted connection.
 
@@ -134,9 +134,9 @@
    and is swept closed on disconnect.
 
 *** Deliverables
-    - [X] Handle the ~FsRequest~ union in ~agentfs-daemon~'s ~handle_client_connection~ interpose loop (today only the ~FdOpen~ family is served there): ~Open/Create~ → ~FsHandleResponse~ (opaque handle id), ~Read~ → ~FsDataResponse~, ~Write~ → ~FsWrittenResponse~, ~Close~, plus ~GetAttr/Mkdir/Unlink/ReadDir~.
+    - [X] Handle the ~FsRequest~ union in ~agentharborfs-daemon~'s ~handle_client_connection~ interpose loop (today only the ~FdOpen~ family is served there): ~Open/Create~ → ~FsHandleResponse~ (opaque handle id), ~Read~ → ~FsDataResponse~, ~Write~ → ~FsWrittenResponse~, ~Close~, plus ~GetAttr/Mkdir/Unlink/ReadDir~.
     - [X] Daemon-side handle table mapping handle ids → ~FsCore~ open files, with per-session lifetime and cleanup on disconnect.
-    - [X] Shim remote mode (~AGENTFS_INTERPOSE_REMOTE=1~): on file open, request a handle id instead of an FD; route ~read/pread/write/pwrite/lseek/close~ to ~FsRequest~ verbs; keep metadata ops (~Stat/Lstat/Readlink/dir enumeration/xattrs~) on their existing FD-less round-trips.
+    - [X] Shim remote mode (~AGENTHARBORFS_INTERPOSE_REMOTE=1~): on file open, request a handle id instead of an FD; route ~read/pread/write/pwrite/lseek/close~ to ~FsRequest~ verbs; keep metadata ops (~Stat/Lstat/Readlink/dir enumeration/xattrs~) on their existing FD-less round-trips.
     - [X] Enforce the "no silent fallback to real syscalls" invariant in remote mode (no local mount exists; unhandled ops return an explicit errno).
     - [X] Map all relevant POSIX errno values across the wire (ENOENT/EACCES/EIO/EBADF/...).
 
@@ -164,39 +164,39 @@
 *** Verification
     - test_name: fsrequest_handlers_unit_against_fscore
       description: (Layer 1) FsRequest::Open/Read/Write/Close/GetAttr/Mkdir/Unlink/ReadDir handlers exercised directly against an in-memory FsCore, no shim and no network
-      file: crates/agentfs-daemon/tests/m2_fsrequest_handlers.rs
+      file: crates/agentharborfs-daemon/tests/m2_fsrequest_handlers.rs
       status: passed
     - test_name: remote_fs_read_write_roundtrip_matches_local
-      description: (Layer 2, no SSH) With AGENTFS_INTERPOSE_REMOTE=1 against a local Unix socket, open/write/seek/read/close yields byte-identical results to a local FD-passing AgentFS interpose session (agentfs-e2e-tests)
-      file: crates/agentfs-e2e-tests/src/lib.rs
+      description: (Layer 2, no SSH) With AGENTHARBORFS_INTERPOSE_REMOTE=1 against a local Unix socket, open/write/seek/read/close yields byte-identical results to a local FD-passing AgentHarborFS interpose session (agentharborfs-e2e-tests)
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
       status: passed
     - test_name: remote_fs_metadata_and_readdir_parity
-      description: stat/lstat/readlink and directory enumeration over remote mode match local AgentFS results
-      file: crates/agentfs-e2e-tests/src/lib.rs
+      description: stat/lstat/readlink and directory enumeration over remote mode match local AgentHarborFS results
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
       status: passed
     - test_name: remote_fs_no_scm_rights_used
       description: In remote mode the shim never sends/receives an FD over SCM_RIGHTS; handle ids are used throughout
-      file: crates/agentfs-e2e-tests/src/lib.rs
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
       status: passed
     - test_name: remote_fs_errno_propagation
       description: Opening a missing path / writing a read-only handle returns the correct errno to the local caller
-      file: crates/agentfs-e2e-tests/src/lib.rs
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
       status: passed
     - test_name: fsrequest_open_truncate_and_truncate_by_handle_unit
       description: (Layer 1, Gap A+B) O_TRUNC-on-open zeroes the backing content and the FsRequest::Truncate verb grows/shrinks an open handle, both against an in-memory FsCore; a shorter rewrite leaves no stale tail and a bad handle returns EBADF/EINVAL
-      file: crates/agentfs-daemon/tests/m2_fsrequest_handlers.rs
+      file: crates/agentharborfs-daemon/tests/m2_fsrequest_handlers.rs
       status: passed
     - test_name: remote_fs_otrunc_rewrite_parity
       description: (Layer 2, Gap A) Reopening a pre-existing file with O_WRONLY|O_TRUNC and writing a shorter payload leaves NO stale tail in FD-less remote mode — byte-identical to the local FD-passing oracle
-      file: crates/agentfs-e2e-tests/src/lib.rs
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
       status: passed
     - test_name: remote_fs_writev_readv_parity
       description: (Layer 2, Gap B) A writev/readv write+read in remote mode matches the local FD-passing oracle byte-for-byte, proving vectored I/O is forwarded to FsRequest::{Write,Read} rather than hitting the placeholder memfd
-      file: crates/agentfs-e2e-tests/src/lib.rs
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
       status: passed
     - test_name: remote_fs_unsupported_op_errno
       description: (Layer 2, Gap B) mmap on a remote placeholder fd fails with an explicit errno (ENODEV) instead of silently mapping the empty placeholder memfd; local FD-passing mode succeeds as a positive control
-      file: crates/agentfs-e2e-tests/src/lib.rs
+      file: crates/agentharborfs-e2e-tests/src/lib.rs
       status: passed
 
 ** M3: Remote command execution + PtySource::Remote (Linux)
@@ -207,7 +207,7 @@
    Forward intercepted commands to the remote daemon, which spawns them under a
    PTY (reusing the ah-recorder backend) and streams events back; the local
    recorder consumes the stream through a new PtySource. Remote children share the
-   agent's AgentFS via the daemon loopback socket.
+   agent's AgentHarborFS via the daemon loopback socket.
 
 *** Deliverables
     - [X] Command-exec service in the remote daemon: ~Spawn{argv,env,cwd,size}~ → handle, using ~ah-recorder~'s ~PtyRecorder~/~portable-pty~ backend; ~Input~, ~Resize~, ~Signal/Kill~; stream ~PtyEvent::{Data,Resize,Exit}~ frames (reuse ~TaskManagerMessage~ framing).
@@ -233,9 +233,9 @@
       description: A remote command exiting non-zero reports the correct status locally
       file: crates/ah-remote-session-daemon/tests/m3_command_exec.rs
       status: passed
-    - test_name: remote_child_shares_agent_fs_view
+    - test_name: remote_child_shares_agent_harbor_fs_view
       description: A file written by the agent (forwarded FS) is visible to a remotely-executed command, and vice versa, within one session
-      file: crates/agentfs-e2e-tests/tests/m3_remote_fs_view.rs
+      file: crates/agentharborfs-e2e-tests/tests/m3_remote_fs_view.rs
       status: passed
 
 ** M4: ah task --remote integration (Linux vertical slice)
@@ -331,7 +331,7 @@
     - [X] Orphan/scratch reaper on the remote; checksum-pinned binary provenance recorded in the local session. (Managed ~RemoteSession~ launches always resolve and validate a finite idle timeout before SSH side effects: omission defaults to 3600 seconds, explicit values are restricted to 1..604800, and the launch command always carries ~--idle-timeout~. The daemon reaps in-flight command-exec children on client disconnect and shutdown and self-removes its sockets, deployed binary, logs, and scratch dir via ~--cleanup-scratch-dir~. ~RemoteSession::Drop~ tears down local forwards/ControlMaster and relies on the bounded idle policy for remote cleanup; SSH disconnect alone is not treated as a daemon lifecycle signal. The standalone daemon retains an explicit no-timeout mode only for externally supervised use. ~RemoteSession::daemon_sha256()~ records the deployed-binary checksum.)
     - [ ] Supervise local SSH forwards for detached ~ah task --remote~ sessions through agent exit. (The adapter currently uses ~mem::forget(RemoteSession)~ so the multiplexer-hosted agent can outlive the launcher. The finite daemon timeout now bounds all remote resources, but it cannot terminate the intentionally detached local ~ssh -N -L~ processes or ControlMaster. A follow-up must transfer these handles to a process-lifetime supervisor and prove cleanup after both normal agent exit and launcher crash.)
     - [X] Windows named-pipe ACL + POSIX socket-mode hardening review; peer-cred enforcement audit. (POSIX side: a focused audit test asserts the live daemon's FS + command-exec sockets are mode ~0600~ under a ~0700~ scratch dir and that a different-uid connection is refused — a real cross-uid refusal through the live accept loop under root, else the wired-in ~peer_uid_allowed~ predicate plus a same-uid admission proof. The Windows named-pipe ACL half is Windows-only and is deferred to M6.)
-    - [X] Performance: benchmark remote vs local AgentFS for a small-file build; confirm remote-local command I/O does not cross the network; add metadata-prefetch/write-coalescing if the budget requires it. (A representative agent-side FS round-trip workload over the *forwarded* socket is timed against a generous, documented budget that guards against pathological regressions; a remote command writes+reads a 64 KiB file served entirely remote-local — confirmed via an independent SSH probe — never crossing the forwarded FS socket. Metadata-prefetch/write-coalescing was not required to meet the budget and remains a deferred follow-up per §8.3.)
+    - [X] Performance: benchmark remote vs local AgentHarborFS for a small-file build; confirm remote-local command I/O does not cross the network; add metadata-prefetch/write-coalescing if the budget requires it. (A representative agent-side FS round-trip workload over the *forwarded* socket is timed against a generous, documented budget that guards against pathological regressions; a remote command writes+reads a 64 KiB file served entirely remote-local — confirmed via an independent SSH probe — never crossing the forwarded FS socket. Metadata-prefetch/write-coalescing was not required to meet the budget and remains a deferred follow-up per §8.3.)
 
 *** Verification
     - test_name: remote_session_survives_transient_disconnect
@@ -383,7 +383,7 @@
    agent-side I/O path.
 
 *** Deliverables
-    - [X] *(Test A — all agents over local SSH)* Add an execution-location dimension ~RemoteMode { Local, SshLocalhost }~ to a per-agent matrix and replay one canonical scenario that **edits a file *and* launches a command** against the local sshd fixture (M1), mocking only the LLM. Assert: the agent's ~.ahr~ recording equals the ~Local~ cell (parity oracle), the agent connected to the remote daemon, and command-launched file effects landed remote-side (served remote-local, not over the network). ~#[ignore]~ only genuinely-impossible cells, never failing ones. *Implemented as a focused test* (~crates/ah-cli/tests/remote_agent_matrix.rs~) driving the real ~ah task --remote~ wiring (~RemoteSession~ over ~LocalSshd~ + ~remote_agent_env~ + the real ~ah agent record~ → ~ah tui acp-client~ → ~mock-agent~ stack) rather than extending ~acp-client-runs-scenario~: that harness's ACP client executes file/terminal ops *in-process*, which cannot be retro-interposed by the ~ah task --remote~ shim model (see the test's module docs). ~mock-agent~ runs for real in both cells; the real external ACP agents (opencode/codex/claude/goose) are ~#[ignore]~'d — they need the LLM API Proxy stack *and* a daemon-side workspace overlay the M1 ~RemoteSession~ does not yet configure. *(Also closed a prerequisite gap: ~RemoteSession~ now deploys the ~agentfs-interpose-shim~ alongside the daemon and passes ~--fs-shim-path~ so command-exec children share the agent's ~FsCore~ over the daemon loopback — §4.6; proven by ~remote_session_child_shares_agent_fs_view~ in ~crates/agentfs-e2e-tests/tests/m8_remote_session_fs_view.rs~, the real-~RemoteSession~ analog of M3's in-process ~remote_child_shares_agent_fs_view~.)
+    - [X] *(Test A — all agents over local SSH)* Add an execution-location dimension ~RemoteMode { Local, SshLocalhost }~ to a per-agent matrix and replay one canonical scenario that **edits a file *and* launches a command** against the local sshd fixture (M1), mocking only the LLM. Assert: the agent's ~.ahr~ recording equals the ~Local~ cell (parity oracle), the agent connected to the remote daemon, and command-launched file effects landed remote-side (served remote-local, not over the network). ~#[ignore]~ only genuinely-impossible cells, never failing ones. *Implemented as a focused test* (~crates/ah-cli/tests/remote_agent_matrix.rs~) driving the real ~ah task --remote~ wiring (~RemoteSession~ over ~LocalSshd~ + ~remote_agent_env~ + the real ~ah agent record~ → ~ah tui acp-client~ → ~mock-agent~ stack) rather than extending ~acp-client-runs-scenario~: that harness's ACP client executes file/terminal ops *in-process*, which cannot be retro-interposed by the ~ah task --remote~ shim model (see the test's module docs). ~mock-agent~ runs for real in both cells; the real external ACP agents (opencode/codex/claude/goose) are ~#[ignore]~'d — they need the LLM API Proxy stack *and* a daemon-side workspace overlay the M1 ~RemoteSession~ does not yet configure. *(Also closed a prerequisite gap: ~RemoteSession~ now deploys the ~agentharborfs-interpose-shim~ alongside the daemon and passes ~--fs-shim-path~ so command-exec children share the agent's ~FsCore~ over the daemon loopback — §4.6; proven by ~remote_session_child_shares_agent_harbor_fs_view~ in ~crates/agentharborfs-e2e-tests/tests/m8_remote_session_fs_view.rs~, the real-~RemoteSession~ analog of M3's in-process ~remote_child_shares_agent_harbor_fs_view~.)
     - [ ] *(Test B — remote ops against each guest OS)* New VM-backed suite ~tests/e2e-tests/remote-ssh-vm-e2e/~ (sibling to ~fleet-vm-e2e/~) using ~crates/ah-harness-vm~ — ~VMInstance~ (Ubuntu), ~darwin::DarwinVMInstance~ (macOS), ~windows::WindowsVMInstance~ (Windows), whose images already provision sshd + keys/credentials. With each guest OS as the SSH **server**, run one canonical remote session (deploy daemon → forward → scenario with edits + commands) and assert recording/FS parity. Gated like other VM suites (CI/nightly, env-var/label; VM-specific infra, not the host full-suite).
     - [ ] Aggregate the host-runnable Layer-1 unit suite (transport forward helper, ~FsRequest~ handlers, ~PtySource::Remote~ loop, proto round-trips) behind a discoverable tag so it runs in standard ~just test-rust~ without SSH or VMs.
     - [ ] Finalize ~SSH-Remote-Sessions.md~ (mark sections Stable), CLI docs for ~ah task --remote~, and a troubleshooting guide (auth, OS probe, PTY limits, latency expectations).
@@ -406,16 +406,16 @@
 
 * Design correction (2026-06-27): in-place default + ~ah ssh~ rebrand
   :PROPERTIES:
-  :note: Reframes M2/M3 AgentFS overlay as the OPT-IN backend; adds the in-place default server, the ah ssh/ah winrm rebrand, and internet binary provisioning. See SSH-Remote-Sessions.md §1.1–1.3.
+  :note: Reframes M2/M3 AgentHarborFS overlay as the OPT-IN backend; adds the in-place default server, the ah ssh/ah winrm rebrand, and internet binary provisioning. See SSH-Remote-Sessions.md §1.1–1.3.
   :END:
 
-  M0–M8 built the remote session on the AgentFS *overlay* server (the daemon
-  embeds ~AgentFsDaemon~ and serves ~FsRequest~ against an in-memory ~FsCore~).
+  M0–M8 built the remote session on the AgentHarborFS *overlay* server (the daemon
+  embeds ~AgentHarborFsDaemon~ and serves ~FsRequest~ against an in-memory ~FsCore~).
   Per the corrected design (spec §1.1) the client-side interpose is reused but
   the server backend is *pluggable*, and the **default is in-place mode**: a
   custom server that applies the forwarded ~FsRequest~ ops and commands directly
   to the remote's real filesystem (no overlay, no workspace population). The
-  overlay/sandbox servers become opt-in (~--agentfs~/~--sandbox~). M9–M11 below
+  overlay/sandbox servers become opt-in (~--agentharborfs~/~--sandbox~). M9–M11 below
   implement this; M5/M6 (now macOS via ~ah ssh~ / Windows via ~ah winrm~) and
   M8 Test B remain.
 
@@ -426,14 +426,14 @@
 
    A pluggable daemon backend that serves the existing handle-based ~FsRequest~
    verbs and the command-exec service **directly against the remote's real
-   filesystem**, selected by default (overlay used only under ~--agentfs~).
+   filesystem**, selected by default (overlay used only under ~--agentharborfs~).
 
 *** Deliverables
-    - [X] Introduce an ~FsBackend~ seam in ~ah-remote-session-daemon~: ~InPlace~ (real syscalls on real paths, rooted at ~--workdir~) vs ~Agentfs~ (the existing ~FsCore~ overlay). The daemon selects per a ~--mode in-place|agentfs~ flag (default ~in-place~).
+    - [X] Introduce an ~FsBackend~ seam in ~ah-remote-session-daemon~: ~InPlace~ (real syscalls on real paths, rooted at ~--workdir~) vs ~AgentHarborFs~ (the existing ~FsCore~ overlay). The daemon selects per a ~--mode in-place|agentharborfs~ flag (default ~in-place~).
     - [X] In-place FS handlers: ~FsRequest::{Open,Create,Read,Write,Close,GetAttr,Mkdir,Unlink,ReadDir,Truncate}~ performed with real `libc`/`std::fs` calls on the (workdir-resolved) real path; faithful errno propagation; honour the O_TRUNC/append/positional semantics M2 established.
     - [X] In-place command-exec: spawn the command directly on the remote against the real FS (no loopback FS-shim injection needed — the agent's forwarded ops and the command both hit the same real FS), reusing the M3 PTY relay.
     - [X] Path safety: confine in-place resolution under ~--workdir~ (reject escapes) unless explicitly unconfined.
-    - [X] Default wiring: ~RemoteSession~/~ah ssh~ launch the daemon in in-place mode and do NOT deploy the interpose shim (only needed for ~--agentfs~/~--sandbox~).
+    - [X] Default wiring: ~RemoteSession~/~ah ssh~ launch the daemon in in-place mode and do NOT deploy the interpose shim (only needed for ~--agentharborfs~/~--sandbox~).
 
 *** Verification
     - test_name: inplace_fs_handlers_unit_against_tmpdir
@@ -456,14 +456,14 @@
 
 *** Deliverables
     - [X] New ~ah ssh user@host[:port]~ command (primary remote entry point) wrapping the M4 RemoteSession wiring; default in-place mode + no sandbox. Added as a top-level ~Commands::Ssh(ssh::SshArgs)~ (~crates/ah-cli/src/ssh.rs~, registered in ~crates/ah-cli/src/lib.rs~ + dispatched in ~crates/ah-cli/src/main.rs~). It builds a ~TaskCreateArgs~ and funnels through the SAME launch path as ~ah task --remote~, so the resolved config is identical.
-    - [X] ~--agentfs~ and ~--sandbox <profile>~ knobs select the overlay/sandbox backends (M2/M3 path); ~--workdir~, ~--key/--password/--agent-auth~, ~--os~. Mode knobs live in ~RemoteModeArgs~ (~crates/ah-cli/src/remote.rs~) and resolve via ~resolve_remote_mode~ to a ~ResolvedRemoteMode { server_mode, sandbox_profile }~ (in-place default; ~--agentfs~/~--sandbox~ → overlay). *~--sandbox <profile>~ selects the overlay backend and records the profile, but applying the platform sandbox profile on the remote is NOT yet implemented — the daemon runs the overlay WITHOUT the profile and a clear warning is emitted (not faked). Remote-side sandbox-profile application is deferred (M6/hardening).*
-    - [X] Retain ~ah task --remote~ as an alias mapping to the ~ah ssh~ path. Both funnel through ~resolve_remote_session~ (~crates/ah-cli/src/remote.rs~), producing an identical ~ResolvedRemoteSession~ (transport + host/auth + in-place default backend). ~open_remote_session_and_env~ (~crates/ah-cli/src/task.rs~) was flipped from the pinned ~ServerMode::Agentfs~ to the resolved mode (in-place default).
+    - [X] ~--agentharborfs~ and ~--sandbox <profile>~ knobs select the overlay/sandbox backends (M2/M3 path); ~--workdir~, ~--key/--password/--agent-auth~, ~--os~. Mode knobs live in ~RemoteModeArgs~ (~crates/ah-cli/src/remote.rs~) and resolve via ~resolve_remote_mode~ to a ~ResolvedRemoteMode { server_mode, sandbox_profile }~ (in-place default; ~--agentharborfs~/~--sandbox~ → overlay). *~--sandbox <profile>~ selects the overlay backend and records the profile, but applying the platform sandbox profile on the remote is NOT yet implemented — the daemon runs the overlay WITHOUT the profile and a clear warning is emitted (not faked). Remote-side sandbox-profile application is deferred (M6/hardening).*
+    - [X] Retain ~ah task --remote~ as an alias mapping to the ~ah ssh~ path. Both funnel through ~resolve_remote_session~ (~crates/ah-cli/src/remote.rs~), producing an identical ~ResolvedRemoteSession~ (transport + host/auth + in-place default backend). ~open_remote_session_and_env~ (~crates/ah-cli/src/task.rs~) was flipped from the pinned ~ServerMode::AgentHarborFs~ to the resolved mode (in-place default).
     - [X] Scaffold ~ah winrm~ as the Windows/WinRM sibling (transport stub + shared session model; full Windows support is M6). Added as ~Commands::Winrm(ssh::WinrmArgs)~ sharing ~SshArgs~'s surface with ~RemoteTransport::Winrm~; it parses + resolves identically, and opening a session returns the documented typed ~RemoteTransportError::WinrmNotYetImplemented~ (message references M6).
-    - [X] Docs: update ~CLI.md~ + the remote-sessions guide for ~ah ssh~/~ah winrm~ and the modes. ~specs/Public/CLI.md~ (new ~ah ssh~/~ah winrm~ section + ~ah task --remote~ alias section) and ~docs/guides/remote-sessions.md~ (retitled to ~ah ssh~, modes section, in-place default, ~--agentfs~/~--sandbox~ examples, WinRM note).
+    - [X] Docs: update ~CLI.md~ + the remote-sessions guide for ~ah ssh~/~ah winrm~ and the modes. ~specs/Public/CLI.md~ (new ~ah ssh~/~ah winrm~ section + ~ah task --remote~ alias section) and ~docs/guides/remote-sessions.md~ (retitled to ~ah ssh~, modes section, in-place default, ~--agentharborfs~/~--sandbox~ examples, WinRM note).
 
 *** Verification
     - test_name: ah_ssh_command_defaults_to_inplace_no_sandbox
-      description: ah ssh resolves to in-place mode with no sandbox by default; --agentfs/--sandbox flip the backend (asserts on the resolved ServerMode + sandbox profile, incl. the mutually-exclusive and empty-profile rejections)
+      description: ah ssh resolves to in-place mode with no sandbox by default; --agentharborfs/--sandbox flip the backend (asserts on the resolved ServerMode + sandbox profile, incl. the mutually-exclusive and empty-profile rejections)
       file: crates/ah-cli/tests/ah_ssh_m10.rs
       status: passed
     - test_name: ah_task_remote_alias_maps_to_ah_ssh
@@ -535,7 +535,7 @@
       ~crates/ah-cli/src/agent/start.rs~ injected the command-trace shim into the
       agent's ~LD_PRELOAD~ by reading ~ah~'s OWN (empty) process env
       (~prepend_path_var~ → ~std::env::var~) and then ~config.env("LD_PRELOAD", …)~,
-      which OVERWROTE the AgentFS FS-interpose shim that ~remote::remote_agent_env~
+      which OVERWROTE the AgentHarborFS FS-interpose shim that ~remote::remote_agent_env~
       had already set on the agent config — so a remote agent loaded only the
       command-trace shim and its file edits leaked to the LOCAL disk. New helper
       ~prepend_path_var_in_config~ merges the shim with the value ALREADY pending
@@ -1342,7 +1342,7 @@
   // tests/e2e-tests/acp-client-runs-scenario/src/remote_mode.rs (new)
   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
   pub enum RemoteMode {
-      /// Agent + AgentFS run locally (today's behavior) — the parity oracle.
+      /// Agent + AgentHarborFS run locally (today's behavior) — the parity oracle.
       Local,
       /// Agent runs locally; FS + commands forwarded to a daemon reached over
       /// `ssh localhost` (the local sshd fixture from M1).

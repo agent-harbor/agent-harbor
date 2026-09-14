@@ -10,7 +10,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-# SSZ serialization (matching agentfs-proto)
+# SSZ serialization (matching agentharborfs-proto)
 ethereum_ssz = "0.8"
 ethereum_ssz_derive = "0.8"
 hex = "0.4"

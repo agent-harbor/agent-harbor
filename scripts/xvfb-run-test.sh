@@ -219,7 +219,7 @@ export DISPLAY=":$DISPLAY_NUM"
 # takes a singleton pid-file lock below XDG_RUNTIME_DIR. Give WezTerm both a
 # private socket and a private child-only runtime namespace without changing
 # the wrapper's XDG_RUNTIME_DIR, which is also the discovery namespace for
-# unrelated services such as AgentFS.
+# unrelated services such as AgentHarborFS.
 _runtime_parent="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
 if [[ ! -d "$_runtime_parent" ]] || [[ ! -w "$_runtime_parent" ]]; then
   _runtime_parent="${TMPDIR:-/tmp}"

@@ -73,7 +73,7 @@ local function session_id(session)
 end
 
 local function branch_id(session)
-  return get(session, "agentfsBranchId") or get(session, "agentfs_branch_id")
+  return get(session, "agentharborfsBranchId") or get(session, "agentharborfs_branch_id")
 end
 
 local function branch_metadata_id(branch)
@@ -614,15 +614,15 @@ local function encode_path_segments(value)
   return table.concat(segments, "/")
 end
 
-local function agentfs_uri_from_text(text)
-  return tostring(text or ""):match("agentfs://[^%s%)%>'\"]+")
+local function agentharborfs_uri_from_text(text)
+  return tostring(text or ""):match("agentharborfs://[^%s%)%>'\"]+")
 end
 
-local function parse_agentfs_uri(uri)
-  if type(uri) ~= "string" or not uri:find("^agentfs://") then
+local function parse_agentharborfs_uri(uri)
+  if type(uri) ~= "string" or not uri:find("^agentharborfs://") then
     return nil
   end
-  local body = uri:sub(#"agentfs://" + 1)
+  local body = uri:sub(#"agentharborfs://" + 1)
   local parts = {}
   for segment in body:gmatch("[^/]+") do
     table.insert(parts, uri_unescape(segment))
@@ -647,13 +647,13 @@ local function parse_agentfs_uri(uri)
   }
 end
 
--- Rewrite an `agentfs://branches/<name>/...` URI embedded in card text to its
--- canonical `agentfs://<branch-id>/...` form. Cross-task previews are keyed by
+-- Rewrite an `agentharborfs://branches/<name>/...` URI embedded in card text to its
+-- canonical `agentharborfs://<branch-id>/...` form. Cross-task previews are keyed by
 -- branch id, so a card that references another task's branch by NAME must be
 -- normalized against the shared `state.branches` cache. Returns the URI
 -- unchanged when it is already an id or the branch cannot be resolved yet.
-local function normalize_agentfs_uri(uri)
-  local parsed = parse_agentfs_uri(uri)
+local function normalize_agentharborfs_uri(uri)
+  local parsed = parse_agentharborfs_uri(uri)
   if not parsed then
     return uri
   end
@@ -662,7 +662,7 @@ local function normalize_agentfs_uri(uri)
     if branch_metadata_id(branch) == ref or branch_name(branch) == ref then
       local id = branch_metadata_id(branch)
       if id and id ~= ref and parsed.path and parsed.path ~= "" then
-        return "agentfs://" .. path_escape_local(id) .. "/" .. encode_path_segments(parsed.path)
+        return "agentharborfs://" .. path_escape_local(id) .. "/" .. encode_path_segments(parsed.path)
       end
       return uri
     end
@@ -671,13 +671,13 @@ local function normalize_agentfs_uri(uri)
 end
 
 function M.preview_uri_for_card(card, session)
-  local explicit = agentfs_uri_from_text(card and card.text)
+  local explicit = agentharborfs_uri_from_text(card and card.text)
   if explicit then
-    return normalize_agentfs_uri(explicit)
+    return normalize_agentharborfs_uri(explicit)
   end
   local branch = branch_id(session)
   if card and card.type == "edited" and branch and card.filePath then
-    return "agentfs://" .. path_escape_local(branch) .. "/" .. encode_path_segments(card.filePath)
+    return "agentharborfs://" .. path_escape_local(branch) .. "/" .. encode_path_segments(card.filePath)
   end
   return nil
 end
@@ -731,7 +731,7 @@ local function branch_for_id_or_name(branch_ref)
 end
 
 local function preview_banner(branch, path)
-  return ("AgentFS preview is read-only: %s/%s"):format(branch, path)
+  return ("AgentHarborFS preview is read-only: %s/%s"):format(branch, path)
 end
 
 local function start_sse(id)
@@ -885,7 +885,7 @@ end
 -- Load just enough of a non-focused task for cross-task previews: one
 -- `/sessions` summary GET plus a single history GET per session, and nothing
 -- else. `timeline_cards()` surfaces a foreign task's preview-bearing cards (an
--- `edited` card resolves to `agentfs://<branch-id>/<path>`) into the focused
+-- `edited` card resolves to `agentharborfs://<branch-id>/<path>`) into the focused
 -- timeline, but only once that task's session ids and history are in the local
 -- store. The focused-only `deep_refresh_task` never touches non-focused rows,
 -- so without this trimmed pass the cross-task preview card never materialises.
@@ -992,7 +992,7 @@ function M.refresh()
       deep_refresh_task(state.selected_task_id)
     end
     -- Lightly load non-focused tasks so their cross-task preview cards (another
-    -- task's branch referenced via the agentfs scheme) can surface in the
+    -- task's branch referenced via the agentharborfs scheme) can surface in the
     -- focused timeline. Trimmed pass (sessions + history only).
     for _, task in ipairs(state.tasks) do
       local tid = task_id(task)
@@ -1068,7 +1068,7 @@ local function timeline_cards()
       for _, card in ipairs(session_cards) do
         card.sourceTaskId = id
         card.branchId = branch_id(session) or branch_id_for_task(id)
-        card.previewUri = M.preview_uri_for_card(card, { agentfsBranchId = card.branchId })
+        card.previewUri = M.preview_uri_for_card(card, { agentharborfsBranchId = card.branchId })
         if is_selected or card.previewUri then
           card.__order = #cards + 1
           table.insert(cards, card)
@@ -1502,7 +1502,7 @@ function M.close_accordion()
 end
 
 -- Resolve the branch backing task ID from already-loaded data (the task's
--- session summaries carry agentfsBranchId; otherwise match the cached branch
+-- session summaries carry agentharborfsBranchId; otherwise match the cached branch
 -- list by session). Returns nil when nothing is loaded yet.
 local function branch_id_for_task(id)
   local sessions = task_sessions_for(id)
@@ -1683,15 +1683,15 @@ function M.open_card_preview(card)
   if not card or not card.previewUri then
     return nil
   end
-  local parsed = parse_agentfs_uri(card.previewUri)
+  local parsed = parse_agentharborfs_uri(card.previewUri)
   if not parsed then
-    error("unable to parse AgentFS preview URI: " .. tostring(card.previewUri))
+    error("unable to parse AgentHarborFS preview URI: " .. tostring(card.previewUri))
   end
   local branch = branch_for_id_or_name(parsed.branchRef)
   local branch_id_value = branch and get(branch, "id") or nil
   local root = branch and branch_workspace_path(branch) or nil
   if not branch_id_value or not root then
-    error("unable to resolve AgentFS branch for preview URI: " .. tostring(card.previewUri))
+    error("unable to resolve AgentHarborFS branch for preview URI: " .. tostring(card.previewUri))
   end
   local file = vim.fs.joinpath(root, parsed.path)
   local mode = config.get().cross_task_files or "preview"
@@ -1759,9 +1759,9 @@ function M.share_task(id, ttl)
   end
   local branch = branch_id_for_task(target_task_id)
   if not branch then
-    error("Task " .. target_task_id .. " does not have an AgentFS branch to share")
+    error("Task " .. target_task_id .. " does not have an AgentHarborFS branch to share")
   end
-  local response = rest.create_agentfs_share(daemon.endpoint, branch, "branch", ttl or "24h")
+  local response = rest.create_agentharborfs_share(daemon.endpoint, branch, "branch", ttl or "24h")
   local url = response and response.url or nil
   if type(url) ~= "string" or url == "" then
     error("Share response did not include a URL")

@@ -53,10 +53,10 @@ type TaskSessionListItem = {
     snapshot: SessionBranchResponse['baseSnapshot'];
     branchId: string;
   };
-  agentfsBranchId?: string;
+  agentharborfsBranchId?: string;
   baseSnapshot?: SessionBranchResponse['baseSnapshot'];
   headSnapshot?: SessionBranchResponse['headSnapshot'];
-  workspace: { snapshotProvider: 'agentfs'; mountPath: string };
+  workspace: { snapshotProvider: 'agentharborfs'; mountPath: string };
 };
 
 async function postApi<T>(path: string, body: unknown): Promise<T> {
@@ -137,7 +137,7 @@ function sessionBody(
     endedAt: '2026-05-13T10:05:00Z',
     prompt,
     task: { prompt, attachments: {}, labels: {} },
-    workspace: { snapshotProvider: 'agentfs', mountPath: workspacePath },
+    workspace: { snapshotProvider: 'agentharborfs', mountPath: workspacePath },
     vcs: { repo_url: 'https://github.com/acme/project', branch: 'rest-m10' },
     runtime: { type: 'local' },
     agent: { type: 'claude-code', version: 'latest' },
@@ -150,7 +150,7 @@ function sessionBody(
             snapshot: forkedFrom.baseSnapshot,
             branchId: forkedFrom.branchId,
           },
-          agentfsBranchId: forkedFrom.branchId,
+          agentharborfsBranchId: forkedFrom.branchId,
           baseSnapshot: forkedFrom.baseSnapshot,
           headSnapshot: forkedFrom.headSnapshot,
         }
@@ -261,7 +261,7 @@ test.describe('Complete REST M10 Session Forking', () => {
         status: 'completed',
         started_at: '2026-05-13T10:00:00Z',
         ended_at: '2026-05-13T10:05:00Z',
-        workspace: { snapshotProvider: 'agentfs', mountPath: parentWorkspace },
+        workspace: { snapshotProvider: 'agentharborfs', mountPath: parentWorkspace },
       },
     ];
 
@@ -342,10 +342,10 @@ test.describe('Complete REST M10 Session Forking', () => {
           snapshot: parsed.baseSnapshot,
           branchId: parsed.branchId,
         },
-        agentfsBranchId: parsed.branchId,
+        agentharborfsBranchId: parsed.branchId,
         baseSnapshot: parsed.baseSnapshot,
         headSnapshot: parsed.headSnapshot,
-        workspace: { snapshotProvider: 'agentfs', mountPath: parsed.workspaceMount },
+        workspace: { snapshotProvider: 'agentharborfs', mountPath: parsed.workspaceMount },
       });
 
       const childSession = sessionBody(

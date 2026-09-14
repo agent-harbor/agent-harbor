@@ -165,7 +165,7 @@ export interface SnapshotMetadata {
   branchId?: string;
 }
 
-export interface AgentFsBranchInfo {
+export interface AgentHarborFsBranchInfo {
   id: string;
   name?: string;
   workspacePath: string;
@@ -603,12 +603,12 @@ export async function createSnapshot(request: {
   });
 }
 
-export async function createAgentFsBranch(request: {
+export async function createAgentHarborFsBranch(request: {
   fromSnapshot: string;
   name?: string;
   sessionId?: string;
-}): Promise<AgentFsBranchInfo> {
-  return fetchJson<AgentFsBranchInfo>('/api/v1/branches', {
+}): Promise<AgentHarborFsBranchInfo> {
+  return fetchJson<AgentHarborFsBranchInfo>('/api/v1/branches', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(request),

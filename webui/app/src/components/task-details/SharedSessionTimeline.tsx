@@ -4,14 +4,14 @@
  *
  * Session-Sharing M16: follower **seek control** for the read-only WebUI viewer.
  *
- * Brings the native follower viewer's timeline-scrubber + moment↔AgentFS-snapshot
+ * Brings the native follower viewer's timeline-scrubber + moment↔AgentHarborFS-snapshot
  * browse/diff to the read-only shared session (`SharedSessionView`). It:
  *
  *   1. fetches the M13 moment index (`GET .../recording/moments`) and feeds it to
  *      the reused generic `SessionTimelineScrubber`;
  *   2. on a moment click, raises the seek RPC (`POST .../recording/seek`) and
  *      renders the returned terminal grid (scrub to that moment);
- *   3. when the scrubbed moment carries (or resolves to the nearest) AgentFS
+ *   3. when the scrubbed moment carries (or resolves to the nearest) AgentHarborFS
  *      filesystem-snapshot correlation, exposes a browse/diff affordance that
  *      reuses the existing `/snapshots/{id}` + `/diff` consumption via the
  *      injected `fetchSnapshotDiff` boundary and the shared `DiffViewer`; and
@@ -41,7 +41,7 @@ import {
 import {
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
-  agentFsBranchesToBrowserBranches,
+  agentHarborFsBranchesToBrowserBranches,
 } from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 import type {
   RecordingMomentIndex,
@@ -50,7 +50,7 @@ import type {
 } from '@agent-harbor/webui-shared/lib/recording-api';
 import type {
   ListSessionFsSnapshotsResponse,
-  ListAgentFsBranchesResponse,
+  ListAgentHarborFsBranchesResponse,
 } from '@agent-harbor/rest-client';
 
 /**
@@ -63,27 +63,27 @@ export interface SharedSessionRecordingBoundary {
   /** `POST /sessions/{id}/recording/seek`. */
   seek: (sessionId: string, request: RecordingSeekRequest) => Promise<RecordingSeekResponse>;
   /**
-   * Resolve the unified diff text for the AgentFS snapshot at a scrubbed
+   * Resolve the unified diff text for the AgentHarborFS snapshot at a scrubbed
    * moment, optionally against the previous correlated snapshot. Wired to
    * `GET /snapshots/{id}/diff`. When omitted, the FS-browse affordance is not
    * shown.
    */
   fetchSnapshotDiff?: (snapshotId: string, against?: string) => Promise<string>;
   /**
-   * Fetch the session-wide AgentFS filesystem-snapshot list (Session-Analytics
+   * Fetch the session-wide AgentHarborFS filesystem-snapshot list (Session-Analytics
    * M2/M4 shape, `GET /sessions/{id}/fs-snapshots`) backing the read-only
    * full-tree `SnapshotBrowser`. When omitted, the tree browser is not shown
    * (the scrubber + single-moment diff still work).
    */
   fetchFsSnapshots?: (sessionId: string) => Promise<ListSessionFsSnapshotsResponse>;
   /**
-   * Fetch the session's AgentFS branches (`GET /branches?sessionId={id}`,
-   * `apiClient.listAgentFsBranches`) backing the read-only `SnapshotBrowser`
+   * Fetch the session's AgentHarborFS branches (`GET /branches?sessionId={id}`,
+   * `apiClient.listAgentHarborFsBranches`) backing the read-only `SnapshotBrowser`
    * branch side-panel. When omitted, the side-panel is not shown. Supplying the
    * list is purely informational: the browser stays mounted `readOnly`, so no
    * create/delete-branch affordance is unlocked.
    */
-  fetchBranches?: (sessionId: string) => Promise<ListAgentFsBranchesResponse>;
+  fetchBranches?: (sessionId: string) => Promise<ListAgentHarborFsBranchesResponse>;
 }
 
 export interface SharedSessionTimelineProps {
@@ -107,7 +107,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
   );
   const [diffLoading, setDiffLoading] = createSignal(false);
 
-  // Session-wide AgentFS filesystem-snapshot list backing the read-only
+  // Session-wide AgentHarborFS filesystem-snapshot list backing the read-only
   // full-tree browser. Fetched once per session; only when the boundary wires
   // `fetchFsSnapshots`. A 404 (session without recorded changes) is swallowed so
   // the viewer renders no browser rather than crashing.
@@ -128,7 +128,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
     return sessionFsSnapshotsToProviderStatus(resp?.snapshots ?? [], resp?.footprint.snapshotCount);
   };
 
-  // Session's AgentFS branches backing the read-only branch side-panel. Fetched
+  // Session's AgentHarborFS branches backing the read-only branch side-panel. Fetched
   // once per session; only when the boundary wires `fetchBranches`. A 404
   // (session without branches) is swallowed so the browser degrades to an empty
   // branch list rather than crashing — exactly as the snapshot fetch does.
@@ -141,7 +141,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
     if (branches.error) return [];
     const resp = branches();
     if (!resp) return [];
-    return agentFsBranchesToBrowserBranches(resp.branches);
+    return agentHarborFsBranchesToBrowserBranches(resp.branches);
   };
 
   const timeline = () => {
@@ -211,7 +211,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                 </pre>
 
                 {/* FS-moment browse/diff affordance — only when the scrubbed
-                    moment resolves to an AgentFS filesystem snapshot. */}
+                    moment resolves to an AgentHarborFS filesystem snapshot. */}
                 <Show when={st().fsSnapshotId && props.recording.fetchSnapshotDiff}>
                   <div class="mt-2 flex items-center gap-2">
                     <button
@@ -242,7 +242,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                   )}
                 </Show>
 
-                {/* Full-tree AgentFS SnapshotBrowser (Session-Sharing M16).
+                {/* Full-tree AgentHarborFS SnapshotBrowser (Session-Sharing M16).
                     Renders the whole session snapshot tree at the scrubbed
                     moment, highlighting the moment's resolved snapshot as the
                     "Current" node. Strictly read-only: no branch-creation and

@@ -733,7 +733,7 @@ fn service_missed_exec(
 ///   * `close`, read-only / non-prefix `openat` → CONTINUE unchanged (OBSERVE).
 ///
 /// Coverage note: the `write` redirect routes to the FILESYSTEM redirect target
-/// (a path rewrite, matching F2's model in this suite), NOT the AgentFS SSZ
+/// (a path rewrite, matching F2's model in this suite), NOT the AgentHarborFS SSZ
 /// socket sink — the in-`.text` H5 body-patch remains the full-fidelity
 /// socket-forwarding route. This guarantees a miss is always caught + serviced
 /// (never silently dropped or leaked to the host).

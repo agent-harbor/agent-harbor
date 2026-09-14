@@ -1474,11 +1474,11 @@ answer.
   for the editor extension PRDs and
   [Editor-Support/Editor-Support.milestones.org](Editor-Support/Editor-Support.milestones.org)
   for the parallel implementation plan.
-- **Cross-machine branch sync.** The `/api/v1/agentfs/*` endpoint family
+- **Cross-machine branch sync.** The `/api/v1/agentharborfs/*` endpoint family
   (CAS blobs, branch manifests, prefetch, import lifecycle, share URLs)
   is _not_ exposed through the TaskOrchestrationSDK — managers don't
   share branches across machines; users do, via the editor extensions
-  and the WebUI. See [AgentFS/Cross-Machine-Branch-Sharing.md](AgentFS/Cross-Machine-Branch-Sharing.md).
+  and the WebUI. See [AgentHarborFS/Cross-Machine-Branch-Sharing.md](AgentHarborFS/Cross-Machine-Branch-Sharing.md).
 
 ## Cross-references
 
@@ -1494,7 +1494,7 @@ answer.
   routing for the `channels.notify` capability.
 - [Editor-Support/Editor-Support.md](Editor-Support/Editor-Support.md)
   — sibling extension surface (daemon REST/SSE clients, not SDK consumers).
-- [AgentFS/Cross-Machine-Branch-Sharing.md](AgentFS/Cross-Machine-Branch-Sharing.md)
+- [AgentHarborFS/Cross-Machine-Branch-Sharing.md](AgentHarborFS/Cross-Machine-Branch-Sharing.md)
   — content-addressed identifier scheme that flows into responses from
   this SDK's snapshot/branch capabilities.
 - [Complete-REST-API.milestones.org](Complete-REST-API.milestones.org)

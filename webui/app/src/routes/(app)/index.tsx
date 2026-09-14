@@ -4,8 +4,9 @@
  */
 
 import { createAsync, type RouteDefinition, useSearchParams } from '@solidjs/router';
-import { Show } from 'solid-js';
+import { Show, onCleanup } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
+import { createRepositoryCatalog } from '~/state/repository-catalog';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
 import LivePluginInbox from '../../components/plugins/LivePluginInbox';
@@ -124,6 +125,35 @@ export default function Dashboard() {
     return apiClient.listAgents();
   });
 
+  // Repository / branch catalog for the draft cards' TOM Select selectors.
+  //
+  // Scoped exactly like `sessionsData` / `draftsData` above: `GET /repos` and
+  // `GET /repositories/:id/branches` are tenant-partitioned, so an unscoped read
+  // would serve the default tenant's repositories to a scoped page.
+  //
+  // Client-only. The branch selector is a client-side TOM Select widget that
+  // only exists after hydration, so issuing these two requests during SSR would
+  // buy nothing and add latency to every dashboard render. Consumers treat an
+  // absent catalog as "no indexed repositories", which is the same rendering
+  // the server HTML produced before this wiring existed.
+  const repositoryCatalog =
+    typeof window === 'undefined'
+      ? undefined
+      : createRepositoryCatalog({
+          client: apiClient,
+          scope: () => {
+            const currentTenantId = tenantId();
+            const currentProjectId = projectId();
+            return {
+              ...(currentTenantId ? { tenantId: currentTenantId } : {}),
+              ...(currentProjectId ? { projectId: currentProjectId } : {}),
+            };
+          },
+        });
+  if (repositoryCatalog) {
+    onCleanup(() => repositoryCatalog.dispose());
+  }
+
   const availableModels = () =>
     agentsData()?.items?.flatMap(agent =>
       agent.versions.map(
@@ -155,6 +185,7 @@ export default function Dashboard() {
           initialSessions={sessionsData()!}
           initialDrafts={draftsData()!}
           availableModels={availableModels()}
+          {...(repositoryCatalog ? { repositoryCatalog } : {})}
           onDraftTaskCreated={taskId => {
             console.log(`Task created: ${taskId}`);
             // Could add announcement here if needed

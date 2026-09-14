@@ -16,7 +16,7 @@ model = "tiny"
 cache_dir = "resources/voice-models/whisper"
 language = "en"
 prompt = "Prefer Agent Harbor voice commands."
-context_hints = ["Harbor", "Agent Harbor", "AgentFS", "dashboard"]
+context_hints = ["Harbor", "Agent Harbor", "AgentHarborFS", "dashboard"]
 
 [[voice.backends.asr]]
 id = "sherpa-onnx-streaming"

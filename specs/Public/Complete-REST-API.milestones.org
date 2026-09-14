@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement the completed REST API spec, wire Task Details to real backend behavior, and close the API.md TODO audit with automated coverage.
-  :related_specs: specs/Public/REST-Service/API.md specs/Public/Agent-Feedback.md specs/Public/Task-Orchestration-SDK.md specs/Public/Session-Starting-Points.md specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md specs/Public/Editor-Support/Editor-Support.milestones.org tests/unified-e2e/Unified-E2E-Test-Design.md
+  :related_specs: specs/Public/REST-Service/API.md specs/Public/Agent-Feedback.md specs/Public/Task-Orchestration-SDK.md specs/Public/Session-Starting-Points.md specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md specs/Public/Editor-Support/Editor-Support.milestones.org tests/unified-e2e/Unified-E2E-Test-Design.md
   :END:
 
 This plan follows the REST API spec completion landed in commits =dcf2378d0=
@@ -28,8 +28,8 @@ Human validation points before implementation begins:
 - =GET /api/v1/branches/{id}/files/{path}= is owned here by M8. The
   Editor-Support plan consumes it; it should not implement a competing
   handler or contract type.
-- Task-management branch response types should use an AgentFS-specific name
-  such as =AgentFsBranchInfo=. The current contract already has repository
+- Task-management branch response types should use an AgentHarborFS-specific name
+  such as =AgentHarborFsBranchInfo=. The current contract already has repository
   branch types named =BranchInfo=.
 - M17 is split enough to land incrementally, but SDK work in M19 should depend
   only on the feedback subset it actually calls. If full iframe/custom-form
@@ -41,7 +41,7 @@ Key references:
 - [[file:REST-Service/API.md][REST-Service/API.md]] is the normative REST contract.
 - [[file:Agent-Feedback.md][Agent-Feedback.md]] drives rich feedback types, content directories, and iframe behavior.
 - [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] drives the manager-facing SDK subset.
-- [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] defines snapshot and branch identifiers.
+- [[file:AgentHarborFS/Cross-Machine-Branch-Sharing.md][AgentHarborFS/Cross-Machine-Branch-Sharing.md]] defines snapshot and branch identifiers.
 - [[file:Editor-Support/Editor-Support.milestones.org][Editor-Support.milestones.org]] consumes the branch/file and URL-scheme surfaces.
 
 Responsibility split with Editor-Support:
@@ -49,7 +49,7 @@ Responsibility split with Editor-Support:
 | Concern                         | Owning plan                                                   |
 |---------------------------------+---------------------------------------------------------------|
 | Task REST surface               | This plan: tasks, sessions, snapshots, branches, feedback     |
-| AgentFS sync REST surface       | Editor-Support M28-M30: blobs, manifests, imports, sharing    |
+| AgentHarborFS sync REST surface       | Editor-Support M28-M30: blobs, manifests, imports, sharing    |
 | Sandbox retarget/diff/stash     | Editor-Support M3, with OS feasibility in M34-M38             |
 | Branch file preview endpoint    | This plan M8; Editor-Support M22 consumes it                  |
 | Local =agent-harbor://task= URL | This plan M13                                                 |
@@ -73,11 +73,11 @@ TODO-to-milestone map:
 Verification standard for this plan:
 - A test named =e2e_complete_rest_*= should be a black-box journey through the
   real REST server and production clients. The LLM server may be mocked by the
-  scenario harness; handlers, storage, SSE, AgentFS, REST clients, CLI, and
+  scenario harness; handlers, storage, SSE, AgentHarborFS, REST clients, CLI, and
   WebUI code should not be mocked.
 - Every E2E test should leave a compact evidence bundle: request ids, session
   ids, SSE/history excerpts, relevant response headers, and filesystem or
-  AgentFS hashes. Failure output should point at the bundle path rather than
+  AgentHarborFS hashes. Failure output should point at the bundle path rather than
   dumping logs inline.
 - User-facing changes need at least one browser or CLI black-box test. Unit and
   handler integration tests are still required for edge cases, but they do not
@@ -365,7 +365,7 @@ default should be resolved at task creation or executor selection time, not by
 hard-coding a static value into the shared contract. Use the project =just=
 test targets rather than raw cargo invocations when verifying the refactor.
 
-** M7: AgentFS snapshots REST surface for task management
+** M7: AgentHarborFS snapshots REST surface for task management
    :PROPERTIES:
    :status: completed
    :depends_on: M0
@@ -375,11 +375,11 @@ test targets rather than raw cargo invocations when verifying the refactor.
 - [X] Add task-management snapshot endpoints under =/api/v1/snapshots=.
 - [X] Surface both local ids and content-addressed =ah1s:= identifiers.
 - [X] Add snapshot metadata, list, create, delete, and diff contract types.
-- [X] Reuse AgentFS storage primitives instead of duplicating a snapshot store.
+- [X] Reuse AgentHarborFS storage primitives instead of duplicating a snapshot store.
 
 *** Verification
-- test_name: test_agentfs_snapshot_identifier_round_trip
-  file: crates/agentfs-core/src/tests/mod.rs
+- test_name: test_agentharborfs_snapshot_identifier_round_trip
+  file: crates/agentharborfs-core/src/tests/mod.rs
   description: Snapshot responses carry valid ah1s identifiers matching the Cross-Machine Branch Sharing identifier rules.
   status: passing
 - test_name: e2e_complete_rest_m7_snapshot_diff
@@ -389,13 +389,13 @@ test targets rather than raw cargo invocations when verifying the refactor.
 
 *** Implementation Details
 Keep the task-management REST plane separate from the sync plane. This
-milestone should not implement =/api/v1/agentfs/blobs= or import lifecycle
+milestone should not implement =/api/v1/agentharborfs/blobs= or import lifecycle
 endpoints; those remain in Editor-Support M28-M30. The main implementation
-work is likely a thin REST adapter over AgentFS snapshot graph/storage APIs,
+work is likely a thin REST adapter over AgentHarborFS snapshot graph/storage APIs,
 plus contract types in =ah-rest-api-contract= and route registration in the
 server.
 
-** M8: AgentFS branches REST surface for task management
+** M8: AgentHarborFS branches REST surface for task management
    :PROPERTIES:
    :status: completed
    :depends_on: M7
@@ -406,12 +406,12 @@ server.
   under =/api/v1/branches=.
 - [X] Own =GET /api/v1/branches/{id}/files/{path}= for local branch file
   preview; Editor-Support consumes this endpoint rather than reimplementing it.
-- [X] Use AgentFS-specific contract names such as =AgentFsBranchInfo= to avoid
+- [X] Use AgentHarborFS-specific contract names such as =AgentHarborFsBranchInfo= to avoid
   colliding with repository branch types already named =BranchInfo=.
 - [X] Enforce path traversal protection and =Range= support for file reads.
 
 *** Verification
-- test_name: test_agentfs_branch_file_read_path_safety
+- test_name: test_agentharborfs_branch_file_read_path_safety
   file: crates/ah-rest-server/tests/complete_rest_m8_branches.rs
   description: Branch file reads reject traversal and absolute paths while serving text, binary, and ranged content correctly.
   status: passing
@@ -421,7 +421,7 @@ server.
   status: passing
 
 *** Implementation Details
-The implemented M8 surface owns AgentFS task-management branch metadata, branch
+The implemented M8 surface owns AgentHarborFS task-management branch metadata, branch
 diffs, and local branch-head file reads. Editor-Support consumes
 =GET /api/v1/branches/{id}/files/{path}= for file preview while keeping
 sandbox-retarget, sandbox-diff, and stash endpoints in its own plan.
@@ -433,7 +433,7 @@ sandbox-retarget, sandbox-diff, and stash endpoints in its own plan.
    :END:
 
 *** Deliverables
-- [X] Add session, branch, and snapshot diff endpoints backed by AgentFS
+- [X] Add session, branch, and snapshot diff endpoints backed by AgentHarborFS
   snapshots.
 - [X] Keep legacy =GET /api/v1/tasks/{id}/diff= for one release with
   deprecation headers.
@@ -447,7 +447,7 @@ sandbox-retarget, sandbox-diff, and stash endpoints in its own plan.
   status: passing
   file: crates/ah-rest-server/tests/complete_rest_m9_snapshot_diff.rs
 - test_name: test_session_diff_api_uses_snapshot_anchors
-  description: Session diff resolves to persisted AgentFS snapshot anchors and stays stable after unrelated live workspace changes.
+  description: Session diff resolves to persisted AgentHarborFS snapshot anchors and stays stable after unrelated live workspace changes.
   status: passing
   file: crates/ah-rest-server/tests/complete_rest_m9_snapshot_diff.rs
 - test_name: test_legacy_task_diff_deprecation_headers
@@ -462,7 +462,7 @@ sandbox-retarget, sandbox-diff, and stash endpoints in its own plan.
 *** Implementation Details
 Avoid shelling out to =git diff= over the live workspace as the primary
 implementation. The legacy task diff handler can stay for compatibility, but
-new endpoints should diff explicit AgentFS snapshot or branch identities so
+new endpoints should diff explicit AgentHarborFS snapshot or branch identities so
 running sessions and historical moments produce deterministic results.
 
 ** M10: Session forking from a timeline moment
@@ -550,7 +550,7 @@ from M9 rather than reparsing a full unified diff in the WebUI.
   file: crates/ah-rest-server/tests/complete_rest_m12_time_travel.rs
 
 *** Implementation Details
-Timeline data should be derived from durable session events and AgentFS
+Timeline data should be derived from durable session events and AgentHarborFS
 snapshot ids, not from WebUI-only state. Define how a running session handles
 seek requests before implementing writes: read-only seek views are safer than
 mutating an active branch without forking.

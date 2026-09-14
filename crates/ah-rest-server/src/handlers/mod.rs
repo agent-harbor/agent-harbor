@@ -3,7 +3,7 @@
 
 //! Request handlers
 
-pub mod agentfs;
+pub mod agentharborfs;
 pub mod analytics;
 pub mod branches;
 pub mod capabilities;

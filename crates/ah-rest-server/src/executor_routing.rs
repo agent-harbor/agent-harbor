@@ -4,14 +4,14 @@
 //! Server-side executor-routing layer for the M15 pull-RPC dispatch path.
 //!
 //! REST handlers like `GET /api/v1/sessions/{id}/diff` consult this module
-//! to decide whether to answer from local AgentFS state or forward the
+//! to decide whether to answer from local AgentHarborFS state or forward the
 //! request to the executor-resident services (via the enrollment QUIC
 //! channel) using [`ah_executor_control_proto`].
 //!
 //! ## Two-layer design
 //!
 //! - [`ExecutorSessionRouter`] maps a `session_id` to either
-//!   [`ExecutorRoute::Local`] (answer from local AgentFS state) or
+//!   [`ExecutorRoute::Local`] (answer from local AgentHarborFS state) or
 //!   [`ExecutorRoute::Executor`] (the named executor owns the workspace).
 //!   `None` from the trait means "the router has no opinion": REST
 //!   handlers fall back to the existing local-only path.
@@ -63,7 +63,7 @@ use crate::executor_presence::{ExecutorPresence, ExecutorPresenceRegistry};
 #[derive(Clone)]
 pub enum ExecutorRoute {
     /// The session is server-resident; REST handlers answer from local
-    /// AgentFS state with the existing code path.
+    /// AgentHarborFS state with the existing code path.
     Local,
     /// The session lives on the named executor. REST handlers must
     /// dispatch a pull-RPC over the bound [`ExecutorPullClient`].
@@ -1291,7 +1291,7 @@ mod tests {
                 forked_from_session_id: None,
                 forked_from_moment_id: None,
                 forked_from_snapshot_id: None,
-                agentfs_branch_id: None,
+                agentharborfs_branch_id: None,
                 base_snapshot_id: None,
                 head_snapshot_id: None,
                 starting_point_selection_kind: None,

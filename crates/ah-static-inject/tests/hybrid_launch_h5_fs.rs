@@ -3,11 +3,11 @@
 
 //! SBI-H5 PRODUCTION-WIRING proof — a STATIC (LD_PRELOAD-immune) agent's direct
 //! file write is interposed by the PRODUCTION hybrid launcher
-//! ([`ah_static_inject::run_hybrid_launch`]) and FORWARDED to the AgentFS /
+//! ([`ah_static_inject::run_hybrid_launch`]) and FORWARDED to the AgentHarborFS /
 //! remote-FS interpose socket instead of leaking to the host FS.
 //!
-//! This is the coverage the static-binary AgentFS gap investigation found
-//! MISSING: no test ran a static agent under agentfs-interpose / the hybrid
+//! This is the coverage the static-binary AgentHarborFS gap investigation found
+//! MISSING: no test ran a static agent under agentharborfs-interpose / the hybrid
 //! FS-forwarding path and asserted the write did not hit the host FS.
 //!
 //! Unlike `hybrid_h5_interpose.rs` (which drives a MANUAL scan+patch of chosen
@@ -17,13 +17,13 @@
 //! backstop → DETACH → run. The only thing standing in for the live agent is a
 //! static-pie musl FIXTURE with grok's exact ELF class (no `PT_INTERP`).
 //!
-//! F1: the daemon standing in for AgentFS is the REAL in-place remote-session FS
+//! F1: the daemon standing in for AgentHarborFS is the REAL in-place remote-session FS
 //! backend (`ah_remote_session_daemon::inplace::serve_inplace_fs_connection`) —
 //! it performs the FD-less remote handshake, decodes the authoritative
-//! `agentfs-proto` `Request::Fs(FsRequest)` frames the in-tracee client sends,
+//! `agentharborfs-proto` `Request::Fs(FsRequest)` frames the in-tracee client sends,
 //! and executes them as real syscalls rooted under an overlay workdir. So the
 //! bytes the fixture writes travel the SAME SSZ wire the dynamic
-//! `agentfs-interpose-shim` speaks and LAND as a real file in the overlay.
+//! `agentharborfs-interpose-shim` speaks and LAND as a real file in the overlay.
 //!
 //! Asserts:
 //!   * the fixture's `openat(O_CREAT)`+`write`+`close` under the interpose PREFIX
@@ -113,7 +113,7 @@ fn build_hybrid_shim(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&so)
         .arg(csrc.join("h1_installer.c"))
-        .arg(csrc.join("agentfs_fs_client.c"))
+        .arg(csrc.join("agentharborfs_fs_client.c"))
         .arg(csrc.join("stackable_linux_bodypatch.c"))
         .arg(csrc.join("h1_freestanding.c"))
         .arg(csrc.join("h3_backstop.c"))
@@ -156,16 +156,19 @@ fn compile_static_pie(musl: &str, src: &Path, bin: &Path) -> bool {
     }
 }
 
-/// The REAL AgentFS interpose FS server: the in-place remote-session backend.
+/// The REAL AgentHarborFS interpose FS server: the in-place remote-session backend.
 /// It negotiates the FD-less remote handshake, decodes the authoritative
-/// `agentfs-proto` `Request::Fs(FsRequest)` frames, and executes them as real
+/// `agentharborfs-proto` `Request::Fs(FsRequest)` frames, and executes them as real
 /// syscalls rooted under `overlay_root` (the daemon's confined workdir). Every
 /// forwarded path the in-tracee client sends is an absolute host path under the
 /// interpose prefix; the in-place backend re-roots it under `overlay_root`, so
 /// the bytes land at `overlay_root/<abs path>` — inside the overlay, never on
 /// the host at the original path.
-fn spawn_real_agentfs_server(sock: &Path, overlay_root: &Path) -> std::thread::JoinHandle<()> {
-    let listener = UnixListener::bind(sock).expect("bind agentfs fs interpose sock");
+fn spawn_real_agentharborfs_server(
+    sock: &Path,
+    overlay_root: &Path,
+) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(sock).expect("bind agentharborfs fs interpose sock");
     let config = Arc::new(InPlaceConfig {
         workdir: overlay_root.to_path_buf(),
         confine: true,
@@ -251,7 +254,7 @@ int main(void){{
 }
 
 #[test]
-fn static_agent_agentfs_write_forwarded_by_run_hybrid_launch_no_host_leak() {
+fn static_agent_agentharborfs_write_forwarded_by_run_hybrid_launch_no_host_leak() {
     if ptrace_scope() >= 2 {
         eprintln!("SKIP: kernel.yama.ptrace_scope >= 2; needs <= 1.");
         return;
@@ -303,10 +306,10 @@ fn static_agent_agentfs_write_forwarded_by_run_hybrid_launch_no_host_leak() {
     );
 
     let sock = dir.path().join("fs-interpose.sock");
-    let server = spawn_real_agentfs_server(&sock, &overlay_root);
+    let server = spawn_real_agentharborfs_server(&sock, &overlay_root);
 
     // The H5 env the static-binary leak guard sets (translated from
-    // AGENTFS_INTERPOSE_SOCKET / AGENTFS_INTERPOSE_WORKSPACE_ROOT).
+    // AGENTHARBORFS_INTERPOSE_SOCKET / AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT).
     let argv = vec![CString::new(fixture.to_str().unwrap()).unwrap()];
     let envp: Vec<CString> = vec![
         CString::new(format!(
@@ -359,7 +362,7 @@ fn static_agent_agentfs_write_forwarded_by_run_hybrid_launch_no_host_leak() {
     assert_eq!(
         overlay_bytes,
         b"REDIRECTED-BYTES\n",
-        "the redirected write must land as real bytes in the AgentFS overlay at {} \
+        "the redirected write must land as real bytes in the AgentHarborFS overlay at {} \
          (real FsRequest Create/Write/Close round-trip); got {:?}",
         overlay_file.display(),
         String::from_utf8_lossy(&overlay_bytes)

@@ -1,0 +1,27 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentharborfs-fuse-stress"
+description = "AgentHarborFS FUSE stress workload harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+blake3 = "1.5"
+chrono = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+libc = { workspace = true }
+rand = { version = "0.8", features = ["std", "small_rng"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+walkdir = "2.5"
+
+[dev-dependencies]
+tempfile = { workspace = true }

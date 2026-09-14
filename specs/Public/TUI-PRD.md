@@ -366,7 +366,7 @@ The settings dialog uses tabs to organize configuration options:
 - **Sandbox Environment** (from `ah agent start` options):
   - **Sandbox Profile**: Default isolation level (local/devcontainer/vm/disabled)
   - **Working Copy Mode**: Filesystem isolation strategy (auto/cow-overlay/worktree/in-place)
-  - **FS Snapshots Provider**: Snapshot backend selection (auto/zfs/btrfs/agentfs/git/disable)
+  - **FS Snapshots Provider**: Snapshot backend selection (auto/zfs/btrfs/agentharborfs/git/disable)
   - **Network Permissions**: Allow egress, container nesting, VM access
   - **Resource Limits**: Timeout, memory/CPU constraints
 
@@ -712,7 +712,7 @@ The left column contains grouped configuration options organized by category and
 
 - **Sandbox Profile**: `local` (default), `devcontainer`, `vm`, `disabled` - Controls isolation level
 - **Working Copy Mode**: `auto` (default), `cow-overlay`, `worktree`, `in-place` - Filesystem isolation strategy. When using isolated modes (cow-overlay, worktree), the task branch is created from the branch selected in the draft card, not from the repository's current HEAD. **Note**: When `in-place` mode is active, the branch selector modal restricts selection to the currently checked-out branch only, since in-place mode works directly on the repository without creating an isolated copy.
-- **FS Snapshots**: `auto` (default), `zfs`, `btrfs`, `agentfs`, `git`, `disable` - Snapshot provider selection
+- **FS Snapshots**: `auto` (default), `zfs`, `btrfs`, `agentharborfs`, `git`, `disable` - Snapshot provider selection
 - **Devcontainer Path/Tag**: Path to devcontainer configuration or image tag
 - **Allow Egress**: `yes`/`no` - Permit network access from sandbox (default: `no`)
 - **Allow Containers**: `yes`/`no` - Permit nested container execution (default: `no`)

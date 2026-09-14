@@ -163,7 +163,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         cwd: Some("/Users/admin/workspace"),
         model: Some("claude-sonnet-4"),
         acp_agent_cmd: None,
-        fs_snapshots: Some("agentfs"),
+        fs_snapshots: Some("agentharborfs"),
         owner_rest_base_url: Some(&base_url),
         server_url: &base_url,
         fleet_url: None,
@@ -208,7 +208,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
     assert_eq!(body.parent_session_id.as_deref(), Some("parent-session"));
     assert_eq!(body.cwd.as_deref(), Some("/Users/admin/workspace"));
     assert_eq!(body.model.as_deref(), Some("claude-sonnet-4"));
-    assert_eq!(body.fs_snapshots.as_deref(), Some("agentfs"));
+    assert_eq!(body.fs_snapshots.as_deref(), Some("agentharborfs"));
     assert_eq!(body.owner_rest_base_url.as_deref(), Some(base_url.as_str()));
     assert_eq!(body.server_url, base_url);
     assert_eq!(body.server_ca_pin_sha256, "0123456789abcdef");

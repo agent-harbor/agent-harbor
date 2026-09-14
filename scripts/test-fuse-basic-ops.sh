@@ -10,7 +10,7 @@ LOG_ROOT="$REPO_ROOT/logs"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$LOG_ROOT/fuse-basic-ops-$TIMESTAMP"
 LOG_FILE="$RUN_DIR/basic-ops.log"
-MOUNTPOINT="${1:-/tmp/agentfs-basic-ops}"
+MOUNTPOINT="${1:-/tmp/agentharborfs-basic-ops}"
 SKIP_BUILD="${SKIP_FUSE_BUILD:-}"
 
 mkdir -p "$RUN_DIR"
@@ -41,14 +41,14 @@ wait_for_mount_state() {
   return 1
 }
 
-agentfs_pids() {
-  pgrep -f agentfs-fuse-host || true
+agentharborfs_pids() {
+  pgrep -f agentharborfs-fuse-host || true
 }
 
-ensure_no_agentfs_processes() {
-  local pids="$(agentfs_pids)"
+ensure_no_agentharborfs_processes() {
+  local pids="$(agentharborfs_pids)"
   if [[ -n "$pids" ]]; then
-    log "ERROR: agentfs-fuse-host still running (PIDs: $pids)"
+    log "ERROR: agentharborfs-fuse-host still running (PIDs: $pids)"
     exit 1
   fi
 }
@@ -64,19 +64,19 @@ cleanup_mount() {
 trap cleanup_mount EXIT
 
 if [[ -z "$SKIP_BUILD" ]]; then
-  log "Building agentfs-fuse-host (with fuse feature)..."
+  log "Building agentharborfs-fuse-host (with fuse feature)..."
   (
     cd "$REPO_ROOT"
-    cargo build -p agentfs-fuse-host --features fuse
+    cargo build -p agentharborfs-fuse-host --features fuse
   ) >>"$LOG_FILE" 2>&1
 fi
 
-ensure_no_agentfs_processes
+ensure_no_agentharborfs_processes
 cleanup_mount
 mkdir -p "$MOUNTPOINT"
 
 log "Mounting test filesystem at $MOUNTPOINT"
-AGENTFS_FUSE_ALLOW_OTHER=1 "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
+AGENTHARBORFS_FUSE_ALLOW_OTHER=1 "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
 wait_for_mount_state "$MOUNTPOINT" "mounted"
 
 run_user_ops() {
@@ -132,7 +132,7 @@ log "Unmounting"
 "$SCRIPT_DIR/umount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
 wait_for_mount_state "$MOUNTPOINT" "unmounted"
 rm -rf "$MOUNTPOINT"
-ensure_no_agentfs_processes
+ensure_no_agentharborfs_processes
 
 log "Basic filesystem operations test complete. Logs: $RUN_DIR"
 echo "Basic ops logs available at: $RUN_DIR"

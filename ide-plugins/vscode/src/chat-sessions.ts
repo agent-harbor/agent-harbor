@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { TextDecoder } from 'node:util';
 
 import type {
-  AgentFsBranchInfo,
+  AgentHarborFsBranchInfo,
   ListSessionFilesResponse,
   Session,
   SessionEvent,
@@ -179,8 +179,8 @@ function workspaceMountPath(session: Session): string | undefined {
 
 function sessionBranchId(session: Session): string | undefined {
   return (
-    session.agentfsBranchId ??
-    (session as Session & { agentfs_branch_id?: string }).agentfs_branch_id
+    session.agentharborfsBranchId ??
+    (session as Session & { agentharborfs_branch_id?: string }).agentharborfs_branch_id
   );
 }
 
@@ -202,7 +202,9 @@ function endedAtFor(record: object): string | undefined {
   return stringField(record, 'endedAt', 'ended_at');
 }
 
-function newestAgentFsBranch(branches: AgentFsBranchInfo[]): AgentFsBranchInfo | undefined {
+function newestAgentHarborFsBranch(
+  branches: AgentHarborFsBranchInfo[],
+): AgentHarborFsBranchInfo | undefined {
   return [...branches].sort((left, right) => {
     return (
       updatedAtFor(right).localeCompare(updatedAtFor(left)) ||
@@ -479,7 +481,7 @@ function originalResourceUri(
     path: sourcePath,
   });
   return vscode.Uri.parse(
-    `agentfs://branch-bases/${encodeURIComponent(branchId)}/${encodePathSegments(
+    `agentharborfs://branch-bases/${encodeURIComponent(branchId)}/${encodePathSegments(
       sourcePath,
     )}?${query.toString()}`,
   );
@@ -497,7 +499,7 @@ function modifiedResourceUri(
     path: file.path,
   });
   return vscode.Uri.parse(
-    `agentfs://${encodeURIComponent(branchId)}/${encodePathSegments(file.path)}?${query.toString()}`,
+    `agentharborfs://${encodeURIComponent(branchId)}/${encodePathSegments(file.path)}?${query.toString()}`,
   );
 }
 
@@ -536,8 +538,8 @@ async function resolveSessionBranchId(
   if (summary !== undefined) {
     return summary;
   }
-  const sessionBranches = await client.rest.listAgentFsBranches({ sessionId: session.id });
-  const sessionBranch = newestAgentFsBranch(sessionBranches.branches);
+  const sessionBranches = await client.rest.listAgentHarborFsBranches({ sessionId: session.id });
+  const sessionBranch = newestAgentHarborFsBranch(sessionBranches.branches);
   if (sessionBranch !== undefined) {
     return sessionBranch.id;
   }
@@ -545,8 +547,10 @@ async function resolveSessionBranchId(
   if (mountPath === undefined) {
     return undefined;
   }
-  const workspaceBranches = await client.rest.listAgentFsBranches({ workspacePath: mountPath });
-  return newestAgentFsBranch(workspaceBranches.branches)?.id;
+  const workspaceBranches = await client.rest.listAgentHarborFsBranches({
+    workspacePath: mountPath,
+  });
+  return newestAgentHarborFsBranch(workspaceBranches.branches)?.id;
 }
 
 export class AgentHarborChatSessionsController implements vscode.Disposable {

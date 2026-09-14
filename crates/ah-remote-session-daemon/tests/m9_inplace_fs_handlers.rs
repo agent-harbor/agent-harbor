@@ -23,7 +23,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agentfs_proto::messages::{FsRequest, FsResponse};
+use agentharborfs_proto::messages::{FsRequest, FsResponse};
 use ah_remote_session_daemon::inplace::{InPlaceConfig, InPlaceHandles, handle_inplace_fs_request};
 
 fn config(workdir: &std::path::Path) -> Arc<InPlaceConfig> {

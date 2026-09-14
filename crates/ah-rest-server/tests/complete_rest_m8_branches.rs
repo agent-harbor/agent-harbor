@@ -11,8 +11,8 @@ use std::{
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateAgentFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, OutputConfig, RepoConfig,
-    RepoMode, RuntimeConfig, RuntimeType,
+    CreateAgentHarborFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, OutputConfig,
+    RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -196,7 +196,7 @@ async fn create_session_for_workspace(
 }
 
 #[tokio::test]
-async fn test_agentfs_branch_file_read_path_safety() -> anyhow::Result<()> {
+async fn test_agentharborfs_branch_file_read_path_safety() -> anyhow::Result<()> {
     let mut log = TestLog::new("branch-file-safety");
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
@@ -228,7 +228,7 @@ async fn test_agentfs_branch_file_read_path_safety() -> anyhow::Result<()> {
         })
         .await?;
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: base.id.clone(),
             name: Some("preview".to_string()),
             session_id: Some(session_id),
@@ -381,14 +381,14 @@ async fn e2e_complete_rest_m8_branch_divergence() -> anyhow::Result<()> {
         })
         .await?;
     let branch_a = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: base.content_id.clone(),
             name: Some("branch-a".to_string()),
             session_id: Some(session_id.clone()),
         })
         .await?;
     let branch_b = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: base.id.clone(),
             name: Some("branch-b".to_string()),
             session_id: Some(session_id.clone()),
@@ -422,8 +422,8 @@ async fn e2e_complete_rest_m8_branch_divergence() -> anyhow::Result<()> {
 
     fs::write(workspace.join("app.txt"), "LIVE WORKSPACE MUST NOT LEAK\n")?;
 
-    let branch_a_after_head = client.get_agentfs_branch(&branch_a.id).await?;
-    let branch_b_after_head = client.get_agentfs_branch(&branch_b.id).await?;
+    let branch_a_after_head = client.get_agentharborfs_branch(&branch_a.id).await?;
+    let branch_b_after_head = client.get_agentharborfs_branch(&branch_b.id).await?;
     assert_eq!(branch_a_after_head.base_snapshot.id, base.id);
     assert_eq!(branch_b_after_head.base_snapshot.id, base.id);
     assert_eq!(branch_a_after_head.head_snapshot.id, branch_a_head.id);
@@ -433,8 +433,8 @@ async fn e2e_complete_rest_m8_branch_divergence() -> anyhow::Result<()> {
         branch_b_after_head.head_snapshot.id
     );
 
-    let branch_a_file = client.read_agentfs_branch_file(&branch_a.id, "app.txt").await?;
-    let branch_b_file = client.read_agentfs_branch_file(&branch_b.id, "app.txt").await?;
+    let branch_a_file = client.read_agentharborfs_branch_file(&branch_a.id, "app.txt").await?;
+    let branch_b_file = client.read_agentharborfs_branch_file(&branch_b.id, "app.txt").await?;
     assert_eq!(branch_a_file.bytes, b"base\nbranch-a\n");
     assert_eq!(branch_b_file.bytes, b"base\nbranch-b\n");
     assert_eq!(
@@ -442,8 +442,8 @@ async fn e2e_complete_rest_m8_branch_divergence() -> anyhow::Result<()> {
         "LIVE WORKSPACE MUST NOT LEAK\n"
     );
 
-    let branch_a_diff = client.diff_agentfs_branch(&branch_a.id).await?;
-    let branch_b_diff = client.diff_agentfs_branch(&branch_b.id).await?;
+    let branch_a_diff = client.diff_agentharborfs_branch(&branch_a.id).await?;
+    let branch_b_diff = client.diff_agentharborfs_branch(&branch_b.id).await?;
     assert_eq!(branch_a_diff.subject.id, branch_a.id);
     assert_eq!(branch_a_diff.from.id, base.id);
     assert_eq!(branch_a_diff.to.id, branch_a_head.id);
@@ -456,10 +456,12 @@ async fn e2e_complete_rest_m8_branch_divergence() -> anyhow::Result<()> {
     assert!(!branch_b_diff.diff.contains("+branch-a"));
 
     let listed = client
-        .list_agentfs_branches(Some(&ah_rest_api_contract::ListAgentFsBranchesQuery {
-            workspace_path: Some(workspace.to_string_lossy().to_string()),
-            session_id: Some(session_id),
-        }))
+        .list_agentharborfs_branches(Some(
+            &ah_rest_api_contract::ListAgentHarborFsBranchesQuery {
+                workspace_path: Some(workspace.to_string_lossy().to_string()),
+                session_id: Some(session_id),
+            },
+        ))
         .await?;
     assert_eq!(listed.branches.len(), 2);
 
@@ -471,30 +473,36 @@ async fn e2e_complete_rest_m8_branch_divergence() -> anyhow::Result<()> {
     let restarted = start_server(restarted_state).await?;
     let restarted_client = RestClient::from_url(&restarted.base_url, AuthConfig::default())?;
 
-    let restarted_a = restarted_client.get_agentfs_branch(&branch_a.id).await?;
-    let restarted_b = restarted_client.get_agentfs_branch(&branch_b.id).await?;
+    let restarted_a = restarted_client.get_agentharborfs_branch(&branch_a.id).await?;
+    let restarted_b = restarted_client.get_agentharborfs_branch(&branch_b.id).await?;
     assert_eq!(restarted_a.head_snapshot.id, branch_a_head.id);
     assert_eq!(restarted_b.head_snapshot.id, branch_b_head.id);
     assert_eq!(
-        restarted_client.read_agentfs_branch_file(&branch_a.id, "app.txt").await?.bytes,
+        restarted_client
+            .read_agentharborfs_branch_file(&branch_a.id, "app.txt")
+            .await?
+            .bytes,
         b"base\nbranch-a\n"
     );
     assert_eq!(
-        restarted_client.read_agentfs_branch_file(&branch_b.id, "app.txt").await?.bytes,
+        restarted_client
+            .read_agentharborfs_branch_file(&branch_b.id, "app.txt")
+            .await?
+            .bytes,
         b"base\nbranch-b\n"
     );
     assert!(
         restarted_client
-            .diff_agentfs_branch(&branch_a.id)
+            .diff_agentharborfs_branch(&branch_a.id)
             .await?
             .diff
             .contains("+branch-a")
     );
 
-    let deleted = restarted_client.delete_agentfs_branch(&branch_a.id).await?;
+    let deleted = restarted_client.delete_agentharborfs_branch(&branch_a.id).await?;
     assert_eq!(deleted.id, branch_a.id);
     assert!(deleted.deleted);
-    assert!(restarted_client.get_agentfs_branch(&branch_a.id).await.is_err());
+    assert!(restarted_client.get_agentharborfs_branch(&branch_a.id).await.is_err());
 
     let deleted_file = reqwest::Client::new()
         .get(format!(
@@ -504,7 +512,7 @@ async fn e2e_complete_rest_m8_branch_divergence() -> anyhow::Result<()> {
         .send()
         .await?;
     assert_eq!(deleted_file.status(), StatusCode::NOT_FOUND);
-    let remaining = restarted_client.list_agentfs_branches(None).await?;
+    let remaining = restarted_client.list_agentharborfs_branches(None).await?;
     assert_eq!(remaining.branches.len(), 1);
     assert_eq!(remaining.branches[0].id, branch_b.id);
 

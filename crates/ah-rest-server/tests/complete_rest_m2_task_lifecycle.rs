@@ -231,8 +231,8 @@ async fn spawn_m2_server_with_recordings_dir(
         config: config.clone(),
         session_store: store.clone(),
         background_session_store: store.clone(),
-        agentfs_snapshots: Arc::new(
-            ah_rest_server::agentfs_snapshots::AgentFsSnapshotService::new(),
+        agentharborfs_snapshots: Arc::new(
+            ah_rest_server::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
         ),
         task_controller: Some(harness.clone()),
         agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),

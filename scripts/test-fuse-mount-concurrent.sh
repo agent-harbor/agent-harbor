@@ -41,30 +41,30 @@ wait_for_mount_state() {
   return 1
 }
 
-agentfs_pids() {
-  pgrep -f agentfs-fuse-host || true
+agentharborfs_pids() {
+  pgrep -f agentharborfs-fuse-host || true
 }
 
-ensure_no_agentfs_processes() {
+ensure_no_agentharborfs_processes() {
   local pids
-  pids="$(agentfs_pids)"
+  pids="$(agentharborfs_pids)"
   if [[ -n "$pids" ]]; then
-    log "ERROR: agentfs-fuse-host still running (PIDs: $pids)"
+    log "ERROR: agentharborfs-fuse-host still running (PIDs: $pids)"
     exit 1
   fi
 }
 
 if [[ -z "$SKIP_BUILD" ]]; then
-  log "Building agentfs-fuse-host (with fuse feature)..."
+  log "Building agentharborfs-fuse-host (with fuse feature)..."
   (
     cd "$REPO_ROOT"
-    cargo build -p agentfs-fuse-host --features fuse
+    cargo build -p agentharborfs-fuse-host --features fuse
   ) >>"$LOG_FILE" 2>&1
 fi
 
-existing_pids="$(agentfs_pids)"
+existing_pids="$(agentharborfs_pids)"
 if [[ -n "$existing_pids" ]]; then
-  log "ERROR: found existing agentfs-fuse-host processes (PIDs: $existing_pids). Abort to avoid interference."
+  log "ERROR: found existing agentharborfs-fuse-host processes (PIDs: $existing_pids). Abort to avoid interference."
   exit 1
 fi
 
@@ -83,13 +83,13 @@ cleanup() {
 trap cleanup EXIT
 
 for ((i = 1; i <= COUNT; i++)); do
-  mount_path="$(mktemp -d /tmp/agentfs-concurrent.XXXXXX)"
+  mount_path="$(mktemp -d /tmp/agentharborfs-concurrent.XXXXXX)"
   mount_points+=("$mount_path")
   log "Mounting instance $i at $mount_path"
-  AGENTFS_FUSE_ALLOW_OTHER=1 "$SCRIPT_DIR/mount-fuse.sh" "$mount_path" >>"$LOG_FILE" 2>&1
+  AGENTHARBORFS_FUSE_ALLOW_OTHER=1 "$SCRIPT_DIR/mount-fuse.sh" "$mount_path" >>"$LOG_FILE" 2>&1
   wait_for_mount_state "$mount_path" "mounted"
   log "Instance $i mounted"
-  test_file="$mount_path/.agentfs-concurrent"
+  test_file="$mount_path/.agentharborfs-concurrent"
   sudo sh -c "echo concurrent-$i > '$test_file'"
   sudo cat "$test_file" >/dev/null
   sudo rm -f "$test_file"
@@ -98,7 +98,7 @@ done
 
 log "All instances mounted; verifying simultaneous access"
 for mount_path in "${mount_points[@]}"; do
-  test_file="$mount_path/.agentfs-concurrent-verify"
+  test_file="$mount_path/.agentharborfs-concurrent-verify"
   sudo sh -c "echo verify > '$test_file'"
   sudo rm -f "$test_file"
   wait_for_mount_state "$mount_path" "mounted"
@@ -113,7 +113,7 @@ for mount_path in "${mount_points[@]}"; do
   log "Unmounted $mount_path"
 done
 
-ensure_no_agentfs_processes
+ensure_no_agentharborfs_processes
 
 log "Concurrent mount test complete. Logs: $RUN_DIR"
 echo "Concurrent mount logs available at: $RUN_DIR"

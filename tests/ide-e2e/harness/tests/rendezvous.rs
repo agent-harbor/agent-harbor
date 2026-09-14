@@ -20,8 +20,8 @@ use std::{
 };
 
 use ah_rest_api_contract::{
-    AgentFsPrefetchRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest,
-    CreateSnapshotRequest,
+    AgentHarborFsPrefetchRequest, CreateAgentHarborFsBranchRequest,
+    CreateAgentHarborFsImportRequest, CreateSnapshotRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use anyhow::{Context, Result};
@@ -97,8 +97,10 @@ struct ProxyState {
 
 #[tokio::test]
 async fn e2e_rendezvous_resolves_host() -> Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
-        ci_skip_tracker::skip!("AgentFS rendezvous import tests require loaded macFUSE on macOS");
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "AgentHarborFS rendezvous import tests require loaded macFUSE on macOS"
+        );
     }
     let mut log = TestLog::new("rendezvous-resolves-host");
     let mut source = ScenarioHarness::start(scenario_path()).await?;
@@ -135,7 +137,7 @@ async fn e2e_rendezvous_resolves_host() -> Result<()> {
     );
 
     let imported = receiver_client
-        .create_agentfs_import(&CreateAgentFsImportRequest {
+        .create_agentharborfs_import(&CreateAgentHarborFsImportRequest {
             url: import_url.clone(),
             token: None,
             materialization_mode: None,
@@ -145,9 +147,9 @@ async fn e2e_rendezvous_resolves_host() -> Result<()> {
     assert_eq!(imported.branch_id, remote.branch_id);
 
     let prefetch = receiver_client
-        .prefetch_agentfs_branch(
+        .prefetch_agentharborfs_branch(
             &imported.branch_id,
-            &AgentFsPrefetchRequest {
+            &AgentHarborFsPrefetchRequest {
                 prefixes: Some(vec!["imports/remote.txt".to_string()]),
                 globs: None,
                 limit: None,
@@ -159,7 +161,7 @@ async fn e2e_rendezvous_resolves_host() -> Result<()> {
         "prefetch should transfer at least one blob: {prefetch:?}"
     );
 
-    let status = receiver_client.get_agentfs_branch_status(&imported.branch_id).await?;
+    let status = receiver_client.get_agentharborfs_branch_status(&imported.branch_id).await?;
     let import = status.import.context("import evidence should be present")?;
     assert_eq!(
         import.source_base_url.trim_end_matches('/'),
@@ -204,13 +206,13 @@ async fn create_remote_branch(base_url: &str) -> Result<RemoteBranch> {
         })
         .await?;
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: snapshot.id,
             name: Some("m39-rendezvous-branch".to_string()),
             session_id: None,
         })
         .await?;
-    let manifest = client.get_agentfs_branch_manifest(&branch.id, None).await?;
+    let manifest = client.get_agentharborfs_branch_manifest(&branch.id, None).await?;
     let remote_hash = manifest
         .manifest
         .entries
@@ -268,8 +270,14 @@ async fn start_proxy_stub(
         http: reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build()?,
     };
     let app = Router::new()
-        .route("/api/v1/agentfs/branches/:id/manifest", get(proxy_manifest))
-        .route("/api/v1/agentfs/blobs/:algorithm/:hash", get(proxy_blob))
+        .route(
+            "/api/v1/agentharborfs/branches/:id/manifest",
+            get(proxy_manifest),
+        )
+        .route(
+            "/api/v1/agentharborfs/blobs/:algorithm/:hash",
+            get(proxy_blob),
+        )
         .with_state(state);
     start_stub(app).await
 }
@@ -282,7 +290,11 @@ async fn proxy_manifest(
     match proxy_header_error(&headers) {
         None => {
             state.manifest_count.fetch_add(1, Ordering::SeqCst);
-            forward_get(&state, format!("/api/v1/agentfs/branches/{id}/manifest")).await
+            forward_get(
+                &state,
+                format!("/api/v1/agentharborfs/branches/{id}/manifest"),
+            )
+            .await
         }
         Some(status) => status.into_response(),
     }
@@ -296,7 +308,11 @@ async fn proxy_blob(
     match proxy_header_error(&headers) {
         None => {
             state.blob_count.fetch_add(1, Ordering::SeqCst);
-            forward_get(&state, format!("/api/v1/agentfs/blobs/{algorithm}/{hash}")).await
+            forward_get(
+                &state,
+                format!("/api/v1/agentharborfs/blobs/{algorithm}/{hash}"),
+            )
+            .await
         }
         Some(status) => status.into_response(),
     }

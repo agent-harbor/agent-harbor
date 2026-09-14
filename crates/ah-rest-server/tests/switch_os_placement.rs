@@ -17,7 +17,7 @@
 //!   [`SwitchOsOrchestrator::with_fleet_optimization`];
 //! - the real M2 [`WorkingTreeMaterializer`] reconstructs the working tree on the
 //!   chosen host against a real content-addressed store
-//!   ([`agentfs_cas::DiskBlobStore`]) with its real `has_blob` presence-skip and
+//!   ([`agentharborfs_cas::DiskBlobStore`]) with its real `has_blob` presence-skip and
 //!   verified import, and the real `ah-workspace-delta` apply path;
 //! - a real git repo provides the base commit + the VCS delta.
 //!
@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use agentfs_cas::{BlobOrigin, BlobStore, DiskBlobStore, SnapshotId};
+use agentharborfs_cas::{BlobOrigin, BlobStore, DiskBlobStore, SnapshotId};
 use ah_domain_types::OperatingSystem;
 use ah_local_db::{Database, PoolConfig, TenantContext};
 use ah_repo::VcsRepo;

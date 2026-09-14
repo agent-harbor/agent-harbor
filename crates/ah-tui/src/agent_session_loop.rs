@@ -773,7 +773,7 @@ fn run_agent_activity_loop_sync(
             RpcMomentSource::from_response(index).with_live(native_terminal_state_for_moments);
         session.native_mut().set_moment_source(Box::new(source));
         session.native_mut().set_earliest_buffered_byte(earliest_buffered_byte);
-        // Session-Sharing M16: carry each moment's AgentFS-snapshot correlation
+        // Session-Sharing M16: carry each moment's AgentHarborFS-snapshot correlation
         // so seeking a terminal moment resolves the filesystem state to
         // browse/diff at that moment.
         session.native_mut().set_moment_fs_correlation(index);

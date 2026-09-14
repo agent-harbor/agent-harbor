@@ -51,7 +51,7 @@ class MainViewController: NSViewController {
         Agent Harbor macOS Application
 
         This application hosts system extensions for the Agent Harbor platform,
-        including filesystem extensions for AgentFS.
+        including filesystem extensions for AgentHarborFS.
         """
 
         infoScrollView.documentView = infoTextView
@@ -111,7 +111,7 @@ class MainViewController: NSViewController {
     private func updateExtensionStatus() {
         // FSKit extensions should be in Contents/Extensions/ (macOS 15+)
         // Legacy system extensions are in Contents/PlugIns/
-        let extensionName = "AgentFSKitExtension.appex"
+        let extensionName = "AgentHarborFSKitExtension.appex"
 
         // Try Extensions/ first (correct location for FSKit)
         var extensionURL: URL?
@@ -171,7 +171,7 @@ class MainViewController: NSViewController {
         Agent Harbor macOS Application
 
         This application hosts system extensions for the Agent Harbor platform,
-        including filesystem extensions for AgentFS.
+        including filesystem extensions for AgentHarborFS.
 
         Status:
         \(error)
@@ -183,7 +183,7 @@ class MainViewController: NSViewController {
         Agent Harbor macOS Application
 
         This application hosts system extensions for the Agent Harbor platform,
-        including filesystem extensions for AgentFS.
+        including filesystem extensions for AgentHarborFS.
 
         \(message)
         """

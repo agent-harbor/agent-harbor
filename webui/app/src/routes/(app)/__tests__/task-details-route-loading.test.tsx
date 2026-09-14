@@ -18,7 +18,7 @@ const apiClientMock = vi.hoisted(() => ({
   getTaskSessions: vi.fn(),
   listSessions: vi.fn(),
   getSession: vi.fn(),
-  listAgentFsBranches: vi.fn(),
+  listAgentHarborFsBranches: vi.fn(),
   getSessionTimeline: vi.fn(),
   listSessionFsSnapshots: vi.fn(),
   getTaskMilestones: vi.fn(),
@@ -304,7 +304,7 @@ describe('TaskDetails route loading', () => {
       },
     });
     apiClientMock.listSessions.mockResolvedValue({ items: [], total: 0 });
-    apiClientMock.listAgentFsBranches.mockResolvedValue({ branches: [] });
+    apiClientMock.listAgentHarborFsBranches.mockResolvedValue({ branches: [] });
     apiClientMock.getSessionTimeline.mockResolvedValue({
       sessionId: 'implementation-session',
       moments: [],

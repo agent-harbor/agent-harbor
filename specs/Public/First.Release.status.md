@@ -10,9 +10,9 @@
 - [ ] R1. Multiplexer enablement and automated regression coverage (Mila, Emil, Danny)
 - [ ] R2. Multi-model selectors for draft task cards (Zahary)
 - [ ] R3. Remaining TUI input handling from the PRD (Zahary)
-- [ ] R4. AgentFS integration in the task execution path (Zahary)
+- [ ] R4. AgentHarborFS integration in the task execution path (Zahary)
 - [x] R5. Remote-server manual test mode (Zahary)
-- [ ] R6. Linux FUSE build validation for AgentFS (Georgi)
+- [ ] R6. Linux FUSE build validation for AgentHarborFS (Georgi)
 - [ ] R7. Documentation README completion
 - [ ] R8. Text-normalized output mode (Zahary)
 - [ ] R9. Agent command output capture for debugging (Zahary)
@@ -150,48 +150,48 @@
 - [ ] Footer regression tests ensuring shortcut strings update when modal state or model counts change.
 - [ ] Integration tests in `ah-local-db`/REST draft flows confirming duplicate saves are coalesced and `SaveDraftResult::Failure` transitions the UI to the “Error” indicator.
 
-## R4. AgentFS integration in the task execution path
+## R4. AgentHarborFS integration in the task execution path
 
-**Status:** Not started — AgentFS crates are built and tested in isolation (`specs/Public/AgentFS/AgentFS.status.md` milestones M1–M10), but `ah agent start`, the task managers, and the TUI still default to legacy CoW providers (ZFS/Btrfs/git worktree).
+**Status:** Not started — AgentHarborFS crates are built and tested in isolation (`specs/Public/AgentHarborFS/AgentHarborFS.status.md` milestones M1–M10), but `ah agent start`, the task managers, and the TUI still default to legacy CoW providers (ZFS/Btrfs/git worktree).
 
 **Context:**
 
-- The CLI exposes `--fs-snapshots agentfs`, yet the provider selection logic in `ah-fs-snapshots` never bootstraps the AgentFS daemon or macOS interpose shim. MacOS/Windows users continue to fall back to `worktree` or in-place execution.
-- AgentFS control plane commands (`ah agent fs ...`) are not wired into the task orchestration loop, so per-process branch binding and snapshot notifications never reach the recorder or TUI.
-- Sandbox profiles (`specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md`) assume AgentFS provides path-stable views, but the local task manager still mounts repositories directly via host paths.
-- The TUI/REST server provide no visibility into AgentFS health (mount state, branch bindings, storage utilization), leaving operators blind when integrating cross-platform fleets.
+- The CLI exposes `--fs-snapshots agentharborfs`, yet the provider selection logic in `ah-fs-snapshots` never bootstraps the AgentHarborFS daemon or macOS interpose shim. MacOS/Windows users continue to fall back to `worktree` or in-place execution.
+- AgentHarborFS control plane commands (`ah agent fs ...`) are not wired into the task orchestration loop, so per-process branch binding and snapshot notifications never reach the recorder or TUI.
+- Sandbox profiles (`specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md`) assume AgentHarborFS provides path-stable views, but the local task manager still mounts repositories directly via host paths.
+- The TUI/REST server provide no visibility into AgentHarborFS health (mount state, branch bindings, storage utilization), leaving operators blind when integrating cross-platform fleets.
 
 **Deliverables:**
 
-- [ ] Extend the filesystem provider selection (`ah_fs_snapshots::provider_for`) to detect AgentFS availability (daemon socket presence, platform support) and prefer it on macOS/Windows when `WorkingCopyMode::Auto` or `FsSnapshotsType::Agentfs` is chosen.
-- [ ] Implement lifecycle management for the AgentFS daemon:
+- [ ] Extend the filesystem provider selection (`ah_fs_snapshots::provider_for`) to detect AgentHarborFS availability (daemon socket presence, platform support) and prefer it on macOS/Windows when `WorkingCopyMode::Auto` or `FsSnapshotsType::AgentHarborFs` is chosen.
+- [ ] Implement lifecycle management for the AgentHarborFS daemon:
   - Launch the daemon automatically (with per-user socket paths) when the CLI/TUI needs a workspace, and tear it down when idle,
   - On macOS, inject the interpose shim using `DYLD_INSERT_LIBRARIES`/launch services; on Windows, ensure WinFsp driver availability.
-  - Persist branch metadata and snapshot IDs so that `ah agent record` can emit `REC_SNAPSHOT` entries referencing AgentFS branch labels.
-- [ ] Update `GenericLocalTaskManager` to materialize workspaces under AgentFS branches:
+  - Persist branch metadata and snapshot IDs so that `ah agent record` can emit `REC_SNAPSHOT` entries referencing AgentHarborFS branch labels.
+- [ ] Update `GenericLocalTaskManager` to materialize workspaces under AgentHarborFS branches:
   - Use `ah agent fs init-session`, `branch create`, and `branch bind` before launching the agent command,
-  - Route task manager socket/file paths through the AgentFS namespace so the recorder sees the same view the agent edits.
-- [ ] Wire AgentFS into REST workflows:
-  - Add feature detection endpoints (`GET /api/v1/system/agentfs`) and include AgentFS branch metadata in session payloads,
-  - Ensure remote executors start the AgentFS daemon (linux FUSE, macOS FSKit, Windows WinFsp) and expose health metrics.
+  - Route task manager socket/file paths through the AgentHarborFS namespace so the recorder sees the same view the agent edits.
+- [ ] Wire AgentHarborFS into REST workflows:
+  - Add feature detection endpoints (`GET /api/v1/system/agentharborfs`) and include AgentHarborFS branch metadata in session payloads,
+  - Ensure remote executors start the AgentHarborFS daemon (linux FUSE, macOS FSKit, Windows WinFsp) and expose health metrics.
 - [ ] Expose diagnostics in the TUI/WebUI:
-  - Dashboard status bar should indicate when AgentFS is active, show mount path, and surface errors (e.g., daemon crash, mount failure).
+  - Dashboard status bar should indicate when AgentHarborFS is active, show mount path, and surface errors (e.g., daemon crash, mount failure).
   - Provide a detail panel listing current branches, snapshot counts, and storage usage per session.
-- [ ] Documentation updates: integrate AgentFS usage guidance into `docs/Component-Architecture.md`, expand `AgentFS.status.md` with cross-component integration notes, and document troubleshooting steps (permission issues, kernel extensions, WinFsp requirements).
-- [ ] Restructure the existing filesystem snapshot regression harness (today implemented under `crates/ah-fs-snapshots/tests/`, e.g. `integration.rs` and `provider_core_behavior.rs`) to start the AgentFS daemon. The logic of the tests should be extracted in an external test binary and launched as a separate process when the interpose shim can be loaded. The goal is to verify that AgentFS and the interpose shim have feature parity with the existing snapshot providers before deeper integration work begins. Please note that the AgentFS tests should be enabled only on macOS.
-- [ ] Expand the `ah agent sandbox` CLI to accept explicit filesystem snapshot strategy flags (provider preference, working-copy mode, AgentFS enable/disable) and an optional AgentFS daemon socket path. When a socket is supplied the command must reuse the running daemon; otherwise it launches a new daemon as described above.
-- [ ] Add a manual validation target (e.g., `just manual-test-agentfs`) that mounts AgentFS (internally using the enhanced `ah agent sandbox` command) and launches a shell where the developer can experiment with the file system.
+- [ ] Documentation updates: integrate AgentHarborFS usage guidance into `docs/Component-Architecture.md`, expand `AgentHarborFS.status.md` with cross-component integration notes, and document troubleshooting steps (permission issues, kernel extensions, WinFsp requirements).
+- [ ] Restructure the existing filesystem snapshot regression harness (today implemented under `crates/ah-fs-snapshots/tests/`, e.g. `integration.rs` and `provider_core_behavior.rs`) to start the AgentHarborFS daemon. The logic of the tests should be extracted in an external test binary and launched as a separate process when the interpose shim can be loaded. The goal is to verify that AgentHarborFS and the interpose shim have feature parity with the existing snapshot providers before deeper integration work begins. Please note that the AgentHarborFS tests should be enabled only on macOS.
+- [ ] Expand the `ah agent sandbox` CLI to accept explicit filesystem snapshot strategy flags (provider preference, working-copy mode, AgentHarborFS enable/disable) and an optional AgentHarborFS daemon socket path. When a socket is supplied the command must reuse the running daemon; otherwise it launches a new daemon as described above.
+- [ ] Add a manual validation target (e.g., `just manual-test-agentharborfs`) that mounts AgentHarborFS (internally using the enhanced `ah agent sandbox` command) and launches a shell where the developer can experiment with the file system.
 
 **Verification (automated):**
 
-- [ ] Add integration tests in `crates/agentfs-daemon` + `ah-fs-snapshots` that launch the daemon, create sessions, branch, bind, and validate file isolation using temporary repos (run on Linux/macOS/Windows CI).
-- [ ] Extend `ah agent start` CLI tests to assert that `--fs-snapshots agentfs` results in AgentFS commands being invoked, the daemon socket created, and workspace paths resolved under the AgentFS mount.
-- [ ] Add CLI tests for the enhanced `ah agent sandbox` flags verifying provider selection, AgentFS enablement, and working-copy overrides on macOS, covering both scenarios: launching a fresh AgentFS daemon and reusing an existing daemon via the socket flag.
-- [ ] Local task manager end-to-end test that spins up AgentFS, launches a mock agent, writes files, and verifies the host filesystem remains untouched while AgentFS branch content persists.
-- [ ] Snapshot regression suite updated to run through the restructured harness (the tests in `crates/ah-fs-snapshots/tests/`): launch the AgentFS daemon + interpose shim on macOS, execute the legacy snapshot scenarios, and compare outputs against existing providers.
-- [ ] REST server contract tests ensuring AgentFS metadata is returned in session responses and that executor health checks fail if the daemon cannot be reached.
-- [ ] TUI golden scenarios showing the AgentFS status indicator and branch list, including failure states (daemon unavailable) with error banners.
-- [ ] Performance regression test comparing task launch times before/after AgentFS integration to ensure acceptable overhead (<10% vs. current git worktree path).
+- [ ] Add integration tests in `crates/agentharborfs-daemon` + `ah-fs-snapshots` that launch the daemon, create sessions, branch, bind, and validate file isolation using temporary repos (run on Linux/macOS/Windows CI).
+- [ ] Extend `ah agent start` CLI tests to assert that `--fs-snapshots agentharborfs` results in AgentHarborFS commands being invoked, the daemon socket created, and workspace paths resolved under the AgentHarborFS mount.
+- [ ] Add CLI tests for the enhanced `ah agent sandbox` flags verifying provider selection, AgentHarborFS enablement, and working-copy overrides on macOS, covering both scenarios: launching a fresh AgentHarborFS daemon and reusing an existing daemon via the socket flag.
+- [ ] Local task manager end-to-end test that spins up AgentHarborFS, launches a mock agent, writes files, and verifies the host filesystem remains untouched while AgentHarborFS branch content persists.
+- [ ] Snapshot regression suite updated to run through the restructured harness (the tests in `crates/ah-fs-snapshots/tests/`): launch the AgentHarborFS daemon + interpose shim on macOS, execute the legacy snapshot scenarios, and compare outputs against existing providers.
+- [ ] REST server contract tests ensuring AgentHarborFS metadata is returned in session responses and that executor health checks fail if the daemon cannot be reached.
+- [ ] TUI golden scenarios showing the AgentHarborFS status indicator and branch list, including failure states (daemon unavailable) with error banners.
+- [ ] Performance regression test comparing task launch times before/after AgentHarborFS integration to ensure acceptable overhead (<10% vs. current git worktree path).
 
 ## R5. Remote-server manual test mode
 
@@ -217,35 +217,35 @@
 - [ ] Add a smoke test (`just test-manual-remote-smoke`) that runs the orchestration script in headless mode, waits for a mock task to complete, and confirms teardown (process table clean, log files written). This smoke test should be part of the standard Rust workspace test suite (invoked via `just test-rust`) so CI exercises it automatically.
 - [ ] Integration test verifying the TUI connects to the remote server by asserting REST calls are issued via `ah_rest_client` (use mock server assertions).
 
-## R6. Linux FUSE build validation for AgentFS
+## R6. Linux FUSE build validation for AgentHarborFS
 
-**Status:** Not started — FUSE adapter code exists (`AgentFS.status` milestone M10.5), but we lack continuous validation on real Linux kernels and do not publish tooling to mount/test the filesystem outside unit tests.
+**Status:** Not started — FUSE adapter code exists (`AgentHarborFS.status` milestone M10.5), but we lack continuous validation on real Linux kernels and do not publish tooling to mount/test the filesystem outside unit tests.
 
 **Context:**
 
-- The FUSE host crate (`crates/agentfs-fuse-host`) compiles, yet its integration tests remain unchecked because CI does not install libfuse or run with privileged mount permissions.
-- Manual instructions live in `specs/Public/AgentFS/AgentFS.status.md` and `Research/Compiling-and-Testing-FUSE-File-Systems.md`, but there is no automated recipe to build the userspace binary, mount it under `/tmp`, exercise operations, and unmount safely.
-- Without a validated FUSE build, Linux developers cannot rely on AgentFS for snapshot-backed workspaces, blocking parity with macOS/Windows plans.
-- A detailed milestone-by-milestone execution plan already exists in `specs/Public/AgentFS/FUSE.status.md`; this release plan should track progress against that document and reference it for lower-level task breakdowns.
+- The FUSE host crate (`crates/agentharborfs-fuse-host`) compiles, yet its integration tests remain unchecked because CI does not install libfuse or run with privileged mount permissions.
+- Manual instructions live in `specs/Public/AgentHarborFS/AgentHarborFS.status.md` and `Research/Compiling-and-Testing-FUSE-File-Systems.md`, but there is no automated recipe to build the userspace binary, mount it under `/tmp`, exercise operations, and unmount safely.
+- Without a validated FUSE build, Linux developers cannot rely on AgentHarborFS for snapshot-backed workspaces, blocking parity with macOS/Windows plans.
+- A detailed milestone-by-milestone execution plan already exists in `specs/Public/AgentHarborFS/FUSE.status.md`; this release plan should track progress against that document and reference it for lower-level task breakdowns.
 
 **Deliverables:**
 
 - [ ] Ship a reproducible FUSE test harness:
   - Nix flake and shell hooks install libfuse (v2 + v3), set `user_allow_other`, and configure mount permissions for CI/dev shells.
-  - Provide `just test-agentfs-fuse` target that builds `agentfs-fuse-host`, mounts it on a loopback directory, runs file operation suites, and unmounts reliably (even on failure via trap).
+  - Provide `just test-agentharborfs-fuse` target that builds `agentharborfs-fuse-host`, mounts it on a loopback directory, runs file operation suites, and unmounts reliably (even on failure via trap).
 - [ ] Implement automated acceptance tests covering:
   - Basic POSIX operations (create, read, write, rename, symlink, chmod),
-  - Branch creation/binding via control file (`.agentfs/control`),
+  - Branch creation/binding via control file (`.agentharborfs/control`),
   - Snapshot creation and read-only mounts,
   - pjdfstest or equivalent compliance subset for permission semantics.
 - [ ] Add performance probes (optional but recommended) to compare pass-through read/write throughput vs. ext4 baseline, logging results.
-- [ ] Document kernel/module prerequisites (fuse kernel module, `/etc/fuse.conf` settings) and troubleshooting in `AgentFS.status.md` and `docs/Component-Architecture.md`.
-- [ ] Publish a guided manual checklist (`just manual-test-agentfs-fuse`) that walks developers through mounting, exercising basic operations, and collecting logs for triage.
-- [ ] Keep the deliverable list synchronized with the milestone plan in `specs/Public/AgentFS/FUSE.status.md` (F2–F11). When additional goals are added or completed there—mount/unmount cycles, filesystem/overlay semantics, error-code validation, control plane tests, pjdfstests, performance, stress, compatibility, security hardening, packaging—mirror the updates here so both documents reflect the same scope and progress expectations.
+- [ ] Document kernel/module prerequisites (fuse kernel module, `/etc/fuse.conf` settings) and troubleshooting in `AgentHarborFS.status.md` and `docs/Component-Architecture.md`.
+- [ ] Publish a guided manual checklist (`just manual-test-agentharborfs-fuse`) that walks developers through mounting, exercising basic operations, and collecting logs for triage.
+- [ ] Keep the deliverable list synchronized with the milestone plan in `specs/Public/AgentHarborFS/FUSE.status.md` (F2–F11). When additional goals are added or completed there—mount/unmount cycles, filesystem/overlay semantics, error-code validation, control plane tests, pjdfstests, performance, stress, compatibility, security hardening, packaging—mirror the updates here so both documents reflect the same scope and progress expectations.
 
 **Verification (automated):**
 
-- [ ] GitHub Actions (or Buildkite) job running on a Linux runner with FUSE support that executes `just test-agentfs-fuse`; job must fail if mounts linger or tests fail.
+- [ ] GitHub Actions (or Buildkite) job running on a Linux runner with FUSE support that executes `just test-agentharborfs-fuse`; job must fail if mounts linger or tests fail.
 - [ ] Acceptance tests verifying mount/unmount cycles, control plane commands, and pjdfstest subset success, with logs archived as artifacts.
 - [ ] Regression test ensuring the harness detects kernel versions lacking required features and emits user-friendly guidance (instead of silent fallbacks).
 
@@ -256,7 +256,7 @@
 **Context:**
 
 - Later sections repeat text from the original workflow proposal (“Pushing to git becomes the primary interface…”) that no longer matches today’s TUI/REST-focused experience.
-- Quick-start steps reference commands without listing prerequisites (Nix dev shell, Justfile targets, remote manual mode) and fail to mention AgentFS installation or multiplexer requirements.
+- Quick-start steps reference commands without listing prerequisites (Nix dev shell, Justfile targets, remote manual mode) and fail to mention AgentHarborFS installation or multiplexer requirements.
 - Contribution instructions still point at a placeholder `CONTRIBUTING.md` and do not reflect our spec-driven process or linting/test expectations.
 - Badge placeholders are empty links, and no automated tooling ensures the README stays synchronized with CLI help output or installation scripts.
 
@@ -426,7 +426,7 @@
 **Context:**
 
 - The `Git-Based-Snapshots.md` spec describes shadow repos, per-session indices, and worktree management, yet real workflows (multiple concurrent branches, cleanup failures) remain untested.
-- `ah agent start` may fall back to worktree mode on platforms without ZFS/Btrfs/AgentFS; without robust tests we risk corrupting user repos.
+- `ah agent start` may fall back to worktree mode on platforms without ZFS/Btrfs/AgentHarborFS; without robust tests we risk corrupting user repos.
 - Git version differences across CI/client environments can change worktree behavior, so we need matrix coverage (Linux/macOS/Windows).
 
 **Deliverables:**
@@ -460,7 +460,7 @@
 
 - [ ] Choose a static site generator (e.g., Docusaurus, Mintlify, MkDocs, MdBook) and set up a docs bundle under `apps/docs.agent-harbor.com/` sourced from the spec/markdown files.
 - [ ] Implement automated conversion/sync (lint, link validation, diagrams) within CI.
-- [ ] Design navigation: intro, quick start, TUI, AgentFS, Recorder, API, development guides.
+- [ ] Design navigation: intro, quick start, TUI, AgentHarborFS, Recorder, API, development guides.
 - [ ] Provide deployment pipeline (GitHub Pages, Cloudflare Pages, or S3) triggered on main/release tags.
 - [ ] Update README and `docs/Component-Architecture.md` with site URL and contribution guidelines.
 - [ ] Produce a manual docs smoke-test checklist (e.g., `just manual-test-docs-site`) that authors can run before publishing.
@@ -469,7 +469,7 @@
 
 - [ ] CI job building the docs site, running markdownlint/link check, and failing on warnings.
 - [ ] PR preview (e.g., deploy preview) to validate changes before merge.
-- [ ] Smoke tests ensuring critical pages (Quick Start, TUI, AgentFS) render without broken links/assets.
+- [ ] Smoke tests ensuring critical pages (Quick Start, TUI, AgentHarborFS) render without broken links/assets.
 
 ## R15. Implement `ah task` command to spec (minus browser automation)
 
@@ -501,14 +501,14 @@
 
 **Context:**
 
-- Packaging logic spans `scripts/install-*`, `install/`, and documentation (`docs/Component-Architecture.md`). We must verify the resulting packages configure the AgentFS/FS snapshots daemon (`crates/ah-fs-snapshots-daemon`) and required groups/ACLs correctly.
+- Packaging logic spans `scripts/install-*`, `install/`, and documentation (`docs/Component-Architecture.md`). We must verify the resulting packages configure the AgentHarborFS/FS snapshots daemon (`crates/ah-fs-snapshots-daemon`) and required groups/ACLs correctly.
 - Release candidates need consistent smoke tests across Linux/macOS/Windows to ensure services start and access restrictions behave as expected.
 
 **Deliverables:**
 
 - [ ] Add automated smoke tests that install the production package, confirm the snapshots daemon/service is present and running, and validate that only authorized group members can create snapshots.
 - [ ] Produce validation scripts reporting daemon status, group membership, and installation logs; fail the build when configuration is incomplete.
-- [ ] Document the expected installation flow (including troubleshooting) in `docs/Component-Architecture.md` and the relevant AgentFS status files.
+- [ ] Document the expected installation flow (including troubleshooting) in `docs/Component-Architecture.md` and the relevant AgentHarborFS status files.
 - [ ] Publish a manual checklist (`just manual-test-production-package`) for engineers performing spot checks on clean machines.
 
 **Verification (automated):**
@@ -634,7 +634,7 @@
 - `codex-setup`, `common-pre-setup`, and friends invoke Ruby binaries (`install-extras`, `download-internet-resources`) that are no longer part of the supported developer workflow now that `ah agent get-task`, `ah agent get-setup-env`, and `ah agent start` exist.
 - Hosted IDEs (Codex, Jules, Cursor, Copilot CLI, etc.) still rely on cloning this repository and running the legacy scripts, so they never pick up the Nix flake and the new CLI commands.
 - The README advertises remote setup instructions, but there is no automated build that produces pre-initialized workspaces or verifies that the scripts stay in sync with the spec.
-- Cloud agent environments already run inside provider-managed sandboxes, so only the minimal Agent Harbor tooling (task retrieval, prompt capture, credentials) needs to be ported. Advanced local-only features (multiplexer orchestration, AgentFS mounting, etc.) should remain disabled to avoid redundant work.
+- Cloud agent environments already run inside provider-managed sandboxes, so only the minimal Agent Harbor tooling (task retrieval, prompt capture, credentials) needs to be ported. Advanced local-only features (multiplexer orchestration, AgentHarborFS mounting, etc.) should remain disabled to avoid redundant work.
 
 **Deliverables:**
 
@@ -656,7 +656,7 @@
 **Context:**
 
 - TUI flows call into `GenericLocalTaskManager`/`TaskLaunchParams`, but the REST API still expects legacy concepts (`runtime.delivery.mode`, `workspace.snapshotPreference`, webhook arrays) that are unused by the dashboard or CLI and complicate contract maintenance.
-- The REST client (`crates/ah-rest-client`) contains multiple TODOs translating between REST types and core domain enums (e.g., agent types, session statuses), leading to subtle mismatches in feature toggles like multiplexer selection, AgentFS flags, or multi-agent counts.
+- The REST client (`crates/ah-rest-client`) contains multiple TODOs translating between REST types and core domain enums (e.g., agent types, session statuses), leading to subtle mismatches in feature toggles like multiplexer selection, AgentHarborFS flags, or multi-agent counts.
 - Several endpoints duplicate state that already lives in the SQLite database or the recorder (e.g., `recent_events`, diff APIs) yet lack parity tests ensuring responses match what the local task manager produces.
 - Without strict contract tests, trimming unused fields risks breaking the WebUI/TUI. Conversely, keeping unused fields increases maintenance overhead and diverges from LocalTaskManager behavior.
 
@@ -791,13 +791,13 @@ The core MCP enablement is complete. Remaining items are enhancements:
 
 - [ ] Author a dedicated specification (`specs/Public/Logging-Guidelines.md`) that defines log-level semantics, field naming conventions, structured logging expectations, default log levels for debug vs release builds, and the requirement that `trace!` instrumentation is compiled out in release configurations. The guidelines should also cover how to decide at which log level to log a certain message, considering that the main purpose of the logs is to diagnose issues on end user machines and cloud agent environments.
 - [ ] Introduce a small `ah-logging` helper crate (or module) that standardizes initialization (`tracing_subscriber` setup, JSON/plaintext format selection, correlation IDs) and exposes macros that automatically insert component metadata.
-- [ ] Update binaries (`ah`, `ah agent start`, `ah rest-server`, recorder, AgentFS daemons) to use the shared logging initialization and adopt the documented defaults (e.g., `info` in release, `debug` in dev shells, `trace` behind `debug_assertions`).
+- [ ] Update binaries (`ah`, `ah agent start`, `ah rest-server`, recorder, AgentHarborFS daemons) to use the shared logging initialization and adopt the documented defaults (e.g., `info` in release, `debug` in dev shells, `trace` behind `debug_assertions`).
 - [ ] Replace remaining `println!/eprintln!` diagnostics with structured logging calls, ensuring secrets/tokens are redacted via helper utilities.
-- [ ] Provide cookbook examples in the spec that show how to log sandbox denials, MCP tool loading, AgentFS failures, etc., to guide developers and coding agents.
+- [ ] Provide cookbook examples in the spec that show how to log sandbox denials, MCP tool loading, AgentHarborFS failures, etc., to guide developers and coding agents.
 
 **Verification (automated):**
 
 - [ ] Add unit tests for the logging helper to confirm compile-time stripping of `trace!` in release builds (e.g., using `cfg!(debug_assertions)` assertions or compiletests).
-- [ ] Extend integration tests (REST server, AgentFS daemon, CLI smoke tests) to capture logs and assert default levels/formatting (e.g., JSON fields present, correlation IDs included).
+- [ ] Extend integration tests (REST server, AgentHarborFS daemon, CLI smoke tests) to capture logs and assert default levels/formatting (e.g., JSON fields present, correlation IDs included).
 - [ ] Include a lint (`just lint-logs`) that scans for stray `println!/eprintln!` or direct `tracing::subscriber::set_global_default` calls outside the helper crate.
 - [ ] CI smoke test launching primary binaries with `RUST_LOG` unset to ensure they emit at the documented default level and respect redaction helpers.

@@ -1,14 +1,14 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Bounded execution for operations that touch a live AgentFS mount.
+//! Bounded execution for operations that touch a live AgentHarborFS mount.
 //!
 //! # Why this module exists
 //!
-//! Every path under an AgentFS mount — `<mount>\.agentfs\control`, the
+//! Every path under an AgentHarborFS mount — `<mount>\.agentharborfs\control`, the
 //! `branches\<id>\…` tree, even the mount directory itself — is served by a
-//! user-mode filesystem host (`agentfs-winfsp-host.exe` behind WinFsp on
-//! Windows, `agentfs-fuse-host` behind FUSE on Linux, the FSKit extension on
+//! user-mode filesystem host (`agentharborfs-winfsp-host.exe` behind WinFsp on
+//! Windows, `agentharborfs-fuse-host` behind FUSE on Linux, the FSKit extension on
 //! macOS). When that host stops answering — it was killed mid-request, it is
 //! suspended, it deadlocked — the kernel filesystem driver has nobody to
 //! dispatch to and **every** call against the mount blocks forever. That
@@ -25,11 +25,11 @@
 //! process cannot be reaped by its own signal handlers, and on Windows a
 //! thread parked in the filesystem driver keeps the process alive against
 //! `TerminateProcess` until the I/O is cancelled. In `just test-rust` this
-//! surfaced as ~20 `ah-cli::sandbox_workspace_agentfs_windows` cases all
+//! surfaced as ~20 `ah-cli::sandbox_workspace_agentharborfs_windows` cases all
 //! dying at exactly nextest's `terminate-after` deadline (720 s) with no
 //! output — four hours of a twelve-hour suite spent parked in the kernel.
 //! The same class of bug was previously fixed for macOS FSKit (see
-//! `agentfs::fskit::control_rpc_timeout`, which documents a 21-hour hang);
+//! `agentharborfs::fskit::control_rpc_timeout`, which documents a 21-hour hang);
 //! this module is the cross-platform generalisation of that fix.
 //!
 //! # What it provides
@@ -39,8 +39,8 @@
 //! **names the resource it gave up on**, so a wedged mount produces
 //!
 //! ```text
-//! AgentFS mount operation `probe control file` did not complete within 15s
-//! (resource: C:\Users\me\AppData\Local\AgentHarbor\agentfs\.agentfs\control).
+//! AgentHarborFS mount operation `probe control file` did not complete within 15s
+//! (resource: C:\Users\me\AppData\Local\AgentHarbor\agentharborfs\.agentharborfs\control).
 //! The filesystem host serving that mount is not responding …
 //! ```
 //!
@@ -67,22 +67,22 @@ use std::time::Duration;
 pub const DEFAULT_PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default bound for a **control RPC** (the `ioctl`/`DeviceIoControl`
-/// request/response exchange against `<mount>\.agentfs\control`).
+/// request/response exchange against `<mount>\.agentharborfs\control`).
 ///
 /// Deliberately looser than the metadata bound: a control request does real
 /// work in the host. `branch_create` under
-/// `AH_AGENTFS_MATERIALIZATION=eager` copies the workspace's lower tree, which
+/// `AH_AGENTHARBORFS_MATERIALIZATION=eager` copies the workspace's lower tree, which
 /// the bench harness exercises on repositories large enough to take tens of
 /// seconds. 60 s matches the macOS FSKit sibling
-/// (`agentfs::fskit::control_rpc_timeout`) and `DEFAULT_READY_TIMEOUT`, and is
+/// (`agentharborfs::fskit::control_rpc_timeout`) and `DEFAULT_READY_TIMEOUT`, and is
 /// still an order of magnitude below the 720 s nextest ceiling it replaces.
 pub const DEFAULT_CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Environment override for [`path_probe_timeout`], in milliseconds.
-pub const ENV_PATH_PROBE_TIMEOUT_MS: &str = "AH_AGENTFS_MOUNT_PROBE_TIMEOUT_MS";
+pub const ENV_PATH_PROBE_TIMEOUT_MS: &str = "AH_AGENTHARBORFS_MOUNT_PROBE_TIMEOUT_MS";
 
 /// Environment override for [`control_rpc_timeout`], in milliseconds.
-pub const ENV_CONTROL_RPC_TIMEOUT_MS: &str = "AH_AGENTFS_CONTROL_RPC_TIMEOUT_MS";
+pub const ENV_CONTROL_RPC_TIMEOUT_MS: &str = "AH_AGENTHARBORFS_CONTROL_RPC_TIMEOUT_MS";
 
 /// The bound applied to metadata probes against a mount.
 pub fn path_probe_timeout() -> Duration {
@@ -135,10 +135,10 @@ impl std::fmt::Display for MountProbeTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "AgentFS mount operation `{}` did not complete within {:?} (resource: {}). \
+            "AgentHarborFS mount operation `{}` did not complete within {:?} (resource: {}). \
              The filesystem host serving that mount is not responding — it was most \
              likely killed or suspended while this process was using the mount. \
-             Terminate any stale `agentfs-winfsp-host`/`agentfs-fuse-host` process \
+             Terminate any stale `agentharborfs-winfsp-host`/`agentharborfs-fuse-host` process \
              for that mount and retry. If the mount is merely slow, raise the bound \
              with {} (metadata probes) or {} (control RPCs).",
             self.operation,
@@ -180,7 +180,7 @@ where
     let (tx, rx) = std::sync::mpsc::channel::<T>();
     // A named thread makes a wedged mount obvious in a debugger / dump.
     let spawned = std::thread::Builder::new()
-        .name(format!("agentfs-mount-probe:{operation}"))
+        .name(format!("agentharborfs-mount-probe:{operation}"))
         .spawn(move || {
             // The receiver is gone when we timed out; dropping the value is
             // the correct behaviour, so the send error is ignored on purpose.
@@ -202,10 +202,10 @@ where
 
 /// Bounded [`Path::exists`] for a path that may live on a wedged mount.
 ///
-/// This is the single most dangerous call in the AgentFS control plane: it
+/// This is the single most dangerous call in the AgentHarborFS control plane: it
 /// reads like a pure predicate but is a synchronous round-trip into the
 /// filesystem driver. Loops that poll `exists()` against a deadline (such as
-/// waiting for `<mount>\.agentfs\control` to appear) never even reach their
+/// waiting for `<mount>\.agentharborfs\control` to appear) never even reach their
 /// deadline check when the underlying host stops answering, because the
 /// *first* `exists()` never returns.
 pub fn path_exists_bounded(path: &Path) -> Result<bool, MountProbeTimeout> {
@@ -239,7 +239,7 @@ mod tests {
     /// the resource, and does so *promptly* rather than blocking the caller.
     #[test]
     fn bounded_run_times_out_and_names_the_resource() {
-        let resource = Path::new("Z:\\wedged-mount\\.agentfs\\control");
+        let resource = Path::new("Z:\\wedged-mount\\.agentharborfs\\control");
         let started = std::time::Instant::now();
         let err = run_bounded(
             "probe control file",

@@ -51,7 +51,7 @@ pub struct SchemaRoot {
     /// See `specs/Public/Sandboxing/Sudo-Broker.md` for details.
     pub sudo: Option<ah_config_types::sudo::SudoConfig>,
 
-    /// AH backend used for cross-machine AgentFS rendezvous lookups.
+    /// AH backend used for cross-machine AgentHarborFS rendezvous lookups.
     pub rendezvous: Option<ah_config_types::rendezvous::RendezvousConfig>,
 
     /// Session-sharing origin and audience-scope policy.

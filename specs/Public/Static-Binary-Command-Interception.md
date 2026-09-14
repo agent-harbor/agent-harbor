@@ -146,7 +146,7 @@ viable **augmentation** — pursued in the hybrid design below.
 The body-patch fragility (missed sites on stripped/inlined binaries) and the
 supervisor's per-syscall overhead are **complementary weaknesses** — so combine
 them. **Body-patch is the primary** fast path (near-zero overhead, full in-process
-context → the file/`connect`/sudo/agentfs interposition the exec-supervisor lacks);
+context → the file/`connect`/sudo/agentharborfs interposition the exec-supervisor lacks);
 a **kernel-boundary trap is the backstop** that catches whatever the scan missed. You
 only pay the backstop's cost on missed sites, so the common path never traps.
 
@@ -173,7 +173,7 @@ Mechanism:
 
 Advantages over the shipped exec-supervisor: near-zero steady-state overhead (no
 `PTRACE_SYSCALL` on every syscall), and full in-process interposition parity
-(agentfs file syscalls, `connect`-redirect, sudo-broker) for static agents.
+(agentharborfs file syscalls, `connect`-redirect, sudo-broker) for static agents.
 
 > **Status (2026-07-10): SBI-H1..H5 implemented on x86_64-linux.** The exec route
 > (H2) and the non-exec file/`connect`/sudo in-process policies (H5) are proven on
@@ -208,8 +208,8 @@ Milestones:
     (`openat` with `O_WRONLY`/`O_RDWR`/`O_CREAT`, `unlinkat`, `mkdirat`,
     `renameat`/`renameat2`) whose target path is under an env-configured interpose
     PREFIX (`AH_H5_FS_INTERPOSE_PREFIX`) is REDIRECTED: the op is forwarded to a
-    remote-FS / AgentFS interpose socket (`AH_H5_FS_INTERPOSE_SOCKET`, mirroring how
-    the agentfs-interpose-shim forwards an `FsRequest`) and the LOCAL syscall is
+    remote-FS / AgentHarborFS interpose socket (`AH_H5_FS_INTERPOSE_SOCKET`, mirroring how
+    the agentharborfs-interpose-shim forwards an `FsRequest`) and the LOCAL syscall is
     SKIPPED (a synthetic success rc is returned; `openat` returns an fd on
     `/dev/null` so the caller's follow-on `write` is harmless). A non-matching path
     passes through to the local FS.
@@ -236,7 +236,7 @@ Milestones:
   non-exec in-process interposition is **NOT on grok's critical path**: grok's FS
   mutations go through its routed SHELL tool (already handled by **exec** routing),
   its provider MITM uses `HTTP(S)_PROXY` (not `connect`-redirect), and it does not
-  `sudo`. H5 exists to give the `--agentfs` overlay / `connect`-redirect / sudo-broker
+  `sudo`. H5 exists to give the `--agentharborfs` overlay / `connect`-redirect / sudo-broker
   **parity** to static agents that DO need them.
 
   **Multithreaded-backstop limitation.** Non-exec interposition relies on the PATCH

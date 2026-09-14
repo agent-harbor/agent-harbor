@@ -1,0 +1,15071 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Virtual filesystem implementation for AgentHarborFS Core
+//!
+//! # Eager Upperization on writable open
+//!
+//! `open_in_branch` enforces the *Eager Upperization* contract from
+//! the AgentHarborFS spec: whenever a handle is opened for write, append,
+//! or truncate AND the underlying stream's `ContentId` is still
+//! shared with another branch or snapshot, the core clones the
+//! content (`storage.clone_cow`) *before* the handle is returned to
+//! the caller.  The clone is recorded in the stream entry and the
+//! shared `ContentId` is swapped for the new branch-private one
+//! under the same `nodes` lock that produced the handle, so no
+//! cross-branch observer can see the upper while it is being
+//! materialised.
+//!
+//! The motivation is FUSE passthrough.  The FUSE adapter
+//! (`agentharborfs-fuse-host::adapter`) hands the kernel a *backing-file*
+//! reference via `FUSE_DEV_IOC_BACKING_OPEN`; once that reference is
+//! taken, the kernel routes `write(2)` straight to the backing fd
+//! with no userspace mediation.  If the backing fd referenced a
+//! still-shared `ContentId`, a passthrough write would silently
+//! mutate the content seen by snapshots and sibling branches —
+//! violating CoW isolation in the most invisible way possible.
+//! Pushing the clone-CoW into the open path makes the upperization
+//! atomic with handle creation, so every subsequent code path
+//! (passthrough, regular FUSE write, FSKit, FFI client) sees a
+//! handle whose backing path is already branch-private.
+//!
+//! The rule is broader than just passthrough — it would apply
+//! identically to any FFI client that takes a `handle_backing_path`
+//! and writes to it out-of-band.  See `eager_upperize_for_write` for
+//! the implementation, and `crates/agentharborfs-fuse-host/src/adapter.rs`
+//! for the consumer-side contract.
+
+// VFS metadata maps (nodes, branches, dir entries, snapshots, etc.)
+// are queried on every lookup/getattr/create/rename/unlink/readdir
+// op, dominating allocation and hashing time on metadata-heavy
+// workloads.  ahash trades DoS-resistance for faster hashing; the
+// keys here (NodeId, BranchId, names) come exclusively from the
+// kernel-side FUSE pipeline, never from untrusted network input.
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
+use std::fs::OpenOptions as StdOpenOptions;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::error::{FsError, FsResult};
+use crate::platform;
+use crate::storage::StorageBackend;
+use crate::{
+    AgentHarborFsSnapshotIdentifier, AgentHarborFsSnapshotMetadata, Attributes, BackstoreInfo,
+    BranchId, BranchInfo, ContentId, DirEntry, FallocateMode, FileMode, FileTimes, FsConfig,
+    FsStats, HandleId, LockKind, LockRange, OpenOptions, ShareMode, SnapshotId, SnapshotInfoData,
+    SpecialNodeKind, StreamSpec,
+};
+
+use crate::{Backstore, LowerFs};
+#[cfg(feature = "events")]
+use crate::{EventKind, EventSink, SubscriptionId};
+
+// Import proto types for interpose operations
+use agentharborfs_proto::messages::{StatData, StatfsData, TimespecData};
+use tracing::{debug, info, warn};
+
+/// Environment override for BumpAllocator backing files created without an
+/// explicit device path.
+///
+/// FSKit capacity-mode backstores historically used the process temporary
+/// directory. In the macOS app extension that resolves to the app container's
+/// `Data/tmp`, so crashed test runs could leave many large sparse files outside
+/// the repo. Test wrappers set this to a worktree-local directory under
+/// `target/` and clean it before each run.
+pub const ENV_BUMP_BACKING_DIR: &str = "AGENTHARBORFS_BUMP_BACKING_DIR";
+
+// Directory file descriptor mapping for *at functions.
+// Uses i64 for cross-platform compatibility (holds Unix RawFd or Windows HANDLE).
+#[derive(Clone, Debug)]
+pub struct DirfdMapping {
+    /// Current working directory for AT_FDCWD resolution
+    cwd: std::path::PathBuf,
+    /// File descriptor/handle to path mappings
+    fd_paths: HashMap<i64, std::path::PathBuf>,
+}
+
+impl DirfdMapping {
+    pub fn new() -> Self {
+        Self {
+            cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/")),
+            fd_paths: HashMap::new(),
+        }
+    }
+
+    /// Get the path for a directory file descriptor/handle
+    pub fn get_path(&self, dirfd: i64) -> Option<&std::path::PathBuf> {
+        self.fd_paths.get(&dirfd)
+    }
+
+    /// Set the path for a directory file descriptor/handle
+    pub fn set_path(&mut self, dirfd: i64, path: std::path::PathBuf) {
+        self.fd_paths.insert(dirfd, path);
+    }
+
+    /// Remove a directory file descriptor/handle mapping
+    pub fn remove_path(&mut self, dirfd: i64) {
+        self.fd_paths.remove(&dirfd);
+    }
+
+    /// Update current working directory
+    pub fn set_cwd(&mut self, cwd: std::path::PathBuf) {
+        self.cwd = cwd;
+    }
+
+    /// Get current working directory
+    pub fn get_cwd(&self) -> &std::path::PathBuf {
+        &self.cwd
+    }
+
+    /// Duplicate file descriptor/handle mapping
+    pub fn dup_fd(&mut self, old_fd: i64, new_fd: i64) {
+        if let Some(path) = self.fd_paths.get(&old_fd).cloned() {
+            self.fd_paths.insert(new_fd, path);
+        }
+    }
+}
+
+impl Default for DirfdMapping {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Internal node ID for filesystem nodes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NodeId(pub(crate) u64);
+
+#[derive(Clone, Copy, Debug)]
+struct PosixMode {
+    owner_uid: u32,
+    owner_gid: u32,
+    bits: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RequestedAccess {
+    read: bool,
+    write: bool,
+    execute: bool,
+}
+
+/// Per-stream copy-on-write state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamCowState {
+    Clean,
+    Dirty,
+}
+
+/// File stream metadata
+#[derive(Clone, Debug)]
+pub(crate) struct StreamState {
+    pub content_id: ContentId,
+    pub size: u64,
+    cow_state: StreamCowState,
+}
+
+impl StreamState {
+    pub fn new(content_id: ContentId, size: u64) -> Self {
+        Self {
+            content_id,
+            size,
+            cow_state: StreamCowState::Dirty,
+        }
+    }
+
+    pub fn shared(content_id: ContentId, size: u64) -> Self {
+        Self {
+            content_id,
+            size,
+            cow_state: StreamCowState::Clean,
+        }
+    }
+
+    pub fn mark_clean(&mut self) {
+        self.cow_state = StreamCowState::Clean;
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.cow_state = StreamCowState::Dirty;
+    }
+
+    pub fn is_clean(&self) -> bool {
+        matches!(self.cow_state, StreamCowState::Clean)
+    }
+}
+
+/// Filesystem node types
+#[derive(Clone, Debug)]
+pub(crate) enum NodeKind {
+    File {
+        streams: HashMap<String, StreamState>, // stream_name -> stream metadata
+    },
+    Directory {
+        children: HashMap<String, NodeId>,
+    },
+    Symlink {
+        target: String,
+    },
+}
+
+/// Filesystem node
+#[derive(Clone, Debug)]
+pub(crate) struct Node {
+    #[allow(dead_code)] // ID currently unused outside of debugging; kept for future referencing
+    pub(crate) id: NodeId,
+    pub kind: NodeKind,
+    pub times: FileTimes,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub special_kind: Option<SpecialNodeKind>,
+    pub xattrs: HashMap<String, Vec<u8>>, // Extended attributes
+    pub acls: HashMap<u32, Vec<u8>>,      // ACLs by type (ACL_TYPE_EXTENDED, etc.)
+    pub flags: u32,                       // BSD flags (UF_* flags)
+    pub nlink: u32,
+    /// Daemon-side cached metadata-only fd for workspace-passthrough
+    /// files (Milestone 2, 2026-06-01).
+    ///
+    /// Populated by `fd_open`'s create branch when it opens a brand-
+    /// new file on the workspace lower_dir: one fd is shipped to the
+    /// caller via SCM_RIGHTS, a SECOND independent open is wrapped
+    /// here so the daemon's `lstat`/`stat` paths can answer from
+    /// `MetadataOnlyFd::fstat` instead of re-probing `lower_fs.stat`.
+    ///
+    /// `Arc` because `Node` is `Clone` (CoW path in
+    /// `clone_node_cow_recursive`).  Sharing the cached fd across
+    /// CoW clones is safe: every code path that touches the inner
+    /// `MetadataOnlyFd` only calls offset-independent inode syscalls
+    /// (see `MetadataOnlyFd` doc).  Cleared (via `take`) by the
+    /// close-session per-node hook when the owning branch is dropped;
+    /// the last `Arc` dropped closes the fd.
+    #[cfg(unix)]
+    pub passthrough_fd: Option<std::sync::Arc<crate::types::MetadataOnlyFd>>,
+    /// Stable inode number to report for this node, overriding the
+    /// default `node_id`-derived value.
+    ///
+    /// Set for nodes copied up from the lower layer (interpose overlay
+    /// mode): a lower-only file has no upper node before it is opened,
+    /// so the `lstat`/`stat` lower-fallback derives `st_ino` from a
+    /// path hash (`simple_inode_from_path`). When the file is later
+    /// copied up — even by a plain `O_RDONLY` open — a fresh node is
+    /// created, and without this override the post-copy-up
+    /// `fstat`/`stat` would switch to the `node_id`-derived inode.
+    /// GNU `cp -r` performs `lstat -> open -> fstat` per file and
+    /// aborts every file with "replaced while being copied" when the
+    /// `(st_dev, st_ino)` pair changes across that sequence. Pinning
+    /// the path-derived inode here keeps the pre- and post-copy-up
+    /// identities equal. `None` for nodes created fresh in the upper
+    /// layer, which legitimately use their `node_id` as the inode.
+    pub stable_ino: Option<u64>,
+}
+
+/// Handle types
+#[derive(Debug)]
+pub(crate) enum HandleType {
+    File {
+        options: OpenOptions,
+        deleted: bool, // For delete-on-close semantics
+    },
+    Directory {
+        position: usize,        // Index into directory entries
+        entries: Vec<DirEntry>, // Cached directory entries
+    },
+}
+
+/// Open handle (file or directory)
+#[derive(Debug)]
+pub(crate) struct Handle {
+    #[allow(dead_code)] // Handle ID reserved for future handle table queries
+    pub(crate) id: HandleId,
+    pub node_id: NodeId,
+    pub path: PathBuf, // Store the path for event emission
+    pub kind: HandleType,
+    /// PID of the process this handle was opened for.
+    ///
+    /// Recorded so the handle table can be reaped per process. Without it the
+    /// table could only ever shrink via an explicit `close`, and the kernel
+    /// reaps a dying process's HANDLEs without the interpose shim's
+    /// `NtClose` hook ever running — so every process that exited while
+    /// holding a handle leaked one for the daemon's lifetime. Against
+    /// `FsLimits::max_open_handles` that is an unbounded leak in a long-lived
+    /// daemon: `bench-nim`'s `koch boot` spawns thousands of short-lived
+    /// gcc/cc1/as/ld processes, the table hit its 10000 cap partway through the
+    /// run, and every subsequent `opendir` failed with `TooManyOpenFiles`
+    /// (observed as `unable to open object pack directory: .git/objects/pack:
+    /// Too many open files`).
+    pub owner: u32,
+}
+
+/// Snapshot containing immutable tree state
+#[derive(Clone, Debug)]
+pub(crate) struct Snapshot {
+    pub id: SnapshotId,
+    pub root_id: NodeId,
+    pub name: Option<String>,
+    pub created_at_unix_ms: u64,
+}
+
+/// Branch state containing a tree of nodes (writable clone of a snapshot)
+#[derive(Clone, Debug)]
+pub(crate) struct Branch {
+    pub id: BranchId,
+    pub root_id: NodeId,
+    pub parent_snapshot: Option<SnapshotId>,
+    pub name: Option<String>,
+    /// The materialization mode used when this branch was created.
+    pub materialization_mode: crate::config::MaterializationMode,
+    /// Whether this branch is "sealed" from lower layer visibility.
+    /// When true, files not in the upper layer are NOT visible (Eager mode isolation).
+    /// When false, files fall back to the lower layer (Lazy mode behavior).
+    pub sealed_from_lower: bool,
+    /// Paths that have been deleted from the lower layer (overlay whiteouts).
+    /// When a file only exists in the lower layer and is unlinked, we record it here
+    /// so that subsequent getattr/readdir calls don't resurrect it from lower.
+    pub whiteouts: HashSet<PathBuf>,
+    /// Workspace's drive-relative POSIX prefix, e.g. `/ah/dev/agent-harbor`
+    /// for a workspace at `D:\ah\dev\agent-harbor`.  The WinFsp host uses
+    /// this to lay out the branch with the workspace files at the prefix
+    /// path inside the branch (so a per-process device map can redirect
+    /// the drive letter to the branch root and the child sees its CWD at
+    /// the original host path).  `None` preserves the legacy "workspace
+    /// at branch root" layout for non-Windows hosts and for tests that
+    /// don't go through the sandbox.  See
+    /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
+    pub workspace_prefix: Option<String>,
+    /// Optional per-branch `PathPolicyConfig`.  When `Some`, every VFS
+    /// access in this branch consults THIS policy tree first (workspace
+    /// / writable-carveout / blacklisted lists, default-outside).
+    /// When `None`, the host's `FsConfig.overlay.path_policy` applies
+    /// (legacy behaviour for non-sandbox use).
+    ///
+    /// The sandbox always supplies a per-branch policy compiled from
+    /// its CLI flags (`--mount-rw`, `--overlay`, `--blacklist`) plus
+    /// platform-default sensitive paths so distinct sandbox sessions
+    /// served by the same WinFsp host don't share a single host-wide
+    /// policy.  See `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+    /// §5.2.
+    pub path_policy: Option<crate::config::PathPolicyConfig>,
+}
+
+/// Active byte-range lock
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveLock {
+    pub handle_id: HandleId,
+    pub range: LockRange,
+}
+
+/// Lock manager for tracking byte-range locks per node
+#[derive(Clone, Debug)]
+pub(crate) struct LockManager {
+    pub locks: HashMap<NodeId, Vec<ActiveLock>>,
+}
+
+/// Process identifier for type safety in the filesystem API.
+/// All filesystem operations require a registered PID obtained via `register_process`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PID(pub(crate) u32);
+
+impl PID {
+    pub fn new(pid: u32) -> Self {
+        Self(pid)
+    }
+
+    pub fn as_u32(&self) -> u32 {
+        self.0
+    }
+}
+
+/// User represents the security identity of a process (uid, gid, and groups)
+#[derive(Clone, Debug)]
+pub(crate) struct User {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) groups: Vec<u32>,
+}
+
+/// Path category for access control and policy enforcement.
+///
+/// Public so downstream adapters (WinFsp host, FUSE host) can query
+/// the classifier via [`FsCore::classify_path_for_branch`] and gate
+/// per-entry-point read/write access on the returned category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathCategory {
+    /// Inside the workspace - full overlay semantics
+    Workspace,
+    /// Overlay-backed cache (spec §5.2 row 2) — reads pass through to the
+    /// host (surfacing pre-existing cache contents), writes copy-up into
+    /// the session upper layer and are discarded at branch teardown.  The
+    /// host copy is never mutated.  Distinct from [`WritableCarveout`],
+    /// which mutates the host directly and persists past teardown.
+    OverlayBackedCache,
+    /// Outside workspace but in writable carve-outs - passthrough writes
+    WritableCarveout,
+    /// Outside workspace and read-only - passthrough reads, deny writes
+    ReadOnlyPassthrough,
+    /// Blacklisted - deny all access
+    Blacklisted,
+}
+
+/// The main filesystem core implementation
+/// Identifies one stream: the node it belongs to plus the stream name
+/// (the default data stream, or a named alternate data stream).
+type StreamKey = (NodeId, String);
+
+/// Serializes writes to a single stream. See [`FsCore::stream_write_locks`].
+type StreamWriteLock = Arc<Mutex<()>>;
+
+pub struct FsCore {
+    config: FsConfig,
+    storage: Arc<dyn StorageBackend>,
+    backstore: Option<Box<dyn Backstore>>, // Backstore for overlay operations
+    lower_fs: Option<Box<dyn LowerFs>>,    // Lower filesystem provider for overlay
+    overlay_visible_subdir: Option<PathBuf>,
+    nodes: Mutex<HashMap<NodeId, Node>>,
+    pub(crate) snapshots: Mutex<HashMap<SnapshotId, Snapshot>>,
+    pub(crate) branches: Mutex<HashMap<BranchId, Branch>>,
+    handles: Mutex<HashMap<HandleId, Handle>>,
+    // Monotonic counters; never contended for read+modify because every
+    // path that bumps them already holds an unrelated mutable lock, so
+    // a relaxed atomic suffices and we drop the per-call mutex acquisition.
+    next_node_id: std::sync::atomic::AtomicU64,
+    next_handle_id: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "events")]
+    next_subscription_id: Mutex<u64>,
+    pub(crate) process_branches: Mutex<HashMap<u32, BranchId>>, // Process ID -> Branch ID mapping
+    process_identities: Mutex<HashMap<u32, User>>,              // Process ID -> security identity
+    process_children: Mutex<HashMap<u32, Vec<u32>>>,            // Parent PID -> list of child PIDs
+    process_parents: Mutex<HashMap<u32, u32>>,                  // Child PID -> parent PID
+    process_dirfd_mappings: Mutex<HashMap<u32, DirfdMapping>>, // Process ID -> directory fd mappings
+    locks: Mutex<LockManager>,                                 // Byte-range lock manager
+    /// Per-stream write serialization, so a write never has to hold a
+    /// process-global lock across blocking storage I/O.
+    ///
+    /// `nodes` protects the node MAP. Holding it across
+    /// `StorageBackend::write` (a real `seek`+`write_all` on the HostFs
+    /// backend) makes every unrelated operation on the volume — getattr,
+    /// lookup, readdir, resolve — queue behind that I/O, and turns any slow
+    /// or re-entrant write into a whole-filesystem deadlock. On macOS/FSKit
+    /// that is the "wedge": `mount`, `ps` and `find` block in the kernel
+    /// because the extension's threads are all parked on one mutex.
+    ///
+    /// Writes to the SAME stream must still be serialized, because POSIX
+    /// `O_APPEND` has to pick EOF and write there as one atomic step, and
+    /// because two concurrent first-writes must not each copy-on-write the
+    /// same shared content. This map provides exactly that scope and no more.
+    ///
+    /// Lock order is always: this stream lock FIRST, then `nodes` briefly.
+    /// Never acquire a stream lock while holding `nodes`.
+    stream_write_locks: Mutex<HashMap<StreamKey, StreamWriteLock>>,
+    #[cfg(feature = "events")]
+    event_subscriptions: Mutex<HashMap<SubscriptionId, Arc<dyn EventSink>>>,
+    permissions_tracing_enabled: bool,
+}
+
+impl FsCore {
+    /// Create a new FsCore instance with the given configuration
+    pub fn new(config: FsConfig) -> FsResult<Self> {
+        // Initialize storage backend based on backstore configuration
+        let storage: Arc<dyn StorageBackend> = match &config.backstore {
+            crate::config::BackstoreMode::InMemory => Arc::new(
+                crate::storage::InMemoryBackend::with_capacity(config.memory.max_bytes_in_memory),
+            ),
+            crate::config::BackstoreMode::HostFs { root, .. } => {
+                Arc::new(crate::storage::HostFsBackend::new(root.clone())?)
+            }
+            crate::config::BackstoreMode::RamDisk { .. } => {
+                // RamDisk creates an APFS volume for backstore, but uses in-memory for core storage
+                Arc::new(crate::storage::InMemoryBackend::with_capacity(
+                    config.memory.max_bytes_in_memory,
+                ))
+            }
+            crate::config::BackstoreMode::BumpAllocator {
+                device_path,
+                block_size,
+            } => Arc::new(crate::bump_allocator::BumpAllocatorBackend::new(
+                device_path.clone(),
+                *block_size,
+            )?),
+        };
+
+        // Initialize backstore for overlay operations or standalone backstore modes
+        let backstore = if config.overlay.enabled
+            || matches!(
+                config.backstore,
+                crate::config::BackstoreMode::RamDisk { .. }
+            ) {
+            Some(crate::storage::create_backstore(&config.backstore)?)
+        } else {
+            None
+        };
+
+        // Initialize lower filesystem if overlay is enabled
+        let (lower_fs, overlay_visible_subdir) = if config.overlay.enabled {
+            if let Some(lower_root) = &config.overlay.lower_root {
+                let lower_fs = Some(crate::overlay::create_lower_fs(lower_root)?);
+                (lower_fs, config.overlay.visible_subdir.clone())
+            } else {
+                return Err(FsError::InvalidArgument);
+            }
+        } else {
+            (None, None)
+        };
+
+        let mut core = Self {
+            config,
+            storage,
+            backstore,
+            lower_fs,
+            nodes: Mutex::new(HashMap::new()),
+            snapshots: Mutex::new(HashMap::new()),
+            branches: Mutex::new(HashMap::new()),
+            handles: Mutex::new(HashMap::new()),
+            next_node_id: std::sync::atomic::AtomicU64::new(3),
+            next_handle_id: std::sync::atomic::AtomicU64::new(1),
+            #[cfg(feature = "events")]
+            next_subscription_id: Mutex::new(1),
+            process_branches: Mutex::new(HashMap::new()), // No processes initially bound
+            process_identities: Mutex::new(HashMap::new()), // No processes initially registered
+            process_children: Mutex::new(HashMap::new()), // No process hierarchy initially
+            process_parents: Mutex::new(HashMap::new()),  // No process hierarchy initially
+            process_dirfd_mappings: Mutex::new(HashMap::new()), // No dirfd mappings initially
+            locks: Mutex::new(LockManager {
+                locks: HashMap::new(),
+            }),
+            stream_write_locks: Mutex::new(HashMap::new()),
+            #[cfg(feature = "events")]
+            event_subscriptions: Mutex::new(HashMap::new()),
+            permissions_tracing_enabled: std::env::var("AGENTHARBORFS_TRACE_PERMISSIONS")
+                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            overlay_visible_subdir,
+        };
+
+        // Create root directory
+        core.create_root_directory()?;
+        Ok(core)
+    }
+
+    /// The workspace's drive-relative POSIX prefix — see
+    /// [`FsConfig::workspace_prefix`].
+    pub fn workspace_prefix(&self) -> Option<String> {
+        self.config.workspace_prefix()
+    }
+
+    /// Create a new FsCore instance with a custom storage backend (test-only)
+    ///
+    /// This constructor allows tests to inject mock storage backends for fault injection
+    /// and error testing without going through the production storage initialization.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - Filesystem configuration
+    /// * `storage` - Custom storage backend implementation (typically a mock)
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use agentharborfs_core::testing::mock_storage::{MockStorageBackend, FailureBehavior};
+    /// use agentharborfs_core::storage::InMemoryBackend;
+    ///
+    /// let base = Arc::new(InMemoryBackend::new());
+    /// let mock = Arc::new(MockStorageBackend::with_behavior(
+    ///     base,
+    ///     FailureBehavior::FailAfter { op: "write", count: 5, error: eio_error() }
+    /// ));
+    ///
+    /// let core = FsCore::new_with_storage(FsConfig::default(), mock).unwrap();
+    /// ```
+    #[cfg(test)]
+    pub fn new_with_storage(config: FsConfig, storage: Arc<dyn StorageBackend>) -> FsResult<Self> {
+        // Initialize backstore for overlay operations or standalone backstore modes
+        let backstore = if config.overlay.enabled
+            || matches!(
+                config.backstore,
+                crate::config::BackstoreMode::RamDisk { .. }
+            ) {
+            Some(crate::storage::create_backstore(&config.backstore)?)
+        } else {
+            None
+        };
+
+        // Initialize lower filesystem if overlay is enabled
+        let (lower_fs, overlay_visible_subdir) = if config.overlay.enabled {
+            if let Some(lower_root) = &config.overlay.lower_root {
+                let lower_fs = Some(crate::overlay::create_lower_fs(lower_root)?);
+                (lower_fs, config.overlay.visible_subdir.clone())
+            } else {
+                return Err(FsError::InvalidArgument);
+            }
+        } else {
+            (None, None)
+        };
+
+        let mut core = Self {
+            config,
+            storage,
+            backstore,
+            lower_fs,
+            nodes: Mutex::new(HashMap::new()),
+            snapshots: Mutex::new(HashMap::new()),
+            branches: Mutex::new(HashMap::new()),
+            handles: Mutex::new(HashMap::new()),
+            next_node_id: std::sync::atomic::AtomicU64::new(3),
+            next_handle_id: std::sync::atomic::AtomicU64::new(1),
+            #[cfg(feature = "events")]
+            next_subscription_id: Mutex::new(1),
+            process_branches: Mutex::new(HashMap::new()),
+            process_identities: Mutex::new(HashMap::new()),
+            process_children: Mutex::new(HashMap::new()),
+            process_parents: Mutex::new(HashMap::new()),
+            process_dirfd_mappings: Mutex::new(HashMap::new()),
+            locks: Mutex::new(LockManager {
+                locks: HashMap::new(),
+            }),
+            stream_write_locks: Mutex::new(HashMap::new()),
+            #[cfg(feature = "events")]
+            event_subscriptions: Mutex::new(HashMap::new()),
+            permissions_tracing_enabled: std::env::var("AGENTHARBORFS_TRACE_PERMISSIONS")
+                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            overlay_visible_subdir,
+        };
+
+        // Create root directory
+        core.create_root_directory()?;
+        Ok(core)
+    }
+
+    /// Get information about the current backstore configuration
+    pub fn get_backstore_info(&self) -> Option<BackstoreInfo> {
+        self.backstore.as_ref().map(|backstore| BackstoreInfo {
+            root_path: backstore.root_path(),
+            supports_native_snapshots: backstore.supports_native_snapshots(),
+            mount_point: backstore.mount_point(),
+        })
+    }
+
+    /// Get a reference to the storage backend (crate-internal).
+    pub(crate) fn storage(&self) -> Arc<dyn StorageBackend> {
+        Arc::clone(&self.storage)
+    }
+
+    /// Get a reference to the node table (crate-internal).
+    pub(crate) fn nodes(&self) -> &Mutex<HashMap<NodeId, Node>> {
+        &self.nodes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mutate_node_for_test(
+        &self,
+        pid: &PID,
+        path: &Path,
+        mutate: impl FnOnce(&mut Node),
+    ) -> FsResult<()> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        mutate(node);
+        Ok(())
+    }
+
+    /// Create a new FsCore instance with RamDisk backstore for testing
+    ///
+    /// This creates an APFS RAM disk and configures the FsCore to use it for backstore operations.
+    /// Returns both the FsCore and a placeholder for cleanup.
+    ///
+    /// This function is only available on macOS and requires root privileges or appropriate entitlements.
+    #[cfg(test)]
+    pub fn new_ephemeral() -> FsResult<(Self, Box<dyn std::any::Any>)> {
+        use crate::config::{
+            BackstoreMode, CachePolicy, FsConfig, FsLimits, InterposeConfig, MemoryPolicy,
+            OverlayConfig, SecurityPolicy,
+        };
+
+        let config = FsConfig {
+            case_sensitivity: crate::config::CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024 * 1024), // 1GB
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 10000,
+                max_branches: 1000,
+                max_snapshots: 10000,
+            },
+            cache: CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+                direct_io: false,
+                enable_passthrough: true,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: SecurityPolicy::default(),
+            backstore: BackstoreMode::RamDisk { size_mb: 128 }, // 128MB RAM disk for testing
+            overlay: OverlayConfig::default(),
+            interpose: InterposeConfig::default(),
+        };
+
+        let core = Self::new(config)?;
+        // Return placeholder for cleanup - in practice, tests should manage ramdisk lifecycle
+        Ok((core, Box::new(())))
+    }
+
+    fn create_root_directory(&mut self) -> FsResult<()> {
+        let root_node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+
+        let root_node = Node {
+            id: root_node_id,
+            kind: NodeKind::Directory {
+                children: HashMap::new(),
+            },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o755,
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 2, // root has '.' and '..'
+            stable_ino: None,
+            #[cfg(unix)]
+            passthrough_fd: None,
+        };
+
+        let default_branch = Branch {
+            id: BranchId::DEFAULT,
+            root_id: root_node_id,
+            parent_snapshot: None, // Default branch has no parent snapshot
+            name: Some("default".to_string()),
+            materialization_mode: self.config.overlay.materialization,
+            // Default branch is NOT sealed - it uses normal overlay semantics
+            sealed_from_lower: false,
+            whiteouts: HashSet::new(),
+            workspace_prefix: None,
+            path_policy: None,
+        };
+
+        self.nodes.lock().unwrap().insert(root_node_id, root_node);
+        self.branches.lock().unwrap().insert(default_branch.id, default_branch);
+
+        Ok(())
+    }
+
+    fn allocate_node_id(&self) -> NodeId {
+        NodeId(self.next_node_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn allocate_handle_id(&self) -> HandleId {
+        HandleId::new(self.next_handle_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Register a newly allocated file or directory handle without allowing
+    /// concurrent opens to exceed the configured filesystem-wide limit.
+    ///
+    /// The limit check and insertion deliberately happen while holding the
+    /// same mutex. A separate preflight check would allow several callers to
+    /// observe spare capacity and collectively oversubscribe the table.
+    fn insert_handle(&self, handle: Handle) -> FsResult<()> {
+        let mut handles = self.handles.lock().unwrap();
+        if handles.len() >= self.config.limits.max_open_handles as usize {
+            return Err(FsError::TooManyOpenFiles);
+        }
+        handles.insert(handle.id, handle);
+        Ok(())
+    }
+
+    fn current_timestamp() -> i64 {
+        Self::current_time_components().0
+    }
+
+    fn current_timestamp_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_else(|_| std::time::Duration::from_secs(0))
+            .as_millis() as u64
+    }
+
+    fn current_time_components() -> (i64, u32) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_else(|_| std::time::Duration::from_secs(0));
+        (now.as_secs() as i64, now.subsec_nanos())
+    }
+
+    fn current_process_id() -> u32 {
+        std::process::id()
+    }
+
+    /// Check if overlay mode is enabled
+    fn is_overlay_enabled(&self) -> bool {
+        self.config.overlay.enabled
+    }
+
+    /// Check if the given process's branch is sealed from lower layer visibility.
+    /// When sealed, files not in the upper layer are NOT visible (Eager mode isolation).
+    fn is_branch_sealed_for_pid(&self, pid: &PID) -> bool {
+        let process_branches = self.process_branches.lock().unwrap();
+        if let Some(branch_id) = process_branches.get(&pid.0) {
+            let branches = self.branches.lock().unwrap();
+            if let Some(branch) = branches.get(branch_id) {
+                return branch.sealed_from_lower;
+            }
+        }
+        // Default branch or not found - check default branch
+        let branches = self.branches.lock().unwrap();
+        branches.get(&BranchId::DEFAULT).map(|b| b.sealed_from_lower).unwrap_or(false)
+    }
+
+    /// Check if a branch is sealed (doesn't fallback to lower layer)
+    fn is_branch_sealed(&self, branch_id: BranchId) -> bool {
+        let branches = self.branches.lock().unwrap();
+        branches.get(&branch_id).map(|b| b.sealed_from_lower).unwrap_or(false)
+    }
+
+    /// Check if lower layer fallback should be used for the given process.
+    /// Returns false if the branch is sealed (Eager/CloneEager), true otherwise.
+    fn should_fallback_to_lower(&self, pid: &PID) -> bool {
+        self.is_overlay_enabled() && !self.is_branch_sealed_for_pid(pid)
+    }
+
+    /// Check if lower layer fallback should be used for the given branch.
+    /// Returns false if the branch is sealed (Eager/CloneEager), true otherwise.
+    fn should_fallback_to_lower_for_branch(&self, branch_id: BranchId) -> bool {
+        self.is_overlay_enabled() && !self.is_branch_sealed(branch_id)
+    }
+
+    /// Check if a path has an upper entry in the current branch
+    pub fn has_upper_entry(&self, pid: &PID, path: &Path) -> FsResult<bool> {
+        if !self.is_overlay_enabled() {
+            return Ok(false);
+        }
+
+        // Try to resolve the path - if it succeeds, there's an upper entry
+        match self.resolve_path(pid, path) {
+            Ok(_) => Ok(true),
+            Err(FsError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Does this path name a file that the overlay's LOWER layer provides —
+    /// whether or not it has since been copied up into the upper layer?
+    ///
+    /// Adapters need this to keep a file's identity STABLE across copy-up.
+    /// FSKit (and any adapter that binds kernel vnode identity to the id we
+    /// report) must return the same identity for a path before and after the
+    /// first write: on macOS, an identity that changes under the kernel makes
+    /// it silently stop dispatching `removeItem`, so `unlink()` returns
+    /// success having done nothing and the file appears to resurrect.
+    ///
+    /// Deliberately independent of whether an upper node exists — that is the
+    /// whole point. It answers "did this path originate below?", which does
+    /// not change when the file is copied up, rather than "where does this
+    /// path live right now?", which does.
+    ///
+    /// Whiteouts count as absent: a deleted lower entry no longer provides the
+    /// path, so a file later recreated there is a genuinely new file and is
+    /// entitled to a fresh identity.
+    pub fn lower_layer_provides(&self, pid: &PID, path: &Path) -> bool {
+        if !self.should_fallback_to_lower(pid) || self.is_whiteout(pid, path) {
+            return false;
+        }
+        self.lower_fs.as_ref().is_some_and(|lower| lower.stat(path).is_ok())
+    }
+
+    /// The configured directory-name comparison policy.
+    ///
+    /// Every name lookup, creation, removal and rename in the upper layer
+    /// goes through `crate::casefold` with this value, so the whole VFS
+    /// agrees on when two spellings denote one entry.  See
+    /// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` (`FsConfig::case_sensitivity`)
+    /// and `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6.
+    #[inline]
+    fn case_sensitivity(&self) -> crate::config::CaseSensitivity {
+        self.config.case_sensitivity
+    }
+
+    /// Check if a path is whiteout (deleted from lower layer) in the current branch.
+    fn is_whiteout(&self, pid: &PID, path: &Path) -> bool {
+        let branch_id = self.branch_for_process(pid);
+        self.is_whiteout_in_branch(branch_id, path)
+    }
+
+    /// Return the canonical VFS key used for branch whiteouts.
+    ///
+    /// Interpose operations can describe the same workspace entry either as
+    /// an absolute host path or as a VFS path. Storing those spellings
+    /// verbatim lets a removal recorded by `unlinkat` be missed by a later
+    /// `fd_open`, resurrecting the lower entry. Normalize at the whiteout
+    /// boundary so every consumer observes one path identity.
+    ///
+    /// Under `CaseSensitivity::InsensitivePreserving` the key is
+    /// additionally case-folded: `unlink("CoNfIg")` must hide the lower
+    /// layer's `config`, and a whiteout set keyed by the caller's exact
+    /// spelling would let the deleted entry keep showing up in `readdir`.
+    fn whiteout_key(&self, path: &Path) -> PathBuf {
+        let normalized = self
+            .effective_vfs_path(path)
+            .unwrap_or_else(|_| Self::lexically_normalize_path(path));
+        match self.case_sensitivity() {
+            crate::config::CaseSensitivity::Sensitive => normalized,
+            crate::config::CaseSensitivity::InsensitivePreserving => {
+                PathBuf::from(crate::casefold::fold_key(
+                    &normalized.to_string_lossy(),
+                    crate::config::CaseSensitivity::InsensitivePreserving,
+                ))
+            }
+        }
+    }
+
+    /// Check if a path is whiteout in a specific branch.
+    fn is_whiteout_in_branch(&self, branch_id: BranchId, path: &Path) -> bool {
+        let key = self.whiteout_key(path);
+        let branches = self.branches.lock().unwrap();
+        branches.get(&branch_id).map(|b| b.whiteouts.contains(&key)).unwrap_or(false)
+    }
+
+    /// Record a whiteout for a path in the current branch.
+    fn record_whiteout(&self, pid: &PID, path: &Path) {
+        let branch_id = self.branch_for_process(pid);
+        let key = self.whiteout_key(path);
+        let mut branches = self.branches.lock().unwrap();
+        if let Some(branch) = branches.get_mut(&branch_id) {
+            branch.whiteouts.insert(key);
+        }
+    }
+
+    /// Clear a whiteout for a path (e.g., when re-creating a previously deleted file).
+    fn clear_whiteout(&self, pid: &PID, path: &Path) {
+        let branch_id = self.branch_for_process(pid);
+        let key = self.whiteout_key(path);
+        let mut branches = self.branches.lock().unwrap();
+        if let Some(branch) = branches.get_mut(&branch_id) {
+            branch.whiteouts.remove(&key);
+        }
+    }
+
+    fn backstore_path_for_workspace_path(&self, path: &Path) -> Option<PathBuf> {
+        let vfs_path = self.effective_vfs_path(path).ok()?;
+        self.backstore_path_for_vfs_path(&vfs_path)
+    }
+
+    fn backstore_path_for_vfs_path(&self, vfs_path: &Path) -> Option<PathBuf> {
+        let backstore = self.backstore.as_ref()?;
+        Some(backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(vfs_path)))
+    }
+
+    #[cfg(unix)]
+    fn propagate_mode_to_interpose_disk(
+        &self,
+        path: &Path,
+        cached_fd: Option<std::sync::Arc<crate::types::MetadataOnlyFd>>,
+        mode: u32,
+    ) {
+        if !self.config.interpose.enabled {
+            return;
+        }
+
+        let disk_mode = (mode & 0o7777) as libc::mode_t;
+        if let Some(fd) = cached_fd {
+            if fd.fchmod(disk_mode).is_ok() {
+                return;
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Some(upper_path) = self.backstore_path_for_workspace_path(path) {
+            candidates.push(upper_path);
+        }
+        candidates.push(path.to_path_buf());
+
+        use std::os::unix::fs::PermissionsExt;
+        for candidate in candidates {
+            let Ok(metadata) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            let mut perms = metadata.permissions();
+            perms.set_mode(mode & 0o7777);
+            if std::fs::set_permissions(&candidate, perms).is_ok() {
+                return;
+            }
+        }
+    }
+
+    fn remove_backstore_file_for_path(&self, path: &Path) -> bool {
+        let Some(upper_path) = self.backstore_path_for_workspace_path(path) else {
+            return false;
+        };
+        match std::fs::remove_file(&upper_path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    upper_path = %upper_path.display(),
+                    %error,
+                    "failed to remove backstore file during unlink"
+                );
+                false
+            }
+        }
+    }
+
+    fn remove_backstore_dir_for_path(&self, path: &Path) -> bool {
+        let Some(upper_path) = self.backstore_path_for_workspace_path(path) else {
+            return false;
+        };
+        match std::fs::remove_dir(&upper_path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    upper_path = %upper_path.display(),
+                    %error,
+                    "failed to remove backstore directory during rmdir"
+                );
+                false
+            }
+        }
+    }
+
+    fn merge_backstore_dir_entries(
+        &self,
+        pid: &PID,
+        path: &Path,
+        entries: &mut HashMap<String, (DirEntry, Attributes)>,
+    ) {
+        // NOTE: `entries` is keyed by `casefold::fold_key(name, cs)`; the
+        // owning `readdir_plus*` explains why.
+        // Merge HostFs backstore (upper) children into an overlay directory
+        // listing. This is required on every platform that uses the interpose
+        // + HostFs backstore path: a directory can exist only in the lower
+        // workspace while files written through fd_open's kernel-fd
+        // passthrough live only in the backstore (e.g. an interrupted
+        // `git init` leaves an empty `.git` in the lower workspace and its
+        // `config`/objects in the backstore). Without this merge, readdir of
+        // such a lower-only directory would omit the upper-only children.
+        if !self.config.interpose.enabled || self.backstore.is_none() {
+            return;
+        }
+
+        let Some(upper_path) = self.backstore_path_for_workspace_path(path) else {
+            return;
+        };
+
+        let read_dir = match std::fs::read_dir(&upper_path) {
+            Ok(read_dir) => read_dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    upper_path = %upper_path.display(),
+                    %error,
+                    "failed to read backstore directory while merging overlay entries"
+                );
+                return;
+            }
+        };
+
+        for entry_result in read_dir {
+            let Ok(entry) = entry_result else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            let entry_path = path.join(&name);
+            if self.is_whiteout(pid, &entry_path) {
+                continue;
+            }
+
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let attrs = Self::attributes_from_host_metadata(&metadata);
+            let dir_entry = DirEntry {
+                name: name.clone(),
+                is_dir: attrs.is_dir,
+                is_symlink: attrs.is_symlink,
+                len: attrs.len,
+            };
+            entries.insert(
+                crate::casefold::fold_key(&name, self.case_sensitivity()),
+                (dir_entry, attrs),
+            );
+        }
+    }
+
+    fn record_interpose_backstore_tombstone(&self, pid: &PID, path: &Path) {
+        if self.config.interpose.enabled && self.backstore.is_some() {
+            self.record_whiteout(pid, path);
+        }
+    }
+
+    /// Register a VFS node for a file that was copied up in the fd_open path.
+    ///
+    /// The fd_open path copies files from lower to backstore on disk but doesn't
+    /// create VFS nodes. Without this registration, subsequent fd_open calls
+    /// fail resolve_path and re-copy from lower, overwriting any user writes.
+    ///
+    /// `host_path` is the original host filesystem path (used for resolve_path which
+    /// does its own interpose normalization). `vfs_path` is the VFS-relative path
+    /// (used for lower_fs lookups and file name extraction).
+    fn register_fd_copyup_node(
+        &self,
+        pid: &PID,
+        host_path: &Path,
+        vfs_path: &Path,
+        attrs: &Attributes,
+    ) -> FsResult<()> {
+        // Ensure parent directories exist in VFS
+        if let Some(host_parent) = host_path.parent() {
+            if let Some(vfs_parent) = vfs_path.parent() {
+                let vfs_parent_str = vfs_parent.to_string_lossy();
+                if vfs_parent_str != "/"
+                    && !vfs_parent_str.is_empty()
+                    && self.resolve_path(pid, host_parent).is_err()
+                {
+                    // Parent doesn't exist in VFS; check if it's a directory in lower
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if let Ok(parent_attrs) = lower_fs.stat(vfs_parent) {
+                            if parent_attrs.is_dir {
+                                self.register_fd_copyup_node(
+                                    pid,
+                                    host_parent,
+                                    vfs_parent,
+                                    &parent_attrs,
+                                )?;
+                            }
+                        }
+                    }
+                    if self.resolve_path(pid, host_parent).is_err() {
+                        if let Some(upper_parent) = self.backstore_path_for_vfs_path(vfs_parent) {
+                            if let Ok(metadata) = std::fs::symlink_metadata(&upper_parent) {
+                                let parent_attrs = Self::attributes_from_host_metadata(&metadata);
+                                if parent_attrs.is_dir {
+                                    self.register_fd_copyup_node(
+                                        pid,
+                                        host_parent,
+                                        vfs_parent,
+                                        &parent_attrs,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve parent to get the parent node ID (use host path for interpose compat)
+        let host_parent = host_path.parent().unwrap_or(host_path);
+        let (parent_node_id, _) = self.resolve_path(pid, host_parent)?;
+
+        let file_name = vfs_path
+            .file_name()
+            .ok_or(FsError::InvalidArgument)?
+            .to_string_lossy()
+            .to_string();
+
+        // Check if node already exists.  If it does and the existing kind
+        // matches what the caller is registering (file/dir), the
+        // registration is a no-op.  If the kinds disagree — e.g. an
+        // earlier probe registered `.git` as a file via the
+        // O_CREAT-without-O_DIRECTORY path, and the current call wants a
+        // directory because the on-disk entry is actually a dir — the
+        // stale node must be replaced so subsequent `resolve_path()` for
+        // children inside this directory don't hit `NotADirectory` and
+        // bail.
+        //
+        // This case arises in interpose mode when callers issue a
+        // stat/open sequence that races directory creation: a `da=0
+        // OPEN_EXISTING` probe creates a placeholder entry as a regular
+        // file (no `O_DIRECTORY` flag), and a subsequent
+        // CreateDirectory / NtCreateFile(FILE_DIRECTORY_FILE) materialises
+        // the upper-layer entry as a directory on disk but the VFS
+        // metadata's parent-children map still points at the stale file
+        // node.  Replacing the entry here keeps the metadata aligned with
+        // the on-disk reality.
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(parent_node) = nodes.get(&parent_node_id) {
+                if let NodeKind::Directory { children } = &parent_node.kind {
+                    if let Some(existing_id) =
+                        crate::casefold::get(children, &file_name, self.case_sensitivity()).copied()
+                    {
+                        let existing_is_dir = nodes
+                            .get(&existing_id)
+                            .map(|n| matches!(n.kind, NodeKind::Directory { .. }))
+                            .unwrap_or(false);
+                        if existing_is_dir == attrs.is_dir {
+                            return Ok(()); // Already registered with matching kind
+                        }
+                        // Kind mismatch: fall through to overwrite the
+                        // existing entry below.  Note we drop the lock
+                        // before mutating to avoid a double-lock; the
+                        // mutation code below re-acquires under
+                        // `nodes.lock()`.
+                    }
+                }
+            }
+        }
+
+        let node_id = self.allocate_node_id();
+
+        // Pin the inode to the path-derived value that the pre-open
+        // lower-fallback `lstat`/`stat` already returned for this entry,
+        // so the inode is stable across the fd_open copy-up boundary.
+        // `host_path` is hashed (not `vfs_path`) because in interpose
+        // mode `lstat`/`stat` receive the host path and hash *that* (see
+        // `attributes_to_stat_data` callers in `lstat`/`stat_follow_symlinks`).
+        // Without this, GNU `cp -r`'s `lstat -> fd_open -> fstat` sequence
+        // sees `st_ino` flip from the path hash to the fresh `node_id`
+        // and aborts every file with "replaced while being copied".
+        let stable_ino = Some(self.simple_inode_from_path(host_path));
+
+        let node = if attrs.is_dir {
+            Node {
+                id: node_id,
+                kind: NodeKind::Directory {
+                    children: HashMap::new(),
+                },
+                times: attrs.times,
+                mode: attrs.mode_bits & 0o7777,
+                uid: attrs.uid,
+                gid: attrs.gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 2,
+                stable_ino,
+                #[cfg(unix)]
+                passthrough_fd: None,
+            }
+        } else {
+            Node {
+                id: node_id,
+                kind: NodeKind::File {
+                    streams: HashMap::new(),
+                },
+                times: attrs.times,
+                mode: attrs.mode_bits & 0o7777,
+                uid: attrs.uid,
+                gid: attrs.gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 1,
+                stable_ino,
+                #[cfg(unix)]
+                passthrough_fd: None,
+            }
+        };
+
+        self.nodes.lock().unwrap().insert(node_id, node);
+
+        // Link into parent directory
+        let cs = self.case_sensitivity();
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(parent_node) = nodes.get_mut(&parent_node_id) {
+            if let NodeKind::Directory { children } = &mut parent_node.kind {
+                // Displace any differently-cased spelling of the same
+                // name rather than sitting next to it — see
+                // `crate::casefold::insert`.
+                crate::casefold::insert(children, file_name, node_id, cs);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Best-effort backstore reconciliation for paths that exist on disk
+    /// in the upper layer but are NOT registered in the VFS metadata tree.
+    ///
+    /// **Why this is needed (interpose-mode only).** Some operations can
+    /// target the HostFs backstore directly after the daemon returns a native
+    /// file descriptor/HANDLE. On Unix this happens when a build script
+    /// intentionally disables the shim for a toolchain step that writes into
+    /// the backstore bind mount. On Windows, `NtCreateFile` with a non-NULL
+    /// `RootDirectory` can similarly create a file relative to a cached
+    /// backstore directory HANDLE. In both cases the write lands in the
+    /// backstore on disk, but the daemon's VFS metadata tree remains empty
+    /// for that path.
+    ///
+    /// **Symptom.** A subsequent `lstat(".gitignore")` or
+    /// `stat("bin/nim")` reaches the daemon via the shim, then
+    /// `FsCore::stat()`/`FsCore::lstat()` sees `resolve_path()` return
+    /// `NotFound`. Without this reconciliation step the stat returns ENOENT
+    /// even though the upper file exists on disk.
+    ///
+    /// **The fix.** When `resolve_path()` returns `NotFound` for a
+    /// workspace path in interpose mode, and the lower layer also
+    /// doesn't have the entry (or we're past whiteout), probe the
+    /// backstore directly.  If a file/directory exists at the expected
+    /// upper path, register a corresponding VFS node — exactly as if
+    /// the entry had been created through `fd_open_windows_resolve`.
+    /// Subsequent lookups then hit the VFS metadata tree directly.
+    ///
+    /// This is a no-op when interpose mode is disabled or the
+    /// backstore is not configured.  The probe is a single
+    /// `symlink_metadata()` (lstat) on the backstore path — equivalent
+    /// cost to one extra inode lookup, only paid on the
+    /// `NotFound` path where we'd otherwise be failing anyway.
+    fn try_reconcile_unhooked_backstore_entry(
+        &self,
+        pid: &PID,
+        path: &Path,
+    ) -> Option<crate::types::Attributes> {
+        // Only meaningful in interpose mode with a backstore configured.
+        if !self.config.interpose.enabled {
+            return None;
+        }
+        if self.is_whiteout(pid, path) {
+            return None;
+        }
+
+        // Compute the backstore disk path.  effective_vfs_path strips
+        // the lower_root prefix and yields a workspace-relative VFS path
+        // (e.g. "/.gitignore"); join it with the backstore root.
+        let vfs_path = self.effective_vfs_path(path).ok()?;
+        let upper_path = self.backstore_path_for_workspace_path(path)?;
+
+        // Probe the backstore on disk.  symlink_metadata is the lstat
+        // equivalent — does NOT follow symlinks.
+        let meta = std::fs::symlink_metadata(&upper_path).ok()?;
+
+        #[cfg(not(target_os = "windows"))]
+        let attrs = Self::attributes_from_host_metadata(&meta);
+
+        #[cfg(target_os = "windows")]
+        let attrs = {
+            // Build Attributes from the disk metadata.  We synthesize uid/gid
+            // from the calling process's effective user so the resulting VFS
+            // node passes `enforce_posix_permissions` checks owned by the same
+            // user as everything else in the workspace.  Without this the
+            // synthesized node would be uid=0 and the process couldn't
+            // unlink/chmod its own files.  Use mtime as the canonical
+            // timestamp for atime/ctime/birthtime to match the convention
+            // used elsewhere when the metadata source lacks separate
+            // timestamps.
+            use crate::types::{Attributes, FileMode, FileTimes};
+            let modified_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let is_dir = meta.is_dir();
+            let is_symlink = meta.file_type().is_symlink();
+            // Mirror the synthesized mode the HostLowerFs adapter uses for
+            // workspace entries on Windows: `mode_bits = 0o777`, fully
+            // accessible to user/group, with the exec bit reflecting
+            // directory-vs-file (so traversal works on dirs and arbitrary
+            // tools don't mistakenly chmod files thinking they "need
+            // tightening").  This matches what `HostLowerFs::stat` returns
+            // for any Windows file, so reconciled entries behave
+            // identically to lower-layer entries from the caller's POV.
+            let mode_bits: u32 = 0o777;
+            Attributes {
+                len: if is_dir { 0 } else { meta.len() },
+                times: FileTimes {
+                    atime: modified_secs,
+                    atime_nsec: 0,
+                    mtime: modified_secs,
+                    mtime_nsec: 0,
+                    ctime: modified_secs,
+                    ctime_nsec: 0,
+                    birthtime: modified_secs,
+                    birthtime_nsec: 0,
+                },
+                // Match HostLowerFs's uid/gid synthesis (0, 0 on Windows).
+                uid: 0,
+                gid: 0,
+                is_dir,
+                is_symlink,
+                special_kind: None,
+                nlink: if is_dir { 2 } else { 1 },
+                mode_user: FileMode {
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                mode_group: FileMode {
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                mode_other: FileMode {
+                    read: true,
+                    write: false,
+                    exec: is_dir,
+                },
+                mode_bits,
+            }
+        };
+
+        // Register the entry in VFS metadata so subsequent lookups resolve
+        // without re-probing the disk. Best-effort: a failure here (e.g.
+        // parent directory still missing in VFS for an already-deleted
+        // ancestor) just means we'll re-probe next time; the caller still
+        // gets the correct attrs.
+        //
+        // **Restricted to regular files.** Registering directories or
+        // symlinks via this path is risky: a directory created through an
+        // unhooked path is typically followed by hooked file creations inside
+        // it, which take the canonical registration path and would observe a
+        // directory child node already exists with an unexpected kind. When
+        // the missing entry is a directory we still return synthesized attrs
+        // so the caller's stat succeeds, but leave the VFS tree untouched and
+        // let a future hooked open re-establish registration via the canonical
+        // path.
+        if !attrs.is_dir && !attrs.is_symlink {
+            let _ = self.register_fd_copyup_node(pid, path, vfs_path.as_path(), &attrs);
+        }
+
+        Some(attrs)
+    }
+
+    /// Materialise a lower-layer entry into the upper (VFS) layer.
+    ///
+    /// This is the overlay copy-on-write operation: the file is read
+    /// from the lower filesystem and created as a full upper entry so
+    /// subsequent operations work normally.  Internal — bypasses
+    /// POSIX permission checks.  Parent directories are recursively
+    /// copied up first.
+    ///
+    /// ## Why we ALWAYS copy up — even for read-only opens
+    ///
+    /// It looks tempting to make `FsCore::open` skip this call for
+    /// read-only opens and instead hand the caller a direct fd to the
+    /// lower-layer file (which would make reads as cheap as
+    /// `std::fs::File::open`, eliminating the dominant overhead the
+    /// microbench in `crates/agentharborfs-microbench/` measures).  **That
+    /// optimisation does not work under AgentHarborFS's overlay semantics
+    /// and must never be reintroduced.**
+    ///
+    /// Concrete failure mode: client A opens `/foo` read-only.  If we
+    /// returned a direct lower-layer fd, that fd is bound to the
+    /// lower-layer inode.  Later, client B opens `/foo` for write —
+    /// which triggers copy-up here and produces a new upper-layer
+    /// entry that the rest of the VFS treats as the canonical
+    /// `/foo`.  B's subsequent writes go to the upper entry.  But
+    /// A's still-open fd is *not* the upper entry — it's a lower
+    /// fd that nothing else points at.  A holds a stale view that no
+    /// other handle will ever see.  Worse, if A re-stats `/foo` via
+    /// `FsCore::stat` (path-based, not `fstat` on the fd), it gets
+    /// the upper entry's metadata while reading the lower entry's
+    /// bytes — a coherence violation any tool that does
+    /// open → stat → read would notice.
+    ///
+    /// The fix is exactly what this function does: every overlay
+    /// open that resolves to a lower-only entry materialises the
+    /// file into the upper layer first, so all handles — and all
+    /// subsequent stats / reads / writes — agree on a single inode
+    /// identity.
+    ///
+    /// The right way to make this fast is the
+    /// `StorageBackend::allocate_from_reflink` path taken below: on
+    /// reflink-capable backstores (APFS / Btrfs / XFS / ReFS) the
+    /// "byte copy" is a metadata-only block-clone, preserving the
+    /// coherent-inode-identity guarantee at O(metadata) cost.  When
+    /// reflink isn't available we fall back to the read-to-end +
+    /// byte-copy path.  See `specs/Public/AgentHarborFS/AgentHarborFS.md`
+    /// § "Overlay Mode".
+    fn copy_up_from_lower(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        let lower_fs = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
+
+        // Read attributes and content from lower
+        let attrs = lower_fs.stat(path)?;
+
+        // Ensure parent directories exist in upper (applies to both files and directories)
+        if let Some(parent) = path.parent() {
+            if parent != Path::new("/") && self.resolve_path(pid, parent).is_err() {
+                self.copy_up_from_lower(pid, parent)?;
+            }
+        }
+
+        // Resolve parent so we can link the new node into the tree
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let entry_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+
+        // When the calling process doesn't own the lower-layer entry, re-own
+        // the copied-up node to the process user.  This ensures the overlay
+        // workspace is writable even when the lower layer has root-owned (or
+        // otherwise foreign-owned) directories, which is the common case when
+        // the daemon runs as root but serves a non-root user's workspace.
+        let process_user = self.user_for_process(pid);
+        let (effective_uid, effective_gid) = match &process_user {
+            Some(user) if user.uid != attrs.uid => (user.uid, user.gid),
+            _ => (attrs.uid, attrs.gid),
+        };
+
+        // Pin the inode this node reports to the path-derived value the
+        // lower-fallback `lstat`/`stat` already returned before copy-up,
+        // so the inode is stable across the copy-up boundary (see
+        // `Node::stable_ino` and the `cp -r` regression test).
+        let stable_ino = self.simple_inode_from_path(path);
+
+        if attrs.is_dir {
+            let dir_id = self.create_directory_node()?;
+            {
+                let mut nodes = self.nodes.lock().unwrap();
+                if let Some(node) = nodes.get_mut(&dir_id) {
+                    node.mode = attrs.mode_bits & 0o7777;
+                    node.uid = effective_uid;
+                    node.gid = effective_gid;
+                    node.times = attrs.times;
+                    node.stable_ino = Some(stable_ino);
+                }
+            }
+            self.link_child_into_parent(parent_id, entry_name, dir_id)?;
+            self.clear_whiteout(pid, path);
+            return Ok(());
+        }
+
+        // File case.  Try the reflink fast path first: when the
+        // backstore lives on a reflink-capable filesystem and the
+        // lower file is on the same volume, this is metadata-only.
+        // Falls through to the byte-copy path on every other
+        // configuration (in-memory backstore, non-reflink FS,
+        // cross-volume lower/upper, etc.).
+        let abs_lower_path = self.config.overlay.lower_root.as_ref().map(|root| {
+            let rel = path.strip_prefix("/").unwrap_or(path);
+            root.join(rel)
+        });
+
+        let (content_id, file_len) = match abs_lower_path
+            .as_deref()
+            .and_then(|abs| self.storage.allocate_from_reflink(abs).ok())
+        {
+            Some(id) => {
+                crate::copy_up_stats::record_reflink();
+                tracing::trace!(?path, "copy_up_from_lower: reflink fast path");
+                (id, attrs.len)
+            }
+            None => {
+                // Slow path: read full file into memory, then allocate.
+                // Same byte-for-byte semantics as the fast path — we
+                // just paid for the copy in user space.
+                crate::copy_up_stats::record_byte_copy();
+                tracing::trace!(?path, "copy_up_from_lower: byte-copy slow path");
+                let mut reader = lower_fs.open_ro(path)?;
+                let mut content = Vec::new();
+                std::io::Read::read_to_end(&mut reader, &mut content)?;
+                let file_len = content.len() as u64;
+                let id = self.storage.allocate(&content)?;
+                (id, file_len)
+            }
+        };
+
+        // Create the file node directly (bypassing permission-checked create())
+        let file_id = self.create_file_node(content_id)?;
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&file_id) {
+                node.mode = attrs.mode_bits & 0o7777;
+                node.uid = effective_uid;
+                node.gid = effective_gid;
+                node.times = attrs.times;
+                node.stable_ino = Some(stable_ino);
+                // Set the stream size to match actual content length
+                if let NodeKind::File { streams } = &mut node.kind {
+                    if let Some(stream) = streams.get_mut("") {
+                        stream.size = file_len;
+                    }
+                }
+            }
+        }
+        self.link_child_into_parent(parent_id, entry_name, file_id)?;
+        self.clear_whiteout(pid, path);
+
+        Ok(())
+    }
+
+    /// Ensures a lower-layer file is copied up to the VFS before a mutation.
+    ///
+    /// If the file already exists in the VFS, this is a no-op.
+    /// If it exists only in the lower layer (and is not whited out), it is
+    /// copied up so that subsequent `resolve_path` / `resolve_following_symlinks`
+    /// calls will find it. If it doesn't exist in either layer, returns Ok(())
+    /// and lets the caller's own resolve produce the appropriate error.
+    fn ensure_overlay_copy_up(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // When the branch has no overlay configured, there's no lower layer to
+        // copy up from — every following step (resolve_path,
+        // should_fallback_to_lower) is a no-op that still pays a path walk and
+        // lock acquisition.  Skipping the body here saves that work for every
+        // modifying op in the HostFs configuration (the common bench case),
+        // where this is called from create / mkdir / unlink / rmdir / rename /
+        // setattr / setxattr / removexattr / link.
+        if !self.is_overlay_enabled() {
+            return Ok(());
+        }
+        // Already materialised in the VFS — nothing to do.
+        match self.resolve_path(pid, path) {
+            Ok(_) => return Ok(()),
+            // Permission errors must propagate — the entry exists in the upper
+            // layer but is inaccessible; copy-up from lower would be wrong.
+            Err(FsError::AccessDenied) => return Err(FsError::AccessDenied),
+            Err(FsError::OperationNotPermitted) => return Err(FsError::OperationNotPermitted),
+            Err(_) => {} // NotFound, etc. — may need copy-up
+        }
+        if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+            if let Some(lower_fs) = &self.lower_fs {
+                if lower_fs.stat(path).is_ok() {
+                    return self.copy_up_from_lower(pid, path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect all upper layer files for a given branch root
+    /// Returns a list of (upper_file_path, overlay_path) pairs
+    fn collect_upper_layer_files(
+        &self,
+        branch_root_id: NodeId,
+    ) -> FsResult<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
+        let mut upper_files = Vec::new();
+
+        // Only collect files if we have a backstore that supports reflink
+        if let Some(backstore) = &self.backstore {
+            if backstore.supports_native_reflink() {
+                let mut to_visit = vec![(branch_root_id, std::path::PathBuf::new())];
+                let nodes = self.nodes.lock().unwrap();
+                let backstore_root = backstore.root_path();
+
+                debug!(
+                    "Collecting upper files, backstore root: {}",
+                    backstore_root.display()
+                );
+                debug!("Branch root id: {}", branch_root_id.0);
+
+                while let Some((node_id, current_path)) = to_visit.pop() {
+                    debug!(
+                        "Visiting node {} at path {}",
+                        node_id.0,
+                        current_path.display()
+                    );
+                    if let Some(node) = nodes.get(&node_id) {
+                        match &node.kind {
+                            NodeKind::File { streams } => {
+                                debug!("Found file with {} streams", streams.len());
+                                // For each stream, get the content file path from the storage backend
+                                for stream in streams.values() {
+                                    // Get the actual file path where this content is stored
+                                    if let Some(content_path) =
+                                        self.storage.get_content_path(stream.content_id)
+                                    {
+                                        debug!("Found content file: {}", content_path.display());
+                                        // Check if the content file actually exists
+                                        if content_path.exists() {
+                                            debug!("Content file exists!");
+                                            upper_files.push((content_path, current_path.clone()));
+                                        } else {
+                                            debug!("Content file does not exist");
+                                        }
+                                    } else {
+                                        debug!(
+                                            "No content path for content_id {}",
+                                            stream.content_id.0
+                                        );
+                                    }
+                                }
+                            }
+                            NodeKind::Directory { children } => {
+                                debug!("Found directory with {} children", children.len());
+                                // Recursively visit all children
+                                for (child_name, child_id) in children {
+                                    let child_path = current_path.join(child_name);
+                                    to_visit.push((*child_id, child_path));
+                                }
+                            }
+                            NodeKind::Symlink { .. } => {
+                                // Symlinks don't have upper layer files to clonefile
+                                // The symlink target is stored in the node metadata
+                            }
+                        }
+                    } else {
+                        debug!("Node {} not found", node_id.0);
+                    }
+                }
+            } else {
+                debug!("Backstore does not support native reflink");
+            }
+        } else {
+            debug!("No backstore available");
+        }
+
+        Ok(upper_files)
+    }
+
+    /// Registers a process with the filesystem, establishing its security identity and process hierarchy.
+    /// All filesystem operations require a registered PID obtained from this function.
+    ///
+    /// This function is idempotent: calling it multiple times for the same process ID will return
+    /// the same PID token without modifying the existing registration.
+    ///
+    /// The process inherits active branch bindings from its parent process (and all ancestors).
+    /// If the parent process has an active binding, this process will use the same branch.
+    ///
+    /// # Parameters
+    /// - `pid`: The process ID to register
+    /// - `parent_pid`: The parent process ID (use the same PID for root processes)
+    /// - `uid`: User ID for security identity
+    /// - `gid`: Group ID for security identity
+    ///
+    /// # Returns
+    /// A `PID` token for use in filesystem operations
+    pub fn register_process(&self, pid: u32, parent_pid: u32, uid: u32, gid: u32) -> PID {
+        self.register_process_with_groups(pid, parent_pid, uid, gid, &[gid])
+    }
+
+    /// Registers a process while supplying the full supplementary group list.
+    ///
+    /// This is the full registration path used by **interpose mode**: it records
+    /// the POSIX identity *and* establishes parent-child relationships plus
+    /// branch inheritance.  FUSE / FSKit / WinFsp adapters should prefer the
+    /// lighter [`register_process_identity`] which only stores identity.
+    pub fn register_process_with_groups(
+        &self,
+        pid: u32,
+        parent_pid: u32,
+        uid: u32,
+        gid: u32,
+        groups: &[u32],
+    ) -> PID {
+        // Step 1 – identity (shared with register_process_identity)
+        let already_known = self.upsert_process_identity(pid, uid, gid, groups);
+        if already_known {
+            return PID(pid);
+        }
+
+        // Step 2 – parent-child hierarchy (interpose-only)
+        {
+            let mut children = self.process_children.lock().unwrap();
+            children.entry(parent_pid).or_default().push(pid);
+        }
+
+        {
+            let mut parents = self.process_parents.lock().unwrap();
+            parents.insert(pid, parent_pid);
+        }
+
+        // Step 3 – branch inheritance from parent (interpose-only)
+        let inherited_branch = self.find_inherited_branch(parent_pid);
+        if let Some(branch_id) = inherited_branch {
+            let mut branches = self.process_branches.lock().unwrap();
+            branches.insert(pid, branch_id);
+        }
+
+        PID(pid)
+    }
+
+    /// Registers only the POSIX identity (uid / gid / groups) of a process.
+    ///
+    /// Use this from adapters that resolve branches via path prefixes
+    /// (FUSE, FSKit, WinFsp).  It does **not** establish parent-child
+    /// relationships or inherit branch bindings — those are only meaningful
+    /// for the interpose shim.
+    pub fn register_process_identity(&self, pid: u32, uid: u32, gid: u32, groups: &[u32]) -> PID {
+        self.upsert_process_identity(pid, uid, gid, groups);
+        PID(pid)
+    }
+
+    /// Convenience wrapper that passes `&[gid]` as the supplementary group list.
+    pub fn register_process_identity_simple(&self, pid: u32, uid: u32, gid: u32) -> PID {
+        self.register_process_identity(pid, uid, gid, &[gid])
+    }
+
+    /// Insert or update the POSIX identity for `pid`.
+    /// Returns `true` if the pid was already registered.
+    fn upsert_process_identity(&self, pid: u32, uid: u32, gid: u32, groups: &[u32]) -> bool {
+        let normalized_groups = Self::normalize_groups(gid, groups);
+        let user = User {
+            uid,
+            gid,
+            groups: normalized_groups.clone(),
+        };
+
+        let mut identities = self.process_identities.lock().unwrap();
+        if let Some(existing) = identities.get_mut(&pid) {
+            if existing.uid != uid || existing.gid != gid || existing.groups != normalized_groups {
+                existing.uid = uid;
+                existing.gid = gid;
+                existing.groups = normalized_groups;
+            }
+            return true;
+        }
+        identities.insert(pid, user);
+        false
+    }
+
+    pub fn node_special_kind(&self, node_id_u64: u64) -> Option<SpecialNodeKind> {
+        let nodes = self.nodes.lock().ok()?;
+        nodes.get(&NodeId(node_id_u64)).and_then(|node| node.special_kind.clone())
+    }
+
+    fn normalize_groups(primary_gid: u32, groups: &[u32]) -> Vec<u32> {
+        let mut normalized = Vec::new();
+        if groups.is_empty() {
+            normalized.push(primary_gid);
+            return normalized;
+        }
+
+        for &gid in groups {
+            if !normalized.contains(&gid) {
+                normalized.push(gid);
+            }
+        }
+
+        if !normalized.contains(&primary_gid) {
+            normalized.push(primary_gid);
+        }
+
+        normalized
+    }
+
+    fn groups_identity_hash(groups: &[u32]) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        groups.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Finds the active branch for a process by walking up the process hierarchy.
+    /// Returns the first active branch found in the ancestry chain.
+    fn find_inherited_branch(&self, pid: u32) -> Option<BranchId> {
+        let branches = self.process_branches.lock().unwrap();
+        let parents = self.process_parents.lock().unwrap();
+
+        let mut current_pid = pid;
+        loop {
+            if let Some(branch) = branches.get(&current_pid) {
+                return Some(*branch);
+            }
+
+            // Move up to parent
+            if let Some(parent) = parents.get(&current_pid) {
+                current_pid = *parent;
+                // Prevent infinite loops in case of cycles (shouldn't happen in normal process trees)
+                if current_pid == pid {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        None
+    }
+
+    fn branch_for_process(&self, pid: &PID) -> BranchId {
+        let process_branches = self.process_branches.lock().unwrap();
+        *process_branches.get(&pid.0).unwrap_or(&BranchId::DEFAULT)
+    }
+
+    pub(crate) fn user_for_process(&self, pid: &PID) -> Option<User> {
+        let identities = self.process_identities.lock().unwrap();
+        identities.get(&pid.0).cloned()
+    }
+
+    fn has_group(&self, user: &User, gid: u32) -> bool {
+        user.gid == gid || user.groups.contains(&gid)
+    }
+
+    #[inline]
+    fn permissions_log_enabled(&self) -> bool {
+        self.permissions_tracing_enabled
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_permission_event(
+        &self,
+        context: &str,
+        path: Option<&Path>,
+        node: &Node,
+        user: &User,
+        want_read: bool,
+        want_write: bool,
+        want_exec: bool,
+        allow_read: Option<bool>,
+        allow_write: Option<bool>,
+        allow_exec: Option<bool>,
+        decision: bool,
+    ) {
+        if !self.permissions_log_enabled() {
+            return;
+        }
+        let node_mode = format!("{:o}", node.mode);
+        let path_str = path.map(|p| p.display().to_string());
+        debug!(
+            target: "agentharborfs::permissions",
+            context,
+            path = path_str.as_deref().unwrap_or("-"),
+            node_uid = node.uid,
+            node_gid = node.gid,
+            node_mode = %node_mode,
+            user_uid = user.uid,
+            user_gid = user.gid,
+            want_read,
+            want_write,
+            want_exec,
+            allow_read = ?allow_read,
+            allow_write = ?allow_write,
+            allow_exec = ?allow_exec,
+            decision
+        );
+    }
+
+    fn allowed_for_user(
+        &self,
+        node: &Node,
+        user: &User,
+        want_read: bool,
+        want_write: bool,
+        want_exec: bool,
+    ) -> bool {
+        let mode = PosixMode {
+            owner_uid: node.uid,
+            owner_gid: node.gid,
+            bits: node.mode,
+        };
+        let requested = RequestedAccess {
+            read: want_read,
+            write: want_write,
+            execute: want_exec,
+        };
+        let (allow_r, allow_w, allow_x) = self.mode_access_decisions(mode, user, requested);
+        let decision = allow_r && allow_w && allow_x;
+        self.log_permission_event(
+            "allowed_for_user",
+            None,
+            node,
+            user,
+            want_read,
+            want_write,
+            want_exec,
+            Some(allow_r),
+            Some(allow_w),
+            Some(allow_x),
+            decision,
+        );
+        decision
+    }
+
+    fn mode_access_decisions(
+        &self,
+        mode: PosixMode,
+        user: &User,
+        requested: RequestedAccess,
+    ) -> (bool, bool, bool) {
+        if !self.config.security.enforce_posix_permissions {
+            return (true, true, true);
+        }
+        if self.config.security.root_bypass_permissions && user.uid == 0 {
+            return (true, true, true);
+        }
+
+        let (r_bit, w_bit, x_bit) = if user.uid == mode.owner_uid {
+            (0o400, 0o200, 0o100)
+        } else if self.has_group(user, mode.owner_gid) {
+            (0o040, 0o020, 0o010)
+        } else {
+            (0o004, 0o002, 0o001)
+        };
+
+        let allow_r = !requested.read || (mode.bits & r_bit) != 0;
+        let allow_w = !requested.write || (mode.bits & w_bit) != 0;
+        let allow_x = !requested.execute || (mode.bits & x_bit) != 0;
+        (allow_r, allow_w, allow_x)
+    }
+
+    fn mode_allowed_for_user(
+        &self,
+        mode: PosixMode,
+        user: &User,
+        requested: RequestedAccess,
+    ) -> bool {
+        let (allow_read, allow_write, allow_exec) =
+            self.mode_access_decisions(mode, user, requested);
+        allow_read && allow_write && allow_exec
+    }
+
+    fn clear_setid_bits_after_unprivileged_write(node: &mut Node, user: &User) {
+        if user.uid == 0 || user.uid == node.uid {
+            return;
+        }
+
+        if !matches!(node.kind, NodeKind::File { .. }) {
+            return;
+        }
+
+        let mut mask = 0u32;
+        if (node.mode & platform::S_ISUID) != 0 {
+            mask |= platform::S_ISUID;
+        }
+        if (node.mode & platform::S_ISGID) != 0 {
+            mask |= platform::S_ISGID;
+        }
+
+        if mask != 0 {
+            node.mode &= !mask;
+        }
+    }
+
+    fn get_node_clone(&self, node_id: NodeId) -> FsResult<Node> {
+        let nodes = self.nodes.lock().unwrap();
+        nodes.get(&node_id).cloned().ok_or(FsError::NotFound)
+    }
+
+    fn check_dir_permissions(
+        &self,
+        pid: &PID,
+        dir_id: NodeId,
+        child: Option<&Node>,
+    ) -> FsResult<()> {
+        if !self.config.security.enforce_posix_permissions {
+            return Ok(());
+        }
+        let Some(user) = self.user_for_process(pid) else {
+            return Ok(());
+        };
+        let dir_node = self.get_node_clone(dir_id)?;
+        if !self.allowed_for_user(&dir_node, &user, false, true, true) {
+            return Err(FsError::AccessDenied);
+        }
+
+        if let Some(child_node) = child {
+            let sticky = (dir_node.mode & platform::S_ISVTX) != 0;
+            let should_log = sticky && user.uid != 0;
+            let should_deny =
+                sticky && user.uid != 0 && user.uid != dir_node.uid && user.uid != child_node.uid;
+
+            if should_log {
+                let action = if should_deny { "deny" } else { "allow" };
+                self.log_sticky_event(
+                    pid,
+                    dir_id,
+                    &dir_node,
+                    Some(child_node),
+                    user.uid,
+                    action,
+                    None,
+                );
+            }
+
+            if should_deny {
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn ensure_search_permission(&self, pid: &PID, dir_id: NodeId) -> FsResult<()> {
+        if !self.config.security.enforce_posix_permissions {
+            return Ok(());
+        }
+        let Some(user) = self.user_for_process(pid) else {
+            return Err(FsError::AccessDenied);
+        };
+        let nodes = self.nodes.lock().unwrap();
+        let dir_node = nodes.get(&dir_id).ok_or(FsError::NotFound)?;
+        // Skip the per-call branch-id lookup + groups hashing + mode
+        // formatting unless someone is actually subscribed to the
+        // permissions trace.  Path resolution calls this for every
+        // intermediate component, so on a deep path with logging off
+        // we shave several lock acquisitions and a couple of small
+        // allocations per LOOKUP/GETATTR.
+        if self.permissions_log_enabled() {
+            let branch_id = self.branch_for_process(pid);
+            let groups_hash = Self::groups_identity_hash(&user.groups);
+            let mode_str = format!("{:#o}", dir_node.mode);
+            debug!(
+                target: "agentharborfs::permissions",
+                event = "ensure_search_permission",
+                pid = pid.as_u32(),
+                branch = %branch_id,
+                dir_id = dir_id.0,
+                mode = %mode_str,
+                dir_uid = dir_node.uid,
+                dir_gid = dir_node.gid,
+                node_ctime = dir_node.times.ctime,
+                node_ctime_nsec = dir_node.times.ctime_nsec,
+                user_uid = user.uid,
+                user_gid = user.gid,
+                user_groups = ?user.groups,
+                user_groups_hash = format_args!("{:016x}", groups_hash)
+            );
+        }
+        if self.allowed_for_user(dir_node, &user, false, false, true) {
+            Ok(())
+        } else {
+            Err(FsError::AccessDenied)
+        }
+    }
+
+    fn check_dir_cross_parent_permissions(
+        &self,
+        pid: &PID,
+        dir_id: NodeId,
+        child: &Node,
+    ) -> FsResult<()> {
+        if !self.config.security.enforce_posix_permissions {
+            return Ok(());
+        }
+
+        let Some(user) = self.user_for_process(pid) else {
+            return Ok(());
+        };
+
+        let dir_node = self.get_node_clone(dir_id)?;
+        let sticky = (dir_node.mode & platform::S_ISVTX) != 0;
+        if !sticky {
+            return Ok(());
+        }
+
+        if self.config.security.root_bypass_permissions && user.uid == 0 {
+            return Ok(());
+        }
+
+        let should_deny = user.uid != child.uid;
+
+        let decision = if should_deny {
+            "deny_cross_parent"
+        } else {
+            "allow_cross_parent"
+        };
+        self.log_sticky_event(
+            pid,
+            dir_id,
+            &dir_node,
+            Some(child),
+            user.uid,
+            decision,
+            None,
+        );
+
+        if should_deny {
+            return Err(FsError::AccessDenied);
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_sticky_event(
+        &self,
+        pid: &PID,
+        dir_id: NodeId,
+        dir_node: &Node,
+        child: Option<&Node>,
+        user_uid: u32,
+        tag: &str,
+        extra: Option<String>,
+    ) {
+        if user_uid == 0 {
+            return;
+        }
+        let sticky = (dir_node.mode & platform::S_ISVTX) != 0;
+        if !sticky {
+            return;
+        }
+
+        let dir_path = self
+            .path_for_node(pid, dir_id)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("inode:{}", dir_id.0));
+        let child_uid = child.map(|node| node.uid);
+        let child_kind = child.map(|node| match node.kind {
+            NodeKind::Directory { .. } => "dir",
+            NodeKind::File { .. } => "file",
+            NodeKind::Symlink { .. } => "symlink",
+        });
+        let child_uid_str = child_uid.map(|uid| uid.to_string()).unwrap_or_else(|| "-".to_string());
+        let child_kind_str = child_kind.unwrap_or("-");
+
+        if let Ok(mut log) = StdOpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/agentharborfs-sticky.log")
+        {
+            if let Some(extra_str) = extra.as_deref() {
+                let _ = writeln!(
+                    log,
+                    "{} dir_id={} dir_uid={} child_uid={} child_kind={} user_uid={} mode={:o} path={} {}",
+                    tag,
+                    dir_id.0,
+                    dir_node.uid,
+                    child_uid_str,
+                    child_kind_str,
+                    user_uid,
+                    dir_node.mode,
+                    dir_path,
+                    extra_str
+                );
+            } else {
+                let _ = writeln!(
+                    log,
+                    "{} dir_id={} dir_uid={} child_uid={} child_kind={} user_uid={} mode={:o} path={}",
+                    tag,
+                    dir_id.0,
+                    dir_node.uid,
+                    child_uid_str,
+                    child_kind_str,
+                    user_uid,
+                    dir_node.mode,
+                    dir_path
+                );
+            }
+        }
+    }
+
+    /// Classify a path to determine access policy.
+    ///
+    /// Consults the per-branch [`Branch::path_policy`] first if `branch_id`
+    /// has one set; otherwise falls back to the host-level
+    /// `FsConfig.overlay.path_policy`.  This is the per-branch
+    /// enforcement point that makes
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+    /// classes operative across concurrent sandbox sessions served by a
+    /// single shared WinFsp host.
+    ///
+    /// Priority order (first match wins):
+    /// 1. `Blacklisted` — path is in (or under) any `blacklisted_paths` entry,
+    ///    including symlink targets that resolve into the blacklist in
+    ///    interpose mode.
+    /// 2. `Workspace` — path is in (or under) any `workspace_roots` entry
+    ///    (or a relative path in interpose mode; or the legacy `lower_root`
+    ///    when `workspace_roots` is empty).
+    /// 3. `OverlayBackedCache` — path is in (or under) any `overlay_paths`
+    ///    entry (spec §5.2 row 2: reads passthrough to host, writes copy-up
+    ///    into session upper).
+    /// 4. `WritableCarveout` — path is in (or under) any `writable_carveouts`
+    ///    entry (writes go directly to host and persist past teardown).
+    /// 5. `ReadOnlyPassthrough` — default for any other path (reads
+    ///    passthrough to host, writes denied).
+    fn classify_path(&self, branch_id: BranchId, path: &Path) -> PathCategory {
+        let path = Self::lexically_normalize_path(path);
+        let host_policy = &self.config.overlay.path_policy;
+        let branch_policy = self.branch_path_policy(branch_id);
+        let policy = branch_policy.as_ref().unwrap_or(host_policy);
+
+        // Check blacklist first (highest priority)
+        for blacklisted in &policy.blacklisted_paths {
+            let blacklisted = Self::lexically_normalize_path(blacklisted);
+            if path == blacklisted || path.starts_with(&blacklisted) {
+                return PathCategory::Blacklisted;
+            }
+        }
+
+        // SECURITY (interpose mode only): the lexical check above only
+        // covers the *link path* the agent named. In interpose
+        // (LD_PRELOAD) mode the kernel resolves symlinks against the REAL
+        // host filesystem, so an agent can create `link -> /etc/passwd`
+        // inside the workspace and then read `link` to exfiltrate a
+        // blacklisted host file — the lexical path `…/link` is not itself
+        // blacklisted. Treat the blacklist as covering symlink TARGETS:
+        // canonicalize the realpath of the requested path and re-check the
+        // (resolved) host path against the blacklist before classifying it
+        // as anything readable.
+        //
+        // FUSE mode is contained (the VFS resolves links itself within the
+        // overlay), so this realpath probe is scoped to interpose mode to
+        // avoid touching the host FS on the hot path otherwise.
+        if self.config.interpose.enabled {
+            if let Ok(resolved) = std::fs::canonicalize(&path) {
+                let resolved = Self::lexically_normalize_path(&resolved);
+                if resolved != path {
+                    for blacklisted in &policy.blacklisted_paths {
+                        let blacklisted = Self::lexically_normalize_path(blacklisted);
+                        if resolved == blacklisted || resolved.starts_with(&blacklisted) {
+                            return PathCategory::Blacklisted;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Interpose can receive relative paths from libc/shell syscalls
+        // whose cwd is already inside the workspace. Treat simple relative
+        // paths as workspace paths so creation flows such as
+        // `mkdir csources_v3 && cd csources_v3` reach normal overlay logic.
+        // Leading `..` is not classified here; later path resolution must
+        // account for cwd/dirfd context before granting workspace access.
+        if self.config.interpose.enabled
+            && path.is_relative()
+            && !matches!(
+                path.components().next(),
+                Some(std::path::Component::ParentDir)
+            )
+        {
+            return PathCategory::Workspace;
+        }
+
+        // Check if inside any workspace root
+        for workspace_root in &policy.workspace_roots {
+            let workspace_root = Self::lexically_normalize_path(workspace_root);
+            if path == workspace_root || path.starts_with(&workspace_root) {
+                return PathCategory::Workspace;
+            }
+        }
+
+        // Also check lower_root for backward compatibility
+        // (if workspace_roots is empty, lower_root acts as the workspace)
+        if policy.workspace_roots.is_empty() {
+            if let Some(ref lower_root) = self.config.overlay.lower_root {
+                let lower_root = Self::lexically_normalize_path(lower_root);
+                if path == lower_root || path.starts_with(&lower_root) {
+                    return PathCategory::Workspace;
+                }
+            }
+        }
+
+        // Check overlay-backed cache paths (spec §5.2 row 2).  Priority is
+        // below blacklist + workspace and above writable_carveouts: an
+        // `--overlay` path that also happens to be listed as a workspace
+        // root stays a workspace (full CoW semantics), while an overlay
+        // entry beats a `--mount-rw` carveout at the same prefix.
+        for overlay in &policy.overlay_paths {
+            let overlay = Self::lexically_normalize_path(overlay);
+            if path == overlay || path.starts_with(&overlay) {
+                return PathCategory::OverlayBackedCache;
+            }
+        }
+
+        // Check writable carve-outs
+        for carveout in &policy.writable_carveouts {
+            let carveout = Self::lexically_normalize_path(carveout);
+            if path == carveout || path.starts_with(&carveout) {
+                return PathCategory::WritableCarveout;
+            }
+        }
+
+        // Default to read-only passthrough based on policy
+        PathCategory::ReadOnlyPassthrough
+    }
+
+    /// Normalize `.` and `..` path components without touching the filesystem.
+    ///
+    /// This intentionally differs from `canonicalize()`: symlinks are not followed and the path
+    /// does not need to exist. Absolute paths are clamped at their root, matching normal path
+    /// resolution inside a mounted filesystem.
+    fn lexically_normalize_path(path: &Path) -> PathBuf {
+        let mut normalized = PathBuf::new();
+        let mut normal_components = 0usize;
+        let is_absolute = path.is_absolute();
+
+        for component in path.components() {
+            match component {
+                std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+                std::path::Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(name) => {
+                    normalized.push(name);
+                    normal_components += 1;
+                }
+                std::path::Component::ParentDir => {
+                    if normal_components > 0 {
+                        normalized.pop();
+                        normal_components -= 1;
+                    } else if !is_absolute {
+                        normalized.push("..");
+                    }
+                }
+            }
+        }
+
+        if normalized.as_os_str().is_empty() {
+            if is_absolute {
+                PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+            } else {
+                PathBuf::from(".")
+            }
+        } else {
+            normalized
+        }
+    }
+
+    fn attributes_from_host_metadata(metadata: &std::fs::Metadata) -> Attributes {
+        let to_parts = |time: std::io::Result<std::time::SystemTime>| {
+            let ts = time.unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            match ts.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+                Ok(dur) => (dur.as_secs() as i64, dur.subsec_nanos()),
+                Err(_) => (0, 0),
+            }
+        };
+
+        let file_type = metadata.file_type();
+        let (atime, atime_nsec) = to_parts(metadata.accessed());
+        let (mtime, mtime_nsec) = to_parts(metadata.modified());
+        let (ctime, ctime_nsec) = to_parts(metadata.created());
+
+        #[cfg(unix)]
+        let mode_bits = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o7777
+        };
+        #[cfg(not(unix))]
+        let mode_bits = 0o777;
+
+        #[cfg(unix)]
+        let (uid, gid) = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.uid(), metadata.gid())
+        };
+        #[cfg(not(unix))]
+        let (uid, gid) = (0, 0);
+
+        let mode_from_bits = |read: u32, write: u32, exec: u32| FileMode {
+            read: (mode_bits & read) != 0,
+            write: (mode_bits & write) != 0,
+            exec: (mode_bits & exec) != 0,
+        };
+
+        Attributes {
+            len: metadata.len(),
+            times: FileTimes {
+                atime,
+                atime_nsec,
+                mtime,
+                mtime_nsec,
+                ctime,
+                ctime_nsec,
+                birthtime: ctime,
+                birthtime_nsec: ctime_nsec,
+            },
+            uid,
+            gid,
+            is_dir: file_type.is_dir(),
+            is_symlink: file_type.is_symlink(),
+            special_kind: None,
+            nlink: 1,
+            mode_user: mode_from_bits(0o400, 0o200, 0o100),
+            mode_group: mode_from_bits(0o040, 0o020, 0o010),
+            mode_other: mode_from_bits(0o004, 0o002, 0o001),
+            mode_bits,
+        }
+    }
+
+    /// Convert an interposed syscall path into the VFS namespace after lexical normalization.
+    ///
+    /// Interpose receives host paths under `lower_root`. Normalize before stripping the root so
+    /// parent-dir traversal in symlink targets has one consistent workspace classification for
+    /// VFS lookup, lower lookup, and upper copy-up.
+    fn effective_vfs_path(&self, path: &Path) -> FsResult<PathBuf> {
+        let normalized_path = Self::lexically_normalize_path(path);
+
+        if path.is_absolute() && self.config.interpose.enabled {
+            if let Some(ref lower_root) = self.config.overlay.lower_root {
+                let normalized_lower_root = Self::lexically_normalize_path(lower_root);
+                if normalized_path == normalized_lower_root {
+                    Ok(PathBuf::from("/"))
+                } else if let Ok(relative) = normalized_path.strip_prefix(&normalized_lower_root) {
+                    Ok(PathBuf::from("/").join(relative))
+                } else {
+                    Err(FsError::PathOutsideWorkspace)
+                }
+            } else {
+                Ok(normalized_path)
+            }
+        } else {
+            Ok(normalized_path)
+        }
+    }
+
+    fn interpose_upper_path(&self, path: &Path) -> FsResult<Option<PathBuf>> {
+        if !self.config.interpose.enabled {
+            return Ok(None);
+        }
+
+        let Some(backstore) = &self.backstore else {
+            return Ok(None);
+        };
+
+        let vfs_path = self.effective_vfs_path(path)?;
+        Ok(Some(
+            backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path)),
+        ))
+    }
+
+    fn lower_lookup_path_for_stat(&self, path: &Path) -> FsResult<PathBuf> {
+        if self.config.interpose.enabled {
+            self.effective_vfs_path(path)
+        } else {
+            Ok(path.to_path_buf())
+        }
+    }
+
+    fn remove_existing_backstore_entry(path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    fs::remove_dir(path)
+                } else {
+                    fs::remove_file(path)
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn remove_interpose_upper_file(&self, path: &Path) -> FsResult<()> {
+        let Some(upper_path) = self.interpose_upper_path(path)? else {
+            return Ok(());
+        };
+
+        match fs::symlink_metadata(&upper_path) {
+            Ok(meta) if meta.is_dir() => Err(FsError::IsADirectory),
+            Ok(_) => fs::remove_file(&upper_path).map_err(FsError::Io),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(FsError::Io(e)),
+        }
+    }
+
+    /// Internal implementation of path resolution that takes explicit branch_id and user
+    /// Resolve a path to a node ID and parent information (read-only)
+    fn resolve_path_impl(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        user_opt: Option<User>,
+    ) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
+        // PATH_MAX validation (1024 on macOS, 4096 on Linux)
+        #[cfg(target_os = "macos")]
+        const PATH_MAX: usize = 1024;
+        #[cfg(not(target_os = "macos"))]
+        const PATH_MAX: usize = 4096;
+        if path.as_os_str().len() > PATH_MAX {
+            return Err(FsError::NameTooLong);
+        }
+
+        // Read the branch root, then release `self.branches` immediately: the
+        // rest of resolution only walks `self.nodes`, so there is no reason to
+        // hold `branches` across it. Holding both `branches` and `nodes` (nested)
+        // for the whole traversal is what let concurrent FSKit operations deadlock
+        // when an overlay lower path resolves back INTO the same FSKit mount: the
+        // blocking re-entrant `lstat` arrives as a fresh `getattr`/`resolve_id`
+        // that needs `branches`, but a sibling op holds it while parked on the
+        // wedged mount. Narrowing the hold removes that cross-operation coupling.
+        let mut current_node_id = {
+            let branches = self.branches.lock().unwrap();
+            branches.get(&branch_id).ok_or(FsError::NotFound)?.root_id
+        };
+
+        // Handle absolute paths when interpose mode is enabled:
+        // In interpose mode, paths come from real syscalls and need to be normalized:
+        // - If path equals lower_root → treat as VFS root "/"
+        // - If path starts with lower_root → strip prefix and use relative path
+        // - If path is absolute but outside lower_root → return PathOutsideWorkspace error
+        //   (caller should handle this by proxying to real filesystem for reads)
+        //
+        // In FUSE/overlay mode (non-interpose), paths are already VFS paths like "/file.txt"
+        // and should be used directly without workspace checking.
+        let effective_path = self.effective_vfs_path(path)?;
+
+        // Build a list of resolved components, handling ".." by walking up
+        enum PathComponent<'a> {
+            Normal(&'a str),
+            ParentDir,
+        }
+        let mut components: Vec<PathComponent<'_>> = Vec::new();
+        for c in effective_path.components() {
+            match c {
+                std::path::Component::Normal(s) => {
+                    if let Some(s_str) = s.to_str() {
+                        // Fix 1: NAME_MAX validation - reject component names > 255 bytes
+                        if s_str.len() > 255 {
+                            return Err(FsError::NameTooLong);
+                        }
+                        components.push(PathComponent::Normal(s_str));
+                    }
+                }
+                std::path::Component::ParentDir => {
+                    // Fix 7: handle ".." by popping the last Normal component if possible
+                    // (logical resolution, like shell `cd`)
+                    if let Some(PathComponent::Normal(_)) = components.last() {
+                        components.pop();
+                    } else {
+                        components.push(PathComponent::ParentDir);
+                    }
+                }
+                _ => {} // RootDir, CurDir, Prefix - skip
+            }
+        }
+
+        if components.is_empty() {
+            // Root directory
+            return Ok((current_node_id, None));
+        }
+
+        let nodes = self.nodes.lock().unwrap();
+        // Enforce that a process must be registered when permission checks are enabled
+        if self.config.security.enforce_posix_permissions && user_opt.is_none() {
+            return Err(FsError::AccessDenied);
+        }
+        let mut parent_node_id = None;
+        let mut parent_name = None;
+        // Track parent stack for ".." traversal
+        let mut parent_stack: Vec<NodeId> = Vec::new();
+
+        let total = components.len();
+        for (i, component) in components.iter().enumerate() {
+            match component {
+                PathComponent::ParentDir => {
+                    // Walk up to parent - pop from parent stack if possible
+                    if let Some(prev_parent) = parent_stack.pop() {
+                        parent_node_id = parent_stack.last().copied();
+                        parent_name = None; // We don't track name for ".." traversal
+                        current_node_id = prev_parent;
+                    }
+                    // else: already at root, stay at root (like real filesystems)
+                    if i == total - 1 {
+                        return Ok((
+                            current_node_id,
+                            parent_node_id.map(|p| (p, "..".to_string())),
+                        ));
+                    }
+                }
+                PathComponent::Normal(comp) => {
+                    let node = nodes.get(&current_node_id).ok_or(FsError::NotFound)?;
+
+                    match &node.kind {
+                        NodeKind::Directory { children } => {
+                            if self.config.security.enforce_posix_permissions {
+                                if let Some(user) = &user_opt {
+                                    if !self.allowed_for_user(node, user, false, false, true) {
+                                        return Err(FsError::AccessDenied);
+                                    }
+                                }
+                            }
+                            // Case policy: `crate::casefold::get` is an exact
+                            // hash hit in `Sensitive` mode and on the common
+                            // same-spelling path in `InsensitivePreserving`
+                            // mode; only a differently-cased name pays for a
+                            // scan.  Spec: Local-Sandboxing-on-Windows.md §5.6.
+                            if let Some(child_id) =
+                                crate::casefold::get(children, comp, self.case_sensitivity())
+                            {
+                                if i == total - 1 {
+                                    // Last component
+                                    return Ok((
+                                        *child_id,
+                                        Some((current_node_id, comp.to_string())),
+                                    ));
+                                } else {
+                                    parent_stack.push(current_node_id);
+                                    parent_node_id = Some(current_node_id);
+                                    parent_name = Some(comp.to_string());
+                                    current_node_id = *child_id;
+                                }
+                            } else {
+                                return Err(FsError::NotFound);
+                            }
+                        }
+                        NodeKind::File { .. } => {
+                            // current_node_id is a file from a previous iteration;
+                            // we cannot look up any child inside a file.
+                            return Err(FsError::NotADirectory);
+                        }
+                        NodeKind::Symlink { .. } => {
+                            // current_node_id is a symlink from a previous iteration;
+                            // we cannot traverse into an unresolved symlink.
+                            return Err(FsError::NotADirectory);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((current_node_id, parent_node_id.zip(parent_name)))
+    }
+
+    /// Resolve a path to a node ID and parent information (read-only)
+    /// In overlay mode, this will fall back to lower filesystem if no upper entry exists
+    fn resolve_path(&self, pid: &PID, path: &Path) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
+        let current_branch = self.branch_for_process(pid);
+        let user_opt = self.user_for_process(pid);
+        self.resolve_path_impl(current_branch, path, user_opt)
+    }
+
+    fn path_exists(&self, pid: &PID, path: &Path) -> FsResult<bool> {
+        match self.resolve_path(pid, path) {
+            Ok(_) => Ok(true),
+            Err(FsError::NotFound) => {
+                // Also check lower layer in overlay mode (unless whiteout)
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        return Ok(lower_fs.stat(path).is_ok());
+                    }
+                }
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn validate_symlink_target(target: &str) -> FsResult<()> {
+        use std::path::Component;
+
+        // Symlink targets are opaque strings in POSIX — the kernel resolves
+        // them at access time, not at creation time.  Parent-dir (..)
+        // components are perfectly valid in symlink targets (e.g.,
+        // ../../Lib/foo.py is common in many projects).
+        //
+        // We only reject Windows-style drive/UNC prefixes, which have no
+        // meaning inside the VFS.
+        let target_path = Path::new(target);
+        for component in target_path.components() {
+            if matches!(component, Component::Prefix(_)) {
+                return Err(FsError::AccessDenied);
+            }
+        }
+        Ok(())
+    }
+
+    /// Create a new file node
+    fn create_file_node(&self, content_id: ContentId) -> FsResult<NodeId> {
+        let node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+
+        let mut streams = HashMap::new();
+        streams.insert("".to_string(), StreamState::new(content_id, 0)); // Default unnamed stream
+
+        let node = Node {
+            id: node_id,
+            kind: NodeKind::File { streams },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o644,
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 1,
+            stable_ino: None,
+            #[cfg(unix)]
+            passthrough_fd: None,
+        };
+
+        self.nodes.lock().unwrap().insert(node_id, node);
+        Ok(node_id)
+    }
+
+    fn create_special_node(&self, kind: SpecialNodeKind) -> FsResult<NodeId> {
+        let node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+
+        let node = Node {
+            id: node_id,
+            kind: NodeKind::File {
+                streams: HashMap::new(),
+            },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o644,
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
+            special_kind: Some(kind),
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 1,
+            stable_ino: None,
+            #[cfg(unix)]
+            passthrough_fd: None,
+        };
+
+        self.nodes.lock().unwrap().insert(node_id, node);
+        Ok(node_id)
+    }
+
+    /// Create a new directory node
+    pub(crate) fn create_directory_node(&self) -> FsResult<NodeId> {
+        let node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+
+        let node = Node {
+            id: node_id,
+            kind: NodeKind::Directory {
+                children: HashMap::new(),
+            },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o755,
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 2, // '.' and '..'
+            stable_ino: None,
+            #[cfg(unix)]
+            passthrough_fd: None,
+        };
+
+        self.nodes.lock().unwrap().insert(node_id, node);
+        Ok(node_id)
+    }
+
+    /// Change ownership of a node addressed by path
+    pub fn set_owner(&self, pid: &PID, path: &Path, uid: u32, gid: u32) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
+        let (node_id, parent_info) = match self.resolve_path(pid, path) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                debug!(
+                    target: "agentharborfs::metadata",
+                    path = %path.display(),
+                    requested_uid = uid,
+                    requested_gid = gid,
+                    ?err,
+                    "set_owner failed to resolve path"
+                );
+                return Err(err);
+            }
+        };
+        let branch_id = self.branch_for_process(pid);
+        if let Some((parent_id, _)) = parent_info {
+            if self.permissions_log_enabled() {
+                let nodes = self.nodes.lock().unwrap();
+                if let Some(parent_node) = nodes.get(&parent_id) {
+                    let mode_str = format!("{:#o}", parent_node.mode);
+                    debug!(
+                        target: "agentharborfs::permissions",
+                        event = "set_owner_parent_mode",
+                        branch = %branch_id,
+                        pid = pid.as_u32(),
+                        parent_id = parent_id.0,
+                        mode = %mode_str,
+                        parent_uid = parent_node.uid,
+                        parent_gid = parent_node.gid,
+                        parent_ctime = parent_node.times.ctime,
+                        parent_ctime_nsec = parent_node.times.ctime_nsec
+                    );
+                }
+            }
+            self.ensure_search_permission(pid, parent_id)?;
+        }
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        if self.permissions_log_enabled() {
+            let mode_str = format!("{:#o}", node.mode);
+            debug!(
+                target: "agentharborfs::permissions",
+                event = "set_owner_target_mode",
+                branch = %branch_id,
+                pid = pid.as_u32(),
+                node_id = node_id.0,
+                path = %path.display(),
+                mode = %mode_str,
+                node_uid = node.uid,
+                node_gid = node.gid,
+                requested_uid = uid,
+                requested_gid = gid,
+                node_ctime = node.times.ctime,
+                node_ctime_nsec = node.times.ctime_nsec
+            );
+        }
+        let (new_uid, new_gid, changed_uid, changed_gid) =
+            self.evaluate_owner_change(pid, node, uid, gid)?;
+        let old_uid = node.uid;
+        let old_gid = node.gid;
+        node.uid = new_uid;
+        node.gid = new_gid;
+        if self.permissions_log_enabled() {
+            let branch_id = self.branch_for_process(pid);
+            debug!(
+                target: "agentharborfs::permissions",
+                event = "set_node_owner_applied",
+                branch = %branch_id,
+                pid = pid.as_u32(),
+                node_id = node_id.0,
+                old_uid,
+                old_gid,
+                new_uid,
+                new_gid,
+                node_mode = format_args!("{:#o}", node.mode),
+                node_ctime = node.times.ctime,
+                node_ctime_nsec = node.times.ctime_nsec
+            );
+        }
+        if changed_uid || changed_gid {
+            // Clear setuid/setgid on metadata ownership change
+            node.mode &= !0o6000;
+        }
+        let (sec, nsec) = Self::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        // Emit Modified event for metadata change
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Modified {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Percent-encode arbitrary bytes to a safe internal string name
+    fn percent_encode_name(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 3);
+        for &b in bytes {
+            let is_safe = b.is_ascii_uppercase()
+                || b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'-' | b'_' | b'.');
+            if is_safe {
+                s.push(b as char);
+            } else {
+                s.push('%');
+                s.push_str(&format!("{:02X}", b));
+            }
+        }
+        s
+    }
+
+    /// Create a child under a parent directory by parent node id and raw name bytes.
+    /// Returns created node id.
+    pub fn create_child_by_id(
+        &self,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        item_type: u32,
+        mode: u32,
+    ) -> FsResult<u64> {
+        let parent_id = NodeId(parent_id_u64);
+        let mut nodes = self.nodes.lock().unwrap();
+        let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+
+        // Determine internal name used for map lookup
+        let internal_name = match std::str::from_utf8(name_bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => Self::percent_encode_name(name_bytes),
+        };
+
+        // Ensure parent is a directory and the child doesn't exist
+        match &mut parent_node.kind {
+            NodeKind::Directory { children } => {
+                if crate::casefold::contains_key(children, &internal_name, self.case_sensitivity())
+                {
+                    return Err(FsError::AlreadyExists);
+                }
+            }
+            _ => return Err(FsError::NotADirectory),
+        }
+        drop(nodes);
+
+        // Create the node
+        let new_node_id = match item_type {
+            0 => {
+                // file
+                let content_id = self.storage.allocate(&[])?;
+                self.create_file_node(content_id)?
+            }
+            1 => {
+                // directory
+                self.create_directory_node()?
+            }
+            _ => return Err(FsError::InvalidArgument),
+        };
+
+        // Apply mode
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(n) = nodes.get_mut(&new_node_id) {
+                n.mode = mode;
+                // Preserve original raw name in xattr for later round-trip
+                n.xattrs.insert(
+                    "user.agentharborfs.rawname".to_string(),
+                    name_bytes.to_vec(),
+                );
+            }
+        }
+
+        // Insert into parent directory
+        self.link_child_into_parent(parent_id, &internal_name, new_node_id)?;
+
+        Ok(new_node_id.0)
+    }
+
+    /// Get attributes of a child under a parent directory by raw name bytes
+    pub fn getattr_child_by_id_name(
+        &self,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+    ) -> FsResult<Attributes> {
+        let parent_id = NodeId(parent_id_u64);
+        let internal_name = match std::str::from_utf8(name_bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => Self::percent_encode_name(name_bytes),
+        };
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let child_id = match &parent.kind {
+            NodeKind::Directory { children } => {
+                crate::casefold::get(children, &internal_name, self.case_sensitivity())
+                    .ok_or(FsError::NotFound)
+                    .copied()?
+            }
+            _ => return Err(FsError::NotADirectory),
+        };
+        drop(nodes);
+        self.get_node_attributes(child_id)
+    }
+
+    /// Resolve child node id by parent id and raw name bytes
+    pub fn resolve_child_id_by_id_name(
+        &self,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+    ) -> FsResult<u64> {
+        let parent_id = NodeId(parent_id_u64);
+        let internal_name = match std::str::from_utf8(name_bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => Self::percent_encode_name(name_bytes),
+        };
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let child_id = match &parent.kind {
+            NodeKind::Directory { children } => {
+                crate::casefold::get(children, &internal_name, self.case_sensitivity())
+                    .ok_or(FsError::NotFound)
+                    .copied()?
+            }
+            _ => return Err(FsError::NotADirectory),
+        };
+        Ok(child_id.0)
+    }
+
+    /// Clone a node for copy-on-write (creates a new node with the same content)
+    fn clone_node_cow(&self, node_id: NodeId) -> FsResult<NodeId> {
+        self.clone_node_cow_recursive(node_id)
+    }
+
+    /// Recursively clone a node and all its children for copy-on-write
+    fn clone_node_cow_recursive(&self, node_id: NodeId) -> FsResult<NodeId> {
+        // First, get the node data
+        let node = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&node_id).ok_or(FsError::NotFound)?.clone()
+        };
+
+        let new_node_id = self.allocate_node_id();
+        let mut new_node = node.clone();
+        // xattrs are already cloned by the derive(Clone) on Node
+
+        // For files, we need to clone all streams in storage
+        if let NodeKind::File {
+            streams: new_streams,
+        } = &mut new_node.kind
+        {
+            if let NodeKind::File {
+                streams: original_streams,
+            } = &node.kind
+            {
+                let mut rebuilt = HashMap::with_capacity(original_streams.len());
+                for (name, stream) in original_streams {
+                    rebuilt.insert(
+                        name.clone(),
+                        StreamState::shared(stream.content_id, stream.size),
+                    );
+                }
+                *new_streams = rebuilt;
+            }
+        }
+        // For directories, we recursively clone all children
+        else if let NodeKind::Directory { children } = &new_node.kind {
+            let mut new_children = HashMap::new();
+            for (name, child_id) in children {
+                let new_child_id = self.clone_node_cow_recursive(*child_id)?;
+                new_children.insert(name.clone(), new_child_id);
+            }
+            new_node.kind = NodeKind::Directory {
+                children: new_children,
+            };
+        }
+
+        // Insert the new node
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            nodes.insert(new_node_id, new_node);
+        }
+        Ok(new_node_id)
+    }
+
+    /// Clone a branch's root directory for copy-on-write
+    #[allow(dead_code)]
+    fn clone_branch_root_cow(&self, branch_id: BranchId) -> FsResult<()> {
+        let mut branches = self.branches.lock().unwrap();
+        let branch = branches.get_mut(&branch_id).ok_or(FsError::NotFound)?;
+
+        // Only clone if the branch shares its root with a snapshot
+        if let Some(snapshot_id) = branch.parent_snapshot {
+            let snapshots = self.snapshots.lock().unwrap();
+            if let Some(snapshot) = snapshots.get(&snapshot_id) {
+                if branch.root_id == snapshot.root_id {
+                    // Clone the root directory
+                    let new_root_id = self.clone_node_cow(branch.root_id)?;
+                    branch.root_id = new_root_id;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Update node timestamps
+    fn update_node_times(&self, node_id: NodeId, times: FileTimes) {
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.times = times;
+        }
+    }
+
+    fn getattr_with_node_id(
+        &self,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<(Attributes, Option<NodeId>)> {
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let attrs = self.get_node_attributes(node_id)?;
+                if let Some(kind) = &attrs.special_kind {
+                    debug!(
+                        target: "agentharborfs::core.attr",
+                        event = "getattr_path",
+                        path = %path.display(),
+                        node_id = node_id.0,
+                        special = ?kind,
+                        mode = format_args!("{:#o}", attrs.mode_bits)
+                    );
+                }
+                Ok((attrs, Some(node_id)))
+            }
+            Err(FsError::NotFound) => {
+                // Fall back to lower layer only if:
+                // 1. Overlay is enabled
+                // 2. The branch is NOT sealed (i.e., Lazy mode allows lower fallback)
+                // 3. The path is NOT whiteout (deleted from lower layer)
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if let Ok(attrs) = lower_fs.stat(path) {
+                            return Ok((attrs, None));
+                        }
+                    }
+                }
+                // Final interpose fallback, mirroring `stat`/`lstat`: an
+                // unhooked NT call may have created the file directly in the
+                // backstore. `readdir` already merges such entries
+                // (`merge_backstore_dir_entries`), so without this `getattr`
+                // reports ENOENT for a name the listing just returned — the
+                // `-????????? … FETCH_HEAD` line `ls` prints when readdir
+                // succeeds and `lstat` does not.
+                if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
+                    return Ok((attrs, None));
+                }
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Get file attributes
+    pub fn getattr(&self, pid: &PID, path: &Path) -> FsResult<Attributes> {
+        self.getattr_with_node_id(pid, path).map(|(attrs, _)| attrs)
+    }
+
+    /// Get file attributes in a specific branch
+    pub fn getattr_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<Attributes> {
+        let user_opt = self.user_for_process(pid);
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok((node_id, _)) => {
+                // For backstores that support FUSE passthrough (e.g. HostFs),
+                // writes can bypass our `WRITE` handler — the kernel writes
+                // straight to the backing fd and our in-memory `stream.size`
+                // stays at the value captured at CREATE / last refresh.  A
+                // sibling process doing `stat(2)` then reads the stale size
+                // and (with the kernel page cache short-circuit) gets a
+                // zero-length read.  Refresh from disk here so every
+                // getattr reflects the backing file's authoritative size.
+                self.refresh_node_backing_size_if_passthrough(node_id);
+                let attrs = self.get_node_attributes(node_id)?;
+                Ok(attrs)
+            }
+            Err(FsError::NotFound) => {
+                // Fall back to lower layer only if overlay is enabled, branch is not sealed,
+                // and the path is not whiteout.
+                if self.should_fallback_to_lower_for_branch(branch)
+                    && !self.is_whiteout_in_branch(branch, path)
+                {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if let Ok(attrs) = lower_fs.stat(path) {
+                            return Ok(attrs);
+                        }
+                    }
+                }
+                // Same final interpose fallback as `getattr_with_node_id`, but
+                // only when the caller is asking about the branch this pid is
+                // actually on: reconciliation registers a node in *that*
+                // branch's tree, so running it for a cross-branch query would
+                // write into the wrong branch.
+                if self.branch_for_process(pid) == branch {
+                    if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
+                        return Ok(attrs);
+                    }
+                }
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Get node attributes
+    fn get_node_attributes(&self, node_id: NodeId) -> FsResult<Attributes> {
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        let (len, is_dir, is_symlink) = match &node.kind {
+            NodeKind::File { streams } => {
+                // Size is the size of the unnamed stream (default data stream)
+                let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
+                (size, false, false)
+            }
+            NodeKind::Directory { .. } => (0, true, false),
+            NodeKind::Symlink { target } => (target.len() as u64, false, true),
+        };
+
+        // Extract permission bits from mode (ignore file type bits in high bits)
+        let perm_bits = node.mode & 0o777;
+
+        if let Some(kind) = &node.special_kind {
+            debug!(
+                target: "agentharborfs::core.attr",
+                node_id = node_id.0,
+                special = ?kind,
+                mode = format_args!("{:#o}", node.mode)
+            );
+        }
+
+        Ok(Attributes {
+            len,
+            times: node.times,
+            uid: node.uid,
+            gid: node.gid,
+            is_dir,
+            is_symlink,
+            special_kind: node.special_kind.clone(),
+            nlink: node.nlink,
+            mode_user: FileMode {
+                read: (perm_bits & 0o400) != 0,
+                write: (perm_bits & 0o200) != 0,
+                exec: (perm_bits & 0o100) != 0,
+            },
+            mode_group: FileMode {
+                read: (perm_bits & 0o040) != 0,
+                write: (perm_bits & 0o020) != 0,
+                exec: (perm_bits & 0o010) != 0,
+            },
+            mode_other: FileMode {
+                read: (perm_bits & 0o004) != 0,
+                write: (perm_bits & 0o002) != 0,
+                exec: (perm_bits & 0o001) != 0,
+            },
+            mode_bits: node.mode,
+        })
+    }
+
+    // Snapshot operations
+
+    pub fn snapshot_create(&self, name: Option<&str>) -> FsResult<SnapshotId> {
+        let current_pid = PID::new(Self::current_process_id());
+        self.snapshot_create_for_pid(&current_pid, name)
+    }
+
+    pub fn snapshot_create_for_pid(&self, pid: &PID, name: Option<&str>) -> FsResult<SnapshotId> {
+        let current_branch = self.branch_for_process(pid);
+        self.snapshot_create_for_branch(current_branch, name)
+    }
+
+    /// Create a snapshot of a specific branch's state.
+    ///
+    /// This captures the branch's current root node as a snapshot, allowing
+    /// new branches to be created from this point-in-time state. The branch
+    /// is identified directly by its `BranchId`, bypassing PID-based
+    /// resolution.
+    pub fn snapshot_create_for_branch(
+        &self,
+        branch_id: BranchId,
+        name: Option<&str>,
+    ) -> FsResult<SnapshotId> {
+        let branches = self.branches.lock().unwrap();
+        let branch = branches.get(&branch_id).ok_or_else(|| {
+            warn!(
+                %branch_id,
+                branch_count = branches.len(),
+                branch_keys = ?branches.keys().map(|k| k.to_string()).collect::<Vec<_>>(),
+                "snapshot_create_for_branch: branch NOT FOUND in branches map"
+            );
+            FsError::NotFound
+        })?;
+        let branch_root_id = branch.root_id;
+        info!(
+            %branch_id,
+            ?branch_root_id,
+            ?name,
+            "snapshot_create_for_branch"
+        );
+        // Log children count of the branch root
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(root_node) = nodes.get(&branch_root_id) {
+                if let NodeKind::Directory { children } = &root_node.kind {
+                    info!(
+                        children_count = children.len(),
+                        children_keys = ?children.keys().collect::<Vec<_>>(),
+                        "snapshot_create_for_branch: branch root children"
+                    );
+                } else {
+                    warn!(
+                        kind = ?std::mem::discriminant(&root_node.kind),
+                        "snapshot_create_for_branch: branch root is NOT a directory"
+                    );
+                }
+            } else {
+                warn!(
+                    ?branch_root_id,
+                    "snapshot_create_for_branch: branch root node NOT FOUND in nodes map"
+                );
+            }
+        }
+        drop(branches);
+
+        let snapshot_id = SnapshotId::new();
+
+        let name_owned = name.map(|s| s.to_string());
+        let snapshot_name = name_owned
+            .clone()
+            .unwrap_or_else(|| format!("snapshot_{}", hex::encode(snapshot_id.0)));
+
+        // If we have a backstore that supports native snapshots, delegate to it
+        if let Some(backstore) = &self.backstore {
+            if backstore.supports_native_snapshots() {
+                backstore.snapshot_native(&snapshot_name)?;
+            } else if backstore.supports_native_reflink() {
+                // Collect all upper layer files that need to be materialized
+                let upper_files = self.collect_upper_layer_files(branch_root_id)?;
+                debug!("Collected {} upper files for snapshot", upper_files.len());
+                for (upper_path, overlay_path) in &upper_files {
+                    debug!(
+                        "Upper file: {} -> {}",
+                        upper_path.display(),
+                        overlay_path.display()
+                    );
+                }
+                // Pass the ID, not `snapshot_name`: the backstore turns this
+                // into a directory, and caller-supplied names may carry path
+                // syntax (`:` on Windows, `..`, separators).
+                backstore.snapshot_clonefile_materialize(snapshot_id, &upper_files)?;
+            }
+        }
+
+        let snapshot = Snapshot {
+            id: snapshot_id,
+            root_id: branch_root_id,
+            name: name_owned.clone(),
+            created_at_unix_ms: Self::current_timestamp_ms(),
+        };
+
+        self.snapshots.lock().unwrap().insert(snapshot_id, snapshot);
+        self.mark_subtree_streams_clean(branch_root_id);
+
+        // Emit event
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::SnapshotCreated {
+            id: snapshot_id,
+            name: name_owned.clone(),
+        });
+
+        Ok(snapshot_id)
+    }
+
+    fn mark_subtree_streams_clean(&self, root_id: NodeId) {
+        fn dfs(nodes: &mut HashMap<NodeId, Node>, node_id: NodeId) {
+            if let Some(node) = nodes.get_mut(&node_id) {
+                match &mut node.kind {
+                    NodeKind::File { streams } => {
+                        for stream in streams.values_mut() {
+                            stream.mark_clean();
+                        }
+                    }
+                    NodeKind::Directory { children } => {
+                        let child_ids: Vec<NodeId> = children.values().copied().collect();
+                        for child_id in child_ids {
+                            dfs(nodes, child_id);
+                        }
+                    }
+                    NodeKind::Symlink { .. } => {}
+                }
+            }
+        }
+
+        let mut nodes = self.nodes.lock().unwrap();
+        dfs(&mut nodes, root_id);
+    }
+
+    pub fn snapshot_list(&self) -> Vec<(SnapshotId, Option<String>)> {
+        let snapshots = self.snapshots.lock().unwrap();
+        snapshots.values().map(|s| (s.id, s.name.clone())).collect()
+    }
+
+    /// Return verifiable metadata for a snapshot.
+    ///
+    /// The content identifier is derived from the immutable AgentHarborFS node tree
+    /// rooted at the snapshot and follows the `ah1s:` format defined in
+    /// specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md.
+    pub fn snapshot_metadata(
+        &self,
+        snapshot_id: SnapshotId,
+    ) -> FsResult<AgentHarborFsSnapshotMetadata> {
+        let snapshot = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.get(&snapshot_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        let (root_digest, size_bytes) = {
+            let nodes = self.nodes.lock().unwrap();
+            self.hash_snapshot_node(&nodes, snapshot.root_id)?
+        };
+        let root_hash = Self::encode_snapshot_digest(root_digest);
+        let content_identifier =
+            AgentHarborFsSnapshotIdentifier::blake3(root_hash.clone(), size_bytes)
+                .map_err(|_| FsError::InvalidArgument)?;
+
+        Ok(AgentHarborFsSnapshotMetadata {
+            id: snapshot.id,
+            name: snapshot.name,
+            created_at_unix_ms: snapshot.created_at_unix_ms,
+            root_hash,
+            content_identifier,
+            size_bytes,
+        })
+    }
+
+    /// Return verifiable metadata for every local snapshot.
+    pub fn snapshot_metadata_list(&self) -> FsResult<Vec<AgentHarborFsSnapshotMetadata>> {
+        let snapshot_ids = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.keys().copied().collect::<Vec<_>>()
+        };
+
+        let mut metadata = snapshot_ids
+            .into_iter()
+            .map(|id| self.snapshot_metadata(id))
+            .collect::<FsResult<Vec<_>>>()?;
+        metadata.sort_by_key(|snapshot| snapshot.created_at_unix_ms);
+        Ok(metadata)
+    }
+
+    /// Per-snapshot disk-cost figures (Milestone 3 —
+    /// AgentHarborFS-FUSE per-snapshot byte counter, 2026-06-01).
+    ///
+    /// Walks the snapshot's node tree post-order (reusing
+    /// `collect_subtree_post_order`) and sums two counters:
+    ///
+    /// * `referenced_bytes` — `StreamState::size` for every File
+    ///   node reachable from `Snapshot::root_id` (with NO refcount
+    ///   filtering).  This is the total content visible through
+    ///   the snapshot.
+    /// * `used_bytes` — the SAME `StreamState::size` ONLY when the
+    ///   underlying `ContentId` appears EXACTLY ONCE across the
+    ///   union of all branch roots' subtrees and all snapshot
+    ///   roots' subtrees.  That's "this snapshot is the sole
+    ///   referrer", which is exactly what `btrfs qgroup show -e`'s
+    ///   `excl` column means and what would actually be reclaimed
+    ///   if this snapshot were destroyed.
+    ///
+    /// Backs the daemon's `Request::SnapshotInfo` RPC, which
+    /// `ah-fs-snapshots::AgentHarborFsProvider::snapshot_usage` calls
+    /// for FUSE-mode sessions.  Interpose-mode sessions never
+    /// invoke this — their snapshots are metadata-only.
+    ///
+    /// Returns `Err(FsError::NotFound)` if the snapshot id is
+    /// unknown.  An empty snapshot reports `0/0`.
+    pub fn snapshot_info(&self, snapshot_id: SnapshotId) -> FsResult<SnapshotInfoData> {
+        // Step 1: get the snapshot's root id.
+        let root_id = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.get(&snapshot_id).ok_or(FsError::NotFound)?.root_id
+        };
+
+        // Step 2: collect every other-snapshot and every branch root,
+        // so we can compute a store-wide ContentId refcount.  This
+        // mirrors the share-set computation in
+        // `drop_branch_with_hook`.
+        let other_snapshot_roots: Vec<NodeId> = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots
+                .iter()
+                .filter_map(|(id, s)| {
+                    if *id == snapshot_id {
+                        None
+                    } else {
+                        Some(s.root_id)
+                    }
+                })
+                .collect()
+        };
+        let branch_roots: Vec<NodeId> = {
+            let branches = self.branches.lock().unwrap();
+            branches.values().map(|b| b.root_id).collect()
+        };
+
+        // Step 3: a single `nodes` lock for the whole walk.  We
+        // build:
+        //   * `store_refcounts`: ContentId -> total references
+        //     across the union of all branch and snapshot subtrees
+        //     (including this snapshot).
+        //   * `(used_bytes, referenced_bytes)` for the target
+        //     snapshot, by walking its subtree once and consulting
+        //     `store_refcounts` for the "exactly one reference"
+        //     check.
+        //
+        // We deliberately count references through the snapshot
+        // tree alongside every other reachability root: snapshots
+        // and branches share node ids until a CoW write, so the
+        // ContentId at a given node is the same regardless of
+        // which root reaches it.
+        let nodes = self.nodes.lock().unwrap();
+
+        // Build store-wide refcount table by walking every root
+        // (this snapshot + every other snapshot + every branch).
+        // A ContentId reachable from two distinct subtrees is
+        // counted twice; a ContentId reachable from a single
+        // subtree (== this snapshot only) is counted once.
+        let mut store_refcounts: HashMap<ContentId, u32> = HashMap::new();
+        let mut all_roots = vec![root_id];
+        all_roots.extend(other_snapshot_roots);
+        all_roots.extend(branch_roots);
+        for root in all_roots {
+            let mut collected: Vec<NodeId> = Vec::new();
+            Self::collect_subtree_post_order(&nodes, root, &mut collected);
+            for nid in collected {
+                if let Some(node) = nodes.get(&nid) {
+                    if let NodeKind::File { streams } = &node.kind {
+                        for stream in streams.values() {
+                            *store_refcounts.entry(stream.content_id).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Walk the target snapshot's subtree, summing
+        // referenced_bytes always and used_bytes only when the
+        // backing ContentId has refcount == 1.
+        let mut snapshot_nodes: Vec<NodeId> = Vec::new();
+        Self::collect_subtree_post_order(&nodes, root_id, &mut snapshot_nodes);
+
+        let mut used_bytes: u64 = 0;
+        let mut referenced_bytes: u64 = 0;
+        for nid in snapshot_nodes {
+            if let Some(node) = nodes.get(&nid) {
+                if let NodeKind::File { streams } = &node.kind {
+                    for stream in streams.values() {
+                        referenced_bytes = referenced_bytes.saturating_add(stream.size);
+                        let count = store_refcounts.get(&stream.content_id).copied().unwrap_or(0);
+                        if count == 1 {
+                            used_bytes = used_bytes.saturating_add(stream.size);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(SnapshotInfoData {
+            used_bytes,
+            referenced_bytes,
+        })
+    }
+
+    fn encode_snapshot_digest(digest: blake3::Hash) -> String {
+        data_encoding::BASE32_NOPAD.encode(digest.as_bytes()).to_ascii_lowercase()
+    }
+
+    fn hash_snapshot_node(
+        &self,
+        nodes: &HashMap<NodeId, Node>,
+        node_id: NodeId,
+    ) -> FsResult<(blake3::Hash, u64)> {
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"agentharborfs-snapshot-node-v2");
+
+        match &node.kind {
+            NodeKind::File { streams } => {
+                Self::hash_node_metadata(&mut hasher, node, b"file");
+                let mut size_bytes = 0u64;
+                let mut ordered_streams = streams.iter().collect::<Vec<_>>();
+                ordered_streams.sort_by(|(left, _), (right, _)| left.cmp(right));
+                Self::hash_len(&mut hasher, ordered_streams.len() as u64);
+
+                for (name, stream) in ordered_streams {
+                    Self::hash_string(&mut hasher, name);
+                    Self::hash_len(&mut hasher, stream.size);
+                    let content_digest = self.hash_stream_content(stream)?;
+                    hasher.update(content_digest.as_bytes());
+                    size_bytes = size_bytes.saturating_add(stream.size);
+                }
+
+                Ok((hasher.finalize(), size_bytes))
+            }
+            NodeKind::Directory { children } => {
+                Self::hash_node_metadata(&mut hasher, node, b"dir");
+                let mut ordered_children = children.iter().collect::<Vec<_>>();
+                ordered_children.sort_by(|(left, _), (right, _)| left.cmp(right));
+                Self::hash_len(&mut hasher, ordered_children.len() as u64);
+
+                let mut size_bytes = 0u64;
+                for (name, child_id) in ordered_children {
+                    Self::hash_string(&mut hasher, name);
+                    let (child_digest, child_size) = self.hash_snapshot_node(nodes, *child_id)?;
+                    hasher.update(child_digest.as_bytes());
+                    size_bytes = size_bytes.saturating_add(child_size);
+                }
+
+                Ok((hasher.finalize(), size_bytes))
+            }
+            NodeKind::Symlink { target } => {
+                Self::hash_node_metadata(&mut hasher, node, b"symlink");
+                Self::hash_string(&mut hasher, target);
+                Ok((hasher.finalize(), target.len() as u64))
+            }
+        }
+    }
+
+    fn hash_stream_content(&self, stream: &StreamState) -> FsResult<blake3::Hash> {
+        let mut hasher = blake3::Hasher::new();
+        let mut offset = 0u64;
+        let mut buffer = [0u8; 8192];
+
+        while offset < stream.size {
+            let remaining = (stream.size - offset) as usize;
+            let read_len = remaining.min(buffer.len());
+            let bytes_read =
+                self.storage.read(stream.content_id, offset, &mut buffer[..read_len])?;
+            if bytes_read == 0 {
+                return Err(FsError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snapshot stream ended before recorded size",
+                )));
+            }
+            hasher.update(&buffer[..bytes_read]);
+            offset += bytes_read as u64;
+        }
+
+        Ok(hasher.finalize())
+    }
+
+    fn hash_node_metadata(hasher: &mut blake3::Hasher, node: &Node, kind: &[u8]) {
+        hasher.update(kind);
+        Self::hash_special_kind(hasher, &node.special_kind);
+        hasher.update(&node.mode.to_le_bytes());
+        hasher.update(&node.uid.to_le_bytes());
+        hasher.update(&node.gid.to_le_bytes());
+        hasher.update(&node.times.mtime.to_le_bytes());
+        hasher.update(&node.times.mtime_nsec.to_le_bytes());
+        hasher.update(Self::hash_xattr_root(node).as_bytes());
+    }
+
+    fn hash_special_kind(hasher: &mut blake3::Hasher, special_kind: &Option<SpecialNodeKind>) {
+        match special_kind {
+            Some(SpecialNodeKind::Fifo) => {
+                hasher.update(b"special:fifo");
+            }
+            Some(SpecialNodeKind::Socket) => {
+                hasher.update(b"special:socket");
+            }
+            Some(SpecialNodeKind::CharDevice { dev }) => {
+                hasher.update(b"special:char");
+                hasher.update(&dev.to_le_bytes());
+            }
+            Some(SpecialNodeKind::BlockDevice { dev }) => {
+                hasher.update(b"special:block");
+                hasher.update(&dev.to_le_bytes());
+            }
+            None => {
+                hasher.update(b"special:none");
+            }
+        };
+    }
+
+    fn hash_xattr_root(node: &Node) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"agentharborfs-snapshot-xattr-root-v1");
+        let mut xattrs = node.xattrs.iter().collect::<Vec<_>>();
+        xattrs.sort_by(|(left, _), (right, _)| left.cmp(right));
+        Self::hash_len(&mut hasher, xattrs.len() as u64);
+        for (name, value) in xattrs {
+            Self::hash_string(&mut hasher, name);
+            Self::hash_bytes(&mut hasher, value);
+        }
+        hasher.finalize()
+    }
+
+    fn hash_string(hasher: &mut blake3::Hasher, value: &str) {
+        Self::hash_bytes(hasher, value.as_bytes());
+    }
+
+    fn hash_bytes(hasher: &mut blake3::Hasher, value: &[u8]) {
+        Self::hash_len(hasher, value.len() as u64);
+        hasher.update(value);
+    }
+
+    fn hash_len(hasher: &mut blake3::Hasher, value: u64) {
+        hasher.update(&value.to_le_bytes());
+    }
+
+    /// Export a snapshot (or a subtree of it) to a target directory.
+    ///
+    /// # Arguments
+    /// * `snapshot_id` - The snapshot to export
+    /// * `target` - The target directory to export to
+    /// * `export_path` - Optional subtree path to export. If Some, only exports the
+    ///   contents under that path. The export root will be the specified path itself.
+    ///   If None, exports the entire snapshot.
+    pub fn export_snapshot(
+        &self,
+        snapshot_id: SnapshotId,
+        target: &Path,
+        export_path: Option<&Path>,
+    ) -> FsResult<()> {
+        fs::create_dir_all(target)?;
+        let snapshot = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.get(&snapshot_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        // Determine the starting node and absolute path for export
+        let (start_node_id, start_absolute_path) = if let Some(scoped_path) = export_path {
+            // Resolve the scoped path within the snapshot to find the starting node
+            let node_id = self.resolve_path_in_snapshot(snapshot.root_id, scoped_path)?;
+            (node_id, scoped_path.to_path_buf())
+        } else {
+            (snapshot.root_id, PathBuf::from("/"))
+        };
+
+        self.export_node_overlay(start_node_id, &start_absolute_path, target)
+    }
+
+    /// Export only the materialized snapshot node tree to a target directory.
+    ///
+    /// Unlike [`Self::export_snapshot`], this does not fall back to the live
+    /// lower filesystem for paths absent from the snapshot tree. Task-management
+    /// snapshot diffs use this point-in-time export to avoid showing files that
+    /// were created after the earlier snapshot.
+    pub fn export_snapshot_materialized(
+        &self,
+        snapshot_id: SnapshotId,
+        target: &Path,
+        export_path: Option<&Path>,
+    ) -> FsResult<()> {
+        fs::create_dir_all(target)?;
+        let snapshot = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.get(&snapshot_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        let start_node_id = if let Some(scoped_path) = export_path {
+            self.resolve_path_in_snapshot(snapshot.root_id, scoped_path)?
+        } else {
+            snapshot.root_id
+        };
+
+        self.export_node_materialized(start_node_id, target)
+    }
+
+    /// Resolve a path within a snapshot's node tree.
+    ///
+    /// This is a simplified path resolution that walks from a root node through
+    /// the VFS node tree without branch/PID handling (since snapshots are frozen).
+    fn resolve_path_in_snapshot(&self, root_id: NodeId, path: &Path) -> FsResult<NodeId> {
+        let components: Vec<&str> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect();
+
+        if components.is_empty() {
+            return Ok(root_id);
+        }
+
+        let nodes = self.nodes.lock().unwrap();
+        let mut current_node_id = root_id;
+
+        for component in components {
+            let node = nodes.get(&current_node_id).ok_or(FsError::NotFound)?;
+
+            match &node.kind {
+                NodeKind::Directory { children } => {
+                    if let Some(child_id) =
+                        crate::casefold::get(children, component, self.case_sensitivity())
+                    {
+                        current_node_id = *child_id;
+                    } else {
+                        // Component not found in overlay - check lower_fs
+                        // For now, return NotFound; scoped export expects the path to exist
+                        // in the snapshot's overlay (modifications)
+                        return Err(FsError::NotFound);
+                    }
+                }
+                NodeKind::Symlink { target } => {
+                    // Follow symlinks during resolution (simplified - assumes absolute target)
+                    // For complex symlink resolution, we'd need recursive handling
+                    tracing::debug!(
+                        "resolve_path_in_snapshot: encountered symlink to {} at component {}",
+                        target,
+                        component
+                    );
+                    return Err(FsError::NotFound);
+                }
+                NodeKind::File { .. } => {
+                    // Can't traverse into a file
+                    return Err(FsError::NotADirectory);
+                }
+            }
+        }
+
+        Ok(current_node_id)
+    }
+
+    fn export_node_overlay(
+        &self,
+        node_id: NodeId,
+        absolute_path: &Path,
+        destination: &Path,
+    ) -> FsResult<()> {
+        let node = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        match node.kind {
+            NodeKind::Directory { children } => {
+                fs::create_dir_all(destination)?;
+
+                let lower_base_path = self.overlay_visible_subdir.as_ref().map(|subdir| {
+                    if absolute_path == Path::new("/") {
+                        PathBuf::from("/").join(subdir)
+                    } else {
+                        Path::new("/")
+                            .join(subdir)
+                            .join(absolute_path.strip_prefix("/").unwrap_or(absolute_path))
+                    }
+                });
+
+                let mut entry_map: HashMap<String, Option<NodeId>> =
+                    HashMap::with_capacity(children.len());
+                for (name, child_id) in children.iter() {
+                    entry_map.insert(name.clone(), Some(*child_id));
+                }
+
+                if let Some(lower_fs) = self.lower_fs.as_ref() {
+                    let lower_view_path = lower_base_path.as_deref().unwrap_or(absolute_path);
+                    match lower_fs.readdir(lower_view_path) {
+                        Ok(lower_entries) => {
+                            for entry in lower_entries {
+                                entry_map.entry(entry.name.clone()).or_insert(None);
+                            }
+                        }
+                        Err(FsError::NotFound) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+
+                let mut entries: Vec<(String, Option<NodeId>)> = entry_map.into_iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+                for (name, maybe_child_id) in entries {
+                    let child_destination = destination.join(&name);
+                    let child_absolute_path = if absolute_path == Path::new("/") {
+                        PathBuf::from("/").join(&name)
+                    } else {
+                        absolute_path.join(&name)
+                    };
+
+                    if let Some(child_id) = maybe_child_id {
+                        self.export_node_overlay(
+                            child_id,
+                            &child_absolute_path,
+                            &child_destination,
+                        )?;
+                    } else if let Some(lower_fs) = self.lower_fs.as_ref() {
+                        self.export_lower_entry(
+                            lower_fs.as_ref(),
+                            &child_absolute_path,
+                            &child_destination,
+                        )?;
+                    }
+                }
+
+                Ok(())
+            }
+            NodeKind::File { streams } => {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut file = File::create(destination)?;
+                if let Some(stream) = streams.get("") {
+                    let mut offset = 0u64;
+                    let mut buffer = vec![0u8; 8192];
+                    while offset < stream.size {
+                        let remaining = (stream.size - offset) as usize;
+                        let read_len = remaining.min(buffer.len());
+                        let bytes_read = self.storage.read(
+                            stream.content_id,
+                            offset,
+                            &mut buffer[..read_len],
+                        )?;
+                        if bytes_read == 0 {
+                            break;
+                        }
+                        file.write_all(&buffer[..bytes_read])?;
+                        offset += bytes_read as u64;
+                    }
+                }
+                Ok(())
+            }
+            NodeKind::Symlink { target } => {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&target, destination)?;
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = target;
+                    Err(FsError::Unsupported)
+                }
+            }
+        }
+    }
+
+    fn export_node_materialized(&self, node_id: NodeId, destination: &Path) -> FsResult<()> {
+        let node = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        match node.kind {
+            NodeKind::Directory { children } => {
+                fs::create_dir_all(destination)?;
+                let mut entries = children.into_iter().collect::<Vec<_>>();
+                entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+                for (name, child_id) in entries {
+                    self.export_node_materialized(child_id, &destination.join(name))?;
+                }
+
+                Ok(())
+            }
+            NodeKind::File { streams } => {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut file = File::create(destination)?;
+                if let Some(stream) = streams.get("") {
+                    let mut offset = 0u64;
+                    let mut buffer = vec![0u8; 8192];
+                    while offset < stream.size {
+                        let remaining = (stream.size - offset) as usize;
+                        let read_len = remaining.min(buffer.len());
+                        let bytes_read = self.storage.read(
+                            stream.content_id,
+                            offset,
+                            &mut buffer[..read_len],
+                        )?;
+                        if bytes_read == 0 {
+                            return Err(FsError::Io(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "snapshot stream ended before recorded size",
+                            )));
+                        }
+                        file.write_all(&buffer[..bytes_read])?;
+                        offset += bytes_read as u64;
+                    }
+                }
+                Ok(())
+            }
+            NodeKind::Symlink { target } => {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&target, destination)?;
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = target;
+                    Err(FsError::Unsupported)
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::only_used_in_recursion)]
+    fn export_lower_entry(
+        &self,
+        lower_fs: &dyn LowerFs,
+        absolute_path: &Path,
+        destination: &Path,
+    ) -> FsResult<()> {
+        let view_path = self.overlay_visible_subdir.as_ref().map(|base| {
+            if absolute_path == Path::new("/") {
+                PathBuf::from("/").join(base)
+            } else {
+                Path::new("/")
+                    .join(base)
+                    .join(absolute_path.strip_prefix("/").unwrap_or(absolute_path))
+            }
+        });
+
+        let attrs = match lower_fs.stat(view_path.as_deref().unwrap_or(absolute_path)) {
+            Ok(attrs) => attrs,
+            Err(FsError::NotFound) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+
+        if attrs.is_dir {
+            fs::create_dir_all(destination)?;
+            match lower_fs.readdir(view_path.as_deref().unwrap_or(absolute_path)) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let child_path =
+                            view_path.as_deref().unwrap_or(absolute_path).join(&entry.name);
+                        let child_destination = destination.join(&entry.name);
+                        self.export_lower_entry(lower_fs, &child_path, &child_destination)?;
+                    }
+                }
+                Err(FsError::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+            return Ok(());
+        }
+
+        if attrs.is_symlink {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            #[cfg(unix)]
+            {
+                let target = lower_fs.readlink(view_path.as_deref().unwrap_or(absolute_path))?;
+                std::os::unix::fs::symlink(target, destination)?;
+                return Ok(());
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(FsError::Unsupported);
+            }
+        }
+
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut reader = lower_fs.open_ro(view_path.as_deref().unwrap_or(absolute_path))?;
+        let mut writer = File::create(destination)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        Ok(())
+    }
+
+    pub fn snapshot_delete(&self, snapshot_id: SnapshotId) -> FsResult<()> {
+        let mut snapshots = self.snapshots.lock().unwrap();
+        let branches = self.branches.lock().unwrap();
+
+        // Check if any branches depend on this snapshot
+        let has_dependents = branches.values().any(|b| b.parent_snapshot == Some(snapshot_id));
+
+        if has_dependents {
+            return Err(FsError::Busy); // Cannot delete snapshot with dependent branches
+        }
+
+        snapshots.remove(&snapshot_id);
+        Ok(())
+    }
+
+    // Branch operations
+    pub fn branch_create_from_snapshot(
+        &self,
+        snapshot_id: SnapshotId,
+        name: Option<&str>,
+    ) -> FsResult<BranchId> {
+        self.branch_create_from_snapshot_with_prefix(snapshot_id, name, None)
+    }
+
+    /// Like [`branch_create_from_snapshot`] but additionally records the
+    /// branch's workspace-prefix.  See [`Branch::workspace_prefix`] for
+    /// the semantics; in short: when the WinFsp host serves a path under
+    /// `branches/<id>/`, it consults this prefix to position the
+    /// workspace files at their drive-shaped path so the sandboxed
+    /// child's per-process device map can redirect the workspace's
+    /// drive letter to the branch root.
+    pub fn branch_create_from_snapshot_with_prefix(
+        &self,
+        snapshot_id: SnapshotId,
+        name: Option<&str>,
+        workspace_prefix: Option<String>,
+    ) -> FsResult<BranchId> {
+        self.branch_create_from_snapshot_with_policy(snapshot_id, name, workspace_prefix, None)
+    }
+
+    /// Like [`branch_create_from_snapshot_with_prefix`] but also records
+    /// the branch's per-branch [`crate::config::PathPolicyConfig`].
+    /// When the policy is `Some`, every VFS access in this branch
+    /// consults the per-branch policy first (falling back to the host's
+    /// policy when the branch doesn't override).
+    pub fn branch_create_from_snapshot_with_policy(
+        &self,
+        snapshot_id: SnapshotId,
+        name: Option<&str>,
+        workspace_prefix: Option<String>,
+        path_policy: Option<crate::config::PathPolicyConfig>,
+    ) -> FsResult<BranchId> {
+        let snapshots = self.snapshots.lock().unwrap();
+        let snapshot = snapshots.get(&snapshot_id).ok_or_else(|| {
+            warn!(
+                %snapshot_id,
+                "branch_create_from_snapshot: snapshot NOT FOUND"
+            );
+            FsError::NotFound
+        })?;
+        let snapshot_root_id = snapshot.root_id;
+        info!(
+            %snapshot_id,
+            ?snapshot_root_id,
+            ?name,
+            "branch_create_from_snapshot"
+        );
+        // Log snapshot root children before cloning
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(root_node) = nodes.get(&snapshot_root_id) {
+                if let NodeKind::Directory { children } = &root_node.kind {
+                    info!(
+                        children_count = children.len(),
+                        children_keys = ?children.keys().collect::<Vec<_>>(),
+                        "branch_create_from_snapshot: snapshot root children"
+                    );
+                } else {
+                    warn!(
+                        kind = ?std::mem::discriminant(&root_node.kind),
+                        "branch_create_from_snapshot: snapshot root is NOT a directory"
+                    );
+                }
+            } else {
+                warn!(
+                    ?snapshot_root_id,
+                    "branch_create_from_snapshot: snapshot root node NOT FOUND"
+                );
+            }
+        }
+
+        // Clone the snapshot's root directory for the branch (immediate CoW for directory structure)
+        let branch_root_id = self.clone_node_cow(snapshot.root_id)?;
+        drop(snapshots);
+        info!(?branch_root_id, "branch_create_from_snapshot: cloned root");
+        // Log new branch root children after cloning
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(root_node) = nodes.get(&branch_root_id) {
+                if let NodeKind::Directory { children } = &root_node.kind {
+                    info!(
+                        children_count = children.len(),
+                        children_keys = ?children.keys().collect::<Vec<_>>(),
+                        "branch_create_from_snapshot: new branch root children"
+                    );
+                }
+            }
+        }
+
+        let configured_mode = self.config.overlay.materialization;
+
+        // The Eager-self-nesting case (covered in `apply_materialization`'s
+        // long comment): when the backstore lives INSIDE lower_root — the
+        // default `FsConfig::for_workspace` configuration — naive Eager
+        // materialization would copy `.ah/backstore` into itself, infinitely
+        // nesting on every subsequent branch creation.  The guard there
+        // skips materialization but the SEALING flag was still set based on
+        // the configured mode, leaving the branch with: (empty upper layer)
+        // + (sealed-from-lower = true) = a completely invisible workspace
+        // tree.  That's the regression that surfaced as "WinFSP sandbox cwd
+        // looks empty; bench-nim bails with `koch.nim missing`".  Degrade
+        // the EFFECTIVE mode to Lazy when self-nesting is detected so the
+        // sealing decision below honours the degradation.  On-write copy-up
+        // via the lazy path still gives correct CoW isolation.
+        let backstore_inside_lower = if let (Some(backstore), Some(lower_root)) =
+            (&self.backstore, self.config.overlay.lower_root.as_ref())
+        {
+            backstore.root_path().starts_with(lower_root)
+        } else {
+            false
+        };
+        let effective_mode = if matches!(configured_mode, crate::config::MaterializationMode::Eager)
+            && backstore_inside_lower
+        {
+            tracing::debug!(
+                "branch_create_from_snapshot: backstore inside lower_root, \
+                 degrading Eager → Lazy effective mode for sealing decision"
+            );
+            crate::config::MaterializationMode::Lazy
+        } else {
+            configured_mode
+        };
+
+        // Apply materialization using the configured mode — the function's
+        // own self-nesting guard still applies and is the source of truth
+        // for what actually got copied.  We pass the configured mode (not
+        // the effective one) so that, if the guard ever changes, this call
+        // site doesn't silently mask the new semantics.
+        let start_time = std::time::Instant::now();
+        let (materialized_count, used_reflink) =
+            self.apply_materialization(branch_root_id, configured_mode)?;
+        let elapsed = start_time.elapsed();
+
+        if materialized_count > 0 {
+            debug!(
+                "Branch materialization complete: mode={:?}, files={}, reflink={}, elapsed={:?}",
+                configured_mode, materialized_count, used_reflink, elapsed
+            );
+        }
+
+        let branch_id = BranchId::new();
+        // Eager mode seals the branch from lower-layer visibility,
+        // providing ZFS-like point-in-time isolation semantics — but only
+        // when Eager actually materialized the lower into the upper.  When
+        // the self-nesting guard degraded us to Lazy semantics, sealing
+        // would strand the lower layer behind an empty upper and the
+        // branch would appear empty (the `opendir_in_branch` overlay
+        // union depends on `should_fallback_to_lower_for_branch` returning
+        // true, which it does iff sealed_from_lower=false).
+        let sealed_from_lower = matches!(effective_mode, crate::config::MaterializationMode::Eager);
+        let branch = Branch {
+            id: branch_id,
+            root_id: branch_root_id, // Branch gets its own copy of the directory structure
+            parent_snapshot: Some(snapshot_id),
+            name: name.map(|s| s.to_string()),
+            // Record the EFFECTIVE mode (after self-nesting degradation), not
+            // the configured one — the rest of the branch's lifecycle should
+            // see the mode that actually applies to its layer semantics.
+            materialization_mode: effective_mode,
+            sealed_from_lower,
+            whiteouts: HashSet::new(),
+            workspace_prefix,
+            path_policy,
+        };
+
+        self.branches.lock().unwrap().insert(branch_id, branch);
+
+        // Emit event
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::BranchCreated {
+            id: branch_id,
+            name: name.map(|s| s.to_string()),
+        });
+
+        Ok(branch_id)
+    }
+
+    /// Return the workspace prefix recorded for the given branch, if any.
+    /// See [`Branch::workspace_prefix`].
+    pub fn branch_workspace_prefix(&self, branch_id: BranchId) -> Option<String> {
+        self.branches.lock().ok()?.get(&branch_id)?.workspace_prefix.clone()
+    }
+
+    /// Return the per-branch `PathPolicyConfig` recorded for `branch_id`,
+    /// if any.  See [`Branch::path_policy`].
+    pub fn branch_path_policy(
+        &self,
+        branch_id: BranchId,
+    ) -> Option<crate::config::PathPolicyConfig> {
+        self.branches.lock().ok()?.get(&branch_id)?.path_policy.clone()
+    }
+
+    /// Public accessor for the immutable host-level [`FsConfig`] used at
+    /// construction time. Adapters (WinFsp host, FUSE host) need this to
+    /// short-circuit the path-class enforcement helpers when no sandbox
+    /// policy is configured — a zero-config mount that a bench harness or
+    /// shared test suite drives directly must fall through to the default
+    /// pass-through behavior rather than gate every write on the
+    /// classifier's `ReadOnlyPassthrough` default-outside category.
+    pub fn config(&self) -> &crate::config::FsConfig {
+        &self.config
+    }
+
+    /// Returns `true` when any branch registered on this `FsCore` has a
+    /// per-branch `PathPolicyConfig` installed. Used by adapters to
+    /// decide whether path-class enforcement is meaningful — a mount
+    /// serving branches that all inherit the host's (empty) default
+    /// policy is a zero-config mount and enforcement must no-op.
+    pub fn any_branch_has_policy(&self) -> bool {
+        let Ok(branches) = self.branches.lock() else {
+            return false;
+        };
+        branches.values().any(|b| b.path_policy.is_some())
+    }
+
+    /// Public wrapper around [`FsCore::classify_path`] for downstream
+    /// adapters (WinFsp host, FUSE host).  Consults the per-branch
+    /// `PathPolicyConfig` and returns the spec §5.2 category of `path`
+    /// so callers can gate read/write access at every entry point.
+    ///
+    /// This is the sole authoritative classifier — callers MUST NOT
+    /// reinvent the priority order (see `classify_path` for the ordered
+    /// list).  Blacklisted read-time enforcement (M3) and outside-workspace
+    /// write-time enforcement (M4) both flow through this method.
+    pub fn classify_path_for_branch(&self, branch_id: BranchId, path: &Path) -> PathCategory {
+        self.classify_path(branch_id, path)
+    }
+
+    /// Public wrapper for callers that operate on a `PID` rather than a
+    /// resolved `BranchId` — resolves the branch via
+    /// [`FsCore::branch_for_process`] first, then delegates to
+    /// [`FsCore::classify_path_for_branch`].
+    pub fn classify_path_for_pid(&self, pid: &PID, path: &Path) -> PathCategory {
+        let branch_id = self.branch_for_process(pid);
+        self.classify_path(branch_id, path)
+    }
+
+    /// Create a branch with a fresh empty upper-VFS root.
+    ///
+    /// Unlike `branch_create_from_snapshot` (which clones the snapshot's
+    /// directory tree, including any ghost entries that prior sessions
+    /// wrote into the source branch), this creates a branch whose upper
+    /// has no children at all. In overlay mode every read falls through
+    /// to `lower_root`; writes accumulate in this branch's own upper.
+    ///
+    /// This is the right primitive for "give me a fresh session view of
+    /// the workspace" — interpose-mode sandboxes use it so they don't
+    /// inherit accumulated upper-VFS state from prior sessions that
+    /// wrote to the default branch (e.g., when their processes weren't
+    /// branch-bound and writes leaked to BranchId::DEFAULT).
+    pub fn branch_create_blank(&self, name: Option<&str>) -> FsResult<BranchId> {
+        self.branch_create_blank_with_policy(name, None)
+    }
+
+    pub fn branch_create_blank_with_policy(
+        &self,
+        name: Option<&str>,
+        path_policy: Option<crate::config::PathPolicyConfig>,
+    ) -> FsResult<BranchId> {
+        let root_node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+        let root_node = Node {
+            id: root_node_id,
+            kind: NodeKind::Directory {
+                children: HashMap::new(),
+            },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o755,
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 2,
+            stable_ino: None,
+            #[cfg(unix)]
+            passthrough_fd: None,
+        };
+        self.nodes.lock().unwrap().insert(root_node_id, root_node);
+
+        let branch_id = BranchId::new();
+        let branch = Branch {
+            id: branch_id,
+            root_id: root_node_id,
+            parent_snapshot: None,
+            name: name.map(|s| s.to_string()),
+            materialization_mode: self.config.overlay.materialization,
+            sealed_from_lower: false,
+            whiteouts: HashSet::new(),
+            workspace_prefix: None,
+            path_policy,
+        };
+        self.branches.lock().unwrap().insert(branch_id, branch);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::BranchCreated {
+            id: branch_id,
+            name: name.map(|s| s.to_string()),
+        });
+
+        Ok(branch_id)
+    }
+
+    pub fn branch_create_from_current(&self, name: Option<&str>) -> FsResult<BranchId> {
+        let current_branch = self.branch_for_process(&PID::new(Self::current_process_id()));
+        let branches = self.branches.lock().unwrap();
+        let branch = branches.get(&current_branch).ok_or(FsError::NotFound)?;
+
+        // Clone the current branch's root directory for the new branch
+        let new_branch_root_id = self.clone_node_cow(branch.root_id)?;
+        drop(branches);
+
+        let materialization_mode = self.config.overlay.materialization;
+
+        // Apply materialization based on configuration
+        let start_time = std::time::Instant::now();
+        let (materialized_count, used_reflink) =
+            self.apply_materialization(new_branch_root_id, materialization_mode)?;
+        let elapsed = start_time.elapsed();
+
+        if materialized_count > 0 {
+            debug!(
+                "Branch materialization complete: mode={:?}, files={}, reflink={}, elapsed={:?}",
+                materialization_mode, materialized_count, used_reflink, elapsed
+            );
+        }
+
+        let branch_id = BranchId::new();
+        // Eager mode seals the branch from lower-layer visibility,
+        // providing ZFS-like point-in-time isolation semantics.
+        let sealed_from_lower = matches!(
+            materialization_mode,
+            crate::config::MaterializationMode::Eager
+        );
+        let new_branch = Branch {
+            id: branch_id,
+            root_id: new_branch_root_id, // New branch gets its own copy of the directory structure
+            parent_snapshot: None,       // Not based on a snapshot
+            name: name.map(|s| s.to_string()),
+            materialization_mode,
+            sealed_from_lower,
+            whiteouts: HashSet::new(),
+            workspace_prefix: None,
+            path_policy: None,
+        };
+
+        self.branches.lock().unwrap().insert(branch_id, new_branch);
+        Ok(branch_id)
+    }
+
+    /// Return the root node ID of the given branch.
+    pub fn branch_root_node_id(&self, branch_id: BranchId) -> FsResult<u64> {
+        let branches = self.branches.lock().unwrap();
+        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
+        Ok(branch.root_id.0)
+    }
+
+    pub fn branch_list(&self) -> Vec<BranchInfo> {
+        let branches = self.branches.lock().unwrap();
+        branches
+            .values()
+            .map(|b| BranchInfo {
+                id: b.id,
+                parent: b.parent_snapshot,
+                name: b.name.clone(),
+                materialization_mode: b.materialization_mode,
+                sealed_from_lower: b.sealed_from_lower,
+            })
+            .collect()
+    }
+
+    /// Delete a branch and reclaim its storage.
+    ///
+    /// # Arguments
+    /// * `branch_id` - The branch to delete
+    /// * `force` - If true, delete even if processes are bound to this branch
+    ///
+    /// # Returns
+    /// * `Ok(bytes_reclaimed)` - Number of bytes of storage reclaimed (placeholder for now)
+    /// * `Err(FsError::Busy)` - Processes are still bound to this branch (and force=false)
+    /// * `Err(FsError::NotFound)` - Branch does not exist
+    ///
+    /// # Note
+    /// Deleting a branch that processes are bound to (with force=true) will leave those
+    /// processes in an undefined state. They should be unbound first or will be
+    /// automatically unbound.
+    pub fn branch_delete(&self, branch_id: BranchId, force: bool) -> FsResult<u64> {
+        // Check if the branch exists
+        {
+            let branches = self.branches.lock().unwrap();
+            if !branches.contains_key(&branch_id) {
+                return Err(FsError::NotFound);
+            }
+        }
+
+        // Check if any processes are bound to this branch
+        let bound_pids: Vec<u32> = {
+            let process_branches = self.process_branches.lock().unwrap();
+            process_branches
+                .iter()
+                .filter(|&(_, &bid)| bid == branch_id)
+                .map(|(&pid, _)| pid)
+                .collect()
+        };
+
+        if !bound_pids.is_empty() && !force {
+            warn!(
+                "Cannot delete branch {:?}: {} processes still bound",
+                branch_id,
+                bound_pids.len()
+            );
+            return Err(FsError::Busy);
+        }
+
+        // Force unbind all processes from this branch
+        if !bound_pids.is_empty() {
+            let mut process_branches = self.process_branches.lock().unwrap();
+            for pid in &bound_pids {
+                process_branches.remove(pid);
+            }
+            debug!(
+                "Force-unbound {} processes from branch {:?}",
+                bound_pids.len(),
+                branch_id
+            );
+        }
+
+        // Remove the branch
+        let mut branches = self.branches.lock().unwrap();
+        branches.remove(&branch_id);
+
+        // TODO: Actually reclaim storage by walking the branch's nodes and
+        // freeing storage that isn't shared with other branches/snapshots.
+        // For now, we just return 0 bytes reclaimed.
+        let bytes_reclaimed = 0u64;
+
+        debug!(
+            "Deleted branch {:?}, reclaimed {} bytes",
+            branch_id, bytes_reclaimed
+        );
+        Ok(bytes_reclaimed)
+    }
+
+    /// Walk every node reachable from `branch_id`'s root, invoking
+    /// `visitor` for each one.  The walk is bottom-up (children
+    /// before their parent) so the visitor is free to remove nodes
+    /// from `self.nodes` as it goes without breaking the traversal.
+    ///
+    /// Returns `Err(FsError::NotFound)` if the branch doesn't exist.
+    ///
+    /// This is the per-node hook the daemon's Stage-A close-session
+    /// handler (Milestone 1, 2026-06-01) uses to invoke any session
+    /// cleanup logic.  Stage A's per-node hook is a no-op;
+    /// Milestone 2 plugs cached-fd eviction in so workspace teardown
+    /// no longer EBUSYs on cached `MetadataOnlyFd` handles.
+    pub fn walk_branch_nodes<F>(&self, branch_id: BranchId, mut visitor: F) -> FsResult<()>
+    where
+        F: FnMut(u64),
+    {
+        let root_id = {
+            let branches = self.branches.lock().unwrap();
+            branches.get(&branch_id).ok_or(FsError::NotFound)?.root_id
+        };
+
+        let mut collected: Vec<NodeId> = Vec::new();
+        {
+            let nodes = self.nodes.lock().unwrap();
+            Self::collect_subtree_post_order(&nodes, root_id, &mut collected);
+        }
+
+        for node_id in collected {
+            visitor(node_id.0);
+        }
+        Ok(())
+    }
+
+    /// Post-order DFS collecting `node_id` and every descendant
+    /// reachable through directory `children`.  Used by
+    /// `walk_branch_nodes` and `drop_branch_with_hook` to give the
+    /// caller a bottom-up node list.
+    fn collect_subtree_post_order(
+        nodes: &HashMap<NodeId, Node>,
+        node_id: NodeId,
+        out: &mut Vec<NodeId>,
+    ) {
+        if let Some(node) = nodes.get(&node_id) {
+            if let NodeKind::Directory { children } = &node.kind {
+                let child_ids: Vec<NodeId> = children.values().copied().collect();
+                for child_id in child_ids {
+                    Self::collect_subtree_post_order(nodes, child_id, out);
+                }
+            }
+        }
+        out.push(node_id);
+    }
+
+    fn collect_subtree_paths_post_order(
+        nodes: &HashMap<NodeId, Node>,
+        node_id: NodeId,
+        path: &Path,
+        out: &mut Vec<(NodeId, PathBuf)>,
+    ) {
+        if let Some(node) = nodes.get(&node_id) {
+            if let NodeKind::Directory { children } = &node.kind {
+                let mut child_entries: Vec<(&String, &NodeId)> = children.iter().collect();
+                child_entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+                for (name, child_id) in child_entries {
+                    let child_path = if path == Path::new("/") {
+                        PathBuf::from("/").join(name)
+                    } else {
+                        path.join(name)
+                    };
+                    Self::collect_subtree_paths_post_order(nodes, *child_id, &child_path, out);
+                }
+            }
+        }
+        out.push((node_id, path.to_path_buf()));
+    }
+
+    fn remove_exclusive_interpose_backstore_paths(&self, paths: Vec<PathBuf>) {
+        if !self.config.interpose.enabled {
+            return;
+        }
+        let Some(backstore) = &self.backstore else {
+            return;
+        };
+        let backstore_root = backstore.root_path();
+        if backstore_root.as_os_str().is_empty() {
+            return;
+        }
+
+        for vfs_path in paths {
+            if vfs_path == Path::new("/") {
+                continue;
+            }
+            let rel = vfs_path.strip_prefix("/").unwrap_or(&vfs_path);
+            let upper_path = backstore_root.join(rel);
+            match fs::symlink_metadata(&upper_path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    if let Err(error) = fs::remove_dir(&upper_path) {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            debug!(
+                                path = %vfs_path.display(),
+                                upper_path = %upper_path.display(),
+                                %error,
+                                "failed to remove exclusive interpose backstore directory during branch drop"
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if let Err(error) = fs::remove_file(&upper_path) {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            debug!(
+                                path = %vfs_path.display(),
+                                upper_path = %upper_path.display(),
+                                %error,
+                                "failed to remove exclusive interpose backstore file during branch drop"
+                            );
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    debug!(
+                        path = %vfs_path.display(),
+                        upper_path = %upper_path.display(),
+                        %error,
+                        "failed to stat exclusive interpose backstore entry during branch drop"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Take (evict) the cached `MetadataOnlyFd` for a node, if any.
+    ///
+    /// Used by `agentharborfs-daemon::evict_session_resources` (Milestone 2
+    /// — 2026-06-01) as the per-node close-session hook: dropping the
+    /// returned `Arc` releases the cached fd back to the kernel via
+    /// `MetadataOnlyFd::Drop`, which is what breaks the `umount(2)`
+    /// `EBUSY` deadlock when the sandbox launcher tears the workspace
+    /// down.
+    ///
+    /// Returns `None` if the node doesn't exist or has no cached fd
+    /// (default branch nodes, lower-layer-resident files, or nodes
+    /// whose fd_open was a backstore fallback path that didn't cache).
+    /// Both cases are normal — the caller drops what it gets and
+    /// continues the close-session walk.
+    #[cfg(unix)]
+    pub fn take_passthrough_fd(
+        &self,
+        node_id: u64,
+    ) -> Option<std::sync::Arc<crate::types::MetadataOnlyFd>> {
+        let mut nodes = self.nodes.lock().unwrap();
+        nodes.get_mut(&NodeId(node_id)).and_then(|node| node.passthrough_fd.take())
+    }
+
+    /// Drop a session's branch and free the storage it owns.
+    ///
+    /// Walks every node reachable from the branch root, invokes the
+    /// per-node `node_hook` on each (this is where future cached-fd
+    /// eviction plugs in — see Milestone 2), then removes every node
+    /// that isn't reachable from any OTHER branch's root or any
+    /// snapshot's root, and finally removes the branch entry itself.
+    ///
+    /// Force-unbinds any processes that are still bound to this
+    /// branch so workspace teardown can proceed even if the agent's
+    /// child processes haven't exited yet.
+    ///
+    /// Idempotent: returns `Ok(())` if the branch doesn't exist
+    /// (already dropped, or never created).
+    ///
+    /// This is the FsCore-level primitive backing the daemon's
+    /// `Request::CloseSession` (Milestone 1 — Stage-A close-session,
+    /// 2026-06-01).  The daemon's handler factors per-session
+    /// cleanup through this method specifically so adding cached-fd
+    /// eviction in Milestone 2 is a single closure body change
+    /// rather than a refactor of the session-teardown flow.
+    pub fn drop_branch_with_hook<F>(&self, branch_id: BranchId, mut node_hook: F) -> FsResult<()>
+    where
+        F: FnMut(u64),
+    {
+        // Idempotency: lookup but don't fail if the branch is already gone.
+        let branch_root_id = {
+            let branches = self.branches.lock().unwrap();
+            match branches.get(&branch_id) {
+                Some(b) => b.root_id,
+                None => return Ok(()),
+            }
+        };
+
+        // Collect the branch's full node tree (post-order so the hook sees
+        // children before their parent).  Keep VFS paths as well: HostFs
+        // interpose backstores are path-keyed, so close-session has to remove
+        // branch-exclusive upper entries from disk or a later sandbox bind
+        // mount can see stale files before the shim has a chance to hide them.
+        let mut branch_node_paths: Vec<(NodeId, PathBuf)> = Vec::new();
+        {
+            let nodes = self.nodes.lock().unwrap();
+            Self::collect_subtree_paths_post_order(
+                &nodes,
+                branch_root_id,
+                Path::new("/"),
+                &mut branch_node_paths,
+            );
+        }
+        let branch_nodes: Vec<NodeId> =
+            branch_node_paths.iter().map(|(node_id, _)| *node_id).collect();
+
+        // Run the per-node hook on each (Stage A: no-op; M2: cached-fd
+        // eviction).
+        for &node_id in &branch_nodes {
+            node_hook(node_id.0);
+        }
+
+        // Compute the set of nodes reachable from any OTHER branch or
+        // any snapshot.  These must NOT be removed even if they appear
+        // in `branch_nodes`, because the existing reachability count
+        // is the de facto refcount on the in-memory node tree (every
+        // `clone_node_cow_recursive` produces fresh ids, but a
+        // snapshot taken from the same branch reuses the same root id
+        // — see `snapshot_create_for_branch`).
+        //
+        // Snapshot the branch/snapshot root ids first under their own
+        // locks, THEN take the nodes lock for the actual subtree walk.
+        // This preserves the daemon-wide lock-acquisition ordering
+        // (each lock taken in isolation, never two simultaneously).
+        let other_branch_roots: Vec<NodeId> = {
+            let branches = self.branches.lock().unwrap();
+            branches
+                .iter()
+                .filter_map(|(id, b)| {
+                    if *id == branch_id {
+                        None
+                    } else {
+                        Some(b.root_id)
+                    }
+                })
+                .collect()
+        };
+        let snapshot_roots: Vec<NodeId> = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.values().map(|s| s.root_id).collect()
+        };
+
+        let (shared_nodes, retained_paths): (HashSet<NodeId>, HashSet<PathBuf>) = {
+            let nodes = self.nodes.lock().unwrap();
+            let mut shared: HashSet<NodeId> = HashSet::new();
+            let mut retained_paths: HashSet<PathBuf> = HashSet::new();
+            for root_id in other_branch_roots.iter().chain(snapshot_roots.iter()) {
+                let mut collected: Vec<(NodeId, PathBuf)> = Vec::new();
+                Self::collect_subtree_paths_post_order(
+                    &nodes,
+                    *root_id,
+                    Path::new("/"),
+                    &mut collected,
+                );
+                for (node_id, path) in collected {
+                    shared.insert(node_id);
+                    retained_paths.insert(path);
+                }
+            }
+            (shared, retained_paths)
+        };
+
+        let exclusive_interpose_paths: Vec<PathBuf> = branch_node_paths
+            .iter()
+            .filter(|(node_id, path)| {
+                path != Path::new("/")
+                    && !shared_nodes.contains(node_id)
+                    && !retained_paths.contains(path)
+            })
+            .map(|(_, path)| path.clone())
+            .collect();
+
+        // Force-unbind processes from this branch.  The bench-nim
+        // workload routinely keeps a shell process alive across
+        // close_session calls; without force-unbinding, the next
+        // operation in the same shell would inherit a dangling
+        // BranchId.
+        {
+            let mut process_branches = self.process_branches.lock().unwrap();
+            process_branches.retain(|_, bid| *bid != branch_id);
+        }
+
+        // Remove nodes exclusively owned by this branch from
+        // self.nodes — this is the in-memory storage freeing that
+        // distinguishes a real branch drop from a tombstone.
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            for node_id in &branch_nodes {
+                if !shared_nodes.contains(node_id) {
+                    nodes.remove(node_id);
+                }
+            }
+        }
+
+        self.remove_exclusive_interpose_backstore_paths(exclusive_interpose_paths);
+
+        // Finally remove the branch entry.
+        self.branches.lock().unwrap().remove(&branch_id);
+
+        debug!(?branch_id, "drop_branch_with_hook complete");
+
+        Ok(())
+    }
+
+    /// Get the branch ID a process is currently bound to, if any.
+    ///
+    /// Returns `None` if the process is not bound to any branch (uses default branch).
+    pub fn get_process_branch_binding(&self, pid: u32) -> Option<BranchId> {
+        let process_branches = self.process_branches.lock().unwrap();
+        process_branches.get(&pid).copied()
+    }
+
+    /// Apply materialization strategy based on the configured mode.
+    ///
+    /// Returns `(files_materialized, used_reflink)`:
+    /// - `files_materialized`: number of files copied from lower to upper layer
+    /// - `used_reflink`: true iff the backstore filesystem supported
+    ///   reflink and the `Eager` per-file path used it.
+    fn apply_materialization(
+        &self,
+        branch_root_id: NodeId,
+        mode: crate::config::MaterializationMode,
+    ) -> FsResult<(usize, bool)> {
+        use crate::config::MaterializationMode;
+
+        match mode {
+            MaterializationMode::Lazy => {
+                // Lazy mode: no upfront materialization, files remain in lower layer
+                // until first write triggers copy-up. O(1) branch creation time.
+                Ok((0, false))
+            }
+            MaterializationMode::Eager => {
+                // Self-nesting guard: `FsConfig::for_workspace` (the production default)
+                // places the backstore at `<workspace>/.ah/backstore` — i.e. INSIDE the
+                // lower_root.  Naively walking the lower layer in eager mode then sees
+                // `.ah/backstore/` as a regular directory and `materialize_directory_recursive`
+                // copies it into the backstore itself.  The next `branch_create_from_snapshot`
+                // re-walks and finds the now-populated `.ah/backstore/.ah/backstore/`,
+                // each round burying the path 14 chars deeper.  On Windows this crosses
+                // MAX_PATH (260) within a handful of branches and every subsequent
+                // `prepare_writable_workspace` fails with `ERROR_FILENAME_EXCED_RANGE`
+                // (errno 206) — symptom observed on the WinFsp host before this guard.
+                //
+                // Detection: if the backstore root path is inside the configured
+                // `overlay.lower_root`, eager materialization would consume itself.
+                // Fall back to lazy semantics for this branch — on-write copy-up still
+                // gives correct isolation; we just skip the upfront snapshot-style copy.
+                if let (Some(backstore), Some(lower_root)) =
+                    (&self.backstore, self.config.overlay.lower_root.as_ref())
+                {
+                    if backstore.root_path().starts_with(lower_root) {
+                        tracing::warn!(
+                            backstore_root = %backstore.root_path().display(),
+                            lower_root = %lower_root.display(),
+                            "Eager materialization skipped: backstore is inside lower_root \
+                             (would infinitely nest the backstore into itself). \
+                             Falling back to lazy semantics for this branch."
+                        );
+                        return Ok((0, false));
+                    }
+                }
+                // Eager mode: copy every lower-layer file into the upper
+                // layer at branch creation, giving ZFS-like point-in-time
+                // isolation.  Uses reflink/clonefile/block-clone when the
+                // backstore filesystem supports it (metadata-only); falls
+                // back to byte-copy otherwise.  When
+                // `overlay.require_reflink` is set, a non-reflink
+                // backstore fails the operation instead of degrading.
+                let lower_fs = match &self.lower_fs {
+                    Some(lower) => lower,
+                    None => {
+                        // No lower layer configured, nothing to materialize
+                        return Ok((0, false));
+                    }
+                };
+
+                // Compute use_reflink once and short-circuit on policy
+                // violation.  `can_reflink` is cached, so the per-file
+                // path doesn't re-probe.
+                let use_reflink = if let Some(backstore) = &self.backstore {
+                    let supported = Self::can_reflink(&backstore.root_path());
+                    if !supported && self.config.overlay.require_reflink {
+                        return Err(FsError::Unsupported);
+                    }
+                    supported
+                } else {
+                    false
+                };
+
+                // Populate the VFS tree with files from lower layer
+                let mut count = 0;
+                self.populate_vfs_from_lower(
+                    lower_fs.as_ref(),
+                    branch_root_id,
+                    Path::new("/"),
+                    &mut count,
+                )?;
+
+                // Also write to backstore if configured (for persistence)
+                if let Some(backstore) = &self.backstore {
+                    let mut _backstore_count = 0;
+                    self.materialize_directory_recursive(
+                        lower_fs.as_ref(),
+                        backstore.as_ref(),
+                        Path::new("/"),
+                        Path::new(""),
+                        &mut _backstore_count,
+                        use_reflink,
+                    )?;
+                }
+
+                Ok((count, use_reflink))
+            }
+        }
+    }
+
+    /// Populate the VFS tree with files from the lower layer.
+    ///
+    /// Used by Eager mode to copy every lower-layer file into the VFS at
+    /// branch-create time, giving ZFS-like point-in-time snapshot isolation.
+    ///
+    /// Iterative on purpose: this is called on WinFsp dispatcher threads
+    /// (1 MB default stack) and per `branch_create_from_snapshot`.  A naive
+    /// recursive walk over a real workspace (this repo's `nim-bench` tree,
+    /// `cpython`, `llvm-subset`, …) crashed the host with
+    /// `thread '<unknown>' has overflowed its stack`, leaving the WinFsp
+    /// mount in a zombie state and cascading every concurrent test into a
+    /// 240 s nextest timeout.  The explicit work stack lives on the heap;
+    /// only the loop frame stays on the dispatcher stack regardless of
+    /// tree depth.
+    fn populate_vfs_from_lower(
+        &self,
+        lower_fs: &dyn LowerFs,
+        parent_node_id: NodeId,
+        lower_path: &Path,
+        count: &mut usize,
+    ) -> FsResult<()> {
+        let mut to_visit: Vec<(NodeId, std::path::PathBuf)> =
+            vec![(parent_node_id, lower_path.to_path_buf())];
+
+        while let Some((current_parent, current_lower)) = to_visit.pop() {
+            let entries = match lower_fs.readdir(&current_lower) {
+                Ok(e) => e,
+                Err(FsError::NotFound) => continue, // Directory doesn't exist in lower
+                Err(e) => return Err(e),
+            };
+
+            for entry in entries {
+                let entry_lower_path = current_lower.join(&entry.name);
+
+                if entry.is_dir {
+                    let dir_node_id = self.create_directory_node()?;
+
+                    if let Ok(attrs) = lower_fs.stat(&entry_lower_path) {
+                        let mut nodes = self.nodes.lock().unwrap();
+                        if let Some(node) = nodes.get_mut(&dir_node_id) {
+                            node.mode = attrs.mode_bits;
+                            node.uid = attrs.uid;
+                            node.gid = attrs.gid;
+                            node.times = attrs.times;
+                        }
+                    }
+
+                    self.link_child_into_parent(current_parent, &entry.name, dir_node_id)?;
+                    to_visit.push((dir_node_id, entry_lower_path));
+                } else if entry.is_symlink {
+                    if let Ok(target) = lower_fs.readlink(&entry_lower_path) {
+                        let symlink_node_id =
+                            self.create_symlink_node(target.to_string_lossy().to_string())?;
+
+                        if let Ok(attrs) = lower_fs.stat(&entry_lower_path) {
+                            let mut nodes = self.nodes.lock().unwrap();
+                            if let Some(node) = nodes.get_mut(&symlink_node_id) {
+                                node.uid = attrs.uid;
+                                node.gid = attrs.gid;
+                                node.times = attrs.times;
+                            }
+                        }
+
+                        self.link_child_into_parent(current_parent, &entry.name, symlink_node_id)?;
+                        *count += 1;
+                    }
+                } else {
+                    let file_node_id = self.create_file_from_lower(lower_fs, &entry_lower_path)?;
+                    self.link_child_into_parent(current_parent, &entry.name, file_node_id)?;
+                    *count += 1;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Create a VFS file node by reading content from the lower layer.
+    fn create_file_from_lower(
+        &self,
+        lower_fs: &dyn LowerFs,
+        lower_path: &Path,
+    ) -> FsResult<NodeId> {
+        // Read the file content from lower layer
+        let mut reader = lower_fs.open_ro(lower_path)?;
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut contents)?;
+
+        // Allocate storage for the content
+        let content_id = self.storage.allocate(&contents)?;
+
+        // Create the file node
+        let node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+
+        let mut streams = HashMap::new();
+        streams.insert(
+            "".to_string(),
+            StreamState::new(content_id, contents.len() as u64),
+        );
+
+        // Get attributes from lower layer
+        let (mode, uid, gid, times) = if let Ok(attrs) = lower_fs.stat(lower_path) {
+            (attrs.mode_bits, attrs.uid, attrs.gid, attrs.times)
+        } else {
+            (
+                0o644,
+                self.config.security.default_uid,
+                self.config.security.default_gid,
+                FileTimes {
+                    atime: now_sec,
+                    atime_nsec: now_nsec,
+                    mtime: now_sec,
+                    mtime_nsec: now_nsec,
+                    ctime: now_sec,
+                    ctime_nsec: now_nsec,
+                    birthtime: now_sec,
+                    birthtime_nsec: now_nsec,
+                },
+            )
+        };
+
+        let node = Node {
+            id: node_id,
+            kind: NodeKind::File { streams },
+            times,
+            mode,
+            uid,
+            gid,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 1,
+            stable_ino: None,
+            #[cfg(unix)]
+            passthrough_fd: None,
+        };
+
+        self.nodes.lock().unwrap().insert(node_id, node);
+        Ok(node_id)
+    }
+
+    /// Materialize a directory and all its contents to the backstore.
+    ///
+    /// Writes files from the lower layer to the backstore for persistence,
+    /// complementing the VFS population done by `populate_vfs_from_lower`.
+    ///
+    /// Iterative for the same reason as `populate_vfs_from_lower` — see
+    /// the comment there.  Eager-mode `branch_create_from_snapshot` runs
+    /// both functions back-to-back on a single dispatcher thread, so both
+    /// must stay off the stack regardless of input tree depth.
+    fn materialize_directory_recursive(
+        &self,
+        lower_fs: &dyn LowerFs,
+        backstore: &dyn Backstore,
+        lower_path: &Path,
+        upper_relative_path: &Path,
+        count: &mut usize,
+        use_reflink: bool,
+    ) -> FsResult<()> {
+        let mut to_visit: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+            vec![(lower_path.to_path_buf(), upper_relative_path.to_path_buf())];
+
+        while let Some((current_lower, current_upper)) = to_visit.pop() {
+            let entries = match lower_fs.readdir(&current_lower) {
+                Ok(e) => e,
+                Err(FsError::NotFound) => continue, // Directory doesn't exist in lower
+                Err(e) => return Err(e),
+            };
+
+            for entry in entries {
+                let entry_lower_path = current_lower.join(&entry.name);
+                let entry_upper_path = current_upper.join(&entry.name);
+
+                if entry.is_dir {
+                    backstore.create_dir(&entry_upper_path)?;
+                    to_visit.push((entry_lower_path, entry_upper_path));
+                } else if entry.is_symlink {
+                    if let Ok(target) = lower_fs.readlink(&entry_lower_path) {
+                        backstore.create_symlink(&entry_upper_path, &target)?;
+                        *count += 1;
+                    }
+                } else {
+                    self.materialize_file(
+                        lower_fs,
+                        backstore,
+                        &entry_lower_path,
+                        &entry_upper_path,
+                        use_reflink,
+                    )?;
+                    *count += 1;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Materialize a single file from lower to upper layer.
+    fn materialize_file(
+        &self,
+        lower_fs: &dyn LowerFs,
+        backstore: &dyn Backstore,
+        lower_path: &Path,
+        upper_path: &Path,
+        use_reflink: bool,
+    ) -> FsResult<()> {
+        // Get the lower layer root to construct the absolute source path
+        let lower_root = self.config.overlay.lower_root.as_ref().ok_or(FsError::InvalidArgument)?;
+        let abs_lower_path = lower_root.join(lower_path.strip_prefix("/").unwrap_or(lower_path));
+        let abs_upper_path = backstore.root_path().join(upper_path);
+
+        if use_reflink {
+            // Try reflink first
+            match Self::try_reflink(&abs_lower_path, &abs_upper_path) {
+                Ok(()) => return Ok(()),
+                Err(_) => {
+                    // Fall back to regular copy
+                    debug!(
+                        "Reflink failed for {:?} -> {:?}, falling back to copy",
+                        lower_path, upper_path
+                    );
+                }
+            }
+        }
+
+        // Regular copy: read from lower, write to backstore
+        let mut reader = lower_fs.open_ro(lower_path)?;
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut contents)?;
+        backstore.write_file(upper_path, &contents)?;
+
+        // Copy metadata
+        if let Ok(attrs) = lower_fs.stat(lower_path) {
+            backstore.set_mode(upper_path, attrs.mode_bits)?;
+        }
+
+        Ok(())
+    }
+
+    /// Check whether the filesystem at `path` supports reflink/copy-on-write cloning.
+    ///
+    /// Delegates to [`crate::reflink::supports_reflink_cached`]: per-backstore
+    /// answer is computed once and cached for the process lifetime.  Spec
+    /// reference: `MaterializationMode::Eager` in
+    /// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`.
+    pub fn can_reflink(path: &Path) -> bool {
+        crate::reflink::supports_reflink_cached(path)
+    }
+
+    /// Attempt to create a reflink (copy-on-write clone) of a file.
+    ///
+    /// Delegates to [`crate::reflink::try_reflink`] for the platform-specific
+    /// syscall (Linux FICLONE / macOS clonefile / Windows
+    /// FSCTL_DUPLICATE_EXTENTS_TO_FILE).
+    fn try_reflink(src: &Path, dst: &Path) -> FsResult<()> {
+        match crate::reflink::try_reflink(src, dst) {
+            Ok(()) => Ok(()),
+            Err(crate::reflink::ReflinkError::Unsupported)
+            | Err(crate::reflink::ReflinkError::NotEligible(_)) => Err(FsError::Unsupported),
+            Err(crate::reflink::ReflinkError::Io(e)) => Err(FsError::from(e)),
+        }
+    }
+
+    // Process binding operations
+    pub fn bind_process_to_branch_for_interpose(&self, branch_id: BranchId) -> FsResult<()> {
+        self.bind_process_to_branch_for_interpose_with_pid(branch_id, Self::current_process_id())
+    }
+
+    pub fn bind_process_to_branch_for_interpose_with_pid(
+        &self,
+        branch_id: BranchId,
+        pid: u32,
+    ) -> FsResult<()> {
+        let branches = self.branches.lock().unwrap();
+        if !branches.contains_key(&branch_id) {
+            return Err(FsError::NotFound);
+        }
+        drop(branches);
+
+        let mut process_branches = self.process_branches.lock().unwrap();
+        process_branches.insert(pid, branch_id);
+        Ok(())
+    }
+
+    pub fn unbind_process_for_interpose(&self) -> FsResult<()> {
+        self.unbind_process_for_interpose_with_pid(Self::current_process_id())
+    }
+
+    pub fn unbind_process_for_interpose_with_pid(&self, pid: u32) -> FsResult<()> {
+        let mut process_branches = self.process_branches.lock().unwrap();
+        process_branches.remove(&pid);
+        Ok(())
+    }
+
+    /// Check if a branch exists in the filesystem
+    pub fn branch_exists(&self, branch_id: BranchId) -> bool {
+        let branches = self.branches.lock().unwrap();
+        branches.contains_key(&branch_id)
+    }
+
+    // Directory file descriptor mapping operations for *at functions
+    pub fn register_process_dirfd_mapping(&self, pid: u32) -> FsResult<()> {
+        let mut mappings = self.process_dirfd_mappings.lock().unwrap();
+        mappings.entry(pid).or_default();
+        Ok(())
+    }
+
+    pub fn open_dir_fd(&self, pid: u32, path: std::path::PathBuf, fd: i64) -> FsResult<()> {
+        let mut mappings = self.process_dirfd_mappings.lock().unwrap();
+        let mapping = mappings.entry(pid).or_default();
+        mapping.set_path(fd, path);
+        Ok(())
+    }
+
+    pub fn close_fd(&self, pid: u32, fd: i64) -> FsResult<()> {
+        let mut mappings = self.process_dirfd_mappings.lock().unwrap();
+        if let Some(mapping) = mappings.get_mut(&pid) {
+            mapping.remove_path(fd);
+        }
+        Ok(())
+    }
+
+    pub fn dup_fd(&self, pid: u32, old_fd: i64, new_fd: i64) -> FsResult<()> {
+        let mut mappings = self.process_dirfd_mappings.lock().unwrap();
+        if let Some(mapping) = mappings.get_mut(&pid) {
+            mapping.dup_fd(old_fd, new_fd);
+        }
+        Ok(())
+    }
+
+    pub fn set_process_cwd(&self, pid: u32, cwd: std::path::PathBuf) -> FsResult<()> {
+        let mut mappings = self.process_dirfd_mappings.lock().unwrap();
+        let mapping = mappings.entry(pid).or_default();
+        mapping.set_cwd(cwd);
+        Ok(())
+    }
+
+    pub fn resolve_dirfd(&self, pid: u32, dirfd: i64) -> FsResult<Option<std::path::PathBuf>> {
+        let mappings = self.process_dirfd_mappings.lock().unwrap();
+        if let Some(mapping) = mappings.get(&pid) {
+            match dirfd {
+                fd if fd == platform::AT_FDCWD => Ok(Some(mapping.get_cwd().clone())),
+                fd if fd >= 0 => Ok(mapping.get_path(fd).cloned()),
+                _ => Ok(None),
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn resolve_path_with_dirfd(
+        &self,
+        pid: u32,
+        dirfd: i64,
+        relative_path: &std::path::Path,
+    ) -> FsResult<std::path::PathBuf> {
+        let base_path = self.resolve_dirfd(pid, dirfd)?.ok_or(FsError::InvalidArgument)?;
+
+        let mut resolved_path = base_path.clone();
+        resolved_path.push(relative_path);
+
+        // Canonicalize the path to resolve . and .. components
+        match resolved_path.canonicalize() {
+            Ok(canonical) => Ok(canonical),
+            Err(_) => {
+                // If canonicalization fails, return the non-canonicalized path
+                // This allows operations on non-existent files to work correctly
+                Ok(resolved_path)
+            }
+        }
+    }
+
+    // Event subscription operations
+    #[cfg(feature = "events")]
+    pub fn subscribe_events(&self, cb: Arc<dyn EventSink>) -> FsResult<SubscriptionId> {
+        let mut subscriptions = self.event_subscriptions.lock().unwrap();
+        let mut next_id = self.next_subscription_id.lock().unwrap();
+        let subscription_id = SubscriptionId::new(*next_id);
+        *next_id += 1;
+        subscriptions.insert(subscription_id, cb);
+        Ok(subscription_id)
+    }
+
+    #[cfg(feature = "events")]
+    pub fn unsubscribe_events(&self, sub: SubscriptionId) -> FsResult<()> {
+        let mut subscriptions = self.event_subscriptions.lock().unwrap();
+        if subscriptions.remove(&sub).is_none() {
+            return Err(FsError::NotFound);
+        }
+        Ok(())
+    }
+
+    // Statistics
+    /// Set the storage backend's aggregate capacity, in bytes.
+    ///
+    /// Exists because a mount's true capacity is not known when the core is
+    /// constructed. The FSKit adapter creates an `FsCore` in `loadResource`
+    /// and only afterwards learns the block device's geometry; before this,
+    /// its bridge passed a hardcoded 64 MiB ceiling that had nothing to do
+    /// with the 20 GiB volume the user asked for, so mounts ran out of space
+    /// almost immediately.
+    ///
+    /// `statfs` reports whatever is set here, so the advertised size and the
+    /// enforced limit cannot drift apart.
+    pub fn set_memory_limit(&self, max_bytes: Option<u64>) -> FsResult<()> {
+        self.storage.set_capacity_bytes(max_bytes)
+    }
+
+    /// The aggregate capacity the storage backend enforces, or `None` when it
+    /// enforces none.
+    ///
+    /// This is the single source of truth for "how big is this volume";
+    /// `statfs` and every adapter's volume-statistics call derive their answer
+    /// from it rather than keeping their own constant.
+    ///
+    /// Deliberately does NOT fall back to `config.memory.max_bytes_in_memory`.
+    /// That value is already baked into the backend at construction, so
+    /// consulting it again is redundant — and worse, it would resurrect the
+    /// construction-time figure after an explicit
+    /// `set_memory_limit(None)`, turning "unlimited" back into a stale
+    /// ceiling. For a backend that enforces nothing, reporting the config
+    /// number would advertise a limit no code applies.
+    pub fn capacity_bytes(&self) -> Option<u64> {
+        self.storage.capacity_bytes()
+    }
+
+    pub fn stats(&self) -> FsStats {
+        let branches = self.branches.lock().unwrap();
+        let snapshots = self.snapshots.lock().unwrap();
+        let handles = self.handles.lock().unwrap();
+
+        // Report the storage backend's own accounting when it keeps exact
+        // figures. Backends that can't answer cheaply return `None` and are
+        // reported as 0, which is what every backend used to report
+        // unconditionally: this was a hardcoded placeholder, and the FSKit
+        // adapter derives its `statfs` free-space figure from it, so `df`
+        // showed a volume as completely empty while it was refusing writes
+        // with ENOSPC.
+        //
+        // `bytes_spilled` stays 0 until a spilling backend exists to report it
+        // (`MemoryPolicy::spill_directory` is plumbed but unimplemented);
+        // there is no accounting to read yet, so inventing one would be worse
+        // than the honest zero.
+        let bytes_in_memory = self.storage.usage_bytes().unwrap_or(0);
+        let bytes_spilled = 0;
+
+        FsStats {
+            branches: branches.len() as u32,
+            snapshots: snapshots.len() as u32,
+            open_handles: handles.len() as u32,
+            bytes_in_memory,
+            bytes_spilled,
+        }
+    }
+
+    // Helper method to emit events to all subscribers
+    #[cfg(feature = "events")]
+    /// Reconstruct the absolute path for a node ID within the caller's branch
+    fn path_for_node(&self, pid: &PID, target_id: NodeId) -> Option<PathBuf> {
+        let branch_id = self.branch_for_process(pid);
+        let branches = self.branches.lock().unwrap();
+        let branch = branches.get(&branch_id)?;
+        let root_id = branch.root_id;
+        drop(branches);
+
+        let nodes = self.nodes.lock().unwrap();
+        let mut components = Vec::new();
+        if Self::find_path_components(&nodes, root_id, target_id, &mut components) {
+            let mut path = PathBuf::from("/");
+            for component in components.iter() {
+                path.push(component);
+            }
+            return Some(path);
+        }
+        None
+    }
+
+    fn find_path_components(
+        nodes: &HashMap<NodeId, Node>,
+        current: NodeId,
+        target: NodeId,
+        components: &mut Vec<String>,
+    ) -> bool {
+        if current == target {
+            return true;
+        }
+        if let Some(node) = nodes.get(&current) {
+            if let NodeKind::Directory { children } = &node.kind {
+                for (name, child_id) in children {
+                    components.push(name.clone());
+                    if Self::find_path_components(nodes, *child_id, target, components) {
+                        return true;
+                    }
+                    components.pop();
+                }
+            }
+        }
+        false
+    }
+
+    fn emit_event(&self, event: EventKind) {
+        if !self.config.track_events {
+            return;
+        }
+
+        let subscriptions = self.event_subscriptions.lock().unwrap();
+        for sink in subscriptions.values() {
+            sink.on_event(&event);
+        }
+    }
+
+    /// Closure-based event emission: the `EventKind` is only built when
+    /// the tracker is actually enabled.  Callers that would otherwise
+    /// allocate (e.g. `to_string_lossy().to_string()` on a PathBuf) save
+    /// the allocation when no one is listening.
+    #[inline]
+    fn emit_event_lazy(&self, build: impl FnOnce() -> EventKind) {
+        if !self.config.track_events {
+            return;
+        }
+        let event = build();
+        let subscriptions = self.event_subscriptions.lock().unwrap();
+        for sink in subscriptions.values() {
+            sink.on_event(&event);
+        }
+    }
+
+    /// Returns the path to store in a newly-created `Handle`, but
+    /// avoids the `to_path_buf()` allocation entirely when event
+    /// tracking is disabled — the path is only ever read on event
+    /// emission, so an empty PathBuf is fine when no events fire.
+    #[inline]
+    fn handle_path_for_events(&self, path: &Path) -> PathBuf {
+        if self.config.track_events {
+            path.to_path_buf()
+        } else {
+            PathBuf::new()
+        }
+    }
+
+    fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = self.user_for_process(pid) {
+                let nodes = self.nodes.lock().unwrap();
+                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+                if !self.allowed_for_user(parent_node, &user, false, true, true) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn link_child_into_parent(
+        &self,
+        parent_id: NodeId,
+        child_name: &str,
+        child_id: NodeId,
+    ) -> FsResult<()> {
+        let mut nodes = self.nodes.lock().unwrap();
+        Self::link_child_into_parent_locked(
+            &mut nodes,
+            parent_id,
+            child_name,
+            child_id,
+            self.case_sensitivity(),
+        )
+    }
+
+    /// Lock-held variant of `link_child_into_parent`.  Used by `rename` so
+    /// the unlink-from-old and link-into-new pair can run under a *single*
+    /// `self.nodes.lock()` acquisition — POSIX requires rename(2) to be
+    /// atomic, and the previous lock-per-step implementation let a
+    /// concurrent `getattr`/`lookup` observe the node in neither parent.
+    fn link_child_into_parent_locked(
+        nodes: &mut HashMap<NodeId, Node>,
+        parent_id: NodeId,
+        child_name: &str,
+        child_id: NodeId,
+        cs: crate::config::CaseSensitivity,
+    ) -> FsResult<()> {
+        let child_is_dir = matches!(
+            nodes.get(&child_id).map(|n| &n.kind),
+            Some(NodeKind::Directory { .. })
+        );
+        let Some(parent_node) = nodes.get_mut(&parent_id) else {
+            return Err(FsError::NotFound);
+        };
+        let NodeKind::Directory { children } = &mut parent_node.kind else {
+            return Err(FsError::NotADirectory);
+        };
+        if crate::casefold::contains_key(children, child_name, cs) {
+            return Err(FsError::AlreadyExists);
+        }
+        children.insert(child_name.to_string(), child_id);
+        let (sec, nsec) = Self::current_time_components();
+        parent_node.times.mtime = sec;
+        parent_node.times.mtime_nsec = nsec;
+        parent_node.times.ctime = sec;
+        parent_node.times.ctime_nsec = nsec;
+        if child_is_dir {
+            parent_node.nlink = parent_node.nlink.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn unlink_child_from_parent(&self, parent_id: NodeId, child_name: &str) {
+        let mut nodes = self.nodes.lock().unwrap();
+        Self::unlink_child_from_parent_locked(
+            &mut nodes,
+            parent_id,
+            child_name,
+            self.case_sensitivity(),
+        );
+    }
+
+    /// Lock-held variant — see `link_child_into_parent_locked` for the
+    /// rationale.  Returns the removed child id (or `None` if `child_name`
+    /// was absent / parent wasn't a directory) so callers can chain a
+    /// matching `link_child_into_parent_locked` without releasing the lock.
+    fn unlink_child_from_parent_locked(
+        nodes: &mut HashMap<NodeId, Node>,
+        parent_id: NodeId,
+        child_name: &str,
+        cs: crate::config::CaseSensitivity,
+    ) -> Option<NodeId> {
+        let removed_child = {
+            let parent_node = nodes.get_mut(&parent_id)?;
+            if let NodeKind::Directory { children } = &mut parent_node.kind {
+                if let Some(child_id) = crate::casefold::remove(children, child_name, cs) {
+                    let (sec, nsec) = Self::current_time_components();
+                    parent_node.times.mtime = sec;
+                    parent_node.times.mtime_nsec = nsec;
+                    parent_node.times.ctime = sec;
+                    parent_node.times.ctime_nsec = nsec;
+                    Some(child_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(child_id) = removed_child {
+            let child_is_dir = matches!(
+                nodes.get(&child_id).map(|n| &n.kind),
+                Some(NodeKind::Directory { .. })
+            );
+            if child_is_dir {
+                if let Some(parent_node) = nodes.get_mut(&parent_id) {
+                    parent_node.nlink = parent_node.nlink.saturating_sub(1);
+                }
+            }
+        }
+        removed_child
+    }
+
+    /// Atomically move `child_id` from `(src_parent, src_name)` to
+    /// `(dst_parent, dst_name)`.  Performed under a single `self.nodes`
+    /// lock so external observers never see the child briefly absent from
+    /// both parents.
+    ///
+    /// If `(dst_parent, dst_name)` is already occupied, the destination is
+    /// **atomically replaced** (POSIX `rename(2)` overwrite semantics): the
+    /// previously-linked node is unlinked from its slot in the same lock
+    /// acquisition as the link of `child_id`, so a concurrent reader of the
+    /// destination never observes a transient `ENOENT`.  The displaced node
+    /// id (if any) is returned so the caller can complete its post-unlink
+    /// cleanup (nlink decrement, handle-delete bookkeeping, and removal of
+    /// the node from `self.nodes` when it has no remaining hard links and no
+    /// open file handles).
+    ///
+    /// Type-compatibility between `child_id` and any existing destination
+    /// (file-replaces-file, empty-dir-replaces-empty-dir, etc.) is the
+    /// caller's responsibility — `FsCore::rename` validates this before
+    /// invoking the helper.
+    fn move_child_atomically(
+        &self,
+        src_parent: NodeId,
+        src_name: &str,
+        dst_parent: NodeId,
+        dst_name: &str,
+        child_id: NodeId,
+    ) -> FsResult<Option<NodeId>> {
+        let cs = self.case_sensitivity();
+        let mut nodes = self.nodes.lock().unwrap();
+
+        // Validate destination parent is a directory.
+        match nodes.get(&dst_parent) {
+            Some(p) => match &p.kind {
+                NodeKind::Directory { .. } => {}
+                NodeKind::File { .. } | NodeKind::Symlink { .. } => {
+                    return Err(FsError::NotADirectory);
+                }
+            },
+            None => return Err(FsError::NotFound),
+        }
+
+        // Verify the source link still exists *and* points at `child_id`.
+        // We do this before any mutation so we can return `NotFound` without
+        // having to roll back a partial move.
+        let src_ok = match nodes.get(&src_parent) {
+            Some(p) => match &p.kind {
+                NodeKind::Directory { children } => {
+                    crate::casefold::get(children, src_name, cs) == Some(&child_id)
+                }
+                _ => false,
+            },
+            None => false,
+        };
+        if !src_ok {
+            return Err(FsError::NotFound);
+        }
+
+        let (sec, nsec) = Self::current_time_components();
+
+        // Same directory, same entry, different spelling — a case-change
+        // rename under `InsensitivePreserving`.  This MUST be a re-key, not
+        // the insert-then-remove pair below: that pair would insert
+        // `dst_name`, then have the case-insensitive `remove(src_name)` match
+        // the entry it had just inserted and delete it, losing the file —
+        // while simultaneously reporting `child_id` itself as the "displaced"
+        // node for the caller to unlink.  Nothing is displaced here, hence
+        // `Ok(None)`.
+        if src_parent == dst_parent && crate::casefold::names_equal(src_name, dst_name, cs) {
+            let parent = nodes.get_mut(&dst_parent).expect("dst_parent existence rechecked above");
+            let NodeKind::Directory { children } = &mut parent.kind else {
+                return Err(FsError::NotADirectory);
+            };
+            crate::casefold::remove(children, src_name, cs);
+            children.insert(dst_name.to_string(), child_id);
+            parent.times.mtime = sec;
+            parent.times.mtime_nsec = nsec;
+            parent.times.ctime = sec;
+            parent.times.ctime_nsec = nsec;
+            return Ok(None);
+        }
+
+        // Single-step swap inside the destination's children map.  Using
+        // `HashMap::insert` returns the displaced entry (if any) atomically
+        // under the same lock, so external observers see either the old
+        // destination or the new destination — never neither.
+        let displaced = {
+            let parent = nodes.get_mut(&dst_parent).expect("dst_parent existence rechecked above");
+            let NodeKind::Directory { children } = &mut parent.kind else {
+                return Err(FsError::NotADirectory);
+            };
+            // `casefold::insert` also evicts a differently-cased
+            // spelling of `dst_name`, so renaming `a.txt` onto an
+            // existing `A.TXT` replaces it instead of producing two
+            // entries that both claim the same name.
+            let displaced = crate::casefold::insert(children, dst_name.to_string(), child_id, cs);
+            parent.times.mtime = sec;
+            parent.times.mtime_nsec = nsec;
+            parent.times.ctime = sec;
+            parent.times.ctime_nsec = nsec;
+            displaced
+        };
+
+        // Remove the source link.  At this point both parents still have a
+        // link to `child_id` (we haven't unlinked the source yet, only added
+        // the new link).  Removing the source from the source parent — under
+        // the same lock — completes the move.  This is the second half of
+        // the atomic move and matches POSIX rename(2): readdir on the source
+        // parent must no longer show `src_name`, but readdir on the
+        // destination parent always shows `dst_name`.
+        let removed = {
+            let parent = nodes.get_mut(&src_parent).expect("src_parent existence rechecked above");
+            let NodeKind::Directory { children } = &mut parent.kind else {
+                return Err(FsError::NotADirectory);
+            };
+            let removed = crate::casefold::remove(children, src_name, cs);
+            parent.times.mtime = sec;
+            parent.times.mtime_nsec = nsec;
+            parent.times.ctime = sec;
+            parent.times.ctime_nsec = nsec;
+            removed
+        };
+        debug_assert_eq!(removed, Some(child_id));
+
+        // If the source and destination were *different* directories and
+        // `child_id` is itself a directory, the parents' nlink counts move
+        // with the entry: the source loses a `..` reference and the
+        // destination gains one.  When the source and destination parents
+        // are the same node we end up with a no-op delta.
+        let child_is_dir = matches!(
+            nodes.get(&child_id).map(|n| &n.kind),
+            Some(NodeKind::Directory { .. })
+        );
+        if child_is_dir && src_parent != dst_parent {
+            if let Some(p) = nodes.get_mut(&src_parent) {
+                p.nlink = p.nlink.saturating_sub(1);
+            }
+            if let Some(p) = nodes.get_mut(&dst_parent) {
+                p.nlink = p.nlink.saturating_add(1);
+            }
+        }
+
+        // If the destination's `dst_name` slot held an existing entry, the
+        // newly-inserted `child_id` overwrote it in the children map.  The
+        // displaced node now has one fewer link.  Decrement its nlink under
+        // the same lock; if the displaced node is a directory, the parent
+        // also loses one nlink (the previous entry's `..` link).  Removal of
+        // the displaced node from `self.nodes` only happens when it has no
+        // remaining links *and* no open file handles — the open-handle
+        // check requires `self.handles`, which is acquired by the caller
+        // (see `unlink_displaced_after_rename` below).
+        if let Some(displaced_id) = displaced {
+            let displaced_was_dir = matches!(
+                nodes.get(&displaced_id).map(|n| &n.kind),
+                Some(NodeKind::Directory { .. })
+            );
+            if let Some(n) = nodes.get_mut(&displaced_id) {
+                n.nlink = n.nlink.saturating_sub(1);
+                n.times.ctime = sec;
+                n.times.ctime_nsec = nsec;
+            }
+            if displaced_was_dir {
+                if let Some(p) = nodes.get_mut(&dst_parent) {
+                    p.nlink = p.nlink.saturating_sub(1);
+                }
+            }
+        }
+
+        // Bump ctime on the moved node since its name/path changed.
+        if let Some(node) = nodes.get_mut(&child_id) {
+            node.times.ctime = sec;
+            node.times.ctime_nsec = nsec;
+        }
+        Ok(displaced)
+    }
+
+    /// Finishes the unlink of a node that was atomically displaced by an
+    /// overwriting `rename(2)`.  Returns once the displaced node's
+    /// open-handle bookkeeping has been adjusted and — if the node has no
+    /// remaining links and no live handles — the node has been removed from
+    /// `self.nodes`.
+    ///
+    /// Split from `move_child_atomically` so the rename helper can keep its
+    /// single `self.nodes` lock scope; this function takes both locks
+    /// separately, which is fine because by the time it runs the displaced
+    /// node is already detached from every parent and no observer can reach
+    /// it via path lookup.
+    fn unlink_displaced_after_rename(&self, displaced_id: NodeId) {
+        let mut handles = self.handles.lock().unwrap();
+        let has_open_handles = handles.values().any(|h| h.node_id == displaced_id);
+        if has_open_handles {
+            for handle in handles.values_mut() {
+                if handle.node_id == displaced_id {
+                    if let HandleType::File { deleted, .. } = &mut handle.kind {
+                        *deleted = true;
+                    }
+                }
+            }
+        }
+        drop(handles);
+        if !has_open_handles {
+            let mut nodes = self.nodes.lock().unwrap();
+            let nlink = nodes.get(&displaced_id).map(|n| n.nlink).unwrap_or(0);
+            if nlink == 0 {
+                nodes.remove(&displaced_id);
+            }
+        }
+    }
+
+    fn increment_link_count(&self, node_id: NodeId) {
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.nlink = node.nlink.saturating_add(1);
+        }
+    }
+
+    fn decrement_link_count(&self, node_id: NodeId) -> u32 {
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            if node.nlink > 0 {
+                node.nlink -= 1;
+            }
+            return node.nlink;
+        }
+        0
+    }
+
+    fn node_link_count(&self, node_id: NodeId) -> u32 {
+        let nodes = self.nodes.lock().unwrap();
+        nodes.get(&node_id).map(|n| n.nlink).unwrap_or(0)
+    }
+
+    fn create_special_at_path(
+        &self,
+        pid: &PID,
+        path: &Path,
+        kind: SpecialNodeKind,
+        mode: u32,
+    ) -> FsResult<()> {
+        if self.path_exists(pid, path)? {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            if let NodeKind::Directory { children } = &parent_node.kind {
+                if crate::casefold::contains_key(children, name, self.case_sensitivity()) {
+                    return Err(FsError::AlreadyExists);
+                }
+            } else {
+                return Err(FsError::NotADirectory);
+            }
+        }
+
+        let node_id = self.create_special_node(kind)?;
+
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&node_id) {
+                node.mode = mode & 0o7777;
+            }
+        }
+
+        if let Some(user) = self.user_for_process(pid) {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&node_id) {
+                node.uid = user.uid;
+                node.gid = user.gid;
+            }
+        }
+
+        self.link_child_into_parent(parent_id, name, node_id)?;
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    fn create_regular_via_mknod(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        let opts = OpenOptions {
+            create: true,
+            write: true,
+            ..Default::default()
+        };
+        let handle = self.create(pid, path, &opts)?;
+        self.set_mode(pid, path, mode & 0o7777)?;
+        self.close(pid, handle)?;
+        Ok(())
+    }
+
+    // File operations
+    pub fn create(&self, pid: &PID, path: &Path, opts: &OpenOptions) -> FsResult<HandleId> {
+        // Check if the path already exists
+        if self.path_exists(pid, path)? {
+            return Err(FsError::AlreadyExists);
+        }
+
+        // Get parent directory
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let parent_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
+
+        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+
+        // Permission check for parent directory w+x access
+        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+
+        match &parent_node.kind {
+            NodeKind::Directory { children } => {
+                if crate::casefold::contains_key(children, parent_name, self.case_sensitivity()) {
+                    return Err(FsError::AlreadyExists);
+                }
+            }
+            NodeKind::File { .. } => return Err(FsError::NotADirectory),
+            NodeKind::Symlink { .. } => return Err(FsError::NotADirectory),
+        }
+        drop(nodes);
+
+        // Allocate content for the file
+        let content_id = self.storage.allocate(&[])?;
+        let file_node_id = self.create_file_node(content_id)?;
+
+        self.link_child_into_parent(parent_id, parent_name, file_node_id)?;
+
+        // Set ownership to creating process
+        if let Some(user) = self.user_for_process(pid) {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(n) = nodes.get_mut(&file_node_id) {
+                n.uid = user.uid;
+                n.gid = user.gid;
+            }
+        }
+
+        // Create handle
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            owner: pid.0,
+            node_id: file_node_id,
+            path: self.handle_path_for_events(path),
+            kind: HandleType::File {
+                options: opts.clone(),
+                deleted: false,
+            },
+        };
+
+        self.insert_handle(handle)?;
+
+        // Clear any whiteout at this path since we're creating a new file here
+        self.clear_whiteout(pid, path);
+
+        // Emit event (only builds the EventKind when track_events is on,
+        // skipping the unconditional path-to-string allocation otherwise).
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(handle_id)
+    }
+
+    /// Create a file in a specific branch
+    pub fn create_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        opts: &OpenOptions,
+    ) -> FsResult<HandleId> {
+        // Check if the path already exists
+        let user_opt = self.user_for_process(pid);
+        if self.resolve_path_impl(branch, path, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        // Get parent directory
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let parent_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+
+        // Permission check for parent directory w+x access
+        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+
+        match &parent_node.kind {
+            NodeKind::Directory { children } => {
+                if crate::casefold::contains_key(children, parent_name, self.case_sensitivity()) {
+                    return Err(FsError::AlreadyExists);
+                }
+            }
+            NodeKind::File { .. } => return Err(FsError::NotADirectory),
+            NodeKind::Symlink { .. } => return Err(FsError::NotADirectory),
+        }
+        drop(nodes);
+
+        // Allocate content for the file
+        let content_id = self.storage.allocate(&[])?;
+        let file_node_id = self.create_file_node(content_id)?;
+
+        self.link_child_into_parent(parent_id, parent_name, file_node_id)?;
+
+        // Set ownership to creating process
+        if let Some(user) = user_opt {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(n) = nodes.get_mut(&file_node_id) {
+                n.uid = user.uid;
+                n.gid = user.gid;
+            }
+        }
+
+        // Create handle
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            owner: pid.0,
+            node_id: file_node_id,
+            path: self.handle_path_for_events(path),
+            kind: HandleType::File {
+                options: opts.clone(),
+                deleted: false,
+            },
+        };
+
+        self.insert_handle(handle)?;
+
+        // Emit event (lazy — skips the path-to-string allocation when
+        // event tracking is disabled).
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(handle_id)
+    }
+
+    pub fn mkfifo(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        self.create_special_at_path(pid, path, SpecialNodeKind::Fifo, mode)
+    }
+
+    pub fn mknod(&self, pid: &PID, path: &Path, mode: u32, dev: u64) -> FsResult<()> {
+        let file_type = mode & platform::S_IFMT;
+        match file_type {
+            t if t == 0 || t == platform::S_IFREG => self.create_regular_via_mknod(pid, path, mode),
+            t if t == platform::S_IFIFO => {
+                self.create_special_at_path(pid, path, SpecialNodeKind::Fifo, mode)
+            }
+            t if t == platform::S_IFCHR => {
+                self.create_special_at_path(pid, path, SpecialNodeKind::CharDevice { dev }, mode)
+            }
+            t if t == platform::S_IFBLK => {
+                self.create_special_at_path(pid, path, SpecialNodeKind::BlockDevice { dev }, mode)
+            }
+            t if t == platform::S_IFSOCK => {
+                self.create_special_at_path(pid, path, SpecialNodeKind::Socket, mode)
+            }
+            _ => Err(FsError::Unsupported),
+        }
+    }
+
+    /// Open `path` and return a handle.  When the path resolves
+    /// to a lower-layer entry, this triggers `copy_up_from_lower`
+    /// *even for read-only opens* — that is intentional and the
+    /// reasoning is non-obvious; see the doc comment on
+    /// `copy_up_from_lower` for why a "read-only pass-through" fast
+    /// path that hands out a lower-layer fd directly would break
+    /// overlay coherence and must not be added here.
+    pub fn open(&self, pid: &PID, path: &Path, opts: &OpenOptions) -> FsResult<HandleId> {
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                // Permission check
+                if self.config.security.enforce_posix_permissions {
+                    let Some(user) = self.user_for_process(pid) else {
+                        return Err(FsError::AccessDenied);
+                    };
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
+                    self.log_permission_event(
+                        "open",
+                        Some(path),
+                        node,
+                        &user,
+                        opts.read,
+                        opts.write,
+                        false,
+                        None,
+                        None,
+                        None,
+                        allow,
+                    );
+                    if !allow {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
+
+                // Check share mode conflicts with existing handles
+                if self.share_mode_conflicts(node_id, opts) {
+                    return Err(FsError::AccessDenied);
+                }
+
+                // Create handle
+                let handle_id = self.allocate_handle_id();
+                let handle = Handle {
+                    id: handle_id,
+                    owner: pid.0,
+                    node_id,
+                    path: self.handle_path_for_events(path),
+                    kind: HandleType::File {
+                        options: opts.clone(),
+                        deleted: false,
+                    },
+                };
+
+                self.insert_handle(handle)?;
+                Ok(handle_id)
+            }
+            Err(FsError::NotFound) => {
+                // No upper entry — check lower filesystem in overlay mode.
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if lower_fs.stat(path).is_ok() {
+                            // Copy-up from lower to upper, then open normally.
+                            // This materializes the file so all subsequent operations
+                            // (read, write, truncate, etc.) go through the standard path.
+                            self.copy_up_from_lower(pid, path)?;
+                            return self.open(pid, path, opts);
+                        }
+                    }
+                }
+
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Open a file in a specific branch
+    pub fn open_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        opts: &OpenOptions,
+    ) -> FsResult<HandleId> {
+        // RAII guard for the temporary pid → branch binding that lets
+        // `copy_up_from_lower` (pid-based) be reused from the branch-based
+        // entry points without duplicating its long materialization logic.
+        struct TemporaryBranchBinding<'a> {
+            core: &'a FsCore,
+            pid: u32,
+            previous: Option<BranchId>,
+        }
+        impl<'a> TemporaryBranchBinding<'a> {
+            fn new(core: &'a FsCore, pid: u32, branch: BranchId) -> Self {
+                let previous = {
+                    let mut process_branches = core.process_branches.lock().unwrap();
+                    let previous = process_branches.get(&pid).copied();
+                    process_branches.insert(pid, branch);
+                    previous
+                };
+                Self {
+                    core,
+                    pid,
+                    previous,
+                }
+            }
+        }
+        impl Drop for TemporaryBranchBinding<'_> {
+            fn drop(&mut self) {
+                let mut process_branches = self.core.process_branches.lock().unwrap();
+                if let Some(prev) = self.previous {
+                    process_branches.insert(self.pid, prev);
+                } else {
+                    process_branches.remove(&self.pid);
+                }
+            }
+        }
+        let user_opt = self.user_for_process(pid);
+        match self.resolve_path_impl(branch, path, user_opt.clone()) {
+            Ok((node_id, _)) => {
+                // Permission check
+                if self.config.security.enforce_posix_permissions {
+                    let Some(user) = user_opt else {
+                        return Err(FsError::AccessDenied);
+                    };
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
+                    self.log_permission_event(
+                        "open",
+                        Some(path),
+                        node,
+                        &user,
+                        opts.read,
+                        opts.write,
+                        false,
+                        None,
+                        None,
+                        None,
+                        allow,
+                    );
+                    if !allow {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
+
+                // Check share mode conflicts with existing handles
+                if self.share_mode_conflicts(node_id, opts) {
+                    return Err(FsError::AccessDenied);
+                }
+
+                // Eager Upperization for writable opens: when the handle
+                // is being opened for write/append/truncate and the
+                // underlying stream is still sharing its `ContentId` with
+                // a snapshot or sibling branch, clone-CoW the content
+                // now so the handle is bound to a *branch-private* upper
+                // before it leaves the API.  This is required for FUSE
+                // passthrough correctness — the FUSE adapter registers
+                // the handle's backing file with the kernel via
+                // `FUSE_DEV_IOC_BACKING_OPEN`, after which kernel
+                // `read(2)`/`write(2)` calls bypass our adapter entirely
+                // and operate on that backing file directly.  Without
+                // this pre-emptive copy-up, those direct writes would
+                // mutate the shared base content and corrupt every
+                // branch and snapshot still referring to it.
+                //
+                // Spec: AgentHarborFS.md "Write path" / "Eager Upperization":
+                //   "When FD-forwarding is enabled, the system always
+                //    returns an upper handle.  If the path has not yet
+                //    been copied-up, the core creates the upper via
+                //    reflink/clone when available or by bounded copy."
+                //
+                // The check is cheap (one lock, one map lookup); the
+                // copy only fires when content was actually shared, so
+                // the common case (cargo creating a fresh refcount=1
+                // output file) does no extra work.  The regression test
+                // is `writable_open_of_shared_content_must_diverge_backing_paths`
+                // in `tests/mod.rs`.
+                if opts.write || opts.append || opts.truncate {
+                    self.eager_upperize_for_write(node_id)?;
+                }
+
+                // Create handle
+                let handle_id = self.allocate_handle_id();
+                let handle = Handle {
+                    id: handle_id,
+                    owner: pid.0,
+                    node_id,
+                    path: self.handle_path_for_events(path),
+                    kind: HandleType::File {
+                        options: opts.clone(),
+                        deleted: false,
+                    },
+                };
+
+                self.insert_handle(handle)?;
+                Ok(handle_id)
+            }
+            Err(FsError::NotFound) => {
+                // Lazy copy-up from lower: when overlay is enabled and the
+                // branch isn't sealed, a file that exists in the workspace
+                // (lower) but not yet in this branch's upper should be
+                // materialized on first open.  Without this, the FUSE /
+                // WinFSP shells see directory listings (via the lower-
+                // fallback I added to opendir_in_branch) but stat / open
+                // for every regular file fails with NotFound — that's the
+                // exact `ls -la` "?????????" sigil + bench-nim
+                // `koch.nim missing` symptom.
+                //
+                // copy_up_from_lower takes a pid and resolves its branch
+                // from `process_branches`.  The WinFSP path doesn't pid-
+                // bind processes (it dispatches per request) so we
+                // temporarily insert a binding before the call and remove
+                // it afterwards.  Hold the binding through the recursive
+                // parent copy-up — copy_up_from_lower walks up the parent
+                // chain via `resolve_path(pid, …)` and needs the same
+                // branch context throughout.
+                if !self.should_fallback_to_lower_for_branch(branch)
+                    || self.is_whiteout_in_branch(branch, path)
+                    || self.lower_fs.is_none()
+                {
+                    return Err(FsError::NotFound);
+                }
+                let bind_guard = TemporaryBranchBinding::new(self, pid.0, branch);
+                self.copy_up_from_lower(pid, path)?;
+                drop(bind_guard);
+
+                // Now that the upper has the file, repeat the open against
+                // it.  This second resolve_path_impl is guaranteed to hit
+                // the upper layer (we just materialized it).
+                let (node_id, _) = self.resolve_path_impl(branch, path, user_opt.clone())?;
+                if self.config.security.enforce_posix_permissions {
+                    let Some(user) = user_opt else {
+                        return Err(FsError::AccessDenied);
+                    };
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
+                    if !allow {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
+                if self.share_mode_conflicts(node_id, opts) {
+                    return Err(FsError::AccessDenied);
+                }
+                if opts.write || opts.append || opts.truncate {
+                    self.eager_upperize_for_write(node_id)?;
+                }
+                let handle_id = self.allocate_handle_id();
+                let handle = Handle {
+                    id: handle_id,
+                    owner: pid.0,
+                    node_id,
+                    path: self.handle_path_for_events(path),
+                    kind: HandleType::File {
+                        options: opts.clone(),
+                        deleted: false,
+                    },
+                };
+                self.insert_handle(handle)?;
+                Ok(handle_id)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Force a copy-up of every stream in `node_id` that's still sharing
+    /// its `ContentId` with another branch or snapshot.  See the comment
+    /// at the call site in `open_in_branch` for the full rationale —
+    /// briefly, this enforces the spec's "Eager Upperization" rule so
+    /// FUSE-passthrough writes can't bleed across CoW boundaries.
+    fn eager_upperize_for_write(&self, node_id: NodeId) -> FsResult<()> {
+        // First pass under the lock: collect the (stream_name, content_id)
+        // pairs that need cloning.  We can't hold the nodes lock across
+        // `storage.clone_cow` because the backstore may take its own
+        // locks; doing the clone outside avoids any chance of
+        // lock-ordering inversion under heavy concurrency.
+        let to_clone: Vec<(String, ContentId)> = {
+            let nodes = self.nodes.lock().unwrap();
+            let Some(node) = nodes.get(&node_id) else {
+                return Err(FsError::NotFound);
+            };
+            match &node.kind {
+                NodeKind::File { streams } => streams
+                    .iter()
+                    .filter(|(_, s)| self.is_content_shared(s))
+                    .map(|(name, s)| (name.clone(), s.content_id))
+                    .collect(),
+                _ => return Ok(()), // not a file — nothing to do
+            }
+        };
+
+        for (stream_name, old_content) in to_clone {
+            let new_content = self.storage.clone_cow(old_content)?;
+            // Second pass: under the lock again, re-check the stream
+            // still points at the same old content (another writer may
+            // have raced ahead of us and already cloned) and swap in
+            // the new content.  If the stream no longer matches, drop
+            // our clone — `clone_cow` already incremented refcount on
+            // the orphan, but `decrement_refcount` is currently
+            // dead-code so we accept the leak (it's bounded by the
+            // race window and dwarfed by what we'd lose in
+            // correctness if we skipped the check).
+            let mut nodes = self.nodes.lock().unwrap();
+            let Some(node) = nodes.get_mut(&node_id) else {
+                return Err(FsError::NotFound);
+            };
+            if let NodeKind::File { streams } = &mut node.kind {
+                if let Some(stream) = streams.get_mut(&stream_name) {
+                    if stream.content_id == old_content {
+                        stream.content_id = new_content;
+                        stream.mark_dirty();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check whether the current process is allowed to access a path with the requested intent.
+    pub fn check_path_access(
+        &self,
+        pid: &PID,
+        path: &Path,
+        want_read: bool,
+        want_write: bool,
+        want_exec: bool,
+    ) -> FsResult<()> {
+        if !self.config.security.enforce_posix_permissions {
+            return Ok(());
+        }
+
+        let Some(user) = self.user_for_process(pid) else {
+            return Err(FsError::AccessDenied);
+        };
+
+        let allowed = match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                if self.permissions_log_enabled() {
+                    let node_mode = format!("{:o}", node.mode);
+                    let branch_id = self.branch_for_process(pid);
+                    let groups_hash = Self::groups_identity_hash(&user.groups);
+                    debug!(
+                        target: "agentharborfs::permissions",
+                        context = "check_path_access",
+                        path = %path.display(),
+                        node_id = node.id.0,
+                        node_uid = node.uid,
+                        node_gid = node.gid,
+                        node_mode = %node_mode,
+                        node_ctime = node.times.ctime,
+                        node_ctime_nsec = node.times.ctime_nsec,
+                        branch = %branch_id,
+                        user_uid = user.uid,
+                        user_gid = user.gid,
+                        user_groups = ?user.groups,
+                        user_groups_hash = format_args!("{:016x}", groups_hash),
+                        want_read,
+                        want_write,
+                        want_exec
+                    );
+                }
+                self.allowed_for_user(node, &user, want_read, want_write, want_exec)
+            }
+            Err(FsError::NotFound)
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) =>
+            {
+                let attributes = self.lower_fs.as_ref().ok_or(FsError::NotFound)?.stat(path)?;
+                self.mode_allowed_for_user(
+                    PosixMode {
+                        owner_uid: attributes.uid,
+                        owner_gid: attributes.gid,
+                        bits: attributes.mode(),
+                    },
+                    &user,
+                    RequestedAccess {
+                        read: want_read,
+                        write: want_write,
+                        execute: want_exec,
+                    },
+                )
+            }
+            Err(err) => return Err(err),
+        };
+
+        if allowed {
+            Ok(())
+        } else {
+            Err(FsError::AccessDenied)
+        }
+    }
+
+    /// Open file for interpose mode with eager upperization
+    ///
+    /// This method implements the eager upperization policy for interposed opens:
+    /// - If the file exists only in the lower layer and is being opened read-only,
+    ///   eagerly create an upper entry using reflink (preferred) or bounded copy
+    /// - Returns a file descriptor to the upper file for direct I/O
+    /// - Falls back to FORWARDING_UNAVAILABLE error if conditions aren't met
+    ///
+    /// Opens a file and returns a platform-agnostic handle for FD forwarding in interpose mode.
+    /// On Unix, this returns a raw file descriptor; on Windows, this would return a HANDLE.
+    #[cfg(unix)]
+    pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<i64, String> {
+        self.fd_open_inner(pid, path, flags, _mode, 0)
+    }
+
+    #[cfg(unix)]
+    fn fd_open_inner(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+        _mode: u32,
+        symlink_depth: u32,
+    ) -> Result<i64, String> {
+        const MAX_SYMLINK_DEPTH: u32 = 40;
+        if symlink_depth > MAX_SYMLINK_DEPTH {
+            return Err("Too many levels of symbolic links".to_string());
+        }
+
+        // Only support interpose mode
+        if !self.config.interpose.enabled {
+            return Err("Interpose mode not enabled".to_string());
+        }
+
+        // PATH_MAX validation
+        #[cfg(target_os = "macos")]
+        const PATH_MAX: usize = 1024;
+        #[cfg(not(target_os = "macos"))]
+        const PATH_MAX: usize = 4096;
+        if path.as_os_str().len() > PATH_MAX {
+            return Err(format!("{:?}", FsError::NameTooLong));
+        }
+
+        // Convert host path to a normalized VFS path. Outside-workspace paths are handled by the
+        // PathOutsideWorkspace branch after resolve_path().
+        let vfs_path = self.effective_vfs_path(path).ok();
+
+        // Convert flags to OpenOptions for internal use
+        let has_write = (flags & platform::O_WRONLY) != 0;
+        let has_rdwr = (flags & platform::O_RDWR) != 0;
+        let read = !has_write || has_rdwr; // Read access if not write-only, or read-write
+        let write = has_write || has_rdwr; // Write access if write-only or read-write
+        let create = (flags & platform::O_CREAT) != 0;
+
+        // Support file creation and writing for interpose mode
+        let truncate = (flags & platform::O_TRUNC) != 0;
+        let append = (flags & platform::O_APPEND) != 0;
+        let excl = (flags & platform::O_EXCL) != 0;
+
+        let pid_struct = PID(pid);
+
+        // A whiteout dominates both upper VFS state and the lower layer. A
+        // stale upper node can survive long enough for resolve_path to succeed
+        // after a recursive removal; opening that node then falls back from a
+        // missing upper disk entry to the still-present lower directory. Force
+        // whiteouts through the not-found/create arm so plain opens return
+        // ENOENT and O_CREAT can recreate the entry and clear the whiteout.
+        let path_is_whiteout = self.is_whiteout(&pid_struct, path);
+        let resolved_path = if path_is_whiteout {
+            Err(FsError::NotFound)
+        } else {
+            // Use the original path because resolve_path performs its own
+            // interpose path normalization.
+            self.resolve_path(&pid_struct, path)
+        };
+        match resolved_path {
+            Ok((node_id, _)) => {
+                // O_CREAT|O_EXCL: file must not already exist
+                if create && excl {
+                    return Err("File exists".to_string());
+                }
+
+                // Check if the resolved node is a directory and enforce permissions
+                {
+                    let nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get(&node_id) {
+                        if matches!(&node.kind, NodeKind::Directory { .. }) && write {
+                            return Err("Is a directory".to_string());
+                        }
+                        // Enforce POSIX file permissions for the requested access mode
+                        if self.config.security.enforce_posix_permissions {
+                            let user_opt = self.user_for_process(&pid_struct);
+                            if let Some(user) = user_opt {
+                                let allowed =
+                                    self.allowed_for_user(node, &user, read, write, false);
+                                if !allowed {
+                                    return Err("Permission denied".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fix 3: O_NOFOLLOW - if set and node is a symlink, return ELOOP
+                let nofollow = (flags & platform::O_NOFOLLOW) != 0;
+
+                // If the resolved node is a symlink, follow it by resolving the target
+                {
+                    let nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get(&node_id) {
+                        if let NodeKind::Symlink { target } = &node.kind {
+                            if nofollow {
+                                return Err("Too many levels of symbolic links".to_string());
+                            }
+                            // Follow the symlink by recursively opening the target.
+                            // For absolute targets in interpose mode, the target is
+                            // a host path that fd_open already knows how to handle.
+                            let target_path = if Path::new(target).is_absolute() {
+                                PathBuf::from(target)
+                            } else {
+                                // Relative target: resolve relative to symlink's parent
+                                // Use the *host* path's parent so interpose path
+                                // normalization works correctly.
+                                let parent = path.parent().unwrap_or(Path::new("/"));
+                                parent.join(target)
+                            };
+                            // Lexically normalize `..` and `.` components. Without this,
+                            // the recursive call would carry the unresolved components
+                            // through to upper_path construction, and the backstore disk
+                            // does not contain the intermediate directories that POSIX
+                            // path resolution would traverse.
+                            let target_path = crate::overlay::normalize_path(&target_path);
+                            drop(nodes);
+                            return self.fd_open_inner(
+                                pid,
+                                &target_path,
+                                flags,
+                                _mode,
+                                symlink_depth + 1,
+                            );
+                        }
+                    }
+                }
+                let effective_vfs_path = vfs_path
+                    .as_deref()
+                    .ok_or("Path outside workspace unexpectedly resolved in upper layer")?;
+
+                // File exists in upper layer - open directly from backstore.
+                //
+                // Interpose mode writes new files/dirs to BOTH the backstore
+                // upper layer (via this fd_open's create branch) AND the
+                // workspace lower_dir (for `mkdir` via the new mkdir-to-disk
+                // fix, and historically for `write_at` flush paths). When the
+                // backstore upper file doesn't exist on disk — e.g. a dir
+                // created by `mkdir` lands only on the lower_dir, not the
+                // backstore — fall back to opening the same path on the
+                // lower_dir host fs. The VFS already vouches for the entry's
+                // existence (resolve_path succeeded); we just need to find
+                // SOMEWHERE on the host that holds the actual file.
+                //
+                // Without this fallback GNU `mkdir -p`'s walk-and-
+                // `open(O_DIRECTORY)` pattern fails because the daemon-
+                // created dir is on lower_dir but the daemon tries backstore
+                // upper first and propagates ENOENT.
+                if let Some(backstore) = &self.backstore {
+                    use std::os::unix::io::IntoRawFd;
+
+                    // Pick the upper-layer host path symmetric with the
+                    // create branch: HostFs backstores get
+                    // `backstore.root_path()/vfs_path`; InMemory backstores
+                    // declare themselves with an empty root_path and fall
+                    // back to the workspace `path` so the open lands on the
+                    // same kernel inode that the create branch left for
+                    // the SCM_RIGHTS twin + cached `MetadataOnlyFd`.
+                    //
+                    // Without this fallback, joining the empty backstore
+                    // root with the vfs_path produces a *relative* path
+                    // like `metadata_test.txt` which the daemon's
+                    // `open(2)` resolves against its own CWD — a different
+                    // inode (or no inode at all) than the cached fd from
+                    // the create branch.  Truncates/writes through that
+                    // bogus fd land on the wrong file, and the cached
+                    // fd's `fstat(2)` keeps reporting the original 21-byte
+                    // size after `truncate(2)` to 10 returns 0 — exactly
+                    // the `truncate verification failed: expected size=10,
+                    // got 21` failure seen in
+                    // `interpose_end_to_end_metadata_operations::case_1`
+                    // (InMemory mode).
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        backstore.root_path().join(
+                            effective_vfs_path.strip_prefix("/").unwrap_or(effective_vfs_path),
+                        )
+                    };
+
+                    let mut open_options = std::fs::OpenOptions::new();
+                    open_options.read(read);
+                    if write {
+                        open_options.write(true);
+                    }
+                    if truncate {
+                        open_options.truncate(true);
+                    }
+                    if append {
+                        open_options.append(true);
+                    }
+                    // Don't set create here - file already exists
+
+                    match open_options.open(&upper_path) {
+                        Ok(file) => Ok(file.into_raw_fd() as i64),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            // Backstore doesn't have it — try the lower_dir
+                            // host path (the original incoming `path`, which
+                            // is the absolute workspace path).
+                            match open_options.open(path) {
+                                Ok(file) => Ok(file.into_raw_fd() as i64),
+                                Err(e2) => Err(format!(
+                                    "Failed to open upper file: {} (lower fallback: {})",
+                                    e, e2
+                                )),
+                            }
+                        }
+                        Err(e) => Err(format!("Failed to open upper file: {}", e)),
+                    }
+                } else {
+                    Err("No backstore configured for interpose mode".to_string())
+                }
+            }
+            Err(FsError::NotFound) => {
+                // Check if file exists in lower layer
+                // Use vfs_path for lower_fs operations since it expects VFS-relative paths
+                if let Some(lower_fs) = &self.lower_fs {
+                    let vfs_path = vfs_path
+                        .as_deref()
+                        .ok_or("Path outside workspace unexpectedly resolved as not found")?;
+                    // A whiteout is the upper layer's authoritative statement
+                    // that this lower entry no longer exists. Treat it exactly
+                    // like a failed lower probe so a plain open returns ENOENT
+                    // while O_CREAT continues through the recreation branch.
+                    // Reopening the stale host directory here makes callers such
+                    // as GNU cp use it as an existing destination, after which
+                    // mkdirat fails because the daemon's VFS correctly considers
+                    // the whiteouted parent absent.
+                    let lower_result = if path_is_whiteout {
+                        Err(FsError::NotFound)
+                    } else {
+                        lower_fs.stat(vfs_path)
+                    };
+                    match lower_result {
+                        Ok(attrs) => {
+                            // O_CREAT|O_EXCL: file must not already exist (even in lower layer)
+                            if create && excl {
+                                return Err("File exists".to_string());
+                            }
+
+                            if attrs.is_dir {
+                                if write || truncate || append {
+                                    return Err("Is a directory".to_string());
+                                }
+
+                                let lower_root = self
+                                    .config
+                                    .overlay
+                                    .lower_root
+                                    .as_ref()
+                                    .ok_or("No lower root configured")?;
+                                let lower_path =
+                                    lower_root.join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
+
+                                let mut open_options = std::fs::OpenOptions::new();
+                                open_options.read(read);
+
+                                return match open_options.open(&lower_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!("Failed to open lower directory: {}", e)),
+                                };
+                            }
+
+                            // Check if backstore supports native reflink
+                            let backstore_supports_reflink =
+                                if let Some(backstore) = &self.backstore {
+                                    backstore.supports_native_reflink()
+                                } else {
+                                    false
+                                };
+
+                            // Large read-only lower files do not need copy-up. Open them
+                            // directly and pass the descriptor to the shim so tools like Git
+                            // can read pack files without inlining or duplicating them.
+                            if attrs.len > self.config.interpose.max_copy_bytes
+                                && !write
+                                && !truncate
+                                && !append
+                            {
+                                let lower_root = self
+                                    .config
+                                    .overlay
+                                    .lower_root
+                                    .as_ref()
+                                    .ok_or("No lower root configured")?;
+                                let lower_path =
+                                    lower_root.join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
+
+                                let mut open_options = std::fs::OpenOptions::new();
+                                open_options.read(read);
+
+                                return match open_options.open(&lower_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!("Failed to open lower file: {}", e)),
+                                };
+                            }
+
+                            // File exists in lower layer, check copy-up size limits.
+                            if attrs.len > self.config.interpose.max_copy_bytes {
+                                return Err("File too large for forwarding".to_string());
+                            }
+
+                            // Check policy requirements
+                            if self.config.interpose.require_reflink && !backstore_supports_reflink
+                            {
+                                return Err("Reflink required but not supported".to_string());
+                            }
+
+                            // Create upper entry with copy-up
+                            if let Some(backstore) = &self.backstore {
+                                // Create the upper file path using vfs_path
+                                let upper_path = backstore
+                                    .root_path()
+                                    .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
+
+                                // Ensure parent directories exist
+                                if let Some(parent) = upper_path.parent() {
+                                    if let Err(e) = std::fs::create_dir_all(parent) {
+                                        return Err(format!(
+                                            "Failed to create parent directories: {}",
+                                            e
+                                        ));
+                                    }
+                                }
+
+                                // Get the lower file path using vfs_path
+                                let lower_root = self
+                                    .config
+                                    .overlay
+                                    .lower_root
+                                    .as_ref()
+                                    .ok_or("No lower root configured")?;
+                                let lower_path =
+                                    lower_root.join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
+
+                                // Try reflink first, then copy
+                                let copy_result = if backstore_supports_reflink {
+                                    backstore.reflink(&lower_path, &upper_path)
+                                } else {
+                                    // Fallback to copy
+                                    match std::fs::copy(&lower_path, &upper_path) {
+                                        Ok(_) => Ok(()),
+                                        Err(e) => Err(FsError::Io(e)),
+                                    }
+                                };
+
+                                match copy_result {
+                                    Ok(()) | Err(FsError::AlreadyExists) => {
+                                        // Register the copied-up file in the VFS node tree so
+                                        // subsequent resolve_path() calls find it in the upper
+                                        // layer rather than re-copying from lower (which would
+                                        // overwrite any writes made through the returned fd).
+                                        // `AlreadyExists` is also success here: concurrent readers
+                                        // can race to copy up the same lower file, and the loser
+                                        // should open the upper file the winner materialized.
+                                        if let Err(e) = self.register_fd_copyup_node(
+                                            &pid_struct,
+                                            path,
+                                            vfs_path,
+                                            &attrs,
+                                        ) {
+                                            warn!(
+                                                ?vfs_path,
+                                                ?e,
+                                                "VFS node registration after fd_open copy-up failed"
+                                            );
+                                        }
+
+                                        // Now open the upper file with proper flags
+                                        use std::os::unix::io::IntoRawFd;
+
+                                        let mut open_options = std::fs::OpenOptions::new();
+                                        open_options.read(read);
+                                        if write {
+                                            open_options.write(true);
+                                        }
+                                        if truncate {
+                                            open_options.truncate(true);
+                                        }
+                                        if append {
+                                            open_options.append(true);
+                                        }
+
+                                        match open_options.open(&upper_path) {
+                                            Ok(file) => Ok(file.into_raw_fd() as i64),
+                                            Err(e) => {
+                                                Err(format!("Failed to open upper file: {}", e))
+                                            }
+                                        }
+                                    }
+                                    Err(e) => Err(format!("Failed to copy-up file: {:?}", e)),
+                                }
+                            } else {
+                                Err("No backstore configured for interpose mode".to_string())
+                            }
+                        }
+                        Err(_) => {
+                            // File not found in lower filesystem
+                            if let Some(backstore) = &self.backstore {
+                                let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                                    path.to_path_buf()
+                                } else {
+                                    backstore
+                                        .root_path()
+                                        .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path))
+                                };
+
+                                if let Ok(metadata) = std::fs::symlink_metadata(&upper_path) {
+                                    let attrs = Self::attributes_from_host_metadata(&metadata);
+                                    if let Err(e) = self.register_fd_copyup_node(
+                                        &pid_struct,
+                                        path,
+                                        vfs_path,
+                                        &attrs,
+                                    ) {
+                                        return Err(format!(
+                                            "Failed to register existing upper entry: {:?}",
+                                            e
+                                        ));
+                                    }
+
+                                    if attrs.is_dir {
+                                        if write || truncate || append {
+                                            return Err("Is a directory".to_string());
+                                        }
+
+                                        let mut open_options = std::fs::OpenOptions::new();
+                                        open_options.read(read);
+                                        return match open_options.open(&upper_path) {
+                                            Ok(file) => {
+                                                use std::os::unix::io::IntoRawFd;
+                                                Ok(file.into_raw_fd() as i64)
+                                            }
+                                            Err(e) => Err(format!(
+                                                "Failed to open upper directory: {}",
+                                                e
+                                            )),
+                                        };
+                                    }
+
+                                    let mut open_options = std::fs::OpenOptions::new();
+                                    open_options.read(read);
+                                    if write {
+                                        open_options.write(true);
+                                    }
+                                    if truncate {
+                                        open_options.truncate(true);
+                                    }
+                                    if append {
+                                        open_options.append(true);
+                                    }
+
+                                    return match open_options.open(&upper_path) {
+                                        Ok(file) => {
+                                            use std::os::unix::io::IntoRawFd;
+                                            Ok(file.into_raw_fd() as i64)
+                                        }
+                                        Err(e) => Err(format!(
+                                            "Failed to open existing upper entry: {}",
+                                            e
+                                        )),
+                                    };
+                                }
+                            }
+
+                            if create {
+                                // Create a new file in the overlay
+                                // Use vfs_path for file_name extraction, but use original path's parent
+                                // for resolve_path since it expects host paths in interpose mode
+                                let parent_host_path = path.parent().unwrap_or(Path::new("/"));
+                                let file_name = vfs_path.file_name().ok_or("Invalid file name")?;
+
+                                // Resolve parent directory using original host path.
+                                // If the parent exists only on the lower layer (e.g.
+                                // `nim-bootstrap/bin/` pre-exists on the workspace but
+                                // no in-session op has touched it yet), `resolve_path`
+                                // returns `NotFound` because the upper-VFS tree is
+                                // populated lazily. Without recovery the create here
+                                // fails with `Parent directory does not exist`, the
+                                // shim propagates ENOENT, and the toolchain — gcc/ld
+                                // writing `../bin/nim` after the csources build is
+                                // the bench-nim canonical case — sees the open fail.
+                                // Materialise the parent from lower via
+                                // `register_fd_copyup_node` (which recurses up the
+                                // chain) and retry.
+                                //
+                                // Belt and braces: if the parent doesn't exist on the
+                                // host workspace either (genuinely new path like git's
+                                // `.git/logs/HEAD` whose `.git/logs/` was never
+                                // explicitly mkdir'd), eagerly create the parent chain
+                                // on workspace lower_dir so the subsequent
+                                // lower_fs.stat probe finds it. This is symmetric with
+                                // the fd_open create branch lower-dir writethrough
+                                // that lands the file itself on workspace, and matches
+                                // POSIX `open(O_CREAT)` semantics for callers who
+                                // expect parent-dir materialization (git's
+                                // `safe_create_leading_directories` callers often
+                                // skip the explicit mkdir step assuming the file open
+                                // will fail loudly otherwise).
+                                //
+                                // Chown each newly-created parent component to the
+                                // caller's uid — std::fs::create_dir_all leaves the
+                                // new dirs owned by the daemon (root) which then
+                                // fails the daemon's own `O_CREAT in parent
+                                // directory` permission check when the caller is
+                                // a non-root sandboxed user.
+                                if let Some(lower_root) = self.config.overlay.lower_root.as_ref() {
+                                    let (uid, gid) = self
+                                        .user_for_process(&pid_struct)
+                                        .map(|u| (u.uid, u.gid))
+                                        .unwrap_or((
+                                            self.config.security.default_uid,
+                                            self.config.security.default_gid,
+                                        ));
+                                    let chown_path = |p: &Path| {
+                                        if let Ok(c) =
+                                            std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
+                                        {
+                                            unsafe {
+                                                libc::chown(
+                                                    c.as_ptr(),
+                                                    uid as libc::uid_t,
+                                                    gid as libc::gid_t,
+                                                );
+                                            }
+                                        }
+                                    };
+                                    // Walk down from lower_root, creating any
+                                    // missing component and chown'ing it.
+                                    if let Ok(rel) = parent_host_path.strip_prefix(lower_root) {
+                                        let mut cur = lower_root.to_path_buf();
+                                        for comp in rel.components() {
+                                            cur.push(comp);
+                                            if !cur.exists() && std::fs::create_dir(&cur).is_ok() {
+                                                chown_path(&cur);
+                                            }
+                                        }
+                                    } else {
+                                        // Path not under lower_root — fall back to
+                                        // std::fs::create_dir_all without chown.
+                                        let _ = std::fs::create_dir_all(parent_host_path);
+                                    }
+                                } else {
+                                    let _ = std::fs::create_dir_all(parent_host_path);
+                                }
+                                let parent_node_id = match self
+                                    .resolve_path(&pid_struct, parent_host_path)
+                                {
+                                    Ok((id, _)) => id,
+                                    Err(FsError::NotFound) => {
+                                        let parent_vfs = vfs_path
+                                            .parent()
+                                            .ok_or("Cannot derive parent for create path")?;
+                                        let materialised = self
+                                            .lower_fs
+                                            .as_ref()
+                                            .and_then(|lower| lower.stat(parent_vfs).ok())
+                                            .filter(|attrs| attrs.is_dir);
+                                        let Some(parent_attrs) = materialised else {
+                                            return Err(
+                                                "Parent directory does not exist".to_string()
+                                            );
+                                        };
+                                        if let Err(e) = self.register_fd_copyup_node(
+                                            &pid_struct,
+                                            parent_host_path,
+                                            parent_vfs,
+                                            &parent_attrs,
+                                        ) {
+                                            return Err(format!(
+                                                "Failed to materialise parent {} from lower: {:?}",
+                                                parent_host_path.display(),
+                                                e
+                                            ));
+                                        }
+                                        match self.resolve_path(&pid_struct, parent_host_path) {
+                                            Ok((id, _)) => id,
+                                            Err(e) => {
+                                                return Err(format!(
+                                                    "Parent still unresolvable after materialising from lower: {:?}",
+                                                    e
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        return Err(format!("Failed to resolve parent: {:?}", e));
+                                    }
+                                };
+
+                                // Check parent directory write permission for O_CREAT
+                                if self.config.security.enforce_posix_permissions {
+                                    if let Some(user) = self.user_for_process(&pid_struct) {
+                                        let nodes = self.nodes.lock().unwrap();
+                                        if let Some(parent_node) = nodes.get(&parent_node_id) {
+                                            if !self.allowed_for_user(
+                                                parent_node,
+                                                &user,
+                                                false,
+                                                true,
+                                                true,
+                                            ) {
+                                                return Err(format!(
+                                                    "O_CREAT in parent directory: {:?}",
+                                                    FsError::AccessDenied
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Create the file node
+                                let file_node_id = self.allocate_node_id();
+                                let (now_sec, now_nsec) = Self::current_time_components();
+
+                                // Use the creating process's identity for ownership
+                                let (file_uid, file_gid) =
+                                    if let Some(user) = self.user_for_process(&pid_struct) {
+                                        (user.uid, user.gid)
+                                    } else {
+                                        (
+                                            self.config.security.default_uid,
+                                            self.config.security.default_gid,
+                                        )
+                                    };
+
+                                // Honour the caller-supplied creation mode (open(2)'s
+                                // `mode_t` argument, passed to `fd_open` as `_mode`).
+                                // Falling back to 0o644 was masking the executable bit
+                                // that gcc/ld passes when writing a binary, so the
+                                // bench-nim script's `[ -x bin/nim ]` check would
+                                // fail even when ld had successfully produced an
+                                // ELF executable.
+                                let create_mode = if _mode == 0 { 0o644 } else { _mode & 0o7777 };
+                                let file_node = Node {
+                                    id: file_node_id,
+                                    kind: NodeKind::File {
+                                        streams: HashMap::new(),
+                                    },
+                                    times: FileTimes {
+                                        atime: now_sec,
+                                        atime_nsec: now_nsec,
+                                        mtime: now_sec,
+                                        mtime_nsec: now_nsec,
+                                        ctime: now_sec,
+                                        ctime_nsec: now_nsec,
+                                        birthtime: now_sec,
+                                        birthtime_nsec: now_nsec,
+                                    },
+                                    mode: create_mode,
+                                    uid: file_uid,
+                                    gid: file_gid,
+                                    special_kind: None,
+                                    xattrs: HashMap::new(),
+                                    acls: HashMap::new(),
+                                    flags: 0,
+                                    nlink: 1,
+                                    stable_ino: None,
+                                    #[cfg(unix)]
+                                    passthrough_fd: None,
+                                };
+
+                                // Add to nodes
+                                self.nodes.lock().unwrap().insert(file_node_id, file_node);
+
+                                // Add to parent directory
+                                {
+                                    let mut nodes = self.nodes.lock().unwrap();
+                                    if let Some(parent_node) = nodes.get_mut(&parent_node_id) {
+                                        if let NodeKind::Directory { children } =
+                                            &mut parent_node.kind
+                                        {
+                                            crate::casefold::insert(
+                                                children,
+                                                file_name.to_string_lossy().to_string(),
+                                                file_node_id,
+                                                self.case_sensitivity(),
+                                            );
+                                        } else {
+                                            return Err("Parent is not a directory".to_string());
+                                        }
+                                    } else {
+                                        return Err("Parent node not found".to_string());
+                                    }
+                                }
+
+                                // Spec: AgentHarborFS.md §"Kernel-Backstore Proxy"
+                                // and §"Interpose Mode Critical Requirements"
+                                // are explicit — new file writes go to the
+                                // backstore upper layer; the backstore path
+                                // is never visible to applications.
+                                // Application-visible kernel paths come
+                                // from the sandbox's bind-mount of
+                                // backstore_root over the workspace path
+                                // (see crates/ah-cli/src/sandbox.rs and
+                                // crates/sandbox-core/src/process/mod.rs
+                                // mount_agentharborfs_overlay).  Writing the
+                                // create to the workspace path directly
+                                // breaks that isolation: the daemon runs
+                                // outside the sandbox's mount namespace,
+                                // so `open(workspace_path)` lands the file
+                                // on the host workspace, leaking past the
+                                // sandbox.  This is the regression
+                                // exercised by
+                                // `linux_sandbox_agentharborfs_interpose_does_not_leak_writes`.
+                                if let Some(backstore) = &self.backstore {
+                                    use std::os::unix::io::IntoRawFd;
+
+                                    // For HostFs backstores `root_path()` returns the
+                                    // upper-layer host root and the create goes there
+                                    // (kernel-invisible on the host; visible inside
+                                    // the sandbox via the bind-mount of
+                                    // backstore_root over the workspace path — see
+                                    // `linux_sandbox_agentharborfs_interpose_does_not_leak_writes`).
+                                    //
+                                    // For InMemory backstores (development /
+                                    // `shared_fs_tests`'s `case_1_interpose` matrix)
+                                    // `root_path()` is the empty path: there is no
+                                    // host disk path to receive the create.  Fall
+                                    // back to the workspace lower_dir path so the
+                                    // create still hits a real inode and the kernel
+                                    // fd we ship over SCM_RIGHTS is meaningful.
+                                    // That fallback is *only* taken when the
+                                    // backstore declared itself non-disk; it does
+                                    // not weaken the HostFs isolation contract
+                                    // (HostFs is what production sandboxed interpose
+                                    // uses, and HostFs root_path is non-empty).
+                                    let upper_path = if backstore.root_path().as_os_str().is_empty()
+                                    {
+                                        path.to_path_buf()
+                                    } else {
+                                        backstore
+                                            .root_path()
+                                            .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path))
+                                    };
+
+                                    if let Some(parent) = upper_path.parent() {
+                                        if let Err(e) = std::fs::create_dir_all(parent) {
+                                            return Err(format!(
+                                                "Failed to create parent directories: {}",
+                                                e
+                                            ));
+                                        }
+                                    }
+
+                                    let mut open_options = std::fs::OpenOptions::new();
+                                    open_options.read(read);
+                                    open_options.create(true);
+                                    if write {
+                                        open_options.write(true);
+                                    }
+                                    if truncate {
+                                        open_options.truncate(true);
+                                    }
+                                    if append {
+                                        open_options.append(true);
+                                    }
+
+                                    let file = match open_options.open(&upper_path) {
+                                        Ok(f) => f,
+                                        Err(e) => {
+                                            return Err(format!(
+                                                "Failed to create new file: {}",
+                                                e
+                                            ));
+                                        }
+                                    };
+
+                                    // Set the requested creation mode on the
+                                    // backstore file so subsequent
+                                    // kernel-level access(X_OK) and exec see
+                                    // the right bits through the sandbox
+                                    // bind-mount.
+                                    {
+                                        use std::os::unix::fs::PermissionsExt;
+                                        let _ = std::fs::set_permissions(
+                                            &upper_path,
+                                            std::fs::Permissions::from_mode(create_mode & 0o7777),
+                                        );
+                                    }
+
+                                    // Chown the on-disk backstore file to the
+                                    // caller's identity.  The daemon runs as
+                                    // root, so an unqualified create yields a
+                                    // root-owned file that sandboxed
+                                    // processes (running as the host user)
+                                    // can't write to.  git's append-style
+                                    // updates (e.g. `.git/logs/HEAD`,
+                                    // `.git/index`) open with
+                                    // O_APPEND|O_WRONLY and the very first
+                                    // `write()` returns EACCES against a
+                                    // root-owned 0644 file.  Idempotent —
+                                    // chown to (uid, uid) when the daemon
+                                    // and caller are the same UID is a
+                                    // no-op.
+                                    if let Ok(c_path) = std::ffi::CString::new(
+                                        upper_path.as_os_str().as_encoded_bytes(),
+                                    ) {
+                                        unsafe {
+                                            libc::chown(
+                                                c_path.as_ptr(),
+                                                file_uid as libc::uid_t,
+                                                file_gid as libc::gid_t,
+                                            );
+                                        }
+                                    }
+
+                                    // Clear any whiteout so the new file is visible
+                                    self.clear_whiteout(&pid_struct, vfs_path);
+
+                                    // Milestone 2 (2026-06-01): open the SAME
+                                    // backstore upper path a SECOND time and
+                                    // stash the fd as a `MetadataOnlyFd` on
+                                    // the upper VFS node.  The two opens
+                                    // produce independent kernel OFDs that
+                                    // point at the same inode — so the
+                                    // daemon's stat path can answer with
+                                    // `fstat(2)` on its cached fd (seeing
+                                    // any writes the caller makes through
+                                    // the shipped fd) without sharing the
+                                    // caller's file offset.  See
+                                    // `MetadataOnlyFd` doc for the
+                                    // safety/invariant discussion.
+                                    let cached: Option<
+                                        std::sync::Arc<crate::types::MetadataOnlyFd>,
+                                    > = unsafe {
+                                        let c_path = std::ffi::CString::new(
+                                            upper_path.as_os_str().as_encoded_bytes(),
+                                        );
+                                        match c_path {
+                                            Ok(c) => {
+                                                let raw = libc::open(
+                                                    c.as_ptr(),
+                                                    libc::O_RDONLY | libc::O_CLOEXEC,
+                                                );
+                                                if raw < 0 {
+                                                    None
+                                                } else {
+                                                    Some(std::sync::Arc::new(
+                                                        crate::types::MetadataOnlyFd::from_raw_fd(
+                                                            raw,
+                                                        ),
+                                                    ))
+                                                }
+                                            }
+                                            Err(_) => None,
+                                        }
+                                    };
+                                    if let Some(arc) = cached {
+                                        let mut nodes = self.nodes.lock().unwrap();
+                                        if let Some(node) = nodes.get_mut(&file_node_id) {
+                                            node.passthrough_fd = Some(arc);
+                                        }
+                                    }
+
+                                    Ok(file.into_raw_fd() as i64)
+                                } else {
+                                    Err("No backstore configured for interpose mode".to_string())
+                                }
+                            } else {
+                                Err("File not found in lower filesystem".to_string())
+                            }
+                        }
+                    }
+                } else {
+                    Err("Overlay mode not enabled".to_string())
+                }
+            }
+            Err(FsError::PathOutsideWorkspace) => {
+                // Path is outside the workspace - handle according to path category
+                let branch_id = self.branch_for_process(&PID::new(pid));
+                let category = self.classify_path(branch_id, path);
+
+                match category {
+                    PathCategory::Blacklisted => {
+                        Err("Access denied: path is blacklisted".to_string())
+                    }
+                    PathCategory::ReadOnlyPassthrough => {
+                        // Read-only passthrough: open directly from host filesystem
+                        if write {
+                            Err(
+                                "Read-only filesystem: cannot write to path outside workspace"
+                                    .to_string(),
+                            )
+                        } else {
+                            // Open the file directly from the host filesystem
+                            match std::fs::File::open(path) {
+                                Ok(file) => {
+                                    use std::os::unix::io::IntoRawFd;
+                                    Ok(file.into_raw_fd() as i64)
+                                }
+                                Err(e) => Err(format!("Failed to open host file: {}", e)),
+                            }
+                        }
+                    }
+                    PathCategory::WritableCarveout => {
+                        // Writable carve-out: open directly from host filesystem (allow writes).
+                        //
+                        // Carry the full open-mode set so semantics like O_TRUNC, O_APPEND, and
+                        // O_EXCL match what the caller's libc open() would have done; without
+                        // them, e.g. an O_TRUNC write would leave trailing bytes from the
+                        // previous contents in place and silently corrupt overlay-style
+                        // workloads in /var/folders or /tmp.
+                        //
+                        // Additional wrinkle: the daemon runs as root, but the kernel's
+                        // `fs.protected_regular=1` hardening (enabled by default on
+                        // most distros, including NixOS) blocks root from opening a
+                        // file in a sticky directory like `/tmp` if it's owned by
+                        // another user and the open carries `O_CREAT` without
+                        // `O_EXCL`. cc1's flow (gcc → mkstemps in libc internal
+                        // __openat creates `/tmp/ccXXXXXX.s` as uid 1000, then `as`
+                        // re-opens with `O_WRONLY|O_CREAT|O_TRUNC`) hits exactly
+                        // this case and surfaces as EACCES from the kernel,
+                        // breaking essentially any toolchain that uses temp files.
+                        // Detect the file's existence and only set `create(true)`
+                        // when we actually need to create it.
+                        let file_exists = path.exists();
+                        let mut open_options = std::fs::OpenOptions::new();
+                        open_options.read(read);
+                        if write {
+                            open_options.write(true);
+                        }
+                        if truncate {
+                            open_options.truncate(true);
+                        }
+                        if append {
+                            open_options.append(true);
+                        }
+                        if create {
+                            if excl {
+                                open_options.create_new(true);
+                            } else if !file_exists {
+                                open_options.create(true);
+                            }
+                            // else: file_exists && create && !excl — skip
+                            // create() to dodge protected_regular; the file is
+                            // already there to open.
+                        }
+
+                        match open_options.open(path) {
+                            Ok(file) => {
+                                use std::os::unix::io::IntoRawFd;
+
+                                // When WE just created this carve-out file,
+                                // chown it to the caller's identity.  The
+                                // daemon runs as root, so an unqualified
+                                // create yields a root-owned file that the
+                                // sandboxed process (running as the host
+                                // user) can neither rewrite nor unlink —
+                                // `rm` of such a file fails with EPERM even
+                                // when the parent directory is writable.
+                                // This mirrors the workspace-branch chown
+                                // above (see "Chown the on-disk backstore
+                                // file to the caller's identity").  Only the
+                                // create case is chowned: a pre-existing
+                                // host file under a carve-out keeps its real
+                                // owner so we never silently re-own files the
+                                // caller doesn't own.  Idempotent when the
+                                // daemon and caller share a UID.
+                                if create && !file_exists {
+                                    if let Some(user) = self.user_for_process(&PID::new(pid)) {
+                                        if let Ok(c_path) = std::ffi::CString::new(
+                                            path.as_os_str().as_encoded_bytes(),
+                                        ) {
+                                            unsafe {
+                                                libc::chown(
+                                                    c_path.as_ptr(),
+                                                    user.uid as libc::uid_t,
+                                                    user.gid as libc::gid_t,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Ok(file.into_raw_fd() as i64)
+                            }
+                            Err(e) => Err(format!("Failed to open carve-out file: {}", e)),
+                        }
+                    }
+                    PathCategory::OverlayBackedCache => {
+                        // Spec §5.2 row 2: reads come from the host cache
+                        // (upper checked first, then host), writes copy-up
+                        // into the session upper (backstore) so the host
+                        // cache is never mutated.  We don't have a full
+                        // per-branch backstore-path resolver for arbitrary
+                        // outside-workspace paths in the Unix interpose
+                        // flow yet (the WinFsp adapter is the primary
+                        // consumer of overlay-backed caches — see M3/M4
+                        // of the Windows-Sandbox-Path-Class-Enforcement
+                        // campaign).  Route through the backstore-rooted
+                        // upper if one is configured; otherwise fall
+                        // through to a host-read for non-write intents so
+                        // pre-existing cache files remain visible.
+                        if let Some(backstore) = &self.backstore {
+                            let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                                path.to_path_buf()
+                            } else {
+                                let rel = path
+                                    .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                                    .unwrap_or(path);
+                                backstore.root_path().join(rel)
+                            };
+                            if let Some(parent) = upper_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let upper_exists = upper_path.exists();
+                            if write {
+                                let mut open_options = std::fs::OpenOptions::new();
+                                open_options.read(read).write(true);
+                                if truncate {
+                                    open_options.truncate(true);
+                                }
+                                if append {
+                                    open_options.append(true);
+                                }
+                                // Copy-up: seed the upper with host contents
+                                // on first write so the caller observes the
+                                // pre-existing cache data at offset 0
+                                // instead of a fresh empty file.
+                                if !upper_exists && !truncate && !excl {
+                                    if let Ok(bytes) = std::fs::read(path) {
+                                        let _ = std::fs::write(&upper_path, &bytes);
+                                    }
+                                }
+                                if create {
+                                    if excl {
+                                        open_options.create_new(true);
+                                    } else if !upper_path.exists() {
+                                        open_options.create(true);
+                                    }
+                                }
+                                match open_options.open(&upper_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!(
+                                        "Failed to open overlay-backed cache upper: {}",
+                                        e
+                                    )),
+                                }
+                            } else {
+                                // Read-only intent: prefer session upper if
+                                // present, else fall through to host.
+                                let read_path = if upper_exists {
+                                    upper_path
+                                } else {
+                                    path.to_path_buf()
+                                };
+                                match std::fs::File::open(&read_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!(
+                                        "Failed to open overlay-backed cache read: {}",
+                                        e
+                                    )),
+                                }
+                            }
+                        } else {
+                            Err("No backstore configured for overlay-backed cache".to_string())
+                        }
+                    }
+                    PathCategory::Workspace => {
+                        // This shouldn't happen since PathOutsideWorkspace was returned
+                        Err("Unexpected workspace path in outside-workspace handler".to_string())
+                    }
+                }
+            }
+            Err(err) => Err(format!("Failed to resolve upper file: {:?}", err)),
+        }
+    }
+
+    /// Opens a file for FD forwarding - stub for non-Unix platforms.
+    #[cfg(not(unix))]
+    pub fn fd_open(&self, _pid: u32, _path: &Path, _flags: u32, _mode: u32) -> Result<i64, String> {
+        Err("FD forwarding is only supported on Unix platforms".to_string())
+    }
+
+    /// Windows-specific FD-forwarding path resolver.
+    ///
+    /// Resolves an absolute host path into the absolute backstore path that the
+    /// AgentHarborFS daemon should open with `CreateFileW` for FD forwarding.  This
+    /// is the platform-agnostic counterpart to `fd_open` for the Windows shim
+    /// flow described in `Windows-FS-Hooks.md`: the daemon opens the
+    /// backstore file natively and then `DuplicateHandle`s the result into
+    /// the requesting process, so this resolver only needs to surface the
+    /// backstore *path* — not an open fd.
+    ///
+    /// Side effects:
+    ///   * Enforces `PathPolicyConfig.blacklisted_paths`: blacklisted paths
+    ///     return `FsError::AccessDenied` regardless of intent.
+    ///   * For workspace paths opened with write intent, eagerly upperizes
+    ///     the file (per AgentHarborFS.md:28).  If no upper entry exists yet, the
+    ///     file is copied from the lower layer into the backstore (subject
+    ///     to `interpose.max_copy_bytes`); if an upper entry already exists
+    ///     but its content is shared via CoW with another branch, the
+    ///     shared content is cloned.  Parent directories under the
+    ///     backstore root are created on demand.
+    ///   * Returns the absolute backstore path the daemon should open.  The
+    ///     `O_CREAT`/`O_EXCL` flags are honored to the extent that an
+    ///     already-existing upper entry with `O_EXCL` returns
+    ///     `FsError::AlreadyExists`.
+    ///
+    /// This method is intentionally NOT cross-platform: it returns a host
+    /// path that only makes sense to consume with native Windows file APIs
+    /// (`CreateFileW` plus `DuplicateHandle`).  The Unix shim uses
+    /// `fd_open` (above) which returns an actual fd because Unix can ship
+    /// the fd to the client via `SCM_RIGHTS`.
+    pub fn fd_open_windows_resolve(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+    ) -> Result<PathBuf, FsError> {
+        // 1. Blacklist enforcement.  Done first so a blacklisted path never
+        //    reaches the lower-FS / backstore code at all.
+        let branch_id = self.branch_for_process(&PID::new(pid));
+        let category = self.classify_path(branch_id, path);
+        if category == PathCategory::Blacklisted {
+            return Err(FsError::AccessDenied);
+        }
+
+        // 2. Only support interpose-mode opens.
+        if !self.config.interpose.enabled {
+            return Err(FsError::Unsupported);
+        }
+
+        // 3. PATH_MAX validation matches the Unix counterpart.
+        const PATH_MAX: usize = 4096;
+        if path.as_os_str().len() > PATH_MAX {
+            return Err(FsError::NameTooLong);
+        }
+
+        // 4. Decode access intent (use the same POSIX-style flag values the
+        //    shim has been sending across the wire).
+        let has_write = (flags & platform::O_WRONLY) != 0;
+        let has_rdwr = (flags & platform::O_RDWR) != 0;
+        let write = has_write || has_rdwr;
+        let create = (flags & platform::O_CREAT) != 0;
+        let excl = (flags & platform::O_EXCL) != 0;
+
+        // 5. Workspace paths require an upperized backstore entry.  Outside-
+        //    workspace categories are handled below (passthrough or refusal).
+        match category {
+            PathCategory::Workspace => {}
+            PathCategory::OverlayBackedCache => {
+                // Spec §5.2 row 2: reads from host, writes copy-up into
+                // session upper.  For reads (no write intent), return the
+                // upper path if it already exists, otherwise pass through
+                // to the host path so pre-existing cache data is visible.
+                // For writes, resolve the same backstore-rooted upper path
+                // the workspace branch would use — the daemon then opens
+                // that path with the write-capable CreateFileW below,
+                // materializing the write into the session upper.  The
+                // caller-facing WinFsp adapter (M3/M4) is responsible for
+                // seeding the upper with host content on first write; this
+                // resolver just names the backstore file.
+                let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                    path.to_path_buf()
+                } else {
+                    // Windows note: `Path::join` with an absolute right-
+                    // hand side REPLACES the left-hand side (per Rust
+                    // stdlib docs).  For an input like
+                    // `C:\Users\…\Temp\XXXX\file.txt`, a naive
+                    // `strip_prefix(MAIN_SEPARATOR_STR)` fails (there
+                    // is no leading `\` — the path starts with the
+                    // drive-letter prefix) and `backstore_root.join(path)`
+                    // yields the ORIGINAL host path.  A write would then
+                    // land on the host cache — a spec violation.  Walk
+                    // components explicitly and drop the Prefix (drive
+                    // letter / UNC) plus RootDir so the resulting
+                    // relative path always resolves under the backstore
+                    // root, regardless of platform.
+                    let mut rel = std::path::PathBuf::new();
+                    for comp in path.components() {
+                        match comp {
+                            std::path::Component::Prefix(_) | std::path::Component::RootDir => {}
+                            std::path::Component::CurDir => {}
+                            std::path::Component::ParentDir => {
+                                rel.pop();
+                            }
+                            std::path::Component::Normal(name) => rel.push(name),
+                        }
+                    }
+                    backstore.root_path().join(rel)
+                };
+                if write {
+                    if let Some(parent) = upper_path.parent() {
+                        if let Err(e) = std::fs::create_dir_all(parent) {
+                            return Err(FsError::Io(e));
+                        }
+                    }
+                    return Ok(upper_path);
+                }
+                if upper_path.exists() {
+                    return Ok(upper_path);
+                }
+                return Ok(path.to_path_buf());
+            }
+            PathCategory::ReadOnlyPassthrough => {
+                if write {
+                    return Err(FsError::ReadOnlyFilesystem);
+                }
+                return Ok(path.to_path_buf());
+            }
+            PathCategory::WritableCarveout => {
+                return Ok(path.to_path_buf());
+            }
+            PathCategory::Blacklisted => {
+                // already handled above; here for exhaustiveness
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        // 6. Compute the VFS-relative path and the absolute backstore path.
+        let vfs_path = self.effective_vfs_path(path)?;
+        let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+        let upper_path =
+            backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+
+        // 7. Materialize the parent directory chain in the backstore ONLY when
+        //    we are about to create a file / directory there.  Deferring the
+        //    `create_dir_all(parent)` call into the create branches prevents
+        //    a read-only open of a non-existent workspace path from
+        //    persistently materialising parent directories in the backstore
+        //    (bench-nim reproducer: Cygwin/MSYS bash on Windows can issue
+        //    NtCreateFile with a workspace-prefixed path whose tail is the
+        //    entire bash `-c` script text with embedded `\` separators;
+        //    unconditional `create_dir_all(parent)` would then create the
+        //    script-text-derived directory chain in the backstore, and the
+        //    top-level entry would leak into every subsequent readdir of
+        //    the workspace root as a phantom entry).  The materialization
+        //    below is a closure to avoid duplicating the same three lines
+        //    at every actual-create site.
+        let ensure_parent = |target: &Path| -> Result<(), FsError> {
+            if let Some(parent) = target.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return Err(FsError::Io(e));
+                }
+            }
+            Ok(())
+        };
+
+        let pid_struct = PID(pid);
+
+        // 8. If the upper entry already exists, this is a fast path: ensure
+        //    eager upperization (clone the shared content if any other
+        //    branch is still sharing it), materialize metadata-only
+        //    directories, and return the backstore path.
+        match self.resolve_path(&pid_struct, path) {
+            Ok((node_id, _)) => {
+                if create && excl {
+                    return Err(FsError::AlreadyExists);
+                }
+                let is_dir = {
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    matches!(node.kind, NodeKind::Directory { .. })
+                };
+                if is_dir {
+                    ensure_parent(&upper_path)?;
+                    std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                } else if write
+                    || (flags & platform::O_APPEND) != 0
+                    || (flags & platform::O_TRUNC) != 0
+                {
+                    self.eager_upperize_for_write(node_id)?;
+                }
+                Ok(upper_path)
+            }
+            Err(FsError::NotFound) => {
+                // The file may already exist in the session upper with no VFS
+                // node behind it — an unhooked NT call (typically
+                // `NtCreateFile` with a non-NULL `RootDirectory` derived from a
+                // handle the daemon forwarded) writes straight into the
+                // backstore. `readdir` merges such entries
+                // (`merge_backstore_dir_entries`) and `stat` reconciles them,
+                // so `open` has to as well: otherwise the shim reports ENOENT
+                // for a file `ls` just listed and whose bytes are on disk.
+                // This is the `git fetch` → `.git/FETCH_HEAD` case; the
+                // following `git checkout FETCH_HEAD` died with
+                // `pathspec 'FETCH_HEAD' did not match any file(s) known to
+                // git`.
+                //
+                // Runs BEFORE the lower-layer copy-up below because the upper
+                // layer shadows the lower one — copying the lower version over
+                // an already-written upper file would destroy data.
+                //
+                // `try_reconcile_unhooked_backstore_entry` deliberately does
+                // not register directories or symlinks, so only take this fast
+                // path once `resolve_path` confirms a node now exists; anything
+                // else falls through to the normal materialisation logic.
+                if let Some(reconciled) =
+                    self.try_reconcile_unhooked_backstore_entry(&pid_struct, path)
+                {
+                    if !reconciled.is_dir && !reconciled.is_symlink {
+                        if let Ok((node_id, _)) = self.resolve_path(&pid_struct, path) {
+                            if create && excl {
+                                return Err(FsError::AlreadyExists);
+                            }
+                            if write
+                                || (flags & platform::O_APPEND) != 0
+                                || (flags & platform::O_TRUNC) != 0
+                            {
+                                self.eager_upperize_for_write(node_id)?;
+                            }
+                            return Ok(upper_path);
+                        }
+                    }
+                }
+                // Try to copy-up from the lower layer.
+                if let Some(lower_fs) = &self.lower_fs {
+                    let vfs_rel = vfs_path.as_path();
+                    match lower_fs.stat(vfs_rel) {
+                        Ok(attrs) => {
+                            if create && excl {
+                                return Err(FsError::AlreadyExists);
+                            }
+                            // M3.7: directories must NOT be copy-up'd via
+                            // `std::fs::copy` (which only works on regular
+                            // files — Win32 returns Access Denied otherwise).
+                            // Instead, materialize an empty upper directory
+                            // (overlay's "this directory exists in the
+                            // merged view" marker) and return its backstore
+                            // path so the daemon's CreateFileW(...,
+                            // FILE_FLAG_BACKUP_SEMANTICS) succeeds.  No
+                            // contents are copied — the upper directory is
+                            // initially empty; readdir merges upper +
+                            // lower minus whiteouts at enumeration time.
+                            if attrs.is_dir {
+                                ensure_parent(&upper_path)?;
+                                std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                                let _ = self.register_fd_copyup_node(
+                                    &pid_struct,
+                                    path,
+                                    vfs_rel,
+                                    &attrs,
+                                );
+                                return Ok(upper_path);
+                            }
+                            if attrs.len > self.config.interpose.max_copy_bytes {
+                                return Err(FsError::Unsupported);
+                            }
+                            let lower_root = self
+                                .config
+                                .overlay
+                                .lower_root
+                                .as_ref()
+                                .ok_or(FsError::InvalidArgument)?;
+                            let lower_path =
+                                lower_root.join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
+                            ensure_parent(&upper_path)?;
+                            std::fs::copy(&lower_path, &upper_path).map_err(FsError::Io)?;
+                            // Register the new upper node so subsequent
+                            // resolve_path() calls see it as an upper entry
+                            // rather than re-copying from lower.  We do this
+                            // best-effort; the file is already materialized
+                            // on disk either way.
+                            let _ =
+                                self.register_fd_copyup_node(&pid_struct, path, vfs_rel, &attrs);
+                            Ok(upper_path)
+                        }
+                        Err(_) => {
+                            // Path doesn't exist in lower layer.  If O_CREAT
+                            // was requested, materialize the upper-layer
+                            // entry in the backstore AND register it in the
+                            // VFS metadata tree.  Without the register call
+                            // subsequent resolve_path() lookups (e.g. when a
+                            // different process opens the same path) return
+                            // NotFound and the daemon would respond with
+                            // ENOENT even though the file is sitting in
+                            // the backstore.
+                            if create {
+                                let want_dir = (flags & platform::O_DIRECTORY) != 0;
+                                ensure_parent(&upper_path)?;
+                                if want_dir {
+                                    std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                                } else {
+                                    std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                                }
+                                let mut new_attrs = synthesize_new_file_attrs();
+                                new_attrs.is_dir = want_dir;
+                                if want_dir {
+                                    new_attrs.mode_bits = 0o755;
+                                    new_attrs.nlink = 2;
+                                }
+                                let _ = self.register_fd_copyup_node(
+                                    &pid_struct,
+                                    path,
+                                    vfs_path.as_path(),
+                                    &new_attrs,
+                                );
+                                Ok(upper_path)
+                            } else {
+                                Err(FsError::NotFound)
+                            }
+                        }
+                    }
+                } else if create {
+                    let want_dir = (flags & platform::O_DIRECTORY) != 0;
+                    ensure_parent(&upper_path)?;
+                    if want_dir {
+                        std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                    } else {
+                        std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                    }
+                    let mut new_attrs = synthesize_new_file_attrs();
+                    new_attrs.is_dir = want_dir;
+                    if want_dir {
+                        new_attrs.mode_bits = 0o755;
+                        new_attrs.nlink = 2;
+                    }
+                    let _ = self.register_fd_copyup_node(
+                        &pid_struct,
+                        path,
+                        vfs_path.as_path(),
+                        &new_attrs,
+                    );
+                    Ok(upper_path)
+                } else {
+                    Err(FsError::NotFound)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Open by internal node id (adapter pathless open)
+    pub fn open_by_id(
+        &self,
+        pid: &PID,
+        node_id_u64: u64,
+        opts: &OpenOptions,
+    ) -> FsResult<HandleId> {
+        let node_id = NodeId(node_id_u64);
+
+        // Verify node exists
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let _ = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        }
+
+        // Check share mode conflicts with existing handles
+        if self.share_mode_conflicts(node_id, opts) {
+            return Err(FsError::AccessDenied);
+        }
+
+        let handle_id = self.allocate_handle_id();
+        let path = self.path_for_node(pid, node_id).unwrap_or_else(|| PathBuf::from("/unknown"));
+        let handle = Handle {
+            id: handle_id,
+            owner: pid.0,
+            node_id,
+            path,
+            kind: HandleType::File {
+                options: opts.clone(),
+                deleted: false,
+            },
+        };
+        self.insert_handle(handle)?;
+        Ok(handle_id)
+    }
+
+    /// Check if a node is shared between branches/snapshots
+    #[allow(dead_code)]
+    fn is_node_shared(&self, _node_id: NodeId) -> bool {
+        // For simplicity, assume all nodes need CoW for now
+        true
+    }
+
+    pub fn read(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> FsResult<usize> {
+        let (node_id, stream_name) = {
+            let handles = self.handles.lock().unwrap();
+            let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+            // Ensure this is a file handle
+            let options = match &handle.kind {
+                HandleType::File { options, .. } => options,
+                HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            };
+
+            // POSIX semantics: open(2) checked the file's mode against the
+            // requested access at open time. Once the handle exists with
+            // `options.read = true`, subsequent reads through it succeed even
+            // if the file's mode is later tightened (this matches the kernel
+            // behaviour every other Unix filesystem provides). The handle's
+            // own read flag below is the authoritative check.
+            let _ = pid;
+
+            if !options.read {
+                return Err(FsError::AccessDenied);
+            }
+
+            (handle.node_id, Self::get_stream_name(handle).to_string())
+        };
+
+        // Resolve the content id under `nodes`, then release it. As with
+        // `write`, `StorageBackend::read` is real blocking I/O (a `seek` +
+        // `read` on the HostFs backstore), and holding a process-global lock
+        // across it makes every other operation on the volume queue behind it
+        // — the deadlock that wedges the macOS FSKit extension.
+        let content_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+            match &node.kind {
+                NodeKind::File { streams } => {
+                    streams
+                        .get(&stream_name)
+                        .map(|stream| stream.content_id)
+                        .ok_or(FsError::NotFound)? // Stream doesn't exist
+                }
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                // Symlinks are not readable like files
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        self.storage.read(content_id, offset, buf)
+    }
+
+    pub fn write(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<usize> {
+        let (node_id, stream_name, handle_path, append) = {
+            let handles = self.handles.lock().unwrap();
+            let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+            match &handle.kind {
+                HandleType::File { options, .. } => {
+                    if !options.write {
+                        return Err(FsError::AccessDenied);
+                    }
+                    (
+                        handle.node_id,
+                        Self::get_stream_name(handle).to_string(),
+                        handle.path.clone(),
+                        options.append,
+                    )
+                }
+                HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        let user = if self.config.security.enforce_posix_permissions {
+            self.user_for_process(pid)
+        } else {
+            None
+        };
+
+        // POSIX semantics: once a file is opened for write (handle's
+        // OpenOptions::write check above), subsequent writes through that
+        // handle succeed even if the file's mode no longer permits writes
+        // for the calling user — this is what lets `open(path, O_RDWR|O_CREAT,
+        // 0444)` followed by `write()` work, as git's `index-pack` and
+        // many other tools rely on. Re-checking against the current mode
+        // here causes a write that the kernel would have permitted to fail
+        // with EACCES whenever the file's mode is later tightened (e.g.
+        // git creates pack files with mode 0444 to mark them immutable
+        // after fetch, but writes the data first).
+
+        // Validate the branch, then release `branches` immediately. Nothing
+        // below needs it, and holding it across the write would couple every
+        // write to every branch operation on the volume.
+        let current_branch_id = self.branch_for_process(pid);
+        {
+            let branches = self.branches.lock().unwrap();
+            branches.get(&current_branch_id).ok_or(FsError::NotFound)?;
+        }
+
+        // Serialize writes to THIS stream, and only this stream. That is the
+        // real requirement: POSIX O_APPEND must select EOF and write there
+        // atomically, and two concurrent first writes must not each
+        // copy-on-write the same shared content and lose one clone.
+        //
+        // Doing it with `nodes` instead — as this function used to — also
+        // serialized every unrelated operation on the volume behind each
+        // write's blocking storage I/O, which is what deadlocks the macOS
+        // FSKit extension (`mount`/`ps` hang) under a write-heavy workload.
+        let stream_lock = self.stream_write_lock(node_id, &stream_name);
+        let _stream_guard = stream_lock.lock().unwrap();
+
+        // Phase 1 — metadata only, under `nodes`. Establishes the stream and
+        // picks the offset. No storage I/O happens while the map is locked.
+        let existing = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            match &node.kind {
+                NodeKind::File { streams } => streams
+                    .get(&stream_name)
+                    .map(|entry| (entry.content_id, entry.size, self.is_content_shared(entry))),
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        let (content_id_before_cow, current_size, needs_cow) = match existing {
+            Some(found) => found,
+            None => {
+                // First write to this stream. `allocate(&[])` creates the
+                // backing object, so it is storage I/O and stays outside the
+                // map lock; the stream lock makes the create-then-insert safe.
+                let new_content_id = self.storage.allocate(&[])?;
+                let mut nodes = self.nodes.lock().unwrap();
+                let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+                match &mut node.kind {
+                    NodeKind::File { streams } => {
+                        let entry = streams
+                            .entry(stream_name.clone())
+                            .or_insert_with(|| StreamState::new(new_content_id, 0));
+                        (entry.content_id, entry.size, self.is_content_shared(entry))
+                    }
+                    NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                    NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+                }
+            }
+        };
+
+        // O_APPEND: EOF is selected here, under the stream lock, so it stays
+        // atomic with the write below even though `nodes` is not held.
+        let effective_offset = if append { current_size } else { offset };
+
+        // Phase 2 — copy-on-write break, outside `nodes`. Safe because the
+        // stream lock is held, so no other writer can observe or duplicate it.
+        // `clone_cow` can copy the whole object on backends without reflink,
+        // which is exactly the kind of work that must not pin a global lock.
+        let content_id = if needs_cow {
+            let new_content_id = self.storage.clone_cow(content_id_before_cow)?;
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
+                    entry.content_id = new_content_id;
+                }
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+            }
+            new_content_id
+        } else {
+            content_id_before_cow
+        };
+
+        // Phase 3 — the blocking storage write, holding NO global lock.
+        let written = self.storage.write(content_id, effective_offset, data)?;
+
+        // Phase 4 — publish the new size and timestamps under `nodes` again.
+        // Size is updated only after the bytes are durable in the backend, so a
+        // concurrent reader never sees a length covering unwritten bytes.
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
+                    entry.mark_dirty();
+                    entry.size = std::cmp::max(entry.size, effective_offset + written as u64);
+                }
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+            }
+
+            let (sec, nsec) = Self::current_time_components();
+            node.times.mtime = sec;
+            node.times.mtime_nsec = nsec;
+            node.times.ctime = sec;
+            node.times.ctime_nsec = nsec;
+            if let Some(user_ref) = user.as_ref() {
+                Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+            }
+        }
+
+        #[cfg(feature = "events")]
+        if written > 0 {
+            self.emit_event(EventKind::Modified {
+                path: handle_path.to_string_lossy().to_string(),
+            });
+        }
+        #[cfg(not(feature = "events"))]
+        let _ = &handle_path;
+
+        Ok(written)
+    }
+
+    pub fn fallocate(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+        mode: FallocateMode,
+        offset: u64,
+        len: u64,
+    ) -> FsResult<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (node_id, stream_name, handle_path) = {
+            let handles = self.handles.lock().unwrap();
+            let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+            match &handle.kind {
+                HandleType::File { options, .. } => {
+                    if !options.write {
+                        return Err(FsError::AccessDenied);
+                    }
+                    (
+                        handle.node_id,
+                        Self::get_stream_name(handle).to_string(),
+                        handle.path.clone(),
+                    )
+                }
+                HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        // POSIX semantics: fallocate(2) operates on an already-open FD;
+        // the kernel does not re-check file mode for each operation on
+        // a writable handle. See the matching note in `write()` —
+        // the handle's `options.write` check above is the authoritative
+        // gate, in line with what every other Unix filesystem does.
+        let user = if self.config.security.enforce_posix_permissions {
+            self.user_for_process(pid)
+        } else {
+            None
+        };
+
+        let content_id = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    if !streams.contains_key(&stream_name) {
+                        let new_content_id = self.storage.allocate(&[])?;
+                        streams.insert(stream_name.clone(), StreamState::new(new_content_id, 0));
+                    }
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
+                    if self.is_content_shared(entry) {
+                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
+                        entry.content_id = new_content_id;
+                    }
+                    entry.mark_dirty();
+                    entry.content_id
+                }
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        self.storage.fallocate(content_id, mode, offset, len)?;
+
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    if let Some(stream) = streams.get_mut(&stream_name) {
+                        if matches!(mode, FallocateMode::Allocate) {
+                            let new_size = offset.saturating_add(len);
+                            if new_size > stream.size {
+                                stream.size = new_size;
+                            }
+                        }
+                        let (sec, nsec) = Self::current_time_components();
+                        node.times.mtime = sec;
+                        node.times.mtime_nsec = nsec;
+                        node.times.ctime = sec;
+                        node.times.ctime_nsec = nsec;
+                        if let Some(user_ref) = user.as_ref() {
+                            Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+                        }
+                    }
+                }
+                _ => return Err(FsError::InvalidArgument),
+            }
+        }
+
+        #[cfg(feature = "events")]
+        {
+            self.emit_event(EventKind::Modified {
+                path: handle_path.to_string_lossy().to_string(),
+            });
+        }
+        #[cfg(not(feature = "events"))]
+        let _ = &handle_path;
+
+        Ok(())
+    }
+
+    pub fn copy_file_range(
+        &self,
+        pid: &PID,
+        src_handle: HandleId,
+        dst_handle: HandleId,
+        src_offset: u64,
+        dst_offset: u64,
+        len: u64,
+    ) -> FsResult<u64> {
+        if len == 0 {
+            return Ok(0);
+        }
+
+        let (src_info, dst_info) = {
+            let handles = self.handles.lock().unwrap();
+            let src_handle_ref = handles.get(&src_handle).ok_or(FsError::InvalidArgument)?;
+            let dst_handle_ref = handles.get(&dst_handle).ok_or(FsError::InvalidArgument)?;
+            let src_stream = match &src_handle_ref.kind {
+                HandleType::File { options, .. } => {
+                    if !options.read {
+                        return Err(FsError::AccessDenied);
+                    }
+                    Self::get_stream_name(src_handle_ref).to_string()
+                }
+                HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            };
+            let dst_stream = match &dst_handle_ref.kind {
+                HandleType::File { options, .. } => {
+                    if !options.write {
+                        return Err(FsError::AccessDenied);
+                    }
+                    Self::get_stream_name(dst_handle_ref).to_string()
+                }
+                HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            };
+            (
+                (
+                    src_handle_ref.node_id,
+                    src_stream,
+                    src_handle_ref.path.clone(),
+                ),
+                (
+                    dst_handle_ref.node_id,
+                    dst_stream,
+                    dst_handle_ref.path.clone(),
+                ),
+            )
+        };
+
+        let user = if self.config.security.enforce_posix_permissions {
+            self.user_for_process(pid)
+        } else {
+            None
+        };
+
+        if let Some(user_ref) = user.as_ref() {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&src_info.0).ok_or(FsError::NotFound)?;
+            if !self.allowed_for_user(node, user_ref, true, false, false) {
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        if let Some(user_ref) = user.as_ref() {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&dst_info.0).ok_or(FsError::NotFound)?;
+            if !self.allowed_for_user(node, user_ref, false, true, false) {
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        let src_content = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&src_info.0).ok_or(FsError::NotFound)?;
+            match &node.kind {
+                NodeKind::File { streams } => streams
+                    .get(&src_info.1)
+                    .map(|stream| stream.content_id)
+                    .ok_or(FsError::NotFound)?,
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        let dst_content = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&dst_info.0).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    let entry = streams.get_mut(&dst_info.1).ok_or(FsError::NotFound)?;
+                    if self.is_content_shared(entry) {
+                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
+                        entry.content_id = new_content_id;
+                    }
+                    entry.mark_dirty();
+                    entry.content_id
+                }
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        let copied =
+            self.storage.copy_range(src_content, src_offset, dst_content, dst_offset, len)?;
+
+        if copied == 0 {
+            return Ok(0);
+        }
+
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&dst_info.0).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    if let Some(stream) = streams.get_mut(&dst_info.1) {
+                        let target = dst_offset.saturating_add(copied);
+                        if target > stream.size {
+                            stream.size = target;
+                        }
+                        let (sec, nsec) = Self::current_time_components();
+                        node.times.mtime = sec;
+                        node.times.mtime_nsec = nsec;
+                        node.times.ctime = sec;
+                        node.times.ctime_nsec = nsec;
+                        if let Some(user_ref) = user.as_ref() {
+                            Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+                        }
+                    }
+                }
+                _ => return Err(FsError::InvalidArgument),
+            }
+        }
+
+        #[cfg(feature = "events")]
+        {
+            self.emit_event(EventKind::Modified {
+                path: dst_info.2.to_string_lossy().to_string(),
+            });
+        }
+        #[cfg(not(feature = "events"))]
+        let _ = &dst_info.2;
+
+        Ok(copied)
+    }
+
+    pub fn fsync(&self, pid: &PID, handle_id: HandleId, data_only: bool) -> FsResult<()> {
+        let (node_id, stream_name) = {
+            let handles = self.handles.lock().unwrap();
+            let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+            match &handle.kind {
+                HandleType::File { options, .. } => {
+                    if !options.write {
+                        return Err(FsError::AccessDenied);
+                    }
+                    (handle.node_id, Self::get_stream_name(handle).to_string())
+                }
+                HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        // POSIX semantics: fsync(2) on a writable handle only needs to
+        // verify the handle was opened for write (checked above). Re-
+        // checking the current file mode here would reject fsync after
+        // tools like git index-pack mark the just-written file 0444
+        // before flushing the buffered data to disk — and that's a
+        // routine git pattern, not a permission violation.
+        let _ = pid;
+
+        let content_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+            match &node.kind {
+                NodeKind::File { streams } => streams
+                    .get(&stream_name)
+                    .map(|stream| stream.content_id)
+                    .ok_or(FsError::NotFound)?,
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        self.storage.sync(content_id, data_only)
+    }
+
+    /// Check if a stream is currently shared (clean) and requires CoW before writing.
+    fn is_content_shared(&self, stream: &StreamState) -> bool {
+        stream.is_clean()
+    }
+
+    /// Get (creating if needed) the write-serialization lock for one stream.
+    ///
+    /// Returns an owned handle so the caller can drop the map lock before
+    /// acquiring the stream lock — holding the map while blocking on a stream
+    /// would just reintroduce a global choke point.
+    fn stream_write_lock(&self, node_id: NodeId, stream_name: &str) -> StreamWriteLock {
+        let mut table = self.stream_write_locks.lock().unwrap();
+        table
+            .entry((node_id, stream_name.to_string()))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Check if two lock ranges overlap
+    fn ranges_overlap(r1: &LockRange, r2: &LockRange) -> bool {
+        r1.offset < (r2.offset + r2.len) && r2.offset < (r1.offset + r1.len)
+    }
+
+    /// Check if a lock conflicts with existing locks
+    fn lock_conflicts(&self, node_id: NodeId, new_lock: &LockRange, handle_id: HandleId) -> bool {
+        let locks = self.locks.lock().unwrap();
+        if let Some(node_locks) = locks.locks.get(&node_id) {
+            for existing_lock in node_locks {
+                // For POSIX semantics, same handle cannot have conflicting locks
+                if existing_lock.handle_id == handle_id
+                    && Self::ranges_overlap(&existing_lock.range, new_lock)
+                {
+                    // Same handle: exclusive locks cannot overlap with anything
+                    // Shared locks cannot overlap with exclusive locks from same handle
+                    if existing_lock.range.kind == LockKind::Exclusive
+                        || new_lock.kind == LockKind::Exclusive
+                    {
+                        return true;
+                    }
+                }
+
+                // Different handles: check standard conflict rules
+                if existing_lock.handle_id != handle_id
+                    && Self::ranges_overlap(&existing_lock.range, new_lock)
+                {
+                    // Exclusive locks conflict with any overlapping lock
+                    // Shared locks only conflict with exclusive locks
+                    if existing_lock.range.kind == LockKind::Exclusive
+                        || new_lock.kind == LockKind::Exclusive
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns true if the provided share vector permits the specified mode.
+    #[inline]
+    fn share_allows(share: &[ShareMode], mode: ShareMode) -> bool {
+        share.is_empty() || share.contains(&mode)
+    }
+
+    /// Check if opening with given options would conflict with existing handles (Windows share modes)
+    fn share_mode_conflicts(&self, node_id: NodeId, options: &OpenOptions) -> bool {
+        let handles = self.handles.lock().unwrap();
+
+        for handle in handles.values() {
+            if handle.node_id != node_id {
+                continue;
+            }
+
+            // Only check file handles for share mode conflicts
+            match &handle.kind {
+                HandleType::File {
+                    options: handle_options,
+                    deleted,
+                } => {
+                    if *deleted {
+                        continue;
+                    }
+
+                    // Check each requested access type against existing handle's share modes
+                    if options.read && !Self::share_allows(&handle_options.share, ShareMode::Read) {
+                        return true;
+                    }
+                    if options.write && !Self::share_allows(&handle_options.share, ShareMode::Write)
+                    {
+                        return true;
+                    }
+                    if handle_options.read && !Self::share_allows(&options.share, ShareMode::Read) {
+                        return true;
+                    }
+                    if handle_options.write && !Self::share_allows(&options.share, ShareMode::Write)
+                    {
+                        return true;
+                    }
+                    // Note: Delete access conflicts are typically checked at delete time, not open time
+                }
+                HandleType::Directory { .. } => {
+                    // Directory handles don't participate in share mode conflicts
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Number of handles currently in the table.
+    ///
+    /// Exposed for the daemon's diagnostics and for the reaping regression
+    /// test, which asserts the count returns to its baseline after a client
+    /// process's connection is unregistered.
+    pub fn open_handle_count(&self) -> usize {
+        self.handles.lock().unwrap().len()
+    }
+
+    /// Release every handle owned by `pid`, returning how many were released.
+    ///
+    /// Called when a client disconnects (see
+    /// `agentharborfs-daemon`'s `unregister_connection`). A process that exits
+    /// while holding handles never sends a `close` for them — on Windows the
+    /// kernel reaps its HANDLEs directly and the interpose shim's `NtClose`
+    /// hook does not run, and on any platform a killed process cannot clean up
+    /// after itself. Without this reaper those handles occupy
+    /// `FsLimits::max_open_handles` for the daemon's lifetime.
+    ///
+    /// Mirrors [`FsCore::close`]'s bookkeeping: drops the handle and any locks
+    /// it held. It deliberately does NOT run delete-on-close side effects —
+    /// those belong to an orderly `close`, and inferring them from a crashed
+    /// process's leftovers would delete files the process never asked to
+    /// delete.
+    pub fn close_handles_for_pid(&self, pid: &PID) -> usize {
+        let mut handles = self.handles.lock().unwrap();
+        let doomed: Vec<(HandleId, NodeId)> = handles
+            .iter()
+            .filter(|(_, h)| h.owner == pid.0)
+            .map(|(id, h)| (*id, h.node_id))
+            .collect();
+        for (handle_id, _) in &doomed {
+            handles.remove(handle_id);
+        }
+        drop(handles);
+
+        // Release byte-range locks the reaped handles held, so a later opener
+        // is not blocked by a dead process's lock.
+        if !doomed.is_empty() {
+            let mut locks = self.locks.lock().unwrap();
+            for (handle_id, node_id) in &doomed {
+                if let Some(node_locks) = locks.locks.get_mut(node_id) {
+                    node_locks.retain(|lock| lock.handle_id != *handle_id);
+                    if node_locks.is_empty() {
+                        locks.locks.remove(node_id);
+                    }
+                }
+            }
+        }
+        doomed.len()
+    }
+
+    /// Get the stream name for a handle (empty string for unnamed/default stream)
+    fn get_stream_name(handle: &Handle) -> &str {
+        match &handle.kind {
+            HandleType::File { options, .. } => options.stream.as_deref().unwrap_or(""),
+            HandleType::Directory { .. } => "",
+        }
+    }
+
+    fn handle_stream_info(&self, handle_id: HandleId) -> FsResult<(NodeId, String, ContentId)> {
+        let (node_id, stream_name) = {
+            let handles = self.handles.lock().unwrap();
+            let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+            match &handle.kind {
+                HandleType::File { .. } => {
+                    (handle.node_id, Self::get_stream_name(handle).to_string())
+                }
+                HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        let content_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+            match &node.kind {
+                NodeKind::File { streams } => streams
+                    .get(&stream_name)
+                    .map(|stream| stream.content_id)
+                    .ok_or(FsError::NotFound)?,
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        Ok((node_id, stream_name, content_id))
+    }
+
+    /// Returns the filesystem path backing the default stream for a file handle, if any.
+    pub fn handle_backing_path(&self, handle_id: HandleId) -> Option<PathBuf> {
+        let (_, _, content_id) = self.handle_stream_info(handle_id).ok()?;
+        self.storage.get_content_path(content_id)
+    }
+
+    /// Open a passthrough-capable backing file for the content behind
+    /// `handle_id`.  The returned `PassthroughBackingHandle` may be
+    /// `Owned` (fresh fd, used for write-intent and append opens) or
+    /// `Shared` (Arc'd entry from the backend's handle cache, used
+    /// for read-only opens to skip the per-OPEN syscall).
+    pub fn open_passthrough_backing_file(
+        &self,
+        handle_id: HandleId,
+        options: &OpenOptions,
+    ) -> FsResult<crate::storage::PassthroughBackingHandle> {
+        let (_, _, content_id) = self.handle_stream_info(handle_id)?;
+        let write_intent = options.write || options.truncate;
+        self.storage
+            .open_backing_file_for_passthrough(content_id, write_intent, options.append)
+    }
+
+    /// Refresh the stored length metadata for a file handle from the backing storage.
+    /// Refresh the in-memory `stream.size` from disk for the node's default
+    /// stream, but only if the backstore has a real backing path (i.e. the
+    /// path-from-content-id route is non-None).  Best-effort: any error is
+    /// silently swallowed because this is invoked from the getattr hot path
+    /// and we don't want a transient stat failure to mask a real attr
+    /// lookup.
+    pub(crate) fn refresh_node_backing_size_if_passthrough(&self, node_id: NodeId) {
+        let content_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let Some(node) = nodes.get(&node_id) else {
+                return;
+            };
+            let NodeKind::File { streams } = &node.kind else {
+                return;
+            };
+            let Some(stream) = streams.get("") else {
+                return;
+            };
+            stream.content_id
+        };
+        let Some(path) = self.storage.get_content_path(content_id) else {
+            return;
+        };
+        let Ok(metadata) = fs::metadata(&path) else {
+            return;
+        };
+        let len = metadata.len();
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let Some(node) = nodes.get_mut(&node_id) else {
+            return;
+        };
+        let NodeKind::File { streams } = &mut node.kind else {
+            return;
+        };
+        if let Some(stream) = streams.get_mut("") {
+            if stream.size != len {
+                stream.size = len;
+                stream.mark_dirty();
+            }
+        }
+    }
+
+    pub fn refresh_backing_len(&self, handle_id: HandleId) -> FsResult<()> {
+        let (node_id, stream_name, content_id) = self.handle_stream_info(handle_id)?;
+        let path = self.storage.get_content_path(content_id).ok_or(FsError::Unsupported)?;
+        let metadata = fs::metadata(&path)?;
+        let len = metadata.len();
+
+        let (sec, nsec) = Self::current_time_components();
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                if let Some(stream) = streams.get_mut(&stream_name) {
+                    stream.size = len;
+                    stream.mark_dirty();
+                } else {
+                    return Err(FsError::NotFound);
+                }
+            }
+            _ => return Err(FsError::InvalidArgument),
+        }
+
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        Ok(())
+    }
+
+    pub fn close(&self, _pid: &PID, handle_id: HandleId) -> FsResult<()> {
+        let mut handles = self.handles.lock().unwrap();
+        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+        let node_id = handle.node_id;
+        let was_deleted = matches!(handle.kind, HandleType::File { deleted: true, .. });
+
+        handles.remove(&handle_id);
+
+        // Clean up any locks held by this handle
+        let mut locks = self.locks.lock().unwrap();
+        if let Some(node_locks) = locks.locks.get_mut(&node_id) {
+            node_locks.retain(|lock| lock.handle_id != handle_id);
+            if node_locks.is_empty() {
+                locks.locks.remove(&node_id);
+            }
+        }
+        drop(locks);
+
+        // If this was the last handle to a deleted file with no remaining links, remove the node
+        if was_deleted {
+            let remaining_handles = handles.values().any(|h| h.node_id == node_id);
+            if !remaining_handles && self.node_link_count(node_id) == 0 {
+                let mut nodes = self.nodes.lock().unwrap();
+                nodes.remove(&node_id);
+            }
+        }
+
+        Ok(())
+    }
+
+    // Lock operations
+    pub fn lock(&self, handle_id: HandleId, range: LockRange) -> FsResult<()> {
+        let handles = self.handles.lock().unwrap();
+        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+        let node_id = handle.node_id;
+        drop(handles);
+
+        // Check for conflicts
+        if self.lock_conflicts(node_id, &range, handle_id) {
+            return Err(FsError::Busy); // Lock conflict
+        }
+
+        // Add the lock
+        let mut locks = self.locks.lock().unwrap();
+        let node_locks = locks.locks.entry(node_id).or_default();
+        node_locks.push(ActiveLock { handle_id, range });
+
+        Ok(())
+    }
+
+    pub fn unlock(&self, handle_id: HandleId, range: LockRange) -> FsResult<()> {
+        let handles = self.handles.lock().unwrap();
+        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+        let node_id = handle.node_id;
+        drop(handles);
+
+        // Find and remove matching locks
+        let mut locks = self.locks.lock().unwrap();
+        if let Some(node_locks) = locks.locks.get_mut(&node_id) {
+            // Remove locks that match the handle and range
+            node_locks.retain(|lock| {
+                !(lock.handle_id == handle_id
+                    && lock.range.offset == range.offset
+                    && lock.range.len == range.len
+                    && lock.range.kind == range.kind)
+            });
+
+            // Clean up empty lock lists
+            if node_locks.is_empty() {
+                locks.locks.remove(&node_id);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn set_times(&self, pid: &PID, path: &Path, times: FileTimes) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        self.update_node_times(node_id, times);
+
+        // Emit Modified event for metadata change
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Modified {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    // Directory operations
+    pub fn mkdir(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        // Get parent directory and validate name length first
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        // NAME_MAX validation - reject component names > 255 bytes
+        if dir_name.len() > 255 {
+            return Err(FsError::NameTooLong);
+        }
+
+        // Interpose mode: writable carve-outs (`/tmp`, `~/.cache`, `~/.cargo`
+        // etc. — see `default_writable_carveouts` in agentharborfs-daemon) sit
+        // outside the workspace VFS tree but must accept writes. The
+        // VFS-tree-based parent-resolution path below would fail for
+        // these paths with `Parent directory does not exist` because
+        // nothing in the VFS tracks `/home/<user>` either; route
+        // carveouts directly to the host filesystem instead so e.g.
+        // nim's `mkdir($XDG_CACHE_HOME/nim/<proj>_d)`, cargo's
+        // registry mkdir, etc. work the same as they do without
+        // interpose.
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            match self.classify_path(branch_id, path) {
+                PathCategory::Blacklisted => return Err(FsError::AccessDenied),
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: writes copy-up into the session upper
+                    // (backstore) and are NEVER applied to the host cache.
+                    // Materialize the directory in the backstore-rooted
+                    // upper path so subsequent `fd_open` / `stat` calls
+                    // classified as OverlayBackedCache observe it, then
+                    // return.  The host cache directory is untouched.
+                    let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                        backstore.root_path().join(rel)
+                    };
+                    return match std::fs::create_dir_all(&upper_path) {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &upper_path,
+                                    std::fs::Permissions::from_mode(mode & 0o7777),
+                                );
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = mode;
+                            }
+                            Ok(())
+                        }
+                        Err(e) => match e.kind() {
+                            std::io::ErrorKind::AlreadyExists => Err(FsError::AlreadyExists),
+                            std::io::ErrorKind::PermissionDenied => Err(FsError::AccessDenied),
+                            _ => Err(FsError::Io(e)),
+                        },
+                    };
+                }
+                PathCategory::WritableCarveout => {
+                    // POSIX-only ownership/perm setup.  On Windows the
+                    // carveout directory inherits its ACL from the
+                    // parent and the interpose shim never asks the
+                    // daemon to chown new dirs (uid/gid have no
+                    // meaning), so we route through a `cfg(unix)` block
+                    // and leave the Windows path to plain
+                    // `std::fs::create_dir`.
+                    #[cfg(unix)]
+                    let (target_uid, target_gid) =
+                        self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
+                            self.config.security.default_uid,
+                            self.config.security.default_gid,
+                        ));
+                    #[cfg(unix)]
+                    let chown_path = |p: &Path| {
+                        // The daemon runs as root, so an unqualified
+                        // `std::fs::create_dir` produces a root-owned
+                        // directory.  Sandboxed processes that
+                        // subsequently try to write *into* that
+                        // directory (gcc/as emitting .o files into
+                        // nim's `$XDG_CACHE_HOME/nim/<proj>_d/` cache is
+                        // the bench-nim canonical case) hit EACCES
+                        // because they run as the caller's uid, not
+                        // root.  Chown the new dir to the
+                        // process-owner uid/gid passed at daemon start.
+                        if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
+                            unsafe {
+                                libc::chown(
+                                    c.as_ptr(),
+                                    target_uid as libc::uid_t,
+                                    target_gid as libc::gid_t,
+                                );
+                            }
+                        }
+                    };
+                    return match std::fs::create_dir(path) {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    path,
+                                    std::fs::Permissions::from_mode(mode & 0o7777),
+                                );
+                                chown_path(path);
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = mode;
+                            }
+                            Ok(())
+                        }
+                        Err(e) => match e.kind() {
+                            std::io::ErrorKind::AlreadyExists => {
+                                // POSIX mkdir on existing returns
+                                // EEXIST, but if the daemon previously
+                                // created the dir as root, the caller
+                                // can't write into it.  Re-chown to
+                                // the current owner uid so subsequent
+                                // writes succeed.  Idempotent.  No
+                                // analogue on Windows.
+                                #[cfg(unix)]
+                                if let Ok(meta) = std::fs::symlink_metadata(path) {
+                                    use std::os::unix::fs::MetadataExt;
+                                    if meta.uid() != target_uid {
+                                        chown_path(path);
+                                    }
+                                }
+                                Err(FsError::AlreadyExists)
+                            }
+                            std::io::ErrorKind::NotFound => Err(FsError::NotFound),
+                            std::io::ErrorKind::PermissionDenied => Err(FsError::AccessDenied),
+                            _ => Err(FsError::Io(e)),
+                        },
+                    };
+                }
+                PathCategory::ReadOnlyPassthrough => {
+                    // Outside-workspace path not in a writable carve-out.
+                    // For an mkdir, POSIX semantics demand that *existing*
+                    // directories surface as EEXIST rather than EACCES,
+                    // because every standard `mkdir -p`-style loop (and
+                    // every language stdlib `createDir`/`makedirs`/`os.MkdirAll`)
+                    // climbs the path from `/` downward, calls mkdir on
+                    // each component, and treats EEXIST as success-keep-
+                    // going. Returning EACCES on the first hit (i.e. `/`
+                    // itself, or `/home`) makes those loops bail out as
+                    // "cannot create directory", killing nim's koch cache
+                    // setup, cargo's `~/.cargo/registry/` creation, and
+                    // any other tool that walks down through unmanaged
+                    // parents into a writable carve-out leaf.
+                    //
+                    // Probe the host filesystem: if it's already a
+                    // directory, surface EEXIST; if it's a non-directory
+                    // entry (file/symlink), surface ENOTDIR so the caller
+                    // can react properly; only return AccessDenied for
+                    // genuinely missing entries that we refuse to create.
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if meta.is_dir() {
+                            return Err(FsError::AlreadyExists);
+                        }
+                        return Err(FsError::NotADirectory);
+                    }
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below.
+                }
+            }
+        }
+
+        // Check if the path already exists
+        if self.path_exists(pid, path)? {
+            return Err(FsError::AlreadyExists);
+        }
+
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
+
+        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+
+        // Permission check for parent directory write+execute access (w+x required to modify entries)
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = self.user_for_process(pid) {
+                let nodes = self.nodes.lock().unwrap();
+                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+                if !self.allowed_for_user(parent_node, &user, false, true, true) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+        }
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+
+        match &parent_node.kind {
+            NodeKind::Directory { children } => {
+                if crate::casefold::contains_key(children, dir_name, self.case_sensitivity()) {
+                    return Err(FsError::AlreadyExists);
+                }
+            }
+            NodeKind::File { .. } => return Err(FsError::NotADirectory),
+            NodeKind::Symlink { .. } => return Err(FsError::NotADirectory),
+        }
+        drop(nodes);
+
+        // Create directory node
+        let dir_node_id = self.create_directory_node()?;
+
+        // Initialize directory node ownership and mode
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(dir_node) = nodes.get_mut(&dir_node_id) {
+                if let Some(user) = self.user_for_process(pid) {
+                    dir_node.uid = user.uid;
+                    dir_node.gid = user.gid;
+                }
+                dir_node.mode = mode;
+            }
+        }
+
+        self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
+
+        // Clear any whiteout at this path since we're creating a new directory here
+        self.clear_whiteout(pid, path);
+
+        // Interpose mode (UNIX ONLY): the host filesystem is the source of
+        // truth for subsequent operations (kernel-level chdir/open/stat from
+        // sandboxed processes that don't hit our shim, or shim-routed ops
+        // that bottom out at the backstore).  Async backstore reconciliation
+        // has a window where the VFS knows about the new dir but the disk
+        // does not, and GNU `mkdir -p`'s walk-and-open-each-component
+        // pattern hits `open(O_DIRECTORY)` for a path that mkdir just
+        // created — landing in that window means ENOENT.
+        //
+        // Synchronously persist the directory to the host filesystem so the
+        // next syscall sees it, then chown to the caller's uid so processes
+        // running as the sandboxed user can write into it.  Linux sandboxes
+        // bind-mount the workspace path onto the AgentHarborFS overlay BEFORE the
+        // sandboxed process starts, so a `create_dir(<workspace>/foo)` call
+        // here lands on the overlay, not on the host underneath the mount.
+        //
+        // WINDOWS DOES NOT HAVE THAT BIND MOUNT.  The interpose-mode path
+        // delivered to the daemon IS the literal host-side workspace path
+        // (e.g. `C:\Users\<user>\AppData\Local\Temp\.tmpXXX\clone_dst`), so
+        // calling `std::fs::create_dir(path)` would create a real directory
+        // on the host workspace tempdir — the exact ISOLATION VIOLATION
+        // the `windows_sandbox_agentharborfs_interpose_*` tests guard against.
+        // On Windows the shim's exhaustive hook coverage (CreateDirectoryW,
+        // NtCreateFile with FILE_DIRECTORY_FILE, msvcrt!_wmkdir, etc.) is
+        // the contract: any subsequent syscall the sandboxed process makes
+        // is routed back through the shim and finds the entry in the VFS
+        // tree without ever touching the host.  Skip the host-side write.
+        #[cfg(unix)]
+        if self.config.interpose.enabled {
+            let host_path = self
+                .config
+                .overlay
+                .lower_root
+                .as_ref()
+                .and_then(|lower_root| {
+                    self.effective_vfs_path(path).ok().map(|vfs_path| {
+                        lower_root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path))
+                    })
+                })
+                .unwrap_or_else(|| path.to_path_buf());
+
+            if let Err(e) = std::fs::create_dir(&host_path) {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    // Log via event — actual error reporting is too aggressive
+                    // here because most failures (EACCES on read-only mount,
+                    // ENOSPC, etc.) don't invalidate the VFS state we just
+                    // built.
+                    #[cfg(feature = "events")]
+                    self.emit_event_lazy(|| EventKind::Created {
+                        path: format!("[mkdir-to-disk failed: {}]", e),
+                    });
+                }
+            } else {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &host_path,
+                    std::fs::Permissions::from_mode(mode & 0o7777),
+                );
+                let (target_uid, target_gid) =
+                    self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
+                        self.config.security.default_uid,
+                        self.config.security.default_gid,
+                    ));
+                if let Ok(c_path) = std::ffi::CString::new(host_path.as_os_str().as_encoded_bytes())
+                {
+                    unsafe {
+                        libc::chown(
+                            c_path.as_ptr(),
+                            target_uid as libc::uid_t,
+                            target_gid as libc::gid_t,
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+            let _ = pid;
+        }
+
+        // Emit event (lazy — skips the path-to-string allocation when
+        // event tracking is disabled).
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Create a directory in a specific branch
+    pub fn mkdir_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        mode: u32,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        // Check if the path already exists
+        if self.resolve_path_impl(branch, path, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        // Get parent directory
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+
+        // Permission check for parent directory write+execute access
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = &user_opt {
+                let nodes = self.nodes.lock().unwrap();
+                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+                if !self.allowed_for_user(parent_node, user, false, true, true) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+        }
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+
+        match &parent_node.kind {
+            NodeKind::Directory { children } => {
+                if crate::casefold::contains_key(children, dir_name, self.case_sensitivity()) {
+                    return Err(FsError::AlreadyExists);
+                }
+            }
+            NodeKind::File { .. } => return Err(FsError::NotADirectory),
+            NodeKind::Symlink { .. } => return Err(FsError::NotADirectory),
+        }
+        drop(nodes);
+
+        // Create directory node
+        let dir_node_id = self.create_directory_node()?;
+
+        // Initialize directory node ownership and mode
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(dir_node) = nodes.get_mut(&dir_node_id) {
+                if let Some(user) = user_opt {
+                    dir_node.uid = user.uid;
+                    dir_node.gid = user.gid;
+                }
+                dir_node.mode = mode;
+            }
+        }
+
+        self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
+
+        // Emit event (lazy — skips the path-to-string allocation when
+        // event tracking is disabled).
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    pub fn rmdir(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // Interpose mode: writable carve-outs (`/tmp`, `~/.cache`, …) are
+        // created on the host by `mkdir`'s carve-out branch, so their
+        // removal must also go straight to the host filesystem. Without
+        // this, `resolve_path` returns `PathOutsideWorkspace` and the old
+        // `Err(e) => Err(e)` arm surfaced EPERM/EACCES — `rm -rf` of a
+        // tree the sandbox created under `/tmp` failed on every
+        // directory. Symmetric with the `unlink`/`mkdir` carve-out
+        // branches. Blacklisted/read-only paths stay denied.
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            match self.classify_path(branch_id, path) {
+                PathCategory::Blacklisted => return Err(FsError::AccessDenied),
+                PathCategory::ReadOnlyPassthrough => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: mutate the session upper only, never
+                    // the host cache directory.  If the upper doesn't
+                    // exist, surface NotFound rather than removing the host
+                    // directory — a subsequent read would then still see
+                    // the host copy.
+                    let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                        backstore.root_path().join(rel)
+                    };
+                    return match std::fs::remove_dir(&upper_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
+                }
+                PathCategory::WritableCarveout => {
+                    return match std::fs::remove_dir(path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below.
+                }
+            }
+        }
+
+        match self.resolve_path(pid, path) {
+            Ok((node_id, parent_info)) => {
+                let Some((parent_id, name)) = parent_info else {
+                    return Err(FsError::Busy); // Can't rmdir the root / mount point
+                };
+
+                let node = {
+                    let nodes = self.nodes.lock().unwrap();
+                    nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+                };
+
+                match &node.kind {
+                    NodeKind::Directory { children } => {
+                        if !children.is_empty() {
+                            return Err(FsError::DirectoryNotEmpty);
+                        }
+                    }
+                    _ => return Err(FsError::NotADirectory),
+                }
+
+                self.check_dir_permissions(pid, parent_id, Some(&node))?;
+
+                self.unlink_child_from_parent(parent_id, &name);
+                self.remove_backstore_dir_for_path(path);
+                self.record_interpose_backstore_tombstone(pid, path);
+
+                // Remove the directory node itself to avoid leaking nodes
+                {
+                    let mut nodes = self.nodes.lock().unwrap();
+                    nodes.remove(&node_id);
+                }
+
+                // Emit event
+                let path_str = path.to_string_lossy().to_string();
+                #[cfg(feature = "events")]
+                self.emit_event(EventKind::Removed { path: path_str });
+
+                Ok(())
+            }
+            Err(FsError::NotFound) => {
+                // Directory not in upper layer — record whiteout if it exists in lower
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if let Ok(attrs) = lower_fs.stat(path) {
+                            if attrs.is_dir {
+                                self.record_whiteout(pid, path);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    // Optional readdir+ that includes attributes without extra getattr calls (libfuse pattern)
+    pub fn readdir_plus(&self, pid: &PID, path: &Path) -> FsResult<Vec<(DirEntry, Attributes)>> {
+        // Check if there's an upper directory
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+                match &node.kind {
+                    NodeKind::Directory { children } => {
+                        if self.config.security.enforce_posix_permissions {
+                            if let Some(user) = self.user_for_process(pid) {
+                                if !self.allowed_for_user(node, &user, true, false, true) {
+                                    return Err(FsError::AccessDenied);
+                                }
+                            }
+                        }
+
+                        // In overlay mode with unsealed branch, merge upper and lower entries.
+                        // For sealed branches (Eager), only show upper entries.
+                        if self.should_fallback_to_lower(pid) {
+                            return self.readdir_plus_overlay(pid, path, children, &nodes);
+                        }
+
+                        // Non-overlay or sealed branch: just upper entries
+                        return self.readdir_plus_upper_only(children, &nodes);
+                    }
+                    NodeKind::File { .. } => return Err(FsError::NotADirectory),
+                    NodeKind::Symlink { .. } => return Err(FsError::NotADirectory),
+                }
+            }
+            Err(FsError::NotFound) => {
+                // fall through to lower filesystem handling
+            }
+            Err(e) => return Err(e),
+        }
+
+        // No upper entry, check lower filesystem in overlay mode (only for unsealed branches)
+        if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+            if let Some(lower_fs) = &self.lower_fs {
+                let lower_entries = lower_fs.readdir(path)?;
+                // See `readdir_plus_overlay` for why the key is folded.
+                let cs = self.case_sensitivity();
+                let mut entries = HashMap::new();
+                for entry in lower_entries {
+                    let entry_path = path.join(&entry.name);
+                    // Skip whiteout entries
+                    if self.is_whiteout(pid, &entry_path) {
+                        continue;
+                    }
+                    if let Ok(attrs) = lower_fs.stat(&entry_path) {
+                        entries.insert(crate::casefold::fold_key(&entry.name, cs), (entry, attrs));
+                    }
+                }
+                self.merge_backstore_dir_entries(pid, path, &mut entries);
+                let mut result: Vec<_> = entries.into_values().collect();
+                result.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+                return Ok(result);
+            }
+        }
+
+        Err(FsError::NotFound)
+    }
+
+    fn readdir_plus_upper_only(
+        &self,
+        children: &HashMap<String, NodeId>,
+        nodes: &HashMap<NodeId, Node>,
+    ) -> FsResult<Vec<(DirEntry, Attributes)>> {
+        // Collect and sort child names for stable ordering
+        let mut names: Vec<_> = children.keys().cloned().collect();
+        names.sort();
+
+        let mut entries = Vec::new();
+        for name in names {
+            let child_id = children.get(&name).ok_or(FsError::NotFound)?;
+            let child_node = nodes.get(child_id).ok_or(FsError::NotFound)?;
+            let (is_dir, is_symlink, len) = match &child_node.kind {
+                NodeKind::Directory { .. } => (true, false, 0),
+                NodeKind::File { streams } => {
+                    // Size is the size of the unnamed stream
+                    let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
+                    (false, false, size)
+                }
+                NodeKind::Symlink { target } => (false, true, target.len() as u64),
+            };
+
+            let dir_entry = DirEntry {
+                name,
+                is_dir,
+                is_symlink,
+                len,
+            };
+
+            let perm_bits = child_node.mode & 0o777;
+            let attributes = Attributes {
+                len,
+                times: child_node.times,
+                uid: child_node.uid,
+                gid: child_node.gid,
+                is_dir,
+                is_symlink,
+                special_kind: child_node.special_kind.clone(),
+                nlink: child_node.nlink,
+                mode_user: FileMode {
+                    read: (perm_bits & 0o400) != 0,
+                    write: (perm_bits & 0o200) != 0,
+                    exec: (perm_bits & 0o100) != 0,
+                },
+                mode_group: FileMode {
+                    read: (perm_bits & 0o040) != 0,
+                    write: (perm_bits & 0o020) != 0,
+                    exec: (perm_bits & 0o010) != 0,
+                },
+                mode_other: FileMode {
+                    read: (perm_bits & 0o004) != 0,
+                    write: (perm_bits & 0o002) != 0,
+                    exec: (perm_bits & 0o001) != 0,
+                },
+                mode_bits: child_node.mode,
+            };
+
+            entries.push((dir_entry, attributes));
+        }
+        Ok(entries)
+    }
+
+    fn readdir_plus_overlay(
+        &self,
+        pid: &PID,
+        path: &Path,
+        upper_children: &HashMap<String, NodeId>,
+        nodes: &HashMap<NodeId, Node>,
+    ) -> FsResult<Vec<(DirEntry, Attributes)>> {
+        // Keyed by `casefold::fold_key`, NOT by the raw name: "upper shadows
+        // lower" has to hold under the configured case policy.  With an
+        // exact-name key under `InsensitivePreserving`, a `config` in the
+        // lower layer and a `CoNfIg` written into the upper layer both
+        // survive the merge and the directory lists one file twice — the
+        // `git init` symptom.  Each value keeps the winning entry's own
+        // `DirEntry.name`, which is the case-*preserving* half.
+        let cs = self.case_sensitivity();
+        let mut entries = HashMap::new();
+
+        // Add lower entries first (if any), skipping whiteouts
+        if let Some(lower_fs) = &self.lower_fs {
+            if let Ok(lower_dir_entries) = lower_fs.readdir(path) {
+                for entry in lower_dir_entries {
+                    let entry_path = path.join(&entry.name);
+                    // Skip entries that have been deleted (whiteout)
+                    if self.is_whiteout(pid, &entry_path) {
+                        continue;
+                    }
+                    if let Ok(attrs) = lower_fs.stat(&entry_path) {
+                        entries.insert(crate::casefold::fold_key(&entry.name, cs), (entry, attrs));
+                    }
+                }
+            }
+        }
+
+        self.merge_backstore_dir_entries(pid, path, &mut entries);
+
+        // Add/override with upper entries
+        for (name, child_id) in upper_children {
+            if let Some(child_node) = nodes.get(child_id) {
+                let (is_dir, is_symlink, len) = match &child_node.kind {
+                    NodeKind::Directory { .. } => (true, false, 0),
+                    NodeKind::File { streams } => {
+                        // Size is the size of the unnamed stream
+                        let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
+                        (false, false, size)
+                    }
+                    NodeKind::Symlink { target } => (false, true, target.len() as u64),
+                };
+
+                let dir_entry = DirEntry {
+                    name: name.clone(),
+                    is_dir,
+                    is_symlink,
+                    len,
+                };
+
+                let perm_bits = child_node.mode & 0o777;
+                let attributes = Attributes {
+                    len,
+                    times: child_node.times,
+                    uid: child_node.uid,
+                    gid: child_node.gid,
+                    is_dir,
+                    is_symlink,
+                    special_kind: child_node.special_kind.clone(),
+                    nlink: child_node.nlink,
+                    mode_user: FileMode {
+                        read: (perm_bits & 0o400) != 0,
+                        write: (perm_bits & 0o200) != 0,
+                        exec: (perm_bits & 0o100) != 0,
+                    },
+                    mode_group: FileMode {
+                        read: (perm_bits & 0o040) != 0,
+                        write: (perm_bits & 0o020) != 0,
+                        exec: (perm_bits & 0o010) != 0,
+                    },
+                    mode_other: FileMode {
+                        read: (perm_bits & 0o004) != 0,
+                        write: (perm_bits & 0o002) != 0,
+                        exec: (perm_bits & 0o001) != 0,
+                    },
+                    mode_bits: child_node.mode,
+                };
+
+                entries.insert(crate::casefold::fold_key(name, cs), (dir_entry, attributes));
+            }
+        }
+
+        // Convert to sorted vector
+        let mut result: Vec<_> = entries.into_values().collect();
+        result.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        Ok(result)
+    }
+
+    /// Like `readdir_plus`, but yields each entry's raw name bytes for adapters
+    /// that must reproduce names exactly (a name is bytes on POSIX, not
+    /// necessarily valid UTF-8).
+    ///
+    /// Delegates to `readdir_plus` and substitutes raw bytes afterwards, rather
+    /// than walking the directory itself. It used to have its own traversal that
+    /// read ONLY the upper layer, so any adapter calling it saw no lower-layer
+    /// entries at all: on an overlay mount, `ls` at the FSKit mount root omitted
+    /// every pass-through file (`test_overlay_readdir_merge`,
+    /// `test_overlay_comprehensive`). Overlay policy — whiteouts, backstore
+    /// merge, upper-shadows-lower — now exists in exactly one place, so the two
+    /// entry points cannot disagree again.
+    pub fn readdir_plus_raw(&self, pid: &PID, path: &Path) -> FsResult<Vec<(Vec<u8>, Attributes)>> {
+        let merged = self.readdir_plus(pid, path)?;
+
+        // Upper nodes may have preserved their original name bytes at create
+        // time; prefer those. Lower-layer entries only ever carry `String`
+        // names, so they pass through unchanged.
+        let raw_names: HashMap<String, Vec<u8>> = match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                match nodes.get(&node_id).map(|node| &node.kind) {
+                    Some(NodeKind::Directory { children }) => children
+                        .iter()
+                        .filter_map(|(name, child_id)| {
+                            let raw =
+                                nodes.get(child_id)?.xattrs.get("user.agentharborfs.rawname")?;
+                            Some((name.clone(), raw.clone()))
+                        })
+                        .collect(),
+                    _ => HashMap::new(),
+                }
+            }
+            // A directory that exists only in the lower layer has no upper node
+            // and therefore no preserved raw names — not an error.
+            Err(_) => HashMap::new(),
+        };
+
+        Ok(merged
+            .into_iter()
+            .map(|(entry, attrs)| {
+                let bytes =
+                    raw_names.get(&entry.name).cloned().unwrap_or_else(|| entry.name.into_bytes());
+                (bytes, attrs)
+            })
+            .collect())
+    }
+
+    /// Open a directory handle
+    pub fn opendir(&self, pid: &PID, path: &Path) -> FsResult<HandleId> {
+        // Path classification is only used in interpose mode where paths come from
+        // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
+        // all paths are VFS paths within the virtual filesystem.
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            let category = self.classify_path(branch_id, path);
+
+            match category {
+                PathCategory::Blacklisted => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::OverlayBackedCache
+                | PathCategory::WritableCarveout
+                | PathCategory::ReadOnlyPassthrough => {
+                    // Read directory from host filesystem.  For
+                    // OverlayBackedCache we prefer the session upper if the
+                    // directory has been materialized there (writes copy-up
+                    // into it), otherwise the host cache directory is
+                    // enumerated so pre-existing entries remain visible.
+                    let entries = if matches!(category, PathCategory::OverlayBackedCache) {
+                        let upper_path = self.backstore.as_ref().and_then(|bs| {
+                            if bs.root_path().as_os_str().is_empty() {
+                                None
+                            } else {
+                                let rel = path
+                                    .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                                    .unwrap_or(path);
+                                let up = bs.root_path().join(rel);
+                                if up.is_dir() { Some(up) } else { None }
+                            }
+                        });
+                        if let Some(up) = upper_path {
+                            self.readdir_from_host_filesystem(&up)?
+                        } else {
+                            self.readdir_from_host_filesystem(path)?
+                        }
+                    } else {
+                        self.readdir_from_host_filesystem(path)?
+                    };
+
+                    // Create a dummy node ID for outside-workspace directories
+                    let node_id = NodeId(0);
+
+                    // Create directory handle
+                    let handle_id = self.allocate_handle_id();
+                    let handle = Handle {
+                        id: handle_id,
+                        owner: pid.0,
+                        node_id,
+                        path: self.handle_path_for_events(path),
+                        kind: HandleType::Directory {
+                            position: 0,
+                            entries,
+                        },
+                    };
+
+                    self.insert_handle(handle)?;
+                    return Ok(handle_id);
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below
+                }
+            }
+        }
+
+        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode).
+        // Lower-only directories are valid in lazy overlay mode; `readdir_plus`
+        // already merges lower and upper entries, so don't reject a path just
+        // because it has not been materialized into the VFS tree yet.
+        let node_id = match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => Some(node_id),
+            Err(FsError::NotFound)
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
+
+        // Permission check for read access
+        if let (true, Some(node_id)) = (self.config.security.enforce_posix_permissions, node_id) {
+            let Some(user) = self.user_for_process(pid) else {
+                return Err(FsError::AccessDenied);
+            };
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let allow = self.allowed_for_user(node, &user, true, false, false);
+            self.log_permission_event(
+                "opendir",
+                Some(path),
+                node,
+                &user,
+                true,
+                false,
+                false,
+                None,
+                None,
+                None,
+                allow,
+            );
+            if !allow {
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        // Read directory entries
+        let entries = self.readdir_plus(pid, path)?;
+
+        // Create directory handle
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            owner: pid.0,
+            node_id: node_id.unwrap_or(NodeId(0)),
+            path: self.handle_path_for_events(path),
+            kind: HandleType::Directory {
+                position: 0,
+                entries: entries.into_iter().map(|(entry, _)| entry).collect(),
+            },
+        };
+
+        self.insert_handle(handle)?;
+        Ok(handle_id)
+    }
+
+    /// Read from a directory handle
+    pub fn readdir(&self, _pid: &PID, handle_id: HandleId) -> FsResult<Option<DirEntry>> {
+        let mut handles = self.handles.lock().unwrap();
+        let handle = handles.get_mut(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+        match &mut handle.kind {
+            HandleType::Directory { position, entries } => {
+                if *position >= entries.len() {
+                    Ok(None) // End of directory
+                } else {
+                    let entry = entries[*position].clone();
+                    *position += 1;
+                    Ok(Some(entry))
+                }
+            }
+            HandleType::File { .. } => Err(FsError::InvalidArgument),
+        }
+    }
+
+    /// Drain every remaining entry from a directory handle in one call.
+    ///
+    /// The agentharborfs-interpose shim's `dir_read` protocol round-trips once
+    /// per `opendir` and expects the full entry list back — `opendir`
+    /// already cached every merged upper/lower entry, so streaming them
+    /// one at a time across the IPC boundary is pure overhead and was
+    /// also the source of the readdir-returns-only-one-entry bug when
+    /// the daemon's `handle_dir_read` wrapped a single `readdir` result
+    /// in a `Vec` of length 1.
+    ///
+    /// Advances the handle's position to the end so a subsequent call
+    /// returns an empty Vec, matching POSIX `readdir` end-of-stream
+    /// semantics.
+    pub fn readdir_all(&self, _pid: &PID, handle_id: HandleId) -> FsResult<Vec<DirEntry>> {
+        let mut handles = self.handles.lock().unwrap();
+        let handle = handles.get_mut(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+        match &mut handle.kind {
+            HandleType::Directory { position, entries } => {
+                if *position >= entries.len() {
+                    return Ok(Vec::new());
+                }
+                let remaining = entries[*position..].to_vec();
+                *position = entries.len();
+                Ok(remaining)
+            }
+            HandleType::File { .. } => Err(FsError::InvalidArgument),
+        }
+    }
+
+    /// Close a directory handle
+    pub fn closedir(&self, _pid: &PID, handle_id: HandleId) -> FsResult<()> {
+        let mut handles = self.handles.lock().unwrap();
+        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+        // Ensure this is a directory handle
+        match handle.kind {
+            HandleType::Directory { .. } => {
+                handles.remove(&handle_id);
+                Ok(())
+            }
+            HandleType::File { .. } => Err(FsError::InvalidArgument),
+        }
+    }
+
+    // Extended attributes operations
+    pub fn xattr_get(&self, pid: &PID, path: &Path, name: &str) -> FsResult<Vec<u8>> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+    }
+
+    pub fn xattr_set(&self, pid: &PID, path: &Path, name: &str, value: &[u8]) -> FsResult<()> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.xattrs.insert(name.to_string(), value.to_vec());
+
+            // Emit Modified event for metadata change
+            #[cfg(feature = "events")]
+            drop(nodes); // Release lock before emitting event
+            self.emit_event(EventKind::Modified {
+                path: path.to_string_lossy().to_string(),
+            });
+
+            Ok(())
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    pub fn xattr_list(&self, pid: &PID, path: &Path) -> FsResult<Vec<String>> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        Ok(node.xattrs.keys().cloned().collect())
+    }
+
+    pub fn xattr_remove(&self, pid: &PID, path: &Path, name: &str) -> FsResult<()> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            if node.xattrs.remove(name).is_some() {
+                // Emit Modified event for metadata change
+                #[cfg(feature = "events")]
+                drop(nodes); // Release lock before emitting event
+                self.emit_event(EventKind::Modified {
+                    path: path.to_string_lossy().to_string(),
+                });
+
+                Ok(())
+            } else {
+                Err(FsError::NotFound)
+            }
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    // l* variants (don't follow symlinks - same as regular since we don't follow symlinks in resolve_path)
+    pub fn lgetxattr(&self, pid: &PID, path: &Path, name: &str) -> FsResult<Vec<u8>> {
+        self.xattr_get(pid, path, name)
+    }
+
+    pub fn lsetxattr(&self, pid: &PID, path: &Path, name: &str, value: &[u8]) -> FsResult<()> {
+        self.xattr_set(pid, path, name, value)
+    }
+
+    pub fn llistxattr(&self, pid: &PID, path: &Path) -> FsResult<Vec<String>> {
+        self.xattr_list(pid, path)
+    }
+
+    pub fn lremovexattr(&self, pid: &PID, path: &Path, name: &str) -> FsResult<()> {
+        self.xattr_remove(pid, path, name)
+    }
+
+    // f* variants (fd-based)
+    pub fn fgetxattr(&self, pid: &PID, handle_id: HandleId, name: &str) -> FsResult<Vec<u8>> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+    }
+
+    pub fn fsetxattr(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+        name: &str,
+        value: &[u8],
+    ) -> FsResult<()> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.xattrs.insert(name.to_string(), value.to_vec());
+            Ok(())
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    pub fn flistxattr(&self, pid: &PID, handle_id: HandleId) -> FsResult<Vec<String>> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        Ok(node.xattrs.keys().cloned().collect())
+    }
+
+    pub fn fremovexattr(&self, pid: &PID, handle_id: HandleId, name: &str) -> FsResult<()> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            if node.xattrs.remove(name).is_some() {
+                Ok(())
+            } else {
+                Err(FsError::NotFound)
+            }
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    // ACL operations
+    pub fn acl_get_file(&self, pid: &PID, path: &Path, acl_type: u32) -> FsResult<Vec<u8>> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        node.acls.get(&acl_type).cloned().ok_or(FsError::NotFound)
+    }
+
+    pub fn acl_set_file(
+        &self,
+        pid: &PID,
+        path: &Path,
+        acl_type: u32,
+        acl_data: &[u8],
+    ) -> FsResult<()> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.acls.insert(acl_type, acl_data.to_vec());
+            Ok(())
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    pub fn acl_get_fd(&self, pid: &PID, handle_id: HandleId, acl_type: u32) -> FsResult<Vec<u8>> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        node.acls.get(&acl_type).cloned().ok_or(FsError::NotFound)
+    }
+
+    pub fn acl_set_fd(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+        acl_type: u32,
+        acl_data: &[u8],
+    ) -> FsResult<()> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.acls.insert(acl_type, acl_data.to_vec());
+            Ok(())
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    pub fn acl_delete_def_file(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            // Remove default ACLs (ACL_TYPE_DEFAULT)
+            node.acls.remove(&1); // ACL_TYPE_DEFAULT = 1 on macOS
+            Ok(())
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    // File flags operations
+    pub fn chflags(&self, _pid: &PID, path: &Path, flags: u32) -> FsResult<()> {
+        let (node_id, _) = self.resolve_path(_pid, path)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.flags = flags;
+            Ok(())
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    pub fn lchflags(&self, pid: &PID, path: &Path, flags: u32) -> FsResult<()> {
+        // lchflags doesn't follow symlinks, same as chflags in our implementation
+        self.chflags(pid, path, flags)
+    }
+
+    pub fn fchflags(&self, pid: &PID, handle_id: HandleId, flags: u32) -> FsResult<()> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.flags = flags;
+            Ok(())
+        } else {
+            Err(FsError::NotFound)
+        }
+    }
+
+    // getattrlist/setattrlist operations (macOS bulk attribute operations)
+    pub fn getattrlist(
+        &self,
+        pid: &PID,
+        path: &Path,
+        _attr_list: &[u8],
+        _options: u32,
+    ) -> FsResult<Vec<u8>> {
+        // Resolve the path to get node information
+        let (node_id, _) = self.resolve_path(pid, path)?;
+
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        // Compute attributes directly to avoid deadlock
+        let (len, is_dir, is_symlink) = match &node.kind {
+            NodeKind::File { streams } => {
+                let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
+                (size, false, false)
+            }
+            NodeKind::Directory { .. } => (0, true, false),
+            NodeKind::Symlink { target } => (target.len() as u64, false, true),
+        };
+
+        let perm_bits = node.mode & 0o777;
+
+        let stat_data = Attributes {
+            len,
+            times: node.times,
+            uid: node.uid,
+            gid: node.gid,
+            is_dir,
+            is_symlink,
+            special_kind: node.special_kind.clone(),
+            nlink: node.nlink,
+            mode_user: FileMode {
+                read: (perm_bits & 0o400) != 0,
+                write: (perm_bits & 0o200) != 0,
+                exec: (perm_bits & 0o100) != 0,
+            },
+            mode_group: FileMode {
+                read: (perm_bits & 0o040) != 0,
+                write: (perm_bits & 0o020) != 0,
+                exec: (perm_bits & 0o010) != 0,
+            },
+            mode_other: FileMode {
+                read: (perm_bits & 0o004) != 0,
+                write: (perm_bits & 0o002) != 0,
+                exec: (perm_bits & 0o001) != 0,
+            },
+            mode_bits: node.mode,
+        };
+
+        // For now, implement a basic version that returns stat-like information
+        // In a full implementation, this would parse the attr_list and return
+        // the requested attributes in the macOS format
+
+        // Simple implementation: return the stat data as bytes
+        // This is a placeholder - real implementation would need to handle
+        // the complex macOS attrlist format properly
+        let mut result = Vec::new();
+
+        // Add basic file stat information
+        result.extend_from_slice(&stat_data.len.to_le_bytes());
+        result.extend_from_slice(&stat_data.mode().to_le_bytes());
+        result.extend_from_slice(&stat_data.uid.to_le_bytes());
+        result.extend_from_slice(&stat_data.gid.to_le_bytes());
+        result.extend_from_slice(&(stat_data.times.atime as u64).to_le_bytes());
+        result.extend_from_slice(&(stat_data.times.mtime as u64).to_le_bytes());
+        result.extend_from_slice(&(stat_data.times.ctime as u64).to_le_bytes());
+
+        // Add any xattrs if requested (simplified)
+        if !node.xattrs.is_empty() {
+            for (name, value) in &node.xattrs {
+                if name.len() <= 255 && value.len() <= 65535 {
+                    // reasonable limits
+                    result.push(name.len() as u8);
+                    result.extend_from_slice(name.as_bytes());
+                    result.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                    result.extend_from_slice(value);
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    pub fn setattrlist(
+        &self,
+        pid: &PID,
+        path: &Path,
+        _attr_list: &[u8],
+        attr_data: &[u8],
+        _options: u32,
+    ) -> FsResult<()> {
+        // Resolve the path and ensure we can write to it
+        let (node_id, _) = self.resolve_path(pid, path)?;
+
+        // Permission check for write access
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = self.user_for_process(pid) {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                if !self.allowed_for_user(node, &user, false, true, false) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+        }
+
+        // For now, implement a basic version that can set some attributes
+        // In a full implementation, this would parse the attr_list and attr_data
+        // according to the macOS format and set the appropriate attributes
+
+        // Simple implementation: if attr_data has enough bytes, try to interpret
+        // it as basic stat-like data and update the node accordingly
+        if attr_data.len() >= 8 + 4 + 4 + 8 + 8 + 8 {
+            // len + mode + uid + gid + atime + mtime + ctime
+            let mut offset = 0;
+
+            // Skip len (u64)
+            offset += 8;
+
+            // Read mode (u32)
+            let mode_bytes = &attr_data[offset..offset + 4];
+            let mode = u32::from_le_bytes(mode_bytes.try_into().unwrap());
+            offset += 4;
+
+            // Read uid (u32)
+            let uid_bytes = &attr_data[offset..offset + 4];
+            let uid = u32::from_le_bytes(uid_bytes.try_into().unwrap());
+            offset += 4;
+
+            // Read gid (u32)
+            let gid_bytes = &attr_data[offset..offset + 4];
+            let gid = u32::from_le_bytes(gid_bytes.try_into().unwrap());
+            offset += 4;
+
+            // Read timestamps (u64 each)
+            let atime_bytes = &attr_data[offset..offset + 8];
+            let atime = u64::from_le_bytes(atime_bytes.try_into().unwrap());
+            offset += 8;
+
+            let mtime_bytes = &attr_data[offset..offset + 8];
+            let mtime = u64::from_le_bytes(mtime_bytes.try_into().unwrap());
+            offset += 8;
+
+            let ctime_bytes = &attr_data[offset..offset + 8];
+            let ctime = u64::from_le_bytes(ctime_bytes.try_into().unwrap());
+
+            // Update the node with the new attributes
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&node_id) {
+                node.mode = mode;
+                node.uid = uid;
+                node.gid = gid;
+                node.times.atime = atime as i64;
+                node.times.atime_nsec = 0;
+                node.times.mtime = mtime as i64;
+                node.times.mtime_nsec = 0;
+                node.times.ctime = ctime as i64;
+                node.times.ctime_nsec = 0;
+
+                // Update change time to now
+                let (sec, nsec) = Self::current_time_components();
+                node.times.ctime = sec;
+                node.times.ctime_nsec = nsec;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn getattrlistbulk(
+        &self,
+        _pid: &PID,
+        handle_id: HandleId,
+        _attr_list: &[u8],
+        _options: u32,
+    ) -> FsResult<Vec<Vec<u8>>> {
+        // Get the directory handle
+        let handles = self.handles.lock().unwrap();
+        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+        // Ensure this is a directory handle and get children
+        let dir_node_id = handle.node_id;
+        if !matches!(handle.kind, HandleType::Directory { .. }) {
+            return Err(FsError::NotADirectory);
+        }
+        drop(handles);
+
+        // Collect attributes for all directory entries
+        let mut result = Vec::new();
+
+        let nodes = self.nodes.lock().unwrap();
+        if let Some(dir_node) = nodes.get(&dir_node_id) {
+            if let NodeKind::Directory { children } = &dir_node.kind {
+                for (name, child_node_id) in children {
+                    // Get the child node data while we have the lock
+                    if let Some(child_node) = nodes.get(child_node_id) {
+                        // Compute attributes directly without calling get_node_attributes
+                        // to avoid deadlock
+                        let (len, is_dir, is_symlink) = match &child_node.kind {
+                            NodeKind::File { streams } => {
+                                let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
+                                (size, false, false)
+                            }
+                            NodeKind::Directory { .. } => (0, true, false),
+                            NodeKind::Symlink { target } => (target.len() as u64, false, true),
+                        };
+
+                        let perm_bits = child_node.mode & 0o777;
+
+                        let attrs = Attributes {
+                            len,
+                            times: child_node.times,
+                            uid: child_node.uid,
+                            gid: child_node.gid,
+                            is_dir,
+                            is_symlink,
+                            special_kind: child_node.special_kind.clone(),
+                            nlink: child_node.nlink,
+                            mode_user: FileMode {
+                                read: (perm_bits & 0o400) != 0,
+                                write: (perm_bits & 0o200) != 0,
+                                exec: (perm_bits & 0o100) != 0,
+                            },
+                            mode_group: FileMode {
+                                read: (perm_bits & 0o040) != 0,
+                                write: (perm_bits & 0o020) != 0,
+                                exec: (perm_bits & 0o010) != 0,
+                            },
+                            mode_other: FileMode {
+                                read: (perm_bits & 0o004) != 0,
+                                write: (perm_bits & 0o002) != 0,
+                                exec: (perm_bits & 0o001) != 0,
+                            },
+                            mode_bits: child_node.mode,
+                        };
+
+                        // Format as a simple attribute record
+                        // In a real implementation, this would follow the macOS attrlistbulk format
+                        let mut entry_data = Vec::new();
+
+                        // Add entry name
+                        if name.len() <= 255 {
+                            entry_data.push(name.len() as u8);
+                            entry_data.extend_from_slice(name.as_bytes());
+
+                            // Add basic attributes
+                            entry_data.extend_from_slice(&attrs.len.to_le_bytes());
+                            entry_data.extend_from_slice(&attrs.mode().to_le_bytes());
+                            entry_data.extend_from_slice(&attrs.uid.to_le_bytes());
+                            entry_data.extend_from_slice(&attrs.gid.to_le_bytes());
+
+                            result.push(entry_data);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    // copyfile/clonefile operations (macOS high-level copy operations)
+    pub fn copyfile(
+        &self,
+        pid: &PID,
+        src_path: &Path,
+        dst_path: &Path,
+        _state: &[u8],
+        _flags: u32,
+    ) -> FsResult<()> {
+        // Resolve source path
+        let (src_node_id, _) = self.resolve_path(pid, src_path)?;
+
+        // Check if destination already exists
+        if self.path_exists(pid, dst_path)? {
+            return Err(FsError::AlreadyExists);
+        }
+
+        // Get parent directory of destination
+        let dst_parent_path = dst_path.parent().ok_or(FsError::InvalidArgument)?;
+        let dst_name = dst_path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (dst_parent_id, _) = self.resolve_path(pid, dst_parent_path)?;
+
+        // Permission checks
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = self.user_for_process(pid) {
+                let nodes = self.nodes.lock().unwrap();
+
+                // Check read access to source
+                let src_node = nodes.get(&src_node_id).ok_or(FsError::NotFound)?;
+                if !self.allowed_for_user(src_node, &user, true, false, false) {
+                    return Err(FsError::AccessDenied);
+                }
+
+                // Check write access to destination parent
+                let dst_parent_node = nodes.get(&dst_parent_id).ok_or(FsError::NotFound)?;
+                if !self.allowed_for_user(dst_parent_node, &user, false, true, true) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+        }
+
+        // Ensure source is a file
+        let nodes = self.nodes.lock().unwrap();
+        let src_node = nodes.get(&src_node_id).ok_or(FsError::NotFound)?;
+        let src_content_id = match &src_node.kind {
+            NodeKind::File { streams } => {
+                streams.get("").map(|stream| stream.content_id).ok_or(FsError::NotFound)?
+            }
+            _ => return Err(FsError::IsADirectory),
+        };
+        drop(nodes);
+
+        // Create destination file
+        let dst_content_id = self.storage.clone_cow(src_content_id)?;
+        let dst_node_id = self.create_file_node(dst_content_id)?;
+
+        // Copy attributes from source to destination
+        let src_attrs = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&src_node_id).map(|node| {
+                (
+                    node.mode,
+                    node.uid,
+                    node.gid,
+                    node.times,
+                    node.xattrs.clone(),
+                )
+            })
+        };
+
+        if let Some((mode, uid, gid, times, xattrs)) = src_attrs {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(dst_node) = nodes.get_mut(&dst_node_id) {
+                dst_node.mode = mode;
+                dst_node.uid = uid;
+                dst_node.gid = gid;
+                dst_node.times = times;
+                dst_node.xattrs = xattrs;
+                // Note: ACLs and flags are not copied in basic implementation
+            }
+        }
+
+        // Add destination to parent directory
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(parent_node) = nodes.get_mut(&dst_parent_id) {
+                if let NodeKind::Directory { children } = &mut parent_node.kind {
+                    crate::casefold::insert(
+                        children,
+                        dst_name.to_string(),
+                        dst_node_id,
+                        self.case_sensitivity(),
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn fcopyfile(
+        &self,
+        pid: &PID,
+        src_handle_id: HandleId,
+        dst_handle_id: HandleId,
+        _state: &[u8],
+        _flags: u32,
+    ) -> FsResult<()> {
+        // Get source handle
+        let handles = self.handles.lock().unwrap();
+        let src_handle = handles.get(&src_handle_id).ok_or(FsError::InvalidArgument)?;
+        let src_node_id = src_handle.node_id;
+
+        // Ensure source is a file
+        let src_content_id = match &src_handle.kind {
+            HandleType::File { .. } => {
+                let nodes = self.nodes.lock().unwrap();
+                let src_node = nodes.get(&src_node_id).ok_or(FsError::NotFound)?;
+                match &src_node.kind {
+                    NodeKind::File { streams } => {
+                        streams.get("").map(|stream| stream.content_id).ok_or(FsError::NotFound)?
+                    }
+                    _ => return Err(FsError::IsADirectory),
+                }
+            }
+            HandleType::Directory { .. } => return Err(FsError::IsADirectory),
+        };
+
+        // Get destination handle - this should be a newly created file
+        let dst_node_id = match &handles.get(&dst_handle_id) {
+            Some(handle) if matches!(handle.kind, HandleType::File { .. }) => handle.node_id,
+            _ => return Err(FsError::InvalidArgument),
+        };
+        drop(handles);
+
+        // Permission checks
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = self.user_for_process(pid) {
+                let nodes = self.nodes.lock().unwrap();
+
+                // Check read access to source
+                let src_node = nodes.get(&src_node_id).ok_or(FsError::NotFound)?;
+                if !self.allowed_for_user(src_node, &user, true, false, false) {
+                    return Err(FsError::AccessDenied);
+                }
+
+                // Check write access to destination
+                let dst_node = nodes.get(&dst_node_id).ok_or(FsError::NotFound)?;
+                if !self.allowed_for_user(dst_node, &user, false, true, false) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+        }
+
+        // Copy content using clone_cow
+        let dst_content_id = self.storage.clone_cow(src_content_id)?;
+
+        // Get source attributes
+        let src_info = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&src_node_id).and_then(|node| {
+                if let NodeKind::File { streams } = &node.kind {
+                    let src_size = streams.get("").map(|stream| stream.size).unwrap_or(0);
+                    Some((
+                        src_size,
+                        node.mode,
+                        node.uid,
+                        node.gid,
+                        node.times,
+                        node.xattrs.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+        };
+
+        // Update destination file with copied content and attributes
+        if let Some((src_size, mode, uid, gid, times, xattrs)) = src_info {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(dst_node) = nodes.get_mut(&dst_node_id) {
+                // Update the file stream with the copied content
+                if let NodeKind::File { streams } = &mut dst_node.kind {
+                    streams.insert("".to_string(), StreamState::new(dst_content_id, src_size));
+                }
+
+                // Copy attributes
+                dst_node.mode = mode;
+                dst_node.uid = uid;
+                dst_node.gid = gid;
+                dst_node.times = times;
+                dst_node.xattrs = xattrs;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn clonefile(
+        &self,
+        pid: &PID,
+        src_path: &Path,
+        dst_path: &Path,
+        _flags: u32,
+    ) -> FsResult<()> {
+        // For AgentHarborFS, clonefile works the same as copyfile since we use
+        // copy-on-write semantics for all file operations
+        self.copyfile(pid, src_path, dst_path, &[], 0)
+    }
+
+    pub fn fclonefileat(
+        &self,
+        pid: &PID,
+        src_dirfd: HandleId,
+        src_path: &Path,
+        dst_dirfd: HandleId,
+        dst_path: &Path,
+        _flags: u32,
+    ) -> FsResult<()> {
+        // For now, implement a simplified version that assumes paths are absolute
+        // or relative to current working directory. Full implementation would
+        // need proper directory-relative path resolution.
+
+        // Check that the handles are valid directory handles
+        let handles = self.handles.lock().unwrap();
+        match handles.get(&src_dirfd) {
+            Some(handle) if matches!(handle.kind, HandleType::Directory { .. }) => {}
+            _ => return Err(FsError::NotADirectory),
+        }
+        match handles.get(&dst_dirfd) {
+            Some(handle) if matches!(handle.kind, HandleType::Directory { .. }) => {}
+            _ => return Err(FsError::NotADirectory),
+        }
+        drop(handles);
+
+        // For simplified implementation, treat paths as if they're relative to root
+        // In a full implementation, we'd need to build the full path from the directory handles
+        let src_full_path = if src_path.is_absolute() {
+            src_path.to_path_buf()
+        } else {
+            PathBuf::from("/").join(src_path)
+        };
+
+        let dst_full_path = if dst_path.is_absolute() {
+            dst_path.to_path_buf()
+        } else {
+            PathBuf::from("/").join(dst_path)
+        };
+
+        // Use clonefile for the actual operation
+        self.clonefile(pid, &src_full_path, &dst_full_path, _flags)
+    }
+
+    // Alternate Data Streams operations
+    pub fn streams_list(&self, pid: &PID, path: &Path) -> FsResult<Vec<StreamSpec>> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        match &node.kind {
+            NodeKind::File { streams } => {
+                let mut stream_specs = Vec::new();
+                for stream_name in streams.keys() {
+                    if !stream_name.is_empty() {
+                        // Skip the unnamed default stream
+                        stream_specs.push(StreamSpec {
+                            name: stream_name.clone(),
+                        });
+                    }
+                }
+                Ok(stream_specs)
+            }
+            NodeKind::Directory { .. } => Err(FsError::IsADirectory),
+            NodeKind::Symlink { .. } => Err(FsError::InvalidArgument), // Symlinks don't have streams
+        }
+    }
+
+    pub fn unlink(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // Interpose mode: writable carve-outs (`/tmp`, `~/.cache`, …) live
+        // outside the workspace VFS tree, so `resolve_path` below returns
+        // `PathOutsideWorkspace` for them and the old `Err(e) => Err(e)`
+        // arm surfaced that as EPERM/EACCES — `rm` of any file the
+        // sandbox created under `/tmp` failed even though the file and its
+        // parent are caller-owned. Route carve-out unlinks straight to the
+        // host filesystem, mirroring the `WritableCarveout` branches in
+        // `mkdir`/`rmdir`/`fd_open`. Blacklisted paths stay denied.
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            match self.classify_path(branch_id, path) {
+                PathCategory::Blacklisted => return Err(FsError::AccessDenied),
+                PathCategory::ReadOnlyPassthrough => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: mutate the session upper only, never
+                    // the host cache file.  If the upper doesn't have the
+                    // file, surface NotFound; a subsequent read still sees
+                    // the host copy.  Sibling directory handling matches
+                    // the WritableCarveout arm.
+                    let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                        backstore.root_path().join(rel)
+                    };
+                    if let Ok(meta) = std::fs::symlink_metadata(&upper_path) {
+                        if meta.is_dir() {
+                            return Err(FsError::IsADirectory);
+                        }
+                    }
+                    return match std::fs::remove_file(&upper_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
+                }
+                PathCategory::WritableCarveout => {
+                    // A directory here must surface `IsADirectory` so the
+                    // daemon's POSIX `remove()` handler falls back to
+                    // `rmdir` (it keys the fallback off that error).
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if meta.is_dir() {
+                            return Err(FsError::IsADirectory);
+                        }
+                    }
+                    return match std::fs::remove_file(path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below.
+                }
+            }
+        }
+
+        match self.resolve_path(pid, path) {
+            Ok((node_id, parent_info)) => {
+                let Some((parent_id, name)) = parent_info else {
+                    return Err(FsError::InvalidArgument); // Can't unlink root
+                };
+
+                let node = {
+                    let nodes = self.nodes.lock().unwrap();
+                    nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+                };
+
+                if let NodeKind::Directory { .. } = &node.kind {
+                    return Err(FsError::IsADirectory);
+                }
+                self.check_dir_permissions(pid, parent_id, Some(&node))?;
+                self.remove_interpose_upper_file(path)?;
+
+                let mut handles = self.handles.lock().unwrap();
+                let has_open_handles = handles.values().any(|h| h.node_id == node_id);
+                let remaining_links = self.decrement_link_count(node_id);
+
+                if has_open_handles {
+                    // Mark all file handles to this file as deleted
+                    for handle in handles.values_mut() {
+                        if handle.node_id == node_id {
+                            if let HandleType::File { deleted, .. } = &mut handle.kind {
+                                *deleted = true;
+                            }
+                        }
+                    }
+                }
+                drop(handles);
+
+                let (sec, nsec) = FsCore::current_time_components();
+                {
+                    let mut nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get_mut(&node_id) {
+                        node.times.ctime = sec;
+                        node.times.ctime_nsec = nsec;
+                    }
+                    if remaining_links == 0 && !has_open_handles {
+                        // No open handles and no more directory links, remove immediately
+                        nodes.remove(&node_id);
+                    }
+                }
+
+                self.unlink_child_from_parent(parent_id, &name);
+                self.remove_backstore_file_for_path(path);
+                self.record_interpose_backstore_tombstone(pid, path);
+
+                // If the file also exists in the lower layer, record a whiteout
+                // so that stat/readdir don't fall back and "resurrect" the lower entry.
+                if self.should_fallback_to_lower(pid) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if lower_fs.stat(path).is_ok() {
+                            self.record_whiteout(pid, path);
+                        }
+                    }
+                }
+
+                // Emit event
+                let path_str = path.to_string_lossy().to_string();
+                #[cfg(feature = "events")]
+                self.emit_event(EventKind::Removed { path: path_str });
+
+                Ok(())
+            }
+            Err(FsError::NotFound) => {
+                // File not in upper layer — record a whiteout if it exists in lower
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if lower_fs.stat(path).is_ok() {
+                            self.record_whiteout(pid, path);
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Public helper to resolve path and return internal IDs for FFI consumers
+    pub fn resolve_path_public(&self, pid: &PID, path: &Path) -> FsResult<(u64, Option<u64>)> {
+        let (node_id, parent_info) = self.resolve_path(pid, path)?;
+        let parent_id = parent_info.map(|(pid, _name)| pid.0);
+        Ok((node_id.0, parent_id))
+    }
+
+    /// Public helper to resolve path within a specific branch (for FSKit /branches/<id>/path)
+    pub fn resolve_path_in_branch_public(
+        &self,
+        branch_id: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<(u64, Option<u64>)> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, parent_info) = self.resolve_path_impl(branch_id, path, user_opt)?;
+        let parent_id = parent_info.map(|(pid, _name)| pid.0);
+        Ok((node_id.0, parent_id))
+    }
+
+    /// Get the content ID and physical extent for a file in a branch.
+    /// Used by kernel-assisted I/O to report file locations on the backing device.
+    ///
+    /// Returns a vector of (device_offset, length) pairs representing the physical
+    /// extents that cover the requested byte range. Returns an empty vector if the
+    /// backend does not support physical extent mapping.
+    pub fn get_file_physical_extent(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> FsResult<Vec<(u64, u64)>> {
+        let (node_id, _) = self.resolve_path_impl(branch_id, path, None)?;
+
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        let content_id = match &node.kind {
+            NodeKind::File { streams } => {
+                let stream = streams.get("").ok_or(FsError::NotFound)?;
+                stream.content_id
+            }
+            _ => return Err(FsError::InvalidArgument),
+        };
+        drop(nodes);
+
+        let extent = match self.storage.get_physical_extent(content_id) {
+            Some(ext) => ext,
+            None => return Ok(vec![]),
+        };
+
+        let (dev_offset, dev_length) = extent;
+
+        // Clamp the requested range to the file's actual data
+        if offset >= dev_length {
+            return Ok(vec![]);
+        }
+        let available = dev_length - offset;
+        let clamped_length = if length == 0 {
+            available
+        } else {
+            std::cmp::min(length, available)
+        };
+
+        Ok(vec![(dev_offset + offset, clamped_length)])
+    }
+
+    /// Blockmap a file for kernel-offloaded I/O (FSKit `blockmapFile`).
+    ///
+    /// For writes: triggers COW if needed, allocates device extents.
+    /// For reads: resolves extent chain (including COW fallthrough).
+    ///
+    /// Returns `(device_offset, length)` tuples suitable for packing
+    /// into `FSExtentPacker`.
+    pub fn blockmap_file(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        offset: u64,
+        length: u64,
+        is_write: bool,
+    ) -> FsResult<Vec<(u64, u64)>> {
+        tracing::debug!(
+            "blockmap_file: branch={:?} path={:?} offset={} length={} is_write={}",
+            branch_id,
+            path,
+            offset,
+            length,
+            is_write
+        );
+        let (node_id, _) = self.resolve_path_impl(branch_id, path, None)?;
+
+        let content_id = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    let stream = streams.get_mut("").ok_or(FsError::NotFound)?;
+                    if is_write && self.is_content_shared(stream) {
+                        // COW trigger: create independent copy for writes.
+                        let new_content_id = self.storage.clone_cow(stream.content_id)?;
+                        stream.content_id = new_content_id;
+                        stream.mark_dirty();
+                    } else if is_write {
+                        stream.mark_dirty();
+                    }
+                    stream.content_id
+                }
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        // Delegate to the DeviceAllocatorBackend if available.
+        if let Some(device_alloc) =
+            self.storage
+                .as_any()
+                .downcast_ref::<crate::device_allocator::DeviceAllocatorBackend>()
+        {
+            return device_alloc.blockmap_file(branch_id, content_id, offset, length, is_write);
+        }
+
+        // Fallback: use get_physical_extent for non-device backends.
+        if is_write {
+            // For non-device backends, grow the file if needed.
+            let end = offset + length;
+            self.storage.truncate(content_id, end)?;
+        }
+        match self.storage.get_physical_extent(content_id) {
+            Some((dev_offset, dev_length)) => {
+                if offset >= dev_length {
+                    return Ok(vec![]);
+                }
+                let available = dev_length - offset;
+                let clamped = if length == 0 {
+                    available
+                } else {
+                    std::cmp::min(length, available)
+                };
+                Ok(vec![(dev_offset + offset, clamped)])
+            }
+            None => Ok(vec![]),
+        }
+    }
+
+    /// Notify the VFS that kernel I/O completed (FSKit `completeIO`).
+    ///
+    /// Updates file size metadata after the kernel wrote directly to the
+    /// block device, bypassing the VFS write path.
+    pub fn complete_io(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        offset: u64,
+        length: u64,
+        is_write: bool,
+    ) -> FsResult<()> {
+        if !is_write {
+            return Ok(());
+        }
+
+        let (node_id, _) = self.resolve_path_impl(branch_id, path, None)?;
+        let new_end = offset + length;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        if let NodeKind::File { streams } = &mut node.kind {
+            if let Some(stream) = streams.get_mut("") {
+                if new_end > stream.size {
+                    stream.size = new_end;
+                }
+                if let Some(device_alloc) =
+                    self.storage
+                        .as_any()
+                        .downcast_ref::<crate::device_allocator::DeviceAllocatorBackend>()
+                {
+                    device_alloc.complete_io(stream.content_id, offset, length);
+                }
+            }
+        }
+
+        // Update modification time.
+        let (sec, nsec) = FsCore::current_time_components();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        Ok(())
+    }
+
+    /// Configure overlay root after FsCore creation (for FSKit extension).
+    /// This enables overlay mode with the given lower filesystem root path,
+    /// allowing the VFS to serve files from the host filesystem.
+    pub fn set_overlay_root(&mut self, lower_root: &Path) -> FsResult<()> {
+        let lower_fs = crate::overlay::create_lower_fs(lower_root)?;
+        self.lower_fs = Some(lower_fs);
+        self.config.overlay.enabled = true;
+        self.config.overlay.lower_root = Some(lower_root.to_path_buf());
+        Ok(())
+    }
+
+    /// Switch the storage backend to BumpAllocator mode after FsCore creation.
+    ///
+    /// This reconfigures the FsCore to use a bump-pointer allocator backed by
+    /// the given device path, enabling kernel-assisted I/O via physical extent
+    /// reporting. The device file must already exist and have non-zero size.
+    ///
+    /// This should only be called on a freshly created FsCore before any data
+    /// has been written, as existing in-memory data will not be migrated.
+    pub fn set_backstore_bump_allocator(
+        &mut self,
+        device_path: &Path,
+        block_size: u64,
+    ) -> FsResult<()> {
+        let backend = crate::bump_allocator::BumpAllocatorBackend::new(
+            device_path.to_path_buf(),
+            block_size,
+        )?;
+        self.storage = Arc::new(backend);
+        self.config.backstore = crate::config::BackstoreMode::BumpAllocator {
+            device_path: device_path.to_path_buf(),
+            block_size,
+        };
+        Ok(())
+    }
+
+    /// Create a new BumpAllocator backstore backed by a temporary file.
+    ///
+    /// Creates a temp file of `capacity_bytes` and switches the storage backend
+    /// to BumpAllocator mode. This is useful when the caller cannot provide
+    /// a device path (e.g., FSKit sandbox prevents opening raw devices).
+    ///
+    /// This should only be called on a freshly created FsCore before any data
+    /// has been written, as existing in-memory data will not be migrated.
+    /// Replace the storage backend. Used by the FFI to switch to
+    /// DeviceAllocatorBackend for kernel-offloaded I/O.
+    pub fn set_storage(&mut self, storage: Arc<dyn StorageBackend>) {
+        self.storage = storage;
+    }
+
+    pub fn create_backstore_bump_allocator(
+        &mut self,
+        capacity_bytes: u64,
+        block_size: u64,
+    ) -> FsResult<()> {
+        tracing::info!(
+            "create_backstore_bump_allocator: capacity_bytes={}, block_size={}",
+            capacity_bytes,
+            block_size
+        );
+        let temp_file = create_bump_backing_tempfile()?;
+        let path = temp_file.path().to_path_buf();
+        tracing::info!("create_backstore_bump_allocator: temp file at {:?}", path);
+        // Persist the temp file (prevent auto-deletion) so the mmap stays valid.
+        temp_file.persist(&path).map_err(std::io::Error::other)?;
+        tracing::info!("create_backstore_bump_allocator: creating BumpAllocatorBackend::from_size");
+        let backend = crate::bump_allocator::BumpAllocatorBackend::from_size(
+            path.clone(),
+            capacity_bytes,
+            block_size,
+        )?;
+        self.storage = Arc::new(backend);
+        self.config.backstore = crate::config::BackstoreMode::BumpAllocator {
+            device_path: path,
+            block_size,
+        };
+        tracing::info!(
+            "create_backstore_bump_allocator: SUCCESS — backstore switched to BumpAllocator"
+        );
+        Ok(())
+    }
+
+    pub fn create_backstore_bump_allocator_in_dir(
+        &mut self,
+        capacity_bytes: u64,
+        block_size: u64,
+        backing_dir: &Path,
+    ) -> FsResult<()> {
+        tracing::info!(
+            "create_backstore_bump_allocator_in_dir: capacity_bytes={}, block_size={}, backing_dir={}",
+            capacity_bytes,
+            block_size,
+            backing_dir.display()
+        );
+        let temp_file = create_bump_backing_tempfile_in(backing_dir)?;
+        let path = temp_file.path().to_path_buf();
+        tracing::info!(
+            "create_backstore_bump_allocator_in_dir: temp file at {:?}",
+            path
+        );
+        temp_file.persist(&path).map_err(std::io::Error::other)?;
+        let backend = crate::bump_allocator::BumpAllocatorBackend::from_size(
+            path.clone(),
+            capacity_bytes,
+            block_size,
+        )?;
+        self.storage = Arc::new(backend);
+        self.config.backstore = crate::config::BackstoreMode::BumpAllocator {
+            device_path: path,
+            block_size,
+        };
+        tracing::info!(
+            "create_backstore_bump_allocator_in_dir: SUCCESS — backstore switched to BumpAllocator"
+        );
+        Ok(())
+    }
+
+    /// Change permissions mode on a path (basic chmod semantics)
+    pub fn set_mode(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
+        // Fix 5: chmod follows symlinks - resolve the symlink target first
+        let node_id = self.resolve_following_symlinks(pid, path, 0)?;
+        #[cfg(unix)]
+        let cached_fd;
+        #[cfg(not(unix))]
+        let _ = path;
+        let new_mode = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            let mut new_mode = self.sanitize_mode_change(pid, node, mode)?;
+            // Defensive (interpose mode only): a chmod that strips the exec
+            // bit from a directory makes the directory unsearchable for its
+            // own owner, which is never the caller's intent on Windows.
+            // The Win32 shim's `SetFileAttributesW` hook translates a
+            // "non-readonly" attribute set into chmod(0o644), which would
+            // otherwise turn an existing 0o755 directory into 0o644 (no exec
+            // for owner, group, or other) and break every subsequent
+            // `ensure_search_permission` walk through that directory — the
+            // symptom is `git init` failing with "fatal: cannot stat
+            // '.git/description': Permission denied" because `.git` itself
+            // is no longer traversable.  Preserve all three exec bits when
+            // the target is a directory AND we are in interpose mode;
+            // direct POSIX callers (Unix tests, etc.) must still be able to
+            // legitimately strip search bits for security-policy testing.
+            if self.config.interpose.enabled && matches!(node.kind, NodeKind::Directory { .. }) {
+                new_mode |= 0o111;
+            }
+            let old_mode = node.mode;
+            node.mode = new_mode;
+            #[cfg(unix)]
+            {
+                cached_fd = node.passthrough_fd.as_ref().cloned();
+            }
+            let branch_id = self.branch_for_process(pid);
+            debug!(
+                target: "agentharborfs::metadata",
+                event = "set_mode_applied",
+                path = %path.display(),
+                branch = %branch_id,
+                mode = format_args!("{:#o}", new_mode),
+                previous_mode = format_args!("{:#o}", old_mode),
+                node_id = node_id.0,
+                node_uid = node.uid,
+                node_gid = node.gid,
+                pid = pid.as_u32()
+            );
+            // ctime changes on metadata change
+            let (sec, nsec) = FsCore::current_time_components();
+            node.times.ctime = sec;
+            node.times.ctime_nsec = nsec;
+            new_mode
+        };
+
+        // Emit Modified event for metadata change
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Modified {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        // Interpose mode: when the file physically lives on the host
+        // filesystem (e.g. an `InMemory` backstore on Linux, where
+        // `Backstore::root_path()` returns an empty `PathBuf` and the
+        // daemon's `OpenOptions::open(<relative>)` ends up writing the
+        // file to the daemon-process CWD == workspace lower-dir), the
+        // chmod must propagate to the on-disk inode too. Otherwise
+        // `access(file, X_OK)` from a process inside the sandbox bypasses
+        // our hooks (the shim does not interpose `access`), and the
+        // kernel reads the stale on-disk mode — the symptom is
+        // `[ ! -x bin/nim ]` returning false after gcc/ld did
+        // `fchmod(fd, 0o755)`, breaking every toolchain that uses an
+        // open-write-fchmod-exec pattern.
+        //
+        // Restrict the propagation to interpose mode + when the path
+        // exists on the host so non-interpose VFS callers keep their
+        // pure in-memory semantics.
+        // Mode-bit propagation to the host is only meaningful on Unix
+        // (where `access(_, X_OK)` reads st_mode directly). Windows
+        // interpose carries its own NtSetInformationFile/SACL plumbing
+        // and never consults POSIX bits.
+        #[cfg(unix)]
+        self.propagate_mode_to_interpose_disk(path, cached_fd, new_mode);
+        #[cfg(not(unix))]
+        let _ = new_mode;
+
+        Ok(())
+    }
+
+    /// Get file status (stat) for a path - follows symlinks
+    pub fn stat(&self, pid: &PID, path: &Path) -> FsResult<StatData> {
+        // Path classification is only used in interpose mode where paths come from
+        // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
+        // all paths are VFS paths within the virtual filesystem.
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            let category = self.classify_path(branch_id, path);
+
+            match category {
+                PathCategory::Blacklisted => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: session upper wins if present,
+                    // otherwise fall through to the host cache entry.
+                    if let Some(bs) = &self.backstore {
+                        if !bs.root_path().as_os_str().is_empty() {
+                            let rel =
+                                path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                            let up = bs.root_path().join(rel);
+                            if up.symlink_metadata().is_ok() {
+                                return self.stat_from_host_filesystem(&up, true);
+                            }
+                        }
+                    }
+                    return self.stat_from_host_filesystem(path, true);
+                }
+                PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
+                    // Paths outside workspace - passthrough to host filesystem
+                    return self.stat_from_host_filesystem(path, true);
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below
+                }
+            }
+        }
+
+        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
+        // stat() follows symlinks, so if the resolved node is a symlink, follow the target
+        self.stat_follow_symlinks(pid, path, 0)
+    }
+
+    /// Resolve a path to a NodeId, following symlinks (up to max depth to prevent loops)
+    fn resolve_following_symlinks(&self, pid: &PID, path: &Path, depth: u32) -> FsResult<NodeId> {
+        const MAX_SYMLINK_DEPTH: u32 = 40;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(FsError::TooManySymlinks);
+        }
+
+        let (node_id, _) = self.resolve_path(pid, path)?;
+
+        let symlink_target = {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get(&node_id) {
+                if let NodeKind::Symlink { target } = &node.kind {
+                    Some(target.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(target) = symlink_target {
+            let parent = path.parent().unwrap_or(Path::new("/"));
+            let resolved = parent.join(&target);
+            self.resolve_following_symlinks(pid, &resolved, depth + 1)
+        } else {
+            Ok(node_id)
+        }
+    }
+
+    /// Stat with symlink following (up to max depth to prevent loops)
+    fn stat_follow_symlinks(&self, pid: &PID, path: &Path, depth: u32) -> FsResult<StatData> {
+        const MAX_SYMLINK_DEPTH: u32 = 40;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(FsError::TooManySymlinks);
+        }
+
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                // Check if the resolved node is a symlink
+                let symlink_target = {
+                    let nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get(&node_id) {
+                        if let NodeKind::Symlink { target } = &node.kind {
+                            Some(target.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(target) = symlink_target {
+                    // Resolve symlink target relative to parent directory
+                    let parent = path.parent().unwrap_or(Path::new("/"));
+                    let resolved = parent.join(&target);
+                    self.stat_follow_symlinks(pid, &resolved, depth + 1)
+                } else {
+                    let mut attrs = self.get_node_attributes(node_id)?;
+                    self.overlay_workspace_size_if_passthrough(node_id, path, &mut attrs);
+                    self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
+                }
+            }
+            Err(FsError::NotFound) => {
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        let lower_path = self.lower_lookup_path_for_stat(path)?;
+                        if let Ok(attrs) = lower_fs.stat(&lower_path) {
+                            return self.attributes_to_stat_data(attrs, None, Some(path));
+                        }
+                    }
+                }
+                // Final fallback for interpose mode: an unhooked NT
+                // call (typically NtCreateFile with non-NULL
+                // RootDirectory) may have created the file directly in
+                // the backstore without going through the daemon.
+                // Reconcile the VFS metadata against the on-disk
+                // backstore state so the just-written file is visible
+                // to subsequent stat/open calls.  See
+                // `try_reconcile_unhooked_backstore_entry` for the full
+                // rationale.
+                if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
+                    return self.attributes_to_stat_data(attrs, None, Some(path));
+                }
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Overlay live workspace size/times onto upper-VFS attributes for
+    /// workspace-passthrough files.
+    ///
+    /// `fd_open`'s create branch (interpose + HostFs backstore) opens the new
+    /// file directly on the workspace lower_dir and returns the kernel fd to
+    /// the caller. Subsequent writes via that fd never reach the daemon, so
+    /// the upper VFS node has no stream entries and `get_node_attributes`
+    /// reports size=0. When git stats the file after a clone+write, it sees
+    /// size=0, treats the working tree as empty, and computes the empty-blob
+    /// SHA (e69de29) even though the workspace holds the real content. The
+    /// next `git checkout` then aborts with "your local changes would be
+    /// overwritten" because the apparent working-tree blob differs from
+    /// HEAD's blob.
+    ///
+    /// When the upper File has no stream entries (the signature of a
+    /// workspace-passthrough file), probe `lower_fs` for the live size +
+    /// times and substitute them. uid/gid/mode stay from the upper node
+    /// (the daemon set them at create time per the caller's identity).
+    fn overlay_workspace_size_if_passthrough(
+        &self,
+        node_id: NodeId,
+        host_path: &Path,
+        attrs: &mut Attributes,
+    ) {
+        // Milestone 2 (2026-06-01): cached `MetadataOnlyFd` answers
+        // first if present.  Path-walk fallback below survives the
+        // daemon-restart case where fd_open populated the fd but a
+        // subsequent process restart cleared it.
+        #[cfg(unix)]
+        {
+            let cached = {
+                let nodes = self.nodes.lock().unwrap();
+                nodes.get(&node_id).and_then(|node| node.passthrough_fd.as_ref().cloned())
+            };
+            if let Some(fd) = cached {
+                if let Ok(st) = fd.fstat() {
+                    attrs.len = st.st_size as u64;
+                    // Update times from the cached fstat — the upper
+                    // VFS node's last-recorded times are stale once
+                    // the caller writes through the SCM_RIGHTS twin.
+                    #[cfg(target_os = "linux")]
+                    {
+                        attrs.times.atime = st.st_atime;
+                        attrs.times.atime_nsec = st.st_atime_nsec as u32;
+                        attrs.times.mtime = st.st_mtime;
+                        attrs.times.mtime_nsec = st.st_mtime_nsec as u32;
+                        attrs.times.ctime = st.st_ctime;
+                        attrs.times.ctime_nsec = st.st_ctime_nsec as u32;
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        attrs.times.atime = st.st_atime;
+                        attrs.times.atime_nsec = st.st_atime_nsec as u32;
+                        attrs.times.mtime = st.st_mtime;
+                        attrs.times.mtime_nsec = st.st_mtime_nsec as u32;
+                        attrs.times.ctime = st.st_ctime;
+                        attrs.times.ctime_nsec = st.st_ctime_nsec as u32;
+                    }
+                    return;
+                }
+                // fstat failed — fall through to the path-walk
+                // fallback (e.g. fd was somehow closed under us).
+            }
+        }
+
+        let is_passthrough_file = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes
+                .get(&node_id)
+                .map(|node| matches!(&node.kind, NodeKind::File { streams } if streams.is_empty()))
+                .unwrap_or(false)
+        };
+        if !is_passthrough_file {
+            return;
+        }
+        let Some(lower_fs) = &self.lower_fs else {
+            if let Some(upper_path) = self.backstore_path_for_workspace_path(host_path) {
+                if let Ok(upper_attrs) = std::fs::symlink_metadata(&upper_path)
+                    .map(|m| Self::attributes_from_host_metadata(&m))
+                {
+                    attrs.len = upper_attrs.len;
+                    attrs.times = upper_attrs.times;
+                }
+            }
+            return;
+        };
+        if let Ok(lower_path) = self.lower_lookup_path_for_stat(host_path) {
+            if let Ok(lower_attrs) = lower_fs.stat(&lower_path) {
+                attrs.len = lower_attrs.len;
+                attrs.times = lower_attrs.times;
+                return;
+            }
+        }
+        if let Some(upper_path) = self.backstore_path_for_workspace_path(host_path) {
+            if let Ok(upper_attrs) = std::fs::symlink_metadata(&upper_path)
+                .map(|m| Self::attributes_from_host_metadata(&m))
+            {
+                attrs.len = upper_attrs.len;
+                attrs.times = upper_attrs.times;
+            }
+        }
+    }
+
+    /// Get file status (lstat) for a path - does not follow symlinks
+    pub fn lstat(&self, pid: &PID, path: &Path) -> FsResult<StatData> {
+        // Path classification is only used in interpose mode where paths come from
+        // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
+        // all paths are VFS paths within the virtual filesystem.
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            let category = self.classify_path(branch_id, path);
+
+            match category {
+                PathCategory::Blacklisted => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: session upper wins if present,
+                    // otherwise fall through to the host cache entry.
+                    if let Some(bs) = &self.backstore {
+                        if !bs.root_path().as_os_str().is_empty() {
+                            let rel =
+                                path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                            let up = bs.root_path().join(rel);
+                            if up.symlink_metadata().is_ok() {
+                                return self.stat_from_host_filesystem(&up, false);
+                            }
+                        }
+                    }
+                    return self.stat_from_host_filesystem(path, false);
+                }
+                PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
+                    // Paths outside workspace - passthrough to host filesystem
+                    return self.stat_from_host_filesystem(path, false);
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below
+                }
+            }
+        }
+
+        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
+        // For lstat, we need to check if it's a symlink without following it
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                // Check if it's a symlink and get symlink attrs if so.
+                // We must release the lock before calling get_node_attributes to avoid deadlock,
+                // since get_node_attributes also acquires the nodes lock.
+                let symlink_attrs = {
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    if let NodeKind::Symlink { target } = &node.kind {
+                        // For symlinks, return symlink-specific attributes
+                        Some(Attributes {
+                            len: target.len() as u64,
+                            times: node.times,
+                            uid: node.uid,
+                            gid: node.gid,
+                            is_dir: false,
+                            is_symlink: true,
+                            special_kind: node.special_kind.clone(),
+                            nlink: node.nlink,
+                            mode_user: FileMode {
+                                read: (node.mode & platform::S_IRUSR) != 0,
+                                write: (node.mode & platform::S_IWUSR) != 0,
+                                exec: (node.mode & platform::S_IXUSR) != 0,
+                            },
+                            mode_group: FileMode {
+                                read: (node.mode & platform::S_IRGRP) != 0,
+                                write: (node.mode & platform::S_IWGRP) != 0,
+                                exec: (node.mode & platform::S_IXGRP) != 0,
+                            },
+                            mode_other: FileMode {
+                                read: (node.mode & platform::S_IROTH) != 0,
+                                write: (node.mode & platform::S_IWOTH) != 0,
+                                exec: (node.mode & platform::S_IXOTH) != 0,
+                            },
+                            mode_bits: node.mode,
+                        })
+                    } else {
+                        None
+                    }
+                }; // nodes lock released here
+
+                if let Some(attrs) = symlink_attrs {
+                    return self.attributes_to_stat_data(attrs, Some(node_id), Some(path));
+                }
+
+                // Not a symlink, get regular attributes
+                let mut attrs = self.get_node_attributes(node_id)?;
+                self.overlay_workspace_size_if_passthrough(node_id, path, &mut attrs);
+                self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
+            }
+            Err(FsError::NotFound) => {
+                // Mirror the stat() fallback chain: lower layer, then
+                // backstore reconciliation for entries created via an
+                // unhooked NT path (see
+                // `try_reconcile_unhooked_backstore_entry`).
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        let lower_path = self.lower_lookup_path_for_stat(path)?;
+                        if let Ok(attrs) = lower_fs.stat(&lower_path) {
+                            return self.attributes_to_stat_data(attrs, None, Some(path));
+                        }
+                    }
+                }
+                if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
+                    return self.attributes_to_stat_data(attrs, None, Some(path));
+                }
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Get file status (fstat) for an open file descriptor
+    pub fn fstat(&self, pid: &PID, handle_id: HandleId) -> FsResult<StatData> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        let attrs = self.get_node_attributes(node_id)?;
+        // For fstat, we don't have a path, so we'll use a dummy path
+        self.attributes_to_stat_data(attrs, Some(node_id), None)
+    }
+
+    /// Get file status (fstatat) relative to a directory file descriptor
+    pub fn fstatat(&self, pid: &PID, path: &Path, flags: u32) -> FsResult<StatData> {
+        // Now that path resolution is done client-side, this just calls stat/lstat with resolved path
+        if flags & platform::AT_SYMLINK_NOFOLLOW != 0 {
+            self.lstat(pid, path)
+        } else {
+            self.stat(pid, path)
+        }
+    }
+
+    /// Get file status from the host filesystem (passthrough for paths outside workspace)
+    ///
+    /// This is used when a path is outside the overlay workspace - we proxy the read
+    /// to the real filesystem while maintaining sandbox isolation (reads allowed, writes blocked).
+    #[cfg(unix)]
+    fn stat_from_host_filesystem(&self, path: &Path, follow_symlinks: bool) -> FsResult<StatData> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = if follow_symlinks {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+
+        let metadata = metadata.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+                FsError::AccessDenied
+            } else {
+                FsError::Io(e)
+            }
+        })?;
+
+        Ok(StatData {
+            st_dev: metadata.dev(),
+            st_ino: metadata.ino(),
+            st_mode: metadata.mode(),
+            st_nlink: metadata.nlink() as u32,
+            st_uid: metadata.uid(),
+            st_gid: metadata.gid(),
+            st_rdev: metadata.rdev(),
+            st_size: metadata.size(),
+            st_blksize: metadata.blksize() as u32,
+            st_blocks: metadata.blocks(),
+            st_atime: metadata.atime() as u64,
+            st_atime_nsec: metadata.atime_nsec() as u32,
+            st_mtime: metadata.mtime() as u64,
+            st_mtime_nsec: metadata.mtime_nsec() as u32,
+            st_ctime: metadata.ctime() as u64,
+            st_ctime_nsec: metadata.ctime_nsec() as u32,
+        })
+    }
+
+    /// Get file status from the host filesystem - non-Unix stub.
+    #[cfg(not(unix))]
+    fn stat_from_host_filesystem(&self, path: &Path, follow_symlinks: bool) -> FsResult<StatData> {
+        let metadata = if follow_symlinks {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+
+        let metadata = metadata.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+                FsError::AccessDenied
+            } else {
+                FsError::Io(e)
+            }
+        })?;
+
+        // Determine file type mode bits
+        let file_type = metadata.file_type();
+        let type_mode = if file_type.is_dir() {
+            platform::S_IFDIR
+        } else if file_type.is_symlink() {
+            platform::S_IFLNK
+        } else {
+            platform::S_IFREG
+        };
+
+        // Default permission bits (rw for user/group/other on non-Unix)
+        let perm_mode = if metadata.permissions().readonly() {
+            0o444
+        } else {
+            0o666
+        };
+
+        let modified = metadata
+            .modified()
+            .map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs())
+            .unwrap_or(0);
+
+        Ok(StatData {
+            st_dev: 0,
+            st_ino: 0,
+            st_mode: type_mode | perm_mode,
+            st_nlink: 1,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_size: metadata.len(),
+            st_blksize: 4096,
+            st_blocks: metadata.len().div_ceil(512),
+            st_atime: modified,
+            st_atime_nsec: 0,
+            st_mtime: modified,
+            st_mtime_nsec: 0,
+            st_ctime: modified,
+            st_ctime_nsec: 0,
+        })
+    }
+
+    /// Read directory entries from the host filesystem
+    ///
+    /// This is used when a path is outside the overlay workspace - we proxy the read
+    /// to the real filesystem while maintaining sandbox isolation (reads allowed, writes blocked).
+    fn readdir_from_host_filesystem(&self, path: &Path) -> FsResult<Vec<DirEntry>> {
+        let read_dir = std::fs::read_dir(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+                FsError::AccessDenied
+            } else {
+                FsError::Io(e)
+            }
+        })?;
+
+        let mut entries = Vec::new();
+        for entry_result in read_dir {
+            let entry = entry_result.map_err(FsError::Io)?;
+            let file_type = entry.file_type().map_err(FsError::Io)?;
+            let metadata = entry.metadata().map_err(FsError::Io)?;
+
+            let name = entry.file_name().to_string_lossy().to_string();
+
+            let is_dir = file_type.is_dir();
+            let is_symlink = file_type.is_symlink();
+            // Use len() which is cross-platform (unlike size() from MetadataExt)
+            let len = if is_dir || is_symlink {
+                0
+            } else {
+                metadata.len()
+            };
+
+            entries.push(DirEntry {
+                name,
+                is_dir,
+                is_symlink,
+                len,
+            });
+        }
+
+        Ok(entries)
+    }
+
+    /// Change file mode (fchmod) for an open file descriptor
+    pub fn fchmod(&self, pid: &PID, handle_id: HandleId, mode: u32) -> FsResult<()> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let new_mode = self.sanitize_mode_change(pid, node, mode)?;
+        let old_mode = node.mode;
+        node.mode = new_mode;
+        if self.permissions_log_enabled() {
+            let branch_id = self.branch_for_process(pid);
+            debug!(
+                target: "agentharborfs::permissions",
+                event = "fchmod_applied",
+                handle_id = handle_id.0,
+                branch = %branch_id,
+                pid = pid.as_u32(),
+                node_id = node_id.0,
+                previous_mode = format_args!("{:#o}", old_mode),
+                new_mode = format_args!("{:#o}", new_mode),
+                node_uid = node.uid,
+                node_gid = node.gid,
+                node_ctime = node.times.ctime,
+                node_ctime_nsec = node.times.ctime_nsec
+            );
+        }
+        // ctime changes on metadata change
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+        Ok(())
+    }
+
+    /// Change file mode (fchmodat) relative to a directory file descriptor
+    pub fn fchmodat(&self, pid: &PID, path: &Path, mode: u32, flags: u32) -> FsResult<()> {
+        // Now that path resolution is done client-side, this just calls set_mode with resolved path
+        let _ = flags; // unused in simplified version
+        self.set_mode(pid, path, mode)
+    }
+
+    /// Change file owner (fchown) for an open file descriptor
+    pub fn fchown(&self, pid: &PID, handle_id: HandleId, uid: u32, gid: u32) -> FsResult<()> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        self.set_node_owner(node_id, pid, uid, gid)
+    }
+
+    /// Change file owner (fchownat) relative to a directory file descriptor
+    pub fn fchownat(&self, pid: &PID, path: &Path, uid: u32, gid: u32, flags: u32) -> FsResult<()> {
+        // Now that path resolution is done client-side, this just calls set_owner with resolved path
+        let _ = flags; // unused in simplified version
+        self.set_owner(pid, path, uid, gid)
+    }
+
+    /// Change file timestamps (futimes) for an open file descriptor
+    pub fn futimes(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+        times: Option<(TimespecData, TimespecData)>,
+    ) -> FsResult<()> {
+        let node_id = self.get_node_id_for_handle(pid, handle_id)?;
+        self.update_node_times_with_specs(pid, node_id, times)
+    }
+
+    /// Change file timestamps (futimens) for an open file descriptor (nanosecond precision)
+    pub fn futimens(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+        times: Option<(TimespecData, TimespecData)>,
+    ) -> FsResult<()> {
+        // For now, implement as futimes - full implementation would use nanosecond precision
+        self.futimes(pid, handle_id, times)
+    }
+
+    /// Change file timestamps (utimensat) relative to a directory file descriptor
+    pub fn utimensat(
+        &self,
+        pid: &PID,
+        path: &Path,
+        times: Option<(TimespecData, TimespecData)>,
+        flags: u32,
+    ) -> FsResult<()> {
+        let nofollow = (flags & crate::platform::AT_SYMLINK_NOFOLLOW) != 0;
+        let node_id = if nofollow {
+            let (nid, _) = self.resolve_path(pid, path)?;
+            nid
+        } else {
+            self.resolve_following_symlinks(pid, path, 0)?
+        };
+        // Snapshot `times` for the on-disk propagation that runs
+        // *after* the VFS update consumed it.
+        #[cfg(unix)]
+        let times_for_disk = times.clone();
+        self.update_node_times_with_specs(pid, node_id, times)?;
+        // Also propagate to the on-disk file when running in interpose
+        // mode — the `lstat`/`stat` paths overlay times from
+        // `MetadataOnlyFd::fstat` (cached fd, for files created via
+        // interpose fd_open) or `lower_fs.stat` (path-walk fallback for
+        // pre-existing lower-layer files), and both of those return the
+        // kernel's "real" inode times, not the upper-VFS values we just
+        // set. Without this propagation the VFS update is silently
+        // overwritten on the next stat.
+        //
+        // Propagation strategy:
+        //   1. If the node has a cached `passthrough_fd`, prefer
+        //      `futimens(2)` on it.  The cached fd points at the upper
+        //      backstore inode that was just created (see `fd_open`
+        //      create branch), so this hits exactly the same inode that
+        //      `MetadataOnlyFd::fstat` will read from on the next stat
+        //      — regardless of whether the caller-visible host path
+        //      matches the backstore path (it usually doesn't:
+        //      `backstore.root_path = $temp/backstore`, caller-visible
+        //      path = `$workspace/file`).  This is the case for files
+        //      created via interpose; without it,
+        //      `propagate_times_to_disk(path, ...)` below would target
+        //      the workspace path which simply doesn't exist on disk
+        //      and would fail with ENOENT, leaving the next
+        //      `MetadataOnlyFd::fstat` to report the kernel's
+        //      auto-updated wall-clock time.
+        //   2. Otherwise (no cached fd, or `AT_SYMLINK_NOFOLLOW` so we
+        //      must operate on the symlink rather than the cached fd's
+        //      target inode), fall back to
+        //      `propagate_times_to_disk(path, ...)`.  This covers
+        //      pre-existing lower-layer files reached via
+        //      `lower_fs.stat` (they live on the workspace path), and
+        //      symlinks where the cached fd would be the target.
+        //
+        // `utimensat` failures here are non-fatal: a daemon-restart
+        // between create and update, an EACCES against a read-only
+        // workspace, or a path that exists only in the VFS (no disk
+        // mirror) are all acceptable degradations — the VFS-side
+        // update still recorded the intent, and the next time the file
+        // materialises on disk we'll re-sync there.
+        #[cfg(unix)]
+        if self.config.interpose.enabled {
+            let mut handled_via_cached_fd = false;
+            if !nofollow {
+                let cached = {
+                    let nodes = self.nodes.lock().unwrap();
+                    nodes.get(&node_id).and_then(|node| node.passthrough_fd.as_ref().cloned())
+                };
+                if let Some(fd) = cached {
+                    let ts = Self::times_to_kernel_timespec(times_for_disk.as_ref());
+                    if fd.futimens(&ts).is_ok() {
+                        handled_via_cached_fd = true;
+                    }
+                    // If futimens(2) failed (e.g. cached fd was closed
+                    // out from under us), fall through to the path-walk
+                    // fallback below.
+                }
+            }
+            if !handled_via_cached_fd {
+                self.propagate_times_to_disk(path, times_for_disk, flags);
+            }
+        }
+        Ok(())
+    }
+
+    /// Convert a `(atime, mtime)` `TimespecData` pair (the daemon-wire
+    /// format) into kernel `libc::timespec` slots, or default to
+    /// `UTIME_NOW` for both when `times` is `None`.  Preserves the
+    /// `UTIME_NOW` / `UTIME_OMIT` sentinels the daemon already encoded
+    /// in `tv_nsec`.
+    #[cfg(unix)]
+    fn times_to_kernel_timespec(
+        times: Option<&(TimespecData, TimespecData)>,
+    ) -> [libc::timespec; 2] {
+        // Map a wire `TimespecData` slot to a kernel `libc::timespec`.
+        // The daemon-wire format stores `tv_nsec` as a `u32`, so the
+        // macOS sentinels `UTIME_NOW`/`UTIME_OMIT` (which are `-1`/`-2`
+        // in a *signed* `tv_nsec`) arrive here as `0xFFFFFFFF` /
+        // `0xFFFFFFFE`.  A naive `as i64` widening turns those into
+        // `4294967295` / `4294967294`, which the kernel does *not*
+        // recognise as the NOW/OMIT sentinels — it would instead treat
+        // them as a literal (out-of-range) nanosecond count and store a
+        // bogus ~4 second timestamp.  Re-resolve the sentinels to the
+        // kernel's own `libc::UTIME_NOW` / `libc::UTIME_OMIT` values so
+        // the on-disk `utimensat(2)` honours them.
+        let to_kernel = |spec: &TimespecData| -> libc::timespec {
+            let tv_nsec = if spec.tv_nsec == platform::UTIME_NOW as u32 {
+                libc::UTIME_NOW
+            } else if spec.tv_nsec == platform::UTIME_OMIT as u32 {
+                libc::UTIME_OMIT
+            } else {
+                spec.tv_nsec as i64
+            };
+            libc::timespec {
+                tv_sec: spec.tv_sec as libc::time_t,
+                tv_nsec,
+            }
+        };
+        match times {
+            Some((at, mt)) => [to_kernel(at), to_kernel(mt)],
+            None => [
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                },
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                },
+            ],
+        }
+    }
+
+    /// Apply `times` to the on-disk file at `host_path` via
+    /// `libc::utimensat(AT_FDCWD, …)`. Honours `AT_SYMLINK_NOFOLLOW` by
+    /// passing the flag through to the kernel. Best-effort: errors are
+    /// swallowed, see the call site in `utimensat` for the rationale.
+    #[cfg(unix)]
+    fn propagate_times_to_disk(
+        &self,
+        host_path: &Path,
+        times: Option<(TimespecData, TimespecData)>,
+        flags: u32,
+    ) {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(host_path.as_os_str().as_bytes()) else {
+            return;
+        };
+        let ts = Self::times_to_kernel_timespec(times.as_ref());
+        let kernel_flags = if (flags & crate::platform::AT_SYMLINK_NOFOLLOW) != 0 {
+            libc::AT_SYMLINK_NOFOLLOW
+        } else {
+            0
+        };
+        unsafe {
+            libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), ts.as_ptr(), kernel_flags);
+        }
+    }
+
+    /// Truncate file by path (truncate syscall).
+    ///
+    /// Resolves the path to a node and truncates it to the given length.
+    /// This is the path-based variant of `ftruncate`, used by FSKit's
+    /// `setAttributes(.size)` which doesn't have an open file handle.
+    pub fn truncate(&self, pid: &PID, path: &Path, length: u64) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
+        let (node_id, _) = self.resolve_path(pid, path)?;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                if let Some(stream) = streams.get_mut("") {
+                    if self.is_content_shared(stream) {
+                        let new_content_id = self.storage.clone_cow(stream.content_id)?;
+                        stream.content_id = new_content_id;
+                        stream.mark_dirty();
+                    }
+                    if length != stream.size {
+                        self.storage.truncate(stream.content_id, length)?;
+                        stream.size = length;
+                    }
+                } else if length > 0 {
+                    // Allocate an empty stream and set the metadata size.
+                    // The backstore file (if any) holds the actual sparse data on disk;
+                    // the VFS only needs to track the logical size without allocating
+                    // potentially huge amounts of memory for zero-fill.
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, length));
+                } else {
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, 0));
+                }
+            }
+            _ => return Err(FsError::InvalidArgument),
+        }
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+
+        #[cfg(feature = "events")]
+        {
+            let event_path = path.to_string_lossy().to_string();
+            drop(nodes);
+            self.emit_event(EventKind::Modified { path: event_path });
+        }
+
+        Ok(())
+    }
+
+    /// Truncate file (ftruncate) for an open file descriptor
+    pub fn ftruncate(&self, _pid: &PID, handle_id: HandleId, length: u64) -> FsResult<()> {
+        let handles = self.handles.lock().unwrap();
+        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+        // Fix 6: Check that the handle was opened with write permission
+        // POSIX specifies EINVAL (or EBADF) for ftruncate on a read-only fd
+        match &handle.kind {
+            HandleType::File { options, .. } => {
+                if !options.write {
+                    return Err(FsError::InvalidArgument);
+                }
+            }
+            HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+        }
+
+        let node_id = handle.node_id;
+        let handle_path = handle.path.clone();
+        drop(handles);
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                // Truncate the default (unnamed) stream
+                if let Some(stream) = streams.get_mut("") {
+                    if self.is_content_shared(stream) {
+                        let new_content_id = self.storage.clone_cow(stream.content_id)?;
+                        stream.content_id = new_content_id;
+                        stream.mark_dirty();
+                    }
+                    if length < stream.size {
+                        // Truncate: use the storage backend's truncate method
+                        self.storage.truncate(stream.content_id, length)?;
+                        stream.size = length;
+                    } else if length > stream.size {
+                        // Extend by zero-filling via the backend truncation
+                        self.storage.truncate(stream.content_id, length)?;
+                        stream.size = length;
+                    }
+                    // length == current_size: no-op
+                } else {
+                    // No default stream, create one
+                    if length > 0 {
+                        let content = vec![0u8; length as usize];
+                        let content_id = self.storage.allocate(&content)?;
+                        streams.insert("".to_string(), StreamState::new(content_id, length));
+                    } else {
+                        // Empty file
+                        let content_id = self.storage.allocate(&[])?;
+                        streams.insert("".to_string(), StreamState::new(content_id, 0));
+                    }
+                }
+            }
+            _ => return Err(FsError::InvalidArgument), // Can only truncate files
+        }
+
+        // Update ctime on truncate
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+
+        // Emit Modified event for file content change
+        #[cfg(feature = "events")]
+        {
+            drop(nodes); // Release lock before emitting event
+            self.emit_event(EventKind::Modified {
+                path: handle_path.to_string_lossy().to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Get filesystem statistics (statfs) for a path
+    pub fn statfs(&self, pid: &PID, path: &Path) -> FsResult<StatfsData> {
+        let _ = pid; // unused in simplified implementation
+        let _ = path; // unused in simplified implementation
+
+        // Report the capacity the storage backend actually ENFORCES, falling
+        // back to the configured memory policy and then to a generous default
+        // so large self-hosting builds (e.g. agent-harbor's own cargo
+        // workspace) don't trip on `df`-style capacity checks.
+        //
+        // Asking the backend first matters because the capacity can be set
+        // after construction (`StorageBackend::set_capacity_bytes`): the FSKit
+        // adapter only learns its block device's geometry in `loadResource`.
+        // Reading `config` alone reported the stale construction-time value,
+        // so `df` and the allocator disagreed.
+        const DEFAULT_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB
+        let total_bytes = self.capacity_bytes().unwrap_or(DEFAULT_TOTAL_BYTES);
+
+        let block_size: u32 = 4096;
+        let total_blocks = total_bytes / block_size as u64;
+
+        let used_bytes = self.storage.usage_bytes().unwrap_or(0);
+        let used_blocks = used_bytes.div_ceil(block_size as u64).min(total_blocks);
+        let free_blocks = total_blocks.saturating_sub(used_blocks);
+
+        // Inode accounting scales loosely with capacity (one inode per ~16KB).
+        let total_inodes = (total_bytes / (16 * 1024)).max(100_000);
+        let free_inodes = (total_inodes * 95) / 100;
+
+        Ok(StatfsData {
+            f_bsize: block_size,
+            f_frsize: block_size,
+            f_blocks: total_blocks,
+            f_bfree: free_blocks,
+            f_bavail: free_blocks,
+            f_files: total_inodes,
+            f_ffree: free_inodes,
+            f_favail: free_inodes,
+            f_fsid: 0x12345678,
+            f_flag: 0,
+            f_namemax: 255,
+        })
+    }
+
+    /// Get filesystem statistics (fstatfs) for an open file descriptor
+    pub fn fstatfs(&self, pid: &PID, handle_id: HandleId) -> FsResult<StatfsData> {
+        let _ = pid; // unused in simplified implementation
+        let _ = handle_id; // unused in simplified implementation
+        // For now, same as statfs - in a full implementation, this might be different
+        self.statfs(pid, Path::new(""))
+    }
+
+    fn lookup_node_for_handle(&self, handle_id: HandleId) -> FsResult<NodeId> {
+        let handles = self.handles.lock().unwrap();
+        let handle = handles.get(&handle_id).ok_or(FsError::BadFileDescriptor)?;
+        Ok(handle.node_id)
+    }
+
+    /// Helper method to get node ID for a handle
+    fn get_node_id_for_handle(&self, pid: &PID, handle_id: HandleId) -> FsResult<NodeId> {
+        // Check if the process can access this handle (simplified check)
+        let _ = pid; // In full implementation, check process ownership
+        self.lookup_node_for_handle(handle_id)
+    }
+
+    /// Inspect the node backing a handle without requiring process context.
+    pub fn describe_handle_node(&self, handle_id: HandleId) -> FsResult<u64> {
+        self.lookup_node_for_handle(handle_id).map(|node_id| node_id.0)
+    }
+
+    /// Helper method to set node owner with permission checking
+    fn set_node_owner(&self, node_id: NodeId, pid: &PID, uid: u32, gid: u32) -> FsResult<()> {
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let (new_uid, new_gid, changed_uid, changed_gid) =
+            self.evaluate_owner_change(pid, node, uid, gid)?;
+        node.uid = new_uid;
+        node.gid = new_gid;
+        if changed_uid || changed_gid {
+            node.mode &= !0o6000;
+        }
+        // ctime changes on metadata change
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+        Ok(())
+    }
+
+    fn evaluate_owner_change(
+        &self,
+        pid: &PID,
+        node: &Node,
+        uid: u32,
+        gid: u32,
+    ) -> FsResult<(u32, u32, bool, bool)> {
+        let uid_specified = uid != u32::MAX;
+        let gid_specified = gid != u32::MAX;
+        let new_uid = if uid_specified { uid } else { node.uid };
+        let new_gid = if gid_specified { gid } else { node.gid };
+        let changing_uid = uid_specified && new_uid != node.uid;
+        let changing_gid = gid_specified && new_gid != node.gid;
+
+        if !self.config.security.enforce_posix_permissions {
+            return Ok((new_uid, new_gid, changing_uid, changing_gid));
+        }
+
+        let Some(user) = self.user_for_process(pid) else {
+            debug!(
+                target: "agentharborfs::metadata",
+                pid = pid.as_u32(),
+                requested_uid = uid,
+                requested_gid = gid,
+                node_uid = node.uid,
+                node_gid = node.gid,
+                "ownership change allowed without registered process identity"
+            );
+            return Ok((new_uid, new_gid, changing_uid, changing_gid));
+        };
+
+        if self.config.security.root_bypass_permissions && user.uid == 0 {
+            debug!(
+                target: "agentharborfs::metadata",
+                pid = pid.as_u32(),
+                caller_uid = user.uid,
+                caller_gid = user.gid,
+                requested_uid = uid,
+                requested_gid = gid,
+                node_uid = node.uid,
+                node_gid = node.gid,
+                "ownership change allowed via root bypass"
+            );
+            return Ok((new_uid, new_gid, changing_uid, changing_gid));
+        }
+
+        if changing_uid && user.uid != 0 {
+            warn!(
+                target: "agentharborfs::metadata",
+                pid = pid.as_u32(),
+                caller_uid = user.uid,
+                caller_gid = user.gid,
+                requested_uid = uid,
+                requested_gid = gid,
+                node_uid = node.uid,
+                node_gid = node.gid,
+                "denying uid change: non-root caller"
+            );
+            return Err(FsError::OperationNotPermitted);
+        }
+
+        if gid_specified && user.uid != 0 {
+            if user.uid != node.uid {
+                warn!(
+                    target: "agentharborfs::metadata",
+                    pid = pid.as_u32(),
+                    caller_uid = user.uid,
+                    caller_gid = user.gid,
+                    requested_uid = uid,
+                    requested_gid = gid,
+                    node_uid = node.uid,
+                    node_gid = node.gid,
+                    "denying gid change: caller not file owner"
+                );
+                return Err(FsError::OperationNotPermitted);
+            }
+            if !self.has_group(&user, new_gid) {
+                warn!(
+                    target: "agentharborfs::metadata",
+                    pid = pid.as_u32(),
+                    caller_uid = user.uid,
+                    caller_gid = user.gid,
+                    requested_uid = uid,
+                    requested_gid = gid,
+                    node_uid = node.uid,
+                    node_gid = node.gid,
+                    groups = ?user.groups,
+                    "denying gid change: caller missing requested group"
+                );
+                return Err(FsError::OperationNotPermitted);
+            }
+        }
+
+        if user.uid != 0 && user.uid != node.uid && (uid_specified || gid_specified) {
+            warn!(
+                target: "agentharborfs::metadata",
+                pid = pid.as_u32(),
+                caller_uid = user.uid,
+                caller_gid = user.gid,
+                requested_uid = uid,
+                requested_gid = gid,
+                new_uid,
+                new_gid,
+                node_uid = node.uid,
+                node_gid = node.gid,
+                changing_uid,
+                changing_gid,
+                groups = ?user.groups,
+                "non-owner ownership change permitted"
+            );
+        }
+
+        Ok((new_uid, new_gid, changing_uid, changing_gid))
+    }
+
+    fn sanitize_mode_change(&self, pid: &PID, node: &Node, requested: u32) -> FsResult<u32> {
+        let mut mode = requested & 0o7777;
+
+        if !self.config.security.enforce_posix_permissions {
+            return Ok(mode);
+        }
+
+        let Some(user) = self.user_for_process(pid) else {
+            return Ok(mode);
+        };
+
+        if self.config.security.root_bypass_permissions && user.uid == 0 {
+            return Ok(mode);
+        }
+
+        if user.uid != 0 && user.uid != node.uid {
+            return Err(FsError::OperationNotPermitted);
+        }
+
+        if user.uid != 0
+            && (mode & platform::S_ISGID) != 0
+            && !self.has_group(&user, node.gid)
+            && matches!(node.kind, NodeKind::File { .. })
+        {
+            mode &= !platform::S_ISGID;
+        }
+
+        Ok(mode)
+    }
+
+    /// Helper method to set node times
+    #[cfg(test)]
+    fn set_node_times(&self, node_id: NodeId, times: FileTimes) -> FsResult<()> {
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        node.times = times;
+        Ok(())
+    }
+
+    fn update_node_times_with_specs(
+        &self,
+        pid: &PID,
+        node_id: NodeId,
+        times: Option<(TimespecData, TimespecData)>,
+    ) -> FsResult<()> {
+        let (atime_spec, mtime_spec) = times.unwrap_or_else(|| {
+            let now_spec = TimespecData {
+                tv_sec: 0,
+                tv_nsec: platform::UTIME_NOW as u32,
+            };
+            (now_spec.clone(), now_spec)
+        });
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let now = FsCore::current_time_components();
+        let current_at = (node.times.atime, node.times.atime_nsec);
+        let current_mt = (node.times.mtime, node.times.mtime_nsec);
+        let (at_intent, at_value) = Self::interpret_timespec(&atime_spec, now, current_at);
+        let (mt_intent, mt_value) = Self::interpret_timespec(&mtime_spec, now, current_mt);
+        self.check_timestamp_permissions(pid, node, (at_intent, mt_intent))?;
+
+        let mut changed = false;
+        if matches!(at_intent, TimestampIntent::Now | TimestampIntent::Specific) {
+            node.times.atime = at_value.0;
+            node.times.atime_nsec = at_value.1;
+            changed = true;
+        }
+        if matches!(mt_intent, TimestampIntent::Now | TimestampIntent::Specific) {
+            node.times.mtime = mt_value.0;
+            node.times.mtime_nsec = mt_value.1;
+            changed = true;
+        }
+        if changed {
+            node.times.ctime = now.0;
+            node.times.ctime_nsec = now.1;
+        }
+
+        // On-disk propagation for interpose-mode workspace files is
+        // handled by the public `utimensat()` entry point, which has
+        // the host path. Path-less callers (`futimes` via handle id)
+        // are pure VFS today; that's acceptable since the cached fd's
+        // `fstat` then reflects writes the SCM_RIGHTS twin made (size
+        // changes), not future VFS time updates — and writes touching
+        // the file regenerate `ctime`/`mtime` on disk anyway.
+
+        Ok(())
+    }
+
+    fn interpret_timespec(
+        spec: &TimespecData,
+        now: (i64, u32),
+        current: (i64, u32),
+    ) -> (TimestampIntent, (i64, u32)) {
+        match spec.tv_nsec {
+            nanos if nanos == platform::UTIME_NOW as u32 => (TimestampIntent::Now, now),
+            nanos if nanos == platform::UTIME_OMIT as u32 => (TimestampIntent::Omit, current),
+            _ => (
+                TimestampIntent::Specific,
+                (spec.tv_sec as i64, spec.tv_nsec),
+            ),
+        }
+    }
+
+    fn check_timestamp_permissions(
+        &self,
+        pid: &PID,
+        node: &Node,
+        intents: (TimestampIntent, TimestampIntent),
+    ) -> FsResult<()> {
+        let (at_intent, mt_intent) = intents;
+        let mut needs_owner = false;
+        let mut needs_write = false;
+
+        for intent in [at_intent, mt_intent] {
+            match intent {
+                TimestampIntent::Specific => needs_owner = true,
+                TimestampIntent::Now => needs_write = true,
+                TimestampIntent::Omit => {}
+            }
+        }
+
+        if !needs_owner && !needs_write {
+            return Ok(());
+        }
+
+        if !self.config.security.enforce_posix_permissions {
+            return Ok(());
+        }
+
+        let Some(user) = self.user_for_process(pid) else {
+            return Ok(());
+        };
+
+        if self.config.security.root_bypass_permissions && user.uid == 0 {
+            return Ok(());
+        }
+
+        if needs_owner && user.uid != 0 && user.uid != node.uid {
+            return Err(FsError::OperationNotPermitted);
+        }
+
+        if needs_write
+            && user.uid != 0
+            && user.uid != node.uid
+            && !self.allowed_for_user(node, &user, false, true, false)
+        {
+            return Err(FsError::AccessDenied);
+        }
+
+        Ok(())
+    }
+
+    /// Helper method to convert Attributes to StatData
+    fn attributes_to_stat_data(
+        &self,
+        attrs: Attributes,
+        node_id_hint: Option<NodeId>,
+        path_hint: Option<&Path>,
+    ) -> FsResult<StatData> {
+        // Inode selection, in priority order:
+        //  1. A node's pinned `stable_ino`, if set. Nodes copied up from
+        //     the lower layer carry the path-derived inode the
+        //     lower-fallback `lstat`/`stat` reported before copy-up, so
+        //     the inode does not change across the copy-up boundary (the
+        //     `cp -r` "replaced while being copied" regression).
+        //  2. The node id, for nodes created fresh in the upper layer.
+        //  3. A path hash, for lower-only entries that have no upper node
+        //     yet (must match what (1) pins at copy-up time).
+        let stable_ino = node_id_hint.and_then(|id| {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&id).and_then(|node| node.stable_ino)
+        });
+        let inode = stable_ino
+            .or_else(|| node_id_hint.map(|id| id.0))
+            .or_else(|| path_hint.map(|path| self.simple_inode_from_path(path)))
+            .unwrap_or(0);
+
+        Ok(StatData {
+            st_dev: 1, // Dummy device ID
+            st_ino: inode,
+            st_mode: attrs.mode(),
+            st_nlink: attrs.nlink,
+            st_uid: attrs.uid,
+            st_gid: attrs.gid,
+            st_rdev: attrs.rdev(),
+            st_size: attrs.len,
+            st_blksize: 4096,                   // 4KB block size
+            st_blocks: attrs.len.div_ceil(512), // Number of 512-byte blocks
+            st_atime: attrs.times.atime as u64,
+            st_atime_nsec: attrs.times.atime_nsec,
+            st_mtime: attrs.times.mtime as u64,
+            st_mtime_nsec: attrs.times.mtime_nsec,
+            st_ctime: attrs.times.ctime as u64,
+            st_ctime_nsec: attrs.times.ctime_nsec,
+        })
+    }
+
+    /// Simple inode calculation from path (for testing)
+    fn simple_inode_from_path(&self, path: &Path) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn path_ends_with_dot_component(path: &Path) -> bool {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let mut end = bytes.len();
+        while end > 0 && Self::is_raw_path_separator(bytes[end - 1]) {
+            end -= 1;
+        }
+        if end == 0 {
+            return false;
+        }
+
+        let start = bytes[..end]
+            .iter()
+            .rposition(|byte| Self::is_raw_path_separator(*byte))
+            .map_or(0, |index| index + 1);
+        matches!(&bytes[start..end], b"." | b"..")
+    }
+
+    fn is_raw_path_separator(byte: u8) -> bool {
+        byte == b'/' || (cfg!(windows) && byte == b'\\')
+    }
+
+    /// Rename a node from old path to new path. Fails if destination exists.
+    pub fn rename(&self, pid: &PID, old: &Path, new: &Path) -> FsResult<()> {
+        if Self::path_ends_with_dot_component(old) || Self::path_ends_with_dot_component(new) {
+            return Err(FsError::InvalidArgument);
+        }
+
+        // Validate PATH_MAX early before any path resolution to ensure ENAMETOOLONG
+        // is returned rather than NotFound from intermediate directory resolution.
+        #[cfg(target_os = "macos")]
+        const PATH_MAX: usize = 1024;
+        #[cfg(not(target_os = "macos"))]
+        const PATH_MAX: usize = 4096;
+        if old.as_os_str().len() > PATH_MAX || new.as_os_str().len() > PATH_MAX {
+            return Err(FsError::NameTooLong);
+        }
+
+        if old == new {
+            return Ok(());
+        }
+
+        // Copy-up source and destination parents from lower layer if needed
+        self.ensure_overlay_copy_up(pid, old)?;
+        let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
+        self.ensure_overlay_copy_up(pid, new_parent_path)?;
+
+        let (src_id, src_parent_info) = self.resolve_path(pid, old)?;
+        let Some((src_parent_id, src_name)) = src_parent_info else {
+            return Err(FsError::InvalidArgument);
+        };
+        let src_node = self.get_node_clone(src_id)?;
+
+        let new_name = new
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(FsError::InvalidName)?
+            .to_string();
+        let (dst_parent_id, _) = self.resolve_path(pid, new_parent_path)?;
+
+        if src_parent_id == dst_parent_id && src_name == new_name {
+            return Ok(());
+        }
+
+        if matches!(src_node.kind, NodeKind::Directory { .. }) && new.starts_with(old) {
+            return Err(FsError::InvalidArgument);
+        }
+
+        // A *case-change* rename: same directory, same entry, different
+        // spelling (`git mv README.md Readme.md`).  Under
+        // `CaseSensitivity::InsensitivePreserving` the destination resolves
+        // to the source node, and the `id == src_id` arm below would take
+        // that for a self-rename and silently do nothing.  But "preserving"
+        // means the stored spelling is user-visible, so a case-only rename
+        // has to actually rewrite it — that is the entire point of the
+        // mode.  There is also nothing to displace: by construction the
+        // directory cannot already hold a second entry that folds to the
+        // same name.
+        let case_only_rename = src_parent_id == dst_parent_id
+            && src_name != new_name
+            && crate::casefold::names_equal(&src_name, &new_name, self.case_sensitivity());
+
+        let (_dest_id, dest_node) = if case_only_rename {
+            (None, None)
+        } else {
+            match self.resolve_path(pid, new) {
+                Ok((id, _)) => {
+                    if id == src_id {
+                        return Ok(());
+                    }
+                    (Some(id), Some(self.get_node_clone(id)?))
+                }
+                Err(FsError::NotFound) => (None, None),
+                Err(e) => return Err(e),
+            }
+        };
+
+        if let Some(dest_node) = &dest_node {
+            match (&src_node.kind, &dest_node.kind) {
+                (NodeKind::Directory { .. }, NodeKind::Directory { children }) => {
+                    if !children.is_empty() {
+                        return Err(FsError::Busy);
+                    }
+                }
+                (NodeKind::Directory { .. }, _) => return Err(FsError::NotADirectory),
+                (_, NodeKind::Directory { .. }) => return Err(FsError::IsADirectory),
+                _ => {}
+            }
+        }
+
+        self.check_dir_permissions(pid, src_parent_id, Some(&src_node))?;
+        if dst_parent_id != src_parent_id {
+            if let NodeKind::Directory { .. } = src_node.kind {
+                if let Some(user) = self.user_for_process(pid) {
+                    if let Ok(dir_node) = self.get_node_clone(src_parent_id) {
+                        let extra = self.path_for_node(pid, dst_parent_id).map(|path| {
+                            format!(
+                                "dst_parent_id={} dst_path={}",
+                                dst_parent_id.0,
+                                path.to_string_lossy()
+                            )
+                        });
+                        self.log_sticky_event(
+                            pid,
+                            src_parent_id,
+                            &dir_node,
+                            Some(&src_node),
+                            user.uid,
+                            "cross_parent_probe",
+                            extra,
+                        );
+                    }
+                }
+                self.check_dir_cross_parent_permissions(pid, src_parent_id, &src_node)?;
+            }
+        }
+        if dst_parent_id != src_parent_id || dest_node.is_some() {
+            self.check_dir_permissions(pid, dst_parent_id, dest_node.as_ref())?;
+        }
+
+        // Single-lock atomic move that also handles overwrite-by-rename:
+        // previously the rename helper rejected an occupied destination, so
+        // this site had to `unlink`/`rmdir` the destination first.  That
+        // intermediate state — destination temporarily absent, source still
+        // present — let a concurrent `lookup`/`open` of the destination see
+        // `ENOENT`, which is exactly the POSIX violation that surfaces as
+        // `E0463: can't find crate` when cargo+rustc publishes an rmeta via
+        // `rename(tmp, final)` while a sibling rustc is reading `final`.
+        //
+        // `move_child_atomically` now swaps the destination's children entry
+        // in one operation under the nodes lock and returns the displaced
+        // node id (if any) so we can complete the unlink bookkeeping after
+        // the atomic step.  See `move_child_atomically` for the full
+        // contract.
+        let displaced =
+            self.move_child_atomically(src_parent_id, &src_name, dst_parent_id, &new_name, src_id)?;
+        if let Some(displaced_id) = displaced {
+            self.unlink_displaced_after_rename(displaced_id);
+        }
+
+        // If using a host filesystem backstore, also rename the physical file.
+        // This ensures that fd_open can find the file at its new path.
+        if self.config.interpose.enabled {
+            if let (Some(old_upper), Some(new_upper)) = (
+                self.interpose_upper_path(old)?,
+                self.interpose_upper_path(new)?,
+            ) {
+                // Only rename if the old path exists in the backstore
+                if old_upper.exists() {
+                    // Ensure parent directory exists
+                    if let Some(parent) = new_upper.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    // Windows std::fs::rename does not replace an existing
+                    // destination.  POSIX rename does, and Git's lockfile
+                    // protocol relies on `config.lock -> config` replacing
+                    // the previous config atomically enough for later opens
+                    // to see the new path.
+                    if old_upper != new_upper {
+                        if let Err(e) = Self::remove_existing_backstore_entry(&new_upper) {
+                            tracing::warn!(
+                                "Failed to remove destination backstore file before rename {:?}: {}",
+                                new_upper,
+                                e
+                            );
+                        }
+                    }
+                    // Rename the physical file
+                    if let Err(e) = std::fs::rename(&old_upper, &new_upper) {
+                        tracing::warn!(
+                            "Failed to rename backstore file from {:?} to {:?}: {}",
+                            old_upper,
+                            new_upper,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&src_id) {
+                let now = FsCore::current_timestamp();
+                node.times.ctime = now;
+            }
+        }
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Renamed {
+            from: old.to_string_lossy().to_string(),
+            to: new.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Create a symbolic link
+    pub fn symlink(&self, pid: &PID, target: &str, linkpath: &Path) -> FsResult<()> {
+        Self::validate_symlink_target(target)?;
+
+        // Check if the link path already exists
+        if self.path_exists(pid, linkpath)? {
+            return Err(FsError::AlreadyExists);
+        }
+
+        // Resolve parent directory
+        let parent_path = linkpath.parent().ok_or(FsError::InvalidArgument)?;
+        let link_name = linkpath
+            .file_name()
+            .ok_or(FsError::InvalidArgument)?
+            .to_string_lossy()
+            .to_string();
+
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
+
+        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+        let nodes = self.nodes.lock().unwrap();
+
+        // Check that parent is a directory
+        if let Some(parent_node) = nodes.get(&parent_id) {
+            match &parent_node.kind {
+                NodeKind::Directory { children } => {
+                    if crate::casefold::contains_key(children, &link_name, self.case_sensitivity())
+                    {
+                        return Err(FsError::AlreadyExists);
+                    }
+                }
+                _ => return Err(FsError::NotADirectory),
+            }
+        } else {
+            return Err(FsError::NotFound);
+        }
+        drop(nodes);
+
+        // Create symlink node
+        let symlink_node_id = self.create_symlink_node(target.to_string())?;
+
+        self.link_child_into_parent(parent_id, &link_name, symlink_node_id)?;
+
+        // Emit event (lazy).
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: linkpath.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Create a hard link
+    pub fn link(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
+        // Fix 4: Detect cross-device link - if source resolves but destination parent is outside workspace
+        let source_result = self.resolve_path(pid, old_path);
+        let (node_id, _) = match source_result {
+            Ok(r) => r,
+            Err(FsError::PathOutsideWorkspace) => return Err(FsError::CrossDeviceLink),
+            Err(e) => return Err(e),
+        };
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        // Cannot hard link directories
+        if let NodeKind::Directory { .. } = &node.kind {
+            return Err(FsError::IsADirectory);
+        }
+        drop(nodes);
+
+        // Check if the link path already exists
+        match self.path_exists(pid, new_path) {
+            Ok(true) => return Err(FsError::AlreadyExists),
+            Ok(false) => {}
+            Err(FsError::PathOutsideWorkspace) => return Err(FsError::CrossDeviceLink),
+            Err(e) => return Err(e),
+        }
+
+        // Get parent directory of new path
+        let parent_path = new_path.parent().ok_or(FsError::InvalidArgument)?;
+        let link_name = new_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(FsError::InvalidName)?
+            .to_string();
+
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
+
+        let (parent_id, _) = match self.resolve_path(pid, parent_path) {
+            Ok(r) => r,
+            Err(FsError::PathOutsideWorkspace) => return Err(FsError::CrossDeviceLink),
+            Err(e) => return Err(e),
+        };
+
+        // Permission checks
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = self.user_for_process(pid) {
+                let nodes = self.nodes.lock().unwrap();
+                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+                let source_node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+                // Check write access to parent directory
+                if !self.allowed_for_user(parent_node, &user, false, true, true) {
+                    return Err(FsError::AccessDenied);
+                }
+
+                // Check read access to source file
+                if !self.allowed_for_user(source_node, &user, true, false, false) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+        }
+
+        self.link_child_into_parent(parent_id, &link_name, node_id)?;
+        self.increment_link_count(node_id);
+
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&node_id) {
+                node.times.ctime = Self::current_timestamp();
+            }
+        }
+
+        // Create a hard link on the host fs so fd_open can find the file at
+        // the new path.  Linux-only — see the rationale on the matching
+        // `#[cfg(unix)]` block in `FsCore::mkdir`.  On Windows the
+        // workspace path is the literal host path (no bind-mount), so
+        // doing `std::fs::hard_link` here would leak the linked entry
+        // to the host workspace tempdir, breaking interpose isolation.
+        // The shim's `CreateHardLinkW` hook covers the in-workspace
+        // link case via `Request::link`; the cross-fs case returns
+        // `ERROR_NOT_SAME_DEVICE` so the caller falls back to copy,
+        // which routes through the in-workspace `CreateFileW` /
+        // `WriteFile` hooks and the daemon's backstore.
+        //
+        // In interpose+HostFs mode the source file may live on the
+        // workspace lower_dir (via fd_open's create-through, mkdir-to-
+        // disk, etc.) rather than the backstore root, so try BOTH:
+        //
+        //   1. workspace path (the original `old_path`/`new_path` are
+        //      absolute workspace paths) — this is where files written
+        //      through fd_open's create branch end up
+        //   2. backstore root + vfs_path — legacy path-style backstore
+        //      entries, for files that predate the workspace-first writes
+        //
+        // git's index-pack does `link(tmp_pack_XXX, pack-HASH.pack)` then
+        // `unlink(tmp_pack_XXX)`. Without the workspace-side link the
+        // unlink takes the only on-disk copy and the next fd_open of
+        // pack-HASH.pack falls into the backstore-miss-lower-miss path.
+        #[cfg(unix)]
+        if self.config.interpose.enabled {
+            if let Some(new_parent) = new_path.parent() {
+                let _ = std::fs::create_dir_all(new_parent);
+            }
+            let _ = std::fs::hard_link(old_path, new_path);
+        }
+        if let Some(backstore) = &self.backstore {
+            let to_backstore = |p: &Path| -> PathBuf {
+                let vfs_path = if self.config.interpose.enabled {
+                    if let Some(ref lower_root) = self.config.overlay.lower_root {
+                        if let Ok(relative) = p.strip_prefix(lower_root) {
+                            PathBuf::from("/").join(relative)
+                        } else {
+                            p.to_path_buf()
+                        }
+                    } else {
+                        p.to_path_buf()
+                    }
+                } else {
+                    p.to_path_buf()
+                };
+                backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path))
+            };
+            let old_bs = to_backstore(old_path);
+            let new_bs = to_backstore(new_path);
+            if old_bs.exists() {
+                if let Some(parent) = new_bs.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::hard_link(&old_bs, &new_bs);
+            }
+        }
+
+        // Emit event (lazy).
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: new_path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Create a hard link with dirfd (relative to directory)
+    pub fn linkat(&self, pid: &PID, old_path: &Path, new_path: &Path, _flags: u32) -> FsResult<()> {
+        // Now that path resolution is done client-side, this just calls link with resolved paths
+        self.link(pid, old_path, new_path)
+    }
+
+    /// Create a symbolic link with dirfd (relative to directory)
+    pub fn symlinkat(&self, pid: &PID, target: &str, linkpath: &Path) -> FsResult<()> {
+        // Now that path resolution is done client-side, this just calls symlink with resolved linkpath
+        self.symlink(pid, target, linkpath)
+    }
+
+    /// Rename with dirfd (relative to directory)
+    pub fn renameat(
+        &self,
+        pid: &PID,
+        old_dirfd: u32,
+        old_path: &Path,
+        new_dirfd: u32,
+        new_path: &Path,
+    ) -> FsResult<()> {
+        // For now, implement basic version - full implementation would need to handle AT_FDCWD
+        let old_full_path = if old_dirfd == platform::AT_FDCWD as u32 {
+            old_path.to_path_buf()
+        } else {
+            // TODO: Implement proper dirfd resolution
+            return Err(FsError::NotImplemented);
+        };
+
+        let new_full_path = if new_dirfd == platform::AT_FDCWD as u32 {
+            new_path.to_path_buf()
+        } else {
+            // TODO: Implement proper dirfd resolution
+            return Err(FsError::NotImplemented);
+        };
+
+        self.rename(pid, &old_full_path, &new_full_path)
+    }
+
+    /// macOS-specific rename with extended flags
+    pub fn renameatx_np(
+        &self,
+        pid: &PID,
+        old_dirfd: u32,
+        old_path: &Path,
+        new_dirfd: u32,
+        new_path: &Path,
+        _flags: u32,
+    ) -> FsResult<()> {
+        // For now, implement as regular rename - full implementation would handle macOS-specific flags
+        self.renameat(pid, old_dirfd, old_path, new_dirfd, new_path)
+    }
+
+    /// Unlink with dirfd (relative to directory)
+    pub fn unlinkat(&self, pid: &PID, path: &Path, _flags: u32) -> FsResult<()> {
+        // Now that path resolution is done client-side, this just calls unlink with resolved path
+        self.unlink(pid, path)
+    }
+
+    /// Remove (alias for unlink)
+    pub fn remove(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        self.unlink(pid, path)
+    }
+
+    /// Create directory with dirfd (relative to directory)
+    pub fn mkdirat(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        // Now that path resolution is done client-side, this just calls mkdir with resolved path
+        self.mkdir(pid, path, mode)
+    }
+
+    /// Read a symbolic link
+    pub fn readlink(&self, pid: &PID, path: &Path) -> FsResult<String> {
+        // POSIX readlink demands a strict distinction between
+        // "not a symlink" (EINVAL) and "no such file" (ENOENT).
+        // Returning the wrong errno breaks consumers like libc
+        // `realpath()` (walks each component with `lstat`+`readlink`;
+        // EINVAL means "regular entry, keep going", ENOENT aborts)
+        // and git lockfile.c (its real-path probe of
+        // `.git/config.lock` uses readlink; the wrong errno makes
+        // it skip the cleanup of the empty lock file, so subsequent
+        // `open(O_CREAT|O_EXCL)` calls fail with EEXIST — bench-nim's
+        // koch-boot hit, surfacing as
+        // `fatal: could not set 'core.repositoryformatversion'`).
+        //
+        // Probe the host filesystem (via `std::fs::symlink_metadata` for
+        // outside-workspace paths, via `lower_fs.stat` for workspace
+        // paths that are only on the lower) so the
+        // exists-but-not-a-symlink case always surfaces as
+        // InvalidArgument (→ EINVAL) instead of NotFound (→ ENOENT)
+        // or PathOutsideWorkspace (→ ENOTSUP/EACCES).
+        let lower_lookup = |this: &Self| -> Option<FsResult<String>> {
+            if let Some(lower_fs) = &this.lower_fs {
+                match lower_fs.stat(path) {
+                    Ok(attrs) if attrs.is_symlink => {
+                        return lower_fs
+                            .readlink(path)
+                            .ok()
+                            .map(|t| Ok(t.to_string_lossy().into_owned()));
+                    }
+                    Ok(_) => return Some(Err(FsError::InvalidArgument)),
+                    Err(_) => {}
+                }
+            }
+            None
+        };
+        let host_lookup = || -> FsResult<String> {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_symlink() => match std::fs::read_link(path) {
+                    Ok(t) => Ok(t.to_string_lossy().into_owned()),
+                    Err(_) => Err(FsError::Io(std::io::Error::other("readlink failed"))),
+                },
+                Ok(_) => Err(FsError::InvalidArgument),
+                Err(e) => match e.kind() {
+                    std::io::ErrorKind::NotFound => Err(FsError::NotFound),
+                    std::io::ErrorKind::PermissionDenied => Err(FsError::AccessDenied),
+                    _ => Err(FsError::Io(e)),
+                },
+            }
+        };
+
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                match &node.kind {
+                    NodeKind::Symlink { target } => Ok(target.clone()),
+                    _ => Err(FsError::InvalidArgument), // Not a symlink
+                }
+            }
+            Err(FsError::NotFound) => {
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(res) = lower_lookup(self) {
+                        return res;
+                    }
+                }
+                Err(FsError::NotFound)
+            }
+            Err(FsError::PathOutsideWorkspace) => {
+                // Path is outside the workspace entirely. Probe the host
+                // filesystem directly so we return correct readlink
+                // semantics for paths like `/home/.../dist/checksums/.git/...`
+                // that the daemon classifies as outside the workspace
+                // root.
+                host_lookup()
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Create a symlink node
+    fn create_symlink_node(&self, target: String) -> FsResult<NodeId> {
+        let (now_sec, now_nsec) = Self::current_time_components();
+        let node_id = self.allocate_node_id();
+
+        let node = Node {
+            id: node_id,
+            kind: NodeKind::Symlink { target },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o777, // Symlinks typically have full permissions
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 1,
+            stable_ino: None,
+            #[cfg(unix)]
+            passthrough_fd: None,
+        };
+
+        let mut nodes = self.nodes.lock().unwrap();
+        nodes.insert(node_id, node);
+
+        Ok(node_id)
+    }
+
+    // M3: Branch Directory Architecture - _in_branch API variants
+    // These methods allow operations on specific branches without binding the process
+
+    /// Remove a directory in a specific branch
+    pub fn rmdir_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, parent_info) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let Some((parent_id, name)) = parent_info else {
+            return Err(FsError::Busy); // Can't rmdir the root / mount point
+        };
+
+        let node = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        match &node.kind {
+            NodeKind::Directory { children } => {
+                if !children.is_empty() {
+                    return Err(FsError::Busy);
+                }
+            }
+            _ => return Err(FsError::NotADirectory),
+        }
+
+        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+        self.unlink_child_from_parent(parent_id, &name);
+        self.nodes.lock().unwrap().remove(&node_id);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Removed {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Unlink a file in a specific branch
+    pub fn unlink_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, parent_info) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let Some((parent_id, name)) = parent_info else {
+            return Err(FsError::InvalidArgument); // Can't unlink root
+        };
+
+        let node = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        if let NodeKind::Directory { .. } = &node.kind {
+            return Err(FsError::IsADirectory);
+        }
+        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+
+        let mut handles = self.handles.lock().unwrap();
+        let has_open_handles = handles.values().any(|h| h.node_id == node_id);
+        let remaining_links = self.decrement_link_count(node_id);
+
+        if has_open_handles {
+            for handle in handles.values_mut() {
+                if handle.node_id == node_id {
+                    if let HandleType::File { deleted, .. } = &mut handle.kind {
+                        *deleted = true;
+                    }
+                }
+            }
+        }
+        drop(handles);
+
+        let (sec, nsec) = FsCore::current_time_components();
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&node_id) {
+                node.times.ctime = sec;
+                node.times.ctime_nsec = nsec;
+            }
+            if remaining_links == 0 && !has_open_handles {
+                nodes.remove(&node_id);
+            }
+        }
+
+        self.unlink_child_from_parent(parent_id, &name);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Removed {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Rename a file/directory in a specific branch
+    pub fn rename_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        old: &Path,
+        new: &Path,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (old_node_id, old_parent_info) =
+            self.resolve_path_impl(branch, old, user_opt.clone())?;
+
+        let Some((old_parent_id, old_name)) = old_parent_info else {
+            return Err(FsError::InvalidArgument); // Can't rename root
+        };
+
+        let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
+        let new_name = new.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (new_parent_id, _) =
+            self.resolve_path_impl(branch, new_parent_path, user_opt.clone())?;
+
+        // Permission checks
+        self.check_dir_permissions(pid, old_parent_id, None)?;
+        self.check_dir_permissions(pid, new_parent_id, None)?;
+
+        // Check if destination exists, and if so, validate type
+        // compatibility before letting `move_child_atomically` perform an
+        // atomic swap.  Empty-directory-replaces-empty-directory is OK; a
+        // non-empty destination directory is `Busy`.
+        if let Ok((new_node_id, _)) = self.resolve_path_impl(branch, new, user_opt) {
+            let nodes = self.nodes.lock().unwrap();
+            let new_node = nodes.get(&new_node_id).ok_or(FsError::NotFound)?;
+            if let NodeKind::Directory { children } = &new_node.kind {
+                if !children.is_empty() {
+                    return Err(FsError::Busy);
+                }
+            }
+        }
+
+        // Atomic move (with overwrite) under a single `self.nodes` lock —
+        // see `move_child_atomically` for the full contract.  Prior to this
+        // refactor we did a separate `unlink_child_from_parent` + `nodes.remove`
+        // before the move, which exposed a window where the destination was
+        // briefly absent from its parent's children map.
+        let displaced = self.move_child_atomically(
+            old_parent_id,
+            &old_name,
+            new_parent_id,
+            new_name,
+            old_node_id,
+        )?;
+        if let Some(displaced_id) = displaced {
+            self.unlink_displaced_after_rename(displaced_id);
+        }
+
+        Ok(())
+    }
+
+    /// Create a symlink in a specific branch
+    pub fn symlink_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        target: &Path,
+        link: &Path,
+    ) -> FsResult<()> {
+        let target_str = target.to_str().ok_or(FsError::InvalidName)?;
+        Self::validate_symlink_target(target_str)?;
+
+        let user_opt = self.user_for_process(pid);
+        if self.resolve_path_impl(branch, link, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let parent_path = link.parent().ok_or(FsError::InvalidArgument)?;
+        let link_name = link.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+        self.check_dir_permissions(pid, parent_id, None)?;
+
+        let node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+
+        let node = Node {
+            id: node_id,
+            kind: NodeKind::Symlink {
+                target: target_str.to_string(),
+            },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o777,
+            uid: user_opt.as_ref().map(|u| u.uid).unwrap_or(self.config.security.default_uid),
+            gid: user_opt.as_ref().map(|u| u.gid).unwrap_or(self.config.security.default_gid),
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 1,
+            stable_ino: None,
+            #[cfg(unix)]
+            passthrough_fd: None,
+        };
+
+        self.nodes.lock().unwrap().insert(node_id, node);
+        self.link_child_into_parent(parent_id, link_name, node_id)?;
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Created {
+            path: link.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Read a symlink in a specific branch
+    pub fn readlink_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<String> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        match &node.kind {
+            NodeKind::Symlink { target } => Ok(target.clone()),
+            _ => Err(FsError::InvalidArgument),
+        }
+    }
+
+    /// Set file times in a specific branch
+    pub fn set_times_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        times: FileTimes,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        self.update_node_times(node_id, times);
+        Ok(())
+    }
+
+    /// Set file times in a specific branch using TimespecData pairs.
+    ///
+    /// This mirrors `utimensat()` but routes through branch-specific path resolution.
+    /// It correctly handles UTIME_NOW and UTIME_OMIT semantics in the nsec field.
+    pub fn utimensat_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        times: Option<(TimespecData, TimespecData)>,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        self.update_node_times_with_specs(pid, node_id, times)
+    }
+
+    /// Set file owner in a specific branch
+    pub fn set_owner_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        uid: u32,
+        gid: u32,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = self.user_for_process(pid) {
+                if user.uid != 0 {
+                    return Err(FsError::AccessDenied);
+                }
+            } else {
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        node.uid = uid;
+        node.gid = gid;
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        Ok(())
+    }
+
+    /// Set file mode in a specific branch
+    pub fn set_mode_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        mode: u32,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let new_mode = self.sanitize_mode_change(pid, node, mode)?;
+        node.mode = new_mode;
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        #[cfg(feature = "events")]
+        drop(nodes);
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Modified {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Truncate file by path in a specific branch.
+    ///
+    /// Used by the FSKit extension's `setAttributes(.size)` handler.
+    pub fn truncate_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        length: u64,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                if let Some(stream) = streams.get_mut("") {
+                    if self.is_content_shared(stream) {
+                        let new_content_id = self.storage.clone_cow(stream.content_id)?;
+                        stream.content_id = new_content_id;
+                        stream.mark_dirty();
+                    }
+                    if length != stream.size {
+                        self.storage.truncate(stream.content_id, length)?;
+                        stream.size = length;
+                    }
+                } else if length > 0 {
+                    // Allocate an empty stream and set the metadata size.
+                    // The backstore file (if any) holds the actual sparse data on disk;
+                    // the VFS only needs to track the logical size without allocating
+                    // potentially huge amounts of memory for zero-fill.
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, length));
+                } else {
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, 0));
+                }
+            }
+            _ => return Err(FsError::InvalidArgument),
+        }
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+
+        #[cfg(feature = "events")]
+        {
+            let event_path = path.to_string_lossy().to_string();
+            drop(nodes);
+            self.emit_event(EventKind::Modified { path: event_path });
+        }
+
+        Ok(())
+    }
+
+    /// Create a hard link in a specific branch
+    pub fn link_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        old: &Path,
+        new: &Path,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (old_node_id, _) = self.resolve_path_impl(branch, old, user_opt.clone())?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&old_node_id).ok_or(FsError::NotFound)?;
+            if matches!(node.kind, NodeKind::Directory { .. }) {
+                return Err(FsError::IsADirectory);
+            }
+        }
+
+        if self.resolve_path_impl(branch, new, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
+        let new_name = new.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (new_parent_id, _) = self.resolve_path_impl(branch, new_parent_path, user_opt)?;
+        self.check_dir_permissions(pid, new_parent_id, None)?;
+        self.link_child_into_parent(new_parent_id, new_name, old_node_id)?;
+        self.increment_link_count(old_node_id);
+
+        Ok(())
+    }
+
+    /// Get filesystem statistics in a specific branch
+    pub fn statfs_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<StatfsData> {
+        let user_opt = self.user_for_process(pid);
+        let _ = self.resolve_path_impl(branch, path, user_opt)?;
+        // Per-branch statfs reuses the global capacity computation; CoW
+        // overlays don't have an independent quota.
+        self.statfs(pid, path)
+    }
+
+    /// Check path access in a specific branch
+    pub fn check_path_access_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        r: bool,
+        w: bool,
+        x: bool,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+
+        if self.config.security.enforce_posix_permissions {
+            let Some(user) = user_opt else {
+                return Err(FsError::AccessDenied);
+            };
+            let allowed = match self.resolve_path_impl(branch, path, Some(user.clone())) {
+                Ok((node_id, _)) => {
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    self.allowed_for_user(node, &user, r, w, x)
+                }
+                Err(FsError::NotFound)
+                    if self.should_fallback_to_lower_for_branch(branch)
+                        && !self.is_whiteout_in_branch(branch, path) =>
+                {
+                    let attributes = self.lower_fs.as_ref().ok_or(FsError::NotFound)?.stat(path)?;
+                    self.mode_allowed_for_user(
+                        PosixMode {
+                            owner_uid: attributes.uid,
+                            owner_gid: attributes.gid,
+                            bits: attributes.mode(),
+                        },
+                        &user,
+                        RequestedAccess {
+                            read: r,
+                            write: w,
+                            execute: x,
+                        },
+                    )
+                }
+                Err(err) => return Err(err),
+            };
+            if !allowed {
+                return Err(FsError::AccessDenied);
+            }
+        } else {
+            match self.resolve_path_impl(branch, path, user_opt) {
+                Ok(_) => {}
+                Err(FsError::NotFound)
+                    if self.should_fallback_to_lower_for_branch(branch)
+                        && !self.is_whiteout_in_branch(branch, path)
+                        && self.lower_fs.as_ref().is_some_and(|lower| lower.stat(path).is_ok()) => {
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Get extended attribute in a specific branch
+    pub fn xattr_get_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        name: &str,
+    ) -> FsResult<Vec<u8>> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+    }
+
+    /// Set extended attribute in a specific branch
+    pub fn xattr_set_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        name: &str,
+        value: &[u8],
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        node.xattrs.insert(name.to_string(), value.to_vec());
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        Ok(())
+    }
+
+    /// List extended attributes in a specific branch
+    pub fn xattr_list_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<Vec<String>> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        Ok(node.xattrs.keys().cloned().collect())
+    }
+
+    /// Remove extended attribute in a specific branch
+    pub fn xattr_remove_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        name: &str,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        node.xattrs.remove(name).ok_or(FsError::NotFound)?;
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        Ok(())
+    }
+
+    /// Open a directory in a specific branch
+    pub fn opendir_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<HandleId> {
+        let user_opt = self.user_for_process(pid);
+
+        // Branch-aware overlay readdir.  Two arms:
+        //
+        // 1. Upper layer has the directory.  Permission-check the upper node,
+        //    then (if the branch is unsealed and overlay is enabled) merge
+        //    upper children with the lower-layer entries via the same shape
+        //    as `readdir_plus_overlay`.  When the branch is sealed (Eager
+        //    materialization at branch creation time) only the upper entries
+        //    are listed — that's the snapshotted point-in-time view.
+        //
+        // 2. Upper layer doesn't have the directory.  This is the case for a
+        //    fresh branch with no writes yet, where the lower workspace is
+        //    the only source.  Fall through to `lower_fs.readdir(path)`,
+        //    filtering whiteouts.  Without this branch the WinFSP cwd
+        //    `\branches\<id>\` showed up as empty because the bare branch
+        //    root has no upper-layer entries — this is exactly the
+        //    "WinFSP sandbox sees an empty workspace" regression the
+        //    fs-snapshots harness's new canary tests would have caught.
+        let upper_lookup = self.resolve_path_impl(branch, path, user_opt);
+
+        let (entries, node_id) = match upper_lookup {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let children = match &node.kind {
+                    NodeKind::Directory { children } => children.clone(),
+                    _ => return Err(FsError::NotADirectory),
+                };
+
+                if self.config.security.enforce_posix_permissions {
+                    if let Some(user) = self.user_for_process(pid) {
+                        if !self.allowed_for_user(node, &user, true, false, false) {
+                            return Err(FsError::AccessDenied);
+                        }
+                    }
+                }
+
+                let plus = if self.should_fallback_to_lower_for_branch(branch) {
+                    self.readdir_plus_overlay_for_branch(branch, path, &children, &nodes)?
+                } else {
+                    self.readdir_plus_upper_only(&children, &nodes)?
+                };
+                let entries: Vec<DirEntry> = plus.into_iter().map(|(entry, _)| entry).collect();
+                (entries, node_id)
+            }
+            Err(FsError::NotFound) => {
+                if self.should_fallback_to_lower_for_branch(branch)
+                    && !self.is_whiteout_in_branch(branch, path)
+                {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        let lower_entries = lower_fs.readdir(path)?;
+                        let entries: Vec<DirEntry> = lower_entries
+                            .into_iter()
+                            .filter(|e| !self.is_whiteout_in_branch(branch, &path.join(&e.name)))
+                            .collect();
+                        // No upper node, use a sentinel node id (matches what
+                        // opendir() does for lower-only directory handles).
+                        (entries, NodeId(0))
+                    } else {
+                        return Err(FsError::NotFound);
+                    }
+                } else {
+                    return Err(FsError::NotFound);
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            owner: pid.0,
+            node_id,
+            path: self.handle_path_for_events(path),
+            kind: HandleType::Directory {
+                position: 0,
+                entries,
+            },
+        };
+
+        self.insert_handle(handle)?;
+        Ok(handle_id)
+    }
+
+    /// Branch-aware analogue of `readdir_plus_overlay`.
+    ///
+    /// The pid-scoped version (`readdir_plus_overlay`) reads `is_whiteout(pid, …)`
+    /// which resolves whiteouts against the branch the *process* is bound to;
+    /// the WinFSP host doesn't bind processes to branches (it dispatches per
+    /// path, since each call carries the branch id in the URL) so the
+    /// resolution has to be explicit.  Same semantics otherwise: union
+    /// lower (workspace) + upper (branch CoW) entries, upper wins on name
+    /// collisions, whiteouts hide a lower entry.
+    fn readdir_plus_overlay_for_branch(
+        &self,
+        branch: BranchId,
+        path: &Path,
+        upper_children: &HashMap<String, NodeId>,
+        nodes: &HashMap<NodeId, Node>,
+    ) -> FsResult<Vec<(DirEntry, Attributes)>> {
+        // Keyed by `casefold::fold_key`, NOT by the raw name: "upper shadows
+        // lower" has to hold under the configured case policy.  With an
+        // exact-name key under `InsensitivePreserving`, a `config` in the
+        // lower layer and a `CoNfIg` written into the upper layer both
+        // survive the merge and the directory lists one file twice — the
+        // `git init` symptom.  Each value keeps the winning entry's own
+        // `DirEntry.name`, which is the case-*preserving* half.
+        let cs = self.case_sensitivity();
+        let mut entries: HashMap<String, (DirEntry, Attributes)> = HashMap::new();
+
+        if let Some(lower_fs) = &self.lower_fs {
+            if let Ok(lower_dir_entries) = lower_fs.readdir(path) {
+                for entry in lower_dir_entries {
+                    let entry_path = path.join(&entry.name);
+                    if self.is_whiteout_in_branch(branch, &entry_path) {
+                        continue;
+                    }
+                    if let Ok(attrs) = lower_fs.stat(&entry_path) {
+                        entries.insert(crate::casefold::fold_key(&entry.name, cs), (entry, attrs));
+                    }
+                }
+            }
+        }
+
+        for (name, child_id) in upper_children {
+            if let Some(child_node) = nodes.get(child_id) {
+                let (is_dir, is_symlink, len) = match &child_node.kind {
+                    NodeKind::Directory { .. } => (true, false, 0),
+                    NodeKind::File { streams } => {
+                        let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
+                        (false, false, size)
+                    }
+                    NodeKind::Symlink { target } => (false, true, target.len() as u64),
+                };
+                let dir_entry = DirEntry {
+                    name: name.clone(),
+                    is_dir,
+                    is_symlink,
+                    len,
+                };
+                let perm_bits = child_node.mode & 0o777;
+                let attributes = Attributes {
+                    len,
+                    times: child_node.times,
+                    uid: child_node.uid,
+                    gid: child_node.gid,
+                    is_dir,
+                    is_symlink,
+                    special_kind: child_node.special_kind.clone(),
+                    nlink: child_node.nlink,
+                    mode_user: FileMode {
+                        read: (perm_bits & 0o400) != 0,
+                        write: (perm_bits & 0o200) != 0,
+                        exec: (perm_bits & 0o100) != 0,
+                    },
+                    mode_group: FileMode {
+                        read: (perm_bits & 0o040) != 0,
+                        write: (perm_bits & 0o020) != 0,
+                        exec: (perm_bits & 0o010) != 0,
+                    },
+                    mode_other: FileMode {
+                        read: (perm_bits & 0o004) != 0,
+                        write: (perm_bits & 0o002) != 0,
+                        exec: (perm_bits & 0o001) != 0,
+                    },
+                    mode_bits: child_node.mode,
+                };
+                entries.insert(crate::casefold::fold_key(name, cs), (dir_entry, attributes));
+            }
+        }
+
+        let mut result: Vec<_> = entries.into_values().collect();
+        result.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        Ok(result)
+    }
+
+    /// Clean up process entries - removes stale process information
+    pub fn process_cleanup(&self, pid: u32) -> FsResult<()> {
+        let mut process_branches = self.process_branches.lock().unwrap();
+        process_branches.remove(&pid);
+        drop(process_branches);
+
+        let mut process_identities = self.process_identities.lock().unwrap();
+        process_identities.remove(&pid);
+        drop(process_identities);
+
+        let mut process_children = self.process_children.lock().unwrap();
+        process_children.remove(&pid);
+        drop(process_children);
+
+        let mut process_parents = self.process_parents.lock().unwrap();
+        process_parents.remove(&pid);
+        drop(process_parents);
+
+        let mut process_dirfd_mappings = self.process_dirfd_mappings.lock().unwrap();
+        process_dirfd_mappings.remove(&pid);
+        drop(process_dirfd_mappings);
+
+        Ok(())
+    }
+}
+
+/// Synthesise default `Attributes` for a newly-created empty file.
+/// Used by `fd_open_windows_resolve` to register the file in the VFS
+/// metadata tree after creating it on the backstore.  Without this
+/// registration, subsequent `resolve_path` calls from other processes
+/// (or even the same process after close+reopen) return `NotFound`,
+/// breaking the write-then-read invariant across the interpose pipeline.
+fn synthesize_new_file_attrs() -> crate::types::Attributes {
+    use crate::types::{Attributes, FileMode, FileTimes};
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let times = FileTimes {
+        atime: now_secs,
+        atime_nsec: 0,
+        mtime: now_secs,
+        mtime_nsec: 0,
+        ctime: now_secs,
+        ctime_nsec: 0,
+        birthtime: now_secs,
+        birthtime_nsec: 0,
+    };
+    Attributes {
+        len: 0,
+        times,
+        uid: 0,
+        gid: 0,
+        is_dir: false,
+        is_symlink: false,
+        special_kind: None,
+        nlink: 1,
+        mode_user: FileMode {
+            read: true,
+            write: true,
+            exec: false,
+        },
+        mode_group: FileMode {
+            read: true,
+            write: false,
+            exec: false,
+        },
+        mode_other: FileMode {
+            read: true,
+            write: false,
+            exec: false,
+        },
+        mode_bits: 0o644,
+    }
+}
+
+fn create_bump_backing_tempfile() -> std::io::Result<tempfile::NamedTempFile> {
+    match std::env::var_os(ENV_BUMP_BACKING_DIR) {
+        Some(value) if !value.is_empty() => create_bump_backing_tempfile_in(Path::new(&value)),
+        _ => tempfile::Builder::new().prefix("agentharborfs-bump-").suffix(".raw").tempfile(),
+    }
+}
+
+fn create_bump_backing_tempfile_in(backing_dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    fs::create_dir_all(backing_dir)?;
+    tempfile::Builder::new()
+        .prefix("agentharborfs-bump-")
+        .suffix(".raw")
+        .tempfile_in(backing_dir)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimestampIntent {
+    Now,
+    Specific,
+    Omit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    struct EnvVarGuard {
+        name: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    fn create_test_fs() -> FsCore {
+        create_test_fs_with_security(crate::config::SecurityPolicy::default())
+    }
+
+    fn create_test_fs_with_security(security: crate::config::SecurityPolicy) -> FsCore {
+        // Use the same config as the main lib.rs tests
+        let config = crate::FsConfig {
+            case_sensitivity: crate::CaseSensitivity::Sensitive,
+            memory: crate::MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: crate::FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: crate::CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+                direct_io: false,
+                enable_passthrough: true,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: true,
+            security,
+            backstore: crate::config::BackstoreMode::InMemory,
+            overlay: crate::config::OverlayConfig::default(),
+            interpose: crate::config::InterposeConfig::default(),
+        };
+        FsCore::new(config).unwrap()
+    }
+
+    fn create_test_pid(fs: &FsCore) -> PID {
+        fs.register_process(12345, 12345, 1000, 1000)
+    }
+
+    /// SECURITY regression: in interpose mode the blacklist must cover
+    /// symlink TARGETS, not just the link path the agent named. An agent
+    /// that creates `link -> <blacklisted host file>` inside its workspace
+    /// and then reads `link` must be denied, because in interpose mode the
+    /// kernel resolves the link against the real host FS.
+    ///
+    /// Symlink semantics differ on Windows (privileged operation without
+    /// developer mode, no unix `symlink` primitive on `std::fs`), so this
+    /// probe is Unix-only. The equivalent Windows guarantee is covered by
+    /// the WinFsp-host blacklist path in `agentharborfs-winfsp-host` E2E tests.
+    #[cfg(unix)]
+    #[test]
+    fn interpose_symlink_to_blacklisted_target_is_denied() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // The "blacklisted host path" — a real file outside the workspace.
+        let secret_dir = tmp.path().join("secret");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret_file = secret_dir.join("passwd");
+        std::fs::write(&secret_file, b"root:x:0:0").unwrap();
+
+        // A workspace area the agent controls, containing a symlink that
+        // points at the blacklisted target.
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let link = work.join("link");
+        std::os::unix::fs::symlink(&secret_file, &link).unwrap();
+
+        // Build an interpose-mode FsCore whose blacklist names the secret
+        // directory by its real path.
+        let mut config = crate::FsConfig {
+            case_sensitivity: crate::CaseSensitivity::Sensitive,
+            memory: crate::MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: crate::FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: crate::CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+                direct_io: false,
+                enable_passthrough: true,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: true,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: crate::config::BackstoreMode::InMemory,
+            overlay: crate::config::OverlayConfig::default(),
+            interpose: crate::config::InterposeConfig::default(),
+        };
+        config.interpose.enabled = true;
+        // Canonicalize the blacklist entry so it matches the realpath the
+        // classifier computes.
+        let canon_secret = std::fs::canonicalize(&secret_dir).unwrap();
+        config.overlay.path_policy.blacklisted_paths = vec![canon_secret];
+        config.overlay.path_policy.workspace_roots = vec![std::fs::canonicalize(&work).unwrap()];
+
+        let fs = FsCore::new(config).unwrap();
+
+        // The symlink path itself is NOT lexically blacklisted (it lives in
+        // the workspace), but its resolved target IS — so the classifier
+        // must return Blacklisted.
+        let category = fs.classify_path(BranchId::DEFAULT, &link);
+        assert_eq!(
+            category,
+            PathCategory::Blacklisted,
+            "symlink to blacklisted host target must classify as Blacklisted in interpose mode"
+        );
+
+        // A non-symlink workspace file must still be classified normally.
+        let normal = work.join("normal.txt");
+        std::fs::write(&normal, b"ok").unwrap();
+        let normal_cat = fs.classify_path(BranchId::DEFAULT, &normal);
+        assert_ne!(
+            normal_cat,
+            PathCategory::Blacklisted,
+            "a regular workspace file must not be blacklisted"
+        );
+    }
+
+    fn rw_create() -> crate::OpenOptions {
+        crate::OpenOptions {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            append: false,
+            share: vec![crate::ShareMode::Read, crate::ShareMode::Write],
+            stream: None,
+        }
+    }
+
+    fn default_stream_content_id(fs: &FsCore, pid: &PID, path: &Path) -> ContentId {
+        let (node_id, _) = fs.resolve_path(pid, path).expect("resolve path");
+        let nodes = fs.nodes.lock().unwrap();
+        match &nodes.get(&node_id).expect("node exists").kind {
+            NodeKind::File { streams } => streams.get("").expect("stream exists").content_id,
+            _ => panic!("expected file node"),
+        }
+    }
+
+    /// Verifies capacity-mode BumpAllocator backstores honor the test-suite
+    /// backing directory override instead of leaking sparse files into the
+    /// process-global temp directory.
+    #[test]
+    fn create_backstore_bump_allocator_uses_configured_backing_dir() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let backing_dir = temp_dir.path().join("agentharborfs-bump-backstores");
+        let _guard = EnvVarGuard::set(ENV_BUMP_BACKING_DIR, &backing_dir);
+
+        let mut fs = create_test_fs();
+        fs.create_backstore_bump_allocator(4096, 4096)
+            .expect("create bump allocator backstore");
+
+        let crate::config::BackstoreMode::BumpAllocator { device_path, .. } = &fs.config.backstore
+        else {
+            panic!("expected BumpAllocator backstore");
+        };
+        assert!(
+            device_path.starts_with(&backing_dir),
+            "backing file should be created under {} but was {}",
+            backing_dir.display(),
+            device_path.display()
+        );
+        assert!(device_path.exists(), "backing file should exist");
+    }
+
+    /// Verifies the explicit-directory BumpAllocator API used by FSKit xattr
+    /// handling does not fall back to the extension process temp directory.
+    #[test]
+    fn create_backstore_bump_allocator_in_dir_uses_explicit_backing_dir() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let backing_dir = temp_dir.path().join("explicit-agentharborfs-bump-backstores");
+
+        let mut fs = create_test_fs();
+        fs.create_backstore_bump_allocator_in_dir(4096, 4096, &backing_dir)
+            .expect("create bump allocator backstore in explicit directory");
+
+        let crate::config::BackstoreMode::BumpAllocator { device_path, .. } = &fs.config.backstore
+        else {
+            panic!("expected BumpAllocator backstore");
+        };
+        assert!(
+            device_path.starts_with(&backing_dir),
+            "explicit backing file should be created under {} but was {}",
+            backing_dir.display(),
+            device_path.display()
+        );
+        assert!(device_path.exists(), "backing file should exist");
+    }
+
+    /// Tests stat returns correct attributes for regular files.
+    #[test]
+    fn test_stat_regular_file() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a file using the correct API
+        let handle = fs
+            .create(&pid, "/test.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+
+        let content = b"Hello, World!";
+        fs.write(&pid, handle, 0, content).expect("Failed to write content");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        // Test stat using getattr
+        let stat_data = fs.getattr(&pid, "/test.txt".as_ref()).expect("getattr should succeed");
+
+        assert_eq!(stat_data.len, content.len() as u64);
+        assert_eq!(stat_data.mode() & 0o777, 0o644);
+        assert_eq!(stat_data.uid, 1000);
+        assert_eq!(stat_data.gid, 1000);
+    }
+
+    /// Tests stat returns correct attributes for directories.
+    #[test]
+    fn test_stat_directory() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Test stat on root directory
+        let stat_data = fs.getattr(&pid, "/".as_ref()).expect("getattr should succeed");
+
+        assert_eq!(stat_data.mode() & platform::S_IFMT, platform::S_IFDIR);
+        // Root directory uses default security policy (uid=0, gid=0)
+        assert_eq!(stat_data.uid, 0);
+        assert_eq!(stat_data.gid, 0);
+    }
+
+    /// Verifies symlink node creation succeeds.
+    #[test]
+    fn test_lstat_symlink() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a directory first
+        fs.mkdir(&pid, "/dir".as_ref(), 0o755).expect("Failed to create directory");
+
+        // Create a symlink using the internal API
+        let target = "/target".to_string();
+        let node_id = fs.create_symlink_node(target).unwrap();
+
+        // For now, just test that we can create a symlink node
+        // (The path-based symlink creation might need more work)
+        assert!(node_id.0 > 0);
+    }
+
+    /// Tests set_mode changes file permissions correctly.
+    #[test]
+    fn test_chmod() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a file
+        let handle = fs
+            .create(&pid, "/test.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        // Change permissions using set_mode
+        fs.set_mode(&pid, "/test.txt".as_ref(), 0o755).expect("set_mode should succeed");
+
+        // Verify permissions changed
+        let stat_data = fs.getattr(&pid, "/test.txt".as_ref()).expect("getattr should succeed");
+        assert_eq!(stat_data.mode() & 0o777, 0o755);
+    }
+
+    /// Tests chmod preserves requested directory search bits exactly.
+    #[test]
+    fn test_chmod_directory_can_remove_search_permissions() {
+        let fs = create_test_fs_with_security(crate::config::SecurityPolicy {
+            enforce_posix_permissions: true,
+            root_bypass_permissions: false,
+            ..Default::default()
+        });
+        let root = fs.register_process(3000, 3000, 0, 0);
+
+        fs.mkdir(&root, "/dir".as_ref(), 0o755).expect("mkdir dir");
+        fs.set_mode(&root, "/dir".as_ref(), 0o644).expect("chmod dir");
+
+        let stat_data = fs.getattr(&root, "/dir".as_ref()).expect("getattr dir");
+        assert_eq!(stat_data.mode() & 0o777, 0o644);
+    }
+
+    /// Tests set_owner changes uid/gid correctly.
+    #[test]
+    fn test_chown() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a file
+        let handle = fs
+            .create(&pid, "/test.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        // Change ownership
+        fs.set_owner(&pid, "/test.txt".as_ref(), 2000, 2000)
+            .expect("set_owner should succeed");
+
+        // Verify ownership changed
+        let stat_data = fs.getattr(&pid, "/test.txt".as_ref()).expect("getattr should succeed");
+        assert_eq!(stat_data.uid, 2000);
+        assert_eq!(stat_data.gid, 2000);
+    }
+
+    /// Tests ftruncate reduces file size and content correctly.
+    #[test]
+    fn test_truncate() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a file with content
+        let handle = fs
+            .create(&pid, "/test.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+
+        let content = b"Hello, World! This is a longer test.";
+        fs.write(&pid, handle, 0, content).expect("Failed to write content");
+
+        // Verify initial size
+        let stat_data = fs.getattr(&pid, "/test.txt".as_ref()).expect("getattr should succeed");
+        assert_eq!(stat_data.len, content.len() as u64);
+
+        // Truncate to smaller size using ftruncate
+        fs.ftruncate(&pid, handle, 13).expect("ftruncate should succeed");
+
+        // Verify size changed
+        let stat_data = fs.getattr(&pid, "/test.txt".as_ref()).expect("getattr should succeed");
+        assert_eq!(stat_data.len, 13);
+
+        // Verify content was truncated by reading it back
+        let mut buffer = vec![0u8; 13];
+        let bytes_read = fs.read(&pid, handle, 0, &mut buffer).expect("Failed to read content");
+        assert_eq!(bytes_read, 13);
+        assert_eq!(&buffer[..], &content[..13]);
+
+        fs.close(&pid, handle).expect("Failed to close handle");
+    }
+
+    /// Verifies CoW clones stream once on first write after snapshot.
+    #[test]
+    fn test_snapshot_write_only_clones_once_per_stream() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        let handle = fs.create(&pid, "/cow.txt".as_ref(), &rw_create()).expect("create cow file");
+        fs.write(&pid, handle, 0, b"seed").expect("seed write");
+
+        let before_snapshot = default_stream_content_id(&fs, &pid, "/cow.txt".as_ref());
+        fs.snapshot_create_for_pid(&pid, Some("snap")).expect("snapshot");
+        let after_snapshot = default_stream_content_id(&fs, &pid, "/cow.txt".as_ref());
+        assert_eq!(
+            before_snapshot, after_snapshot,
+            "snapshot should not eagerly clone stream content"
+        );
+
+        fs.write(&pid, handle, 0, b"alpha").expect("first write");
+        let after_first_write = default_stream_content_id(&fs, &pid, "/cow.txt".as_ref());
+        assert_ne!(
+            after_snapshot, after_first_write,
+            "first write after snapshot must clone stream"
+        );
+
+        fs.write(&pid, handle, 5, b"beta").expect("second write");
+        let after_second_write = default_stream_content_id(&fs, &pid, "/cow.txt".as_ref());
+        assert_eq!(
+            after_first_write, after_second_write,
+            "subsequent writes should stay on the cloned stream"
+        );
+
+        fs.close(&pid, handle).expect("close cow handle");
+    }
+
+    /// Tests statfs returns valid filesystem statistics.
+    #[test]
+    fn test_statfs() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Test statfs - this should work with the new implementation
+        let statfs_data = fs.statfs(&pid, "/".as_ref()).expect("statfs should succeed");
+
+        // Verify basic filesystem stats (these will be dummy values for now)
+        assert!(statfs_data.f_bsize > 0);
+        assert!(statfs_data.f_blocks > 0);
+    }
+
+    /// Verifies mkfifo creates FIFO special file with correct mode.
+    #[test]
+    fn test_mkfifo_sets_fifo_type() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        fs.mkfifo(&pid, "/pipe".as_ref(), 0o640).expect("mkfifo should succeed");
+
+        let attrs = fs.getattr(&pid, "/pipe".as_ref()).expect("getattr should succeed");
+        assert_eq!(attrs.mode() & platform::S_IFMT, platform::S_IFIFO);
+        assert_eq!(attrs.mode() & 0o777, 0o640);
+    }
+
+    /// Tests mknod creates character device with correct rdev.
+    #[test]
+    fn test_mknod_char_device_records_rdev() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        let dev: u64 = 0x1234;
+        fs.mknod(&pid, "/ttyX".as_ref(), platform::S_IFCHR | 0o660, dev)
+            .expect("mknod should succeed");
+
+        let attrs = fs.getattr(&pid, "/ttyX".as_ref()).expect("getattr should succeed");
+        assert_eq!(attrs.mode() & platform::S_IFMT, platform::S_IFCHR);
+        assert_eq!(attrs.mode() & 0o777, 0o660);
+        assert_eq!(attrs.rdev(), dev);
+    }
+
+    /// Tests mknod creates Unix socket special file.
+    #[test]
+    fn test_mknod_socket_creates_special_file() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        fs.mknod(&pid, "/sock".as_ref(), platform::S_IFSOCK | 0o644, 0)
+            .expect("mknod should support sockets");
+
+        let attrs = fs.getattr(&pid, "/sock".as_ref()).expect("getattr should succeed");
+        assert_eq!(attrs.mode() & platform::S_IFMT, platform::S_IFSOCK);
+        assert_eq!(attrs.mode() & 0o777, 0o644);
+        assert_eq!(attrs.special_kind, Some(SpecialNodeKind::Socket));
+    }
+
+    /// Verifies unlinked names can be reused for different file types.
+    #[test]
+    fn test_unlink_allows_recreate_same_name() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create then unlink a regular file
+        let handle = fs.create(&pid, "/foo".as_ref(), &rw_create()).expect("create foo");
+        fs.close(&pid, handle).expect("close foo");
+        fs.unlink(&pid, "/foo".as_ref()).expect("unlink foo");
+
+        // Recreate as fifo should succeed
+        fs.mkfifo(&pid, "/foo".as_ref(), 0o600).expect("mkfifo after unlink");
+
+        fs.unlink(&pid, "/foo".as_ref()).expect("unlink fifo");
+
+        // Create as socket
+        fs.mknod(&pid, "/foo".as_ref(), platform::S_IFSOCK | 0o600, 0)
+            .expect("mknod socket after unlink");
+    }
+
+    /// Tests unlink updates ctime on remaining hard links.
+    #[test]
+    fn test_unlink_updates_ctime_for_remaining_links() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        fs.create(&pid, "/file".as_ref(), &rw_create()).expect("create file");
+        fs.link(&pid, "/file".as_ref(), "/file_link".as_ref()).expect("link file");
+
+        // Force a predictable baseline for ctime.
+        let (node_id, _) = fs.resolve_path(&pid, "/file".as_ref()).expect("resolve file");
+        let baseline = FileTimes {
+            atime: 1,
+            atime_nsec: 0,
+            mtime: 1,
+            mtime_nsec: 0,
+            ctime: 5,
+            ctime_nsec: 0,
+            birthtime: 1,
+            birthtime_nsec: 0,
+        };
+        fs.set_node_times(node_id, baseline).expect("set custom times");
+
+        let before = fs.getattr(&pid, "/file".as_ref()).expect("stat before");
+        fs.unlink(&pid, "/file_link".as_ref()).expect("unlink link");
+        let after = fs.getattr(&pid, "/file".as_ref()).expect("stat after");
+
+        assert!(after.times.ctime > before.times.ctime);
+    }
+
+    /// Verifies fstat shows nlink=0 after unlink with open handle.
+    #[test]
+    fn test_unlink_sets_nlink_zero_for_open_handle() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        let handle = fs.create(&pid, "/ghost".as_ref(), &rw_create()).expect("create ghost");
+        fs.unlink(&pid, "/ghost".as_ref()).expect("unlink ghost");
+
+        let stat = fs.fstat(&pid, handle).expect("fstat handle");
+        assert_eq!(stat.st_nlink, 0);
+
+        fs.close(&pid, handle).expect("close ghost");
+    }
+
+    /// Tests fstatfs returns valid filesystem stats for file handle.
+    #[test]
+    fn test_fstatfs() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a file and get handle
+        let handle = fs
+            .create(&pid, "/test.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+
+        // Test fstatfs
+        let statfs_data = fs.fstatfs(&pid, handle).expect("fstatfs should succeed");
+
+        // Verify basic filesystem stats
+        assert!(statfs_data.f_bsize > 0);
+        assert!(statfs_data.f_blocks > 0);
+
+        fs.close(&pid, handle).expect("Failed to close handle");
+    }
+
+    /// Verifies metadata operations update ctime appropriately.
+    #[test]
+    fn test_metadata_operations_update_timestamps() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a file
+        let handle = fs
+            .create(&pid, "/test.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        // Get initial timestamps
+        let before = fs.getattr(&pid, "/test.txt".as_ref()).expect("getattr should succeed");
+
+        // Change permissions (should update ctime)
+        std::thread::sleep(std::time::Duration::from_millis(10)); // Ensure time difference
+        fs.set_mode(&pid, "/test.txt".as_ref(), 0o755).expect("set_mode should succeed");
+
+        // Verify ctime was updated
+        let after = fs.getattr(&pid, "/test.txt".as_ref()).expect("getattr should succeed");
+        assert!(after.times.ctime >= before.times.ctime);
+    }
+
+    /// Tests set_owner fails without parent directory search permission.
+    #[test]
+    fn test_set_owner_requires_parent_search_permission() {
+        let fs = create_test_fs_with_security(crate::config::SecurityPolicy {
+            enforce_posix_permissions: true,
+            root_bypass_permissions: false,
+            ..Default::default()
+        });
+        let root = fs.register_process(2000, 2000, 0, 0);
+        let unpriv = fs.register_process(4242, 4242, 65534, 65534);
+
+        fs.mkdir(&root, "/dir".as_ref(), 0o755).expect("mkdir dir");
+        let handle = fs.create(&root, "/dir/file".as_ref(), &rw_create()).expect("create file");
+        fs.close(&root, handle).expect("close file");
+        fs.set_owner(&root, "/dir".as_ref(), 65534, 65534).expect("chown dir");
+        fs.set_owner(&root, "/dir/file".as_ref(), 65534, 65534).expect("chown file");
+        fs.set_mode(&root, "/dir".as_ref(), 0o644).expect("chmod dir");
+
+        let err = fs
+            .set_owner(&unpriv, "/dir/file".as_ref(), u32::MAX, 65534)
+            .expect_err("non root chown should fail when search denied");
+        assert!(matches!(err, FsError::AccessDenied));
+    }
+
+    // M24.g - Extended attributes, ACLs, and flags unit tests
+
+    /// Tests xattr set, get, list, remove operations.
+    #[test]
+    fn test_xattr_operations() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a test file
+        let handle = fs
+            .create(&pid, "/test_xattr.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        // Test setting xattr
+        let name = "user.test_attr";
+        let value = b"test_value";
+        fs.xattr_set(&pid, "/test_xattr.txt".as_ref(), name, value)
+            .expect("xattr_set should succeed");
+
+        // Test getting xattr
+        let retrieved = fs
+            .xattr_get(&pid, "/test_xattr.txt".as_ref(), name)
+            .expect("xattr_get should succeed");
+        assert_eq!(retrieved, value);
+
+        // Test listing xattrs
+        let attrs = fs
+            .xattr_list(&pid, "/test_xattr.txt".as_ref())
+            .expect("xattr_list should succeed");
+        assert!(attrs.contains(&name.to_string()));
+
+        // Test removing xattr
+        fs.xattr_remove(&pid, "/test_xattr.txt".as_ref(), name)
+            .expect("xattr_remove should succeed");
+
+        // Verify it's gone
+        assert!(fs.xattr_get(&pid, "/test_xattr.txt".as_ref(), name).is_err());
+    }
+
+    /// Tests file-descriptor based xattr operations.
+    #[test]
+    fn test_xattr_fd_operations() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a test file and keep handle open
+        let handle = fs
+            .create(&pid, "/test_xattr_fd.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+
+        let name = "user.test_fd_attr";
+        let value = b"fd_test_value";
+
+        // Test fd-based operations
+        fs.fsetxattr(&pid, handle, name, value).expect("fsetxattr should succeed");
+
+        let retrieved = fs.fgetxattr(&pid, handle, name).expect("fgetxattr should succeed");
+        assert_eq!(retrieved, value);
+
+        let attrs = fs.flistxattr(&pid, handle).expect("flistxattr should succeed");
+        assert!(attrs.contains(&name.to_string()));
+
+        fs.fremovexattr(&pid, handle, name).expect("fremovexattr should succeed");
+
+        fs.close(&pid, handle).expect("Failed to close handle");
+    }
+
+    /// Tests ACL set, get, delete operations on files.
+    #[test]
+    fn test_acl_operations() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a test file
+        let handle = fs
+            .create(&pid, "/test_acl.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        // Test setting ACL
+        let acl_type = 0x00000004; // ACL_TYPE_EXTENDED
+        let acl_data = vec![1, 2, 3, 4]; // Dummy ACL data
+        fs.acl_set_file(&pid, "/test_acl.txt".as_ref(), acl_type, &acl_data)
+            .expect("acl_set_file should succeed");
+
+        // Test getting ACL
+        let retrieved = fs
+            .acl_get_file(&pid, "/test_acl.txt".as_ref(), acl_type)
+            .expect("acl_get_file should succeed");
+        assert_eq!(retrieved, acl_data);
+
+        // Test deleting default ACL
+        fs.acl_delete_def_file(&pid, "/test_acl.txt".as_ref())
+            .expect("acl_delete_def_file should succeed");
+    }
+
+    /// Tests file-descriptor based ACL operations.
+    #[test]
+    fn test_acl_fd_operations() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a test file and keep handle open
+        let handle = fs
+            .create(&pid, "/test_acl_fd.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+
+        let acl_type = 0x00000004; // ACL_TYPE_EXTENDED
+        let acl_data = vec![5, 6, 7, 8]; // Dummy ACL data
+
+        // Test fd-based ACL operations
+        fs.acl_set_fd(&pid, handle, acl_type, &acl_data)
+            .expect("acl_set_fd should succeed");
+
+        let retrieved = fs.acl_get_fd(&pid, handle, acl_type).expect("acl_get_fd should succeed");
+        assert_eq!(retrieved, acl_data);
+
+        fs.close(&pid, handle).expect("Failed to close handle");
+    }
+
+    /// Tests chflags and lchflags set file flags correctly.
+    #[test]
+    fn test_file_flags_operations() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a test file
+        let handle = fs
+            .create(&pid, "/test_flags.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        // Test setting flags
+        let test_flags = 0x00000001; // UF_NODUMP
+        fs.chflags(&pid, "/test_flags.txt".as_ref(), test_flags)
+            .expect("chflags should succeed");
+
+        // Test lchflags (should work the same for regular files)
+        fs.lchflags(&pid, "/test_flags.txt".as_ref(), test_flags | 0x00000002)
+            .expect("lchflags should succeed");
+    }
+
+    /// Tests fchflags sets file flags via file descriptor.
+    #[test]
+    fn test_file_flags_fd_operations() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a test file and keep handle open
+        let handle = fs
+            .create(&pid, "/test_flags_fd.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+
+        let test_flags = 0x00000004; // UF_IMMUTABLE
+
+        // Test fd-based flags operation
+        fs.fchflags(&pid, handle, test_flags).expect("fchflags should succeed");
+
+        fs.close(&pid, handle).expect("Failed to close handle");
+    }
+
+    /// Tests getattrlist and setattrlist macOS attribute operations.
+    #[test]
+    fn test_getattrlist_operations() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a test file
+        let file_handle = fs
+            .create(&pid, "/test_attrlist.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, file_handle).expect("Failed to close file handle");
+
+        // Test getattrlist (returns basic file attributes)
+        let result = fs.getattrlist(&pid, "/test_attrlist.txt".as_ref(), &[], 0);
+        assert!(result.is_ok()); // Should return success with attribute data
+        let attrs = result.unwrap();
+        assert!(!attrs.is_empty()); // Should contain some attribute data
+
+        // Test setattrlist (sets file attributes)
+        let result = fs.setattrlist(&pid, "/test_attrlist.txt".as_ref(), &[], &[], 0);
+        assert!(result.is_ok()); // Should return success
+
+        // Create a test directory for getattrlistbulk
+        fs.mkdir(&pid, "/test_dir".as_ref(), 0o755).expect("Failed to create directory");
+        let dir_handle = fs.opendir(&pid, "/test_dir".as_ref()).expect("Failed to open directory");
+
+        // Test getattrlistbulk (returns attributes for directory entries)
+        let result = fs.getattrlistbulk(&pid, dir_handle, &[], 0);
+        assert!(result.is_ok()); // Should return success with empty list (no entries)
+        assert_eq!(result.unwrap(), Vec::<Vec<u8>>::new());
+
+        fs.close(&pid, dir_handle).expect("Failed to close directory handle");
+    }
+
+    /// Tests copyfile and clonefile create file copies.
+    #[test]
+    fn test_copyfile_clonefile_operations() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create a source file
+        let src_handle = fs
+            .create(&pid, "/source.txt".as_ref(), &rw_create())
+            .expect("Failed to create source file");
+
+        let content = b"Test content for copy/clone operations";
+        fs.write(&pid, src_handle, 0, content).expect("Failed to write content");
+        fs.close(&pid, src_handle).expect("Failed to close source handle");
+
+        // Test copyfile (should work now that it's implemented)
+        let result = fs.copyfile(
+            &pid,
+            "/source.txt".as_ref(),
+            "/dest_copy.txt".as_ref(),
+            &[],
+            0,
+        );
+        assert!(result.is_ok()); // Should succeed
+
+        // Test clonefile (should work now that it's implemented)
+        let result = fs.clonefile(&pid, "/source.txt".as_ref(), "/dest_clone.txt".as_ref(), 0);
+        assert!(result.is_ok()); // Should succeed
+    }
+
+    /// Tests fcopyfile copies content between file descriptors.
+    #[test]
+    fn test_copyfile_fd_operations() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Create source and destination files
+        let src_handle = fs
+            .create(&pid, "/source_fd.txt".as_ref(), &rw_create())
+            .expect("Failed to create source file");
+
+        let dst_handle = fs
+            .create(&pid, "/dest_fd.txt".as_ref(), &rw_create())
+            .expect("Failed to create dest file");
+
+        // Test fcopyfile (should work now that it's implemented)
+        let result = fs.fcopyfile(&pid, src_handle, dst_handle, &[], 0);
+        assert!(result.is_ok()); // Should succeed
+
+        // Test fclonefileat (placeholder implementation - should fail for now)
+        let result = fs.fclonefileat(
+            &pid,
+            src_handle,
+            "/source_fd.txt".as_ref(),
+            dst_handle,
+            "/dest_clone_fd.txt".as_ref(),
+            0,
+        );
+        assert!(result.is_err()); // Placeholder implementation doesn't handle directory-relative paths properly
+
+        fs.close(&pid, src_handle).expect("Failed to close source handle");
+        fs.close(&pid, dst_handle).expect("Failed to close dest handle");
+    }
+
+    /// Tests xattr error handling for non-existent files and attributes.
+    #[test]
+    fn test_xattr_error_handling() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Test operations on non-existent file
+        assert!(fs.xattr_get(&pid, "/nonexistent.txt".as_ref(), "user.test").is_err());
+        assert!(fs.xattr_set(&pid, "/nonexistent.txt".as_ref(), "user.test", b"value").is_err());
+        assert!(fs.xattr_list(&pid, "/nonexistent.txt".as_ref()).is_err());
+        assert!(fs.xattr_remove(&pid, "/nonexistent.txt".as_ref(), "user.test").is_err());
+
+        // Create a file and test non-existent xattr
+        let handle = fs
+            .create(&pid, "/test_errors.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        // Test getting non-existent xattr
+        assert!(fs.xattr_get(&pid, "/test_errors.txt".as_ref(), "user.nonexistent").is_err());
+
+        // Test removing non-existent xattr
+        assert!(fs.xattr_remove(&pid, "/test_errors.txt".as_ref(), "user.nonexistent").is_err());
+    }
+
+    /// Tests ACL error handling for non-existent files.
+    #[test]
+    fn test_acl_error_handling() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Test operations on non-existent file
+        assert!(fs.acl_get_file(&pid, "/nonexistent.txt".as_ref(), 0x00000004).is_err());
+        assert!(
+            fs.acl_set_file(&pid, "/nonexistent.txt".as_ref(), 0x00000004, &[1, 2, 3])
+                .is_err()
+        );
+        assert!(fs.acl_delete_def_file(&pid, "/nonexistent.txt".as_ref()).is_err());
+
+        // Create a file and test operations
+        let handle = fs
+            .create(&pid, "/test_acl_errors.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        // Test getting non-existent ACL type
+        let result = fs.acl_get_file(&pid, "/test_acl_errors.txt".as_ref(), 0x00000010); // Invalid ACL type
+        // This might succeed or fail depending on implementation - just ensure it doesn't panic
+        let _ = result;
+    }
+
+    /// Tests flags error handling for non-existent files.
+    #[test]
+    fn test_flags_error_handling() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Test operations on non-existent file
+        assert!(fs.chflags(&pid, "/nonexistent.txt".as_ref(), 0x00000001).is_err());
+        assert!(fs.lchflags(&pid, "/nonexistent.txt".as_ref(), 0x00000001).is_err());
+    }
+
+    /// Tests error handling for invalid file handles.
+    #[test]
+    fn test_fd_error_handling() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        // Test operations with invalid handle
+        let invalid_handle = HandleId(99999);
+        assert!(fs.fgetxattr(&pid, invalid_handle, "user.test").is_err());
+        assert!(fs.fsetxattr(&pid, invalid_handle, "user.test", b"value").is_err());
+        assert!(fs.flistxattr(&pid, invalid_handle).is_err());
+        assert!(fs.fremovexattr(&pid, invalid_handle, "user.test").is_err());
+
+        assert!(fs.acl_get_fd(&pid, invalid_handle, 0x00000004).is_err());
+        assert!(fs.acl_set_fd(&pid, invalid_handle, 0x00000004, &[1, 2, 3]).is_err());
+
+        assert!(fs.fchflags(&pid, invalid_handle, 0x00000001).is_err());
+    }
+
+    // --- Per-process handle reaping -----------------------------------------
+
+    /// `create_test_fs` with a caller-chosen handle cap.
+    fn create_test_fs_with_handle_cap(max_open_handles: u32) -> FsCore {
+        let config = crate::FsConfig {
+            case_sensitivity: crate::CaseSensitivity::Sensitive,
+            memory: crate::MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: crate::FsLimits {
+                max_open_handles,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: crate::CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+                direct_io: false,
+                enable_passthrough: true,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: true,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: crate::config::BackstoreMode::InMemory,
+            overlay: crate::config::OverlayConfig::default(),
+            interpose: crate::config::InterposeConfig::default(),
+        };
+        FsCore::new(config).unwrap()
+    }
+
+    fn reap_rw_create_opts() -> OpenOptions {
+        OpenOptions {
+            read: true,
+            write: true,
+            create: true,
+            truncate: false,
+            append: false,
+            share: vec![ShareMode::Read, ShareMode::Write],
+            stream: None,
+        }
+    }
+
+    fn reap_read_opts() -> OpenOptions {
+        OpenOptions {
+            read: true,
+            write: false,
+            create: false,
+            truncate: false,
+            append: false,
+            share: vec![ShareMode::Read, ShareMode::Write],
+            stream: None,
+        }
+    }
+
+    /// Handles held by a process that goes away must be released, so the table
+    /// returns to its baseline instead of growing once per process lifetime.
+    ///
+    /// This is the invariant whose absence produced the `bench-nim` failure.
+    /// A sandboxed process that exits while holding handles never sends a
+    /// `close`: on Windows the kernel reaps its HANDLEs directly and the
+    /// interpose shim's `NtClose` hook never runs, and on any platform a killed
+    /// process cannot clean up after itself. `koch boot` spawns thousands of
+    /// short-lived gcc/cc1/as/ld processes, so the table climbed to
+    /// `FsLimits::max_open_handles` (10000) partway through the matrix and
+    /// every later `opendir` returned `TooManyOpenFiles` - surfacing to the
+    /// user as `unable to open object pack directory: .git/objects/pack: Too
+    /// many open files`.
+    ///
+    /// Deliberately asserts the count returns to *baseline* rather than merely
+    /// "stops growing": a reaper that released only some of a process's
+    /// handles would still leak without bound, just more slowly.
+    #[test]
+    fn handles_of_a_departed_process_are_released() {
+        let fs = create_test_fs();
+        let doomed = fs.register_process(4242, 1, 1000, 1000);
+        let survivor = fs.register_process(4243, 1, 1000, 1000);
+
+        let h = fs
+            .create(&doomed, Path::new("/doomed.txt"), &reap_rw_create_opts())
+            .expect("seed doomed file");
+        fs.close(&doomed, h).expect("close seed handle");
+        let h = fs
+            .create(
+                &survivor,
+                Path::new("/survivor.txt"),
+                &reap_rw_create_opts(),
+            )
+            .expect("seed survivor file");
+        fs.close(&survivor, h).expect("close seed handle");
+
+        let baseline = fs.open_handle_count();
+
+        // The survivor holds one handle for the whole test.
+        let keep = fs
+            .open(&survivor, Path::new("/survivor.txt"), &reap_read_opts())
+            .expect("survivor open");
+
+        // The doomed process opens a batch and then "exits" without closing.
+        const LEAKED: usize = 64;
+        for i in 0..LEAKED {
+            fs.open(&doomed, Path::new("/doomed.txt"), &reap_read_opts())
+                .unwrap_or_else(|e| panic!("doomed open #{i} failed: {e:?}"));
+        }
+
+        assert_eq!(
+            fs.open_handle_count(),
+            baseline + 1 + LEAKED,
+            "expected the survivor's handle plus {LEAKED} leaked handles on top \
+             of the baseline"
+        );
+
+        // The client's connection goes away: everything it held is released.
+        let released = fs.close_handles_for_pid(&doomed);
+        assert_eq!(
+            released, LEAKED,
+            "close_handles_for_pid must release exactly the departed process's \
+             handles"
+        );
+        assert_eq!(
+            fs.open_handle_count(),
+            baseline + 1,
+            "the handle table must return to baseline (plus the survivor's own \
+             still-open handle) after the departed process is reaped.  If it \
+             does not, every process that exits while holding handles leaks \
+             them for the daemon's lifetime and the table eventually hits \
+             max_open_handles, after which every open fails with \
+             TooManyOpenFiles."
+        );
+
+        // The survivor's handle must be untouched - reaping is per process.
+        fs.close(&survivor, keep)
+            .expect("the survivor's handle must survive another process being reaped");
+        assert_eq!(fs.open_handle_count(), baseline);
+    }
+
+    /// The cap is reachable, and reaping makes room again.
+    ///
+    /// Pins the actual failure mode end to end: fill the table to
+    /// `max_open_handles` from one process, confirm the next open fails with
+    /// `TooManyOpenFiles` (the error git rendered as "Too many open files"),
+    /// then reap that process and confirm opens succeed again.
+    #[test]
+    fn reaping_a_departed_process_clears_a_full_handle_table() {
+        // Small cap keeps the test fast; the mechanism does not depend on the
+        // magnitude.
+        const CAP: usize = 16;
+        let fs = create_test_fs_with_handle_cap(CAP as u32);
+        let hog = fs.register_process(5150, 1, 1000, 1000);
+
+        let h = fs.create(&hog, Path::new("/hog.txt"), &reap_rw_create_opts()).expect("seed");
+        fs.close(&hog, h).expect("close seed handle");
+
+        let mut opened = 0usize;
+        while fs.open(&hog, Path::new("/hog.txt"), &reap_read_opts()).is_ok() {
+            opened += 1;
+            assert!(opened <= CAP, "opened more handles than the cap allows");
+        }
+        assert_eq!(
+            fs.open_handle_count(),
+            CAP,
+            "the table should be exactly full once opens start failing"
+        );
+        assert!(
+            matches!(
+                fs.open(&hog, Path::new("/hog.txt"), &reap_read_opts()),
+                Err(FsError::TooManyOpenFiles)
+            ),
+            "a full table must report TooManyOpenFiles - this is the error that \
+             reached git as \"unable to open object pack directory: \
+             .git/objects/pack: Too many open files\""
+        );
+
+        // The process goes away; the table must become usable again.
+        assert_eq!(fs.close_handles_for_pid(&hog), CAP);
+        assert_eq!(fs.open_handle_count(), 0);
+        fs.open(&hog, Path::new("/hog.txt"), &reap_read_opts())
+            .expect("after reaping the departed process, opens must work again");
+    }
+}

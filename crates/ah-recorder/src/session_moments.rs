@@ -90,7 +90,7 @@ impl SessionMomentIngest {
 /// Feed one parsed moment into the fusion buffer and return the records
 /// the caller should append to the AHR. Session moments are emitted as
 /// non-snapshot `AgentEvent`s (immediate flush) — they annotate the
-/// timeline and do not themselves trigger AgentFS snapshots, so they are
+/// timeline and do not themselves trigger AgentHarborFS snapshots, so they are
 /// never buffered waiting for a snapshot to correlate.
 pub fn ingest_into_fusion(
     fusion: &Arc<Mutex<EventFusionBuffer>>,

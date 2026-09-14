@@ -797,6 +797,7 @@ impl RecordingAggregator {
             | TaskManagerMessage::SendPromptOperation(_)
             | TaskManagerMessage::PromptDeliveryAck(_)
             | TaskManagerMessage::PromptSubscriberReady(_)
+            | TaskManagerMessage::TerminalStatusPublished(_)
             | TaskManagerMessage::DeliverQuestionAnswer(_) => {
                 warn!(
                     session_id = %session_id,
@@ -961,6 +962,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
         TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
+        TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
     }
 }
 
@@ -1435,6 +1437,12 @@ impl DaemonSessionClient {
     #[doc(hidden)]
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Override the discovery budget without changing production defaults.
+    #[doc(hidden)]
+    pub fn set_overall_timeout_for_tests(&mut self, timeout: Duration) {
+        self.overall_timeout = timeout;
     }
 
     /// Test helper: drop the underlying stream so the next send forces a

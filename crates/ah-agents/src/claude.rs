@@ -4090,10 +4090,7 @@ mod tests {
         // Spawn it exactly as a shell-less consumer would: the file itself, with
         // the same environment variable the agent launch path sets.
         let output = std::process::Command::new(&projection.helper_path)
-            .env(
-                AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV,
-                &projection.token_file,
-            )
+            .env(AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV, &projection.token_file)
             .output()
             .unwrap_or_else(|error| {
                 panic!(

@@ -290,7 +290,7 @@ pub enum TestEvent {
         /// Working copy mode (e.g., "overlay", "snapshot", "git_worktree")
         #[serde(skip_serializing_if = "Option::is_none")]
         working_copy_mode: Option<String>,
-        /// Provider (e.g., "agentfs", "zfs", "git")
+        /// Provider (e.g., "agentharborfs", "zfs", "git")
         #[serde(skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
         /// Error message (set when status is "error")

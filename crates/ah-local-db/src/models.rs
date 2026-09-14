@@ -497,7 +497,7 @@ impl<'a> TaskStore<'a> {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
@@ -590,7 +590,7 @@ impl<'a> TaskStore<'a> {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
@@ -704,7 +704,7 @@ pub struct SessionRecord {
     pub forked_from_session_id: Option<String>,
     pub forked_from_moment_id: Option<String>,
     pub forked_from_snapshot_id: Option<String>,
-    pub agentfs_branch_id: Option<String>,
+    pub agentharborfs_branch_id: Option<String>,
     pub base_snapshot_id: Option<String>,
     pub head_snapshot_id: Option<String>,
     pub starting_point_selection_kind: Option<String>,
@@ -1332,7 +1332,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
@@ -1398,7 +1398,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions WHERE
@@ -1574,7 +1574,7 @@ impl SessionStore {
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                 parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                 starting_point_selection_kind, starting_point_artifact_identity,
                 starting_point_fallback_reason
             )
@@ -1607,7 +1607,7 @@ impl SessionStore {
                 forked_from_session_id = excluded.forked_from_session_id,
                 forked_from_moment_id = excluded.forked_from_moment_id,
                 forked_from_snapshot_id = excluded.forked_from_snapshot_id,
-                agentfs_branch_id = excluded.agentfs_branch_id,
+                agentharborfs_branch_id = excluded.agentharborfs_branch_id,
                 base_snapshot_id = excluded.base_snapshot_id,
                 head_snapshot_id = excluded.head_snapshot_id,
                 starting_point_selection_kind = excluded.starting_point_selection_kind,
@@ -1646,7 +1646,7 @@ impl SessionStore {
             .bind(&record.forked_from_session_id)
             .bind(&record.forked_from_moment_id)
             .bind(&record.forked_from_snapshot_id)
-            .bind(&record.agentfs_branch_id)
+            .bind(&record.agentharborfs_branch_id)
             .bind(&record.base_snapshot_id)
             .bind(&record.head_snapshot_id)
             .bind(&record.starting_point_selection_kind)
@@ -1675,7 +1675,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
@@ -1703,7 +1703,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
@@ -1753,7 +1753,7 @@ impl SessionStore {
             forked_from_session_id: row.try_get("forked_from_session_id")?,
             forked_from_moment_id: row.try_get("forked_from_moment_id")?,
             forked_from_snapshot_id: row.try_get("forked_from_snapshot_id")?,
-            agentfs_branch_id: row.try_get("agentfs_branch_id")?,
+            agentharborfs_branch_id: row.try_get("agentharborfs_branch_id")?,
             base_snapshot_id: row.try_get("base_snapshot_id")?,
             head_snapshot_id: row.try_get("head_snapshot_id")?,
             starting_point_selection_kind: row.try_get("starting_point_selection_kind")?,
@@ -1860,7 +1860,7 @@ impl SessionStore {
                 pane_right = ?, pid_agent = ?, status = ?, log_path = ?, workspace_path = ?,
                 started_at = ?, ended_at = ?, agent_config = ?, runtime_config = ?,
                 parent_session_ids = ?, continues_from = ?, forked_from_session_id = ?,
-                forked_from_moment_id = ?, forked_from_snapshot_id = ?, agentfs_branch_id = ?,
+                forked_from_moment_id = ?, forked_from_snapshot_id = ?, agentharborfs_branch_id = ?,
                 base_snapshot_id = ?, head_snapshot_id = ?,
                 starting_point_selection_kind = ?,
                 starting_point_artifact_identity = ?,
@@ -1894,7 +1894,7 @@ impl SessionStore {
             .bind(&record.forked_from_session_id)
             .bind(&record.forked_from_moment_id)
             .bind(&record.forked_from_snapshot_id)
-            .bind(&record.agentfs_branch_id)
+            .bind(&record.agentharborfs_branch_id)
             .bind(&record.base_snapshot_id)
             .bind(&record.head_snapshot_id)
             .bind(&record.starting_point_selection_kind)
@@ -1946,7 +1946,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
@@ -1990,7 +1990,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions

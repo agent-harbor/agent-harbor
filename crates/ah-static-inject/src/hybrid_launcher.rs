@@ -138,7 +138,7 @@ const NR_RENAMEAT: i64 = 264;
 const NR_RENAMEAT2: i64 = 316;
 /// SBI-F1: the byte-lifecycle syscalls a forwarded openat implies. A write/close
 /// (and best-effort read) on a synthetic fd minted at openat time must be caught
-/// at ITS OWN patched site so the actual file bytes reach the AgentFS daemon by
+/// at ITS OWN patched site so the actual file bytes reach the AgentHarborFS daemon by
 /// handle. The in-tracee policy fast-passes any fd NOT in its synthetic table,
 /// so patching these sites is harmless for unrelated I/O.
 #[cfg(target_arch = "x86_64")]
@@ -156,7 +156,7 @@ const NR_EXECVEAT: i64 = 281;
 
 /// SBI-H5 non-exec syscall numbers (aarch64, asm-generic ABI) — the aarch64
 /// analogue of the x86_64 set above. Same semantics: `connect` redirect + the
-/// file-mutating ops forwarded to the AgentFS interpose socket, selected per site
+/// file-mutating ops forwarded to the AgentHarborFS interpose socket, selected per site
 /// by the C installer from the `nr` we pass.
 #[cfg(target_arch = "aarch64")]
 const NR_CONNECT: i64 = 203;
@@ -297,7 +297,7 @@ pub fn run_hybrid_launch(
         .collect();
 
     // SBI-H5: when file/connect interposition is requested via the ambient
-    // `AH_H5_*` env (translated from the AgentFS interpose socket by the
+    // `AH_H5_*` env (translated from the AgentHarborFS interpose socket by the
     // static-binary leak guard, or a connect-redirect rule), ALSO select the
     // classified file-mutating (openat/mkdirat/unlinkat/renameat/renameat2) and
     // connect sites to body-patch. The C installer picks the H5 file vs connect
@@ -396,7 +396,7 @@ pub fn run_hybrid_launch(
                     last_diagnostic = outcome.last_diagnostic,
                     fs_socket = envp_lookup(envp, "AH_H5_FS_INTERPOSE_SOCKET"),
                     "static-hybrid: SBI-H5 scan/patch file+connect — in-tracee non-exec \
-                     interpose sites installed (forwarding to the AgentFS / redirect endpoint)"
+                     interpose sites installed (forwarding to the AgentHarborFS / redirect endpoint)"
                 ),
                 Err(e) => tracing::warn!(
                     pid,

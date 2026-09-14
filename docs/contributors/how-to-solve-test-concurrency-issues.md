@@ -33,7 +33,7 @@ Known examples:
 
 - FS snapshots daemon.
 - FUSE and WinFSP hosts.
-- AgentFS interpose daemon.
+- AgentHarborFS interpose daemon.
 
 Keep this list current as new shared components are added. If a test exposes a
 concurrency failure in one of these components, either fix the component in the

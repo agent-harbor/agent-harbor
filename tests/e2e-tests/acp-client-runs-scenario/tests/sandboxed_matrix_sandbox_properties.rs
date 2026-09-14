@@ -6,7 +6,7 @@
 //! These tests verify sandbox security properties by running scenarios
 //! that attempt restricted operations and checking for expected failure modes.
 //!
-//! Based on test patterns from scripts/test-agentfs-sandbox.sh:
+//! Based on test patterns from scripts/test-agentharborfs-sandbox.sh:
 //! - T16.5: Network isolation verification
 //! - T16.6: Secrets protection verification
 //! - T16.7-8: Process/resource isolation
@@ -68,7 +68,7 @@ fn require_antigravity_matrix_prerequisites() {
 /// Uses MockAgent for focused sandbox property testing. The sandbox behavior
 /// is independent of the agent type - what matters is the sandbox configuration.
 ///
-/// Reference: T16.5 from test-agentfs-sandbox.sh
+/// Reference: T16.5 from test-agentharborfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_network_isolation() {
     let caps = TestFilesystemCapabilities::detect();
@@ -142,7 +142,7 @@ async fn test_network_isolation() {
 /// Uses MockAgent for focused sandbox property testing. The sandbox behavior
 /// is independent of the agent type - what matters is the sandbox configuration.
 ///
-/// Reference: T16.6 from test-agentfs-sandbox.sh
+/// Reference: T16.6 from test-agentharborfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_secrets_protection() {
     let caps = TestFilesystemCapabilities::detect();
@@ -263,7 +263,7 @@ async fn test_sandbox_with_working_copy_modes() {
 /// Uses MockAgent for focused sandbox property testing. The sandbox behavior
 /// is independent of the agent type - what matters is the sandbox configuration.
 ///
-/// Reference: T16.7 from test-agentfs-sandbox.sh
+/// Reference: T16.7 from test-agentharborfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_process_isolation() {
     let caps = TestFilesystemCapabilities::detect();
@@ -497,8 +497,8 @@ async fn test_antigravity_sandbox_profile_matrix_cell() {
 /// behavior is independent of the agent type - what matters is the configuration.
 ///
 /// References:
-/// - T16.2 from test-agentfs-sandbox.sh: Write isolation
-/// - T16.5 from test-agentfs-sandbox.sh: Network isolation
+/// - T16.2 from test-agentharborfs-sandbox.sh: Write isolation
+/// - T16.5 from test-agentharborfs-sandbox.sh: Network isolation
 ///
 /// NOTE: This test requires working sandbox functionality.
 /// It will skip if sandbox capabilities (Linux user namespaces) are not available.

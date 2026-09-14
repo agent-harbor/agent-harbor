@@ -15,9 +15,9 @@
 
 //! `nt_query_dir_probe` — a tiny Win32/NT-API helper that exists ONLY to
 //! be launched from inside an `ah agent sandbox --fs-snapshots
-//! agentfs-interpose` test process so the integration test
+//! agentharborfs-interpose` test process so the integration test
 //! `e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts`
-//! in `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` can pin
+//! in `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs` can pin
 //! the M3.7 `NtQueryDirectoryFile` overlay-aware enumeration end-to-end.
 //!
 //! Behavior:

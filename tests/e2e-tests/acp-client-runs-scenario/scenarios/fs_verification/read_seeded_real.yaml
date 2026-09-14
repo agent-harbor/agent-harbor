@@ -7,7 +7,7 @@
 # The test harness seeds .seed_file in the source directory before execution.
 # This scenario exercises REAL file reads through the mock-agent.
 #
-# Based on T18.3 from scripts/test-agentfs-sandbox.sh:
+# Based on T18.3 from scripts/test-agentharborfs-sandbox.sh:
 # "Source files are readable via read-through"
 #
 # This validates that:

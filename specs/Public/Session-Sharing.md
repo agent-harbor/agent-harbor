@@ -75,7 +75,7 @@ existing session event stream and [AHR](Session-Lifecycle.md) recording.
 
 - Sharing the workspace **branch / filesystem snapshot** for cross-machine code
   access — that is the distinct existing "Share this task" flow (`POST
-/api/v1/agentfs/share`); see [Relationship to branch/snapshot
+/api/v1/agentharborfs/share`); see [Relationship to branch/snapshot
   sharing](#relationship-to-branchsnapshot-sharing). The Share menu surfaces both,
   but they are different capabilities.
 - The multi-participant delivery/prompt-engineering model — owned by
@@ -651,15 +651,15 @@ closed otherwise, so a misconfigured deployment never hands out links that resol
 ## Relationship to Branch/Snapshot Sharing
 
 An existing capability — "Share this task", surfaced as a task-card Share action
-and `POST /api/v1/agentfs/share` — shares a session's **AgentFS branch or
+and `POST /api/v1/agentharborfs/share` — shares a session's **AgentHarborFS branch or
 filesystem snapshot** so another machine (or teammate) can materialize the _code
-state_ ([AgentFS Cross-Machine Branch
-Sharing](AgentFS/Cross-Machine-Branch-Sharing.md), Editor-Support M45). That is
+state_ ([AgentHarborFS Cross-Machine Branch
+Sharing](AgentHarborFS/Cross-Machine-Branch-Sharing.md), Editor-Support M45). That is
 **orthogonal** to Session Sharing: one shares _files_, the other shares the _live
 run and its conversation_.
 
 The two are unified only at the surface: the top-bar **Share** menu offers both —
-"Share the session" (this spec) and "Share the code / branch" (AgentFS) — as
+"Share the session" (this spec) and "Share the code / branch" (AgentHarborFS) — as
 distinct entries with distinct links, so a user is never confused about which they
 handed out. They can be combined (a viewer who should also fetch the branch gets
 both links), but each is minted, scoped, and revoked independently.
@@ -727,5 +727,5 @@ stream, approval queue, and audit run under test, and `assert.roster` /
   — identity, enforced SSO, and tenant-isolation the capability grant composes with.
 - [`Third-Party-Web-Integration.md`](../../platform/specs/Third-Party-Web-Integration.md)
   — the external-origin viewer patterns reused for anonymous read-only views.
-- [`AgentFS/Cross-Machine-Branch-Sharing.md`](AgentFS/Cross-Machine-Branch-Sharing.md)
+- [`AgentHarborFS/Cross-Machine-Branch-Sharing.md`](AgentHarborFS/Cross-Machine-Branch-Sharing.md)
   — the distinct branch/snapshot share the top-bar menu also surfaces.

@@ -60,8 +60,8 @@
 (defvar agent-harbor-sidebar--task-branches (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--all-branches nil
   "Cached full daemon branch list (every branch, not just the focused task's).
-Used to normalize a cross-task `agentfs://branches/<name>/...' preview URI to
-its canonical `agentfs://<id>/...' form without a render-time REST call.")
+Used to normalize a cross-task `agentharborfs://branches/<name>/...' preview URI to
+its canonical `agentharborfs://<id>/...' form without a render-time REST call.")
 (defvar agent-harbor-sidebar--full-sessions (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--session-events (make-hash-table :test #'equal))
 (defvar agent-harbor-sidebar--session-history-counts (make-hash-table :test #'equal))
@@ -272,8 +272,8 @@ to the first line to keep the buffer write well-formed."
 
 (defun agent-harbor-sidebar--branch-id (session)
   "Return branch id for SESSION summary or full session."
-  (or (agent-harbor-sidebar--get "agentfs_branch_id" session)
-      (agent-harbor-sidebar--get "agentfsBranchId" session)))
+  (or (agent-harbor-sidebar--get "agentharborfs_branch_id" session)
+      (agent-harbor-sidebar--get "agentharborfsBranchId" session)))
 
 (defun agent-harbor-sidebar--branch-metadata-id (branch)
   "Return daemon branch metadata id for BRANCH."
@@ -449,15 +449,15 @@ to the first line to keep the buffer write well-formed."
          (equal (agent-harbor-sidebar--branch-name branch) branch-ref)))
    (agent-harbor-rest-list-branches-raw)))
 
-(defun agent-harbor-sidebar--agentfs-uri-from-text (text)
-  "Return an agentfs URI embedded in TEXT, if any."
-  (when (and text (string-match "\\bagentfs://[^[:space:])>'\"]+" text))
+(defun agent-harbor-sidebar--agentharborfs-uri-from-text (text)
+  "Return an agentharborfs URI embedded in TEXT, if any."
+  (when (and text (string-match "\\bagentharborfs://[^[:space:])>'\"]+" text))
     (match-string 0 text)))
 
-(defun agent-harbor-sidebar--agentfs-preview (uri)
+(defun agent-harbor-sidebar--agentharborfs-preview (uri)
   "Parse URI into a preview alist."
-  (when (and uri (string-prefix-p "agentfs://" uri))
-    (let* ((without-scheme (substring uri (length "agentfs://")))
+  (when (and uri (string-prefix-p "agentharborfs://" uri))
+    (let* ((without-scheme (substring uri (length "agentharborfs://")))
            (parts (split-string without-scheme "/" t))
            (branch-ref (car parts))
            (path-parts (cdr parts)))
@@ -479,14 +479,14 @@ this can run during render without a REST round-trip."
          (equal (agent-harbor-sidebar--branch-name branch) branch-ref)))
    agent-harbor-sidebar--all-branches))
 
-(defun agent-harbor-sidebar--normalize-agentfs-uri (uri)
-  "Rewrite an agentfs branch-name URI to its canonical branch-id form.
+(defun agent-harbor-sidebar--normalize-agentharborfs-uri (uri)
+  "Rewrite an agentharborfs branch-name URI to its canonical branch-id form.
 A timeline card's text may reference a branch by NAME
-\(agentfs://branches/<name>/...), e.g. a cross-task preview of another task's
+\(agentharborfs://branches/<name>/...), e.g. a cross-task preview of another task's
 branch.  Previews are keyed by branch id, so resolve <name> to its id via the
 cached branch list and rebuild the URI.  Returns URI unchanged when the branch
 is already an id or cannot be resolved yet."
-  (let ((parsed (agent-harbor-sidebar--agentfs-preview uri)))
+  (let ((parsed (agent-harbor-sidebar--agentharborfs-preview uri)))
     (if (not parsed)
         uri
       (let* ((branch-ref (alist-get 'branchRef parsed))
@@ -495,21 +495,21 @@ is already an id or cannot be resolved yet."
                           (agent-harbor-sidebar--cached-branch-for-id-or-name branch-ref)))
              (branch-id (and branch (agent-harbor-sidebar--get "id" branch))))
         (if (and branch-id path (not (equal branch-id branch-ref)))
-            (concat "agentfs://"
+            (concat "agentharborfs://"
                     (url-hexify-string branch-id)
                     "/"
                     (mapconcat #'url-hexify-string (split-string path "/" t) "/"))
           uri)))))
 
 (defun agent-harbor-sidebar--preview-uri-for-card (card branch-id)
-  "Return an agentfs preview URI for CARD in BRANCH-ID."
-  (or (when-let ((uri (agent-harbor-sidebar--agentfs-uri-from-text
+  "Return an agentharborfs preview URI for CARD in BRANCH-ID."
+  (or (when-let ((uri (agent-harbor-sidebar--agentharborfs-uri-from-text
                        (or (agent-harbor-sidebar--get "text" card) ""))))
-        (agent-harbor-sidebar--normalize-agentfs-uri uri))
+        (agent-harbor-sidebar--normalize-agentharborfs-uri uri))
       (when (and (equal (agent-harbor-sidebar--get "type" card) "edited")
                  branch-id
                  (agent-harbor-sidebar--get "filePath" card))
-        (concat "agentfs://"
+        (concat "agentharborfs://"
                 (url-hexify-string branch-id)
                 "/"
                 (url-hexify-string (agent-harbor-sidebar--get "filePath" card))))))
@@ -798,7 +798,7 @@ state once the requests resolve during `accept-process-output'."
   (let ((session-ids (delq nil (mapcar #'agent-harbor-sidebar--session-id sessions))))
     (agent-harbor-sidebar--refresh-diff-files task-id)
     (agent-harbor-sidebar--refresh-feedback task-id)
-    ;; AgentFS branches: one `/branches' GET returns every branch; filter to
+    ;; AgentHarborFS branches: one `/branches' GET returns every branch; filter to
     ;; this task's sessions and set the task entry in a single shot so a
     ;; mid-sweep state read never observes the focused task with no branches.
     (when session-ids
@@ -852,10 +852,10 @@ task records."
 (defun agent-harbor-sidebar--preview-refresh-task (task-id)
   "Asynchronously load just enough of non-focused TASK-ID for cross-task previews.
 
-A focused task can preview another task's branch through the agentfs scheme
+A focused task can preview another task's branch through the agentharborfs scheme
 \(see `agent-harbor-cross-task-files').  `agent-harbor-sidebar--timeline-cards'
 surfaces such a foreign task's preview-bearing cards (an `edited' card resolves
-to `agentfs://<branch-id>/<path>') into the focused timeline, but only once that
+to `agentharborfs://<branch-id>/<path>') into the focused timeline, but only once that
 task's session ids and per-session history have been pulled into the local
 store.  The focused-only `agent-harbor-sidebar--deep-refresh-task' never touches
 non-focused rows, so without this pass the cross-task preview card never
@@ -975,7 +975,7 @@ never visits."
            (agent-harbor-sidebar--deep-refresh-task
             agent-harbor-sidebar--selected-task-id))
          ;; Lightly load non-focused tasks so their cross-task preview cards
-         ;; (another task's branch referenced via the agentfs scheme) can
+         ;; (another task's branch referenced via the agentharborfs scheme) can
          ;; surface in the focused timeline.  This is a trimmed pass (sessions
          ;; + history only) — see `agent-harbor-sidebar--preview-refresh-task'.
          (dolist (task agent-harbor-sidebar--tasks)
@@ -1374,7 +1374,7 @@ when disconnected it surfaces the retry/backoff cadence."
             (condition-case err
                 (agent-harbor-workspace-reroot task-id session-ids branch-id)
               (user-error
-               (unless (string-match-p "No AgentFS branch found" (error-message-string err))
+               (unless (string-match-p "No AgentHarborFS branch found" (error-message-string err))
                  (signal (car err) (cdr err))))))))
       (setq agent-harbor-sidebar--selected-task-id task-id
             agent-harbor-sidebar--accordion-collapsed-p nil)
@@ -1391,7 +1391,7 @@ when disconnected it surfaces the retry/backoff cadence."
 
 (defun agent-harbor-sidebar--preview-banner (branch-id path)
   "Return the read-only preview banner for BRANCH-ID PATH."
-  (format "AgentFS preview is read-only: %s/%s" branch-id path))
+  (format "AgentHarborFS preview is read-only: %s/%s" branch-id path))
 
 (defun agent-harbor-sidebar--open-preview-buffer (file root branch-id path)
   "Open FILE as a read-only preview rooted at ROOT for BRANCH-ID PATH."
@@ -1414,7 +1414,7 @@ when disconnected it surfaces the retry/backoff cadence."
   (with-current-buffer buffer
     (let ((preview-banner
            (and (stringp header-line-format)
-                (string-prefix-p "AgentFS preview is read-only:"
+                (string-prefix-p "AgentHarborFS preview is read-only:"
                                  (substring-no-properties header-line-format)))))
       (setq-local buffer-read-only nil)
       (dolist (variable '(agent-harbor-preview
@@ -1455,7 +1455,7 @@ deterministic in both interactive and batch contexts."
 (defun agent-harbor-sidebar--reroot-to-cross-task (task-id branch-id)
   "Re-root the current editor context to TASK-ID BRANCH-ID."
   (unless task-id
-    (user-error "Unable to resolve source task for AgentFS preview"))
+    (user-error "Unable to resolve source task for AgentHarborFS preview"))
   (agent-harbor-workspace-reroot
    task-id
    (agent-harbor-sidebar--session-ids-for-task task-id)
@@ -1479,8 +1479,8 @@ deterministic in both interactive and batch contexts."
        (signal (car err) (cdr err))))))
 
 (defun agent-harbor-sidebar--open-card-preview (card)
-  "Open the AgentFS preview represented by CARD."
-  (let* ((parsed (agent-harbor-sidebar--agentfs-preview
+  "Open the AgentHarborFS preview represented by CARD."
+  (let* ((parsed (agent-harbor-sidebar--agentharborfs-preview
                   (agent-harbor-sidebar--get "previewUri" card)))
          (branch-ref (agent-harbor-sidebar--get "branchRef" parsed))
          (path (agent-harbor-sidebar--get "path" parsed))
@@ -1498,7 +1498,7 @@ deterministic in both interactive and batch contexts."
                                            return task-id))))
          (file (and root path (expand-file-name path root))))
     (unless (and branch-id root path file)
-      (user-error "Unable to resolve AgentFS preview for %s"
+      (user-error "Unable to resolve AgentHarborFS preview for %s"
                   (agent-harbor-sidebar--get "previewUri" card)))
     (pcase agent-harbor-cross-task-files
       ('preview
@@ -1538,8 +1538,8 @@ deterministic in both interactive and batch contexts."
     (unless task-id
       (user-error "No Agent Harbor task is selected"))
     (unless branch-id
-      (user-error "Task %s does not have an AgentFS branch to share" task-id))
-    (let* ((share (agent-harbor-rest-create-agentfs-share branch-id "branch" ttl))
+      (user-error "Task %s does not have an AgentHarborFS branch to share" task-id))
+    (let* ((share (agent-harbor-rest-create-agentharborfs-share branch-id "branch" ttl))
            (url (agent-harbor-sidebar--get "url" share)))
       (unless (and (stringp url) (not (string-empty-p url)))
         (user-error "Share response did not include a URL"))

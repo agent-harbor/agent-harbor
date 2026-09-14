@@ -71,7 +71,7 @@ hosted forced-RLS / security-scoped-tables set and enforced under the forced-RLS
 
 ## SQL Schema (SQLite dialect)
 
-This schema models repositories, workspaces, tasks, sessions, runtimes, agents, events, and server executor state. Filesystem snapshots are provider‑authoritative (ZFS/Btrfs/Git/AgentFS) and are not duplicated in SQLite; the CLI may record minimal references in session events for convenience. It is the **base local schema**; the durable-HA tables are defined and versioned in their owning specs (see the [schema-ownership index](#schema-ownership-index)), not here.
+This schema models repositories, workspaces, tasks, sessions, runtimes, agents, events, and server executor state. Filesystem snapshots are provider‑authoritative (ZFS/Btrfs/Git/AgentHarborFS) and are not duplicated in SQLite; the CLI may record minimal references in session events for convenience. It is the **base local schema**; the durable-HA tables are defined and versioned in their owning specs (see the [schema-ownership index](#schema-ownership-index)), not here.
 
 ````sql
 -- Base-local schema versioning. `user_version` tracks ONLY the base-local
@@ -346,7 +346,7 @@ This dual-layer design ensures reliability (persistent data survives restarts) w
 
 ## Filesystem Snapshots
 
-- The source of truth for snapshot state is the filesystem provider (ZFS/Btrfs/Git/AgentFS). The local SQLite database does not include an `fs_snapshots` table.
+- The source of truth for snapshot state is the filesystem provider (ZFS/Btrfs/Git/AgentHarborFS). The local SQLite database does not include an `fs_snapshots` table.
 - The CLI MAY record minimal snapshot references in the `events` table (e.g., `type = "snapshot-created"`) with a JSON payload such as `{ "provider": "zfs", "ref": "pool/dataset@ts", "path": "/pool/dataset" }` to aid UX and diagnostics.
 - Any enumeration of snapshots for time‑travel or branching queries the provider directly rather than relying on a local mirror.
 

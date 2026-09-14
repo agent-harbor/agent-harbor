@@ -55,7 +55,7 @@ describe('Task Details starting-point summary VM', () => {
     const summary = buildTaskDetailsStartingPointSummary({
       baseSnapshot: {
         kind: 'snapshot',
-        id: 'ordinary-agentfs-snapshot',
+        id: 'ordinary-agentharborfs-snapshot',
         contentId: 'ordinary-snapshot-content',
       },
       startingPointFallbackReason:
@@ -79,7 +79,7 @@ describe('Task Details starting-point summary VM', () => {
     const summary = buildTaskDetailsStartingPointSummary({
       baseSnapshot: {
         kind: 'snapshot',
-        id: 'ordinary-agentfs-snapshot',
+        id: 'ordinary-agentharborfs-snapshot',
         contentId: 'ordinary-snapshot-content',
       },
     });

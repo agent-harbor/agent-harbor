@@ -20,7 +20,7 @@ mod residue_tests {
     // ── Drive substitution residue ──────────────────────────────────────
 
     /// Verify no drive letters remain that are substituted to sandbox overlay
-    /// targets (paths containing "branches" which is the AgentFS overlay pattern).
+    /// targets (paths containing "branches" which is the AgentHarborFS overlay pattern).
     ///
     /// Uses `QueryDosDeviceW` to inspect each drive letter A:-Z:.
     #[test]

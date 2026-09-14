@@ -17,7 +17,7 @@ Each in its own isolated workspace — so they can autonomously refactor, test, 
 
 ### Start tasks instantly
 
-Tasks start in milliseconds by using **copy-on-write filesystem** snapshots (ZFS, Btrfs or own cross-platform **AgentFS**). Agents get fast **incremental builds** with much **lower disk usage** and **zero configuration hassles** caused by path differences in git worktrees.
+Tasks start in milliseconds by using **copy-on-write filesystem** snapshots (ZFS, Btrfs or own cross-platform **AgentHarborFS**). Agents get fast **incremental builds** with much **lower disk usage** and **zero configuration hassles** caused by path differences in git worktrees.
 
 ### Enjoy secure YOLO mode that can keep going for hours
 

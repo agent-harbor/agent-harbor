@@ -12,7 +12,7 @@ rendered UI against daemon truth:
 - `sessions[]`: expected role/session/branch mapping.
 - `activityCards[]`: ordered activity timeline cards the editor should render.
 - `branches[].expectedFiles[]`: deterministic SHA-256 hash inputs and hashes for
-  file or AgentFS content checks.
+  file or AgentHarborFS content checks.
 - Optional scenario-specific sections such as `feedbackRequests`,
   `presenceChanges`, `changeManifests`, `previews`, `imports`,
   `streamSwitching`, `checkpoints`, and `heartbeat`.
@@ -25,7 +25,7 @@ rendered UI against daemon truth:
 | `presence-change-mid-task.yaml`            | Notification route indicator, presence-change event                         |
 | `two-milestone-with-fleet.yaml`            | Multi-milestone timeline, fleet/executor cards, cross-branch modified files |
 | `branch-switch-with-change-manifest.yaml`  | Focus switch, branch ids, daemon change manifest refresh                    |
-| `cross-task-preview.yaml`                  | Non-focused task preview via `agentfs://` content                           |
+| `cross-task-preview.yaml`                  | Non-focused task preview via `agentharborfs://` content                     |
 | `remote-branch-import.yaml`                | `agent-harbor://fs/branch/...` import and mounted branch open               |
 | `multi-agent-task-stream-switching.yaml`   | Multi-session stream picker and per-session timeline filtering              |
 | `long-running-task-with-checkpoints.yaml`  | Long-running task checkpoints and phase status cards                        |

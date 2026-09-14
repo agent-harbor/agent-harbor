@@ -235,12 +235,12 @@ impl SnapshotTrackingProvider {
 
 impl FsSnapshotProvider for SnapshotTrackingProvider {
     fn kind(&self) -> SnapshotProviderKind {
-        SnapshotProviderKind::AgentFs
+        SnapshotProviderKind::AgentHarborFs
     }
 
     fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
         ProviderCapabilities {
-            kind: SnapshotProviderKind::AgentFs,
+            kind: SnapshotProviderKind::AgentHarborFs,
             score: 100,
             supports_cow_overlay: true,
             notes: vec!["Snapshot tracking provider for testing".to_string()],
@@ -260,7 +260,7 @@ impl FsSnapshotProvider for SnapshotTrackingProvider {
         Ok(PreparedWorkspace {
             exec_path: self.workspace_path.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token,
         })
     }
@@ -280,7 +280,7 @@ impl FsSnapshotProvider for SnapshotTrackingProvider {
         Ok(SnapshotRef {
             id: snapshot_id,
             label: label.map(String::from),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: HashMap::new(),
         })
     }
@@ -301,7 +301,7 @@ impl FsSnapshotProvider for SnapshotTrackingProvider {
         Ok(PreparedWorkspace {
             exec_path: self.workspace_path.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token,
         })
     }

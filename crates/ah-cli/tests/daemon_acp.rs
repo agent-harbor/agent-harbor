@@ -202,7 +202,7 @@ async fn acp_thin_client_uses_unified_daemon() {
     let mut log = TestLog::new("acp-thin-client-uses-unified-daemon");
     // This acceptance test covers daemon discovery and the ACP bridge. The
     // filesystem reconciler deliberately completes host-wide recovery before
-    // the daemon publishes readiness, and can wait on real ZFS/AgentFS state
+    // the daemon publishes readiness, and can wait on real ZFS/AgentHarborFS state
     // that is unrelated to the isolated ACP fixture. Disable that independently
     // tested startup subsystem so this test's five-second budget measures only
     // the cold-start and bridge contract described above.

@@ -670,7 +670,7 @@ pub(crate) async fn resolve_snapshot_share_scope(
     let mut resolved: Option<(TenantContext, RedactionPolicy)> = None;
     for id in snapshot_ids {
         // The snapshot's own session is the session the grant must authorize.
-        let meta = state.agentfs_snapshots.get_snapshot(id)?;
+        let meta = state.agentharborfs_snapshots.get_snapshot(id)?;
         let session_id = meta.session_id.as_deref().ok_or_else(|| {
             ServerError::Forbidden(
                 "share token does not authorize this snapshot (no session)".to_string(),

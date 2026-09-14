@@ -171,7 +171,7 @@ function! s:BranchFsParse(uri) abort
 endfunction
 
 function! s:BranchFsStatus(branch_id) abort
-  return s:Request('GET', '/agentfs/branches/' .. s:PathEscape(a:branch_id) .. '/status', v:null, {'timeout_ms': 5000})
+  return s:Request('GET', '/agentharborfs/branches/' .. s:PathEscape(a:branch_id) .. '/status', v:null, {'timeout_ms': 5000})
 endfunction
 
 function! s:ResolvePidFile() abort
@@ -230,7 +230,7 @@ function! s:SessionId(session) abort
 endfunction
 
 function! s:BranchIdFromSession(session) abort
-  return s:Get(a:session, 'agentfsBranchId', s:Get(a:session, 'agentfs_branch_id'))
+  return s:Get(a:session, 'agentharborfsBranchId', s:Get(a:session, 'agentharborfs_branch_id'))
 endfunction
 
 function! s:BranchId(branch) abort
@@ -1147,10 +1147,10 @@ function! agent_harbor#share_task(...) abort
   endif
   let l:branch_id = s:BranchIdForTask(l:task_id)
   if l:branch_id is v:null || l:branch_id ==# ''
-    throw 'Task ' .. l:task_id .. ' does not have an AgentFS branch to share'
+    throw 'Task ' .. l:task_id .. ' does not have an AgentHarborFS branch to share'
   endif
   let l:ttl = a:0 > 1 && a:2 !=# '' ? a:2 : '24h'
-  let l:share = s:Request('POST', '/agentfs/share', {
+  let l:share = s:Request('POST', '/agentharborfs/share', {
         \ 'identifier': l:branch_id,
         \ 'scope': 'branch',
         \ 'ttl': l:ttl,

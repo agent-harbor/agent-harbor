@@ -77,7 +77,7 @@ impl DomainErrorCorrector {
                 }
             }
 
-            // Try bigram known corrections first (e.g., "agent office" → "AgentFS")
+            // Try bigram known corrections first (e.g., "agent office" → "AgentHarborFS")
             if i + 1 < words.len() {
                 let bigram = format!("{} {}", words[i], words[i + 1]);
                 if let Some(correction) = self.lookup_known_correction(&bigram) {
@@ -161,7 +161,7 @@ mod tests {
 
     fn test_corrector() -> DomainErrorCorrector {
         DomainErrorCorrector::new(vec![
-            "AgentFS".to_string(),
+            "AgentHarborFS".to_string(),
             "ACP".to_string(),
             "sqlite-vec".to_string(),
             "rusqlite".to_string(),
@@ -195,9 +195,9 @@ mod tests {
     #[test]
     fn test_domain_correction_exact_match_case_insensitive() {
         let corrector = test_corrector();
-        let result = corrector.correct("agentfs is great");
+        let result = corrector.correct("agentharborfs is great");
         assert!(
-            result.starts_with("AgentFS"),
+            result.starts_with("AgentHarborFS"),
             "Should correct case: {result}"
         );
     }
@@ -251,7 +251,7 @@ mod tests {
 
     fn test_corrector_with_known_corrections() -> DomainErrorCorrector {
         let mut corrections = HashMap::new();
-        corrections.insert("agent office".to_string(), "AgentFS".to_string());
+        corrections.insert("agent office".to_string(), "AgentHarborFS".to_string());
         corrections.insert("a seep".to_string(), "ACP".to_string());
         corrections.insert("a seep bridge".to_string(), "ACP bridge".to_string());
         corrections.insert("sequel light vec".to_string(), "sqlite-vec".to_string());
@@ -265,8 +265,8 @@ mod tests {
         // "agent office" is too distant for fuzzy matching but known corrections handle it
         let result = corrector.correct("agent office is great");
         assert!(
-            result.starts_with("AgentFS"),
-            "Known correction should map 'agent office' to 'AgentFS': {result}"
+            result.starts_with("AgentHarborFS"),
+            "Known correction should map 'agent office' to 'AgentHarborFS': {result}"
         );
     }
 
@@ -275,8 +275,8 @@ mod tests {
         let corrector = test_corrector_with_known_corrections();
         let result = corrector.correct("check the agent office status");
         assert!(
-            result.contains("AgentFS"),
-            "Should correct 'agent office' → 'AgentFS' via known corrections: {result}"
+            result.contains("AgentHarborFS"),
+            "Should correct 'agent office' → 'AgentHarborFS' via known corrections: {result}"
         );
     }
 
@@ -305,7 +305,7 @@ mod tests {
         let corrector = test_corrector_with_known_corrections();
         let result = corrector.correct("Agent Office is running");
         assert!(
-            result.starts_with("AgentFS"),
+            result.starts_with("AgentHarborFS"),
             "Known correction lookup should be case-insensitive: {result}"
         );
     }

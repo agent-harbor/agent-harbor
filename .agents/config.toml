@@ -11,7 +11,7 @@ overlay-path = ".ah/ah-lib-overlay"
 #   ah bundle <name> --stdout     # pipe to ah ask
 #   ah ask --attach-bundle <name> "…"
 #
-# Glob: ah bundle "agentfs-*" packs all agentfs-* bundles.
+# Glob: ah bundle "agentharborfs-*" packs all agentharborfs-* bundles.
 # See: specs/Public/Configuration.md §[bundles.*] Sections
 
 [bundles.webui]
@@ -68,42 +68,42 @@ include = [
 header = "TUI Complete Implementation and Specification"
 format = "markdown"
 
-[bundles.agentfs-specs]
+[bundles.agentharborfs-specs]
 include = [
-  "specs/Public/AgentFS/**",
+  "specs/Public/AgentHarborFS/**",
   "specs/Public/FS-Snapshots/FS-Snapshots-Overview.md",
-  "specs/Public/Schemas/agentfs-control.request.schema.json",
-  "specs/Public/Schemas/agentfs-control.response.schema.json",
+  "specs/Public/Schemas/agentharborfs-control.request.schema.json",
+  "specs/Public/Schemas/agentharborfs-control.response.schema.json",
 ]
-header = "AgentFS Specifications and Related Documentation"
+header = "AgentHarborFS Specifications and Related Documentation"
 format = "markdown"
 
-[bundles.agentfs]
+[bundles.agentharborfs]
 include = [
-  "specs/Public/AgentFS/**",
+  "specs/Public/AgentHarborFS/**",
   "resources/fskit/**",
-  "crates/agentfs-*/**",
+  "crates/agentharborfs-*/**",
   "apps/macos/AgentHarbor/**",
   "adapters/**",
   "crates/ah-cli/src/agent/fs.rs",
   "crates/ah-cli/src/agent/mod.rs",
   "tests/tools/e2e_macos_fskit/**",
 ]
-header = "AgentFS Complete Implementation and Specification"
+header = "AgentHarborFS Complete Implementation and Specification"
 format = "markdown"
 
-[bundles.agentfs-interpose]
+[bundles.agentharborfs-interpose]
 include = [
-  "specs/Public/AgentFS/AgentFS.md",
-  "specs/Public/AgentFS/AgentFS-Core.md",
-  "specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md",
-  "specs/Public/AgentFS/macOS-FS-Hooks.md",
-  "crates/agentfs-core/**",
-  "crates/agentfs-proto/**",
-  "crates/agentfs-interpose-shim/**",
-  "crates/agentfs-e2e-tests/**",
+  "specs/Public/AgentHarborFS/AgentHarborFS.md",
+  "specs/Public/AgentHarborFS/AgentHarborFS-Core.md",
+  "specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md",
+  "specs/Public/AgentHarborFS/macOS-FS-Hooks.md",
+  "crates/agentharborfs-core/**",
+  "crates/agentharborfs-proto/**",
+  "crates/agentharborfs-interpose-shim/**",
+  "crates/agentharborfs-e2e-tests/**",
 ]
-header = "AgentFS Interpose Implementation (Core, Proto, Shim, Server)"
+header = "AgentHarborFS Interpose Implementation (Core, Proto, Shim, Server)"
 format = "markdown"
 
 [bundles.cloud-automation]

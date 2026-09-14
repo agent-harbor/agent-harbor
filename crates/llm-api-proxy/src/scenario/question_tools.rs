@@ -95,17 +95,42 @@ pub fn question_tool_for_agent(agent: &str) -> Option<&'static QuestionTool> {
 ///
 /// Handles supported tool-array shapes via [`DeclaredTools::tool_entry_name`],
 /// so it works whether the fixture used the Anthropic/Responses `name` shape or
-/// the chat-completions/Gemini `function.name` shape. Returns the tool entry as it appears
-/// in the fixture (already canonicalized) — the value whose change *is* the
-/// schema change we want to surface. `None` when the tool is not present.
+/// the chat-completions/Gemini `function.name` shape. Structured
+/// `type: "namespace"` entries are expanded through their `tools` arrays,
+/// including nested namespaces, just as [`DeclaredTools`] expands them.
+///
+/// Traversal is deliberately structural: descriptions, schemas, examples, and
+/// other object fields are never searched. A namespace whose `tools` field is
+/// missing or is not an array invalidates the extraction, as do multiple
+/// callable entries with the exact requested name. Both cases return `None`
+/// rather than selecting a possibly false or ambiguous match.
+///
+/// Returns the unique tool entry as it appears in the fixture (already
+/// canonicalized) — the value whose change *is* the schema change we want to
+/// surface. `None` when the tool is absent or the declaration is malformed or
+/// ambiguous.
 pub fn extract_question_tool<'a>(
     tool_definitions: &'a JsonValue,
     tool_name: &str,
 ) -> Option<&'a JsonValue> {
-    tool_definitions
-        .as_array()?
-        .iter()
-        .find(|tool| DeclaredTools::tool_entry_name(tool) == Some(tool_name))
+    let mut pending: Vec<&JsonValue> = tool_definitions.as_array()?.iter().collect();
+    let mut matched = None;
+
+    while let Some(entry) = pending.pop() {
+        if entry.get("type").and_then(JsonValue::as_str) == Some("namespace") {
+            let children = entry.get("tools")?.as_array()?;
+            pending.extend(children);
+            continue;
+        }
+
+        if DeclaredTools::tool_entry_name(entry) == Some(tool_name)
+            && matched.replace(entry).is_some()
+        {
+            return None;
+        }
+    }
+
+    matched
 }
 
 /// Extract the JSON schema payload from a tracked question-tool entry.
@@ -119,7 +144,12 @@ pub fn extract_question_tool_schema(tool: &JsonValue) -> Option<&JsonValue> {
         .or_else(|| tool.get("function").and_then(|f| f.get("parameters")))
 }
 
-/// Whether a fixture's tool definitions contain the given tracked question tool.
+/// Whether a fixture's tool definitions contain exactly one unambiguous
+/// declaration of the given tracked question tool.
+///
+/// This preserves [`extract_question_tool`]'s fail-closed behavior for malformed
+/// namespaces and duplicate exact names, so presence checks cannot disagree
+/// with callers that subsequently extract the definition.
 pub fn fixture_declares_question_tool(tool_definitions: &JsonValue, tool_name: &str) -> bool {
     extract_question_tool(tool_definitions, tool_name).is_some()
 }
@@ -196,6 +226,52 @@ fn find_fixture_with_tool(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Write as _;
+
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("workspace root");
+            let directory = workspace.join("target/test-logs/llm-api-proxy/question-tools");
+            std::fs::create_dir_all(&directory).expect("create question-tool test log directory");
+            let path = directory.join(format!(
+                "{test_name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let file = std::fs::File::create(&path).expect("create question-tool test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, case: &str, definitions: &JsonValue, extracted: Option<&JsonValue>) {
+            writeln!(
+                self.file,
+                "case={case}\ndefinitions={definitions:#}\nextracted={extracted:#?}\n"
+            )
+            .expect("write question-tool test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|entry| entry.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
 
     #[test]
     fn mapping_is_the_canonical_agent_question_set() {
@@ -223,19 +299,24 @@ mod tests {
     }
 
     #[test]
-    fn extracts_named_tool_from_both_array_shapes() {
+    fn question_tool_extraction_preserves_top_level_and_nested_namespace_shapes() {
+        let mut log = TestLog::new(
+            "question_tool_extraction_preserves_top_level_and_nested_namespace_shapes",
+        );
+
         // Anthropic/Responses shape.
         let anthropic = json!([
             {"name": "Bash", "description": "shell"},
             {"name": "AskUserQuestion", "input_schema": {"type": "object"}},
         ]);
+        let extracted = extract_question_tool(&anthropic, "AskUserQuestion");
+        log.record("top-level Anthropic/Responses", &anthropic, extracted);
         assert!(fixture_declares_question_tool(
             &anthropic,
             "AskUserQuestion"
         ));
         assert_eq!(
-            extract_question_tool(&anthropic, "AskUserQuestion")
-                .and_then(extract_question_tool_schema),
+            extracted.and_then(extract_question_tool_schema),
             Some(&json!({"type": "object"}))
         );
 
@@ -243,12 +324,191 @@ mod tests {
         let chat = json!([
             {"type": "function", "function": {"name": "request_user_input", "parameters": {"type": "object"}}},
         ]);
+        let extracted = extract_question_tool(&chat, "request_user_input");
+        log.record("top-level function.name", &chat, extracted);
         assert!(fixture_declares_question_tool(&chat, "request_user_input"));
         assert_eq!(
-            extract_question_tool(&chat, "request_user_input")
-                .and_then(extract_question_tool_schema),
+            extracted.and_then(extract_question_tool_schema),
             Some(&json!({"type": "object"}))
         );
         assert!(!fixture_declares_question_tool(&chat, "AskUserQuestion"));
+
+        // `DeclaredTools` permits namespace entries to contain further
+        // namespace entries, so fixture extraction must flatten the same shape.
+        let nested = json!([{
+            "type": "namespace",
+            "name": "functions",
+            "tools": [{
+                "type": "namespace",
+                "name": "interaction",
+                "tools": [{
+                    "type": "function",
+                    "name": "request_user_input",
+                    "parameters": {"type": "object", "properties": {}}
+                }]
+            }]
+        }]);
+        let extracted = extract_question_tool(&nested, "request_user_input");
+        log.record("nested structured namespaces", &nested, extracted);
+        assert_eq!(
+            extracted.and_then(extract_question_tool_schema),
+            Some(&json!({"type": "object", "properties": {}}))
+        );
+    }
+
+    #[test]
+    fn question_tool_extraction_reads_codex_0_153_4_functions_namespace() {
+        let mut log =
+            TestLog::new("question_tool_extraction_reads_codex_0_153_4_functions_namespace");
+        let definitions: JsonValue = serde_json::from_str(include_str!(
+            "../../../../agent-requests/codex/0.153.4/tools.json"
+        ))
+        .expect("Codex 0.153.4 tools fixture must be valid JSON");
+
+        let extracted = extract_question_tool(&definitions, "request_user_input");
+        log.record("committed Codex 0.153.4 fixture", &definitions, extracted);
+        let tool = extracted
+            .expect("request_user_input must be extracted from the Codex functions namespace");
+        assert_eq!(
+            tool.get("type").and_then(JsonValue::as_str),
+            Some("function")
+        );
+        assert_eq!(
+            tool.get("name").and_then(JsonValue::as_str),
+            Some("request_user_input")
+        );
+        assert_eq!(
+            extract_question_tool_schema(tool)
+                .and_then(|schema| schema.get("properties"))
+                .and_then(|properties| properties.get("questions"))
+                .and_then(|questions| questions.get("type"))
+                .and_then(JsonValue::as_str),
+            Some("array")
+        );
+        assert_eq!(
+            extract_question_tool(&definitions, "request_user_input_async")
+                .and_then(|tool| tool.get("name"))
+                .and_then(JsonValue::as_str),
+            Some("request_user_input_async"),
+            "exact matching must keep the synchronous and asynchronous tools distinct"
+        );
+    }
+
+    #[test]
+    fn question_tool_extraction_rejects_non_declaration_decoys() {
+        let mut log = TestLog::new("question_tool_extraction_rejects_non_declaration_decoys");
+        let decoys = json!([
+            {
+                "name": "safe_tool",
+                "description": "Call request_user_input when clarification is needed",
+                "input_schema": {
+                    "title": "request_user_input",
+                    "properties": {
+                        "example": {
+                            "default": {"name": "request_user_input"}
+                        }
+                    },
+                    "examples": [{"name": "request_user_input"}]
+                }
+            },
+            {
+                "type": "metadata",
+                "payload": {"name": "request_user_input"},
+                "tools": [{"name": "request_user_input"}]
+            },
+            {
+                "type": "namespace",
+                "name": "functions",
+                "description": "request_user_input",
+                "tools": [{
+                    "type": "function",
+                    "name": "another_safe_tool",
+                    "parameters": {
+                        "properties": {
+                            "request_user_input": {"type": "string"}
+                        }
+                    }
+                }]
+            }
+        ]);
+
+        let extracted = extract_question_tool(&decoys, "request_user_input");
+        log.record(
+            "description/schema/arbitrary-object decoys",
+            &decoys,
+            extracted,
+        );
+        assert!(
+            extracted.is_none(),
+            "only callable entries and structured namespace tools may match"
+        );
+    }
+
+    #[test]
+    fn question_tool_extraction_rejects_malformed_namespaces_and_duplicates() {
+        let mut log =
+            TestLog::new("question_tool_extraction_rejects_malformed_namespaces_and_duplicates");
+        let malformed_namespaces = [
+            json!([{"type": "namespace", "name": "request_user_input"}]),
+            json!([{
+                "type": "namespace",
+                "name": "functions",
+                "tools": {"name": "request_user_input"}
+            }]),
+            json!([{
+                "type": "namespace",
+                "name": "functions",
+                "tools": "request_user_input"
+            }]),
+            json!([
+                {"name": "request_user_input", "parameters": {"type": "object"}},
+                {"type": "namespace", "name": "broken", "tools": null}
+            ]),
+        ];
+        for (index, definitions) in malformed_namespaces.iter().enumerate() {
+            let extracted = extract_question_tool(definitions, "request_user_input");
+            log.record(
+                &format!("malformed namespace {index}"),
+                definitions,
+                extracted,
+            );
+            assert!(
+                extracted.is_none(),
+                "malformed namespace {index} must invalidate extraction"
+            );
+            assert!(
+                !fixture_declares_question_tool(definitions, "request_user_input"),
+                "presence checks must fail closed for malformed namespace {index}"
+            );
+        }
+
+        let duplicate = json!([
+            {
+                "type": "function",
+                "name": "request_user_input",
+                "parameters": {"type": "object"}
+            },
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "request_user_input",
+                        "parameters": {"type": "object"}
+                    }
+                }]
+            }
+        ]);
+        let extracted = extract_question_tool(&duplicate, "request_user_input");
+        log.record("duplicate exact name across shapes", &duplicate, extracted);
+        assert!(
+            extracted.is_none(),
+            "duplicate exact tool declarations are ambiguous"
+        );
+        assert!(
+            !fixture_declares_question_tool(&duplicate, "request_user_input"),
+            "presence checks must not disagree with fail-closed extraction"
+        );
     }
 }

@@ -14,7 +14,7 @@ pub mod acp_bridge;
 // trait-based surface.
 pub mod acp_bridge_running_agent;
 pub mod acp_client;
-pub mod agentfs_snapshots;
+pub mod agentharborfs_snapshots;
 pub mod ahr_events;
 pub mod ask_service;
 pub mod auth;

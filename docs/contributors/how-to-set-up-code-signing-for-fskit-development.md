@@ -1,7 +1,7 @@
 # How to Set Up Code Signing for FSKit Development
 
 This guide explains how to configure macOS code signing on your machine so you
-can build, sign, and test the AgentFSKitExtension locally.
+can build, sign, and test the AgentHarborFSKitExtension locally.
 
 ## Background
 
@@ -162,7 +162,7 @@ creation, and certificate inclusion automatically:
    will register this Mac's Provisioning UDID in the Apple Developer portal.
 6. Xcode creates/updates a development provisioning profile that includes your
    certificate, this device, and the required entitlements.
-7. Repeat for the **AgentFSKitExtension** target if present.
+7. Repeat for the **AgentHarborFSKitExtension** target if present.
 
 After Xcode has registered the device and created the profiles, run
 `just user-setup` to verify everything is in order. The build system searches
@@ -241,13 +241,13 @@ After building, verify the signed bundles:
 
 ```bash
 # Check extension signature
-codesign -dvvv apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex
+codesign -dvvv apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex
 
 # Check app bundle signature
 codesign -dvvv apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app
 
 # Verify entitlements are embedded
-codesign -d --entitlements - apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex
+codesign -d --entitlements - apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex
 ```
 
 You should see `com.apple.developer.fskit.fsmodule` in the entitlements output.
@@ -337,7 +337,7 @@ updating.
 
 ### "Operation not permitted" on mount
 
-- Verify the extension is code-signed: `codesign -v /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex`
+- Verify the extension is code-signed: `codesign -v /Applications/AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex`
 - Verify entitlements include `com.apple.developer.fskit.fsmodule`.
 - Check that the provisioning profile is correctly installed and includes your
   certificate (run `just user-setup` to verify).
@@ -351,4 +351,4 @@ updating.
 - [Apple — FSKit Documentation](https://developer.apple.com/documentation/fskit)
 - [Apple Developer Forums — FSKit](https://developer.apple.com/forums/tags/fskit)
 - [FSKit Mounting Guide (internal)](../FSKit-Mounting-Guide.md)
-- [Testing FSKit in CI (internal)](../../specs/Research/AgentFS/Testing-an-FSKit-System-Extension-in-CI.md)
+- [Testing FSKit in CI (internal)](../../specs/Research/AgentHarborFS/Testing-an-FSKit-System-Extension-in-CI.md)

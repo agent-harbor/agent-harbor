@@ -150,7 +150,7 @@ pub struct ExternalTestFile {
     /// These variables are merged with each test's individual `env` settings.
     /// Per-test `env` values take precedence over `default_env` values.
     ///
-    /// Example: `{"AH_ENABLE_AGENTFS_PROVIDER": "1"}`
+    /// Example: `{"AH_ENABLE_AGENTHARBORFS_PROVIDER": "1"}`
     #[serde(default)]
     pub default_env: HashMap<String, String>,
 
@@ -339,7 +339,7 @@ pub struct ExternalTestDefinition {
     /// Use this for tests that require infrastructure not available in CI
     /// (e.g., FUSE daemons, privileged namespaces, external services).
     ///
-    /// Example: `"AgentFS FUSE daemon not available in CI"`
+    /// Example: `"AgentHarborFS FUSE daemon not available in CI"`
     #[serde(default)]
     pub skip_in_ci: Option<String>,
 

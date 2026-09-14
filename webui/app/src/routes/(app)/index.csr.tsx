@@ -4,8 +4,9 @@
  */
 
 import { createAsync, type RouteDefinition, useSearchParams } from '@solidjs/router';
-import { createEffect, For, Show } from 'solid-js';
+import { createEffect, For, Show, onCleanup } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
+import { createRepositoryCatalog } from '~/state/repository-catalog';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
 import { apiClient } from '~/lib/api.js';
@@ -109,6 +110,28 @@ export default function Dashboard() {
     return apiClient.listAgents();
   });
 
+  // Repository / branch catalog for the draft cards' TOM Select selectors,
+  // scoped exactly like the listings above. Mirrors `index.tsx`; this variant is
+  // the one `scripts/build-csr.sh` promotes for the Electron bundle. Guarded on
+  // `window` for parity — in a pure CSR bundle it is always defined.
+  const repositoryCatalog =
+    typeof window === 'undefined'
+      ? undefined
+      : createRepositoryCatalog({
+          client: apiClient,
+          scope: () => {
+            const currentTenantId = tenantId();
+            const currentProjectId = projectId();
+            return {
+              ...(currentTenantId ? { tenantId: currentTenantId } : {}),
+              ...(currentProjectId ? { projectId: currentProjectId } : {}),
+            };
+          },
+        });
+  if (repositoryCatalog) {
+    onCleanup(() => repositoryCatalog.dispose());
+  }
+
   const availableModels = () =>
     agentsData()?.items?.flatMap(agent =>
       agent.versions.map(
@@ -150,6 +173,7 @@ export default function Dashboard() {
           initialSessions={sessionsData()!}
           initialDrafts={draftsData()!}
           availableModels={availableModels()}
+          {...(repositoryCatalog ? { repositoryCatalog } : {})}
           onDraftTaskCreated={taskId => {
             console.log(`Task created: ${taskId}`);
             // Could add announcement here if needed

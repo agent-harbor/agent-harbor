@@ -211,7 +211,7 @@ def extract_script_phases(
     phase. When `AH_BENCH_TAKE_SNAPSHOTS=1` they also emit an
     ``AH_BENCH_PHASE_SNAP_USAGE`` line per phase carrying the per-
     snapshot disk-cost figures reported by the provider (the real
-    on-disk delta for ZFS/btrfs/AgentFS, vs. the logical working-tree
+    on-disk delta for ZFS/btrfs/AgentHarborFS, vs. the logical working-tree
     upper bound from ``AH_BENCH_PHASE_DISK``).
 
     Returns

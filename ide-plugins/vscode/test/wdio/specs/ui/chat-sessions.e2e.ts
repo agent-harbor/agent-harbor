@@ -187,7 +187,7 @@ async function seedChangedFiles(task: PostedScenarioTask): Promise<void> {
         : undefined;
     },
     10_000,
-    'daemon session files to include seeded AgentFS branch diff',
+    'daemon session files to include seeded AgentHarborFS branch diff',
   );
 }
 

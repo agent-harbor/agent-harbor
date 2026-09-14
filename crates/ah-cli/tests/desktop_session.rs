@@ -913,6 +913,111 @@ fn e2e_desktop_launch_json_timeout_exits_nonzero() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn e2e_desktop_find_scopes_friendly_running_app_without_launching_it() {
+    let env = TestEnv::new("e2e_desktop_find_scopes_friendly_running_app_without_launching_it");
+    let (endpoint, server) = spawn_running_app_webdriver_server();
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("find-running-app", &endpoint);
+
+    let output = env.output(
+        "find-friendly-running-app",
+        &[
+            "desktop",
+            "find",
+            "--session",
+            &session_id,
+            "--app",
+            "Chromium",
+            "--name",
+            "sole implementation agent",
+            "--json",
+        ],
+    );
+    env.assert_success("desktop find scoped to running Chromium", &output);
+
+    let matches: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "find output should be JSON ({error}); {}\nstdout:\n{}",
+            env.failure_context(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    let matches = matches.as_array().expect("find result array");
+    assert_eq!(
+        matches.len(),
+        1,
+        "the friendly app name must scope the result to Chromium; {}",
+        env.failure_context()
+    );
+    assert_eq!(matches[0]["name"], "sole implementation agent");
+
+    let requests = server.join().expect("join fake WebDriver").expect("server ok");
+    for (index, request) in requests.iter().enumerate() {
+        env.log_child_line(
+            &format!("webdriver request {index}"),
+            &format!("{request:?}"),
+        );
+    }
+    assert_eq!(requests.len(), 9, "unexpected requests: {requests:#?}");
+    assert_eq!(
+        (requests[0].method.as_str(), requests[0].path.as_str()),
+        ("GET", "/status")
+    );
+
+    let root_create: Value =
+        serde_json::from_str(&requests[1].body).expect("root create-session body JSON");
+    assert_eq!(
+        root_create
+            .pointer("/capabilities/alwaysMatch/appium:app")
+            .and_then(Value::as_str),
+        Some("Root"),
+        "a friendly accessibility name must first be resolved against the running desktop"
+    );
+    assert_eq!(requests[2].path, "/session/root-1/source");
+    assert_eq!(requests[3].path, "/session/root-1/element");
+    let find_app: Value =
+        serde_json::from_str(&requests[3].body).expect("find-application body JSON");
+    assert_eq!(
+        find_app,
+        serde_json::json!({"using": "xpath", "value": "/desktop_frame/application[2]"}),
+        "the resolver must select the Chromium accessibility application, not the first app"
+    );
+    assert_eq!(requests[4].path, "/session/root-1/element/running-app/rect");
+    assert_eq!(
+        (requests[5].method.as_str(), requests[5].path.as_str()),
+        ("DELETE", "/session/root-1")
+    );
+
+    let scoped_create: Value =
+        serde_json::from_str(&requests[6].body).expect("scoped create-session body JSON");
+    assert_eq!(
+        scoped_create
+            .pointer("/capabilities/alwaysMatch/appium:app")
+            .and_then(Value::as_str),
+        Some("4242"),
+        "the scoped session must attach by PID instead of executing the friendly name"
+    );
+    assert_ne!(
+        scoped_create
+            .pointer("/capabilities/alwaysMatch/appium:app")
+            .and_then(Value::as_str),
+        Some("Chromium"),
+        "the running app's accessibility name must never be sent as a launch program"
+    );
+    assert_eq!(requests[7].path, "/session/scoped-1/source");
+    assert_eq!(
+        (requests[8].method.as_str(), requests[8].path.as_str()),
+        ("DELETE", "/session/scoped-1")
+    );
+
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn e2e_desktop_launch_real_session_spawns_with_session_metadata_env() {
     let env = TestEnv::new("e2e_desktop_launch_real_session_spawns_with_session_metadata_env");
     let (endpoint, server) = spawn_tree_webdriver_server("Chromium");
@@ -3574,6 +3679,81 @@ impl<T> Drop for FakeWebDriverServer<T> {
             let _ = handle.join();
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_running_app_webdriver_server() -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake WebDriver");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let server_cancelled = Arc::clone(&cancelled);
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"ready":true,"message":"fake webdriver ready"}}"#,
+        )?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"sessionId":"root-1","capabilities":{"app":"main"}}}"#,
+        )?;
+        requests.push(request);
+
+        let root_source = r#"<desktop_frame name="main"><application name="Other"><label name="sole implementation agent"/></application><application name="Chromium"><frame name="Agent Harbor - Chromium"/></application></desktop_frame>"#;
+        let root_body = serde_json::json!({"value": root_source}).to_string();
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(&mut stream, "200 OK", &root_body)?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"element-6066-11e4-a52e-4f735466cecf":"running-app"}}"#,
+        )?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"x":0,"y":0,"width":0,"height":0,"ah:processId":4242}}"#,
+        )?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"sessionId":"scoped-1","capabilities":{"app":"Chromium"}}}"#,
+        )?;
+        requests.push(request);
+
+        let scoped_source = r#"<application name="Chromium"><document_web name="Agent Harbor"><text name="sole implementation agent"/></document_web></application>"#;
+        let scoped_body = serde_json::json!({"value": scoped_source}).to_string();
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(&mut stream, "200 OK", &scoped_body)?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
+        requests.push(request);
+
+        Ok(requests)
+    });
+    (endpoint, FakeWebDriverServer::new(cancelled, handle, true))
 }
 
 #[cfg(target_os = "linux")]

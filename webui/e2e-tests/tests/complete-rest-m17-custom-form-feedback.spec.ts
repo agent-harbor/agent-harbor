@@ -92,7 +92,7 @@ function sessionBody(state: FeedbackState) {
     createdAt: '2026-05-14T12:00:00Z',
     startedAt: '2026-05-14T12:00:00Z',
     prompt: 'Complete REST M17 custom form feedback',
-    workspace: { snapshotProvider: 'agentfs', mountPath: state.workspacePath },
+    workspace: { snapshotProvider: 'agentharborfs', mountPath: state.workspacePath },
     vcs: { repo_url: 'https://github.com/acme/project', branch: 'rest-m17' },
     runtime: { type: 'local' },
     agent: { type: 'claude-code', version: 'latest' },

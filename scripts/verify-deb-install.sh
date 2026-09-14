@@ -11,7 +11,7 @@
 # ---------------------------------
 # The script detects which package is being tested based on the package name
 # and runs appropriate tests:
-#   - agent-harbor-fs:  Tests agentfs-fuse --version and --help
+#   - agent-harbor-fs:  Tests agentharborfs-fuse --version and --help
 #   - agent-harbor-cli: Tests ah --version, ah-fs-snapshots-daemon --help, ah webui
 #   - agent-harbor-ai-tools: Tests codex, codex-acp, claude-code-acp (M20)
 #   - agent-harbor:     Tests all components (combined package)
@@ -124,7 +124,7 @@ detect_package_type() {
 }
 
 # Test agent-harbor-fs package
-# Verifies: agentfs-fuse --version, agentfs-fuse --help, clean uninstall
+# Verifies: agentharborfs-fuse --version, agentharborfs-fuse --help, clean uninstall
 test_fs_package() {
   local deb_path="$1"
   local deb_abs
@@ -144,31 +144,31 @@ test_fs_package() {
       echo "      Package installed successfully."
       echo ""
 
-      echo "[2/4] Testing agentfs-fuse --version..."
-      if ! command -v agentfs-fuse >/dev/null 2>&1; then
-        echo "ERROR: agentfs-fuse not found in PATH" >&2
+      echo "[2/4] Testing agentharborfs-fuse --version..."
+      if ! command -v agentharborfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentharborfs-fuse not found in PATH" >&2
         exit 1
       fi
-      VERSION_OUTPUT=$(agentfs-fuse --version 2>&1 || true)
+      VERSION_OUTPUT=$(agentharborfs-fuse --version 2>&1 || true)
       echo "      ${VERSION_OUTPUT}"
       if [[ -z "${VERSION_OUTPUT}" ]]; then
-        echo "ERROR: agentfs-fuse --version returned empty output" >&2
+        echo "ERROR: agentharborfs-fuse --version returned empty output" >&2
         exit 1
       fi
-      echo "      PASSED: agentfs-fuse --version works."
+      echo "      PASSED: agentharborfs-fuse --version works."
       echo ""
 
-      echo "[3/4] Testing agentfs-fuse --help..."
-      HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
+      echo "[3/4] Testing agentharborfs-fuse --help..."
+      HELP_OUTPUT=$(agentharborfs-fuse --help 2>&1 || true)
       if [[ -z "${HELP_OUTPUT}" ]]; then
-        echo "ERROR: agentfs-fuse --help returned empty output" >&2
+        echo "ERROR: agentharborfs-fuse --help returned empty output" >&2
         exit 1
       fi
       # Verify help output contains expected content
       if ! echo "${HELP_OUTPUT}" | grep -qi "fuse\|mount\|usage"; then
-        echo "WARNING: agentfs-fuse --help output may be incomplete" >&2
+        echo "WARNING: agentharborfs-fuse --help output may be incomplete" >&2
       fi
-      echo "      PASSED: agentfs-fuse --help works."
+      echo "      PASSED: agentharborfs-fuse --help works."
       echo ""
 
       echo "[4/4] Testing clean uninstall..."
@@ -178,11 +178,11 @@ test_fs_package() {
       # Clear bash path cache after uninstall
       hash -r
 
-      if command -v agentfs-fuse >/dev/null 2>&1; then
-        echo "ERROR: agentfs-fuse command still exists after uninstall" >&2
+      if command -v agentharborfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentharborfs-fuse command still exists after uninstall" >&2
         exit 1
       fi
-      echo "      PASSED: agentfs-fuse binary removed."
+      echo "      PASSED: agentharborfs-fuse binary removed."
 
       # Check for orphaned files
       ORPHANS=""
@@ -465,7 +465,7 @@ test_ai_tools_package() {
 }
 
 # Test agent-harbor (combined) package
-# Verifies: both agentfs-fuse and ah work, ah webui, AI tools, clean uninstall
+# Verifies: both agentharborfs-fuse and ah work, ah webui, AI tools, clean uninstall
 test_combined_package() {
   local deb_path="$1"
   local deb_abs
@@ -485,18 +485,18 @@ test_combined_package() {
       echo "      Package installed successfully."
       echo ""
 
-      echo "[2/9] Testing agentfs-fuse --version..."
-      if ! command -v agentfs-fuse >/dev/null 2>&1; then
-        echo "ERROR: agentfs-fuse not found in PATH" >&2
+      echo "[2/9] Testing agentharborfs-fuse --version..."
+      if ! command -v agentharborfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentharborfs-fuse not found in PATH" >&2
         exit 1
       fi
-      VERSION_OUTPUT=$(agentfs-fuse --version 2>&1 || true)
+      VERSION_OUTPUT=$(agentharborfs-fuse --version 2>&1 || true)
       echo "      ${VERSION_OUTPUT}"
       if [[ -z "${VERSION_OUTPUT}" ]]; then
-        echo "ERROR: agentfs-fuse --version returned empty output" >&2
+        echo "ERROR: agentharborfs-fuse --version returned empty output" >&2
         exit 1
       fi
-      echo "      PASSED: agentfs-fuse --version works."
+      echo "      PASSED: agentharborfs-fuse --version works."
       echo ""
 
       echo "[3/9] Testing ah --version..."
@@ -610,13 +610,13 @@ test_combined_package() {
       fi
       echo ""
 
-      echo "[7/9] Testing agentfs-fuse --help..."
-      HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
+      echo "[7/9] Testing agentharborfs-fuse --help..."
+      HELP_OUTPUT=$(agentharborfs-fuse --help 2>&1 || true)
       if [[ -z "${HELP_OUTPUT}" ]]; then
-        echo "ERROR: agentfs-fuse --help returned empty output" >&2
+        echo "ERROR: agentharborfs-fuse --help returned empty output" >&2
         exit 1
       fi
-      echo "      PASSED: agentfs-fuse --help works."
+      echo "      PASSED: agentharborfs-fuse --help works."
       echo ""
 
       echo "[8/10] Verifying AI tool binaries are present..."
@@ -661,11 +661,11 @@ test_combined_package() {
       fi
       echo "      PASSED: ah binary removed."
 
-      if command -v agentfs-fuse >/dev/null 2>&1; then
-        echo "ERROR: agentfs-fuse command still exists after uninstall" >&2
+      if command -v agentharborfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentharborfs-fuse command still exists after uninstall" >&2
         exit 1
       fi
-      echo "      PASSED: agentfs-fuse binary removed."
+      echo "      PASSED: agentharborfs-fuse binary removed."
 
       ORPHANS=""
       while IFS= read -r file; do
@@ -775,24 +775,24 @@ test_single_package() {
     echo "      Package installed successfully."
     echo ""
 
-    # Test agentfs-fuse binary (present in fs and full packages)
+    # Test agentharborfs-fuse binary (present in fs and full packages)
     if [[ "${PACKAGE_TYPE}" == "fs" ]] || [[ "${PACKAGE_TYPE}" == "full" ]]; then
-      echo "[2/5] Testing agentfs-fuse --version..."
-      if command -v agentfs-fuse >/dev/null 2>&1; then
-        VERSION_OUTPUT=$(agentfs-fuse --version 2>&1 || true)
+      echo "[2/5] Testing agentharborfs-fuse --version..."
+      if command -v agentharborfs-fuse >/dev/null 2>&1; then
+        VERSION_OUTPUT=$(agentharborfs-fuse --version 2>&1 || true)
         echo "      ${VERSION_OUTPUT}"
-        # agentfs-fuse --version should output version info
+        # agentharborfs-fuse --version should output version info
         if [[ -z "${VERSION_OUTPUT}" ]]; then
-          echo "WARNING: agentfs-fuse --version returned empty output" >&2
+          echo "WARNING: agentharborfs-fuse --version returned empty output" >&2
         else
-          echo "      PASSED: agentfs-fuse --version works."
+          echo "      PASSED: agentharborfs-fuse --version works."
         fi
       else
-        echo "      SKIPPED: agentfs-fuse not found in PATH (may not be in this package)"
+        echo "      SKIPPED: agentharborfs-fuse not found in PATH (may not be in this package)"
       fi
       echo ""
     else
-      echo "[2/5] SKIPPED: agentfs-fuse test (not in cli-only package)"
+      echo "[2/5] SKIPPED: agentharborfs-fuse test (not in cli-only package)"
       echo ""
     fi
 
@@ -883,11 +883,11 @@ test_single_package() {
     fi
 
     if [[ "${PACKAGE_TYPE}" == "fs" ]] || [[ "${PACKAGE_TYPE}" == "full" ]]; then
-      if command -v agentfs-fuse >/dev/null 2>&1; then
-        echo "ERROR: agentfs-fuse command still exists after uninstall" >&2
+      if command -v agentharborfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentharborfs-fuse command still exists after uninstall" >&2
         exit 1
       fi
-      echo "      PASSED: agentfs-fuse binary removed."
+      echo "      PASSED: agentharborfs-fuse binary removed."
     fi
 
     # Check for orphaned files (files that were installed but still exist)

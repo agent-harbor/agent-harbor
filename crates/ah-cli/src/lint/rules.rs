@@ -1443,10 +1443,10 @@ mod tests {
 
 *** Deliverables
 *** Verification
-    - test_name: cargo build -p agentfs
+    - test_name: cargo build -p agentharborfs
       description: Build the crate
       status: passing
-    - test_name: just test-agentfs-fuse
+    - test_name: just test-agentharborfs-fuse
       description: Run FUSE tests
       status: passing
 "#;
@@ -1461,7 +1461,7 @@ mod tests {
     fn test_command_pointer_detection() {
         // Runner command plus at least one argument.
         assert!(is_command_pointer("cargo build -p foo"));
-        assert!(is_command_pointer("just test-agentfs-fuse"));
+        assert!(is_command_pointer("just test-agentharborfs-fuse"));
         assert!(is_command_pointer("npm run test"));
         assert!(is_command_pointer("prek run --all-files"));
 

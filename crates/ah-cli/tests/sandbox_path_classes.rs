@@ -26,8 +26,8 @@
 //! ## Why these tests are valuable
 //!
 //! The path-class invariants from the spec are the contract every
-//! sandbox provider (AgentFS-FUSE on Linux, AgentFS-FSKit / interpose
-//! on macOS, AgentFS-WinFsp / interpose on Windows) must satisfy.  A
+//! sandbox provider (AgentHarborFS-FUSE on Linux, AgentHarborFS-FSKit / interpose
+//! on macOS, AgentHarborFS-WinFsp / interpose on Windows) must satisfy.  A
 //! provider that silently passes writes through to the host (the WinFsp
 //! passthrough regression caught earlier) fails the workspace_cow test
 //! at the first assertion.  A provider that lets the agent escape the
@@ -43,7 +43,7 @@
 //!   `drive_wide_default_deny_*` test fails because the agent can write
 //!   to arbitrary `C:\…` paths.
 //! * Per-branch `PathPolicyConfig` plumbing: the CLI flags `--mount-rw`,
-//!   `--overlay`, `--blacklist` aren't wired through to the AgentFS
+//!   `--overlay`, `--blacklist` aren't wired through to the AgentHarborFS
 //!   branch's policy tree end-to-end.
 //! * macOS FSKit + Linux FUSE policy enforcement: the VFS-layer
 //!   `PathCategory` resolution exists but isn't consulted for writes
@@ -54,7 +54,7 @@
 //!
 //! ## Per-OS test crate that exists alongside this one
 //!
-//! `crates/ah-cli/tests/sandbox_workspace_agentfs_{windows,linux,macos}
+//! `crates/ah-cli/tests/sandbox_workspace_agentharborfs_{windows,linux,macos}
 //! .rs` continue to host OS-specific regression tests that don't
 //! generalise (Cygwin fork-replay edge cases, FSKit init quirks, etc.).
 //! This file is the cross-platform contract that every platform must
@@ -76,17 +76,17 @@ mod bounded_command;
 fn canonical_provider() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        // The WinFsp transport.  CLI accepts `agentfs` as the canonical
+        // The WinFsp transport.  CLI accepts `agentharborfs` as the canonical
         // name and treats it as the WinFsp variant on Windows.
-        "agentfs"
+        "agentharborfs"
     }
     #[cfg(target_os = "linux")]
     {
-        "agentfs-fuse"
+        "agentharborfs-fuse"
     }
     #[cfg(target_os = "macos")]
     {
-        "agentfs-interpose"
+        "agentharborfs-interpose"
     }
 }
 
@@ -203,7 +203,7 @@ impl SandboxOutput {
 }
 
 /// On Windows, resolve an explicit path to Git Bash so the sandboxed child
-/// command runs in an MSYS bash — the AgentFS interpose shim and the WinFsp
+/// command runs in an MSYS bash — the AgentHarborFS interpose shim and the WinFsp
 /// overlay device map only apply to Win32 processes.  If we let PATH lookup
 /// pick the App-Execution-Alias at `C:\Windows\System32\bash.exe` (the WSL
 /// launcher), the child bash executes inside the WSL VM, where /mnt/c bypasses
@@ -272,7 +272,7 @@ fn run_sandbox(workspace: &Path, extra_flags: &[(&str, &str)], bash_cmd: &str) -
     c.arg(&bash).arg("-c").arg(bash_cmd);
     c.current_dir(workspace);
     // Bounded: a plain `output()` waits forever, so a sandbox child blocked on
-    // a wedged AgentFS mount would hang this test until nextest's per-test
+    // a wedged AgentHarborFS mount would hang this test until nextest's per-test
     // `terminate-after` killed it with no diagnostic. See
     // `tests/common/bounded_command.rs`.
     let out = bounded_command::output_bounded(c);
@@ -357,8 +357,8 @@ fn probe_provider_availability() -> Result<(), String> {
 }
 
 fn provider_prerequisite_error(output: &str) -> bool {
-    output.contains("AgentFS FUSE mode explicitly requested but failed")
-        || output.contains("AgentFS control file not found")
+    output.contains("AgentHarborFS FUSE mode explicitly requested but failed")
+        || output.contains("AgentHarborFS control file not found")
         || output.contains("Failed to prepare writable workspace with any provider")
         || output.contains("macFUSE is installed")
         || output.contains("libfuse is available")

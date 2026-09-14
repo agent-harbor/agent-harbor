@@ -410,7 +410,7 @@ fn test_in_vm_dry_run_preserves_exact_nextest_arguments_after_separator() {
         OsStr::new("--workspace"),
         ws.path().as_os_str(),
         OsStr::new("--dry-run"),
-        OsStr::new("agentfs-fuse-host"),
+        OsStr::new("agentharborfs-fuse-host"),
         OsStr::new("--"),
         OsStr::new("--features"),
         OsStr::new("fuse"),
@@ -426,7 +426,7 @@ fn test_in_vm_dry_run_preserves_exact_nextest_arguments_after_separator() {
     let out = stdout(&output);
     assert!(
         out.contains(
-            "guest-cmd: 'scripts/run-test-suite.sh' 'cargo' 'nextest' 'run' '--message-format' 'libtest-json' '-p' 'agentfs-fuse-host' '--features' 'fuse' '--test' 'target with spaces' '-E' 'test(negative_dentry_does_not_outlive_create)' '--help'"
+            "guest-cmd: 'scripts/run-test-suite.sh' 'cargo' 'nextest' 'run' '--message-format' 'libtest-json' '-p' 'agentharborfs-fuse-host' '--features' 'fuse' '--test' 'target with spaces' '-E' 'test(negative_dentry_does_not_outlive_create)' '--help'"
         ),
         "dry run must show every nextest argv element in order; full command log: {}",
         log_path.display()
@@ -461,7 +461,7 @@ fn test_in_vm_requires_separator_before_nextest_flags() {
         OsStr::new("--workspace"),
         ws.path().as_os_str(),
         OsStr::new("--dry-run"),
-        OsStr::new("agentfs-fuse-host"),
+        OsStr::new("agentharborfs-fuse-host"),
         OsStr::new("--features"),
         OsStr::new("fuse"),
     ]);
@@ -483,10 +483,10 @@ fn test_in_vm_rejects_conflicting_package_selectors() {
         OsStr::new("--workspace"),
         ws.path().as_os_str(),
         OsStr::new("--dry-run"),
-        OsStr::new("agentfs-fuse-host"),
+        OsStr::new("agentharborfs-fuse-host"),
         OsStr::new("--"),
         OsStr::new("-p"),
-        OsStr::new("agentfs-core"),
+        OsStr::new("agentharborfs-core"),
     ]);
     let log_path = write_command_log("conflicting-package-selectors", &output);
 
@@ -507,7 +507,7 @@ fn test_in_vm_rejects_nextest_package_selector_against_implicit_workspace() {
         ws.path().as_os_str(),
         OsStr::new("--dry-run"),
         OsStr::new("--"),
-        OsStr::new("--package=agentfs-core"),
+        OsStr::new("--package=agentharborfs-core"),
     ]);
     let log_path = write_command_log("package-selector-against-workspace", &output);
 
@@ -526,7 +526,7 @@ fn test_in_vm_rejects_package_and_profile_aliases_owned_by_harness() {
     for (argument, expected) in [
         ("--all", "the harness owns package selection"),
         (
-            "--exclude=agentfs-core",
+            "--exclude=agentharborfs-core",
             "the harness owns package selection",
         ),
         (
@@ -543,7 +543,7 @@ fn test_in_vm_rejects_package_and_profile_aliases_owned_by_harness() {
             OsStr::new("--workspace"),
             ws.path().as_os_str(),
             OsStr::new("--dry-run"),
-            OsStr::new("agentfs-fuse-host"),
+            OsStr::new("agentharborfs-fuse-host"),
             OsStr::new("--"),
             OsStr::new(argument),
         ]);
@@ -616,7 +616,7 @@ fn just_test_in_vm_forwards_shell_metacharacters_as_literal_argv() {
     let payload = format!("fuse; touch {}", sentinel.display());
     let output = run_just_test_in_vm_args_with_env(
         [
-            "agentfs-fuse-host",
+            "agentharborfs-fuse-host",
             "--",
             "--features",
             payload.as_str(),
@@ -664,7 +664,7 @@ fn just_test_in_vm_forwards_shell_metacharacters_as_literal_argv() {
             root.join("target/nextest/test-in-vm/junit.xml").display().to_string(),
             "--backend".to_string(),
             "libvirt".to_string(),
-            "agentfs-fuse-host".to_string(),
+            "agentharborfs-fuse-host".to_string(),
             "--".to_string(),
             "--features".to_string(),
             payload,

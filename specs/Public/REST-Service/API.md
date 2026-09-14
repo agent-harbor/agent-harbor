@@ -18,7 +18,7 @@
 - **API Server**: Exposes REST + SSE/WebSocket endpoints to localhost only by default. Optionally persists state in a database. Also known as the server (same code path as `ah server`).
 - **WebUI Integration**: When launched via `ah webui`, the SSR server acts as a proxy for all `/api/v1/*` requests, forwarding them to the server. This enables the SSR server to implement user access policies and security controls. The daemon runs either as an in-process component (local mode) or as a subprocess/sidecar.
 - **Executors**: One or many worker processes/hosts that provision workspaces and run agents.
-- **Workspace provisioning**: Uses AgentFS branches when available; can orchestrate devcontainers.
+- **Workspace provisioning**: Uses AgentHarborFS branches when available; can orchestrate devcontainers.
 - **Transport**: JSON over HTTPS; events over SSE (preferred) and WebSocket (optional).
 - **Identity & Access**: API Keys, OIDC/JWT, optional mTLS; project‑scoped RBAC.
 - **Observability**: Structured logs, metrics, traces; per‑session logs streaming.
@@ -29,11 +29,11 @@ Sessions split into two locations of state, and clients should not
 need to know which is which:
 
 - **Server-owned state** — durable session metadata, recording events
-  (`events.ahr`), task DAG, branch registry, AgentFS snapshot CAS for
+  (`events.ahr`), task DAG, branch registry, AgentHarborFS snapshot CAS for
   branches that were _captured_ server-side. Held in the API
   server's database / blob store.
 - **Executor-owned state** — the live workspace filesystem, the
-  in-progress git working tree, AgentFS branches whose head is still
+  in-progress git working tree, AgentHarborFS branches whose head is still
   being mutated by the agent, command-trace / PTY streams that have
   not yet been finalized. Held only on the executor that runs the
   session.
@@ -118,8 +118,8 @@ Unavailable` and a machine-readable
 This applies to (at minimum): `/sessions/{id}/diff`,
 `/sessions/{id}/diff/{path}`, `/sessions/{id}/files/...`,
 `/sessions/{id}/logs?live=true`, `/sessions/{id}/events` SSE (live
-tail), `/agentfs/branches/{id}/status`,
-`/agentfs/branches/{id}/diff`, `/agentfs/branches/{id}/files/...`,
+tail), `/agentharborfs/branches/{id}/status`,
+`/agentharborfs/branches/{id}/diff`, `/agentharborfs/branches/{id}/files/...`,
 and any future endpoint whose data can be produced only by the live
 workspace.
 
@@ -184,7 +184,7 @@ server.
 
 - **Server (`ah server start`)**: the REST/SSE/WebSocket API the
   WebUI, TUIs, and Electron apps consume. Hosts the session
-  database, the AHR recording sink, the AgentFS branch registry,
+  database, the AHR recording sink, the AgentHarborFS branch registry,
   the executor presence tracker. Does NOT run agent code; does
   NOT mutate user filesystems. Issues SVIDs to executors that
   redeem enrollment tokens.
@@ -1145,8 +1145,8 @@ Field semantics:
 - `parentSessionIds`: array of parent session ids in the DAG. Empty for roots; multiple entries for merge nodes (e.g., a supervisor merging implementation + parallel reviewers).
 - `continuesFrom`: id of the session this one continues from after a context-window compaction. Distinct from `parentSessionIds` — continuations are the _same logical session_ in a fresh context window, not a fork.
 - `prompt`: original launch prompt for this session if available. `null` for sessions whose prompt was derived from another session's output.
-- `forkedFrom`: optional durable fork point for sessions created by `POST /api/v1/sessions/{id}/branch`, containing `parentSessionId`, optional `momentId`, the resolved snapshot reference, and optional AgentFS branch id.
-- `agentfsBranchId`: optional AgentFS branch backing this session's writable fork workspace.
+- `forkedFrom`: optional durable fork point for sessions created by `POST /api/v1/sessions/{id}/branch`, containing `parentSessionId`, optional `momentId`, the resolved snapshot reference, and optional AgentHarborFS branch id.
+- `agentharborfsBranchId`: optional AgentHarborFS branch backing this session's writable fork workspace.
 - `baseSnapshot` / `headSnapshot`: optional snapshot anchors for session diffs and fork DAG display.
 
 Response `404 Not Found` when the task does not exist.
@@ -1165,7 +1165,7 @@ Each session object includes:
 - `parentSessionIds`: (optional) Array of parent session IDs for DAG topology. Empty/absent for root sessions, single entry for branches, multiple entries for merge nodes (e.g., supervisor merging impl + reviews).
 - `continuesFrom`: (optional) Session ID this session continues from due to context window compaction. Distinct from `parentSessionIds` — continuations are the same logical session, not a fork.
 - `forkedFrom`: (optional) Durable fork point for snapshot-backed session branches.
-- `agentfsBranchId`: (optional) AgentFS branch backing this session's writable fork workspace.
+- `agentharborfsBranchId`: (optional) AgentHarborFS branch backing this session's writable fork workspace.
 - `baseSnapshot` / `headSnapshot`: (optional) Snapshot anchors for the session branch.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
@@ -1464,7 +1464,7 @@ Additional event types for agent activity:
   "type": "workspace",
   "status": "provisioning",
   "workingCopyMode": "overlay",
-  "provider": "agentfs",
+  "provider": "agentharborfs",
   "ts": "2025-01-01T12:00:00Z"
 }
 ```
@@ -1475,7 +1475,7 @@ Additional event types for agent activity:
   "status": "ready",
   "mountPath": "/tmp/ah-workspace-01HVZ6K9T1...",
   "workingCopyMode": "overlay",
-  "provider": "agentfs",
+  "provider": "agentharborfs",
   "ts": "2025-01-01T12:00:05Z"
 }
 ```
@@ -1485,8 +1485,8 @@ Additional event types for agent activity:
   "type": "workspace",
   "status": "error",
   "workingCopyMode": "overlay",
-  "provider": "agentfs",
-  "error": "AgentFS daemon not running",
+  "provider": "agentharborfs",
+  "error": "AgentHarborFS daemon not running",
   "ts": "2025-01-01T12:00:05Z"
 }
 ```
@@ -1497,7 +1497,7 @@ Workspace provisioning is performed asynchronously for several important reasons
 
 1. **Time-Consuming Operations**: Workspace provisioning can involve time-consuming operations such as:
    - Creating ZFS/Btrfs filesystem snapshots
-   - Setting up OverlayFS mounts via AgentFS daemon
+   - Setting up OverlayFS mounts via AgentHarborFS daemon
    - Cloning git worktrees
    - Provisioning devcontainers
 
@@ -1986,6 +1986,47 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   and emits a `feedback_responded` SSE event on the task's session
   stream.
 
+  **Session-bound feedback is finalized by the durable inbox, so `200 OK`
+  does not always mean `answered`.** When the feedback request carries a
+  `sessionId`, the response is delivered through the durable session
+  delivery inbox required by
+  [Session-Lifecycle.md](../Session-Lifecycle.md), and the feedback row is
+  finalized by that same transaction rather than beforehand. The status
+  therefore reports what actually committed:
+  - `answered` — the durable operation reached `delivered`; the feedback
+    row and the session history were finalized together.
+  - `pending` — the response was accepted and durably reserved, but the
+    operation has not finished yet (typically `pending`, awaiting the
+    active session materializer, e.g. because the session is dormant and
+    is being resumed). This is a success, not an error: the response is
+    committed and will be delivered. Clients that must observe final
+    state should poll `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}`
+    until `status` becomes `answered`.
+
+  Both outcomes additionally carry the durable operation's identity and
+  its honest current state:
+
+  ```json
+  {
+    "id": "fb-01HVZ6...",
+    "taskId": "01HVZ6...",
+    "status": "pending",
+    "delivery_operation_id": "sdo-01HVZ6...",
+    "delivery_operation_state": "pending",
+    "message": "Feedback response queued for the active session materializer",
+    "response": { "memoryBudgetMb": 4096 },
+    "comment": null
+  }
+  ```
+
+  > **Wire-name inconsistency (intentional, and pinned by a test).**
+  > `RespondToFeedbackResponse` serializes these two fields in
+  > `snake_case`, while the otherwise-identical fields on `Suggestion` are
+  > `deliveryOperationId` / `deliveryOperationState`. Both spellings are
+  > asserted in `crates/ah-rest-api-contract/tests/public_contract_tests.rs`,
+  > so this is the current contract rather than a documentation slip.
+  > Unifying them would be a breaking wire change.
+
   Responding to a request that is already `answered`, `expired`, or
   `withdrawn` returns `409 Conflict`.
 
@@ -2148,15 +2189,15 @@ tree against HEAD. This captures all files written by agents during task executi
 
 > **Conceptual note.** Diffs in Agent Harbor are properly **diffs between two snapshots**, not properties of tasks or sessions in their own right.
 >
-> - A **task** can have multiple concurrent AgentFS branches (multi-agent or multi-iteration tasks fork the workspace). There is no single "task diff" that captures what is happening across all branches.
+> - A **task** can have multiple concurrent AgentHarborFS branches (multi-agent or multi-iteration tasks fork the workspace). There is no single "task diff" that captures what is happening across all branches.
 > - A **session** runs inside a single branch and has a starting snapshot and (for completed sessions) an ending snapshot. The "session diff" is the snapshot diff between those two anchors — a derivation, not a primary concept.
 > - A **branch** has a base snapshot (the snapshot it was forked from) and a head snapshot (its current tip). The "branch diff" is again a snapshot diff.
 >
-> The canonical diff endpoint is therefore `GET /api/v1/snapshots/{a}/diff?against={b}`, implemented by the M7 AgentFS snapshot REST surface. M8 implements the AgentFS branch convenience surface on top of that primitive. M9 implements the session convenience diff for Task Details on the same snapshot-backed model. The current `GET /api/v1/tasks/{id}/diff` endpoint is a legacy convenience that picks an opinionated default (the primary branch's head vs HEAD on disk via `git diff`); it is preserved for backward compatibility but **deprecated** in favor of the snapshot-based model.
+> The canonical diff endpoint is therefore `GET /api/v1/snapshots/{a}/diff?against={b}`, implemented by the M7 AgentHarborFS snapshot REST surface. M8 implements the AgentHarborFS branch convenience surface on top of that primitive. M9 implements the session convenience diff for Task Details on the same snapshot-backed model. The current `GET /api/v1/tasks/{id}/diff` endpoint is a legacy convenience that picks an opinionated default (the primary branch's head vs HEAD on disk via `git diff`); it is preserved for backward compatibility but **deprecated** in favor of the snapshot-based model.
 
 - `GET /api/v1/tasks/{id}/diff` — **Deprecated.** Get the accumulated workspace diff for a task.
 
-  > **Status: Deprecated.** This endpoint runs `git diff` against the on-disk workspace, which only makes sense when the task has a single active branch and the workspace is a git repository with at least one commit. For multi-branch tasks (parallel agents, arena mode, time-travel forks) the result is ill-defined. New clients should consume the snapshot-based diff model described above; this endpoint will be removed after callers have migrated to the implemented snapshot, AgentFS branch, and session diff endpoints.
+  > **Status: Deprecated.** This endpoint runs `git diff` against the on-disk workspace, which only makes sense when the task has a single active branch and the workspace is a git repository with at least one commit. For multi-branch tasks (parallel agents, arena mode, time-travel forks) the result is ill-defined. New clients should consume the snapshot-based diff model described above; this endpoint will be removed after callers have migrated to the implemented snapshot, AgentHarborFS branch, and session diff endpoints.
 
   Response `200 OK`:
 
@@ -2180,16 +2221,16 @@ tree against HEAD. This captures all files written by agents during task executi
 
 Implemented M7 snapshot endpoints:
 
-- `GET /api/v1/snapshots` — list AgentFS task-management snapshots, optionally filtered by `workspacePath`, `sessionId`, or `branchId`.
+- `GET /api/v1/snapshots` — list AgentHarborFS task-management snapshots, optionally filtered by `workspacePath`, `sessionId`, or `branchId`.
 - `POST /api/v1/snapshots` — create a snapshot for an explicit `workspacePath`, or for the workspace associated with `sessionId`.
 - `GET /api/v1/snapshots/{id}` — return snapshot metadata by local snapshot id or `ah1s:` content id.
 - `DELETE /api/v1/snapshots/{id}` — delete snapshot metadata and persisted snapshot content by local id or `ah1s:` content id.
-- `GET /api/v1/snapshots/{a}/diff?against={b}` — diff two AgentFS snapshots by local id or `ah1s:` content id. This is the fundamental primitive every other snapshot-derived diff endpoint reduces to.
+- `GET /api/v1/snapshots/{a}/diff?against={b}` — diff two AgentHarborFS snapshots by local id or `ah1s:` content id. This is the fundamental primitive every other snapshot-derived diff endpoint reduces to.
 - `PUT /api/v1/snapshots/{id}/files/{path}`, `DELETE /api/v1/snapshots/{id}/files/{path}`, and `POST /api/v1/snapshots/{id}/directories/{path}` — registered mutation guards that return `403 Forbidden` because snapshots are immutable/read-only resources.
 
-Implemented M8 AgentFS branch endpoints:
+Implemented M8 AgentHarborFS branch endpoints:
 
-- `GET /api/v1/branches` — list AgentFS task-management branches, optionally filtered by `workspacePath` or `sessionId`.
+- `GET /api/v1/branches` — list AgentHarborFS task-management branches, optionally filtered by `workspacePath` or `sessionId`.
 - `POST /api/v1/branches` — create a branch from `fromSnapshot` (local snapshot id or `ah1s:` content id), with optional `name` and `sessionId`.
 - `GET /api/v1/branches/{id}` — return branch metadata, including workspace path, optional session id, base snapshot, head snapshot, creation time, and update time.
 - `DELETE /api/v1/branches/{id}` — delete branch metadata.
@@ -2203,7 +2244,7 @@ Implemented Editor-Support BranchFS mutation endpoints:
 - `DELETE /api/v1/branches/{id}/files/{path}` — delete a file or empty directory from the branch head, with the same expected-head guards as `PUT`.
 - `POST /api/v1/branches/{id}/moves` — rename/move a file or directory with body `{ "from": "old/path", "to": "new/path", "overwrite": false }`.
 
-All BranchFS mutations return the updated `AgentFsBranchInfo`, including the new
+All BranchFS mutations return the updated `AgentHarborFsBranchInfo`, including the new
 head snapshot id/content id and an ETag clients can use on the next mutation.
 Snapshot, branch-base, and read-only share resources reject mutations with
 `403 Forbidden`. Stale expected-head values return `412 Precondition Failed`
@@ -2212,28 +2253,28 @@ expected head. These endpoints are the daemon side of the editor
 `FileSystemProvider`, Emacs file-name handler, and Vim/Neovim `BufWriteCmd`
 implementations.
 
-Implemented Editor-Support M29 AgentFS sync endpoints:
+Implemented Editor-Support M29 AgentHarborFS sync endpoints:
 
-- `GET /api/v1/agentfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors.
-- `GET /api/v1/agentfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
-- `GET /api/v1/agentfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
-- `GET /api/v1/agentfs/branches/{id}/ahr` — export the branch head as `application/vnd.ah.ahr`, defaulting to `includeSnapshot=full` so the returned recording carries the manifest, blobs, and snapshot index needed for offline import.
-- `GET /api/v1/agentfs/snapshots/{id}/ahr` — export a snapshot as `application/vnd.ah.ahr`, with the same `includeSnapshot` query behavior and AHR snapshot payload records as branch export.
-- `GET /api/v1/agentfs/branches/{id}/status` — return local materialization and fetch-progress shape for the branch head. Local branches report complete materialization/fetch; imported branches report local CAS materialization plus structured import evidence including source blob request counts, verified blob hashes, and hash-mismatch errors.
-- `POST /api/v1/agentfs/imports` — import a loopback-hosted branch URL into a stable local read-only AgentFS mount. The implementation accepts `agent-harbor://fs/branch/{bid}?host={loopback-http-base}` and, in multi-tenant deployments, requires any share capability token to be supplied out of band so the receiver can fetch source manifests and blobs with `Authorization: Bearer <token>`. Query-string bearer tokens are legacy single-user compatibility only.
-- `POST /api/v1/agentfs/imports/ahr` — import an uploaded AHR file that carries AgentFS snapshot payload records. The server decodes `SNAPSHOT_MANIFEST`, seeds carried `SNAPSHOT_BLOB` payloads into the receiver CAS, registers a read-only import mount, and reports fetch-needed/offline evidence when a slim manifest entry's blob was not carried.
-- `DELETE /api/v1/agentfs/imports/{id}` — remove the local imported mount and release CAS pins for that import.
-- `POST /api/v1/agentfs/branches/{id}/prefetch` — for imported branches, fetch and verify a likely-needed set of blobs. The default set includes non-default-ignored files plus the top 200 most-recent manifest entries; `prefixes`, `globs`, and `limit` may narrow the request.
-- `POST /api/v1/agentfs/share` — issue a loopback share URL and short-lived bearer token for a branch or snapshot export. Multi-tenant responses must not embed the raw bearer token in the URL.
-- `DELETE /api/v1/agentfs/share/{id}` — revoke a previously issued AgentFS share token.
+- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors.
+- `GET /api/v1/agentharborfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
+- `GET /api/v1/agentharborfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
+- `GET /api/v1/agentharborfs/branches/{id}/ahr` — export the branch head as `application/vnd.ah.ahr`, defaulting to `includeSnapshot=full` so the returned recording carries the manifest, blobs, and snapshot index needed for offline import.
+- `GET /api/v1/agentharborfs/snapshots/{id}/ahr` — export a snapshot as `application/vnd.ah.ahr`, with the same `includeSnapshot` query behavior and AHR snapshot payload records as branch export.
+- `GET /api/v1/agentharborfs/branches/{id}/status` — return local materialization and fetch-progress shape for the branch head. Local branches report complete materialization/fetch; imported branches report local CAS materialization plus structured import evidence including source blob request counts, verified blob hashes, and hash-mismatch errors.
+- `POST /api/v1/agentharborfs/imports` — import a loopback-hosted branch URL into a stable local read-only AgentHarborFS mount. The implementation accepts `agent-harbor://fs/branch/{bid}?host={loopback-http-base}` and, in multi-tenant deployments, requires any share capability token to be supplied out of band so the receiver can fetch source manifests and blobs with `Authorization: Bearer <token>`. Query-string bearer tokens are legacy single-user compatibility only.
+- `POST /api/v1/agentharborfs/imports/ahr` — import an uploaded AHR file that carries AgentHarborFS snapshot payload records. The server decodes `SNAPSHOT_MANIFEST`, seeds carried `SNAPSHOT_BLOB` payloads into the receiver CAS, registers a read-only import mount, and reports fetch-needed/offline evidence when a slim manifest entry's blob was not carried.
+- `DELETE /api/v1/agentharborfs/imports/{id}` — remove the local imported mount and release CAS pins for that import.
+- `POST /api/v1/agentharborfs/branches/{id}/prefetch` — for imported branches, fetch and verify a likely-needed set of blobs. The default set includes non-default-ignored files plus the top 200 most-recent manifest entries; `prefixes`, `globs`, and `limit` may narrow the request.
+- `POST /api/v1/agentharborfs/share` — issue a loopback share URL and short-lived bearer token for a branch or snapshot export. Multi-tenant responses must not embed the raw bearer token in the URL.
+- `DELETE /api/v1/agentharborfs/share/{id}` — revoke a previously issued AgentHarborFS share token.
 
 Implemented M9 session convenience endpoint:
 
-- `GET /api/v1/sessions/{id}/diff` — convenience that computes the diff between the session's starting snapshot and its ending snapshot (or the current head for sessions still running). Equivalent to `/snapshots/{start}/diff?against={end}` with the session's snapshot ids substituted. For sessions whose live workspace is on a remote executor (any enrolled executor — local Tart/Lima VMs included), the server forwards this request as a pull RPC over the executor's QUIC enrollment channel — see [§"Where session data lives"](#where-session-data-lives--and-how-the-server-reaches-it) for the routing contract and [§"The enrollment channel"](#the-enrollment-channel-server--executor) for the transport. Same treatment applies to `/sessions/{id}/diff/{path}`, `/agentfs/branches/{id}/diff`, `/agentfs/branches/{id}/status`, `/agentfs/branches/{id}/files/...`, and any other read endpoint backed by an executor-resident workspace.
+- `GET /api/v1/sessions/{id}/diff` — convenience that computes the diff between the session's starting snapshot and its ending snapshot (or the current head for sessions still running). Equivalent to `/snapshots/{start}/diff?against={end}` with the session's snapshot ids substituted. For sessions whose live workspace is on a remote executor (any enrolled executor — local Tart/Lima VMs included), the server forwards this request as a pull RPC over the executor's QUIC enrollment channel — see [§"Where session data lives"](#where-session-data-lives--and-how-the-server-reaches-it) for the routing contract and [§"The enrollment channel"](#the-enrollment-channel-server--executor) for the transport. Same treatment applies to `/sessions/{id}/diff/{path}`, `/agentharborfs/branches/{id}/diff`, `/agentharborfs/branches/{id}/status`, `/agentharborfs/branches/{id}/files/...`, and any other read endpoint backed by an executor-resident workspace.
 
 Implemented M10 session branching endpoint:
 
-- `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
+- `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentHarborFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
 
   Request:
 
@@ -2265,7 +2306,7 @@ Implemented M10 session branching endpoint:
   }
   ```
 
-  The child workspace is materialized from the requested snapshot, not from the parent's current head. Parent/child DAG metadata is exposed through `parentSessionIds`, `forkedFrom`, `agentfsBranchId`, `baseSnapshot`, and `headSnapshot` on session and task-session responses.
+  The child workspace is materialized from the requested snapshot, not from the parent's current head. Parent/child DAG metadata is exposed through `parentSessionIds`, `forkedFrom`, `agentharborfsBranchId`, `baseSnapshot`, and `headSnapshot` on session and task-session responses.
 
 Snapshot diff returns:
 
@@ -2933,7 +2974,7 @@ Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search
 
 #### File Operations and Diffs
 
-> **Status: Implemented through M11 for snapshot-backed session diffs and file browsing, with durable terminal executor capture.** The session-scoped multi-file diff endpoint `GET /api/v1/sessions/{id}/diff` is implemented on AgentFS snapshot anchors for Task Details. M11 adds session file listing, modified-file metadata, ranged raw file content, and per-path diff chunks. The file browsing endpoints read from the session's selected/head snapshot by default, or an explicit `snapshotId` query when supplied; they do not read from an unrelated host workspace. VM/devcontainer sessions whose workspace is executor-resident are pulled while live and are captured into the bounded server-owned bundle specified above before terminal teardown, so these same surfaces and their `ah session` CLI clients remain available after route removal and server restart. Workspace tree browsing endpoints remain planned.
+> **Status: Implemented through M11 for snapshot-backed session diffs and file browsing, with durable terminal executor capture.** The session-scoped multi-file diff endpoint `GET /api/v1/sessions/{id}/diff` is implemented on AgentHarborFS snapshot anchors for Task Details. M11 adds session file listing, modified-file metadata, ranged raw file content, and per-path diff chunks. The file browsing endpoints read from the session's selected/head snapshot by default, or an explicit `snapshotId` query when supplied; they do not read from an unrelated host workspace. VM/devcontainer sessions whose workspace is executor-resident are pulled while live and are captured into the bounded server-owned bundle specified above before terminal teardown, so these same surfaces and their `ah session` CLI clients remain available after route removal and server restart. Workspace tree browsing endpoints remain planned.
 
 Endpoints for TaskDetails page file browsing and diff viewing:
 
@@ -3087,7 +3128,7 @@ Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface 
 
 #### Session Timeline and Time-Travel
 
-Status: Implemented in M12 for timeline listing, AgentFS-backed session
+Status: Implemented in M12 for timeline listing, AgentHarborFS-backed session
 filesystem snapshots, user moments, read-only seek views, session
 branch-from-moment, session branch listing, deterministic summarization, and
 recording download. `POST /api/v1/sessions/{id}/branch` remains supported for
@@ -3133,7 +3174,7 @@ Endpoints for session history navigation, branching, and time-travel functionali
         "id": "s1",
         "ts": 12.4,
         "label": "post-clone",
-        "provider": "agentfs",
+        "provider": "agentharborfs",
         "snapshot": {
           "id": "repo@tt-001",
           "contentId": "ah1s:...",
@@ -3147,7 +3188,7 @@ Endpoints for session history navigation, branching, and time-travel functionali
         "id": "s2",
         "ts": 45.7,
         "label": "tests-passed",
-        "provider": "agentfs",
+        "provider": "agentharborfs",
         "snapshot": {
           "id": "repo@tt-002",
           "contentId": "ah1s:...",
@@ -3179,7 +3220,7 @@ Endpoints for session history navigation, branching, and time-travel functionali
     "id": "s3",
     "ts": 123.45,
     "label": "manual-snapshot",
-    "provider": "agentfs",
+    "provider": "agentharborfs",
     "snapshot": {
       "id": "repo@tt-003",
       "contentId": "ah1s:...",
@@ -3295,7 +3336,7 @@ Endpoints for session history navigation, branching, and time-travel functionali
         "id": "s1",
         "ts": 12.4,
         "label": "post-clone",
-        "provider": "agentfs",
+        "provider": "agentharborfs",
         "snapshot": {
           "id": "repo@tt-001",
           "contentId": "ah1s:...",
@@ -3400,7 +3441,7 @@ The canonical file-content path is
 `GET /api/v1/sessions/{id}/files/content/{filePath}` as documented in
 [File Operations and Diffs](#file-operations-and-diffs). Session-scoped
 workspace info/download/snapshot routes are not registered; clients should use
-`GET /api/v1/sessions/{id}`, the AgentFS snapshot endpoints, and the
+`GET /api/v1/sessions/{id}`, the AgentHarborFS snapshot endpoints, and the
 workspace-preparation endpoints below instead.
 
 > **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the user's AH daemon resolves the `agent-harbor://` URL and launches the IDE; in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
@@ -4183,7 +4224,7 @@ The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** th
 
   > **Status: Stub.** Currently returns hardcoded values; persistence to config is pending.
 
-- `POST /api/onboard/enable-fskit` → request user approval to activate the AgentFS FSKit extension (macOS only).
+- `POST /api/onboard/enable-fskit` → request user approval to activate the AgentHarborFS FSKit extension (macOS only).
 
   Response `200 OK`:
 
@@ -4491,16 +4532,16 @@ claims that an endpoint exists.
 | planned     | DELETE /api/v1/branches/{id}/files/{path}               | ah branch file delete <BRANCH_ID> <PATH>                                    | REST endpoint is implemented; CLI delete command is not wired in M18                       |
 | planned     | POST /api/v1/branches/{id}/directories/{path}           | ah branch mkdir <BRANCH_ID> <PATH>                                          | REST endpoint is implemented; CLI mkdir command is not wired in M18                        |
 | planned     | POST /api/v1/branches/{id}/moves                        | ah branch mv <BRANCH_ID> <FROM> <TO>                                        | REST endpoint is implemented; CLI move command is not wired in M18                         |
-| implemented | GET /api/v1/agentfs/blobs/{algorithm}/{hash}            | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                                   |
-| implemented | GET /api/v1/agentfs/branches/{id}/manifest              | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
-| implemented | GET /api/v1/agentfs/snapshots/{id}/manifest             | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
-| implemented | GET /api/v1/agentfs/branches/{id}/ahr                   | none                                                                        | Exports branch head as snapshot-carrying AHR; supports `includeSnapshot`                   |
-| implemented | GET /api/v1/agentfs/snapshots/{id}/ahr                  | none                                                                        | Exports snapshot as snapshot-carrying AHR; supports `includeSnapshot`                      |
-| implemented | GET /api/v1/agentfs/branches/{id}/status                | none                                                                        | Local/import materialization, fetch progress, and import evidence                          |
-| implemented | POST /api/v1/agentfs/imports                            | none                                                                        | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path              |
-| implemented | POST /api/v1/agentfs/imports/ahr                        | ah agent record import <FILE.ahr>                                           | Imports AHR snapshot payload and returns mount path                                        |
-| implemented | DELETE /api/v1/agentfs/imports/{id}                     | none                                                                        | Removes local import mount and releases CAS pins                                           |
-| implemented | POST /api/v1/agentfs/branches/{id}/prefetch             | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
+| implemented | GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}      | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                                   |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/manifest        | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentharborfs/snapshots/{id}/manifest       | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/ahr             | none                                                                        | Exports branch head as snapshot-carrying AHR; supports `includeSnapshot`                   |
+| implemented | GET /api/v1/agentharborfs/snapshots/{id}/ahr            | none                                                                        | Exports snapshot as snapshot-carrying AHR; supports `includeSnapshot`                      |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/status          | none                                                                        | Local/import materialization, fetch progress, and import evidence                          |
+| implemented | POST /api/v1/agentharborfs/imports                      | none                                                                        | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path              |
+| implemented | POST /api/v1/agentharborfs/imports/ahr                  | ah agent record import <FILE.ahr>                                           | Imports AHR snapshot payload and returns mount path                                        |
+| implemented | DELETE /api/v1/agentharborfs/imports/{id}               | none                                                                        | Removes local import mount and releases CAS pins                                           |
+| implemented | POST /api/v1/agentharborfs/branches/{id}/prefetch       | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
 | implemented | GET /api/v1/tasks/{id}/feedback                         | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                   | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond          | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
@@ -4672,9 +4713,9 @@ notably:
   mutation endpoints under `/api/v1/branches/{branchId}` — file content and
   write/create/delete/rename operations for VS Code's `FileSystemProvider`,
   Emacs file-name handlers, and Vim/Neovim protocol buffers.
-- The cross-machine sync family at `/api/v1/agentfs/*` — manifests, CAS
+- The cross-machine sync family at `/api/v1/agentharborfs/*` — manifests, CAS
   blobs, prefetch, import lifecycle, share-URL issuance. See
-  [AgentFS/Cross-Machine-Branch-Sharing.md](../AgentFS/Cross-Machine-Branch-Sharing.md)
+  [AgentHarborFS/Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md)
   for the full specification.
 - `GET /api/v1/editor/windows`, `PUT /api/v1/editor/windows/{id}`,
   `GET /api/v1/editor/windows/{id}/events`, and
@@ -4732,7 +4773,7 @@ SSE event taxonomy for sessions:
 ```json
 { "type": "status",  "status": "provisioning", "ts": "..." }
 { "type": "log",     "level": "info", "message": "Running tests...", "ts": "..." }
-{ "type": "workspace", "status": "provisioning|ready|error", "mountPath": "...", "workingCopyMode": "overlay|snapshot|git_worktree|in_place", "provider": "agentfs|zfs|btrfs|git", "error": "...", "ts": "..." }
+{ "type": "workspace", "status": "provisioning|ready|error", "mountPath": "...", "workingCopyMode": "overlay|snapshot|git_worktree|in_place", "provider": "agentharborfs|zfs|btrfs|git", "error": "...", "ts": "..." }
 { "type": "moment",  "snapshotId": "snap-01H...", "note": "post-fence", "ts": "..." }
 { "type": "delivery", "mode": "pr", "url": "https://github.com/.../pull/123", "ts": "..." }
 { "type": "fenceStarted",  "snapshotId": "snap-01H...", "ts": "..." }

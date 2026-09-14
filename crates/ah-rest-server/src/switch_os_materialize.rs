@@ -13,17 +13,17 @@
 //! an existing primitive** — no new digest, no second sync mechanism:
 //!
 //! 1. **Capture/publish the fenced snapshot** — the leader's VCS-tracked state is
-//!    encoded as an [`agentfs_cas::Snapshot`] whose identity is the EXISTING
-//!    BLAKE3 canonical Merkle [`agentfs_cas::SnapshotId`] (`ah1s:b3:<root>`). This
+//!    encoded as an [`agentharborfs_cas::Snapshot`] whose identity is the EXISTING
+//!    BLAKE3 canonical Merkle [`agentharborfs_cas::SnapshotId`] (`ah1s:b3:<root>`). This
 //!    is the same content-addressed identity used for cross-machine snapshot
 //!    sharing; `switch-os` derives it, it does not invent one.
 //! 2. **Materialize the working tree (content-addressed import)** —
 //!    [`WorkingTreeMaterializer::materialize`] clean-clones the base commit, then
-//!    for every VCS-tracked file it checks [`agentfs_cas::BlobStore::has_blob`]:
+//!    for every VCS-tracked file it checks [`agentharborfs_cas::BlobStore::has_blob`]:
 //!    content already present is a **local hit** and is NOT re-fetched; only
 //!    missing content is fetched across the mocked transport and **verified
 //!    against its BLAKE3 hash** before use. This is the literal presence-skip the
-//!    AgentFS import service (`agentfs_snapshots::fetch_verified_blob`) already
+//!    AgentHarborFS import service (`agentharborfs_snapshots::fetch_verified_blob`) already
 //!    implements, applied to the migration.
 //! 3. **Delta layers via `ah-workspace-delta`** — the committed / staged /
 //!    unstaged / untracked layers are carried by
@@ -37,12 +37,12 @@
 //!
 //! # The one mocked boundary
 //!
-//! Everything above runs for real against a real [`agentfs_cas::DiskBlobStore`]
+//! Everything above runs for real against a real [`agentharborfs_cas::DiskBlobStore`]
 //! and the real `ah-workspace-delta` apply logic in-process. The single seam that
 //! varies between production and test is the **cross-host blob transport** — how a
 //! blob the target is missing is fetched from the host that holds the fenced
 //! snapshot. That is the [`BlobTransport`] trait: production wires it to the
-//! AgentFS blob-fetch HTTP surface (`/api/v1/agentfs/blobs/b3/{hash}`); tests
+//! AgentHarborFS blob-fetch HTTP surface (`/api/v1/agentharborfs/blobs/b3/{hash}`); tests
 //! supply an in-memory transport backed by the source CAS. The clean-clone, the
 //! `has_blob` presence-skip, the hash verification, and the delta apply are
 //! identical on both paths, so the tests exercise the production materialization
@@ -51,7 +51,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentfs_cas::{BlobOrigin, BlobStore, Snapshot, SnapshotEntry, SnapshotId};
+use agentharborfs_cas::{BlobOrigin, BlobStore, Snapshot, SnapshotEntry, SnapshotId};
 use ah_repo::VcsRepo;
 use ah_workspace_delta::{DeltaApplicationResult, WorkspaceDelta, apply_delta};
 
@@ -113,7 +113,7 @@ pub struct FencedSnapshot {
 }
 
 impl FencedSnapshot {
-    /// Encode the fenced VCS-tracked state as an [`agentfs_cas::Snapshot`] and
+    /// Encode the fenced VCS-tracked state as an [`agentharborfs_cas::Snapshot`] and
     /// return its stable content-addressed identity. Two fences with identical
     /// tracked content produce the identical [`SnapshotId`] by construction.
     pub fn snapshot(&self) -> Snapshot {
@@ -145,7 +145,7 @@ impl FencedSnapshot {
 
 /// The cross-host blob transport — the **only** mocked seam (see module docs).
 ///
-/// Production wires this to the AgentFS blob-fetch HTTP surface on the host that
+/// Production wires this to the AgentHarborFS blob-fetch HTTP surface on the host that
 /// holds the fenced snapshot; tests supply an in-memory transport backed by the
 /// source CAS. The materializer only ever calls this for content the target does
 /// NOT already hold (a `has_blob` miss), and always verifies what it returns.
@@ -381,7 +381,7 @@ fn write_tracked_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentfs_cas::DiskBlobStore;
+    use agentharborfs_cas::DiskBlobStore;
     use std::collections::HashMap;
     use std::sync::Mutex;
 

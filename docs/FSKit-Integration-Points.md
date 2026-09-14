@@ -8,28 +8,28 @@ This document identifies all locations in the codebase where FSKit needs to be i
 
 ## Transport Selection Architecture
 
-AgentFS transport selection happens at multiple layers:
+AgentHarborFS transport selection happens at multiple layers:
 
 1. **CLI Layer** (`crates/ah-cli/`):
-   - User-facing flag: `--fs-snapshots=agentfs-fskit`
-   - Enum: `FsSnapshotsType::AgentfsFskit` (kebab-case serde)
-   - Provider arg: `FsProviderArg::AgentfsFskit`
-   - Example: `ah agent sandbox --fs-snapshots=agentfs-fskit -- bash`
+   - User-facing flag: `--fs-snapshots=agentharborfs-fskit`
+   - Enum: `FsSnapshotsType::AgentHarborFsFskit` (kebab-case serde)
+   - Provider arg: `FsProviderArg::AgentHarborFsFskit`
+   - Example: `ah agent sandbox --fs-snapshots=agentharborfs-fskit -- bash`
 
 2. **Provider Layer** (`crates/ah-fs-snapshots/`):
-   - Enum: `AgentFsMode::FSKit`
-   - Creates: `AgentFsProvider::with_mode(AgentFsMode::FSKit)`
+   - Enum: `AgentHarborFsMode::FSKit`
+   - Creates: `AgentHarborFsProvider::with_mode(AgentHarborFsMode::FSKit)`
 
-3. **Core Layer** (`crates/agentfs/`):
+3. **Core Layer** (`crates/agentharborfs/`):
    - Enum: `Transport::FSKit`
-   - Environment variable: `AGENTFS_TRANSPORT=fskit` (for tests/internal use)
-   - Implementation: `FSKitMode` struct implementing `AgentFsMode` trait
+   - Environment variable: `AGENTHARBORFS_TRANSPORT=fskit` (for tests/internal use)
+   - Implementation: `FSKitMode` struct implementing `AgentHarborFsMode` trait
 
-The `--fs-snapshots` flag is the primary user-facing interface. The `AGENTFS_TRANSPORT` environment variable is used internally by tests and the agentfs crate.
+The `--fs-snapshots` flag is the primary user-facing interface. The `AGENTHARBORFS_TRANSPORT` environment variable is used internally by tests and the agentharborfs crate.
 
 ## Core Transport Layer
 
-### 1. Transport Enum (`crates/agentfs/src/transport.rs`)
+### 1. Transport Enum (`crates/agentharborfs/src/transport.rs`)
 
 **Current State:**
 
@@ -44,7 +44,7 @@ pub enum Transport {
 
 - Add `FSKit` variant
 - Update `name()` method to return "fskit"
-- Update `requested_transport()` to parse "fskit" from `AGENTFS_TRANSPORT` env var
+- Update `requested_transport()` to parse "fskit" from `AGENTHARBORFS_TRANSPORT` env var
 - Update `default_transport_for_platform()` to prefer FSKit on macOS 15.4+
 
 **Usage:**
@@ -53,27 +53,27 @@ pub enum Transport {
 - Used by CLI to determine backend
 - Used by daemon to route requests
 
-### 2. AgentFsMode Trait (`crates/agentfs/src/mode.rs`)
+### 2. AgentHarborFsMode Trait (`crates/agentharborfs/src/mode.rs`)
 
 **Current State:**
 Trait with implementations:
 
-- `InterposeMode` (crates/agentfs/src/modes/interpose.rs)
-- `FuseMode` (crates/agentfs/src/modes/fuse.rs)
+- `InterposeMode` (crates/agentharborfs/src/modes/interpose.rs)
+- `FuseMode` (crates/agentharborfs/src/modes/fuse.rs)
 
 **Required Changes:**
 
-- Create new `crates/agentfs/src/modes/fskit.rs`
-- Implement `AgentFsMode` trait for `FSKitMode`
-- Add to `crates/agentfs/src/modes/mod.rs` exports
+- Create new `crates/agentharborfs/src/modes/fskit.rs`
+- Implement `AgentHarborFsMode` trait for `FSKitMode`
+- Add to `crates/agentharborfs/src/modes/mod.rs` exports
 
 **Methods to Implement:**
 
 ```rust
-impl AgentFsMode for FSKitMode {
+impl AgentHarborFsMode for FSKitMode {
     fn name(&self) -> &'static str { "fskit" }
 
-    async fn setup(&self, config: &ModeConfig) -> Result<SetupResult, AgentFsError> {
+    async fn setup(&self, config: &ModeConfig) -> Result<SetupResult, AgentHarborFsError> {
         // 1. Check extension activation via pluginkit
         // 2. Create backing disk image
         // 3. Attach as raw device via hdiutil
@@ -82,11 +82,11 @@ impl AgentFsMode for FSKitMode {
     }
 
     async fn execute_command(&self, cmd: &str, args: &[&str], wd: &Path)
-        -> Result<CommandOutput, AgentFsError> {
+        -> Result<CommandOutput, AgentHarborFsError> {
         // Execute normally - no special env vars needed
     }
 
-    async fn teardown(&self) -> Result<(), AgentFsError> {
+    async fn teardown(&self) -> Result<(), AgentHarborFsError> {
         // 1. Unmount via umount
         // 2. Detach device via hdiutil
         // 3. Remove backing file
@@ -98,12 +98,12 @@ impl AgentFsMode for FSKitMode {
 }
 ```
 
-### 3. AgentFS Provider Mode (`crates/ah-fs-snapshots/src/agentfs.rs`)
+### 3. AgentHarborFS Provider Mode (`crates/ah-fs-snapshots/src/agentharborfs.rs`)
 
 **Current State:**
 
 ```rust
-pub enum AgentFsMode {
+pub enum AgentHarborFsMode {
     Auto,
     Fuse,
     Interpose,
@@ -114,27 +114,27 @@ pub enum AgentFsMode {
 
 - Add `FSKit` variant
 - Update `effective_mode()` to return `FSKit` on macOS 15.4+ when `Auto` is selected
-- Update `AgentFsProvider::with_mode()` to handle FSKit case
+- Update `AgentHarborFsProvider::with_mode()` to handle FSKit case
 
 **Integration Points (lines 449-469):**
 
 ```rust
 match self.effective_mode() {
-    AgentFsMode::Fuse => {
+    AgentHarborFsMode::Fuse => {
         // FUSE mounting logic
     }
-    AgentFsMode::Auto | AgentFsMode::Interpose => {
+    AgentHarborFsMode::Auto | AgentHarborFsMode::Interpose => {
         // Interpose logic
     }
-    AgentFsMode::FSKit => {
+    AgentHarborFsMode::FSKit => {
         // NEW: FSKit mounting logic
     }
 }
 ```
 
-## AgentFS Provider Layer (No Daemon IPC)
+## AgentHarborFS Provider Layer (No Daemon IPC)
 
-### 4. AgentFS Provider Mount Logic (`crates/ah-fs-snapshots/src/agentfs.rs`)
+### 4. AgentHarborFS Provider Mount Logic (`crates/ah-fs-snapshots/src/agentharborfs.rs`)
 
 **Current State:**
 Uses daemon IPC for FUSE and Interpose mounts
@@ -142,22 +142,22 @@ Uses daemon IPC for FUSE and Interpose mounts
 **Required Changes:**
 
 - Add FSKit case that bypasses daemon IPC
-- FSKit mounting happens in-process within AgentFsProvider
+- FSKit mounting happens in-process within AgentHarborFsProvider
 - Similar to how FUSE standalone mode works
 
 **Integration Point (around lines 449-469):**
 
 ```rust
 match self.effective_mode() {
-    AgentFsMode::Fuse => {
+    AgentHarborFsMode::Fuse => {
         // FUSE: may use daemon or standalone
         // ...
     }
-    AgentFsMode::Auto | AgentFsMode::Interpose => {
+    AgentHarborFsMode::Auto | AgentHarborFsMode::Interpose => {
         // Interpose: uses daemon IPC
         // ...
     }
-    AgentFsMode::FSKit => {
+    AgentHarborFsMode::FSKit => {
         // NEW: FSKit - direct in-process mounting, NO daemon IPC
         // 1. Create backing disk image
         // 2. Attach via hdiutil
@@ -212,7 +212,7 @@ match mode {
 **Files to Check:**
 
 - `crates/ah-cli/src/sandbox.rs` - CLI sandbox command
-- `crates/ah-fs-snapshots/src/agentfs.rs` - Provider mount logic
+- `crates/ah-fs-snapshots/src/agentharborfs.rs` - Provider mount logic
 - Any code that calls daemon mount operations
 
 ## Test Infrastructure
@@ -222,7 +222,7 @@ match mode {
 **Current Files:**
 
 - `src/lib.rs` - Transport selection logic
-- `src/agentfs.rs` - AgentFS test scenarios
+- `src/agentharborfs.rs` - AgentHarborFS test scenarios
 - `src/scenarios.rs` - Test scenario definitions
 
 **Integration Points:**
@@ -239,7 +239,7 @@ match mode {
 #[test_case(Transport::FSKit, BackstoreSpec::InMemory; "fskit_inmemory")]
 #[cfg(target_os = "macos")]
 async fn test_basic_operations(transport: Transport, backstore: BackstoreSpec) {
-    let mode: Box<dyn AgentFsMode> = match transport {
+    let mode: Box<dyn AgentHarborFsMode> = match transport {
         Transport::Interpose => Box::new(InterposeMode::new(backstore)),
         Transport::Fuse => Box::new(FuseMode::new(backstore)),
         Transport::FSKit => Box::new(FSKitMode::new(backstore)),
@@ -248,7 +248,7 @@ async fn test_basic_operations(transport: Transport, backstore: BackstoreSpec) {
 }
 ```
 
-### 8. Shared Tests (`crates/agentfs/tests/shared_fs_tests.rs`)
+### 8. Shared Tests (`crates/agentharborfs/tests/shared_fs_tests.rs`)
 
 **Current State:**
 Tests that run against both Interpose and FUSE transports
@@ -259,7 +259,7 @@ Tests that run against both Interpose and FUSE transports
 - Use `#[cfg(target_os = "macos")]` for FSKit-specific tests
 - Add version check for macOS 15.4+
 
-### 9. End-to-End Tests (`crates/agentfs-e2e-tests/`)
+### 9. End-to-End Tests (`crates/agentharborfs-e2e-tests/`)
 
 **Integration Points:**
 
@@ -280,39 +280,39 @@ Tests that run against both Interpose and FUSE transports
 **Current State:**
 Transport selection via `--fs-snapshots` flag with values:
 
-- `agentfs` - Auto-select best AgentFS mode for platform
-- `agentfs-fuse` - Explicitly use FUSE transport
-- `agentfs-interpose` - Explicitly use Interpose transport (macOS only)
+- `agentharborfs` - Auto-select best AgentHarborFS mode for platform
+- `agentharborfs-fuse` - Explicitly use FUSE transport
+- `agentharborfs-interpose` - Explicitly use Interpose transport (macOS only)
 
 **Required Changes:**
 
-- Add `AgentfsFskit` variant to `FsSnapshotsType` enum in `crates/ah-cli/src/tui.rs`
-- Add `AgentfsFskit` variant to `FsProviderArg` enum in `crates/ah-cli/src/sandbox.rs`
-- Implement handler in `sandbox.rs` matching the `AgentfsFuse`/`AgentfsInterpose` pattern
-- Update `agentfs` (auto) mode to prefer FSKit on macOS 15.4+
-- Kebab-case serde will serialize `AgentfsFskit` → `"agentfs-fskit"`
+- Add `AgentHarborFsFskit` variant to `FsSnapshotsType` enum in `crates/ah-cli/src/tui.rs`
+- Add `AgentHarborFsFskit` variant to `FsProviderArg` enum in `crates/ah-cli/src/sandbox.rs`
+- Implement handler in `sandbox.rs` matching the `AgentHarborFsFuse`/`AgentHarborFsInterpose` pattern
+- Update `agentharborfs` (auto) mode to prefer FSKit on macOS 15.4+
+- Kebab-case serde will serialize `AgentHarborFsFskit` → `"agentharborfs-fskit"`
 
 ### 11. Sandbox Command (`crates/ah-cli/src/sandbox.rs`)
 
 **Integration Points (line ~1375, ~1435):**
 
-Add handler for `FsProviderArg::AgentfsFskit` following the existing pattern:
+Add handler for `FsProviderArg::AgentHarborFsFskit` following the existing pattern:
 
 ```rust
-FsProviderArg::AgentfsFskit => {
-    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+FsProviderArg::AgentHarborFsFskit => {
+    #[cfg(all(feature = "agentharborfs", target_os = "macos"))]
     {
-        let provider = ah_fs_snapshots::AgentFsProvider::with_mode(
-            ah_fs_snapshots::AgentFsMode::FSKit
+        let provider = ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+            ah_fs_snapshots::AgentHarborFsMode::FSKit
         );
         // Check capabilities, prepare workspace, etc.
-        // Similar to AgentfsFuse and AgentfsInterpose handlers
+        // Similar to AgentHarborFsFuse and AgentHarborFsInterpose handlers
     }
-    #[cfg(all(feature = "agentfs", not(target_os = "macos")))]
+    #[cfg(all(feature = "agentharborfs", not(target_os = "macos")))]
     {
         return Err(anyhow::anyhow!(
-            "AgentFS FSKit mode is only supported on macOS 15.4+. \
-             Use --fs-snapshots=agentfs-fuse on Linux."
+            "AgentHarborFS FSKit mode is only supported on macOS 15.4+. \
+             Use --fs-snapshots=agentharborfs-fuse on Linux."
         ));
     }
 }
@@ -324,12 +324,12 @@ FsProviderArg::AgentfsFskit => {
 
 **Files to Update:**
 
-- `crates/agentfs/README.md` - Add FSKit to transport options
-- `crates/agentfs-e2e-tests/README.md` - Add FSKit test examples
+- `crates/agentharborfs/README.md` - Add FSKit to transport options
+- `crates/agentharborfs-e2e-tests/README.md` - Add FSKit test examples
 - `tests/fs-snapshots-test-harness/README.md` - Add FSKit usage
 - `crates/ah-fs-snapshots-daemon/README.md` - Document FSKit (no daemon integration)
-- `apps/docs.agent-harbor.com/app/agentfs/page.mdx` - Add FSKit section
-- `apps/docs.agent-harbor.com/app/cli/global-flags/page.mdx` - Document `--fs-snapshots=agentfs-fskit`
+- `apps/docs.agent-harbor.com/app/agentharborfs/page.mdx` - Add FSKit section
+- `apps/docs.agent-harbor.com/app/cli/global-flags/page.mdx` - Document `--fs-snapshots=agentharborfs-fskit`
 - `apps/docs.agent-harbor.com/app/cli/commands/agent-start/page.mdx` - Document FSKit option
 - `apps/docs.agent-harbor.com/app/cli/commands/agent-sandbox/page.mdx` - Document FSKit option
 
@@ -337,10 +337,10 @@ FsProviderArg::AgentfsFskit => {
 
 **Files to Update:**
 
-- `specs/Public/CLI.md` - Add `agentfs-fskit` to `--fs-snapshots` values
-- `specs/Public/AgentFS/AgentFS.md` - Add FSKit overview
+- `specs/Public/CLI.md` - Add `agentharborfs-fskit` to `--fs-snapshots` values
+- `specs/Public/AgentHarborFS/AgentHarborFS.md` - Add FSKit overview
 - `specs/Public/Repository-Layout.md` - Document FSKit components
-- `specs/Public/AgentFS/AgentFS.status.md` - Update with FSKit progress
+- `specs/Public/AgentHarborFS/AgentHarborFS.status.md` - Update with FSKit progress
 
 ## Build and Configuration
 
@@ -356,18 +356,18 @@ FsProviderArg::AgentfsFskit => {
 
 ```just
 # Run shared FS tests with FSKit transport (macOS only)
-# Note: Tests use AGENTFS_TRANSPORT env var for low-level transport selection
-test-agentfs-fskit:
-    AGENTFS_TRANSPORT=fskit cargo nextest run -p agentfs --test shared_fs_tests
+# Note: Tests use AGENTHARBORFS_TRANSPORT env var for low-level transport selection
+test-agentharborfs-fskit:
+    AGENTHARBORFS_TRANSPORT=fskit cargo nextest run -p agentharborfs --test shared_fs_tests
 
-# Run all AgentFS transports
-test-agentfs-all-transports:
-    just test-agentfs-interpose
-    just test-agentfs-fuse
-    just test-agentfs-fskit
+# Run all AgentHarborFS transports
+test-agentharborfs-all-transports:
+    just test-agentharborfs-interpose
+    just test-agentharborfs-fuse
+    just test-agentharborfs-fskit
 
 # User-facing CLI uses --fs-snapshots flag instead:
-# ah agent sandbox --fs-snapshots=agentfs-fskit -- bash
+# ah agent sandbox --fs-snapshots=agentharborfs-fskit -- bash
 ```
 
 ### 15. Test Filesystem Scripts (COMPLETED)
@@ -383,21 +383,21 @@ test-agentfs-all-transports:
 
 ### New Files to Create
 
-1. `crates/agentfs/src/modes/fskit.rs` - FSKitMode implementation
+1. `crates/agentharborfs/src/modes/fskit.rs` - FSKitMode implementation
 2. Test files for FSKit-specific scenarios
 
 **Note:** No daemon manager needed - FSKit handles mounting in-process
 
 ### Files to Modify
 
-1. `crates/agentfs/src/transport.rs` - Add FSKit variant and update `requested_transport()`
-2. `crates/agentfs/src/modes/mod.rs` - Export FSKitMode
-3. `crates/agentfs/src/lib.rs` - Re-export FSKitMode
-4. `crates/ah-fs-snapshots/src/agentfs.rs` - Add FSKit mode with in-process mounting
-5. `crates/ah-cli/src/tui.rs` - Add `AgentfsFskit` to `FsSnapshotsType` enum
-6. `crates/ah-cli/src/sandbox.rs` - Add `AgentfsFskit` to `FsProviderArg` and implement handler
+1. `crates/agentharborfs/src/transport.rs` - Add FSKit variant and update `requested_transport()`
+2. `crates/agentharborfs/src/modes/mod.rs` - Export FSKitMode
+3. `crates/agentharborfs/src/lib.rs` - Re-export FSKitMode
+4. `crates/ah-fs-snapshots/src/agentharborfs.rs` - Add FSKit mode with in-process mounting
+5. `crates/ah-cli/src/tui.rs` - Add `AgentHarborFsFskit` to `FsSnapshotsType` enum
+6. `crates/ah-cli/src/sandbox.rs` - Add `AgentHarborFsFskit` to `FsProviderArg` and implement handler
 7. `crates/ah-cli/src/transport.rs` - Add FSKit control transport (if different from FUSE ioctl)
-8. Test files across `tests/`, `crates/agentfs/tests/`, etc.
+8. Test files across `tests/`, `crates/agentharborfs/tests/`, etc.
 9. Documentation files (READMEs, specs, docs.agent-harbor.com)
 10. `Justfile` - FSKit test targets
 
@@ -412,7 +412,7 @@ test-agentfs-all-transports:
 
 1. **No Daemon IPC**: FSKit mounts are created in-process by unprivileged users, bypassing daemon communication entirely
 2. **FSKit only on macOS 15.4+**: Requires platform version check
-3. **Extension activation check**: Must verify AgentFSKitExtension is activated before mounting
+3. **Extension activation check**: Must verify AgentHarborFSKitExtension is activated before mounting
 4. **Disk image lifecycle**: FSKitMode owns the backing disk image creation and cleanup
 5. **No special env vars**: Unlike Interpose, FSKit doesn't need DYLD_INSERT_LIBRARIES
 6. **Similar to FUSE standalone**: FSKit behaves like FUSE standalone mode (in-process mounting) rather than FUSE daemon mode

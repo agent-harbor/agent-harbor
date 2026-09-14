@@ -14,7 +14,7 @@
 //!    in its Windows `extraResources` section.
 //!
 //! 2. **installer.nsh** (NSIS) and **msiWinFsp.cjs** (MSI) both reference
-//!    WinFsp (sandbox/AgentFS hard dependency per
+//!    WinFsp (sandbox/AgentHarborFS hard dependency per
 //!    specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3
 //!    "Windows prerequisites"). Both installer formats must detect WinFsp
 //!    and warn the user without hard-blocking the install.
@@ -55,11 +55,11 @@ fn read(p: &Path) -> String {
 /// Sources:
 ///   - specs/Public/Packaging.md §Package Components
 ///   - specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15
-///   - specs/Public/AgentFS/AgentFS-WinFsp-Adapter.md
+///   - specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
 const REQUIRED_WIN_BINARIES: &[&str] = &[
     "cli/ah.exe",
     "cli/llm-api-proxy.exe",
-    "cli/agentfs-winfsp-host.exe",
+    "cli/agentharborfs-winfsp-host.exe",
     "cli/ah_sandbox_interpose_shim.dll",
 ];
 
@@ -371,7 +371,7 @@ fn msi_winfsp_hook_checks_for_winfsp() {
     // Parity with `installer_nsh_checks_for_winfsp`: the MSI installer is the
     // MDM/Intune deployment format (specs/Public/Packaging.md §Distribution
     // Formats). An admin pushing the MSI onto a machine without WinFsp must
-    // get the same warning the NSIS installer shows — otherwise AgentFS
+    // get the same warning the NSIS installer shows — otherwise AgentHarborFS
     // mounts silently fail. electron-builder's `msi` target compiles a fixed
     // WiX template with no hook for a custom .wxs, so the WinFsp check is
     // spliced into the generated project.wxs by the `msiProjectCreated` hook

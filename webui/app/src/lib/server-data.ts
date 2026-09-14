@@ -163,7 +163,7 @@ function transformApiSession(apiSession: Record<string, unknown>): Session {
     workspace: raw.workspace,
     agent,
     labels: raw.labels ?? raw.task?.labels,
-    agentfsBranchId: raw.agentfsBranchId ?? raw.agentfs_branch_id,
+    agentharborfsBranchId: raw.agentharborfsBranchId ?? raw.agentharborfs_branch_id,
     baseSnapshot: raw.baseSnapshot ?? raw.base_snapshot,
     headSnapshot: raw.headSnapshot ?? raw.head_snapshot,
     links,

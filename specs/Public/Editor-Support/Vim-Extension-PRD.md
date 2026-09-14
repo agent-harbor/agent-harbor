@@ -8,7 +8,7 @@ last_updated: 2026-05-18
 
 ## Summary
 
-A plugin (`agent-harbor.nvim`, with a `vim/` compatibility shim) that surfaces Agent Harbor's task management and live agent-activity views inside (Neo)Vim, in a side panel that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [Emacs extension](Emacs-Extension-PRD.md). Selecting an active task in the panel re-roots the current tab/window (`:cd`, file explorer, `:Gstatus`, terminals, search) onto that task's AgentFS branch when a real branch path exists, or focuses daemon-backed BranchFS buffers when the branch is remote or intentionally virtual.
+A plugin (`agent-harbor.nvim`, with a `vim/` compatibility shim) that surfaces Agent Harbor's task management and live agent-activity views inside (Neo)Vim, in a side panel that mirrors the feature set of the [VS Code extension](VS-Code-Extension-PRD.md) and the [Emacs extension](Emacs-Extension-PRD.md). Selecting an active task in the panel re-roots the current tab/window (`:cd`, file explorer, `:Gstatus`, terminals, search) onto that task's AgentHarborFS branch when a real branch path exists, or focuses daemon-backed BranchFS buffers when the branch is remote or intentionally virtual.
 
 Neovim is the primary target — the implementation language is Lua, the UI uses floating windows and extmarks, and async I/O uses Neovim's native `vim.loop` (libuv) and `vim.system`. Vim 9 is supported best-effort with a smaller feature set; details in [Vim 9 Compatibility](#vim-9-compatibility).
 
@@ -16,13 +16,13 @@ Neovim is the primary target — the implementation language is Lua, the UI uses
 
 - A (Neo)Vim user can run, monitor, and steer Agent Harbor tasks without leaving the editor. [status:proposed]
 - The activity-timeline rendering matches the WebUI's vocabulary — same card types, statuses, color semantics — translated to Neovim's highlight groups. [status:proposed]
-- Switching the focused task transparently re-roots the (Neo)Vim instance to the task's AgentFS branch: `:cd`, all loaded buffers, `:Gstatus` / `:Gitsigns` refresh, `:Telescope` / `fzf-lua` search scopes update. [status:proposed]
+- Switching the focused task transparently re-roots the (Neo)Vim instance to the task's AgentHarborFS branch: `:cd`, all loaded buffers, `:Gstatus` / `:Gitsigns` refresh, `:Telescope` / `fzf-lua` search scopes update. [status:proposed]
 - Works against a locally running `ah webui` daemon on macOS, Linux, and Windows. [status:proposed]
 - Plays nice with the major plugin managers (`lazy.nvim`, `packer.nvim`, `vim-plug`); no hard dependency on any of them. [status:proposed]
 
 ## Non-Goals
 
-- Reimplementing Fugitive / Gitsigns / Neogit for AgentFS — the plugin integrates with whichever of those the user has installed. [status:proposed]
+- Reimplementing Fugitive / Gitsigns / Neogit for AgentHarborFS — the plugin integrates with whichever of those the user has installed. [status:proposed]
 - A non-modal UI. The side panel respects Neovim's modal model: it has a normal mode, an insert mode for the reply input, etc. [status:proposed]
 - Authenticating to remote Agent Harbor clusters in the MVP. [status:proposed]
 - Full feature parity with Neovim under Vim 9. The Vim 9 build covers the read path (timeline display, task selection, file reveal) and omits the write path features (reply input, voice, task entry) that depend on Neovim-only primitives. [status:proposed]
@@ -33,7 +33,7 @@ Neovim is the primary target — the implementation language is Lua, the UI uses
 - [VS Code Extension PRD](VS-Code-Extension-PRD.md) — sibling spec; this PRD references it for rationale rather than restating.
 - [Emacs Extension PRD](Emacs-Extension-PRD.md) — sibling spec; the workspace-coupling story here closely follows the Emacs spec's, with Neovim's primitives.
 - [WebUI PRD](../WebUI-PRD.md) and [Agent Activity TUI PRD](../Agent-Activity-TUI-PRD.md) — the surface mirrored.
-- [AgentFS Branch-Directory Architecture](../AgentFS/Branch-Directory-Architecture.md).
+- [AgentHarborFS Branch-Directory Architecture](../AgentHarborFS/Branch-Directory-Architecture.md).
 - [REST API](../REST-Service/API.md).
 - [Handling AH URL Scheme](../Handling-AH-URL-Scheme.md).
 - [Agent Harbor GUI](../Agent-Harbor-GUI.md) — daemon discovery convention.
@@ -46,7 +46,7 @@ Same as the VS Code PRD, with the additional assumption that the user is comfort
 
 1. `:AgentHarbor` (or `<leader>ah`) opens the side panel in the current tab page. [status:proposed]
 2. `:AgentHarborNew` (or `<leader>an`) opens the task-entry floating window. [status:proposed]
-3. Selecting a task in the panel re-roots the (Neo)Vim instance to the task's AgentFS branch: `:cd` updates, every loaded buffer whose path is under the outgoing branch is reloaded (or stashed, per config) against the new branch, `git`-aware plugins refresh. [status:proposed]
+3. Selecting a task in the panel re-roots the (Neo)Vim instance to the task's AgentHarborFS branch: `:cd` updates, every loaded buffer whose path is under the outgoing branch is reloaded (or stashed, per config) against the new branch, `git`-aware plugins refresh. [status:proposed]
 4. Replying to an agent question opens an `inputbox`-style floating prompt; for multi-line replies, a dedicated split. [status:proposed]
 5. `:AgentHarborGoto <task-id>` jumps to a specific task, opening it in the current tab page or a new tab according to config. [status:proposed]
 
@@ -145,7 +145,7 @@ Voice input modes (click-to-talk, hold-to-talk, always-on) are exposed via `:Age
 │  Repository    [ my-org/my-repo                                 ] │
 │  Base branch   [ main                                           ] │
 │  Agents        [ +1 claude  +1 codex                            ] │
-│  Runtime       [ local-agentfs                                  ] │
+│  Runtime       [ local-agentharborfs                                  ] │
 │  Delivery      [ pull-request                                   ] │
 │  Open here?    [ ✓ yes ]                                          │
 │  ──────────────────────────────────────────────────────────────── │
@@ -250,9 +250,9 @@ terminology for live in-window retarget, not the BranchFS protocol buffers
 below. macOS does not support Model B because it has no per-process FS-view
 primitive for an arbitrary user-launched editor. See the
 [M36 decision record](Editor-Support.milestones.org), the Linux characterization
-report [Retarget-Behavior-Linux](../AgentFS/Retarget-Behavior-Linux.md), and
+report [Retarget-Behavior-Linux](../AgentHarborFS/Retarget-Behavior-Linux.md), and
 the Windows characterization report
-[Retarget-Behavior-Windows](../AgentFS/Retarget-Behavior-Windows.md). The sandboxed-Neovim power-user mode is therefore Linux/Windows-only. It is distinct from the BranchFS handler path.
+[Retarget-Behavior-Windows](../AgentHarborFS/Retarget-Behavior-Windows.md). The sandboxed-Neovim power-user mode is therefore Linux/Windows-only. It is distinct from the BranchFS handler path.
 
 The plugin supports two branch locations:
 
@@ -342,7 +342,7 @@ The plugin does not bundle git UI; it integrates with what the user already has:
 - **`vim-fugitive`**: the plugin checks for `:Git` and re-runs `:Git status` after re-rooting in tabs that previously had a fugitive buffer open.
 - **`neogit.nvim`**: same pattern.
 
-For the "agent's uncommitted edits" view (analogous to the VS Code spec's custom SCM provider): the plugin contributes a buffer `[agent-harbor://changes]` opened by `:AgentHarborChanges` (or `gd` in the side panel). The buffer lists the files the agent has modified on the task's AgentFS branch and offers actions:
+For the "agent's uncommitted edits" view (analogous to the VS Code spec's custom SCM provider): the plugin contributes a buffer `[agent-harbor://changes]` opened by `:AgentHarborChanges` (or `gd` in the side panel). The buffer lists the files the agent has modified on the task's AgentHarborFS branch and offers actions:
 
 ```
 src/lex/tokenizer.rs      M   <CR> open  <Tab> diff  <C-c> checkpoint
@@ -356,7 +356,7 @@ The checkpoint action prompts for a message and posts to `POST /api/v1/sessions/
 
 `agent-harbor://task/<id>` deep links route through `vim.ui.open` registration. On supported platforms (xdg-open / open / Windows shell), the OS-level `agent-harbor://` handler ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)) invokes a small `ah open vim <url>` helper that calls `nvim --remote-expr "luaeval(...)"` on a running Neovim, or `nvim --listen $XDG_RUNTIME_DIR/nvim.sock` to attach.
 
-The handler also accepts `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs, with optional `?host=` and `?token=` query parameters for cross-machine imports per [Cross-Machine Branch Sharing](../AgentFS/Cross-Machine-Branch-Sharing.md). For these the helper asks the daemon to ensure the identifier is reachable. If a local mount is available, it passes the resulting local path to `:tcd` / `:edit`; otherwise branch URLs open through writable BranchFS buffers and snapshot URLs open through immutable BranchFS buffers. The side panel surfaces a _Fetching branch…_ spinner while the daemon is materializing or lazy-fetching.
+The handler also accepts `agent-harbor://fs/branch/<bid>` and `agent-harbor://fs/snapshot/<sid>` URLs, with optional `?host=` and `?token=` query parameters for cross-machine imports per [Cross-Machine Branch Sharing](../AgentHarborFS/Cross-Machine-Branch-Sharing.md). For these the helper asks the daemon to ensure the identifier is reachable. If a local mount is available, it passes the resulting local path to `:tcd` / `:edit`; otherwise branch URLs open through writable BranchFS buffers and snapshot URLs open through immutable BranchFS buffers. The side panel surfaces a _Fetching branch…_ spinner while the daemon is materializing or lazy-fetching.
 
 Inside Neovim, a `:AgentHarborGoto agent-harbor://task/<id>` command (autoloaded) parses the URL and switches focus; the same command handles `agent-harbor://fs/...` URLs by delegating to the daemon's import endpoint.
 

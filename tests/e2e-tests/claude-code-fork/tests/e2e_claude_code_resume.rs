@@ -481,7 +481,7 @@ async fn e2e_claude_code_resume_command_generation() {
     let snapshot = SnapshotRef {
         id: "resume-cmd-test-snapshot".to_string(),
         label: Some("Resume command test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -1299,7 +1299,7 @@ async fn e2e_claude_code_resume_fork_workflow() {
     let snapshot = SnapshotRef {
         id: "resume-workflow-snapshot".to_string(),
         label: Some("Resume workflow test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 

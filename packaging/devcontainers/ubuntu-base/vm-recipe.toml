@@ -42,7 +42,7 @@ cache_key_inputs = [
   "scripts/build.sh",
   "scripts/install-ah-mitm-ca.sh",
   "scripts/install-ah-trace-shim.sh",
-  "scripts/install-agentfs-interpose-shim.sh",
+  "scripts/install-agentharborfs-interpose-shim.sh",
   "scripts/ah-container-entrypoint.sh",
 ]
 

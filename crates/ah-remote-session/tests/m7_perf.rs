@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentfs_client::{AgentFsClient, ClientConfig};
+use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
@@ -81,12 +81,12 @@ fn require_daemon() -> PathBuf {
 
 /// Number of agent-side FS round-trips in the representative workload. Each is a
 /// full request/response across the SSH StreamLocalForward.
-const AGENT_FS_ROUNDTRIPS: usize = 40;
+const AGENT_HARBOR_FS_ROUNDTRIPS: usize = 40;
 
 /// Documented latency budget for the agent-side workload (§8). Generous on
 /// purpose: on loopback the batch completes in well under a second; this catches
 /// only pathological regressions (per-op re-handshake, O(n²), lost master).
-const AGENT_FS_BUDGET: Duration = Duration::from_secs(45);
+const AGENT_HARBOR_FS_BUDGET: Duration = Duration::from_secs(45);
 
 /// (a) The agent-side FS workload over the *forwarded* socket stays within the
 /// documented latency budget, and (b) a remote command's file I/O is served
@@ -107,7 +107,7 @@ async fn remote_fs_perf_budget() {
         fs_shim_binary: None,
         // Bound cleanup after a panic/drop without constraining active sessions.
         idle_timeout_secs: Some(30),
-        mode: ServerMode::Agentfs,
+        mode: ServerMode::AgentHarborFs,
         workdir: None,
         provision_source: Default::default(),
         command_exec_nonce: None,
@@ -122,17 +122,17 @@ async fn remote_fs_perf_budget() {
     // ---- (a) Agent-side FS workload within the latency budget. ----
     //
     // Each iteration opens a connection through the forwarded FS socket, completes
-    // a remote-capable AgentFS handshake, and issues a control round-trip
+    // a remote-capable AgentHarborFS handshake, and issues a control round-trip
     // (`snapshot_list`) — a full request → ssh forward → daemon → response cycle.
     // This is exactly the agent-side per-op path §8 calls the dominant cost.
     let start = Instant::now();
-    for i in 0..AGENT_FS_ROUNDTRIPS {
+    for i in 0..AGENT_HARBOR_FS_ROUNDTRIPS {
         let cfg = ClientConfig::builder("m7-perf-shim", "0")
             .feature("remote")
             .read_timeout(Duration::from_secs(15))
             .build()
             .expect("build client config");
-        let mut client = AgentFsClient::connect(&local_fs, &cfg)
+        let mut client = AgentHarborFsClient::connect(&local_fs, &cfg)
             .unwrap_or_else(|e| panic!("handshake on round-trip {i} failed: {e}"));
         let ack = String::from_utf8_lossy(client.handshake_ack()).to_string();
         assert!(ack.starts_with("OK"), "round-trip {i} ack not OK: {ack:?}");
@@ -141,14 +141,14 @@ async fn remote_fs_perf_budget() {
     }
     let elapsed = start.elapsed();
     assert!(
-        elapsed <= AGENT_FS_BUDGET,
-        "agent-side workload of {AGENT_FS_ROUNDTRIPS} FS round-trips took {elapsed:?}, \
-         exceeding the documented budget of {AGENT_FS_BUDGET:?} — pathological regression"
+        elapsed <= AGENT_HARBOR_FS_BUDGET,
+        "agent-side workload of {AGENT_HARBOR_FS_ROUNDTRIPS} FS round-trips took {elapsed:?}, \
+         exceeding the documented budget of {AGENT_HARBOR_FS_BUDGET:?} — pathological regression"
     );
     tracing::info!(
-        roundtrips = AGENT_FS_ROUNDTRIPS,
+        roundtrips = AGENT_HARBOR_FS_ROUNDTRIPS,
         ?elapsed,
-        ?AGENT_FS_BUDGET,
+        ?AGENT_HARBOR_FS_BUDGET,
         "m7-perf agent-side FS workload completed within budget"
     );
 

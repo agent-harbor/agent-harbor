@@ -12,8 +12,8 @@
 
 //! `get_final_path_probe` — a tiny Win32 helper that exists ONLY to be
 //! launched from inside an `ah agent sandbox --fs-snapshots
-//! agentfs-interpose` test process so the integration tests in
-//! `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` can pin
+//! agentharborfs-interpose` test process so the integration tests in
+//! `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs` can pin
 //! the `GetFinalPathNameByHandleW` rewrite end-to-end.
 //!
 //! Usage: `get_final_path_probe.exe <workspace_relative_path> [<flag_set>]`.
@@ -50,7 +50,7 @@
 //!   4. Returns 0 on success; non-zero on any Win32 failure.
 //!
 //! The test parses those lines and asserts each form is shaped correctly
-//! AND refers to the workspace-side location (no `AgentFS` or
+//! AND refers to the workspace-side location (no `AgentHarborFS` or
 //! `branch\upper` markers leaking through).
 
 #[cfg(target_os = "windows")]

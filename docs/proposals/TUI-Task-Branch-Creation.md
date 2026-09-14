@@ -70,7 +70,7 @@ ah agent workspace prepare --task-id my-task-123 --json
 The system supports four working copy modes (defined in [ah-domain-types/src/fs_snapshots.rs](../../crates/ah-domain-types/src/fs_snapshots.rs)):
 
 1. **`Auto`** - Auto-detect the best working copy mode
-2. **`CowOverlay`** - Copy-on-Write overlay for path stability (ZFS/Btrfs/AgentFS)
+2. **`CowOverlay`** - Copy-on-Write overlay for path stability (ZFS/Btrfs/AgentHarborFS)
 3. **`Worktree`** - Separate git worktree directory (isolated)
 4. **`InPlace`** - Execute directly in the original working copy (no isolation)
 
@@ -80,7 +80,7 @@ Providers implement `FsSnapshotProvider` trait (see [ah-fs-snapshots-traits/src/
 
 - **ZFS** - Uses clones from snapshots with CoW semantics
 - **Btrfs** - Uses subvolume snapshots with CoW semantics
-- **AgentFS** - User-space FUSE/interpose filesystem with per-process branches
+- **AgentHarborFS** - User-space FUSE/interpose filesystem with per-process branches
 - **Git** - Uses worktrees and shadow commits for isolation
 
 ### Current Task Launch Flow
@@ -216,7 +216,7 @@ cmd_args.push(task_id.to_string());
 #### Considerations
 
 - For `Worktree` mode, the Git provider already creates worktrees - need to coordinate branch naming
-- For `CowOverlay` mode with AgentFS, the branch is an AgentFS branch, not a git branch - need both
+- For `CowOverlay` mode with AgentHarborFS, the branch is an AgentHarborFS branch, not a git branch - need both
 
 ---
 
@@ -274,7 +274,7 @@ fn prepare_writable_workspace_for_task(
 
 - Provider can optimize branch creation (e.g., Git worktree uses task_id directly)
 - Single call handles both workspace + branch
-- Provider-specific branch handling (AgentFS, ZFS, etc.)
+- Provider-specific branch handling (AgentHarborFS, ZFS, etc.)
 
 #### Disadvantages
 
@@ -404,7 +404,7 @@ pub async fn ensure_task_branch(
 5. **Handle provider-specific cases**:
    - **Git Worktree**: Use task_id as worktree branch name
    - **CowOverlay (ZFS/Btrfs)**: Create git branch in the prepared clone/subvolume
-   - **AgentFS**: Create both AgentFS branch (for isolation) and git branch (for task tracking)
+   - **AgentHarborFS**: Create both AgentHarborFS branch (for isolation) and git branch (for task tracking)
    - **InPlace**: Create git branch in original repo (with warning)
 
 ### Files to Modify

@@ -94,12 +94,12 @@ async fn provision_workspace(
     //
     // Mode-to-provider mapping:
     //   git_worktree → git (Git provider handles worktrees on any filesystem)
-    //   overlay      → agentfs (AgentFS FUSE branch directory model)
+    //   overlay      → agentharborfs (AgentHarborFS FUSE branch directory model)
     //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-    //   cow-overlay  → auto (ZFS/Btrfs or AgentFS auto-detection)
+    //   cow-overlay  → auto (ZFS/Btrfs or AgentHarborFS auto-detection)
     let fs_snapshots = match working_copy_mode {
         "git_worktree" => Some("git"),
-        "overlay" => Some("agentfs"),
+        "overlay" => Some("agentharborfs"),
         _ => None, // Use auto-detection for snapshot and other modes
     };
 
@@ -218,6 +218,7 @@ impl MockServerDependencies {
             Arc::new(MockControlSessionStore::new(
                 mock_control_state.clone(),
                 config.deployment_mode,
+                Arc::clone(&db),
             ))
         } else {
             let sources = options
@@ -248,6 +249,7 @@ impl MockServerDependencies {
                     Arc::new(MockControlSessionStore::new(
                         mock_control_state.clone(),
                         config.deployment_mode,
+                        Arc::clone(&db),
                     ))
                 }
             }
@@ -287,7 +289,9 @@ impl MockServerDependencies {
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: session_store.clone(),
             background_session_store: Arc::clone(&session_store),
-            agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
+            agentharborfs_snapshots: Arc::new(
+                crate::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
+            ),
             task_controller: Some(Arc::new(MockTaskController::with_terminal_bridge(
                 mock_control_state.terminal_bridge(),
             ))),
@@ -731,7 +735,7 @@ impl SessionStore for ScenarioSessionStore {
                     parent_session_ids: vec![],
                     continues_from: None,
                     forked_from: None,
-                    agentfs_branch_id: None,
+                    agentharborfs_branch_id: None,
                     base_snapshot: None,
                     starting_point_selection: None,
                     starting_point_fallback_reason: None,
@@ -1452,7 +1456,7 @@ fn current_timestamp() -> u64 {
 /// # Usage
 ///
 /// ```rust,ignore
-/// let store = AcpBridgeSessionStore::new(working_dir, DeploymentMode::SingleUser);
+/// let store = AcpBridgeSessionStore::new(working_dir, DeploymentMode::SingleUser, db);
 /// let deps = RealAgentDependencies::new(config, store).await?;
 /// let server = Server::with_state(config, deps.into_state()).await?;
 /// ```
@@ -1478,14 +1482,22 @@ impl AcpBridgeSessionStore {
     /// The working directory is where agent sessions will operate - file reads/writes
     /// will be scoped to this directory for security. The deployment mode is
     /// forwarded to the underlying mock store so MultiTenant callers cannot
-    /// accidentally enable SingleUser fixture namespaces.
-    pub fn new(working_dir: PathBuf, deployment_mode: DeploymentMode) -> Self {
+    /// accidentally enable SingleUser fixture namespaces. `db` must be the same
+    /// database the surrounding `AppState` uses, because the inner mock store
+    /// reconciles session status against its `sessions` rows and exposes its
+    /// durable session-delivery inbox.
+    pub fn new(
+        working_dir: PathBuf,
+        deployment_mode: DeploymentMode,
+        db: Arc<Database>,
+    ) -> Self {
         // Create a mock control state for this store
         let mock_control_state = MockControlState::new();
         // Create the store in an Arc so we can share it with the bridge
         let store: Arc<dyn SessionStore> = Arc::new(MockControlSessionStore::new(
             mock_control_state,
             deployment_mode,
+            db,
         ));
         // The bridge needs a reference to the session store to emit events
         let bridge = AcpBridge::new(Arc::clone(&store));
@@ -1674,7 +1686,7 @@ impl SessionStore for AcpBridgeSessionStore {
                                     .map(|c| c.working_copy_mode.as_str())
                                     .unwrap_or("in_place");
                                 let provider = match mode {
-                                    "overlay" => "agentfs",
+                                    "overlay" => "agentharborfs",
                                     "snapshot" => "zfs", // or btrfs, but we don't know here
                                     "git_worktree" => "git",
                                     _ => "none",
@@ -1893,7 +1905,8 @@ impl RealAgentDependencies {
     /// * `working_dir` - Working directory for agent sessions
     pub async fn new(config: ServerConfig, working_dir: PathBuf) -> Result<Self> {
         let db = Arc::new(Database::open_in_memory().await?);
-        let session_store = AcpBridgeSessionStore::new(working_dir, config.deployment_mode);
+        let session_store =
+            AcpBridgeSessionStore::new(working_dir, config.deployment_mode, Arc::clone(&db));
 
         let token_cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
         let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
@@ -1922,7 +1935,9 @@ impl RealAgentDependencies {
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
             background_session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
-            agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
+            agentharborfs_snapshots: Arc::new(
+                crate::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
+            ),
             task_controller: Some(Arc::new(MockTaskController::default())),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: None,

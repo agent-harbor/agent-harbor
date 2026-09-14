@@ -12,8 +12,8 @@ use std::{
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateAgentFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, OutputConfig, RepoConfig,
-    RepoMode, RuntimeConfig, RuntimeType, SnapshotDiffFileStat, TaskDiffResponse,
+    CreateAgentHarborFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, OutputConfig,
+    RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SnapshotDiffFileStat, TaskDiffResponse,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -324,9 +324,9 @@ async fn test_snapshot_diff_matches_workspace_delta_cases() -> anyhow::Result<()
 }
 
 #[tokio::test]
-async fn test_legacy_task_diff_aggregates_agentfs_branch_files_for_task_sessions()
+async fn test_legacy_task_diff_aggregates_agentharborfs_branch_files_for_task_sessions()
 -> anyhow::Result<()> {
-    let mut log = TestLog::new("task-diff-agentfs-branch-aggregation");
+    let mut log = TestLog::new("task-diff-agentharborfs-branch-aggregation");
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
     fs::create_dir_all(workspace.join("src"))?;
@@ -360,7 +360,7 @@ async fn test_legacy_task_diff_aggregates_agentfs_branch_files_for_task_sessions
         })
         .await?;
     let m0_branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: base.id.clone(),
             name: Some("task-m0".to_string()),
             session_id: Some(m0_session_id.clone()),
@@ -378,7 +378,7 @@ async fn test_legacy_task_diff_aggregates_agentfs_branch_files_for_task_sessions
 
     fs::remove_file(workspace.join("src/greeting.txt"))?;
     let m1_branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: base.id.clone(),
             name: Some("task-m1".to_string()),
             session_id: Some(m1_session_id.clone()),
@@ -455,7 +455,7 @@ async fn test_session_diff_api_uses_snapshot_anchors() -> anyhow::Result<()> {
         })
         .await?;
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: base.id.clone(),
             name: Some("session-main".to_string()),
             session_id: Some(session_id.clone()),

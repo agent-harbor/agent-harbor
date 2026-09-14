@@ -36,7 +36,7 @@ bind mounts between the host and containers:
 To check or change the backend: Docker Desktop > Settings > General >
 "Choose file sharing implementation for your containers".
 
-**Impact on Agent Harbor**: The AgentFS FUSE layer inside containers is
+**Impact on Agent Harbor**: The AgentHarborFS FUSE layer inside containers is
 unaffected (it operates on the container's own filesystem). However,
 workspace bind mounts from the host may exhibit slightly different
 `stat()` behavior between the two backends, particularly for
@@ -219,7 +219,7 @@ changes are needed.
 
 ### FUSE Inside Containers
 
-Agent Harbor's AgentFS requires FUSE (`/dev/fuse`) inside containers.
+Agent Harbor's AgentHarborFS requires FUSE (`/dev/fuse`) inside containers.
 This is not available by default and requires explicit configuration:
 
 ```json

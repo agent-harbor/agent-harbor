@@ -10,7 +10,7 @@ LOG_ROOT="$REPO_ROOT/logs"
 TS="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$LOG_ROOT/fuse-mknod-$TS"
 SUMMARY_FILE="$RUN_DIR/summary.json"
-MOUNTPOINT="/tmp/agentfs-mknod-$TS"
+MOUNTPOINT="/tmp/agentharborfs-mknod-$TS"
 BACKSTORE_DIR="$RUN_DIR/backstore"
 FUSE_CONFIG="$RUN_DIR/fuse-config.json"
 RESULTS_TMP="$RUN_DIR/results.tmp"
@@ -41,7 +41,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ -z "$SKIP_BUILD" ]]; then
-  log "Building agentfs-fuse-host"
+  log "Building agentharborfs-fuse-host"
   (cd "$REPO_ROOT" && just build-fuse-host) >>"$RUN_DIR/mknod.log" 2>&1
 else
   log "SKIP_FUSE_BUILD set; skipping build"
@@ -98,10 +98,10 @@ cat >"$FUSE_CONFIG" <<JSON
 JSON
 
 WORKDIR="$MOUNTPOINT/mknod-work"
-log "Mounting AgentFS at $MOUNTPOINT"
+log "Mounting AgentHarborFS at $MOUNTPOINT"
 rm -rf "$MOUNTPOINT"
 mkdir -p "$MOUNTPOINT"
-(cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$FUSE_CONFIG" just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/mknod.log" 2>&1
+(cd "$REPO_ROOT" && AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_CONFIG="$FUSE_CONFIG" just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/mknod.log" 2>&1
 sudo mkdir -p "$WORKDIR"
 sudo chown "$(id -u)":"$(id -g)" "$WORKDIR"
 

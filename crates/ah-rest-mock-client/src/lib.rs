@@ -1092,7 +1092,7 @@ impl ah_core::RestApiClient for MockRestClient {
                     parent_session_ids: vec![],
                     continues_from: None,
                     forked_from: None,
-                    agentfs_branch_id: None,
+                    agentharborfs_branch_id: None,
                     base_snapshot: None,
                     starting_point_selection: None,
                     starting_point_fallback_reason: None,

@@ -11,7 +11,7 @@
 #   - File writing (prepend header via tmp + mv)
 #   - Snapshot creation (ah agent fs snapshot per file, when available)
 #
-# For CoW providers (ZFS, btrfs, AgentFS), each write triggers a
+# For CoW providers (ZFS, btrfs, AgentHarborFS), each write triggers a
 # copy-on-write at the block/page level. The optional snapshots measure
 # provider overhead for checkpoint creation.
 

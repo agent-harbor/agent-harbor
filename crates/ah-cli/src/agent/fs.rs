@@ -6,8 +6,10 @@ use crate::transport::{
     build_interpose_get_request, build_interpose_set_request, build_snapshot_list_request,
     send_control_request,
 };
-use agentfs_proto::*;
-use ah_fs_snapshots::{AgentFsProvider, FsSnapshotProvider, ProviderCapabilities, provider_for};
+use agentharborfs_proto::*;
+use ah_fs_snapshots::{
+    AgentHarborFsProvider, FsSnapshotProvider, ProviderCapabilities, provider_for,
+};
 use anyhow::{Result, anyhow};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -53,7 +55,7 @@ struct FsStatusJson {
     filesystem_type: String,
     mount_point: Option<String>,
     selected: ProviderStatusJson,
-    agentfs: Option<ProviderStatusJson>,
+    agentharborfs: Option<ProviderStatusJson>,
 }
 
 fn build_provider_status(caps: &ProviderCapabilities) -> ProviderStatusJson {
@@ -107,7 +109,7 @@ pub struct SnapshotsOptions {
     #[arg(value_name = "SESSION_ID")]
     session_id: Option<String>,
 
-    /// AgentFS mount point (defaults to $XDG_RUNTIME_DIR/agentfs)
+    /// AgentHarborFS mount point (defaults to $XDG_RUNTIME_DIR/agentharborfs)
     #[arg(long)]
     mount: Option<PathBuf>,
 
@@ -143,13 +145,13 @@ pub enum BranchCommands {
         #[arg(short, long)]
         name: Option<String>,
 
-        /// AgentFS mount point (defaults to $XDG_RUNTIME_DIR/agentfs)
+        /// AgentHarborFS mount point (defaults to $XDG_RUNTIME_DIR/agentharborfs)
         #[arg(long)]
         mount: Option<PathBuf>,
     },
     /// List all branches
     List {
-        /// AgentFS mount point (defaults to $XDG_RUNTIME_DIR/agentfs)
+        /// AgentHarborFS mount point (defaults to $XDG_RUNTIME_DIR/agentharborfs)
         #[arg(long)]
         mount: Option<PathBuf>,
 
@@ -163,7 +165,7 @@ pub enum BranchCommands {
         #[arg(value_name = "BRANCH_ID")]
         branch_id: String,
 
-        /// AgentFS mount point (defaults to $XDG_RUNTIME_DIR/agentfs)
+        /// AgentHarborFS mount point (defaults to $XDG_RUNTIME_DIR/agentharborfs)
         #[arg(long)]
         mount: Option<PathBuf>,
 
@@ -177,13 +179,13 @@ pub enum BranchCommands {
 pub enum InterposeCommands {
     /// Get current interpose configuration
     Get {
-        /// AgentFS mount point
+        /// AgentHarborFS mount point
         #[arg(long)]
         mount: Option<PathBuf>,
     },
     /// Set interpose configuration options
     Set {
-        /// AgentFS mount point
+        /// AgentHarborFS mount point
         #[arg(long)]
         mount: Option<PathBuf>,
 
@@ -202,11 +204,11 @@ pub enum InterposeCommands {
 }
 
 #[derive(Clone, Subcommand)]
-pub enum AgentFsCommands {
+pub enum AgentHarborFsCommands {
     /// Run filesystem detection and report capabilities
     Status(StatusOptions),
 
-    /// Create initial AgentFS snapshot for a session
+    /// Create initial AgentHarborFS snapshot for a session
     InitSession(InitSessionOptions),
 
     /// Create a snapshot at the current state
@@ -228,14 +230,14 @@ pub enum AgentFsCommands {
     },
 }
 
-impl AgentFsCommands {
+impl AgentHarborFsCommands {
     pub async fn run(self) -> Result<()> {
         match self {
-            AgentFsCommands::Status(opts) => Self::status(opts).await,
-            AgentFsCommands::InitSession(opts) => Self::init_session(opts).await,
-            AgentFsCommands::Snapshot(opts) => Self::snapshot(opts).await,
-            AgentFsCommands::Snapshots(opts) => Self::list_snapshots(opts).await,
-            AgentFsCommands::Branch { subcommand } => match subcommand {
+            AgentHarborFsCommands::Status(opts) => Self::status(opts).await,
+            AgentHarborFsCommands::InitSession(opts) => Self::init_session(opts).await,
+            AgentHarborFsCommands::Snapshot(opts) => Self::snapshot(opts).await,
+            AgentHarborFsCommands::Snapshots(opts) => Self::list_snapshots(opts).await,
+            AgentHarborFsCommands::Branch { subcommand } => match subcommand {
                 BranchCommands::Create {
                     snapshot_id,
                     name,
@@ -248,7 +250,7 @@ impl AgentFsCommands {
                     command,
                 } => Self::branch_enter(branch_id, mount, command).await,
             },
-            AgentFsCommands::Interpose { subcommand } => match subcommand {
+            AgentHarborFsCommands::Interpose { subcommand } => match subcommand {
                 InterposeCommands::Get { mount } => Self::interpose_get(mount).await,
                 InterposeCommands::Set {
                     mount,
@@ -263,7 +265,7 @@ impl AgentFsCommands {
     /// Get the mount point from an optional override or use the default
     #[allow(dead_code)]
     fn get_mount_point(mount: Option<PathBuf>) -> PathBuf {
-        super::agentfs_helpers::get_mount_point(mount)
+        super::agentharborfs_helpers::get_mount_point(mount)
     }
 
     async fn status(opts: StatusOptions) -> Result<()> {
@@ -272,10 +274,10 @@ impl AgentFsCommands {
         let provider = provider_for(&path)?;
         let capabilities = provider.detect_capabilities(&path);
         let selected_status = build_provider_status(&capabilities);
-        let selected_is_agentfs = selected_status.name == "AgentFs";
+        let selected_is_agentharborfs = selected_status.name == "AgentHarborFs";
 
-        let agentfs_status = {
-            let caps = AgentFsProvider::new().detect_capabilities(&path);
+        let agentharborfs_status = {
+            let caps = AgentHarborFsProvider::new().detect_capabilities(&path);
             Some(build_provider_status(&caps))
         };
 
@@ -286,7 +288,7 @@ impl AgentFsCommands {
                     filesystem_type: Self::detect_filesystem_type(&path),
                     mount_point: Self::detect_mount_point(&path),
                     selected: selected_status.clone(),
-                    agentfs: agentfs_status.clone(),
+                    agentharborfs: agentharborfs_status.clone(),
                 };
                 #[allow(clippy::disallowed_methods)]
                 {
@@ -299,9 +301,13 @@ impl AgentFsCommands {
                     tracing::info!(target: "ah-cli", "Mount point: {}", mount);
                 }
                 Self::print_provider_status("Selected provider", &selected_status, opts.verbose);
-                if let Some(agentfs) = &agentfs_status {
+                if let Some(agentharborfs) = &agentharborfs_status {
                     tracing::info!(target: "ah-cli", "");
-                    Self::print_provider_status("AgentFS provider (experimental)", agentfs, true);
+                    Self::print_provider_status(
+                        "AgentHarborFS provider (experimental)",
+                        agentharborfs,
+                        true,
+                    );
                 }
             }
             return Ok(());
@@ -313,7 +319,7 @@ impl AgentFsCommands {
                 filesystem_type: Self::detect_filesystem_type(&path),
                 mount_point: Self::detect_mount_point(&path),
                 selected: selected_status.clone(),
-                agentfs: agentfs_status.clone(),
+                agentharborfs: agentharborfs_status.clone(),
             };
             #[allow(clippy::disallowed_methods)]
             {
@@ -330,10 +336,14 @@ impl AgentFsCommands {
 
         Self::print_provider_status("Selected provider", &selected_status, opts.verbose);
 
-        if let Some(agentfs) = &agentfs_status {
-            if !selected_is_agentfs {
+        if let Some(agentharborfs) = &agentharborfs_status {
+            if !selected_is_agentharborfs {
                 tracing::info!(target: "ah-cli", "");
-                Self::print_provider_status("AgentFS provider (experimental)", agentfs, true);
+                Self::print_provider_status(
+                    "AgentHarborFS provider (experimental)",
+                    agentharborfs,
+                    true,
+                );
             }
         }
 
@@ -347,7 +357,7 @@ impl AgentFsCommands {
             if provider.capabilities.supports_cow_overlay { "yes" } else { "no" }
         );
 
-        if (verbose || title.contains("AgentFS")) && !provider.detection_notes.is_empty() {
+        if (verbose || title.contains("AgentHarborFS")) && !provider.detection_notes.is_empty() {
             tracing::info!(target: "ah-cli", "Notes:");
             for note in &provider.detection_notes {
                 tracing::info!(target: "ah-cli", "  - {}", note);
@@ -368,7 +378,7 @@ impl AgentFsCommands {
     }
 
     async fn init_session(opts: InitSessionOptions) -> Result<()> {
-        // TODO: Once AgentFS and database persistence are implemented, this will:
+        // TODO: Once AgentHarborFS and database persistence are implemented, this will:
         // 1. Resolve repository path (default to current dir)
         // 2. Detect appropriate snapshot provider for the path
         // 3. Prepare writable workspace if needed
@@ -384,7 +394,7 @@ impl AgentFsCommands {
         if let Some(workspace) = &opts.workspace {
             tracing::info!(target: "ah-cli", "Workspace: {}", workspace);
         }
-        tracing::info!(target: "ah-cli", "Note: AgentFS and database persistence not yet implemented in this milestone");
+        tracing::info!(target: "ah-cli", "Note: AgentHarborFS and database persistence not yet implemented in this milestone");
         tracing::info!(target: "ah-cli", "When implemented, this will create initial filesystem snapshots for time travel");
 
         Ok(())
@@ -420,9 +430,9 @@ impl AgentFsCommands {
         } else {
             // Check AH_SNAPSHOT_PROVIDER env var for explicit provider selection.
             // This is used by integration tests and the composable branch-agent
-            // workflow to override auto-detection (which may select AgentFS/FSKit
+            // workflow to override auto-detection (which may select AgentHarborFS/FSKit
             // over Git on macOS). It is also the in-sandbox fallback for the
-            // agentfs-interpose backend: /run/ah/sandbox-context lands on the
+            // agentharborfs-interpose backend: /run/ah/sandbox-context lands on the
             // sandbox-side tmpfs which is invisible behind the shim's daemon
             // (the daemon's mount namespace doesn't include the sandbox's /run).
             if let Ok(provider_str) = std::env::var("AH_SNAPSHOT_PROVIDER") {
@@ -430,14 +440,14 @@ impl AgentFsCommands {
                     "git" => ah_fs_snapshots::SnapshotProviderKind::Git,
                     "zfs" => ah_fs_snapshots::SnapshotProviderKind::Zfs,
                     "btrfs" => ah_fs_snapshots::SnapshotProviderKind::Btrfs,
-                    "agentfs" => ah_fs_snapshots::SnapshotProviderKind::AgentFs,
+                    "agentharborfs" => ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs,
                     "disable" | "none" => ah_fs_snapshots::SnapshotProviderKind::Disable,
                     _ => ah_fs_snapshots::SnapshotProviderKind::Auto,
                 };
             }
             // The sandbox launcher exports AH_SNAPSHOT_CLEANUP_TOKEN with the
             // workspace token it registered against the provider. Without it
-            // the AgentFS provider rejects the snapshot request with
+            // the AgentHarborFS provider rejects the snapshot request with
             // "Unknown workspace cleanup token". Falling back to "test:inplace:…"
             // only works for providers that auto-detect the workspace path.
             request.cleanup_token = std::env::var("AH_SNAPSHOT_CLEANUP_TOKEN")
@@ -450,7 +460,7 @@ impl AgentFsCommands {
             request.recorder_socket = Some(socket.into());
         }
 
-        // Exit cleanly when no snapshot provider is available (e.g. AgentFS daemon
+        // Exit cleanly when no snapshot provider is available (e.g. AgentHarborFS daemon
         // not running, no btrfs/zfs backing store). This is common when the TUI
         // launches Claude without fs_snapshots enabled — the user's global
         // settings.json still contains the PostToolUse hook but the provider is
@@ -502,11 +512,11 @@ impl AgentFsCommands {
 
     async fn list_snapshots(opts: SnapshotsOptions) -> Result<()> {
         let mount_point = Self::get_mount_point(opts.mount);
-        let control_path = mount_point.join(".agentfs").join("control");
+        let control_path = mount_point.join(".agentharborfs").join("control");
 
         if !control_path.exists() {
             return Err(anyhow!(
-                "AgentFS control file not found at {:?}. Is the filesystem mounted?",
+                "AgentHarborFS control file not found at {:?}. Is the filesystem mounted?",
                 control_path
             ));
         }
@@ -570,11 +580,11 @@ impl AgentFsCommands {
         mount: Option<PathBuf>,
     ) -> Result<()> {
         let mount_point = Self::get_mount_point(mount);
-        let control_path = mount_point.join(".agentfs").join("control");
+        let control_path = mount_point.join(".agentharborfs").join("control");
 
         if !control_path.exists() {
             return Err(anyhow!(
-                "AgentFS control file not found at {:?}. Is the filesystem mounted?",
+                "AgentHarborFS control file not found at {:?}. Is the filesystem mounted?",
                 control_path
             ));
         }
@@ -611,11 +621,11 @@ impl AgentFsCommands {
 
     async fn branch_list(mount: Option<PathBuf>, json: bool) -> Result<()> {
         let mount_point = Self::get_mount_point(mount);
-        let control_path = mount_point.join(".agentfs").join("control");
+        let control_path = mount_point.join(".agentharborfs").join("control");
 
         if !control_path.exists() {
             return Err(anyhow!(
-                "AgentFS control file not found at {:?}. Is the filesystem mounted?",
+                "AgentHarborFS control file not found at {:?}. Is the filesystem mounted?",
                 control_path
             ));
         }
@@ -683,11 +693,11 @@ impl AgentFsCommands {
         }
 
         let mount_point = Self::get_mount_point(mount);
-        let control_path = mount_point.join(".agentfs").join("control");
+        let control_path = mount_point.join(".agentharborfs").join("control");
 
         if !control_path.exists() {
             return Err(anyhow!(
-                "AgentFS control file not found at {:?}. Is the filesystem mounted?",
+                "AgentHarborFS control file not found at {:?}. Is the filesystem mounted?",
                 control_path
             ));
         }
@@ -738,8 +748,8 @@ impl AgentFsCommands {
                 tmpfs_size: Some("256m".to_string()), // Isolated /tmp
                 net_isolation: true,             // Enable network isolation
                 allow_internet: false,           // No internet by default
-                agentfs_overlay: None,           // Branch path is already the AgentFS mount
-                agentfs_interpose_runtime_dir: None,
+                agentharborfs_overlay: None,     // Branch path is already the AgentHarborFS mount
+                agentharborfs_interpose_runtime_dir: None,
                 allow_containers: false, // Container workloads disabled by default
                 init_files: vec![],
                 egress_allowlist_ips: vec![],
@@ -1023,7 +1033,7 @@ mod tests {
     fn suppresses_known_provider_unavailable_errors() {
         let mut log = TestLog::new("suppresses_known_provider_unavailable_errors");
         let err = ah_fs_snapshots::Error::provider(
-            "Requested provider AgentFs is not available for /tmp",
+            "Requested provider AgentHarborFs is not available for /tmp",
         );
         let suppress = is_expected_provider_unavailable_error(&err);
         let _ = writeln!(log.file, "suppress={suppress}, err={err}");

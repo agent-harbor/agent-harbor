@@ -168,7 +168,7 @@ repos:
           EXCLUDES="--exclude agent-client-protocol"
           FEATURES="--all-features"
           if [ "$(uname)" = "Darwin" ] && [ ! -d "/Library/Filesystems/macfuse.fs" ]; then
-            EXCLUDES="$EXCLUDES --exclude agentfs-fuse --exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
+            EXCLUDES="$EXCLUDES --exclude agentharborfs-fuse --exclude agentharborfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
             # Skip --all-features on macOS without macFUSE to avoid building FUSE dependencies
             FEATURES=""
           fi

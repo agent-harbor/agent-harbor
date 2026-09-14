@@ -1291,7 +1291,7 @@ mod tests {
             "--voice",
             "fixture-voice",
             "Run",
-            "AgentFS",
+            "AgentHarborFS",
             "tests",
         ])
         .expect("parse ah voice synthesize flags");
@@ -1313,7 +1313,7 @@ mod tests {
         assert_eq!(backend, "fixture-tts");
         assert_eq!(output.as_deref(), Some(Path::new("reply.wav")));
         assert_eq!(voice.as_deref(), Some("fixture-voice"));
-        assert_eq!(text, ["Run", "AgentFS", "tests"]);
+        assert_eq!(text, ["Run", "AgentHarborFS", "tests"]);
     }
 
     #[test]
@@ -1717,7 +1717,7 @@ voice = "missing-piper-model"
             adapt_content: true,
             text: &[
                 "Run".to_string(),
-                "AgentFS".to_string(),
+                "AgentHarborFS".to_string(),
                 "tests".to_string(),
             ],
             repo_root: temp_dir.path(),

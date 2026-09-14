@@ -352,8 +352,8 @@ ah-agents = { workspace = true }
 # halts via the real ah_analytics processor + PreventedHaltsDerivation).
 ah-analytics = { workspace = true }
 
-# AgentFS transport library (for FSKit detection)
-agentfs = { workspace = true }
+# AgentHarborFS transport library (for FSKit detection)
+agentharborfs = { workspace = true }
 
 # Agent Harbor core (for LocalTaskManager and RestTaskManager)
 ah-core = { workspace = true }
@@ -463,10 +463,10 @@ uuid = { version = "1.0", features = ["v4", "v7"] }
 wait-timeout = { workspace = true }
 which = "7.0"
 
-# File-locking for serialized AgentFS-daemon spawn in test_filesystem_detection
+# File-locking for serialized AgentHarborFS-daemon spawn in test_filesystem_detection
 fs2 = "0.4"
 
-# Used for setsid() when spawning a detached AgentFS daemon child for tests
+# Used for setsid() when spawning a detached AgentHarborFS daemon child for tests
 libc = "0.2"
 
 # AHR file parsing (for consistency verification)
@@ -484,7 +484,7 @@ ah-cli = { workspace = true }
 # Filesystem snapshots daemon client for privileged ZFS/Btrfs operations
 ah-fs-snapshots-daemon = { workspace = true }
 
-# Filesystem snapshot provider probes for AgentFS overlay launchability
+# Filesystem snapshot provider probes for AgentHarborFS overlay launchability
 ah-fs-snapshots = { workspace = true }
 
 # Stuck binaries for anti-halting E2E tests (M33)

@@ -97,7 +97,7 @@ Tails the daemon log file at `~/Library/Logs/agent-harbor/ah-fs-snapshots-daemon
 4. **Run tests**:
 
    ```bash
-   just test-agentfs-sandbox --test filesystem_isolation
+   just test-agentharborfs-sandbox --test filesystem_isolation
    ```
 
 5. **Check logs** if something fails:
@@ -185,6 +185,6 @@ tail -f ~/Library/Logs/agent-harbor/ah-fs-snapshots-daemon.log
 
 ### Related Documentation
 
-- [Milestone 8: Daemon Development Workflow](../../Mac-AgentFS-Sandbox-Tests.status.md#implementation-milestones) - Implementation status
+- [Milestone 8: Daemon Development Workflow](../../Mac-AgentHarborFS-Sandbox-Tests.status.md#implementation-milestones) - Implementation status
 - [FS Snapshots Daemon Server Code](../../crates/ah-fs-snapshots-daemon/src/server.rs) - Daemon implementation
 - [Sandbox Launch Request Handling](../../crates/ah-fs-snapshots-daemon/src/server.rs#L460-L1163) - Chroot + Seatbelt + PTY relay logic

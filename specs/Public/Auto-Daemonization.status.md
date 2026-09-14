@@ -794,7 +794,7 @@ build, the workspace integration, and the hotkey plumbing — once.
 ah-tier1 --all-targets`, `cargo clippy -p ah-tier1 --all-targets
 -- -D warnings`, `just test-rust-package ah-tier1`, and a
       full-suite-style `cargo nextest run --workspace --exclude
-agentfs-fuse-host -p ah-tier1 --no-run` under
+agentharborfs-fuse-host -p ah-tier1 --no-run` under
       `scripts/run-test-suite.sh scripts/xvfb-run-test.sh`.)
 - [x] L1b `cargo run -p ah-tier1` opens a hidden 800×600 Slint
       window, registers Cmd+Shift+Space (configurable) as the global
@@ -2216,12 +2216,12 @@ on a clean checkout, with the strict anti-pattern rules below.
             wait) instead of asserting `exists()` synchronously the
             moment the PID file appears. Passes 5/5 in the targeted
             run.
-      - [ ] O4.3 `agentfs_fuse_provider_matrix_linux` — FUSE/
-            agentfs-interpose env wired into the test harness;
+      - [ ] O4.3 `agentharborfs_fuse_provider_matrix_linux` — FUSE/
+            agentharborfs-interpose env wired into the test harness;
             test runs the real FUSE provider matrix.
       - [ ] O4.4 `test_concurrent_fd_ops::case_1_interpose`,
             `test_symlink_parent_traversal_ops::case_1_interpose`
-            — agentfs-interpose env auto-set up; tests run
+            — agentharborfs-interpose env auto-set up; tests run
             real interpose behavior.
       - [ ] O4.5 `test_codex_basic_launcher`,
             `test_init_files_visible_in_sandbox` — required
@@ -2453,17 +2453,17 @@ on a clean checkout, with the strict anti-pattern rules below.
         outbound `wget http://1.1.1.1/` to verify
         `allow_network=true` actually forwards.
       - `tests/fs-snapshots-test-harness/tests/smoke.rs` (subset) —
-        the AgentFS FUSE daemon and AgentFS interpose shim tests
-        (`agentfs_fuse_provider_matrix_linux`,
-        `agentfs_interpose_provider_matrix_linux`) require an
-        externally-running AgentFS daemon and an LD_PRELOAD-loaded
+        the AgentHarborFS FUSE daemon and AgentHarborFS interpose shim tests
+        (`agentharborfs_fuse_provider_matrix_linux`,
+        `agentharborfs_interpose_provider_matrix_linux`) require an
+        externally-running AgentHarborFS daemon and an LD_PRELOAD-loaded
         interpose shim configured before the driver starts.
         (Git-provider tests in the same file had their CI gates
         lifted — see continuation-pass section below.)
       - `tests/e2e-tests/acp-client-runs-scenario/tests/rest_workspace_modes.rs`
-        — AgentFS daemon + Btrfs test filesystem (`skip_in_ci_result!`)
+        — AgentHarborFS daemon + Btrfs test filesystem (`skip_in_ci_result!`)
       - `tests/e2e-tests/acp-client-runs-scenario/tests/rest_sandbox_properties.rs`
-        — AgentFS daemon + Btrfs test filesystem (`skip_in_ci_result!`)
+        — AgentHarborFS daemon + Btrfs test filesystem (`skip_in_ci_result!`)
       - `tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs`
         — sandbox network isolation timeout in CI runners
         (`skip_in_ci_result!`; binary skips lifted in pass 6)
@@ -2578,7 +2578,7 @@ on a clean checkout, with the strict anti-pattern rules below.
         environments; the underlying breakage was already fixed by
         prior commits (`4d7a88958` added the `server` subcommand to
         `ah acp` invocations, `01491ff47` added `--fs-snapshots
-        disable` to prevent AgentFS from blocking the async runtime,
+        disable` to prevent AgentHarborFS from blocking the async runtime,
         and `9c48000ef` deflaked `session_state_consistency` under
         nextest). The skips were stale leftovers. Verified across 5
         isolation runs each, plus full-file runs of

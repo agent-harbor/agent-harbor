@@ -2,7 +2,7 @@
 
 ### Summary
 
-The Docs Site is the primary documentation hub for Agent Harbor and its ecosystem (CLI/TUI, WebUI, AgentFS, Recorder, API, development workflows).
+The Docs Site is the primary documentation hub for Agent Harbor and its ecosystem (CLI/TUI, WebUI, AgentHarborFS, Recorder, API, development workflows).
 
 It is implemented as a **static documentation site** using **Next.js 15 + Nextra 4 (Docs theme)** with filesystem-based routing under `apps/docs.agent-harbor.com/app`. Content is authored in Markdown/MDX inside the main repository and presented as a navigable, searchable experience.
 
@@ -23,7 +23,7 @@ The site serves:
 
 - Provide a **single, discoverable entry point** for all Agent Harbor documentation.
 - Keep **in-repo markdown as the source of truth**, rendered through the docs site.
-- Make it easy to **get started quickly** (Quick Start) and then dive deeper (TUI, WebUI, AgentFS, Recorder, API).
+- Make it easy to **get started quickly** (Quick Start) and then dive deeper (TUI, WebUI, AgentHarborFS, Recorder, API).
 - Offer **fast navigation and search** across all docs.
 - Ensure **documentation stays aligned with releases** by tying docs to shipped features.
 - Give contributors a **clear, low-friction workflow** for adding and updating docs.
@@ -58,7 +58,7 @@ The site serves:
    - User navigates to focused sections:
      - TUI behavior.
      - WebUI concepts and flows.
-     - AgentFS and Recorder integration.
+     - AgentHarborFS and Recorder integration.
      - REST API concepts and example flows.
 
 4. **Operations & Integration**
@@ -73,7 +73,7 @@ The site serves:
      - Style guidelines and expectations.
 
 6. **Search & Discovery**
-   - User types “AgentFS” or “Recorder” or “local mode” into search.
+   - User types “AgentHarborFS” or “Recorder” or “local mode” into search.
    - Sees relevant pages, with enough context to pick the right one.
 
 ### Information Architecture
@@ -105,7 +105,7 @@ TUI
 WebUI
 └── Getting Started
 
-AgentFS
+AgentHarborFS
 └── Filesystem Snapshots
 
 CLI Reference
@@ -171,9 +171,9 @@ pages/
 ├── webui/
 │   ├── _meta.json
 │   └── getting-started.mdx     # Combined: overview, dashboard, task management, settings
-├── agentfs/
+├── agentharborfs/
 │   ├── _meta.json
-│   └── filesystem-snapshots.mdx # Combined: ZFS, Btrfs, AgentFS, CoW, performance
+│   └── filesystem-snapshots.mdx # Combined: ZFS, Btrfs, AgentHarborFS, CoW, performance
 ├── cli-reference/
 │   ├── _meta.json
 │   ├── commands/
@@ -219,7 +219,7 @@ Each directory requires a `_meta.json` file that defines sidebar navigation and 
   "core-features": "Core Features",
   "tui": "TUI",
   "webui": "WebUI",
-  "agentfs": "AgentFS",
+  "agentharborfs": "AgentHarborFS",
   "cli-reference": "CLI Reference",
   "api": "API",
   "configuration": "Configuration",
@@ -276,7 +276,7 @@ Each directory requires a `_meta.json` file that defines sidebar navigation and 
 | Core Features              | Pages covering Tasks, Agents, Sandboxes, Time Travel & Forking, Recording & Replay. Each page combines related topics: creating/managing, lifecycle, configuration, best practices.                                                                                                                                                         | Align with actual implemented features from repo.                                                |
 | TUI                        | Describe navigation and common workflows. Provide "keyboard first" tips, failure recovery steps, and highlight how to branch to WebUI or API if needed. Include terminal multiplexer support (tmux, zellij, screen) and terminal compatibility (iTerm2, Kitty, WezTerm, Tilix).                                                             | Align with `specs/Public/TUI-PRD.md`.                                                            |
 | WebUI                      | Explain task feed, session details layout, and how IDE launches are wired. Include a "minimum permissions" blurb and note when features require REST service connectivity.                                                                                                                                                                  | Align with `specs/Public/WebUI-PRD.md`.                                                          |
-| AgentFS                    | Overview, mounting instructions, examples for reading/writing, and common error handling. Document snapshot providers (ZFS, Btrfs, AgentFS, Git), Copy-on-Write semantics, and overlay materialization modes.                                                                                                                               | Pull from AgentFS runbooks/specs once available.                                                 |
+| AgentHarborFS              | Overview, mounting instructions, examples for reading/writing, and common error handling. Document snapshot providers (ZFS, Btrfs, AgentHarborFS, Git), Copy-on-Write semantics, and overlay materialization modes.                                                                                                                         | Pull from AgentHarborFS runbooks/specs once available.                                           |
 | CLI Reference              | Comprehensive command reference for `ah`, `ah tui`, `ah task`, `ah agent`, `ah config`, `ah credentials`, `ah acp`, `ah health`, `ah show-sandbox-execution`. Each command page includes synopsis, description, options/flags table, examples, and related commands.                                                                        | Based on actual CLI implementation in `crates/ah-cli`.                                           |
 | Configuration              | Configuration file locations (system, user, repo, repo-user), layered precedence (CLI flags > env vars > config files), key configuration options, environment variables (`AH_*` prefix), examples and best practices.                                                                                                                      | Align with `specs/Public/Configuration.md`.                                                      |
 | API                        | Concepts, authentication, example requests, and links to generated reference if present. Cover REST API (tasks, sessions, repositories, drafts) and ACP (Agent Context Protocol). Prefer runnable `curl`/HTTP examples.                                                                                                                     | Align with `specs/Public/REST-Service/API.md`.                                                   |
@@ -426,7 +426,7 @@ Types: `info` (blue), `warning` (yellow), `tip` (green), `error` (red)
 - **CLI commands**: Reference actual commands from the repo (`ah`, `ah tui`, `ah task`, `ah agent`, etc.)
 - **Agents**: Document actual supported agents (Claude Code, Codex, Copilot, Gemini, Cursor)
 - **Terminal multiplexers**: Include actual supported ones (tmux, zellij, screen, iTerm2, Kitty, WezTerm, Tilix)
-- **Filesystem snapshots**: Document actual providers (ZFS, Btrfs, AgentFS, Git)
+- **Filesystem snapshots**: Document actual providers (ZFS, Btrfs, AgentHarborFS, Git)
 
 #### Contributing to Documentation
 
@@ -468,11 +468,11 @@ The PRD does **not** mandate a complex version switcher; it only requires:
 
 ### Behavior and Quality Requirements
 
-- **All key topics** (Intro, Quick Start, TUI, WebUI, AgentFS, Recorder, API, Development Guides) are represented as pages.
+- **All key topics** (Intro, Quick Start, TUI, WebUI, AgentHarborFS, Recorder, API, Development Guides) are represented as pages.
 - **Internal cross-links**:
   - Quick Start links to TUI/WebUI where appropriate.
   - TUI/WebUI pages link back to Quick Start and relevant API docs.
-  - AgentFS/Recorder pages link to configuration/usage examples.
+  - AgentHarborFS/Recorder pages link to configuration/usage examples.
 - **Broken links and obvious formatting issues** are caught before publication via automated checks in the standard development workflow (exact tools are implementation detail).
 - The docs site must build as a **static site** suitable for hosting on a generic static hosting provider.
 
@@ -535,10 +535,10 @@ From a user’s point of view, the Docs Site is “done” when:
    - Quick Start
    - TUI
    - WebUI
-   - AgentFS
+   - AgentHarborFS
    - Recorder
    - API
    - Development / Contributing
-4. **Search** works and can find pages by key terms (e.g., “TUI”, “AgentFS”, “local mode”).
+4. **Search** works and can find pages by key terms (e.g., “TUI”, “AgentHarborFS”, “local mode”).
 5. There is a **documented contributor workflow** for editing and adding docs.
 6. The repository README links to the docs, and the docs site can be used as the primary reference for Agent Harbor features and workflows.

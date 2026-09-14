@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Windows: the receiver-side AHR import materialization reads the imported repo
-// through the AgentFS import filesystem mount, which is FUSE/FSKit-based. The
-// server returns 501 "AgentFS import filesystem mounts are implemented on Linux
+// through the AgentHarborFS import filesystem mount, which is FUSE/FSKit-based. The
+// server returns 501 "AgentHarborFS import filesystem mounts are implemented on Linux
 // and macOS" because the WinFSP port does not yet cover it, so this suite is
 // gated off on Windows.
 #![cfg(not(target_os = "windows"))]
@@ -18,8 +18,9 @@ use std::{
 };
 
 use ah_rest_api_contract::{
-    AgentFsImportMaterializationMode, AgentFsManifestEntryKind, AgentFsManifestResponse,
-    CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateSnapshotRequest,
+    AgentHarborFsImportMaterializationMode, AgentHarborFsManifestEntryKind,
+    AgentHarborFsManifestResponse, CreateAgentHarborFsBranchRequest,
+    CreateAgentHarborFsImportRequest, CreateSnapshotRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -198,28 +199,30 @@ fn init_git_workspace(root: &Path) -> anyhow::Result<PathBuf> {
     Ok(workspace)
 }
 
-fn assert_git_metadata_manifest(manifest: &AgentFsManifestResponse) {
+fn assert_git_metadata_manifest(manifest: &AgentHarborFsManifestResponse) {
     assert!(
         manifest
             .entries
             .iter()
-            .any(|entry| entry.path == ".git/HEAD" && entry.kind == AgentFsManifestEntryKind::File),
+            .any(|entry| entry.path == ".git/HEAD"
+                && entry.kind == AgentHarborFsManifestEntryKind::File),
         "manifest must include .git/HEAD"
     );
     assert!(
         manifest.entries.iter().any(|entry| {
-            entry.kind == AgentFsManifestEntryKind::File && entry.path.starts_with(".git/objects/")
+            entry.kind == AgentHarborFsManifestEntryKind::File
+                && entry.path.starts_with(".git/objects/")
         }),
         "manifest must include .git object files for native git history"
     );
 }
 
-fn manifest_blob_sizes(manifest: &AgentFsManifestResponse) -> BTreeMap<String, u64> {
+fn manifest_blob_sizes(manifest: &AgentHarborFsManifestResponse) -> BTreeMap<String, u64> {
     let mut expected = BTreeMap::new();
     for entry in manifest
         .entries
         .iter()
-        .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
+        .filter(|entry| entry.kind != AgentHarborFsManifestEntryKind::Directory)
     {
         if let Some(previous) = expected.insert(entry.hash.clone(), entry.size) {
             assert_eq!(
@@ -233,9 +236,11 @@ fn manifest_blob_sizes(manifest: &AgentFsManifestResponse) -> BTreeMap<String, u
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_agentfs_import_full_ahr_materialization() -> anyhow::Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
-        ci_skip_tracker::skip!("AgentFS AHR import mount tests require loaded macFUSE on macOS");
+async fn e2e_agentharborfs_import_full_ahr_materialization() -> anyhow::Result<()> {
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "AgentHarborFS AHR import mount tests require loaded macFUSE on macOS"
+        );
     }
 
     let mut log = TestLog::new("receiver-full-ahr");
@@ -256,13 +261,16 @@ async fn e2e_agentfs_import_full_ahr_materialization() -> anyhow::Result<()> {
         })
         .await?;
     let branch = source_client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: snapshot.id,
             session_id: Some("m54-receiver-full-ahr".to_string()),
             name: Some("m54-native-git".to_string()),
         })
         .await?;
-    let manifest = source_client.get_agentfs_branch_manifest(&branch.id, None).await?.manifest;
+    let manifest = source_client
+        .get_agentharborfs_branch_manifest(&branch.id, None)
+        .await?
+        .manifest;
     assert_git_metadata_manifest(&manifest);
     let expected_blobs = manifest_blob_sizes(&manifest);
     let import_url = format!(
@@ -272,10 +280,10 @@ async fn e2e_agentfs_import_full_ahr_materialization() -> anyhow::Result<()> {
     );
 
     let imported = receiver_client
-        .create_agentfs_import(&CreateAgentFsImportRequest {
+        .create_agentharborfs_import(&CreateAgentHarborFsImportRequest {
             url: import_url.clone(),
             token: None,
-            materialization_mode: Some(AgentFsImportMaterializationMode::FullAhr),
+            materialization_mode: Some(AgentHarborFsImportMaterializationMode::FullAhr),
         })
         .await?;
     assert_eq!(imported.branch_id, branch.id);
@@ -317,7 +325,7 @@ async fn e2e_agentfs_import_full_ahr_materialization() -> anyhow::Result<()> {
         "git status should report the untracked file, got {status_output:?}"
     );
 
-    let status = receiver_client.get_agentfs_branch_status(&imported.branch_id).await?;
+    let status = receiver_client.get_agentharborfs_branch_status(&imported.branch_id).await?;
     assert_eq!(status.fetch.state, "complete");
     assert_eq!(status.fetch.blobs_fetched, status.fetch.blobs_total);
     assert_eq!(status.materialization.state, "complete");
@@ -340,7 +348,7 @@ async fn e2e_agentfs_import_full_ahr_materialization() -> anyhow::Result<()> {
         imported.branch_id,
         mount_path.display()
     ));
-    receiver_client.delete_agentfs_import(&imported.import_id).await?;
+    receiver_client.delete_agentharborfs_import(&imported.import_id).await?;
     receiver_server.stop().await;
     Ok(())
 }

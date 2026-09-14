@@ -1,9 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Windows-only lifecycle helper for `agentfs-winfsp-host.exe`.
+//! Windows-only lifecycle helper for `agentharborfs-winfsp-host.exe`.
 //!
-//! On Windows AgentFS does not have a privileged daemon equivalent —
+//! On Windows AgentHarborFS does not have a privileged daemon equivalent —
 //! instead a per-user WinFsp host process is responsible for keeping the
 //! mount alive. This helper:
 //!
@@ -11,7 +11,7 @@
 //!     `target/debug` (dev fallback);
 //!   * spawns it at the canonical default mount point
 //!     ([`ah_domain_types::get_default_mount_point`]) so callers that
-//!     probe the default `.agentfs\control` path find it;
+//!     probe the default `.agentharborfs\control` path find it;
 //!   * waits up to a configurable deadline for the control file to
 //!     appear before declaring the mount ready, probing through
 //!     [`crate::mount_probe`] so a wedged mount cannot make that
@@ -43,6 +43,9 @@
 //! trip `clippy::duplicated_attributes`.
 
 use std::ffi::{OsStr, OsString};
+// `OsStr::encode_wide` — every `*W` Win32 entry point in this module needs it,
+// both for the standard-handle plumbing and for the child's environment block.
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -51,7 +54,7 @@ use anyhow::{Context, Result, bail};
 /// Default deadline before declaring the WinFsp mount unready.  The
 /// underlying FspFileSystemStartDispatcher returns before the kernel
 /// mount is fully visible, so we have to poll.  60 s matches
-/// `scripts/start-agentfs-winfsp-host-ci.ps1`'s `$ReadyTimeoutSeconds`.
+/// `scripts/start-agentharborfs-winfsp-host-ci.ps1`'s `$ReadyTimeoutSeconds`.
 pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Drop-guarded handle to a host running on a **private** mount point.
@@ -90,7 +93,7 @@ pub struct WinFspHost {
 /// parent dies without unwinding either: `Ctrl+C` without a handler, an unhandled
 /// SEH exception, a `cargo nextest` timeout that calls `TerminateProcess`
 /// on the test harness, or a panic in a non-Drop scope all bypass `Drop`.
-/// Each of those left an `agentfs-winfsp-host.exe` running indefinitely
+/// Each of those left an `agentharborfs-winfsp-host.exe` running indefinitely
 /// against the same per-user mount point, which then collided with the
 /// next test run's spawn and held the binary file locked for rebuilds
 /// (the failure that kicked off the user's bug report).
@@ -136,24 +139,24 @@ impl Drop for ChildHandle {
 
 impl WinFspHost {
     /// Spawn the host at the canonical default mount point and wait for
-    /// `<mount_point>\.agentfs\control` to appear.
+    /// `<mount_point>\.agentharborfs\control` to appear.
     ///
     /// The host receives `--workspace-root <ws>` so its
     /// `FsConfig::for_workspace`-derived defaults (HostFs backstore at
-    /// `agentfs_core::config::default_backstore_root(<ws>)` — a per-user
+    /// `agentharborfs_core::config::default_backstore_root(<ws>)` — a per-user
     /// directory OUTSIDE the workspace — overlay enabled,
     /// materialization=Lazy; see `specs/Public/Configuration.md`
-    /// § "[agentfs]") line up with the AH-side workspace.  When
+    /// § "[agentharborfs]") line up with the AH-side workspace.  When
     /// workspace detection fails (no VCS in scope), the host falls back
     /// to its own CWD-based detection.
     ///
     /// Env-var overrides forwarded to the host (intended for the
     /// bench harness; not part of any stable API):
-    /// - `AH_AGENTFS_BACKSTORE` — `hostfs` (default) or `in-memory`
-    /// - `AH_AGENTFS_BACKSTORE_ROOT` — path; only meaningful when
+    /// - `AH_AGENTHARBORFS_BACKSTORE` — `hostfs` (default) or `in-memory`
+    /// - `AH_AGENTHARBORFS_BACKSTORE_ROOT` — path; only meaningful when
     ///   the backstore mode is `hostfs`.  Defaults to
-    ///   `agentfs_core::config::default_backstore_root(<workspace>)`.
-    /// - `AH_AGENTFS_MATERIALIZATION` — `lazy` (default) or `eager`
+    ///   `agentharborfs_core::config::default_backstore_root(<workspace>)`.
+    /// - `AH_AGENTHARBORFS_MATERIALIZATION` — `lazy` (default) or `eager`
     pub fn start_at_default() -> Result<Self> {
         Self::start_at_default_with_workspace(None)
     }
@@ -161,7 +164,7 @@ impl WinFspHost {
     /// Like [`start_at_default`] but pins the host's overlay lower-root to
     /// an explicit `workspace_root` instead of re-deriving it from the
     /// spawning process's CWD via
-    /// [`agentfs_core::workspace::detect_workspace_root`].
+    /// [`agentharborfs_core::workspace::detect_workspace_root`].
     ///
     /// This is the entry point the sandbox launcher uses: it already knows
     /// the exact repository the sandbox will overlay (`repo`), and that
@@ -178,7 +181,7 @@ impl WinFspHost {
     /// stripped by `resolve_winfsp_path` down to `/koch.nim`, so the lower
     /// root MUST equal the workspace itself for read-through to land on the
     /// real file.  See
-    /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+    /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
     /// § "Drive-Shaped Branch Layout".
     pub fn start_at_default_for_workspace(workspace_root: &Path) -> Result<Self> {
         Self::start_at_default_with_workspace(Some(workspace_root))
@@ -259,7 +262,7 @@ impl WinFspHost {
         tracing::debug!(
             mount = %mount_point.display(),
             child_pid,
-            "AgentFS WinFsp host joined the shared mount job"
+            "AgentHarborFS WinFsp host joined the shared mount job"
         );
         Ok(())
     }
@@ -269,16 +272,16 @@ impl WinFspHost {
         &self.mount_point
     }
 
-    /// Resolved control file path (`<mount_point>\.agentfs\control`).
+    /// Resolved control file path (`<mount_point>\.agentharborfs\control`).
     pub fn control_path(&self) -> PathBuf {
-        self.mount_point.join(".agentfs").join("control")
+        self.mount_point.join(".agentharborfs").join("control")
     }
 
     /// Spawn a detached host at the canonical default mount point and wait
     /// until the control file appears, but do NOT hold any handle on the
     /// child — the host outlives every process in the test run.
     ///
-    /// Modeled after Linux's `ensure_test_agentfs_daemon`
+    /// Modeled after Linux's `ensure_test_agentharborfs_daemon`
     /// (`tests/e2e-tests/acp-client-runs-scenario/src/test_filesystem_detection.rs`)
     /// which forks the daemon under `libc::setsid()` so the test runner's
     /// process group teardown does not collect it.  The Windows
@@ -290,8 +293,8 @@ impl WinFspHost {
     /// daemon that must survive nextest's per-test process churn.
     ///
     /// On success the host is reachable at
-    /// `<default_mount>\.agentfs\control`; the caller can either set
-    /// `AGENTFS_CONTROL_PATH` for child processes or just let them probe
+    /// `<default_mount>\.agentharborfs\control`; the caller can either set
+    /// `AGENTHARBORFS_CONTROL_PATH` for child processes or just let them probe
     /// the default location.  When the control file is already present
     /// the function is a no-op — the file existing means a host (this
     /// run's or a previous one's) is already serving the mount, and
@@ -302,7 +305,7 @@ impl WinFspHost {
     /// `just start-ah-fs-snapshots-daemon`'s Linux contract.
     pub fn spawn_detached_for_tests_at_default() -> Result<()> {
         let mount_point = ah_domain_types::get_default_mount_point();
-        let control_path = mount_point.join(".agentfs").join("control");
+        let control_path = mount_point.join(".agentharborfs").join("control");
 
         // The host serving this mount — whether we are about to spawn it or
         // one is already there — must be PERMANENT for the rest of the run.
@@ -315,7 +318,7 @@ impl WinFspHost {
             tracing::warn!(
                 mount = %mount_point.display(),
                 %error,
-                "could not make the shared AgentFS host permanent; \
+                "could not make the shared AgentHarborFS host permanent; \
                  a departing `ah` process may reap the test daemon"
             );
         }
@@ -325,10 +328,10 @@ impl WinFspHost {
         }
 
         // Cross-process serialization: nextest runs each test in its own
-        // process, and several `resolve_agentfs_control_path()` calls
+        // process, and several `resolve_agentharborfs_control_path()` calls
         // race into this function simultaneously.  Exactly the same
         // pattern as `ensure_process_winfsp_host()` and Linux's
-        // `ensure_test_agentfs_daemon()` — lock + re-check, so only
+        // `ensure_test_agentharborfs_daemon()` — lock + re-check, so only
         // the first acquirer spawns; everyone else sees the control
         // file already present after the lock releases.
         let spawn_lock =
@@ -346,7 +349,7 @@ impl WinFspHost {
         // daemon picks up the same `--workspace-root` and bench overrides
         // the per-process host would have.  Detection walks up from CWD;
         // combined with the self-nesting guard in
-        // `agentfs-core/src/vfs.rs::apply_materialization`, an in-tree CWD
+        // `agentharborfs-core/src/vfs.rs::apply_materialization`, an in-tree CWD
         // safely falls back to lazy semantics (no upfront copy of the
         // workspace into its own `.ah/backstore`).
         let extra = default_host_args(None);
@@ -357,7 +360,7 @@ impl WinFspHost {
         tracing::info!(
             mount = %mount_point.display(),
             child_pid,
-            "AgentFS WinFsp host ready (detached for tests)"
+            "AgentHarborFS WinFsp host ready (detached for tests)"
         );
         Ok(())
     }
@@ -376,7 +379,7 @@ impl Drop for WinFspHost {
 /// Which kill-on-close Job Object regime a freshly spawned host joins.
 ///
 /// The regime is the host's lifetime contract, and picking the wrong one is
-/// what produced the `sandbox_workspace_agentfs_windows` hangs: a host serving
+/// what produced the `sandbox_workspace_agentharborfs_windows` hangs: a host serving
 /// a *shared* mount was put in a *private* job, so the first transient
 /// `ah.exe` to exit killed a mount other processes were still using.
 pub(crate) enum HostJob<'a> {
@@ -398,19 +401,19 @@ pub(crate) enum HostJob<'a> {
 /// Generous relative to the work it protects (one `CreateProcessW` plus the
 /// readiness poll), but finite: the previous `fslock` acquisition had no
 /// deadline at all, so one process wedged inside the section stalled every
-/// AgentFS-touching process on the machine until nextest's 12-minute
+/// AgentHarborFS-touching process on the machine until nextest's 12-minute
 /// `terminate-after` killed them one by one with no diagnostic.
 pub(crate) const SPAWN_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Compose the `agentfs-winfsp-host` arguments the default mount point uses.
+/// Compose the `agentharborfs-winfsp-host` arguments the default mount point uses.
 ///
 /// Shared by every spawner of the canonical mount (`start_at_default*`, the
 /// leased shared-mount path, and the detached test daemon) so they cannot
 /// drift apart — they must configure the host identically or a host spawned
 /// by one and reused by another silently has the wrong overlay lower-root.
 ///
-/// Env overrides (`AH_AGENTFS_BACKSTORE`, `AH_AGENTFS_BACKSTORE_ROOT`,
-/// `AH_AGENTFS_MATERIALIZATION`) are intended for the bench harness and are
+/// Env overrides (`AH_AGENTHARBORFS_BACKSTORE`, `AH_AGENTHARBORFS_BACKSTORE_ROOT`,
+/// `AH_AGENTHARBORFS_MATERIALIZATION`) are intended for the bench harness and are
 /// not part of any stable API.
 fn default_host_args(workspace_override: Option<&Path>) -> Vec<OsString> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -420,9 +423,9 @@ fn default_host_args(workspace_override: Option<&Path>) -> Vec<OsString> {
         extra.push(ws.into_os_string());
     }
     for (env_key, flag) in [
-        ("AH_AGENTFS_BACKSTORE", "--backstore"),
-        ("AH_AGENTFS_BACKSTORE_ROOT", "--backstore-root"),
-        ("AH_AGENTFS_MATERIALIZATION", "--materialization-mode"),
+        ("AH_AGENTHARBORFS_BACKSTORE", "--backstore"),
+        ("AH_AGENTHARBORFS_BACKSTORE_ROOT", "--backstore-root"),
+        ("AH_AGENTHARBORFS_MATERIALIZATION", "--materialization-mode"),
     ] {
         if let Ok(v) = std::env::var(env_key) {
             extra.push(OsString::from(flag));
@@ -445,13 +448,13 @@ fn spawn_host_and_wait(
     extra_args: &[OsString],
     job: HostJob<'_>,
 ) -> Result<(u32, Option<usize>)> {
-    let host_exe = locate_host_binary().context("locating agentfs-winfsp-host.exe")?;
+    let host_exe = locate_host_binary().context("locating agentharborfs-winfsp-host.exe")?;
     prepare_mount_point(mount_point)
         .with_context(|| format!("preparing mount point {}", mount_point.display()))?;
 
     let winfsp_bin = locate_winfsp_bin_dir()?;
     let child_path = compose_child_path(&winfsp_bin);
-    let log_path = host_log_path(&host_exe);
+    let log_path = host_log_path(&host_exe, mount_point);
 
     let owns_private_job = matches!(job, HostJob::Private);
     let (child_pid, job_handle) = spawn_host_isolated(
@@ -462,7 +465,18 @@ fn spawn_host_and_wait(
         extra_args,
         job,
     )
-    .with_context(|| format!("spawning {}", host_exe.display()))?;
+    .with_context(|| {
+        // A failed spawn is nearly always explained by state another host left
+        // behind (it still owns the mount point, or the stderr log, or the
+        // binary), so name the hosts that are alive right now instead of
+        // telling the operator to go looking for them by hand.
+        format!(
+            "spawning {} (stderr log {}; {})",
+            host_exe.display(),
+            log_path.display(),
+            describe_live_hosts(),
+        )
+    })?;
     debug_assert!(
         job_handle.is_none() || owns_private_job,
         "only the private regime hands back an owned job handle"
@@ -476,7 +490,7 @@ fn spawn_host_and_wait(
         let mut tail_lines: Vec<&str> = tail.lines().rev().take(20).collect();
         tail_lines.reverse();
         anyhow::anyhow!(
-            "{e}\nagentfs-winfsp-host stderr (tail) — full log: {}\n{}",
+            "{e}\nagentharborfs-winfsp-host stderr (tail) — full log: {}\n{}",
             log_path.display(),
             tail_lines.join("\n")
         )
@@ -485,8 +499,11 @@ fn spawn_host_and_wait(
     tracing::info!(
         mount = %mount_point.display(),
         host_exe = %host_exe.display(),
+        // The log is named after the mount, so tell the operator which file to
+        // open rather than making them re-derive the hash.
+        log = %log_path.display(),
         child_pid,
-        "AgentFS WinFsp host ready"
+        "AgentHarborFS WinFsp host ready"
     );
     Ok((child_pid, job_handle))
 }
@@ -494,7 +511,7 @@ fn spawn_host_and_wait(
 /// Bounded existence check for a control file that lives *on* the mount.
 ///
 /// `Path::exists` against a mount whose host has stopped answering never
-/// returns — reproduced by suspending `agentfs-winfsp-host.exe` and watching
+/// returns — reproduced by suspending `agentharborfs-winfsp-host.exe` and watching
 /// a fresh `ah agent sandbox` sit silently past 100 s at exactly this call.
 /// Routing it through [`crate::mount_probe`] converts that into a prompt,
 /// named error. See that module for the full rationale.
@@ -518,19 +535,150 @@ pub(crate) fn probe_control_file(control_path: &Path) -> Result<bool> {
 /// in-branch read misses.  Honoring the explicit `repo` keeps the lower
 /// root equal to the workspace, which is what the branch's stripped
 /// `workspace_prefix` requires for read-through.  See
-/// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+/// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
 fn resolve_host_workspace_root(workspace_override: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     match workspace_override {
         Some(ws) => Some(ws.to_path_buf()),
-        None => agentfs_core::workspace::detect_workspace_root(cwd),
+        None => agentharborfs_core::workspace::detect_workspace_root(cwd),
     }
 }
 
-fn host_log_path(host_exe: &Path) -> PathBuf {
-    host_exe
-        .parent()
-        .map(|p| p.join("agentfs-winfsp-host.log"))
-        .unwrap_or_else(|| PathBuf::from("agentfs-winfsp-host.log"))
+/// Name of the host image, as it appears in a process listing.
+const HOST_IMAGE_NAME: &str = "agentharborfs-winfsp-host.exe";
+
+/// PIDs of every live `agentharborfs-winfsp-host.exe` on this desktop.
+///
+/// Used purely for diagnostics.  A `agentharborfs-winfsp-host` spawn that fails
+/// synchronously is almost always explained by a *previous* host: one that
+/// still holds the mount point, still owns the inherited stderr log handle, or
+/// still has the binary mapped.  Every one of those hypotheses is answered by
+/// "was another host alive at that instant?", and the answer is not recoverable
+/// after the fact — by the time an operator looks, the host is gone.
+///
+/// `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` is the documented way to
+/// walk the process list without any privilege beyond the caller's own token;
+/// see
+/// <https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot>.
+/// Failures are swallowed: this is a diagnostic, and it must never turn a
+/// reportable error into an unreportable one.
+fn live_host_pids() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut pids = Vec::new();
+    // SAFETY: the snapshot handle is checked before use and closed on every
+    // path; `entry` is fully initialised (`dwSize` set) before each call, as
+    // Process32FirstW/Process32NextW require.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return pids;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snapshot, &mut entry);
+        while ok != 0 {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case(HOST_IMAGE_NAME) {
+                pids.push(entry.th32ProcessID);
+            }
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            ok = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+    }
+    pids
+}
+
+/// Render [`live_host_pids`] for an error message.
+fn describe_live_hosts() -> String {
+    let pids = live_host_pids();
+    if pids.is_empty() {
+        format!("no other {HOST_IMAGE_NAME} process was alive at this moment")
+    } else {
+        format!("live {HOST_IMAGE_NAME} pids at this moment: {pids:?}")
+    }
+}
+
+/// Where the host serving `mount_point` writes its stderr.
+///
+/// Keyed on the **mount point**, not on the binary alone.  "One host" is a
+/// property of a *mount*, not of the executable: the same
+/// `target/<profile>/agentharborfs-winfsp-host.exe` legitimately serves several
+/// mounts at once —
+///
+/// * the shared per-user mount plus a `AGENTHARBORFS_FUSE_MOUNT_POINT` override
+///   (see `ah_domain_types::DaemonPaths::mount_point`),
+/// * one mount per git worktree in dev mode (the `get_worktree_suffix`
+///   branch of the same function),
+/// * any number of explicit mount points via the public
+///   [`WinFspHost::start`] API,
+///
+/// and the spawner hands this path to the child as its inherited `hStdError`,
+/// so the child keeps the handle open for its entire life.  A single
+/// binary-derived name therefore made the *log file* a de-facto mutual
+/// exclusion lock over hosts that are otherwise completely independent, and
+/// `CreateFileW` reports that as `ERROR_SHARING_VIOLATION` — see
+/// [`open_host_log`] for the failure this produced.
+///
+/// The mount is hashed with the same [`ah_domain_types::path_hash`] the rest of
+/// the codebase uses for path identity (`winfsp_mount_lease::shared_job_name`
+/// keys the shared job the same way), so the log sitting next to a mount's job
+/// and sidecar lock carries the same discriminator.
+fn host_log_path(host_exe: &Path, mount_point: &Path) -> PathBuf {
+    let name = format!(
+        "agentharborfs-winfsp-host-{}.log",
+        ah_domain_types::path_hash(mount_point)
+    );
+    host_exe.parent().map(|p| p.join(&name)).unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Size at which the next spawn truncates the host's stderr log.
+///
+/// [`open_host_log`] appends rather than truncating, so without a cap the log
+/// would grow without bound — the pre-fix `CREATE_ALWAYS` open reset it on
+/// every spawn.  4 MiB keeps many hosts' worth of banners and mount errors
+/// (each host writes a few hundred bytes unless something goes wrong) while
+/// staying small enough to open in an editor.
+const HOST_LOG_SIZE_CAP: u64 = 4 * 1024 * 1024;
+
+/// Truncate the host log if it has grown past [`HOST_LOG_SIZE_CAP`].
+///
+/// Safe to do while another host still has the file open, *because* every
+/// writer holds it with `FILE_APPEND_DATA` only: the kernel places such writes
+/// at the file's current end of file rather than at a cached offset, so a
+/// concurrent host's next record lands at offset 0 instead of leaving a
+/// zero-filled hole.  See the `dwDesiredAccess` notes on
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>.
+///
+/// Best effort throughout: a log that cannot be trimmed is not a reason to
+/// refuse to mount a filesystem.
+fn rotate_host_log_if_large(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= HOST_LOG_SIZE_CAP {
+        return;
+    }
+    // `write(true).truncate(true)` is `TRUNCATE_EXISTING` with Rust's default
+    // Windows share mode (read|write|delete), so it does not fight the
+    // append handles other hosts hold.
+    match std::fs::OpenOptions::new().write(true).truncate(true).open(path) {
+        Ok(_) => tracing::debug!(
+            log = %path.display(),
+            bytes = meta.len(),
+            "truncated the oversized AgentHarborFS WinFsp host log"
+        ),
+        Err(error) => tracing::debug!(
+            log = %path.display(),
+            %error,
+            "could not truncate the oversized AgentHarborFS WinFsp host log"
+        ),
+    }
 }
 
 fn locate_host_binary() -> Result<PathBuf> {
@@ -540,12 +688,12 @@ fn locate_host_binary() -> Result<PathBuf> {
     // release binary on one day and `just build-rust-test-binaries` produced
     // a debug binary another day), unconditionally preferring `release` picks
     // up a stale build relative to the source tree the running ah-fs-snapshots
-    // came from.  Concretely this hid an agentfs-core fix during
+    // came from.  Concretely this hid an agentharborfs-core fix during
     // `just test-rust`: the test binary was rebuilt with the patched
     // `HostFsBackstore::supports_native_snapshots`, but the lazy WinFsp host
-    // it auto-spawned came from the pre-patch `target/release/agentfs-winfsp-host.exe`,
+    // it auto-spawned came from the pre-patch `target/release/agentharborfs-winfsp-host.exe`,
     // and every `e2e_windows_sandbox_interpose_*` test still failed with
-    // `AgentFS control error: Unsupported (errno=5)`.
+    // `AgentHarborFS control error: Unsupported (errno=5)`.
     //
     // `cfg(debug_assertions)` matches Cargo's profile: enabled for
     // `target/debug`, disabled for `target/release` (also disabled for
@@ -583,15 +731,15 @@ fn locate_host_binary() -> Result<PathBuf> {
     };
     for root in &target_roots {
         for profile in profiles {
-            let candidate = root.join(profile).join("agentfs-winfsp-host.exe");
+            let candidate = root.join(profile).join("agentharborfs-winfsp-host.exe");
             if candidate.exists() {
                 return Ok(candidate);
             }
         }
     }
     bail!(
-        "agentfs-winfsp-host.exe not found under any of {:?} (profiles: {profiles:?}). \
-         Build it with: cargo build --release -p agentfs-winfsp-host",
+        "agentharborfs-winfsp-host.exe not found under any of {:?} (profiles: {profiles:?}). \
+         Build it with: cargo build --release -p agentharborfs-winfsp-host",
         target_roots
     )
 }
@@ -614,7 +762,7 @@ fn detect_workspace_root() -> Result<PathBuf> {
 fn locate_winfsp_bin_dir() -> Result<PathBuf> {
     // WinFsp's MSI installs to `%ProgramFiles(x86)%\WinFsp` on x64 and
     // `%ProgramFiles%\WinFsp` on ARM64.  Mirror the lookup in
-    // scripts/start-agentfs-winfsp-host-ci.ps1.
+    // scripts/start-agentharborfs-winfsp-host-ci.ps1.
     let pf_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
     let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
     for base in [pf_x86, pf].into_iter().flatten() {
@@ -809,13 +957,163 @@ fn remove_dangling_mount_point_link(mount_point: &Path) -> Result<()> {
     Ok(())
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// Standard-handle plumbing for the spawned host.
+//
+// These live at module scope (rather than nested inside
+// `spawn_host_isolated`) so the share-mode and disposition contract they
+// encode is unit-testable without a WinFsp installation, a mount point or a
+// real `CreateProcessW`.  That contract is load-bearing: getting it wrong
+// stopped `ah agent sandbox` from starting at all.
+
+/// UTF-16, NUL-terminated copy of `s`, as every `*W` Win32 entry point wants.
+fn to_wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// `SECURITY_ATTRIBUTES` marking a handle inheritable.
+///
+/// Inheritance is what puts these handles in the child at all; the
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` filter on the spawn then ensures they
+/// are the *only* handles that cross over.
+fn inheritable_security_attributes() -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+    windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    }
+}
+
+/// Inheritable handle on `NUL` for the child's stdin/stdout.
+fn open_nul_handle(write: bool) -> Result<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let path = to_wide(OsStr::new("NUL"));
+    let access = if write {
+        GENERIC_WRITE
+    } else {
+        FILE_GENERIC_READ
+    };
+    let sa = inheritable_security_attributes();
+    // SAFETY: `path` is a NUL-terminated wide string and `sa` a fully
+    // initialised structure, both live for the duration of the call.
+    unsafe {
+        let h = CreateFileW(
+            path.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &sa,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            bail!(
+                "CreateFileW(NUL) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(h)
+    }
+}
+
+/// Open the host's stderr log as an inheritable, **append-only, fully shared**
+/// handle, ready to become the child's `hStdError`.
+///
+/// # The failure this exists to prevent
+///
+/// This open used to be
+///
+/// ```text
+/// CreateFileW(log, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+///             …, CREATE_ALWAYS, …)
+/// ```
+///
+/// i.e. it asked for write access while refusing to share write access, and
+/// the handle it produced is then held by the spawned host for its *entire
+/// life* (it is the child's `hStdError`).  A second host — for another mount,
+/// or for the same mount while the previous one is still shutting down — could
+/// therefore not be spawned at all: `CreateFileW` failed with
+/// `ERROR_SHARING_VIOLATION` (32, "The process cannot access the file because
+/// it is being used by another process"), and because the log open sits on the
+/// critical path of `spawn_host_isolated`, the whole `ah agent sandbox`
+/// invocation died with
+///
+/// ```text
+/// Provider error: starting agentharborfs-winfsp-host: spawning …\agentharborfs-winfsp-host.exe
+/// Error: Failed to prepare writable workspace with any provider
+/// ```
+///
+/// within ~3 ms of starting.  In the `just bench-nim` matrix this took out
+/// every AgentHarborFS cell after the first one, while each of those cells passed
+/// when run on its own — the giveaway that the blocker was inherited state and
+/// not the cell.
+///
+/// # Why these flags
+///
+/// * `FILE_SHARE_WRITE` (the load-bearing change): another host holding this
+///   log must not be able to veto our open.  A diagnostic sink is not a lock.
+/// * `FILE_APPEND_DATA` **without** `FILE_WRITE_DATA`: the kernel places every
+///   write through such a handle at the file's current end of file, so two
+///   hosts writing one log interleave whole records instead of overwriting
+///   each other at stale offsets.  This is the documented way to share a log
+///   file between processes — see the `dwDesiredAccess` table in
+///   <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>.
+/// * `OPEN_ALWAYS` rather than `CREATE_ALWAYS`: truncating on open would
+///   discard the log of a host that is still running, and it is precisely that
+///   host's records that explain why the mount is in the state it is in.
+///   [`rotate_host_log_if_large`] keeps the file bounded instead.
+///
+/// Net effect: the same contract the desktop lifecycle host already uses for
+/// its per-session log (`create(true).append(true)` plus an id-keyed path —
+/// `ah_cli::use_cmd::desktop::session::{lifecycle_host_log_path,
+/// open_process_log}`), expressed through raw `CreateFileW` because this
+/// handle must additionally be **inheritable** (Rust's `OpenOptions` always
+/// creates non-inheritable handles, and inheritance is how the child gets its
+/// `hStdError` at all).
+fn open_host_log(path: &Path) -> Result<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_ALWAYS,
+    };
+
+    rotate_host_log_if_large(path);
+    let wide = to_wide(path.as_os_str());
+    let sa = inheritable_security_attributes();
+    // SAFETY: as in `open_nul_handle`.
+    unsafe {
+        let h = CreateFileW(
+            wide.as_ptr(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &sa,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            bail!(
+                "CreateFileW({}) failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(h)
+    }
+}
+
 fn is_drive_letter(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let bytes = s.as_bytes();
     matches!(bytes, [c, b':'] | [c, b':', b'\\'] | [c, b':', b'/'] if c.is_ascii_alphabetic())
 }
 
-/// Poll for `<mount_point>\.agentfs\control` until it appears, the host dies,
+/// Poll for `<mount_point>\.agentharborfs\control` until it appears, the host dies,
 /// or `timeout` elapses.
 ///
 /// The probe is deliberately NOT a bare `Path::exists`. A poll loop that
@@ -825,7 +1123,7 @@ fn is_drive_letter(path: &Path) -> bool {
 /// and the "60 s" wait becomes infinite. Each probe therefore gets its own
 /// slice of the remaining budget via [`crate::mount_probe`].
 fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) -> Result<()> {
-    let control_path = mount_point.join(".agentfs").join("control");
+    let control_path = mount_point.join(".agentharborfs").join("control");
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -843,12 +1141,12 @@ fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) 
                 // until the overall deadline — a host that is still starting
                 // up can legitimately stall a probe — but remember the last
                 // diagnostic so the final error explains what happened.
-                tracing::debug!(%probe_timeout, "AgentFS control-file probe stalled");
+                tracing::debug!(%probe_timeout, "AgentHarborFS control-file probe stalled");
             }
         }
         if !is_pid_alive(child_pid) {
             bail!(
-                "agentfs-winfsp-host (pid {}) exited before the control file appeared at {}",
+                "agentharborfs-winfsp-host (pid {}) exited before the control file appeared at {}",
                 child_pid,
                 control_path.display()
             );
@@ -856,9 +1154,9 @@ fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) 
         std::thread::sleep(Duration::from_millis(250).min(remaining));
     }
     bail!(
-        "AgentFS WinFsp mount did not become ready within {:?}: control file {} did not appear \
+        "AgentHarborFS WinFsp mount did not become ready within {:?}: control file {} did not appear \
          (host pid {} is still running — it may be wedged; check for a stale \
-         agentfs-winfsp-host.exe holding the mount point)",
+         agentharborfs-winfsp-host.exe holding the mount point)",
         timeout,
         control_path.display(),
         child_pid,
@@ -910,7 +1208,7 @@ fn kill_child_silent(pid: u32) -> Result<()> {
 // process.  If the host inherits them, the harness's
 // `communicate()` never sees EOF on the pipes after `ah.exe` exits
 // (the host still holds the write ends), and the entire harness
-// hangs.  The bench's `sandbox-agentfs-interpose` cell exhibited
+// hangs.  The bench's `sandbox-agentharborfs-interpose` cell exhibited
 // this — bash sat with the cell's `cat`-pipe wedged because the
 // long-lived host held its write side.
 //
@@ -929,16 +1227,7 @@ fn spawn_host_isolated(
     // process" and "dies when the LAST user of the shared mount leaves".
     job: HostJob<'_>,
 ) -> Result<(u32, Option<usize>)> {
-    use std::iter::once;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -955,70 +1244,6 @@ fn spawn_host_isolated(
     // re-exported by all `windows-sys` feature combos, so spell it
     // out.  See processthreadsapi.h for the formula.
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
-
-    fn to_wide(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(once(0)).collect()
-    }
-    fn open_nul(write: bool) -> Result<HANDLE> {
-        let path = to_wide(OsStr::new("NUL"));
-        let access = if write {
-            GENERIC_WRITE
-        } else {
-            FILE_GENERIC_READ
-        };
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
-            bInheritHandle: 1,
-        };
-        unsafe {
-            let h = CreateFileW(
-                path.as_ptr(),
-                access,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                &sa,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            );
-            if h == INVALID_HANDLE_VALUE {
-                bail!(
-                    "CreateFileW(NUL) failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            Ok(h)
-        }
-    }
-    fn open_log(path: &Path) -> Result<HANDLE> {
-        // Create+truncate the log file, inheritable, share-with-readers
-        // so the operator can tail it while the host is running.
-        let wide = to_wide(path.as_os_str());
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
-            bInheritHandle: 1,
-        };
-        unsafe {
-            let h = CreateFileW(
-                wide.as_ptr(),
-                GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_DELETE,
-                &sa,
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            );
-            if h == INVALID_HANDLE_VALUE {
-                bail!(
-                    "CreateFileW({}) failed: {}",
-                    path.display(),
-                    std::io::Error::last_os_error()
-                );
-            }
-            Ok(h)
-        }
-    }
 
     // Build command line: quote the exe + mount arg + any extra args.
     // WinFsp's host CLI is parsed by clap; double-quoting each token is
@@ -1067,9 +1292,32 @@ fn spawn_host_isolated(
     };
 
     unsafe {
-        let h_in = open_nul(false)?;
-        let h_out = open_nul(true)?;
-        let h_err = open_log(stderr_log)?;
+        let h_in = open_nul_handle(false)?;
+        let h_out = open_nul_handle(true)?;
+        // The host's stderr log is a DIAGNOSTIC SINK, never a prerequisite.
+        // Refusing to bring a filesystem up because a *log file* could not be
+        // opened is strictly worse than bringing it up with its stderr
+        // discarded, and the old code did exactly that: the sandbox aborted
+        // with "Failed to prepare writable workspace with any provider"
+        // because of an inaccessible `.log`.  `open_host_log` no longer fails
+        // for the reason that used to bite (another host holding the file —
+        // see its docs), but a read-only or full `target/` directory, a
+        // tightened ACL, or an antivirus scanner can still refuse it, and none
+        // of those should cost the operator their mount.  Degrade loudly.
+        let h_err = match open_host_log(stderr_log) {
+            Ok(h) => h,
+            Err(error) => {
+                let rendered = format!("{error:#}");
+                tracing::warn!(
+                    log = %stderr_log.display(),
+                    error = %rendered,
+                    "could not open the AgentHarborFS WinFsp host's stderr log; starting the \
+                     host with its stderr discarded. Host-side mount diagnostics will be \
+                     unavailable for this mount until the log path is writable again."
+                );
+                open_nul_handle(true)?
+            }
+        };
         // Close handles on early exit.
         let cleanup = |h_in: HANDLE, h_out: HANDLE, h_err: HANDLE| {
             CloseHandle(h_in);
@@ -1238,12 +1486,307 @@ fn spawn_host_isolated(
     }
 }
 
+/// Regression tests for the host's stderr log.
+///
+/// # The failure these pin
+///
+/// `just bench-nim` runs a 9-cell matrix.  Every AgentHarborFS cell after the
+/// first WinFsp cell failed within ~3 ms of starting, all with
+///
+/// ```text
+/// Provider error: starting agentharborfs-winfsp-host: spawning …\agentharborfs-winfsp-host.exe
+/// Error: Failed to prepare writable workspace with any provider
+/// ```
+///
+/// while each of those cells passed when run on its own.  The blocker was the
+/// host's stderr log: the spawner opened
+/// `target/<profile>/agentharborfs-winfsp-host.log` with `GENERIC_WRITE` and a share
+/// mode that *excluded other writers*, then handed the handle to the host as
+/// its `hStdError` — where it stays for the host's entire life.  Any second
+/// host (another mount, or the same mount while the previous host is still
+/// shutting down) therefore could not be spawned at all: `CreateFileW`
+/// returned `ERROR_SHARING_VIOLATION` (32) and, because the log open sits on
+/// the critical path of `spawn_host_isolated`, the whole sandbox died.
+///
+/// These tests exercise exactly that open — no WinFsp installation, no mount
+/// point, no `CreateProcessW` — so the contract is pinned at the layer where
+/// it broke.
+#[cfg(all(test, windows))]
+mod host_log_tests {
+    use super::{
+        HOST_LOG_SIZE_CAP, host_log_path, open_host_log, rotate_host_log_if_large, to_wide,
+    };
+    use std::fs;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    /// Per-test log file, per the repo's testing guidelines: full detail lands
+    /// in a unique file, successful runs print nothing, and a failing run
+    /// prints the path and size so the log can be opened directly instead of
+    /// being dumped into the console.
+    struct TestLog {
+        file: fs::File,
+        path: PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-fs-snapshots");
+            fs::create_dir_all(&log_dir).expect("create test log directory");
+            let path = log_dir.join(format!(
+                "{test_name}-{}-{}.log",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_default()
+            ));
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .expect("create unique test log");
+            writeln!(file, "test={test_name}").expect("write test log header");
+            Self { file, path }
+        }
+
+        fn record(&mut self, message: impl std::fmt::Display) {
+            writeln!(self.file, "{message}").expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "winfsp host-log test log: {} ({size} bytes)",
+                    self.path.display(),
+                );
+            }
+        }
+    }
+
+    /// Adopt a raw handle as a `File` so the test can write through it and so
+    /// it is closed deterministically at end of scope.
+    fn adopt(handle: windows_sys::Win32::Foundation::HANDLE) -> fs::File {
+        use std::os::windows::io::FromRawHandle;
+        // SAFETY: `open_host_log` returns an owned, valid file handle and the
+        // caller transfers ownership to the returned `File` exactly once.
+        unsafe { fs::File::from_raw_handle(handle as _) }
+    }
+
+    /// **The regression.**  A second host spawn must not be blocked by the log
+    /// handle a live host is holding.
+    ///
+    /// Disable the fix (restore `GENERIC_WRITE` /
+    /// `FILE_SHARE_READ | FILE_SHARE_DELETE` / `CREATE_ALWAYS` in
+    /// [`open_host_log`]) and the second open fails with
+    /// `ERROR_SHARING_VIOLATION` — which is precisely what aborted five of the
+    /// nine `just bench-nim` cells.
+    #[test]
+    fn a_live_hosts_log_handle_does_not_block_the_next_host() {
+        let mut log = TestLog::new("winfsp-host-log-does-not-block-next-host");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agentharborfs-winfsp-host-deadbeef.log");
+
+        // Exactly the handle a LIVE host holds: the spawner's inheritable
+        // stderr handle, which the child keeps for its whole lifetime.
+        // Adopted immediately so a failing assertion below cannot leave the
+        // handle open and defeat the temp directory's cleanup.
+        let first = adopt(open_host_log(&path).expect("first host's log handle"));
+        log.record(format!("first handle opened for {}", path.display()));
+
+        let second = match open_host_log(&path) {
+            Ok(handle) => adopt(handle),
+            Err(error) => {
+                log.record(format!("second open failed: {error:#}"));
+                panic!(
+                    "a second agentharborfs-winfsp-host could not be spawned while the first \
+                     still held {}: {error:#}.  The host's stderr log is a diagnostic \
+                     sink, not a mutual-exclusion lock — opening it must tolerate other \
+                     writers (FILE_SHARE_WRITE) or every `ah agent sandbox` that has to \
+                     spawn a host while another one lives dies with \
+                     `Failed to prepare writable workspace with any provider`.",
+                    path.display(),
+                );
+            }
+        };
+        log.record("second handle opened while the first was still held");
+
+        drop(second);
+        drop(first);
+    }
+
+    /// Two hosts sharing one log must both be readable afterwards.
+    ///
+    /// Sharing writes is only safe because the handle is opened with
+    /// `FILE_APPEND_DATA` and *not* `FILE_WRITE_DATA`: the kernel then places
+    /// every write at the current end of file.  Grant `FILE_WRITE_DATA` (or
+    /// `GENERIC_WRITE`) instead and the two hosts write at independent,
+    /// stale offsets — the second host's records overwrite the first's.
+    #[test]
+    fn two_hosts_sharing_one_log_do_not_overwrite_each_other() {
+        let mut log = TestLog::new("winfsp-host-log-append-does-not-overwrite");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agentharborfs-winfsp-host-cafe1234.log");
+
+        let mut first = adopt(open_host_log(&path).expect("first host's log handle"));
+        let mut second = adopt(open_host_log(&path).expect("second host's log handle"));
+
+        // Interleave, so a stale-offset write would visibly clobber.
+        first.write_all(b"host-one-line-one\n").expect("first write");
+        second.write_all(b"host-two-line-one\n").expect("second write");
+        first.write_all(b"host-one-line-two\n").expect("first write again");
+        drop(first);
+        drop(second);
+
+        let contents = fs::read_to_string(&path).expect("read shared log");
+        log.record(format!("log contents: {contents:?}"));
+        for expected in [
+            "host-one-line-one",
+            "host-two-line-one",
+            "host-one-line-two",
+        ] {
+            assert!(
+                contents.contains(expected),
+                "record {expected:?} was lost from a log shared by two hosts; the handle \
+                 must be FILE_APPEND_DATA-only so the kernel forces every write to the \
+                 current end of file.  Full log: {}",
+                log.path.display(),
+            );
+        }
+        assert!(
+            !contents.contains('\0'),
+            "the shared log has a zero-filled hole, i.e. a writer wrote at a stale \
+             offset: {contents:?}"
+        );
+    }
+
+    /// Distinct mounts must get distinct logs.
+    ///
+    /// One binary legitimately serves several mounts at once (a
+    /// `AGENTHARBORFS_FUSE_MOUNT_POINT` override, one mount per worktree in dev
+    /// mode, the permanent test daemon alongside a sandbox's private mount).
+    /// Deriving the log name from the *binary* made the log file an accidental
+    /// exclusion lock between hosts that share nothing else.
+    #[test]
+    fn distinct_mounts_get_distinct_host_logs() {
+        let exe = Path::new(r"D:\ah\dev\agent-harbor\target\release\agentharborfs-winfsp-host.exe");
+        let shared = Path::new(r"C:\Users\me\AppData\Local\AgentHarbor\agentharborfs");
+        let worktree = Path::new(r"C:\Users\me\AppData\Local\AgentHarbor\agentharborfs-wt-b");
+        let drive = Path::new(r"Z:");
+
+        let logs = [
+            host_log_path(exe, shared),
+            host_log_path(exe, worktree),
+            host_log_path(exe, drive),
+        ];
+        for (i, a) in logs.iter().enumerate() {
+            assert_eq!(
+                a.parent(),
+                exe.parent(),
+                "the log must stay next to the binary so existing tooling finds it"
+            );
+            for b in logs.iter().skip(i + 1) {
+                assert_ne!(
+                    a,
+                    b,
+                    "two different mounts share one log file ({}); their hosts then \
+                     contend over it and the second one cannot be spawned",
+                    a.display()
+                );
+            }
+        }
+        // Same mount, same log: two users of one mount must agree on the path,
+        // or the readiness diagnostics point at the wrong file.
+        assert_eq!(host_log_path(exe, shared), host_log_path(exe, shared));
+    }
+
+    /// Appending instead of truncating must not make the log grow without
+    /// bound, and trimming it must be safe while a host still holds it.
+    ///
+    /// The second half is the interesting one: after truncation, the held
+    /// append handle's next write must land at offset 0.  If the handle had
+    /// been opened with `FILE_WRITE_DATA`, that write would land at its
+    /// cached offset instead and leave a multi-megabyte zero-filled hole.
+    #[test]
+    fn an_oversized_log_is_trimmed_without_disturbing_a_live_host() {
+        let mut log = TestLog::new("winfsp-host-log-rotation");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agentharborfs-winfsp-host-f00dface.log");
+
+        fs::write(&path, vec![b'x'; (HOST_LOG_SIZE_CAP + 1) as usize]).expect("seed oversized log");
+        let mut live_host = adopt(open_host_log(&path).expect("live host's log handle"));
+        // `open_host_log` rotates on entry, so the seeded bulk is already gone.
+        let after_open = fs::metadata(&path).expect("stat log").len();
+        log.record(format!("size after the rotating open: {after_open}"));
+        assert_eq!(
+            after_open,
+            0,
+            "an oversized host log was not trimmed; appending without a cap grows it \
+             forever. Full log: {}",
+            log.path.display()
+        );
+
+        live_host.write_all(b"still-writing\n").expect("live host keeps logging");
+        drop(live_host);
+        let contents = fs::read_to_string(&path).expect("read trimmed log");
+        assert_eq!(
+            contents, "still-writing\n",
+            "after trimming, the live host's next record must land at offset 0; a \
+             zero-filled hole means the handle was not append-only"
+        );
+
+        // Below the cap: nothing is touched, so a small log keeps its history
+        // across spawns (the whole point of dropping CREATE_ALWAYS).
+        let small = dir.path().join("agentharborfs-winfsp-host-small.log");
+        fs::write(&small, b"previous host's diagnostics\n").expect("seed small log");
+        rotate_host_log_if_large(&small);
+        assert_eq!(
+            fs::read_to_string(&small).expect("read small log"),
+            "previous host's diagnostics\n",
+            "a log below the size cap must not be trimmed — the previous host's records \
+             are what explain the state the mount is in"
+        );
+    }
+
+    /// A log that genuinely cannot be opened must produce an error that names
+    /// the path, because the spawn path only *warns* and then starts the host
+    /// with its stderr discarded — the operator's sole clue is that message.
+    #[test]
+    fn an_unopenable_log_reports_the_path_it_failed_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A directory can never be opened with FILE_APPEND_DATA.
+        let as_dir = dir.path().join("agentharborfs-winfsp-host-dir.log");
+        fs::create_dir(&as_dir).expect("create directory in the log's place");
+
+        let error = open_host_log(&as_dir).expect_err("a directory is not an openable log");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("agentharborfs-winfsp-host-dir.log"),
+            "the diagnostic must name the log it could not open, got: {rendered}"
+        );
+    }
+
+    /// `to_wide` underpins every `*W` call in this module; a missing
+    /// terminator would make `CreateFileW` read past the buffer.
+    #[test]
+    fn wide_strings_are_nul_terminated() {
+        let wide = to_wide(std::ffi::OsStr::new("ab"));
+        assert_eq!(wide, vec![b'a' as u16, b'b' as u16, 0]);
+    }
+}
+
 #[cfg(test)]
 mod workspace_root_tests {
     use super::resolve_host_workspace_root;
     use std::fs;
 
-    /// Regression for the bench-nim WinFsp cell (`sandbox-agentfs-winfsp-*`):
+    /// Regression for the bench-nim WinFsp cell (`sandbox-agentharborfs-winfsp-*`):
     /// when the sandboxed repo is a single VCS repo nested inside a
     /// directory that itself holds ≥2 sibling VCS roots, CWD-based
     /// `detect_workspace_root` returns the multi-repo *parent*, not the
@@ -1301,10 +1844,11 @@ mod workspace_root_tests {
 /// clean up (bugcheck / hard reset / power loss) the reparse point
 /// survives the reboot and the volume does not, leaving a **dangling
 /// junction** at the canonical mount path
-/// (`%LOCALAPPDATA%\AgentHarbor\agentfs`).
+/// (`%LOCALAPPDATA%\AgentHarbor\agentharborfs`).
 ///
 /// Observed failure before the fix — a single opaque line in
-/// `target/release/agentfs-winfsp-host.log`:
+/// the host's stderr log (`target/release/agentharborfs-winfsp-host-<hash>.log`,
+/// see [`host_log_path`]):
 ///
 /// ```text
 /// Error: 0xD000003A
@@ -1312,7 +1856,7 @@ mod workspace_root_tests {
 ///
 /// `0xD000003A` is `HRESULT_FROM_NT(STATUS_OBJECT_PATH_NOT_FOUND)`,
 /// raised by `FspFileSystemSetMountPoint`, and it surfaced to the user
-/// only as "agentfs-winfsp-host (pid N) exited before the control socket
+/// only as "agentharborfs-winfsp-host (pid N) exited before the control socket
 /// was ready".
 #[cfg(all(test, windows))]
 mod stale_mount_point_tests {
@@ -1430,7 +1974,7 @@ mod stale_mount_point_tests {
         assert!(
             std::fs::symlink_metadata(&link).is_ok(),
             "a LIVE reparse point was deleted; that would unmount a filesystem \
-             another agentfs-winfsp-host is currently serving"
+             another agentharborfs-winfsp-host is currently serving"
         );
     }
 

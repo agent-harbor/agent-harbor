@@ -1174,7 +1174,7 @@ def main():
             "# Summary",
             "I have successfully implemented the requested changes.",
             "",
-            "- Fixed the permission denied error in agentfs",
+            "- Fixed the permission denied error in agentharborfs",
             "- Updated the interpose manager",
             "- Verified with tests",
             "",

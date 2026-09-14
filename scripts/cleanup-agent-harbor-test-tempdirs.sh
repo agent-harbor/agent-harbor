@@ -8,11 +8,11 @@ set -euo pipefail
 # Harbor tests. This intentionally does not clean arbitrary .tmp* directories:
 # only directories with Agent Harbor markers are eligible.
 #
-# Windows note: the sandbox / AgentFS tests on Windows create thousands of
-# top-level temp dirs (`agentfs_fork_probe_<pid>`, `agentfs-interpose-
-# backstore-<rand>`, `agentfs-interpose-exec-<pid>` and friends — see
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs:2557` and the
-# agentfs interpose runtime). Before this script learned those patterns
+# Windows note: the sandbox / AgentHarborFS tests on Windows create thousands of
+# top-level temp dirs (`agentharborfs_fork_probe_<pid>`, `agentharborfs-interpose-
+# backstore-<rand>`, `agentharborfs-interpose-exec-<pid>` and friends — see
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs:2557` and the
+# agentharborfs interpose runtime). Before this script learned those patterns
 # they accumulated indefinitely; in one observed case ~16 800 dirs
 # (several GiB each for the backstores) wedged the cleanup itself because
 # the per-dir `mount | grep` + `ps` checks went quadratic. Patterns plus
@@ -111,14 +111,14 @@ remove_dir() {
 
 # Patterns that are unambiguously ours: name-prefix is sufficient, no
 # per-dir marker probe needed. Keep this list in sync with the temp-dir
-# prefixes spawned by AgentFS / sandbox-interpose tests.
+# prefixes spawned by AgentHarborFS / sandbox-interpose tests.
 unambiguous_patterns=(
-  'agentfs-fuse-*'
-  'agentfs_fork_probe_*'
-  'agentfs-interpose-backstore-*'
-  'agentfs-interpose-exec-*'
-  'agentfs-shared-test-*'
-  'agentfs-winfsp-*'
+  'agentharborfs-fuse-*'
+  'agentharborfs_fork_probe_*'
+  'agentharborfs-interpose-backstore-*'
+  'agentharborfs-interpose-exec-*'
+  'agentharborfs-shared-test-*'
+  'agentharborfs-winfsp-*'
 )
 
 for pat in "${unambiguous_patterns[@]}"; do

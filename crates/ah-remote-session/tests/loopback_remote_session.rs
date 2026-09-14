@@ -19,7 +19,7 @@
 
 #![cfg(unix)]
 
-use agentfs_client::{AgentFsClient, ClientConfig};
+use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
 use ah_remote_exec::test_support::LocalSshd;
 use ah_remote_exec::{RemoteExecutor, SshConfig, SshRemoteExecutor};
 use ah_remote_session::deploy::{DeployOutcome, deploy_daemon, sha256_file};
@@ -128,7 +128,7 @@ async fn remote_deploy_uploads_and_checksum_matches() {
 }
 
 /// Over real `ssh localhost`, a local client connects through the forwarded
-/// AF_UNIX socket to the remote daemon and completes an AgentFS handshake.
+/// AF_UNIX socket to the remote daemon and completes an AgentHarborFS handshake.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m1 forward loopback layer2
 /// @spec specs/Public/SSH-Remote-Sessions.md
@@ -154,7 +154,7 @@ async fn remote_streamlocal_forward_roundtrip() {
     .expect("open remote session over loopback ssh");
 
     // The local forwarded FS socket exists and the remote daemon answers an
-    // AgentFS handshake advertising the remote capability — proving the bytes
+    // AgentHarborFS handshake advertising the remote capability — proving the bytes
     // travel local-socket → ssh forward → remote socket → daemon and back.
     let local_fs = session.local_fs_socket().to_path_buf();
     assert!(local_fs.exists(), "local forwarded FS socket should exist");
@@ -164,8 +164,8 @@ async fn remote_streamlocal_forward_roundtrip() {
         .read_timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    let client = AgentFsClient::connect(&local_fs, &cfg)
-        .expect("AgentFS handshake through the forwarded socket should succeed");
+    let client = AgentHarborFsClient::connect(&local_fs, &cfg)
+        .expect("AgentHarborFS handshake through the forwarded socket should succeed");
     let ack = String::from_utf8_lossy(client.handshake_ack()).to_string();
     assert!(ack.starts_with("OK"), "handshake ack should be OK: {ack:?}");
     assert!(

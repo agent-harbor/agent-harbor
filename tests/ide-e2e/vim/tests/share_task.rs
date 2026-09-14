@@ -24,8 +24,10 @@ const SHARED_CONTENT: &str = "neovim share import ok\nsource=sidebar-row\n";
 
 #[tokio::test]
 async fn scenario_neovim_share_task() -> Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
-        ci_skip_tracker::skip!("Neovim AgentFS share import tests require loaded macFUSE on macOS");
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "Neovim AgentHarborFS share import tests require loaded macFUSE on macOS"
+        );
     }
     configure_short_socket_dir()?;
     let mut source = ScenarioHarness::start(scenario_path("remote-branch-import.yaml")).await?;
@@ -95,7 +97,7 @@ os.exit(0)
         .context("Neovim Share Task should record the branch id")?;
     assert!(
         share_url.starts_with("agent-harbor://fs/branch/"),
-        "Neovim share URL should be an AgentFS branch URL: {shared}"
+        "Neovim share URL should be an AgentHarborFS branch URL: {shared}"
     );
     assert!(
         share_url.contains("token="),
@@ -114,7 +116,7 @@ os.exit(0)
 
     let imported = post_json(
         receiver.daemon_base_url(),
-        "/api/v1/agentfs/imports",
+        "/api/v1/agentharborfs/imports",
         json!({ "url": share_url }),
     )
     .await?;
@@ -249,7 +251,7 @@ async fn branch_file_hash(base_url: &str, branch_id: &str, path: &str) -> Result
     let manifest = get_json(
         base_url,
         &format!(
-            "/api/v1/agentfs/branches/{}/manifest",
+            "/api/v1/agentharborfs/branches/{}/manifest",
             url_escape(branch_id)
         ),
     )

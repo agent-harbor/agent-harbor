@@ -2,13 +2,13 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Basic integration test for AgentFS FSKit extension
+# Basic integration test for AgentHarborFS FSKit extension
 # This test verifies that the extension can mount, create files, and unmount successfully
 
 set -e # Exit on any error
 
 # Create a unique test log file
-TEST_LOG="/tmp/agentfs_fskit_test_$(date +%s).log"
+TEST_LOG="/tmp/agentharborfs_fskit_test_$(date +%s).log"
 echo "Test log: $TEST_LOG" | tee "$TEST_LOG"
 
 # Cleanup function
@@ -54,12 +54,12 @@ cleanup() {
 
 trap cleanup EXIT
 
-echo "=== AgentFS FSKit Extension Basic Integration Test ===" | tee -a "$TEST_LOG"
+echo "=== AgentHarborFS FSKit Extension Basic Integration Test ===" | tee -a "$TEST_LOG"
 echo "Date: $(date)" | tee -a "$TEST_LOG"
 echo "" | tee -a "$TEST_LOG"
 
 # Configuration
-DUMMY_IMAGE="/tmp/agentfs_test_$(date +%s).dmg"
+DUMMY_IMAGE="/tmp/agentharborfs_test_$(date +%s).dmg"
 MOUNT_POINT="/tmp/AgentHarborFS_Test_$(date +%s)"
 IMAGE_SIZE="50m"        # 50MB test image
 FS_TYPE="AgentHarborFS" # Must match the FSShortName in Info.plist
@@ -74,7 +74,7 @@ echo "" | tee -a "$TEST_LOG"
 # Step 1: Verify extension is activated
 echo "=== Step 1: Verify Extension Activation ===" | tee -a "$TEST_LOG"
 if ! pluginkit -m -p com.apple.fskit.fsmodule 2>&1 | tee -a "$TEST_LOG" | grep -q "com.agentharbor.AgentHarbor.AgentHarborFS"; then
-  echo "❌ ERROR: AgentFS FSKit extension is not activated" | tee -a "$TEST_LOG"
+  echo "❌ ERROR: AgentHarborFS FSKit extension is not activated" | tee -a "$TEST_LOG"
   echo "Please activate it in System Settings → General → Login Items & Extensions → File System Extensions" | tee -a "$TEST_LOG"
   exit 1
 fi
@@ -154,7 +154,7 @@ fi
 # Test 2: Create a file
 echo "Test 7.2: Creating file..." | tee -a "$TEST_LOG"
 TEST_FILE="$TEST_DIR/test_file.txt"
-TEST_CONTENT="Hello from AgentFS FSKit extension! $(date)"
+TEST_CONTENT="Hello from AgentHarborFS FSKit extension! $(date)"
 if echo "$TEST_CONTENT" >"$TEST_FILE" 2>&1 | tee -a "$TEST_LOG"; then
   echo "✅ File created: $TEST_FILE" | tee -a "$TEST_LOG"
 else

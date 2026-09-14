@@ -23,7 +23,7 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
   population — the remote's own working tree _is_ the workspace. This is what
   `ah ssh user@host` (and the `ah task --remote` alias) use unless a mode knob is
   given.
-- **`--agentfs`.** Run the remote daemon with the AgentFS overlay (copy-on-write
+- **`--agentharborfs`.** Run the remote daemon with the AgentHarborFS overlay (copy-on-write
   - snapshots) for isolation/snapshotting on the remote.
 - **`--sandbox <profile>`.** Select the sandboxed backend (overlay + a platform
   sandbox profile). NOTE: this currently enables the overlay and records the
@@ -32,7 +32,7 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
   warning is emitted. Remote-side sandbox application is tracked for a later
   milestone.
 
-`--agentfs` and `--sandbox` are mutually exclusive.
+`--agentharborfs` and `--sandbox` are mutually exclusive.
 
 ## What it does
 
@@ -41,11 +41,11 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
   ────────────────────────               ─────────────────────────────
   ah ssh user@host                       ah-remote-session-daemon
     └─ agent + 2 interpose shims  ──SSH──▶  ├─ FS service (in-place real FS,
-                                            │   or AgentFS overlay w/ --agentfs)
+                                            │   or AgentHarborFS overlay w/ --agentharborfs)
                                             └─ command-exec service (PTY)
 ```
 
-- The agent's **own** file syscalls are forwarded over SSH to the remote AgentFS
+- The agent's **own** file syscalls are forwarded over SSH to the remote AgentHarborFS
   daemon (FD-less mode — no file descriptors cross the link).
 - Commands the agent launches are executed on the remote under a PTY; their file
   I/O runs **remote-local** (against the daemon's loopback socket), so compilers
@@ -62,7 +62,7 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
   remote automatically and checksum-verified). Set
   `AH_REMOTE_SESSION_DAEMON_BIN` to point at it explicitly if it is not next to
   the `ah` binary or in the workspace `target/` directory.
-- The AgentFS interpose shim built locally (required: in remote mode there is no
+- The AgentHarborFS interpose shim built locally (required: in remote mode there is no
   local mount to fall back to). `ah ssh` / `ah task --remote` error clearly if it
   is missing.
 
@@ -90,10 +90,10 @@ AH_REMOTE_PASSWORD='…' ah ssh user@legacy-vm --password \
         --agent claude -- "..."
 ```
 
-AgentFS overlay backend (isolation / snapshots on the remote):
+AgentHarborFS overlay backend (isolation / snapshots on the remote):
 
 ```bash
-ah ssh user@build-box --agentfs --agent claude -- "..."
+ah ssh user@build-box --agentharborfs --agent claude -- "..."
 ```
 
 Windows target (WinRM — scaffolded; opening a session currently reports a
@@ -152,7 +152,7 @@ A flag always overrides the matching config default.
 
 ## Troubleshooting
 
-- **"AgentFS interpose shim not found"** — build it
+- **"AgentHarborFS interpose shim not found"** — build it
   (`just build-interpose-test-binaries`) or install the workspace artifacts;
   remote mode cannot run without it.
 - **"ah-remote-session-daemon binary not found"** — set

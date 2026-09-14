@@ -127,7 +127,7 @@ approval before they can be used with Developer ID distribution.
    - App ID: `com.agentharbor.AgentHarbor`
    - Team ID: `22N368X833`
    - Description: "AgentHarbor hosts an FSKit filesystem extension
-     (AgentFSKitExtension) that provides copy-on-write filesystem snapshots for
+     (AgentHarborFSKitExtension) that provides copy-on-write filesystem snapshots for
      AI coding agent sandboxing."
    - Apple typically responds within 1–2 weeks.
 
@@ -180,7 +180,7 @@ The build script (`scripts/build-macos-bundle.sh`) embeds provisioning profiles 
 the app bundle at these locations:
 
 - **Host app:** `AgentHarbor.app/Contents/embedded.provisionprofile`
-- **FSKit extension:** `AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile`
+- **FSKit extension:** `AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/embedded.provisionprofile`
 
 The profiles link the code signing identity to the entitlements approved by Apple.
 Without embedded profiles, the app will build and sign successfully but Gatekeeper
@@ -317,7 +317,7 @@ build-macos:
 macOS code signing must proceed **inside-out** per
 [Apple TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html):
 
-1. Sign `AgentFSKitExtension.appex` (FSKit extension, with FSKit entitlements)
+1. Sign `AgentHarborFSKitExtension.appex` (FSKit extension, with FSKit entitlements)
 2. Sign `AgentHarbor.app` (host app, with system-extension entitlements)
 3. Create DMG, sign the DMG
 
@@ -342,7 +342,7 @@ This must be **removed or narrowed** before production distribution. Apple's
 notarization may flag overly broad sandbox exceptions.
 
 See:
-`adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements`
+`adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements`
 
 ## Troubleshooting
 
@@ -402,7 +402,7 @@ To inspect an embedded provisioning profile:
 security cms -D -i AgentHarbor.app/Contents/embedded.provisionprofile
 
 # For the extension profile
-security cms -D -i AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile
+security cms -D -i AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex/Contents/embedded.provisionprofile
 ```
 
 Key fields to check:
@@ -463,10 +463,10 @@ hdiutil attach AgentHarbor.dmg
 codesign -dvvv /Volumes/AgentHarbor/AgentHarbor.app
 
 # Check extension signature
-codesign -dvvv /Volumes/AgentHarbor/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex
+codesign -dvvv /Volumes/AgentHarbor/AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex
 
 # Check entitlements
-codesign -d --entitlements - /Volumes/AgentHarbor/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex
+codesign -d --entitlements - /Volumes/AgentHarbor/AgentHarbor.app/Contents/Extensions/AgentHarborFSKitExtension.appex
 
 # Gatekeeper assessment
 spctl --assess --type execute --verbose /Volumes/AgentHarbor/AgentHarbor.app

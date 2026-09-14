@@ -526,23 +526,23 @@ pub struct SessionViewerViewModel {
     /// Activity view so both views expose the same `?` help affordance.
     pub show_shortcut_help: bool,
 
-    /// Session-Sharing M16: per-moment AgentFS filesystem-snapshot correlation
+    /// Session-Sharing M16: per-moment AgentHarborFS filesystem-snapshot correlation
     /// sourced from the M13 moment-index RPC. A follower seeking a terminal
-    /// moment resolves the correlated (or nearest) AgentFS snapshot from here so
+    /// moment resolves the correlated (or nearest) AgentHarborFS snapshot from here so
     /// it can browse the tree / diff at that moment via the
     /// `/sessions/{id}/snapshots` + `/diff` endpoints. Empty on the leader path
     /// and for moments without an FS correlation.
     moment_fs_correlation: Vec<MomentFsCorrelation>,
 }
 
-/// Session-Sharing M16: one terminal-moment ↔ AgentFS-snapshot correlation.
+/// Session-Sharing M16: one terminal-moment ↔ AgentHarborFS-snapshot correlation.
 #[derive(Debug, Clone)]
 pub struct MomentFsCorrelation {
     /// PTY byte anchor of the terminal moment (aligns with `Snapshot::anchor_byte`).
     pub anchor_byte: u64,
     /// Snapshot timestamp in nanoseconds since the UNIX epoch.
     pub ts_ns: u64,
-    /// The correlated AgentFS filesystem-snapshot id.
+    /// The correlated AgentHarborFS filesystem-snapshot id.
     pub fs_snapshot_id: String,
 }
 
@@ -707,12 +707,12 @@ impl SessionViewerViewModel {
         self.scrub_grid.as_deref()
     }
 
-    // -- Session-Sharing M16: moment ↔ AgentFS-snapshot correlation + seek control
+    // -- Session-Sharing M16: moment ↔ AgentHarborFS-snapshot correlation + seek control
 
-    /// Install the per-moment AgentFS filesystem-snapshot correlation from an
+    /// Install the per-moment AgentHarborFS filesystem-snapshot correlation from an
     /// M13 moment-index response (Session-Sharing M16). Only moments carrying a
     /// correlated `fs_snapshot_id` are retained; scrubbing to (or near) one of
-    /// them then resolves the AgentFS snapshot a follower can browse/diff.
+    /// them then resolves the AgentHarborFS snapshot a follower can browse/diff.
     /// The follower launch path calls this alongside [`Self::set_moment_source`].
     pub fn set_moment_fs_correlation(
         &mut self,
@@ -731,12 +731,12 @@ impl SessionViewerViewModel {
             .collect();
     }
 
-    /// Whether any moment carries an AgentFS filesystem-snapshot correlation.
+    /// Whether any moment carries an AgentHarborFS filesystem-snapshot correlation.
     pub fn has_fs_correlation(&self) -> bool {
         !self.moment_fs_correlation.is_empty()
     }
 
-    /// Resolve the AgentFS filesystem-snapshot a follower should browse/diff for
+    /// Resolve the AgentHarborFS filesystem-snapshot a follower should browse/diff for
     /// the terminal `moment` (Session-Sharing M16). Prefers an exact PTY-anchor
     /// correlation; otherwise falls back to the nearest correlated snapshot by
     /// byte anchor (then timestamp), so a moment without an exact FS correlation
@@ -764,7 +764,7 @@ impl SessionViewerViewModel {
             .map(|c| c.fs_snapshot_id.clone())
     }
 
-    /// The AgentFS filesystem-snapshot correlated with the moment the seek
+    /// The AgentHarborFS filesystem-snapshot correlated with the moment the seek
     /// control is currently landed on (Session-Sharing M16), or `None` when no
     /// moment is selected / no correlation exists. This is the id a follower's
     /// tree-browse or `/diff` call targets for the current moment.

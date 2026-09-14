@@ -63,8 +63,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Find the extension bundle
         // FSKit extensions should be in Extensions/, not PlugIns/
-        guard let extensionBundleURL = Bundle.main.url(forResource: "AgentFSKitExtension", withExtension: "appex", subdirectory: "Extensions") else {
-            print("Error: Could not find AgentFSKitExtension bundle")
+        guard let extensionBundleURL = Bundle.main.url(forResource: "AgentHarborFSKitExtension", withExtension: "appex", subdirectory: "Extensions") else {
+            print("Error: Could not find AgentHarborFSKitExtension bundle")
             return
         }
 

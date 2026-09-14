@@ -154,7 +154,7 @@ const contracts: readonly ScenarioContract[] = [
     sessions: ['ide-session-preview-manager', 'ide-session-preview-focused-implementation'],
     branches: ['branch-preview-focused'],
     modifiedFiles: ['README.md'],
-    timelineSnippets: ['README.md', 'agentfs://branches/branch-preview-task/config.txt'],
+    timelineSnippets: ['README.md', 'agentharborfs://branches/branch-preview-task/config.txt'],
   },
   {
     file: 'remote-branch-import.yaml',

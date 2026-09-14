@@ -2,12 +2,12 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Build script for AgentFSKitExtension
+# Build script for AgentHarborFSKitExtension
 # This script builds the Rust crates and prepares them for Swift linking
 
 set -e
 
-echo "Building AgentFS FSKit Extension dependencies..."
+echo "Building AgentHarborFS FSKit Extension dependencies..."
 
 # Get the project root (assuming this script is in apps/macos/AgentHarbor/)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,14 +31,14 @@ echo "Project root: $PROJECT_ROOT"
 # Build the Rust crates first
 echo "Building Rust crates..."
 cd "$PROJECT_ROOT"
-cargo build --release -p agentfs-fskit-sys -p agentfs-fskit-bridge -p agentfs-core -p agentfs-proto -p agentfs-ffi
+cargo build --release -p agentharborfs-fskit-sys -p agentharborfs-fskit-bridge -p agentharborfs-core -p agentharborfs-proto -p agentharborfs-ffi
 
 # Copy the built libraries to the Swift project
 echo "Copying Rust libraries to Swift project..."
 mkdir -p "$LIBS_DIR"
-cp "$TARGET_ROOT/release/libagentfs_fskit_sys.a" "$LIBS_DIR/"
-cp "$TARGET_ROOT/release/libagentfs_fskit_bridge.a" "$LIBS_DIR/"
-cp "$TARGET_ROOT/release/libagentfs_ffi.a" "$LIBS_DIR/"
+cp "$TARGET_ROOT/release/libagentharborfs_fskit_sys.a" "$LIBS_DIR/"
+cp "$TARGET_ROOT/release/libagentharborfs_fskit_bridge.a" "$LIBS_DIR/"
+cp "$TARGET_ROOT/release/libagentharborfs_ffi.a" "$LIBS_DIR/"
 
 echo "Rust build complete. Libraries are ready for Swift linking."
 echo "You can now build the Swift extension with: xcodebuild"

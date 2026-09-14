@@ -1050,7 +1050,7 @@ impl SessionStore for InMemorySessionStore {
                     parent_session_ids: request.parent_session_id.iter().cloned().collect(),
                     continues_from: None,
                     forked_from: None,
-                    agentfs_branch_id: None,
+                    agentharborfs_branch_id: None,
                     base_snapshot,
                     starting_point_selection,
                     starting_point_fallback_reason: None,
@@ -1687,7 +1687,7 @@ impl DatabaseSessionStore {
     }
 
     /// Convert API contract SessionStatus to database string
-    fn session_status_to_string(status: SessionStatus) -> String {
+    pub(crate) fn session_status_to_string(status: SessionStatus) -> String {
         match status {
             SessionStatus::Queued => "queued".to_string(),
             SessionStatus::Provisioning => "provisioning".to_string(),
@@ -1704,7 +1704,7 @@ impl DatabaseSessionStore {
     }
 
     /// Convert database string to API contract SessionStatus
-    fn string_to_session_status(s: &str) -> SessionStatus {
+    pub(crate) fn string_to_session_status(s: &str) -> SessionStatus {
         match s {
             "queued" => SessionStatus::Queued,
             "provisioning" => SessionStatus::Provisioning,
@@ -1789,7 +1789,7 @@ impl DatabaseSessionStore {
                 .forked_from
                 .as_ref()
                 .map(|fork| fork.snapshot.id.clone()),
-            agentfs_branch_id: session.session.agentfs_branch_id.clone(),
+            agentharborfs_branch_id: session.session.agentharborfs_branch_id.clone(),
             base_snapshot_id,
             head_snapshot_id: session
                 .session
@@ -1860,7 +1860,7 @@ impl DatabaseSessionStore {
                 parent_session_id,
                 moment_id: record.forked_from_moment_id.clone(),
                 snapshot,
-                branch_id: record.agentfs_branch_id.clone(),
+                branch_id: record.agentharborfs_branch_id.clone(),
             }),
             _ => None,
         };
@@ -1954,7 +1954,7 @@ impl DatabaseSessionStore {
                 parent_session_ids,
                 continues_from: record.continues_from,
                 forked_from,
-                agentfs_branch_id: record.agentfs_branch_id,
+                agentharborfs_branch_id: record.agentharborfs_branch_id,
                 base_snapshot,
                 starting_point_selection,
                 starting_point_fallback_reason: record.starting_point_fallback_reason,
@@ -1995,8 +1995,8 @@ impl DatabaseSessionStore {
         if persisted.session.forked_from.is_some() {
             cached.session.forked_from = persisted.session.forked_from;
         }
-        if persisted.session.agentfs_branch_id.is_some() {
-            cached.session.agentfs_branch_id = persisted.session.agentfs_branch_id;
+        if persisted.session.agentharborfs_branch_id.is_some() {
+            cached.session.agentharborfs_branch_id = persisted.session.agentharborfs_branch_id;
         }
         if persisted.session.base_snapshot.is_some() {
             cached.session.base_snapshot = persisted.session.base_snapshot;
@@ -2774,7 +2774,7 @@ impl SessionStore for DatabaseSessionStore {
                         parent_session_ids: request.parent_session_id.iter().cloned().collect(),
                         continues_from: None,
                         forked_from: None,
-                        agentfs_branch_id: None,
+                        agentharborfs_branch_id: None,
                         base_snapshot,
                         starting_point_selection,
                         starting_point_fallback_reason: None,
@@ -2858,7 +2858,7 @@ impl SessionStore for DatabaseSessionStore {
                         forked_from_session_id: request.parent_session_id.clone(),
                         forked_from_moment_id: None,
                         forked_from_snapshot_id: None,
-                        agentfs_branch_id: None,
+                        agentharborfs_branch_id: None,
                         base_snapshot_id: request.from_snapshot.clone(),
                         head_snapshot_id: None,
                         starting_point_selection_kind: request
@@ -3186,8 +3186,8 @@ impl SessionStore for DatabaseSessionStore {
                 if record.forked_from_snapshot_id.is_none() {
                     record.forked_from_snapshot_id = existing.forked_from_snapshot_id;
                 }
-                if record.agentfs_branch_id.is_none() {
-                    record.agentfs_branch_id = existing.agentfs_branch_id;
+                if record.agentharborfs_branch_id.is_none() {
+                    record.agentharborfs_branch_id = existing.agentharborfs_branch_id;
                 }
                 if record.base_snapshot_id.is_none() {
                     record.base_snapshot_id = existing.base_snapshot_id;
@@ -4632,7 +4632,7 @@ mod tests {
             parent_session_ids: Vec::new(),
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: Some(SnapshotReference {
                 kind: "starting-point-image".to_string(),
                 id: starting_point_id.to_string(),
@@ -5364,7 +5364,7 @@ mod tests {
                 parent_session_ids: Vec::new(),
                 continues_from: None,
                 forked_from: None,
-                agentfs_branch_id: None,
+                agentharborfs_branch_id: None,
                 base_snapshot: None,
                 starting_point_selection: None,
                 starting_point_fallback_reason: None,

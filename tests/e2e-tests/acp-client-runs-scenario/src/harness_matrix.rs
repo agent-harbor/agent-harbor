@@ -694,7 +694,7 @@ async fn run_scenario_with_harness(
             // - Matrix should test each mode with server-side provisioning
             //
             // The `working_copy_mode("in_place")` setting below bypasses auto-detection
-            // to avoid AgentFS daemon requirements, but this means we're not testing
+            // to avoid AgentHarborFS daemon requirements, but this means we're not testing
             // the full working copy mode resolution logic.
             //
             // See: rest_api_sandbox_matrix.rs module docs for detailed design notes.

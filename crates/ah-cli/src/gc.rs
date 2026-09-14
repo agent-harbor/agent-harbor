@@ -134,7 +134,9 @@ impl SnapshotVerifier for ProviderSnapshotVerifier {
         tokio::task::spawn_blocking(move || {
             let provider: Box<dyn FsSnapshotProvider> = match snapshot.provider {
                 SnapshotProviderKind::Git => Box::new(ah_fs_snapshots::GitProvider::new()),
-                SnapshotProviderKind::AgentFs => Box::new(ah_fs_snapshots::AgentFsProvider::new()),
+                SnapshotProviderKind::AgentHarborFs => {
+                    Box::new(ah_fs_snapshots::AgentHarborFsProvider::new())
+                }
                 SnapshotProviderKind::Zfs => {
                     #[cfg(feature = "zfs")]
                     {

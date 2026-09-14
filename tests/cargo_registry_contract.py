@@ -246,9 +246,9 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
     static_bypass = replace_once(
         sources.packages,
         "workspaceStaticRustPlatform.buildRustPackage rec {\n"
-        '          pname = "agentfs-fuse-musl";',
+        '          pname = "agentharborfs-fuse-musl";',
         "staticPkgs.rustPlatform.buildRustPackage rec {\n"
-        '          pname = "agentfs-fuse-musl";',
+        '          pname = "agentharborfs-fuse-musl";',
         "static builder bypass",
     )
     static_fetchurl_bypass = replace_once(

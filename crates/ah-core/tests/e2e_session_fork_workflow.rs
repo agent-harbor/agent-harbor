@@ -140,12 +140,12 @@ impl MockSnapshotProvider {
 
 impl FsSnapshotProvider for MockSnapshotProvider {
     fn kind(&self) -> SnapshotProviderKind {
-        SnapshotProviderKind::AgentFs
+        SnapshotProviderKind::AgentHarborFs
     }
 
     fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
         ProviderCapabilities {
-            kind: SnapshotProviderKind::AgentFs,
+            kind: SnapshotProviderKind::AgentHarborFs,
             score: 100,
             supports_cow_overlay: true,
             notes: vec!["Mock provider for E2E testing".to_string()],
@@ -171,7 +171,7 @@ impl FsSnapshotProvider for MockSnapshotProvider {
         Ok(PreparedWorkspace {
             exec_path: self.workspace_path.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token,
         })
     }
@@ -204,7 +204,7 @@ impl FsSnapshotProvider for MockSnapshotProvider {
         Ok(SnapshotRef {
             id: snapshot_id,
             label: label.map(String::from),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: HashMap::new(),
         })
     }
@@ -245,7 +245,7 @@ impl FsSnapshotProvider for MockSnapshotProvider {
         Ok(PreparedWorkspace {
             exec_path: self.workspace_path.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token,
         })
     }
@@ -261,7 +261,7 @@ impl FsSnapshotProvider for MockSnapshotProvider {
                 snapshot: SnapshotRef {
                     id: id.clone(),
                     label: None,
-                    provider: SnapshotProviderKind::AgentFs,
+                    provider: SnapshotProviderKind::AgentHarborFs,
                     meta: HashMap::new(),
                 },
                 created_at: 0,
@@ -400,7 +400,7 @@ fn create_test_snapshot(id: &str) -> SnapshotRef {
     SnapshotRef {
         id: id.to_string(),
         label: Some(format!("Test snapshot {}", id)),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     }
 }
@@ -1472,7 +1472,7 @@ fn e2e_session_fork_workflow_debug_formatting() {
         "Should mention SessionForker"
     );
     assert!(
-        debug_str.contains("AgentFs") || debug_str.contains("snapshot_provider"),
+        debug_str.contains("AgentHarborFs") || debug_str.contains("snapshot_provider"),
         "Should mention provider kind"
     );
     assert!(

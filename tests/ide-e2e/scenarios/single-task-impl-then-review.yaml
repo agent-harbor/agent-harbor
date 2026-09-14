@@ -241,11 +241,11 @@ editorAssertions:
   branches:
     - id: branch-single-base
       taskId: ide-task-single-001
-      mountPath: /agentfs/branches/branch-single-base
+      mountPath: /agentharborfs/branches/branch-single-base
       expectedFiles: []
     - id: branch-single-impl
       taskId: ide-task-single-001
-      mountPath: /agentfs/branches/branch-single-impl
+      mountPath: /agentharborfs/branches/branch-single-impl
       expectedFiles:
         - path: src/lib.rs
           hashAlgorithm: sha256
