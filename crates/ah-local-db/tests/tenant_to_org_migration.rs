@@ -9,8 +9,8 @@ use ah_local_db::{
     expand_postgres_org_schema, migrate_postgres_to_current,
 };
 use sha2::{Digest, Sha384};
-use sqlx::migrate::Migrator;
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
+use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AnyPool, Executor, Row};
@@ -3326,11 +3326,13 @@ async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sess
         .execute(&old)
         .await
         .expect("seed pre-rename tenant");
-    sqlx::query("INSERT INTO tasks (id, prompt, tenant_id) VALUES ('old-task', 'old prompt', $1::uuid)")
-        .bind(ORG_A)
-        .execute(&old)
-        .await
-        .expect("seed old task for session");
+    sqlx::query(
+        "INSERT INTO tasks (id, prompt, tenant_id) VALUES ('old-task', 'old prompt', $1::uuid)",
+    )
+    .bind(ORG_A)
+    .execute(&old)
+    .await
+    .expect("seed old task for session");
     sqlx::query(
         "INSERT INTO sessions (id, task_id, status, started_at, tenant_id, agentfs_branch_id) \
          VALUES ('old-session', 'old-task', 'running', '2026-09-14T00:00:00Z', $1::uuid, 'old-branch')",
@@ -3354,12 +3356,11 @@ async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sess
         .execute(&old)
         .await
         .expect("old binary writes its branch column");
-    let current_read: String = sqlx::query_scalar(
-        "SELECT agentharborfs_branch_id FROM sessions WHERE id = 'old-session'",
-    )
-    .fetch_one(&old)
-    .await
-    .expect("current binary reads old branch update");
+    let current_read: String =
+        sqlx::query_scalar("SELECT agentharborfs_branch_id FROM sessions WHERE id = 'old-session'")
+            .fetch_one(&old)
+            .await
+            .expect("current binary reads old branch update");
     assert_eq!(current_read, "old-updated");
     sqlx::query(
         "INSERT INTO tasks (id, prompt, org_id) VALUES ('current-task', 'current prompt', $1::uuid)",
@@ -3377,12 +3378,11 @@ async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sess
     .execute(&old)
     .await
     .expect("current session writer uses the canonical branch column");
-    let old_read: String = sqlx::query_scalar(
-        "SELECT agentfs_branch_id FROM sessions WHERE id = 'current-session'",
-    )
-    .fetch_one(&old)
-    .await
-    .expect("old binary reads current session branch");
+    let old_read: String =
+        sqlx::query_scalar("SELECT agentfs_branch_id FROM sessions WHERE id = 'current-session'")
+            .fetch_one(&old)
+            .await
+            .expect("old binary reads current session branch");
     assert_eq!(old_read, "current-branch");
     sqlx::query(
         "UPDATE sessions SET agentharborfs_branch_id = 'current-updated' \
@@ -3391,12 +3391,11 @@ async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sess
     .execute(&old)
     .await
     .expect("current binary updates its branch column");
-    let old_after_update: String = sqlx::query_scalar(
-        "SELECT agentfs_branch_id FROM sessions WHERE id = 'current-session'",
-    )
-    .fetch_one(&old)
-    .await
-    .expect("old binary reads current branch update");
+    let old_after_update: String =
+        sqlx::query_scalar("SELECT agentfs_branch_id FROM sessions WHERE id = 'current-session'")
+            .fetch_one(&old)
+            .await
+            .expect("old binary reads current branch update");
     assert_eq!(old_after_update, "current-updated");
     install_default_drivers();
     let current_serving_pool = AnyPoolOptions::new()
@@ -3461,7 +3460,10 @@ async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sess
     )
     .execute(&old)
     .await;
-    assert!(conflicting.is_err(), "divergent branch identity must fail closed");
+    assert!(
+        conflicting.is_err(),
+        "divergent branch identity must fail closed"
+    );
     expand_postgres_org_schema(&old)
         .await
         .expect("schema-only rerun authenticates and preserves branch values");
@@ -3469,14 +3471,16 @@ async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sess
         .run(&old)
         .await
         .expect("exact old SQLx manifest can restart after schema-only preparation");
-    let new_records: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = $1",
-    )
-    .bind(AGENTHARBORFS_RENAME_VERSION)
-    .fetch_one(&old)
-    .await
-    .expect("inspect branch rename migration metadata");
-    assert_eq!(new_records, 0, "schema-only must not record a new SQLx version");
+    let new_records: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = $1")
+            .bind(AGENTHARBORFS_RENAME_VERSION)
+            .fetch_one(&old)
+            .await
+            .expect("inspect branch rename migration metadata");
+    assert_eq!(
+        new_records, 0,
+        "schema-only must not record a new SQLx version"
+    );
     sqlx::query("ALTER TABLE sessions DISABLE TRIGGER ah_session_branch_compat")
         .execute(&old)
         .await
@@ -3539,14 +3543,13 @@ async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sess
     .await
     .expect("failed full-current preflight preserves both branch columns");
     assert_eq!(after_full_current_refusal, divergent);
-    let rename_after_refusal: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN ($1, $2)",
-    )
-    .bind(RENAME_VERSION)
-    .bind(AGENTHARBORFS_RENAME_VERSION)
-    .fetch_one(&old)
-    .await
-    .expect("failed full-current preflight preserves migration metadata");
+    let rename_after_refusal: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN ($1, $2)")
+            .bind(RENAME_VERSION)
+            .bind(AGENTHARBORFS_RENAME_VERSION)
+            .fetch_one(&old)
+            .await
+            .expect("failed full-current preflight preserves migration metadata");
     assert_eq!(rename_after_refusal, 0);
     sqlx::query(
         "UPDATE sessions SET agentharborfs_branch_id = agentfs_branch_id \
@@ -3572,7 +3575,12 @@ async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sess
     assert_eq!(sessions.len(), 3);
     let branches: Vec<_> = sessions
         .iter()
-        .map(|session| (session.id.as_str(), session.agentharborfs_branch_id.as_deref()))
+        .map(|session| {
+            (
+                session.id.as_str(),
+                session.agentharborfs_branch_id.as_deref(),
+            )
+        })
         .collect();
     assert!(branches.contains(&("old-session", Some("old-updated"))));
     assert!(branches.contains(&("current-session", Some("current-updated"))));

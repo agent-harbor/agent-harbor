@@ -1522,10 +1522,12 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     .execute(&cluster_admin)
     .await
     .expect("create production-shaped migration principal");
-    sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER {migration_role}"))
-        .execute(&cluster_admin)
-        .await
-        .expect("create migration-owned database");
+    sqlx::raw_sql(&format!(
+        "CREATE DATABASE {database} OWNER {migration_role}"
+    ))
+    .execute(&cluster_admin)
+    .await
+    .expect("create migration-owned database");
     cluster_admin.close().await;
 
     let url = url_with_database(&admin_url, &database);
@@ -1578,9 +1580,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     .expect("bootstrap externally owned production role and crypto foundation");
 
     let mut restricted_url = url::Url::parse(&url).expect("parse migration database URL");
-    restricted_url
-        .set_username(&migration_role)
-        .expect("set migration principal");
+    restricted_url.set_username(&migration_role).expect("set migration principal");
     restricted_url
         .set_password(Some("migrationpw"))
         .expect("set migration password");
