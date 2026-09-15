@@ -1503,6 +1503,213 @@ async fn migrator_full_current_is_explicit_and_records_rename() {
 }
 
 #[tokio::test]
+async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() {
+    let mut log =
+        TestLog::new("migrator_reconciles_delivery_role_as_restricted_createrole_principal");
+    let admin_url = required_postgres_url(&log);
+    let suffix = uniq();
+    let database = format!("ahmigrate_restricted_role_{suffix}");
+    let migration_role = format!("ahmigrate_owner_{suffix}");
+    let names = platform_names_in_product_schema(&suffix);
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+
+    let cluster_admin = admin_pool(&admin_url).await;
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {migration_role} LOGIN PASSWORD 'migrationpw' \
+           CREATEROLE NOSUPERUSER NOCREATEDB NOREPLICATION NOBYPASSRLS"
+    ))
+    .execute(&cluster_admin)
+    .await
+    .expect("create production-shaped migration principal");
+    sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER {migration_role}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("create migration-owned database");
+    cluster_admin.close().await;
+
+    let url = url_with_database(&admin_url, &database);
+    let bootstrap = admin_pool(&url).await;
+    sqlx::raw_sql(&format!(
+        "DO $bootstrap$ \
+         BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{}') THEN \
+             CREATE ROLE {} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+           END IF; \
+         END $bootstrap$; \
+         CREATE ROLE {} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         CREATE ROLE {} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         GRANT {} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {} TO {} WITH ADMIN FALSE, SET TRUE, INHERIT TRUE; \
+         CREATE SCHEMA IF NOT EXISTS {}; \
+         CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA {}; \
+         REVOKE ALL ON SCHEMA {} FROM PUBLIC; \
+         GRANT USAGE ON SCHEMA {} TO {}; \
+         REVOKE ALL ON FUNCTION {}.hmac(BYTEA, BYTEA, TEXT) FROM PUBLIC; \
+         GRANT EXECUTE ON FUNCTION {}.hmac(BYTEA, BYTEA, TEXT) TO {}",
+        names.crypto_executor,
+        names.crypto_executor,
+        names.owner,
+        names.request,
+        names.worker,
+        names.maintenance,
+        names.owner,
+        names.request,
+        names.worker,
+        names.maintenance,
+        names.crypto_executor,
+        names.owner,
+        names.crypto_schema,
+        names.crypto_schema,
+        names.crypto_schema,
+        names.crypto_schema,
+        names.crypto_executor,
+        names.crypto_schema,
+        names.crypto_schema,
+        names.crypto_executor,
+    ))
+    .execute(&bootstrap)
+    .await
+    .expect("bootstrap externally owned production role and crypto foundation");
+
+    let mut restricted_url = url::Url::parse(&url).expect("parse migration database URL");
+    restricted_url
+        .set_username(&migration_role)
+        .expect("set migration principal");
+    restricted_url
+        .set_password(Some("migrationpw"))
+        .expect("set migration password");
+    let restricted_url = restricted_url.to_string();
+    let config = || MigrationConfig {
+        migration_database_url: restricted_url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(config())
+        .await
+        .expect("restricted CREATEROLE migration principal must converge the delivery role");
+    log.record("restricted migration created and converged the safe delivery role");
+
+    let creator_edge_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_auth_members membership \
+         JOIN pg_roles granted ON granted.oid = membership.roleid \
+         JOIN pg_roles member ON member.oid = membership.member \
+         JOIN pg_roles grantor ON grantor.oid = membership.grantor \
+         WHERE granted.rolname = $1 AND member.rolname = $2 \
+           AND membership.admin_option \
+           AND NOT membership.inherit_option AND NOT membership.set_option \
+           AND grantor.rolsuper",
+    )
+    .bind(&delivery_worker)
+    .bind(&migration_role)
+    .fetch_one(&bootstrap)
+    .await
+    .expect("inspect PostgreSQL 16 implicit creator membership");
+    assert_eq!(
+        creator_edge_count, 1,
+        "restricted creator must retain one exact inert administrator edge"
+    );
+
+    let drift_role = format!("delivery_drift_{suffix}");
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {drift_role} NOLOGIN NOSUPERUSER NOBYPASSRLS \
+           NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         ALTER ROLE {delivery_worker} BYPASSRLS"
+    ))
+    .execute(&bootstrap)
+    .await
+    .expect("inject unsafe delivery-role posture");
+    let restricted = admin_pool(&restricted_url).await;
+    sqlx::raw_sql(&format!(
+        "GRANT {delivery_worker} TO {drift_role} \
+           WITH ADMIN FALSE, SET TRUE, INHERIT TRUE"
+    ))
+    .execute(&restricted)
+    .await
+    .expect("inject creator-revocable delivery member drift");
+    restricted.close().await;
+    assert_eq!(
+        run_migration(config()).await,
+        Err(MigrationError::PlatformMigration),
+        "an elevated existing delivery role must fail closed"
+    );
+    let hostile_posture: (bool, i64) = sqlx::query_as(
+        "SELECT role.rolbypassrls, \
+                (SELECT COUNT(*) FROM pg_auth_members membership \
+                 JOIN pg_roles member ON member.oid = membership.member \
+                 WHERE membership.roleid = role.oid AND member.rolname = $2) \
+         FROM pg_roles role WHERE role.rolname = $1",
+    )
+    .bind(&delivery_worker)
+    .bind(&drift_role)
+    .fetch_one(&bootstrap)
+    .await
+    .expect("inspect rejected unsafe delivery role");
+    assert_eq!(
+        hostile_posture,
+        (true, 1),
+        "rejected unsafe posture must not be partially reconciled"
+    );
+
+    sqlx::raw_sql(&format!("ALTER ROLE {delivery_worker} NOBYPASSRLS"))
+        .execute(&bootstrap)
+        .await
+        .expect("repair hostile privileged bit as administrator");
+    run_migration(config())
+        .await
+        .expect("restricted migration must resume after external privilege repair");
+    let exact_posture: (bool, bool, i64, i64, i64) = sqlx::query_as(
+        "SELECT role.rolcanlogin AND role.rolinherit \
+                  AND NOT role.rolsuper AND NOT role.rolcreatedb \
+                  AND NOT role.rolcreaterole AND NOT role.rolreplication \
+                  AND NOT role.rolbypassrls, \
+                migration.rolcreaterole AND NOT migration.rolsuper \
+                  AND NOT migration.rolbypassrls AND NOT migration.rolreplication, \
+                (SELECT COUNT(*) FROM pg_auth_members membership \
+                 JOIN pg_roles parent ON parent.oid = membership.roleid \
+                 WHERE membership.member = role.oid AND parent.rolname = $3 \
+                   AND NOT membership.admin_option \
+                   AND membership.inherit_option AND membership.set_option), \
+                (SELECT COUNT(*) FROM pg_auth_members membership \
+                 WHERE membership.member = role.oid OR membership.roleid = role.oid), \
+                (SELECT COUNT(*) FROM pg_auth_members membership \
+                 JOIN pg_roles member ON member.oid = membership.member \
+                 JOIN pg_roles grantor ON grantor.oid = membership.grantor \
+                 WHERE membership.roleid = role.oid AND member.rolname = $2 \
+                   AND membership.admin_option \
+                   AND NOT membership.inherit_option AND NOT membership.set_option \
+                   AND grantor.rolsuper) \
+         FROM pg_roles role CROSS JOIN pg_roles migration \
+         WHERE role.rolname = $1 AND migration.rolname = $2",
+    )
+    .bind(&delivery_worker)
+    .bind(&migration_role)
+    .bind(&names.worker)
+    .fetch_one(&bootstrap)
+    .await
+    .expect("inspect exact restricted migration result");
+    assert_eq!(exact_posture, (true, true, 1, 2, 1));
+    bootstrap.close().await;
+
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+    let cluster_admin = admin_pool(&admin_url).await;
+    sqlx::raw_sql(&format!("DROP ROLE {drift_role}, {migration_role}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("drop restricted migration principal");
+    cluster_admin.close().await;
+}
+
+#[tokio::test]
 async fn migrator_forces_tenant_isolation_on_durable_session_delivery_operations() {
     let mut log =
         TestLog::new("migrator_forces_tenant_isolation_on_durable_session_delivery_operations");
@@ -1580,7 +1787,7 @@ async fn migrator_forces_tenant_isolation_on_durable_session_delivery_operations
     .fetch_one(&inspect)
     .await
     .expect("inspect durable approval-audit RLS posture");
-    let worker_role_posture: (bool, bool, i64, i64) = sqlx::query_as(
+    let worker_role_posture: (bool, bool, i64, bool) = sqlx::query_as(
         "SELECT delivery.rolcanlogin, \
                 NOT delivery.rolsuper AND NOT delivery.rolbypassrls \
                   AND NOT delivery.rolcreatedb AND NOT delivery.rolcreaterole \
@@ -1590,8 +1797,19 @@ async fn migrator_forces_tenant_isolation_on_durable_session_delivery_operations
                  WHERE membership.member = delivery.oid AND parent.rolname = $2 \
                    AND NOT membership.admin_option \
                    AND membership.inherit_option AND membership.set_option), \
-                (SELECT COUNT(*) FROM pg_catalog.pg_auth_members membership \
-                 WHERE membership.roleid = delivery.oid) \
+                (NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                             WHERE membership.roleid = delivery.oid) \
+                 OR ( \
+                   (SELECT COUNT(*) FROM pg_catalog.pg_auth_members membership \
+                    WHERE membership.roleid = delivery.oid) = 1 \
+                   AND EXISTS ( \
+                     SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                     JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+                     WHERE membership.roleid = delivery.oid \
+                       AND membership.admin_option \
+                       AND NOT membership.inherit_option \
+                       AND NOT membership.set_option \
+                       AND grantor.rolsuper))) \
          FROM pg_catalog.pg_roles delivery WHERE delivery.rolname = $1",
     )
     .bind(&delivery_worker)
@@ -1745,8 +1963,8 @@ async fn migrator_forces_tenant_isolation_on_durable_session_delivery_operations
     assert_eq!(audit_posture, (true, true, 3, 3));
     assert_eq!(
         worker_role_posture,
-        (true, true, 1, 0),
-        "the direct delivery login must inherit exactly the platform worker; the platform worker must not inherit delivery authority"
+        (true, true, 1, true),
+        "the direct delivery login must inherit exactly the platform worker and have at most one inert bootstrap-superuser-granted creator member"
     );
     assert_eq!(visible, vec!["delivery-a".to_string()]);
     assert_eq!(request_audit_visible, vec!["seed-audit-a".to_string()]);

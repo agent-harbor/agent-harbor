@@ -468,22 +468,95 @@ ah_linux_vm_install_agentharborfs_daemon_systemd_override() {
     agentharborfs_group=ah-enroll-client
   fi
 
-  sudo -n install -d -m 0755 /usr/local/bin
-  sudo -n install -m 0755 "$daemon_source" /usr/local/bin/agentharborfs-daemon
+  sudo -n install -d -o root -g root -m 0755 /usr/local/bin
+  sudo -n install -o root -g root -m 0755 \
+    "$daemon_source" /usr/local/bin/agentharborfs-daemon
   sudo -n install -d -o root -g "$agentharborfs_group" -m 2750 /var/lib/agentharborfs-daemon
   sudo -n install -d -o root -g root -m 0750 /var/lib/agentharborfs-daemon/backstore
-  sudo -n install -d -m 0755 "$override_root/agentharborfs-daemon.service.d"
-  sudo -n tee "$override_root/agentharborfs-daemon.service.d/10-local-agentharborfs-daemon.conf" >/dev/null <<'UNIT'
+  # The setgid state directory propagates its bit to newly created children;
+  # clear it explicitly so the root-only backstore remains exactly 0750.
+  sudo -n chmod g-s /var/lib/agentharborfs-daemon/backstore
+  sudo -n install -d -o root -g root -m 0755 "$override_root/multi-user.target.d"
+
+  # A drop-in cannot create a unit that is absent from a stale Layer-2 image.
+  # Install a complete compatibility unit at the highest-priority mutable
+  # systemd location selected above. The target drop-in provides persistent
+  # boot activation even when NixOS keeps /etc/systemd/system immutable and
+  # systemctl can therefore only create a runtime enablement symlink.
+  local unit_path="$override_root/agentharborfs-daemon.service"
+  local unit_tmp=""
+  unit_tmp="$(mktemp)"
+  cat >"$unit_tmp" <<'UNIT'
+[Unit]
+Description=AgentHarborFS control-plane daemon (in-VM compatibility unit)
+Documentation=https://github.com/blocksense-network/agent-harbor
+After=local-fs.target
+ConditionPathIsExecutable=/usr/local/bin/agentharborfs-daemon
+
 [Service]
-ExecStart=
-ExecStartPre=/run/current-system/sw/bin/sh -c 'agentharborfs_group=root; if /run/current-system/sw/bin/getent group ah-enroll-client >/dev/null 2>&1; then agentharborfs_group=ah-enroll-client; fi; /run/current-system/sw/bin/install -d -o root -g "$agentharborfs_group" -m 2750 /var/lib/agentharborfs-daemon; /run/current-system/sw/bin/install -d -o root -g root -m 0750 /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/rm -f /var/lib/agentharborfs-daemon/agentharborfs.sock'
+Type=simple
+ExecStartPre=/run/current-system/sw/bin/sh -c 'agentharborfs_group=root; if /run/current-system/sw/bin/getent group ah-enroll-client >/dev/null 2>&1; then agentharborfs_group=ah-enroll-client; fi; /run/current-system/sw/bin/install -d -o root -g "$agentharborfs_group" -m 2750 /var/lib/agentharborfs-daemon; /run/current-system/sw/bin/install -d -o root -g root -m 0750 /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/chmod g-s /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/rm -f /var/lib/agentharborfs-daemon/agentharborfs.sock'
 ExecStart=/usr/local/bin/agentharborfs-daemon /var/lib/agentharborfs-daemon/agentharborfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentharborfs-daemon/backstore
+User=root
+Group=root
+Restart=on-failure
+RestartSec=5
 UMask=0007
+ProtectSystem=strict
+ProtectHome=false
+PrivateTmp=false
+ReadWritePaths=/var/lib/agentharborfs-daemon /run
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agentharborfs-daemon
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
 UNIT
+  if ! sudo -n install -o root -g root -m 0644 "$unit_tmp" "$unit_path"; then
+    rm -f "$unit_tmp"
+    echo "FAIL: cannot install root-owned agentharborfs-daemon compatibility unit at '$unit_path'" >&2
+    return 6
+  fi
+  rm -f "$unit_tmp"
+
+  local target_dropin="$override_root/multi-user.target.d/50-agentharborfs-daemon.conf"
+  unit_tmp="$(mktemp)"
+  cat >"$unit_tmp" <<'UNIT'
+[Unit]
+Wants=agentharborfs-daemon.service
+UNIT
+  if ! sudo -n install -o root -g root -m 0644 "$unit_tmp" "$target_dropin"; then
+    rm -f "$unit_tmp"
+    echo "FAIL: cannot install persistent agentharborfs-daemon target dependency at '$target_dropin'" >&2
+    return 6
+  fi
+  rm -f "$unit_tmp"
+
+  # Remove the obsolete bootstrap-owned drop-in. Leaving it in place would
+  # append a second ExecStartPre to the complete compatibility unit.
+  sudo -n rm -f \
+    "$override_root/agentharborfs-daemon.service.d/10-local-agentharborfs-daemon.conf"
 
   ah_linux_vm_agentharborfs_systemctl "$build_policy" "daemon-reload" daemon-reload
+  local loaded_fragment=""
+  loaded_fragment="$(ah_linux_vm_agentharborfs_systemctl \
+    "$build_policy" \
+    "unit load check" \
+    show --property=FragmentPath --value agentharborfs-daemon.service)"
+  if [[ "$loaded_fragment" != "$unit_path" ]]; then
+    if [[ "$build_policy" == "no-build" ]]; then
+      echo "WARN: deferring strict agentharborfs-daemon unit-path verification until after nix develop warmup (loaded '$loaded_fragment', expected '$unit_path')" >&2
+      return 0
+    fi
+    echo "FAIL: systemd loaded agentharborfs-daemon.service from '$loaded_fragment', expected '$unit_path'" >&2
+    return 6
+  fi
   ah_linux_vm_agentharborfs_systemctl "$build_policy" "reset-failed" reset-failed agentharborfs-daemon.service
-  ah_linux_vm_agentharborfs_systemctl "$build_policy" "enable/start" enable --now agentharborfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "runtime enable" enable --runtime agentharborfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "restart" restart agentharborfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "enabled check" is-enabled --quiet agentharborfs-daemon.service
   ah_linux_vm_agentharborfs_systemctl "$build_policy" "active check" is-active --quiet agentharborfs-daemon.service
 
   if [[ "$build_policy" == "no-build" ]]; then

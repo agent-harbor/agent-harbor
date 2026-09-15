@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Operationalize explicit reconciliation decisions and alerting for uncertain deliveries; ambiguity remains quarantined and is never retried automatically.
-  :last_updated: 2026-09-11
+  :last_updated: 2026-09-15
   :current_milestone: M1 delivery-integrity corrective work completed and verified
   :executive_summary: The M1 corrective work restores durable ordered Session input before transport, integrates REST delivery with resume/materialization, requires an explicit structured-prompt consumer, and uses stable acknowledged operations that quarantine ambiguous suggestion and Manager-answer outcomes. SQLite, PostgreSQL, production REST, and real launcher socket paths are verified; no exactly-once claim is made for outcomes awaiting explicit reconciliation.
   :END:
@@ -110,8 +110,13 @@
       cannot expire later claims and a newer live claim cannot be stolen.
     - Hosted PostgreSQL uses a directly authenticated =ah_session_delivery_worker= LOGIN. It is
       the one-way child of the platform =ah_worker= role, has exact product-table ACLs and FORCE
-      RLS policies, and is validated before background startup. Migration converges role posture
-      but never provisions a password, certificate, or managed-database credential.
+      RLS policies, and is validated before background startup. A constrained =CREATEROLE=
+      migration principal creates it with safe privileged bits, refuses an existing elevated
+      role, and converges only its permitted LOGIN/INHERIT attributes plus exact operational
+      membership. PostgreSQL 16's implicit creator edge is accepted only when it is the sole
+      delivery-role member and has =ADMIN TRUE, INHERIT FALSE, SET FALSE= from a superuser
+      grantor; zero creator edges is valid for older PostgreSQL or superuser-created roles. It
+      never provisions a password, certificate, or managed-database credential.
     - Finalized history projects SQL first, then strict AHR, cache, broadcast, and durable parent
       fanout using stable operation/index identities. Concurrent recovery waits for the real
       publication result, cross-process AHR writes use a per-session advisory file lock, and a
@@ -132,6 +137,11 @@
       completed M2 implementation behind the =SessionResumer= / =RestSessionResumer= seams.
 
 *** Verification
+    - test_name: migrator_reconciles_delivery_role_as_restricted_createrole_principal
+      description: A real PostgreSQL migration under a non-superuser CREATEROLE database owner preserves the exact inert PostgreSQL 16 creator edge, removes hostile extra membership, rejects elevated role bits without partial reconciliation, and converges the exact worker parent
+      status: pending
+      file: crates/ah-migrate/tests/migration_pg.rs
+
     - test_name: test_deliver_live_pushes_to_agent
       description: deliver() on a Live session durably appends the message before pushing it to the running agent
       status: passing

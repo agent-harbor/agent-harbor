@@ -357,9 +357,11 @@ const REAL_HOSTED_PORTED_WORKER_NON_RLS_TABLES: &[&str] =
 type HostedSessionDeliveryPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 
 /// The product delivery role is a deliberately narrow child of the pinned
-/// platform worker. Reject arbitrary inherited authority and reject any role
-/// that can assume the delivery identity: either form would make the product
-/// relation-local grants broader than the audited role name suggests.
+/// platform worker. Reject arbitrary inherited authority. PostgreSQL 16 may
+/// retain one inert creator edge (`ADMIN`, but neither `INHERIT` nor `SET`),
+/// granted by a bootstrap superuser; that edge conveys no serving authority
+/// and is required by a constrained creator to administer the role. No other
+/// role may assume or inherit the delivery identity.
 async fn validate_real_hosted_delivery_worker_role(
     pool: &sqlx::AnyPool,
     platform_worker_role: &str,
@@ -377,8 +379,20 @@ async fn validate_real_hosted_delivery_worker_role(
                   WHERE membership.member = role.oid AND parent.rolname = $2 \
                     AND NOT membership.admin_option \
                     AND membership.inherit_option AND membership.set_option) \
-                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership \
-                                WHERE membership.roleid = role.oid) \
+                AND ( \
+                  NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                              WHERE membership.roleid = role.oid) \
+                  OR ( \
+                    (SELECT COUNT(*) FROM pg_catalog.pg_auth_members membership \
+                     WHERE membership.roleid = role.oid) = 1 \
+                    AND EXISTS ( \
+                      SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                      JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+                      WHERE membership.roleid = role.oid \
+                        AND membership.admin_option \
+                        AND NOT membership.inherit_option \
+                        AND NOT membership.set_option \
+                        AND grantor.rolsuper))) \
          FROM pg_catalog.pg_roles role WHERE role.rolname = $1",
     )
     .bind(delivery_worker_role)
