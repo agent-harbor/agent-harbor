@@ -2,11 +2,35 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Regenerate EVERY Cargo lockfile in this repository in one operation.
+# Regenerate the lockfiles of this repository's FIRST-PARTY Cargo workspaces --
+# the ones listed in `check-cargo-lock.py`'s DEFAULT_WORKSPACES -- in one
+# operation. Today that is the root workspace and the `platform/` submodule.
+#
+# What it does NOT cover, and why
+# -------------------------------
+# Two other tracked `Cargo.lock` files exist. Both are deliberately outside the
+# scope of this script because each is its own workspace root (confirm with
+# `cargo locate-project --workspace --manifest-path <manifest>`) and therefore
+# does not share the root `[workspace.package] version` that couples the locks
+# below. A root version bump cannot invalidate them:
+#
+#     crates/cargo-test-catalog/tests/fixtures/golden-test-crate/Cargo.lock
+#         A cargo-test-catalog fixture that declares an empty `[workspace]`
+#         table on purpose ("Mark this as a standalone package, not part of the
+#         parent workspace") and pins its own `version = "0.1.0"` rather than
+#         inheriting the workspace one. It is test input, not shipped code.
+#
+#     vendor/agent-client-protocol-schema/Cargo.lock
+#         Vendored third-party source. `vendor` is in the root workspace's
+#         `exclude` list; the lock ships with the upstream crate and is not ours
+#         to regenerate.
+#
+# Add a workspace to DEFAULT_WORKSPACES only if it is first-party AND its lock
+# is coupled to the root version; this script then picks it up automatically.
 #
 # Why this exists
 # ---------------
-# This repository contains two Cargo workspaces, not one:
+# This repository contains two first-party Cargo workspaces, not one:
 #
 #     Cargo.toml              the root workspace
 #     platform/Cargo.toml     the commercial workspace, a git SUBMODULE
@@ -186,13 +210,16 @@ def refresh(manifest: Path, *, cargo: str = "cargo", offline: bool = True) -> bo
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Regenerate every Cargo lockfile in this repository together."
+        description=(
+            "Regenerate the lockfiles of this repository's first-party Cargo "
+            "workspaces (root + platform/) together."
+        )
     )
     parser.add_argument(
         "manifests",
         nargs="*",
         default=None,
-        help="manifest paths to refresh (default: every workspace in the repo)",
+        help="manifest paths to refresh (default: every workspace in DEFAULT_WORKSPACES)",
     )
     parser.add_argument("--cargo", default="cargo", help="cargo binary to invoke")
     parser.add_argument(

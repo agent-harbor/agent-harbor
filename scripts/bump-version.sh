@@ -8,7 +8,8 @@
 #   - Cargo.toml (workspace.package.version)
 #   - All project package.json files
 #   - macOS Info.plist files (CFBundleShortVersionString and CFBundleVersion)
-#   - EVERY Cargo.lock in the repository (root + the platform/ submodule)
+#   - The lockfiles of both first-party Cargo workspaces: the root Cargo.lock
+#     and platform/Cargo.lock (via scripts/refresh-cargo-locks.py)
 #
 # The lockfile step is not optional bookkeeping. `platform/` is a separate Cargo
 # workspace that depends on root crates by relative path, so the workspace
@@ -16,6 +17,11 @@
 # Bumping the version without refreshing both leaves the platform lock pinning
 # the OLD version, which fails `scripts/hooks/check-cargo-lock.py` on every
 # subsequent commit (this is what happened at 0.4.0 -> 0.5.0, e214be408).
+#
+# The repository's other tracked lockfiles are intentionally untouched: the
+# golden-test-crate fixture and the vendored agent-client-protocol-schema are
+# each their own workspace root, so neither carries the workspace version and
+# neither can be invalidated by a bump. See refresh-cargo-locks.py's header.
 #
 # Usage:
 #   ./scripts/bump-version.sh <major|minor|patch>
@@ -238,7 +244,9 @@ update_info_plist() {
   success "  Updated $file (${short_version}, build ${new_build})"
 }
 
-# Regenerate every Cargo lockfile so no lock keeps pinning the old version.
+# Regenerate both first-party Cargo lockfiles so neither keeps pinning the old
+# version. (The fixture and vendored locks are separate workspace roots that do
+# not carry the workspace version -- see refresh-cargo-locks.py's header.)
 #
 # Hard failure on purpose. The alternative — warn and continue — produces a
 # commit whose root lock says the new version and whose platform lock says the
@@ -253,7 +261,7 @@ refresh_cargo_locks() {
     error "Fix the problem above and re-run, or revert with: git checkout -- ."
     exit 1
   fi
-  success "  Refreshed every Cargo.lock"
+  success "  Refreshed the root and platform/ Cargo.lock files"
 }
 
 # Main logic

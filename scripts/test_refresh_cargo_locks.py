@@ -51,8 +51,13 @@ HOOK_CONFIGS = (
     ROOT / ".pre-commit-config.yaml",
     ROOT / "scripts" / "windows-devenv" / "pre-commit-config.yaml",
 )
+# `scripts/hooks/check-cargo-lock.py` is in this list because the refresher
+# imports DEFAULT_WORKSPACES from it: editing the workspace list there changes
+# what `refresh-cargo-locks.py` regenerates without touching the refresher at
+# all, so it is precisely the edit that must re-run these tests.
 REFRESHER_FILES_PATTERN = (
-    r"^(?:\.pre-commit-config\.yaml|Justfile|scripts/refresh-cargo-locks\.py|"
+    r"^(?:\.pre-commit-config\.yaml|Justfile|scripts/hooks/check-cargo-lock\.py|"
+    r"scripts/refresh-cargo-locks\.py|"
     r"scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|"
     r"scripts/windows-devenv/pre-commit-config\.yaml)$"
 )
@@ -558,6 +563,9 @@ class ThisRepositoryTests(LoggedRefresherTestCase):
             "scripts/refresh-cargo-locks.py",
             "scripts/test_refresh_cargo_locks.py",
             "scripts/bump-version.sh",
+            # The gate owns DEFAULT_WORKSPACES, which the refresher imports; an
+            # edit there must re-run these tests. See REFRESHER_FILES_PATTERN.
+            "scripts/hooks/check-cargo-lock.py",
             ".pre-commit-config.yaml",
             "scripts/windows-devenv/pre-commit-config.yaml",
         ):
@@ -565,7 +573,14 @@ class ThisRepositoryTests(LoggedRefresherTestCase):
                 pattern.search(candidate),
                 self.detail(f"the refresher hook does not match {candidate}"),
             )
-        for candidate in ("scripts/bump-image-version.sh", "x/Justfile", "Justfile.bak"):
+        for candidate in (
+            "scripts/bump-image-version.sh",
+            "x/Justfile",
+            "Justfile.bak",
+            # The gate alternative is anchored at `scripts/`, not floating.
+            "hooks/check-cargo-lock.py",
+            "scripts/hooks/check-cargo-lock.py.bak",
+        ):
             self.assertIsNone(
                 pattern.search(candidate),
                 self.detail(f"the refresher hook unexpectedly matches {candidate}"),
