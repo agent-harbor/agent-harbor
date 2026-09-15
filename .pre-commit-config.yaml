@@ -125,6 +125,20 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
         pass_filenames: false
 
+      - id: verify-cargo-lock-refresher
+        name: verify both Cargo lockfiles are refreshed together
+        # The repair side of cargo-lock-is-locked. `platform/` is a separate
+        # Cargo workspace that pins the root [workspace.package] version through
+        # relative path dependencies, so a root version bump invalidates BOTH
+        # lockfiles while `cargo update -w` refreshes only one -- which is how
+        # the 0.5.0 bump (e214be408) left nine 0.4.0 pins in platform/Cargo.lock
+        # and held this very hook red. These tests run the coupling against a
+        # throwaway two-workspace fixture; they never touch the real locks.
+        entry: python3 -m unittest scripts.test_refresh_cargo_locks
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/refresh-cargo-locks\.py|scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|scripts/windows-devenv/pre-commit-config\.yaml)$
+        pass_filenames: false
+
       - id: verify-rust-gates-locked
         name: verify Rust gates preserve Cargo.lock
         entry: >-

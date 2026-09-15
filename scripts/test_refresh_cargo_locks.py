@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Regression tests for the two-workspace Cargo lockfile refresher.
+
+These reproduce the 0.4.0 -> 0.5.0 defect (commit e214be408) in miniature: a
+root workspace whose `[workspace.package] version` is bumped, and a nested
+second workspace that consumes the root crate by relative path and therefore
+pins that version in its OWN lockfile. The interesting assertion is not that
+the root lock moved -- `cargo update -w` already did that, and the bug shipped
+anyway -- but that the SECOND lock moved with it and still satisfies
+`cargo metadata --locked`.
+
+Everything runs against a throwaway fixture tree; the repository's real
+lockfiles and the `platform/` submodule are never written to.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import unittest
+from pathlib import Path
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+MODULE_PATH = ROOT / "scripts" / "refresh-cargo-locks.py"
+SPEC = importlib.util.spec_from_file_location("refresh_cargo_locks", MODULE_PATH)
+assert SPEC is not None and SPEC.loader is not None
+refresh_cargo_locks = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(refresh_cargo_locks)
+
+check_cargo_lock = refresh_cargo_locks.check_cargo_lock
+
+CARGO = os.environ.get("CARGO") or shutil.which("cargo")
+if CARGO is None:
+    raise RuntimeError("cargo is required to verify the Cargo lockfile refresher")
+
+HOOK_CONFIGS = (
+    ROOT / ".pre-commit-config.yaml",
+    ROOT / "scripts" / "windows-devenv" / "pre-commit-config.yaml",
+)
+REFRESHER_FILES_PATTERN = (
+    r"^(?:\.pre-commit-config\.yaml|Justfile|scripts/refresh-cargo-locks\.py|"
+    r"scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|"
+    r"scripts/windows-devenv/pre-commit-config\.yaml)$"
+)
+
+INITIAL_VERSION = "0.4.0"
+BUMPED_VERSION = "0.5.0"
+
+# The fixture mirrors the real topology: a root workspace whose members inherit
+# `version.workspace = true`, a nested workspace that is NOT a member of it, and
+# a relative path dependency crossing from the nested workspace back into the
+# root one. `third-party-stand-in` models a dependency whose version the bump
+# must NOT touch; it is a local path crate so the fixture needs no network.
+ROOT_MANIFEST = f"""\
+[workspace]
+members = ["crates/shared", "crates/third-party-stand-in"]
+resolver = "2"
+
+[workspace.package]
+version = "{INITIAL_VERSION}"
+edition = "2021"
+"""
+
+SHARED_MANIFEST = """\
+[package]
+name = "shared"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+third-party-stand-in = { path = "../third-party-stand-in" }
+"""
+
+THIRD_PARTY_MANIFEST = """\
+[package]
+name = "third-party-stand-in"
+version = "1.2.3"
+edition = "2021"
+"""
+
+PLATFORM_MANIFEST = """\
+[workspace]
+members = ["crates/downstream"]
+resolver = "2"
+"""
+
+DOWNSTREAM_MANIFEST = """\
+[package]
+name = "downstream"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+shared = { path = "../../../crates/shared" }
+"""
+
+
+def _log_size(log_path: Path) -> int:
+    return log_path.stat().st_size if log_path.exists() else 0
+
+
+def _write_crate(directory: Path, manifest: str) -> None:
+    (directory / "src").mkdir(parents=True, exist_ok=True)
+    (directory / "src" / "lib.rs").write_text("", encoding="utf-8", newline="\n")
+    (directory / "Cargo.toml").write_text(manifest, encoding="utf-8", newline="\n")
+
+
+def _locked_version(lock: Path, name: str) -> str:
+    """Return the single locked version of ``name`` in ``lock``."""
+
+    document = tomllib.loads(lock.read_text(encoding="utf-8"))
+    matches = [
+        package for package in document.get("package", []) if package.get("name") == name
+    ]
+    if len(matches) != 1:
+        raise AssertionError(f"expected one {name!r} package in {lock}, found {len(matches)}")
+    return matches[0]["version"]
+
+
+def _locked_versions(lock: Path) -> dict[str, str]:
+    document = tomllib.loads(lock.read_text(encoding="utf-8"))
+    return {package["name"]: package["version"] for package in document.get("package", [])}
+
+
+class LoggedRefresherTestCase(unittest.TestCase):
+    """Capture complete command output without printing it on success."""
+
+    def setUp(self) -> None:
+        log_dir = ROOT / "target" / "test-logs" / "cargo-lock-refresh"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = self.id().rsplit(".", 1)[-1]
+        self.log_path = log_dir / f"{safe_name}-{os.getpid()}-{time.time_ns()}.log"
+        self.log_path.write_text(f"test={self.id()}\n", encoding="utf-8", newline="\n")
+        self.addCleanup(self._report_log_on_failure)
+
+    def _report_log_on_failure(self) -> None:
+        result = self._outcome.result
+        failed_tests = (*result.failures, *result.errors)
+        if any(test is self for test, _ in failed_tests):
+            print(
+                f"log={self.log_path} ({_log_size(self.log_path)} bytes)",
+                file=sys.stderr,
+            )
+
+    def record(self, label: str, result: subprocess.CompletedProcess) -> None:
+        with self.log_path.open("a", encoding="utf-8", newline="\n") as log:
+            log.write(
+                f"\n[{label}]\ncommand={result.args!r}\nreturncode={result.returncode}\n"
+                f"--- stdout ---\n{result.stdout or ''}\n"
+                f"--- stderr ---\n{result.stderr or ''}\n"
+            )
+
+    def note(self, label: str, value: object) -> None:
+        with self.log_path.open("a", encoding="utf-8", newline="\n") as log:
+            log.write(f"\n[{label}]\n{value}\n")
+
+    def detail(self, message: str) -> str:
+        return f"{message}; log={self.log_path} ({_log_size(self.log_path)} bytes)"
+
+
+class TwoWorkspaceFixture:
+    """A miniature of this repository: two workspaces, one path dependency.
+
+    ``scripts/`` is copied in wholesale for the scripts under test, so the
+    refresher's `ROOT = parents[1]` and the gate's `ROOT = parents[2]` both
+    resolve to the fixture rather than to this repository. That is what keeps
+    the tests from touching the real lockfiles.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        self.root = directory
+        (self.root / "scripts" / "hooks").mkdir(parents=True, exist_ok=True)
+        for relative in (
+            "scripts/refresh-cargo-locks.py",
+            "scripts/hooks/check-cargo-lock.py",
+            "scripts/bump-version.sh",
+        ):
+            shutil.copy2(ROOT / relative, self.root / relative)
+        # A `.gitmodules` naming `platform` is what turns "manifest missing"
+        # into the actionable `git submodule update --init platform` message.
+        (self.root / ".gitmodules").write_text(
+            '[submodule "platform"]\n\tpath = platform\n\turl = https://example.invalid/p.git\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        (self.root / "Cargo.toml").write_text(ROOT_MANIFEST, encoding="utf-8", newline="\n")
+        _write_crate(self.root / "crates" / "shared", SHARED_MANIFEST)
+        _write_crate(self.root / "crates" / "third-party-stand-in", THIRD_PARTY_MANIFEST)
+
+        platform = self.root / "platform"
+        platform.mkdir(parents=True, exist_ok=True)
+        (platform / "Cargo.toml").write_text(PLATFORM_MANIFEST, encoding="utf-8", newline="\n")
+        _write_crate(platform / "crates" / "downstream", DOWNSTREAM_MANIFEST)
+
+    @property
+    def root_manifest(self) -> Path:
+        return self.root / "Cargo.toml"
+
+    @property
+    def platform_manifest(self) -> Path:
+        return self.root / "platform" / "Cargo.toml"
+
+    @property
+    def root_lock(self) -> Path:
+        return self.root / "Cargo.lock"
+
+    @property
+    def platform_lock(self) -> Path:
+        return self.root / "platform" / "Cargo.lock"
+
+    def set_workspace_version(self, version: str) -> None:
+        manifest = self.root_manifest
+        text = manifest.read_text(encoding="utf-8")
+        updated, count = re.subn(
+            r'(?m)^version = "[^"]*"$', f'version = "{version}"', text, count=1
+        )
+        if count != 1:
+            raise AssertionError("fixture root manifest has no workspace version line")
+        manifest.write_text(updated, encoding="utf-8", newline="\n")
+
+    def run_refresher(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(self.root / "scripts" / "refresh-cargo-locks.py"),
+                "--cargo",
+                CARGO,
+                *args,
+            ],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    def seed_locks(self) -> list[subprocess.CompletedProcess]:
+        """Generate both lockfiles with cargo directly, not via the refresher.
+
+        Fixture setup must not depend on the code under test: if the refresher
+        is the thing that is broken, seeding through it turns every targeted
+        assertion below into an unrelated setup error.
+        """
+
+        return [
+            subprocess.run(
+                [
+                    CARGO,
+                    "metadata",
+                    "--offline",
+                    "--format-version",
+                    "1",
+                    "--manifest-path",
+                    str(manifest),
+                ],
+                cwd=manifest.parent,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            for manifest in (self.root_manifest, self.platform_manifest)
+        ]
+
+    def run_bump(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", str(self.root / "scripts" / "bump-version.sh"), *args],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            env={**os.environ, "NO_COLOR": "1"},
+        )
+
+
+class RefreshCargoLocksTests(LoggedRefresherTestCase):
+    def _fixture(self) -> TwoWorkspaceFixture:
+        directory = Path(tempfile.mkdtemp(prefix="cargo-lock-refresh-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        fixture = TwoWorkspaceFixture(directory)
+        # Seed both locks at the pre-bump version — the state a release starts
+        # from, with the two workspaces in agreement.
+        for index, seeded in enumerate(fixture.seed_locks()):
+            self.record(f"seed lockfile {index + 1}", seeded)
+            self.assertEqual(
+                seeded.returncode, 0, self.detail("could not seed the fixture lockfiles")
+            )
+        for lock in (fixture.root_lock, fixture.platform_lock):
+            self.assertTrue(lock.exists(), self.detail(f"fixture {lock} was never generated"))
+            self.assertEqual(
+                _locked_version(lock, "shared"),
+                INITIAL_VERSION,
+                self.detail(f"fixture {lock} did not start at {INITIAL_VERSION}"),
+            )
+        return fixture
+
+    def assert_both_locked(self, fixture: TwoWorkspaceFixture) -> None:
+        """Both workspaces must satisfy the real gate, not just look right."""
+
+        for manifest in (fixture.root_manifest, fixture.platform_manifest):
+            result = check_cargo_lock.check_locked(manifest, cargo=CARGO)
+            self.record(f"cargo metadata --locked {manifest}", result)
+            self.assertEqual(
+                result.returncode,
+                0,
+                self.detail(f"{manifest} does not satisfy --locked after the refresh"),
+            )
+
+    def test_a_workspace_version_bump_refreshes_both_lockfiles(self) -> None:
+        """The defect this recipe exists to prevent, in miniature."""
+
+        fixture = self._fixture()
+        fixture.set_workspace_version(BUMPED_VERSION)
+
+        result = fixture.run_refresher()
+        self.record("refresh after bump", result)
+        self.assertEqual(result.returncode, 0, self.detail("refresher failed after a bump"))
+
+        # The root lock moving is the easy half; the platform lock is the half
+        # that was missed at 0.5.0 and held the lock gate red.
+        self.assertEqual(
+            _locked_version(fixture.root_lock, "shared"),
+            BUMPED_VERSION,
+            self.detail("root lock still pins the pre-bump version"),
+        )
+        self.assertEqual(
+            _locked_version(fixture.platform_lock, "shared"),
+            BUMPED_VERSION,
+            self.detail(
+                "platform/Cargo.lock still pins the pre-bump version — the two "
+                "workspaces have drifted apart again"
+            ),
+        )
+        self.assert_both_locked(fixture)
+
+    def test_the_refresh_leaves_unrelated_pins_alone(self) -> None:
+        """Narrow by construction: only what the manifests invalidated moves."""
+
+        fixture = self._fixture()
+        before = {
+            "root": _locked_versions(fixture.root_lock),
+            "platform": _locked_versions(fixture.platform_lock),
+        }
+        fixture.set_workspace_version(BUMPED_VERSION)
+        result = fixture.run_refresher()
+        self.record("refresh after bump", result)
+        self.assertEqual(result.returncode, 0, self.detail("refresher failed after a bump"))
+
+        after = {
+            "root": _locked_versions(fixture.root_lock),
+            "platform": _locked_versions(fixture.platform_lock),
+        }
+        self.note("locked versions before", before)
+        self.note("locked versions after", after)
+        for workspace in ("root", "platform"):
+            moved = {
+                name
+                for name, version in after[workspace].items()
+                if before[workspace].get(name) != version
+            }
+            self.assertEqual(
+                moved,
+                {"shared"},
+                self.detail(f"{workspace} lock moved pins other than the bumped crate"),
+            )
+
+        # And the mechanism behind that guarantee, asserted directly: an
+        # offline cargo cannot learn that a newer third-party release exists.
+        command = refresh_cargo_locks.refresh_command(
+            fixture.root_manifest, cargo=CARGO, offline=True
+        )
+        self.note("refresh command", command)
+        self.assertIn("--offline", command, self.detail("the refresh dropped --offline"))
+        self.assertNotIn(
+            "--locked", command, self.detail("--locked would forbid the rewrite entirely")
+        )
+
+    def test_a_missing_platform_workspace_fails_loudly(self) -> None:
+        """A submodule that is not checked out must stop the refresh."""
+
+        fixture = self._fixture()
+        fixture.set_workspace_version(BUMPED_VERSION)
+        shutil.rmtree(fixture.root / "platform")
+
+        result = fixture.run_refresher()
+        self.record("refresh without the submodule", result)
+        self.assertNotEqual(
+            result.returncode,
+            0,
+            self.detail("a missing platform workspace was skipped instead of refused"),
+        )
+        self.assertIn(
+            "git submodule update --init platform",
+            result.stderr,
+            self.detail("the failure does not say how to fix it"),
+        )
+        # Refusing means refusing the whole operation: a root lock quietly
+        # rewritten here is the drifted pair the gate would later reject.
+        self.assertEqual(
+            _locked_version(fixture.root_lock, "shared"),
+            INITIAL_VERSION,
+            self.detail("the root lock was rewritten despite the refusal"),
+        )
+
+    def test_refreshing_an_already_synchronized_pair_is_a_no_op(self) -> None:
+        fixture = self._fixture()
+        before = (fixture.root_lock.read_bytes(), fixture.platform_lock.read_bytes())
+
+        result = fixture.run_refresher()
+        self.record("refresh with nothing to do", result)
+        self.assertEqual(result.returncode, 0, self.detail("no-op refresh failed"))
+        self.assertEqual(
+            (fixture.root_lock.read_bytes(), fixture.platform_lock.read_bytes()),
+            before,
+            self.detail("refreshing synchronized locks produced a diff"),
+        )
+
+    def test_the_version_bump_script_refreshes_both_lockfiles(self) -> None:
+        """The coupling at the documented entry point, end to end.
+
+        `just bump-minor` and friends all funnel through this script, so a bump
+        run here must leave both locks consistent without a separate command.
+        """
+
+        fixture = self._fixture()
+        result = fixture.run_bump("minor")
+        self.record("bump-version.sh minor", result)
+        self.assertEqual(result.returncode, 0, self.detail("the version bump failed"))
+        self.assertIn(
+            f'version = "{BUMPED_VERSION}"',
+            fixture.root_manifest.read_text(encoding="utf-8"),
+            self.detail("the bump did not rewrite the workspace version"),
+        )
+        for lock in (fixture.root_lock, fixture.platform_lock):
+            self.assertEqual(
+                _locked_version(lock, "shared"),
+                BUMPED_VERSION,
+                self.detail(f"{lock} was not refreshed by the version bump"),
+            )
+        self.assert_both_locked(fixture)
+
+    def test_a_failed_refresh_fails_the_version_bump(self) -> None:
+        """A bump that cannot refresh every lock must not report success."""
+
+        fixture = self._fixture()
+        shutil.rmtree(fixture.root / "platform")
+
+        result = fixture.run_bump("minor")
+        self.record("bump-version.sh minor without the submodule", result)
+        self.assertNotEqual(
+            result.returncode,
+            0,
+            self.detail("a half-completed version bump was reported as successful"),
+        )
+        self.assertNotIn(
+            "Next steps",
+            result.stdout,
+            self.detail("the bump printed its success epilogue after failing"),
+        )
+
+
+class ThisRepositoryTests(LoggedRefresherTestCase):
+    def test_the_refresher_covers_exactly_the_workspaces_the_gate_checks(self) -> None:
+        """One list, two consumers: the gate's. They cannot drift apart."""
+
+        self.note("workspaces", refresh_cargo_locks.WORKSPACES)
+        self.assertEqual(
+            refresh_cargo_locks.WORKSPACES,
+            check_cargo_lock.DEFAULT_WORKSPACES,
+            self.detail("the refresher and the lock gate disagree on the workspace set"),
+        )
+        self.assertIn(
+            "platform/Cargo.toml",
+            refresh_cargo_locks.WORKSPACES,
+            self.detail("the commercial platform workspace is not being refreshed"),
+        )
+        for relative in refresh_cargo_locks.WORKSPACES:
+            self.assertTrue(
+                (ROOT / relative).exists(),
+                self.detail(f"{relative} is not present in this checkout"),
+            )
+
+    def test_the_version_bump_script_invokes_the_refresher(self) -> None:
+        text = (ROOT / "scripts" / "bump-version.sh").read_text(encoding="utf-8")
+        invocations = [
+            line.strip()
+            for line in text.splitlines()
+            if "refresh-cargo-locks.py" in line and not line.strip().startswith("#")
+        ]
+        self.note("bump-version.sh invocations", invocations)
+        self.assertTrue(
+            invocations,
+            self.detail("scripts/bump-version.sh no longer refreshes the lockfiles"),
+        )
+
+    def test_the_justfile_exposes_the_refresh_recipe(self) -> None:
+        text = (ROOT / "Justfile").read_text(encoding="utf-8")
+        self.assertRegex(
+            text,
+            r"(?m)^refresh-cargo-locks[ *]",
+            self.detail("the Justfile no longer defines refresh-cargo-locks"),
+        )
+        self.assertRegex(
+            text,
+            r"(?m)^\s+python3 .*scripts/refresh-cargo-locks\.py",
+            self.detail("the refresh-cargo-locks recipe no longer runs the refresher"),
+        )
+
+    def test_both_hook_configs_verify_the_refresher(self) -> None:
+        expected = {
+            "entry": "python3 -m unittest scripts.test_refresh_cargo_locks",
+            "language": "system",
+            "files": REFRESHER_FILES_PATTERN,
+            "pass_filenames": False,
+        }
+        for config_path in HOOK_CONFIGS:
+            document = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            hooks = {
+                hook.get("id"): hook
+                for repository in document.get("repos", [])
+                if repository.get("repo") == "local"
+                for hook in repository.get("hooks", [])
+            }
+            self.assertIn(
+                "verify-cargo-lock-refresher",
+                hooks,
+                self.detail(f"{config_path} does not verify the lockfile refresher"),
+            )
+            for field, value in expected.items():
+                self.assertEqual(
+                    hooks["verify-cargo-lock-refresher"].get(field),
+                    value,
+                    self.detail(f"{config_path}: verify-cargo-lock-refresher.{field} drifted"),
+                )
+
+        pattern = re.compile(REFRESHER_FILES_PATTERN)
+        for candidate in (
+            "Justfile",
+            "scripts/refresh-cargo-locks.py",
+            "scripts/test_refresh_cargo_locks.py",
+            "scripts/bump-version.sh",
+            ".pre-commit-config.yaml",
+            "scripts/windows-devenv/pre-commit-config.yaml",
+        ):
+            self.assertIsNotNone(
+                pattern.search(candidate),
+                self.detail(f"the refresher hook does not match {candidate}"),
+            )
+        for candidate in ("scripts/bump-image-version.sh", "x/Justfile", "Justfile.bak"):
+            self.assertIsNone(
+                pattern.search(candidate),
+                self.detail(f"the refresher hook unexpectedly matches {candidate}"),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

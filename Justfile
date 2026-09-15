@@ -646,6 +646,28 @@ telegram-bot-stats:
 check-cargo-lock:
     python3 "{{root-dir}}/scripts/hooks/check-cargo-lock.py"
 
+# The repair side of the gate above, and the reason the two locks cannot drift.
+# `platform/` resolves against its OWN lock but depends on root crates by
+# relative path, so the root `[workspace.package] version` is pinned inside
+# `platform/Cargo.lock`. A root version bump invalidates BOTH locks while
+# `cargo update -w` at the root refreshes only one — which is what left 0.4.0
+# pins in the platform lock at the 0.5.0 bump (e214be408) and held
+# `cargo-lock-is-locked` red until they were fixed by hand.
+#
+# Refreshes both with `cargo metadata --offline` (deliberately NOT `--locked`,
+# NOT `generate-lockfile`, NOT `update`): the resolver keeps every pin it can,
+# and `--offline` makes a third-party bump impossible rather than merely
+# unlikely. Builds nothing, downloads nothing, and is a no-op when the locks
+# already agree. FAILS — never skips — when `platform/` is not checked out.
+#
+# `scripts/bump-version.sh` (hence `just bump-patch|bump-minor|bump-major|
+# set-version`) runs this automatically; call it by hand after any other edit
+# that moves a version or a cross-workspace path dependency.
+
+# Regenerate every workspace lockfile together (root + commercial platform)
+refresh-cargo-locks *args:
+    python3 "{{root-dir}}/scripts/refresh-cargo-locks.py" {{args}}
+
 # Check Rust code for compilation errors (both workspaces)
 check: check-workspace-dep-alignment check-cargo-lock
     #!/usr/bin/env bash
@@ -6566,13 +6588,19 @@ verify-electron-macos path="":
 #   - Cargo.toml (workspace.package.version) - primary source of truth
 #   - package.json files (electron-app, webui, js-libs, etc.)
 #   - Info.plist files (macOS app and extensions)
+#   - BOTH Cargo.lock files (root and platform/), which pin the workspace
+#     version through cross-workspace path dependencies. The bump- recipes
+#     refresh them via `just refresh-cargo-locks`; see that recipe's comment
+#     for why refreshing only the root lock breaks `just check-cargo-lock`.
 #
 # Workflow:
 #   1. Bump version: just bump-patch  (or bump-minor, bump-major)
-#   2. Review:       git diff
-#   3. Commit:       git add -A && git commit -m "chore(release): Bump version to X.Y.Z"
-#   4. Tag:          just create-version-tag
-#   5. Push:         git push && git push --tags
+#   2. Review:       git diff && git -C platform diff
+#   3. Commit the refreshed submodule lock, then bump the gitlink:
+#                    git -C platform commit -m "chore(release): refresh Cargo.lock" Cargo.lock
+#   4. Commit:       git add -A && git commit -m "chore(release): Bump version to X.Y.Z"
+#   5. Tag:          just create-version-tag
+#   6. Push:         git push && git push --tags
 
 # Show current version
 show-version:
