@@ -412,10 +412,10 @@ fn configured_socket_dir() -> std::path::PathBuf {
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
             .join("ah")
     } else if cfg!(target_os = "macos") {
-        // macOS: use TMPDIR
+        // macOS: use TMPDIR, fallback to /private/tmp
         std::env::var_os("TMPDIR")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/private/tmp"))
             .join("ah")
     } else if cfg!(windows) {
         // Windows: keep a temp base for generated IPC identifiers.
@@ -640,6 +640,19 @@ fn normalize_absolute_scoped_socket_base_unix(
             format!("scoped socket base is not absolute: {}", absolute.display()),
         ));
     }
+
+    #[cfg(target_os = "macos")]
+    let normalized = {
+        if let Ok(rest) = normalized.strip_prefix("/tmp") {
+            std::path::Path::new("/private/tmp").join(rest)
+        } else if let Ok(rest) = normalized.strip_prefix("/var") {
+            std::path::Path::new("/private/var").join(rest)
+        } else if let Ok(rest) = normalized.strip_prefix("/etc") {
+            std::path::Path::new("/private/etc").join(rest)
+        } else {
+            normalized
+        }
+    };
 
     Ok(normalized)
 }
@@ -960,7 +973,12 @@ fn short_socket_dir_for_base(base_dir: &std::path::Path) -> std::path::PathBuf {
     base_dir.hash(&mut hasher);
     let base_hash = hasher.finish();
     let uid = unsafe { libc::geteuid() };
-    std::path::PathBuf::from("/tmp").join(format!("ah-uds-{uid}-{base_hash:08x}"))
+    let tmp_base = if cfg!(target_os = "macos") {
+        std::path::Path::new("/private/tmp")
+    } else {
+        std::path::Path::new("/tmp")
+    };
+    tmp_base.join(format!("ah-uds-{uid}-{base_hash:08x}"))
 }
 
 #[cfg(unix)]

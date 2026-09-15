@@ -50,6 +50,8 @@ fi
 
 # Isolate runtime state so this never collides with a real install / daemon.
 TEST_HOME="$(mktemp -d)"
+SOCKET_DIR="${TEST_HOME}/sockets"
+mkdir -p "${SOCKET_DIR}"
 STDOUT_FILE="$(mktemp)"
 WEBUI_PID=""
 
@@ -75,10 +77,12 @@ log "Starting server on ${HOST}:${PORT} (embedded assets; AH_WEBUI_DIR unset)...
 if "${AH_BIN}" server start --help >/dev/null 2>&1; then
   env -u AH_WEBUI_DIR \
     AH_HOME="${TEST_HOME}" \
+    AH_SOCKET_DIR="${SOCKET_DIR}" \
     "${AH_BIN}" server start --no-access-point-loop --rest-port "${PORT}" --rest-host "${HOST}" >"${STDOUT_FILE}" 2>&1 &
 else
   env -u AH_WEBUI_DIR \
     AH_HOME="${TEST_HOME}" \
+    AH_SOCKET_DIR="${SOCKET_DIR}" \
     "${AH_BIN}" webui --port "${PORT}" --host "${HOST}" >"${STDOUT_FILE}" 2>&1 &
 fi
 WEBUI_PID=$!
