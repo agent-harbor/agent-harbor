@@ -167,7 +167,37 @@ pub enum TaskManagerMessage {
     /// removed. `0` advertises support for this publication barrier and `1`
     /// acknowledges that terminal publication completed.
     TerminalStatusPublished(u8),
+    /// Recorder/runner/ACP launcher → task manager: the producer has flushed
+    /// every event it will ever send on this connection. It is the explicit,
+    /// in-band spelling of a clean producer half-close, and the task manager
+    /// treats it exactly like one: the last status frame received before it is
+    /// the authoritative process-exit status rather than a turn-level failure.
+    ///
+    /// A producer that half-closes its write side conveys the same thing and the
+    /// task manager still honors that. This explicit frame exists because
+    /// half-close is **not portable**: on Windows the task-manager socket is a
+    /// named pipe, and a named pipe has no half-close at all. Tokio implements
+    /// `NamedPipeClient`'s `AsyncWrite::poll_shutdown` as a plain `poll_flush`,
+    /// so a `shutdown().await` there is a no-op with respect to EOF and the task
+    /// manager would never observe the barrier — it would keep the session
+    /// `Running` forever and never send the publication acknowledgement the
+    /// launcher is waiting for. A named-pipe instance can only be torn down
+    /// wholesale (`DisconnectNamedPipe`/`CloseHandle`), which destroys the
+    /// reverse direction the acknowledgement travels on. See
+    /// <https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-operations>
+    /// and
+    /// <https://docs.rs/tokio/latest/tokio/net/windows/named_pipe/struct.NamedPipeClient.html>.
+    ///
+    /// The value is a version byte; [`PRODUCER_DRAINED_VERSION_CURRENT`] is the
+    /// only value defined today. A peer that predates this frame fails to decode
+    /// it, logs it as an unknown payload, and falls back to the legacy EOF
+    /// barrier — so producers may send it unconditionally. Appended last to keep
+    /// every prior SSZ union selector stable.
+    ProducerDrained(u8),
 }
+
+/// The only [`TaskManagerMessage::ProducerDrained`] version defined today.
+pub const PRODUCER_DRAINED_VERSION_CURRENT: u8 = 1;
 
 /// Stable structured-prompt operation carried across the launcher socket.
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -319,6 +349,37 @@ impl TaskManagerMessage {
         writer.write_all(&(payload.len() as u32).to_le_bytes()).await?;
         writer.write_all(&payload).await
     }
+}
+
+/// Close a task-manager producer stream so that *every* supported transport
+/// reaches the task manager's terminal publication barrier.
+///
+/// The steps are ordered so the barrier is unambiguous on both a modern and a
+/// legacy peer:
+///
+/// 1. flush every buffered event — the barrier must come strictly after the
+///    final status frame, or the task manager would publish a stale status;
+/// 2. announce [`TaskManagerMessage::ProducerDrained`], the portable barrier a
+///    modern task manager acts on;
+/// 3. flush again so the frame is on the wire before we stop writing;
+/// 4. attempt the transport half-close, which is the *only* barrier a task
+///    manager predating [`TaskManagerMessage::ProducerDrained`] understands. On
+///    Unix domain sockets this is a real `shutdown(SHUT_WR)`. On Windows named
+///    pipes tokio implements `poll_shutdown` as a plain flush, so it is a no-op
+///    for EOF purposes — which is precisely why step 2 exists.
+///
+/// Sending both is safe: the task manager stops reading at whichever barrier it
+/// sees first, so the terminal status is published exactly once.
+pub async fn finish_producer_stream<W>(writer: &mut W) -> std::io::Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    writer.flush().await?;
+    TaskManagerMessage::ProducerDrained(PRODUCER_DRAINED_VERSION_CURRENT)
+        .write_to(writer)
+        .await?;
+    writer.flush().await?;
+    writer.shutdown().await
 }
 
 /// Return the configured base directory for Agent Harbor IPC endpoints.
@@ -1129,6 +1190,7 @@ mod tests {
         let frames = [
             TaskManagerMessage::PromptSubscriberReady(1),
             TaskManagerMessage::TerminalStatusPublished(1),
+            TaskManagerMessage::ProducerDrained(PRODUCER_DRAINED_VERSION_CURRENT),
             TaskManagerMessage::SendPromptOperation(PromptOperationPayload {
                 operation_id: b"operation-123".to_vec(),
                 prompt: b"continue".to_vec(),
@@ -1148,6 +1210,46 @@ mod tests {
             log.record(format!("frame={frame:?} decoded={decoded:?}"));
             assert_eq!(decoded, frame);
         }
+    }
+
+    /// The publication barrier must be announced *in band* and strictly after
+    /// the producer's last event, and the legacy EOF barrier must still follow
+    /// it. A producer that only half-closed would be invisible to the task
+    /// manager on Windows, where a named pipe's `poll_shutdown` is a flush.
+    #[tokio::test]
+    async fn finishing_a_producer_stream_announces_the_drain_before_eof() {
+        let mut log = WireFailureLog::new("finish-producer-stream");
+        let (mut producer, mut consumer) = tokio::io::duplex(1024);
+
+        TaskManagerMessage::SessionEvent(SessionEvent::status(
+            ah_rest_api_contract::SessionStatus::Completed,
+            chrono::Utc::now().timestamp_millis() as u64,
+        ))
+        .write_to(&mut producer)
+        .await
+        .expect("write the producer's final event");
+        finish_producer_stream(&mut producer).await.expect("finish the producer stream");
+
+        let event = TaskManagerMessage::read_from(&mut consumer)
+            .await
+            .expect("read the producer's final event");
+        let barrier = TaskManagerMessage::read_from(&mut consumer)
+            .await
+            .expect("read the producer's drain announcement");
+        let after_barrier = TaskManagerMessage::read_from(&mut consumer).await;
+        log.record(format!(
+            "event={event:?} barrier={barrier:?} after_barrier={after_barrier:?}"
+        ));
+
+        assert!(matches!(event, TaskManagerMessage::SessionEvent(_)));
+        assert_eq!(
+            barrier,
+            TaskManagerMessage::ProducerDrained(PRODUCER_DRAINED_VERSION_CURRENT)
+        );
+        assert_eq!(
+            after_barrier.expect_err("the legacy EOF barrier must follow the frame").kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[tokio::test]

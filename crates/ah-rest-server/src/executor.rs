@@ -5873,6 +5873,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
+        TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
     }
 }
 
@@ -6301,7 +6302,12 @@ async fn handle_recorder_connection(
 
     // A terminal-looking event can describe a failed ACP turn while the agent
     // process remains available for a later prompt. Only the final status at a
-    // clean producer EOF is authoritative process-lifecycle publication.
+    // clean producer drain is authoritative process-lifecycle publication. A
+    // producer signals that drain either with an explicit
+    // `TaskManagerMessage::ProducerDrained` frame (portable) or by half-closing
+    // its write side (Unix-only; a Windows named pipe cannot half-close). Both
+    // set `producer_drained`, and whichever arrives first stops the read loop,
+    // so the terminal status is published exactly once.
     let mut last_reported_status = None;
     let mut event_persistence_failed = false;
     let mut producer_drained = false;
@@ -6612,6 +6618,24 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::RegisterPromptSubscriber(_)) => {
                 debug!(session = %session_id, "Received repeated prompt-subscriber registration on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::ProducerDrained(version)) => {
+                // The portable publication barrier. Treat it exactly like the
+                // clean EOF below: stop reading so the status that arrived
+                // before it is the authoritative process-exit status. An
+                // unknown version is still a drain announcement — the frame has
+                // no payload beyond the version byte, so there is nothing left
+                // to misinterpret — but record it so a protocol skew is
+                // diagnosable instead of silent.
+                if version != ah_core::task_manager_wire::PRODUCER_DRAINED_VERSION_CURRENT {
+                    debug!(
+                        session = %session_id,
+                        version,
+                        "Producer announced its drain with an unrecognized version; honoring the barrier"
+                    );
+                }
+                producer_drained = true;
+                break;
             }
             Ok(TaskManagerMessage::SendPromptOperation(_))
             | Ok(TaskManagerMessage::PromptDeliveryAck(_))
@@ -11245,7 +11269,7 @@ mod tests {
         let before_eof = session_store
             .get_session(&session_id)
             .await?
-            .expect("session before producer EOF")
+            .expect("session before the producer drain")
             .session
             .status;
         assert_eq!(
@@ -11255,13 +11279,18 @@ mod tests {
         );
         assert!(
             executor.structured_prompt_ready(&session_id).await,
-            "prompt subscriber must remain ready before producer EOF"
+            "prompt subscriber must remain ready before the producer drain"
         );
 
-        // The producer half-close is the publication barrier. The launcher
-        // retains both its read half and the separate prompt subscriber until
-        // the server acknowledges the durable terminal status update.
-        primary.shutdown().await?;
+        // The producer drain is the publication barrier. Announce it exactly the
+        // way `ah agent start` does — the explicit
+        // `TaskManagerMessage::ProducerDrained` frame followed by a transport
+        // half-close — because this test runs over the real task-manager
+        // transport, which on Windows is a named pipe with no half-close at all.
+        // Sending both also pins the exactly-once property: the server must
+        // publish for whichever barrier it sees first and not again for the
+        // second (asserted by `terminal_events` below).
+        ah_core::task_manager_wire::finish_producer_stream(&mut primary).await?;
 
         let (subscriber_closed_tx, subscriber_closed_rx) = oneshot::channel();
         let mut launcher_teardown = tokio::spawn(async move {
