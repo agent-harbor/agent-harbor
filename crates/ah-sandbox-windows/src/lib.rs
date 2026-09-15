@@ -397,6 +397,77 @@ impl<'a> ResolvedDeviceMap<'a> {
     }
 }
 
+/// Read a drive letter's volume identity — the GUID form and the NT device
+/// path — from the **launcher's** namespace, i.e. before any redirect.
+///
+/// `drive` is the `"D:"` spelling the device-map plans carry. Returns `None`
+/// when either query fails; the caller degrades rather than publishing a
+/// half-known identity (see [`ah_win_device_map::format_drive_volume_identities`]).
+///
+/// * `GetVolumeNameForVolumeMountPointW` wants the mount point WITH a
+///   trailing backslash (`D:\`) and yields `\\?\Volume{…}\`; the trailing
+///   backslash is the volume root, so it is stripped here and the consumer
+///   re-attaches the remainder of the path.
+///   <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getvolumenameforvolumemountpointw>
+/// * `QueryDosDeviceW` wants the drive WITHOUT one (`D:`) and yields a
+///   sequence of NUL-terminated names whose first entry is canonical.
+///   <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-querydosdevicew>
+#[cfg(windows)]
+fn resolve_drive_volume_identity(drive: &str) -> Option<ah_win_device_map::DriveVolumeIdentity> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetVolumeNameForVolumeMountPointW, QueryDosDeviceW,
+    };
+
+    let letter = drive.chars().next().filter(|c| c.is_ascii_alphabetic())?.to_ascii_uppercase();
+
+    let wide = |s: String| -> Vec<u16> {
+        std::ffi::OsStr::new(&s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+
+    let mount_point = wide(format!("{letter}:\\"));
+    let mut guid_buf = vec![0u16; 260];
+    // SAFETY: `mount_point` is NUL-terminated and outlives the call; the
+    // output buffer length is passed in wide characters as documented.
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(
+            mount_point.as_ptr(),
+            guid_buf.as_mut_ptr(),
+            guid_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let nul = guid_buf.iter().position(|&c| c == 0).unwrap_or(guid_buf.len());
+    let guid_form = std::ffi::OsString::from_wide(&guid_buf[..nul])
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_string();
+
+    let dos_name = wide(format!("{letter}:"));
+    let mut nt_buf = vec![0u16; 1024];
+    // SAFETY: as above.
+    let written =
+        unsafe { QueryDosDeviceW(dos_name.as_ptr(), nt_buf.as_mut_ptr(), nt_buf.len() as u32) };
+    if written == 0 {
+        return None;
+    }
+    let first_nul = nt_buf.iter().position(|&c| c == 0).unwrap_or(nt_buf.len());
+    let nt_form = std::ffi::OsString::from_wide(&nt_buf[..first_nul])
+        .to_string_lossy()
+        .into_owned();
+
+    if guid_form.is_empty() || nt_form.is_empty() {
+        return None;
+    }
+    Some(ah_win_device_map::DriveVolumeIdentity {
+        drive_letter: letter,
+        guid_form,
+        nt_form,
+    })
+}
+
 /// Run a command inside a Job Object container and return its exit code.
 ///
 /// Convenience wrapper for the no-DLL-injection case. Equivalent to
@@ -643,6 +714,60 @@ fn run_in_job_object_with_dlls_and_device_map(
                 device_map_per_process::ENV_DEVICE_MAP_DIRECTORY.to_string(),
                 published,
             ));
+        }
+
+        // Publish each redirected drive's PRE-redirect volume identity.
+        //
+        // Redirecting a drive letter makes that letter stop naming a volume
+        // root, so nothing inside the sandbox can answer "which volume is
+        // `D:`?" any more: `GetVolumeNameForVolumeMountPointW("D:\")`
+        // resolves through the caller's own device map, which is exactly the
+        // thing we replaced. Measured inside a sandbox — `mountvol D: /L`
+        // reports "Incorrect function." while `mountvol C: /L` on the
+        // un-redirected drive returns its `\\?\Volume{…}\` name.
+        //
+        // This launcher runs before and outside the redirect, so it is the
+        // only place the real identity can be read. The consumer is the
+        // AgentHarborFS interpose shim's `GetFinalPathNameByHandleW` hook,
+        // which must report the `VOLUME_NAME_GUID` / `VOLUME_NAME_NT` forms
+        // of a workspace path in the workspace-side spelling — the same
+        // reason it reports the DOS form as `\\?\D:\…` instead of the
+        // branch's backing path. Without this the hook fails those two
+        // forms with `ERROR_GEN_FAILURE`, which is what
+        // `e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants`
+        // observed once the device map started covering descendants
+        // (`9d5735213`): the probe is a grandchild of the launcher, and
+        // before that commit it resolved `D:` to the host volume itself.
+        //
+        // REPLACED, never merged, for the same reason as the directory
+        // above: an inherited value from an enclosing sandbox would describe
+        // the wrong drives.
+        sorted_env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES)
+        });
+        if !device_maps.is_empty() {
+            let identities: Vec<ah_win_device_map::DriveVolumeIdentity> = device_maps
+                .iter()
+                .filter_map(|plan| resolve_drive_volume_identity(plan.drive))
+                .collect();
+            let encoded = ah_win_device_map::format_drive_volume_identities(&identities);
+            if encoded.is_empty() {
+                // Not fatal: only the two non-DOS `GetFinalPathNameByHandleW`
+                // forms depend on it, and the shim reports a clean
+                // ERROR_GEN_FAILURE for those rather than inventing a path.
+                tracing::warn!(
+                    target: "ah::sandbox::windows",
+                    drives = ?device_maps.iter().map(|p| p.drive).collect::<Vec<_>>(),
+                    "could not resolve the volume identity of any redirected \
+                     drive; GetFinalPathNameByHandleW's VOLUME_NAME_GUID / \
+                     VOLUME_NAME_NT forms will fail inside the sandbox"
+                );
+            } else {
+                sorted_env.push((
+                    ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES.to_string(),
+                    encoded,
+                ));
+            }
         }
 
         sorted_env.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
@@ -1129,6 +1254,91 @@ impl SandboxProvider for WindowsSandboxProvider {
         Self: Sized,
     {
         cfg!(target_os = "windows")
+    }
+}
+
+/// The launcher's side of the drive-volume-identity contract.
+///
+/// The defect these guard: once the per-process device map reached every
+/// descendant (`9d5735213`), nothing inside a sandbox could resolve the
+/// redirected drive letter's volume any more — a redirected letter stops
+/// naming a volume root, so `GetVolumeNameForVolumeMountPointW` fails
+/// (`mountvol D: /L` inside a sandbox reports "Incorrect function.").
+/// The AgentHarborFS interpose shim's `GetFinalPathNameByHandleW` hook
+/// consequently failed its `VOLUME_NAME_GUID` / `VOLUME_NAME_NT` forms
+/// with `ERROR_GEN_FAILURE`. The launcher runs outside the redirect and
+/// is the only place the real identity can be read.
+#[cfg(all(test, windows))]
+mod drive_volume_identity_tests {
+    use super::resolve_drive_volume_identity;
+
+    /// The system drive is never redirected by a sandbox launch, so it is
+    /// always resolvable and makes a stable fixture for the resolver
+    /// itself.
+    fn system_drive() -> String {
+        std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string())
+    }
+
+    #[test]
+    fn resolves_a_real_drive_to_both_volume_forms() {
+        let drive = system_drive();
+        let identity = resolve_drive_volume_identity(&drive).unwrap_or_else(|| {
+            panic!(
+                "{drive} must resolve to a volume identity in the launcher's \
+                 own namespace; if this fails the publication is silently \
+                 empty and the sandbox loses GetFinalPathNameByHandleW's \
+                 GUID / NT forms"
+            )
+        });
+        let expected_letter = drive.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('C');
+        assert_eq!(identity.drive_letter, expected_letter);
+        assert!(
+            identity.guid_form.starts_with(r"\\?\Volume{"),
+            "the GUID form must be the spelling the shim substitutes into a \
+             path, got {}",
+            identity.guid_form
+        );
+        assert!(
+            !identity.guid_form.ends_with('\\'),
+            "the trailing backslash IS the volume root and must be stripped so \
+             the consumer can re-attach the rest of the path, got {}",
+            identity.guid_form
+        );
+        assert!(
+            identity.nt_form.starts_with(r"\Device\"),
+            "the NT form must be an NT device path, got {}",
+            identity.nt_form
+        );
+    }
+
+    /// A letter with no volume behind it must report nothing rather than a
+    /// half-known identity — the publisher drops such records, and the
+    /// shim then falls back to its own query and fails cleanly.
+    #[test]
+    fn an_unassigned_drive_letter_resolves_to_nothing() {
+        // Find a letter that is genuinely unused on this machine.
+        let unused =
+            ('D'..='Z').find(|letter| !std::path::Path::new(&format!("{letter}:\\")).exists());
+        let Some(letter) = unused else {
+            // Every letter is in use; the property is untestable here, and
+            // returning is better than asserting something vacuous.
+            return;
+        };
+        assert!(
+            resolve_drive_volume_identity(&format!("{letter}:")).is_none(),
+            "{letter}: has no volume, so no identity may be reported"
+        );
+    }
+
+    /// Junk input is refused rather than probed.
+    #[test]
+    fn a_non_drive_spelling_is_refused() {
+        for hostile in ["", ":", r"\\server\share", "1:"] {
+            assert!(
+                resolve_drive_volume_identity(hostile).is_none(),
+                "{hostile:?} is not a drive letter"
+            );
+        }
     }
 }
 

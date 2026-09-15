@@ -3420,6 +3420,10 @@ test-production-webui-deploy-workflow:
 test-attic-workflow-contract:
     @"{{root-dir}}/tests/attic-workflow-contract-test"
 
+# Validate the shared CI repository identity and benchmark workflow boundary.
+test-devops-modules-ci-contract:
+    @"{{root-dir}}/tests/devops-modules-ci-contract-test"
+
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
@@ -5011,6 +5015,17 @@ test-durable-ha-pg *args:
         cargo nextest run \
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             {{args}}
+
+# OT8's branch-column mixed-version regression starts and tears down its own
+# real PostgreSQL cluster. Select the one mandatory test explicitly so hosted
+# boot failures cannot prevent CI from exercising this schema-only contract.
+# A renamed or accidentally excluded test must fail rather than pass vacuously.
+test-hosted-schema-only-agentharborfs-branch-pg:
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+        {{CARGO_DEBUG_ENV}} \
+        cargo nextest run -p ah-local-db --profile single \
+            --test tenant_to_org_migration --no-tests fail \
+            -E 'test(/^postgres_schema_only_agentharborfs_branch_supports_old_and_current_sessions$/)'
 
 # Product/platform migration-owner split gate. These tests are deliberately
 # panic-not-skip when PostgreSQL is absent, so this canonical target always
@@ -6751,6 +6766,21 @@ bench-ah-env:
 # Run CI-tier benchmarks (~2 min): lua, synthetic-read, synthetic-write
 bench-ah-ci *args:
     python3 bench/ah_bench.py --tier ci --mode sandbox {{args}}
+
+# Build the exact release binaries consumed by the benchmark workflow. AgentHarborFS
+# and Git support are unconditional; ZFS and Btrfs come from ah-cli's default features.
+ci-benchmark-build:
+    cargo build --release -p ah-cli
+    cargo build --release -p llm-api-proxy
+
+# Preserve the release-mode throughput contract while entering through the shared
+# test resource guard used by every canonical test target.
+test-benchmark-throughput-contracts:
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo test --release -p ah-cli --lib cloud_coding::performance_tests -- --test-threads=1 --nocapture
+
+# Parse workflow-dispatch inputs as data and run the fixed CI-tier benchmark.
+ci-benchmark-run:
+    "{{root-dir}}/scripts/run-ci-benchmarks.sh"
 
 # Run report-tier benchmarks (~10 min): ci + httpie, flask
 bench-ah-report *args:

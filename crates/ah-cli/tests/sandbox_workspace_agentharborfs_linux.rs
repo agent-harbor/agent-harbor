@@ -39,7 +39,9 @@
 //! until the isolation assertion finishes.
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -73,13 +75,14 @@ fn ensure_agentharborfs_daemon() -> AgentHarborFsDaemonGuard {
             return AgentHarborFsDaemonGuard::start(candidate);
         }
     }
-    AgentHarborFsDaemonGuard::start(test_agentharborfs_socket_path())
+    AgentHarborFsDaemonGuard::start_test_owned()
 }
 
 struct AgentHarborFsDaemonGuard {
     socket_path: PathBuf,
     child: Option<Child>,
     log_dir: Option<PathBuf>,
+    _socket_dir: Option<tempfile::TempDir>,
 }
 
 impl AgentHarborFsDaemonGuard {
@@ -88,10 +91,26 @@ impl AgentHarborFsDaemonGuard {
             socket_path,
             child: None,
             log_dir: None,
+            _socket_dir: None,
         }
     }
 
     fn start(socket_path: PathBuf) -> Self {
+        Self::start_with_socket_dir(socket_path, None)
+    }
+
+    fn start_test_owned() -> Self {
+        let socket_dir = tempfile::Builder::new()
+            .prefix("ah-afs-sandbox-")
+            .tempdir()
+            .expect("create private AgentHarborFS daemon socket directory");
+        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("secure private AgentHarborFS daemon socket directory");
+        let socket_path = socket_dir.path().join("ah-fs-snapshots-daemon.sock");
+        Self::start_with_socket_dir(socket_path, Some(socket_dir))
+    }
+
+    fn start_with_socket_dir(socket_path: PathBuf, socket_dir: Option<tempfile::TempDir>) -> Self {
         let daemon = sibling_target_binary("ah-fs-snapshots-daemon");
         assert!(
             daemon.exists(),
@@ -157,6 +176,7 @@ impl AgentHarborFsDaemonGuard {
                     socket_path,
                     child: Some(child),
                     log_dir: Some(log_dir),
+                    _socket_dir: socket_dir,
                 };
             }
             if let Some(status) = child.try_wait().expect("poll AgentHarborFS daemon child") {
@@ -213,10 +233,6 @@ fn sibling_target_binary(name: &str) -> PathBuf {
         .parent()
         .expect("ah binary should have a target dir")
         .join(name)
-}
-
-fn test_agentharborfs_socket_path() -> PathBuf {
-    PathBuf::from("/tmp").join(format!("ah-afs-sandbox-{}.sock", std::process::id()))
 }
 
 fn test_interpose_runtime_dir() -> PathBuf {
@@ -519,6 +535,84 @@ fn write_sandbox_output_log(test_name: &str, stdout: &str, stderr: &str) -> Path
     path
 }
 
+#[test]
+fn test_owned_agentharborfs_daemon_uses_lifetime_bound_private_socket_parent() {
+    let daemon = AgentHarborFsDaemonGuard::start_test_owned();
+    let socket_path = daemon.socket_path().to_path_buf();
+    let socket_parent = socket_path
+        .parent()
+        .expect("test-owned daemon socket should have a parent")
+        .to_path_buf();
+    let before = std::fs::symlink_metadata(&socket_parent);
+    let ping_succeeded = daemon_socket_responds(&socket_path);
+    let after = std::fs::symlink_metadata(&socket_parent);
+    let diagnostics = format!(
+        "socket_path={socket_path:?}\nsocket_parent={socket_parent:?}\nbefore={before:?}\nping_succeeded={ping_succeeded}\nafter={after:?}\n"
+    );
+    let log_path = write_sandbox_output_log(
+        "test_owned_agentharborfs_daemon_uses_lifetime_bound_private_socket_parent",
+        "",
+        &diagnostics,
+    );
+
+    let before = before.unwrap_or_else(|err| {
+        panic!(
+            "stat test-owned AgentHarborFS socket parent before guard use: {err}; log: {}",
+            log_path.display()
+        )
+    });
+    assert!(
+        before.file_type().is_dir() && !before.file_type().is_symlink(),
+        "test-owned AgentHarborFS socket parent is not a real directory; log: {}",
+        log_path.display()
+    );
+    // SAFETY: getuid has no preconditions and cannot fail.
+    assert_eq!(
+        before.uid(),
+        unsafe { libc::getuid() },
+        "test-owned AgentHarborFS socket parent has the wrong owner; log: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        before.permissions().mode() & 0o7777,
+        0o700,
+        "test-owned AgentHarborFS socket parent is not mode 0700; log: {}",
+        log_path.display()
+    );
+    assert!(
+        ping_succeeded,
+        "test-owned AgentHarborFS daemon did not respond while its guard was alive; log: {}",
+        log_path.display()
+    );
+
+    let after = after.unwrap_or_else(|err| {
+        panic!(
+            "stat test-owned AgentHarborFS socket parent after guard use: {err}; log: {}",
+            log_path.display()
+        )
+    });
+    assert_eq!(
+        (after.dev(), after.ino()),
+        (before.dev(), before.ino()),
+        "test-owned AgentHarborFS socket parent was replaced during guard use; log: {}",
+        log_path.display()
+    );
+
+    drop(daemon);
+    let cleanup_result = std::fs::symlink_metadata(&socket_parent);
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .expect("append test-owned AgentHarborFS daemon cleanup diagnostics");
+    writeln!(log, "cleanup_result={cleanup_result:?}")
+        .expect("write test-owned AgentHarborFS daemon cleanup diagnostics");
+    assert!(
+        matches!(cleanup_result, Err(ref err) if err.kind() == std::io::ErrorKind::NotFound),
+        "test-owned AgentHarborFS socket parent survived its guard: {cleanup_result:?}; log: {}",
+        log_path.display()
+    );
+}
+
 /// The interpose library may be loaded into helper processes before an
 /// AgentHarborFS socket is configured. In that state every hook must degrade to the
 /// native syscall; otherwise an unrelated metadata probe can break process
@@ -608,12 +702,17 @@ fn assert_sandbox_does_not_leak(provider: &str) {
     let bash_cmd = format!("touch '{marker}'");
 
     let (rc, stdout, stderr) = run_sandbox(&ah, ws_path, provider, &bash_cmd, daemon.socket_path());
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentharborfs_interpose_does_not_leak_writes",
+        &stdout,
+        &stderr,
+    );
 
     assert_eq!(
-        rc, 0,
-        "ah agent sandbox --fs-snapshots {provider} exited non-zero ({rc}).\n\
-         stdout:\n{stdout}\n\
-         stderr:\n{stderr}",
+        rc,
+        0,
+        "ah agent sandbox --fs-snapshots {provider} exited non-zero ({rc}); log: {}",
+        log_path.display()
     );
 
     let leaked = ws_path.join(&marker);
@@ -623,9 +722,9 @@ fn assert_sandbox_does_not_leak(provider: &str) {
          (provider = {provider}) leaked to the host workspace at \
          {}. This means the AgentHarborFS interpose shim did NOT intercept \
          the write — the Unix shim's libc / syscall hooks have \
-         regressed or the daemon FD-forwarding flow is broken.\n\
-         stderr:\n{stderr}",
-        leaked.display()
+         regressed or the daemon FD-forwarding flow is broken; log: {}",
+        leaked.display(),
+        log_path.display()
     );
     assert!(
         !invocation_leak.exists(),
@@ -633,9 +732,9 @@ fn assert_sandbox_does_not_leak(provider: &str) {
          (provider = {provider}) leaked to the test process cwd at \
          {}. This indicates the sandbox reused stale AgentHarborFS interpose \
          state for a different repository or failed to honor the requested \
-         working directory.\n\
-         stderr:\n{stderr}",
-        invocation_leak.display()
+         working directory; log: {}",
+        invocation_leak.display(),
+        log_path.display()
     );
     let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
 }

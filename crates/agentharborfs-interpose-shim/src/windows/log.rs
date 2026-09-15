@@ -73,16 +73,25 @@
 //!   `ppid=` field on the `dll-loaded` line (emitted by
 //!   `windows::mod::init`) links each file to its parent.
 //!
-//!   **Where to point it.** Prefer a directory on a drive the sandbox
-//!   does *not* redirect — `%TEMP%` on the system drive is the reliable
-//!   choice.  A sandbox launch installs a per-process device map that
-//!   re-points the workspace's whole drive letter at the AgentHarborFS branch
-//!   (see `crates/ah-cli/src/sandbox.rs`), so a log directory on that
-//!   drive is resolved through the overlay and the earliest process in
-//!   the tree may fail to open its file.  That degrades gracefully — the
-//!   affected process falls back to the shared stderr sink, so no
-//!   diagnostics are lost — but it puts one process's lines back on the
-//!   interleaved channel.
+//!   **Where to point it.** It MUST be a directory on a drive the sandbox
+//!   does *not* redirect — `%TEMP%` on the system drive when that is not
+//!   the workspace's drive, otherwise `%LOCALAPPDATA%\Temp`.  A sandbox
+//!   launch installs a per-process device map that re-points the
+//!   workspace's whole drive letter at the AgentHarborFS branch (see
+//!   `crates/ah-cli/src/sandbox.rs`), and per
+//!   `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
+//!   non-workspace paths on that drive are exposed **read-only** — so a
+//!   log directory there cannot be written at all.  Since the device map
+//!   started covering every descendant (`9d5735213`) that applies to the
+//!   whole process tree, not just the first process.
+//!
+//!   A process whose file cannot be opened does **not** fall back to the
+//!   shared stderr: that would inject shim lines into the sandboxed
+//!   program's own output stream, which is the one thing this channel may
+//!   never do (see [`write_line`]).  Its lines go to the debugger channel
+//!   (`OutputDebugStringW`) instead, together with a one-shot line naming
+//!   the path and the `GetLastError()` value, so the misconfiguration is
+//!   diagnosable without corrupting the program under test.
 //!
 //! ### Why the per-process sink is safe inside an injected DLL
 //!
@@ -135,6 +144,16 @@ pub const ENV_INTERPOSE_LOG_DIR: &str = "AGENTHARBORFS_INTERPOSE_LOG_DIR";
 /// log paths consult this with a single relaxed load.
 static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Set at shim init when `AGENTHARBORFS_INTERPOSE_LOG_DIR` names a
+/// directory, i.e. when the operator explicitly asked for the per-process
+/// **file** sink.
+///
+/// Read on the (cold) fallback path in [`write_line`] to decide what to do
+/// when the file cannot be opened. An atomic rather than a peek at
+/// [`LOG_DIR`] because that one is behind a `Mutex` that must never be
+/// taken per log line.
+static FILE_SINK_REQUESTED: AtomicBool = AtomicBool::new(false);
+
 /// Initialise the logging gate from the environment.  Called exactly
 /// once during shim init (after `init()` reads the pipe/workdir env
 /// vars).  Safe to call multiple times — subsequent calls re-read the
@@ -157,6 +176,10 @@ pub fn init() {
         super::skiplist::set_log_dir_prefix(d);
     }
     set_log_dir(dir);
+    // Publish the "file sink was explicitly requested" flag BEFORE
+    // enabling the channel, so no log line can observe logging as enabled
+    // while still believing the shared-stderr sink is the intended one.
+    FILE_SINK_REQUESTED.store(dir_enabled, Ordering::Release);
     LOG_ENABLED.store(explicit || dir_enabled, Ordering::Release);
 }
 
@@ -247,6 +270,11 @@ mod raw {
             lpFilename: *mut u16,
             nSize: u32,
         ) -> u32;
+        /// Debugger-only output channel; a no-op when nothing is
+        /// listening.  Used as the fallback sink so a failed log-file open
+        /// can never write into the sandboxed program's own streams.
+        /// <https://learn.microsoft.com/en-us/windows/win32/api/debugapi/nf-debugapi-outputdebugstringw>
+        pub fn OutputDebugStringW(lpOutputString: *const u16);
     }
 
     /// `FILE_APPEND_DATA` *without* `FILE_WRITE_DATA`: writes through such
@@ -395,7 +423,27 @@ fn open_sink(pid: u32) -> Option<*mut core::ffi::c_void> {
 
     // INVALID_HANDLE_VALUE is (HANDLE)-1.
     if handle.is_null() || handle as usize == usize::MAX {
+        // SAFETY: plain kernel32 query, no pointer arguments.
+        let err = unsafe { raw::GetLastError() };
         SINK_FAILED_PID.store(pid, Ordering::Release);
+        // Report exactly once per process (this branch runs once — the
+        // failure is memoized in SINK_FAILED_PID), on the debugger
+        // channel rather than stderr: this process's diagnostics are
+        // about to be dropped, and saying so on the program's own stderr
+        // would be the very corruption `write_line` exists to prevent.
+        // A log directory on the workspace's drive is the expected cause
+        // — the sandbox redirects that whole drive letter at the
+        // AgentHarborFS branch, where non-workspace paths are read-only
+        // (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+        // §5.2 row 3). Point the variable at a drive the sandbox does
+        // not redirect.
+        write_debugger_line(&format!(
+            "[agentharborfs-interpose-shim] pid={pid} cannot open its log file \
+             {path}: CreateFileW failed with GetLastError()={err}. This \
+             process's diagnostics are DROPPED rather than written to its \
+             own stderr. Point AGENTHARBORFS_INTERPOSE_LOG_DIR at a \
+             directory on a drive the sandbox does not redirect."
+        ));
         return None;
     }
 
@@ -432,13 +480,65 @@ fn timestamp() -> (u64, String) {
     )
 }
 
+/// Emit one line on the debugger channel (`OutputDebugStringW`).
+///
+/// The escape hatch for a process whose per-process log file could not be
+/// opened. It reaches a debugger / DebugView / ETW consumer and is a no-op
+/// otherwise, and — crucially — it is **not** one of the program's own
+/// streams, so it cannot appear in anything the sandboxed program writes.
+/// See [`write_line`] for why that property is required.
+///
+/// <https://learn.microsoft.com/en-us/windows/win32/api/debugapi/nf-debugapi-outputdebugstringw>
+#[cold]
+fn write_debugger_line(line: &str) {
+    // One allocation, NUL-terminated UTF-16, as the API requires.
+    let wide: Vec<u16> = line
+        .encode_utf16()
+        .chain("\r\n".encode_utf16())
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    unsafe { raw::OutputDebugStringW(wide.as_ptr()) };
+}
+
 /// Write one already-formatted line (without trailing newline) to the
 /// active sink.
 ///
-/// Prefers the per-process file when `AGENTHARBORFS_INTERPOSE_LOG_DIR` is
-/// configured and openable, and otherwise falls back to the historical
-/// shared-stderr channel — so a misconfigured directory degrades to the
-/// old behaviour instead of losing diagnostics entirely.
+/// Sink selection:
+///
+/// * per-process file, when `AGENTHARBORFS_INTERPOSE_LOG_DIR` is
+///   configured and the file opened;
+/// * the debugger channel ([`write_debugger_line`]), when that directory
+///   was configured but the file could NOT be opened;
+/// * the shared stderr the process inherited, when no directory was
+///   configured at all (the historical default).
+///
+/// ## Why a failed file sink must not fall back to stderr
+///
+/// It used to, and that broke the invariant this module is built on:
+/// **the logging channel is observationally transparent, so enabling
+/// diagnostics can never change program behaviour** (see the last-error
+/// save/restore in [`log_line_inner`] and its comment, which exists for
+/// exactly that reason). Writing shim diagnostics onto the sandboxed
+/// program's own stderr is not transparent — it injects lines into a
+/// stream the program produces, and anything that merges that stream
+/// (`cmd /c dir /b listing 2>&1 | grep -c .`, `VAR="$(mkdir … 2>&1)"`)
+/// silently mixes shim output into program output. Measured: a 12-entry
+/// directory counted as 58 lines, and the first line of a `$(mkdir …
+/// 2>&1)` capture was a hook trace instead of `mkdir`'s error text.
+///
+/// This is not a hypothetical misconfiguration. A sandbox launch
+/// redirects the workspace's whole DOS drive letter at the AgentHarborFS
+/// branch (`crates/ah-cli/src/sandbox.rs`), and per
+/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
+/// non-workspace paths on that drive are read-only — so a log directory
+/// on the workspace's drive is *unwritable by construction*, for every
+/// process in the tree since the device map started reaching descendants
+/// (`9d5735213`). The operator's mistake must cost diagnostics, never
+/// correctness of the program under test.
+///
+/// Nothing is lost silently: the same failure is reported once per
+/// process through the debugger channel by [`open_sink`].
 fn write_line(line: &str) {
     if let Some(handle) = sink_handle() {
         // One `WriteFile` per line: see the module docs for why this is
@@ -459,6 +559,10 @@ fn write_line(line: &str) {
                 std::ptr::null_mut(),
             )
         };
+        return;
+    }
+    if FILE_SINK_REQUESTED.load(Ordering::Relaxed) {
+        write_debugger_line(line);
         return;
     }
     eprintln!("{line}");
@@ -729,5 +833,111 @@ mod tests {
         }
         // Re-init so the rest of the test process observes the restored value.
         init();
+    }
+
+    /// Restore both log-sink env vars on drop so a panicking assertion
+    /// cannot leak sink configuration into sibling tests in the same
+    /// process.
+    struct SinkEnvGuard {
+        log: Option<std::ffi::OsString>,
+        dir: Option<std::ffi::OsString>,
+    }
+
+    impl SinkEnvGuard {
+        fn capture() -> Self {
+            Self {
+                log: std::env::var_os("AGENTHARBORFS_INTERPOSE_LOG"),
+                dir: std::env::var_os(ENV_INTERPOSE_LOG_DIR),
+            }
+        }
+    }
+
+    impl Drop for SinkEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: process-wide env mutation, same contract as the
+            // sibling `init_reads_env` test.
+            unsafe {
+                match self.log.take() {
+                    Some(v) => std::env::set_var("AGENTHARBORFS_INTERPOSE_LOG", v),
+                    None => std::env::remove_var("AGENTHARBORFS_INTERPOSE_LOG"),
+                }
+                match self.dir.take() {
+                    Some(v) => std::env::set_var(ENV_INTERPOSE_LOG_DIR, v),
+                    None => std::env::remove_var(ENV_INTERPOSE_LOG_DIR),
+                }
+            }
+            init();
+        }
+    }
+
+    /// **Regression gate for shim diagnostics landing on the sandboxed
+    /// program's stderr.**
+    ///
+    /// When `AGENTHARBORFS_INTERPOSE_LOG_DIR` is set, the operator asked
+    /// for per-process files. If the file cannot be opened (the normal
+    /// case for a directory on the workspace's drive, which the sandbox
+    /// redirects at the AgentHarborFS branch and exposes read-only per
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row
+    /// 3), the lines must go to the debugger channel — NOT to stderr,
+    /// where anything merging `2>&1` counts them as program output. That
+    /// mix-up made `cmd /c dir /b listing 2>&1 | grep -c .` report 58
+    /// lines for a 12-entry directory.
+    #[test]
+    fn a_configured_log_dir_suppresses_the_stderr_sink() {
+        let _guard = SinkEnvGuard::capture();
+        // SAFETY: see `SinkEnvGuard`.
+        unsafe {
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_LOG", "1");
+            std::env::set_var(ENV_INTERPOSE_LOG_DIR, "Z:\\definitely-not-a-real-dir");
+        }
+        init();
+        assert!(is_enabled(), "a log directory implies logging is enabled");
+        assert!(
+            FILE_SINK_REQUESTED.load(Ordering::Acquire),
+            "an explicitly configured AGENTHARBORFS_INTERPOSE_LOG_DIR must \
+             disable the stderr fallback, so a failed file open drops the \
+             line to the debugger channel instead of injecting it into the \
+             sandboxed program's own stderr"
+        );
+        // The line must be emittable without panicking through the
+        // fallback path (the directory above cannot be opened).
+        log_line_unconditional("regression probe");
+    }
+
+    /// The complement: with no directory configured, the historical
+    /// shared-stderr sink stays in force. Several CLI-level tests assert
+    /// on `hook=…` lines appearing in the sandboxed child's stderr, and
+    /// they must keep working.
+    #[test]
+    fn without_a_log_dir_the_stderr_sink_remains_the_default() {
+        let _guard = SinkEnvGuard::capture();
+        // SAFETY: see `SinkEnvGuard`.
+        unsafe {
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_LOG", "1");
+            std::env::remove_var(ENV_INTERPOSE_LOG_DIR);
+        }
+        init();
+        assert!(is_enabled());
+        assert!(
+            !FILE_SINK_REQUESTED.load(Ordering::Acquire),
+            "with no log directory the shim must keep writing to the stderr \
+             it inherited — that is the documented default sink and the \
+             channel the CLI-level hook-trace assertions read"
+        );
+    }
+
+    /// An empty / whitespace-only directory value is "not configured", not
+    /// "configured with a blank path" — otherwise setting the variable to
+    /// `""` would silence diagnostics entirely.
+    #[test]
+    fn a_blank_log_dir_is_treated_as_unconfigured() {
+        let _guard = SinkEnvGuard::capture();
+        // SAFETY: see `SinkEnvGuard`.
+        unsafe {
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_LOG", "1");
+            std::env::set_var(ENV_INTERPOSE_LOG_DIR, "   ");
+        }
+        init();
+        assert!(!FILE_SINK_REQUESTED.load(Ordering::Acquire));
     }
 }

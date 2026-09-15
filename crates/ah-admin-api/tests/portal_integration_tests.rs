@@ -1443,11 +1443,7 @@ async fn portal_authentication_does_not_promote_a_stale_sqlite_read_snapshot() {
     // concurrent portal or admin request would, and release it shortly after
     // the portal request starts. The read-then-write ordering failed here
     // instead of waiting for the lock.
-    let mut blocker = db
-        .pool()
-        .acquire()
-        .await
-        .expect("acquire writer connection");
+    let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut *blocker)
         .await
@@ -1460,10 +1456,7 @@ async fn portal_authentication_does_not_promote_a_stale_sqlite_read_snapshot() {
         .expect("stage a concurrent write");
     log.record("held a WAL writer transaction while portal authentication started");
 
-    let request = portal_request(&key)
-        .uri("/portal/tenant")
-        .body(Body::empty())
-        .unwrap();
+    let request = portal_request(&key).uri("/portal/tenant").body(Body::empty()).unwrap();
     let portal_call = app.clone().oneshot(request);
     let release_writer = async {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

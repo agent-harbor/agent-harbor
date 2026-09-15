@@ -131,9 +131,12 @@ enum ResolvedPath {
     /// `BranchPrefixGhost(id, depth)` represents
     /// `1 <= depth < prefix.len()`.
     ///
-    /// `readdir` on a ghost dir returns a single entry: the next
-    /// prefix component.  All other ops (`getattr` → directory,
-    /// `open` → succeeds with no underlying handle,
+    /// `readdir` on a ghost dir returns the next prefix component **plus**
+    /// whatever else the host has at the same drive-relative path, as
+    /// read-only passthrough entries — see
+    /// [`AgentHarborFsWinFsp::list_branch_prefix_ghost`] for why omitting
+    /// them made lookup and enumeration disagree.  All other ops
+    /// (`getattr` → directory, `open` → succeeds with no underlying handle,
     /// `write` / `create` / `delete` → `ACCESS_DENIED`).
     BranchPrefixGhost(BranchId, usize),
     /// A path on the redirected drive that is **not** under the
@@ -180,7 +183,7 @@ struct FileContext {
     passthrough: Option<PassthroughContext>,
 }
 
-/// Open state for a read-only host passthrough handle.
+/// Open state for a host passthrough handle.
 #[cfg(target_os = "windows")]
 #[derive(Debug)]
 struct PassthroughContext {
@@ -188,6 +191,12 @@ struct PassthroughContext {
     host_path: PathBuf,
     /// `None` for directories; `Some` for files.
     file: Mutex<Option<std::fs::File>>,
+    /// `true` only when the target classifies as
+    /// [`PathCategory::WritableCarveout`] — spec §5.2 row 4, "Persistent
+    /// carve-out (opt-in)": *direct host R/W, survives past teardown*.
+    /// Every other passthrough target is row 3, read-only, and its
+    /// [`std::fs::File`] is opened without write access.
+    writable: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -291,6 +300,79 @@ fn join_drive_relative(drive_root: &Path, rel: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+/// Copy a host object's self-relative security descriptor into
+/// `buffer`, returning its size in bytes (0 when it cannot be read).
+///
+/// `buffer = None` is the size query WinFsp issues before it allocates.
+/// A "buffer too small" failure still fills the required size, and
+/// reporting it is how WinFsp learns to come back with a larger buffer.
+/// Any other failure (the host object vanished, the caller lacks
+/// `READ_CONTROL`) reports 0 — "no descriptor" — rather than failing the
+/// query: a missing owner degrades one consumer, an error breaks every
+/// open of the object.
+///
+/// OWNER + GROUP + DACL only. Retrieving a SACL needs `SE_SECURITY_NAME`,
+/// which a sandbox host must not require.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfilesecurityw>
+#[cfg(target_os = "windows")]
+fn read_host_security_descriptor(host_path: &Path, buffer: Option<&mut [c_void]>) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetFileSecurityW,
+        OWNER_SECURITY_INFORMATION,
+    };
+    const REQUESTED: u32 =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+
+    let wide: Vec<u16> = host_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut needed: u32 = 0;
+    let (out, capacity) = match buffer {
+        None => (std::ptr::null_mut(), 0u32),
+        Some(buf) => (buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32),
+    };
+    // SAFETY: `wide` is NUL-terminated and outlives the call; `out` is
+    // either null with a zero capacity or a live slice of exactly
+    // `capacity` bytes; `needed` is a live out-parameter.
+    unsafe { GetFileSecurityW(wide.as_ptr(), REQUESTED, out, capacity, &mut needed) };
+    needed as u64
+}
+
+/// Whether a path reached through the redirected drive as a
+/// [`ResolvedPath::BranchPassthrough`] may be **written**, given its
+/// [`PathCategory`].
+///
+/// Exhaustive on purpose — a new `PathCategory` must not default to
+/// writable through this door.
+///
+/// * [`PathCategory::WritableCarveout`] — spec §5.2 row 4, the only
+///   class an operator can opt a host path into with `--mount-rw`:
+///   "Writes go directly to host filesystem, no overlay" and survive
+///   teardown.
+/// * [`PathCategory::ReadOnlyPassthrough`] — row 3: reads only.
+/// * [`PathCategory::Blacklisted`] — row 5: denied for reads too.
+/// * [`PathCategory::OverlayBackedCache`] — row 2: writes must copy-up
+///   into the **session upper** and be discarded at teardown, which this
+///   host-passthrough door cannot do. Denying here is correct: the
+///   interpose shim routes `--overlay` paths through the AgentHarborFS
+///   daemon (`OVERLAY_ROOTS` in
+///   `crates/agentharborfs-interpose-shim/src/windows/mod.rs`), so a
+///   correctly-hooked overlay write never arrives as a passthrough write.
+///   Allowing it here would mutate the host cache — exactly what row 2
+///   forbids.
+/// * [`PathCategory::Workspace`] — row 1: overlay semantics, served as
+///   `BranchPath`, never as passthrough. Denying is the fail-closed
+///   answer if the classifier and the resolver ever disagree.
+#[cfg(target_os = "windows")]
+fn passthrough_write_allowed(category: PathCategory) -> bool {
+    match category {
+        PathCategory::WritableCarveout => true,
+        PathCategory::ReadOnlyPassthrough
+        | PathCategory::Blacklisted
+        | PathCategory::OverlayBackedCache
+        | PathCategory::Workspace => false,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -541,6 +623,45 @@ impl AgentHarborFsWinFsp {
         join_drive_relative(&self.branch_drive_root(branch_id)?, rel)
     }
 
+    /// Whether a passthrough target may be **written**.
+    ///
+    /// True only for [`PathCategory::WritableCarveout`] — spec §5.2 row 4,
+    /// "Persistent carve-out (opt-in) … Direct host R/W", the class an
+    /// operator opts into with `ah agent sandbox --mount-rw <path>`
+    /// (`ah_sandbox::PathPolicyBuilder::carveout` →
+    /// [`agentharborfs_core::PathPolicyConfig::writable_carveouts`]).
+    ///
+    /// Everything else on the redirected drive is row 3, read-only
+    /// passthrough, and fails closed here: an undrivable drive root, a
+    /// branch with no policy, or a zero-config mount all classify away
+    /// from `WritableCarveout` and therefore deny.
+    ///
+    /// # Why this is not simply "deny every passthrough write"
+    ///
+    /// It used to be, and that silently broke row 4 whenever the carve-out
+    /// sat on the workspace's own drive letter. The per-process device map
+    /// is drive-letter granular — it cannot redirect the workspace subtree
+    /// alone — so a `--mount-rw` target on that drive arrives here as a
+    /// passthrough path, and an unconditional deny turns the *opt-in
+    /// writable* class into a read-only one. The contract it violates is
+    /// explicit: writes "go directly to host filesystem, no overlay" and
+    /// "survive past sandbox teardown"
+    /// (`PathPolicyConfig::writable_carveouts`, and
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2).
+    ///
+    /// This was latent until the device map reached descendants
+    /// (`9d5735213`): before that a carve-out write issued by anything
+    /// other than the directly launched child resolved the drive letter to
+    /// the host volume and never reached this adapter.
+    fn passthrough_is_writable_carveout(&self, branch_id: BranchId, rel: &Path) -> bool {
+        match self.passthrough_host_path(branch_id, rel) {
+            Some(host) => {
+                passthrough_write_allowed(self.core.classify_path_for_branch(branch_id, &host))
+            }
+            None => false,
+        }
+    }
+
     /// The absolute host path of this branch's **workspace root** — the
     /// directory whose drive-relative form is the branch's
     /// `workspace_prefix` (e.g. `D:\ah\dev\agent-harbor` for prefix
@@ -639,6 +760,49 @@ impl AgentHarborFsWinFsp {
         Ok(transferred as u32)
     }
 
+    /// Write a directory-entry name into a `DirInfo` with the length WinFsp
+    /// expects: **the characters only, without the terminating NUL**.
+    ///
+    /// # The defect this exists to prevent
+    ///
+    /// `FSP_FSCTL_DIR_INFO` is length-prefixed, not NUL-terminated: WinFsp
+    /// derives the name length as `Size - sizeof(FSP_FSCTL_DIR_INFO)`
+    /// (`FileNameBuf` is the trailing flexible array; WinFsp's own `memfs`
+    /// sets `Size = sizeof(FSP_FSCTL_DIR_INFO) + wcslen(FileName) *
+    /// sizeof(WCHAR)`).
+    ///
+    /// `winfsp::filesystem::WideNameInfo::set_name` appends a NUL and
+    /// includes it in that size, so every entry this host reported was
+    /// **one character too long, ending in U+0000**. The consequences are
+    /// invisible in the common cases and fatal in the precise ones:
+    ///
+    /// * a plain `dir` still looks right — the trailing NUL prints as
+    ///   nothing;
+    /// * a *prefix* wildcard still matches (`READ*` absorbs the NUL);
+    /// * but any pattern anchored at the END of the name fails. Measured
+    ///   on a `README.md` entry: `READ*` and `*` matched, while `*.md`,
+    ///   `README.m?` and the exact name `README.md` all returned
+    ///   `ERROR_FILE_NOT_FOUND`.
+    ///
+    /// An exact-name query is how Win32 resolves one component of a path
+    /// through a directory, so the fallout is name *lookup*, not listing:
+    /// `cmd`'s `if exist <file>` reported MISSING for a file whose
+    /// contents `type` printed happily, and `GetLongPathNameW` — which
+    /// walks a path component by component — failed, taking
+    /// Git-for-Windows' `mingw_getcwd` with it (`fatal: unable to get
+    /// current working directory: No such file or directory` from any
+    /// `git` process whose CWD is served by this host).
+    ///
+    /// `DirInfo::new()` zeroes the name buffer, so dropping the NUL from
+    /// the reported length leaves the bytes beyond it zero anyway — the
+    /// entry is byte-identical to what WinFsp's C samples emit.
+    fn set_dir_entry_name(dir_info: &mut DirInfo<255>, name: &str) -> WinFspResult<()> {
+        // Collected without a trailing NUL: the slice length IS the name
+        // length WinFsp will report.
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        dir_info.set_name_raw(wide.as_slice())
+    }
+
     fn passthrough_io_error(err: &std::io::Error) -> FspError {
         match err.kind() {
             std::io::ErrorKind::NotFound => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND),
@@ -647,18 +811,13 @@ impl AgentHarborFsWinFsp {
         }
     }
 
-    /// Enumerate a real host directory for a passthrough handle.
-    fn list_passthrough_dir(
-        host_path: &Path,
-        marker: &DirMarker,
-        buffer: &mut [u8],
-    ) -> WinFspResult<u32> {
-        let mut cursor = 0;
-        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
-
+    /// Read a real host directory into the `(name, is_dir, len)` shape the
+    /// listing emitters consume.  Entries whose metadata cannot be read are
+    /// skipped rather than failing the whole enumeration — a single
+    /// locked/deleted child must not make the directory unlistable.
+    fn read_host_dir_entries(host_path: &Path) -> std::io::Result<Vec<(String, bool, u64)>> {
         let mut names: Vec<(String, bool, u64)> = Vec::new();
-        let entries = std::fs::read_dir(host_path).map_err(|e| Self::passthrough_io_error(&e))?;
-        for entry in entries.flatten() {
+        for entry in std::fs::read_dir(host_path)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let (is_dir, len) = match entry.metadata() {
                 Ok(m) => (m.is_dir(), if m.is_dir() { 0 } else { m.len() }),
@@ -666,16 +825,33 @@ impl AgentHarborFsWinFsp {
             };
             names.push((name, is_dir, len));
         }
-        names.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(names)
+    }
 
-        for (name, is_dir, len) in names {
+    /// Emit `(name, is_dir, len)` entries into a WinFsp readdir buffer.
+    ///
+    /// The list is sorted by name and resumed from `marker` by strict
+    /// lexicographic comparison, which is the contract WinFsp's
+    /// marker-based continuation requires: a `ReadDirectory` with a marker
+    /// must return only the entries that sort *after* it, so the ordering
+    /// has to be stable across calls.
+    fn emit_dir_entries(
+        mut entries: Vec<(String, bool, u64)>,
+        marker: &DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let mut cursor = 0;
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, is_dir, len) in entries {
             if let Some(ref m) = marker_str {
                 if name.as_str() <= m.as_ref() as &str {
                     continue;
                 }
             }
             let mut dir_info = DirInfo::<255>::new();
-            dir_info.set_name(name.as_str())?;
+            AgentHarborFsWinFsp::set_dir_entry_name(&mut dir_info, name.as_str())?;
             let f = dir_info.file_info_mut();
             f.file_attributes = if is_dir {
                 FILE_ATTRIBUTE_DIRECTORY
@@ -690,6 +866,17 @@ impl AgentHarborFsWinFsp {
         }
         let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
         Ok(cursor)
+    }
+
+    /// Enumerate a real host directory for a passthrough handle.
+    fn list_passthrough_dir(
+        host_path: &Path,
+        marker: &DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let entries =
+            Self::read_host_dir_entries(host_path).map_err(|e| Self::passthrough_io_error(&e))?;
+        Self::emit_dir_entries(entries, marker, buffer)
     }
 
     fn now_filetime(ts_sec: i64, ts_nsec: u32) -> u64 {
@@ -1042,13 +1229,20 @@ impl AgentHarborFsWinFsp {
     fn deny_if_readonly_write(&self, resolved: &ResolvedPath) -> WinFspResult<()> {
         // Spec §5.2 row 3 (Read-only passthrough): everything reachable
         // on the redirected drive that is NOT the branch's workspace is
-        // host data exposed read-only.  This deny is checked BEFORE the
-        // zero-config bypass below on purpose: a mount with no explicit
-        // path policy must still refuse writes to the host drive, or the
-        // per-process device map would turn into a write-through hole
-        // onto the very filesystem the sandbox exists to protect.
-        if matches!(resolved, ResolvedPath::BranchPassthrough(_, _)) {
-            return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+        // host data exposed read-only — EXCEPT row 4, an explicitly
+        // opted-in `--mount-rw` carve-out, which is "direct host R/W" by
+        // definition (see `passthrough_is_writable_carveout`).  This deny
+        // is checked BEFORE the zero-config bypass below on purpose: a
+        // mount with no explicit path policy has no carve-outs, so the
+        // classifier denies and the per-process device map cannot turn
+        // into a write-through hole onto the very filesystem the sandbox
+        // exists to protect.
+        if let ResolvedPath::BranchPassthrough(branch_id, ref rel) = *resolved {
+            return if self.passthrough_is_writable_carveout(branch_id, rel) {
+                Ok(())
+            } else {
+                Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED))
+            };
         }
         // Zero-config bypass — see `deny_if_blacklisted` for why.
         if self.effective_policy_is_empty() {
@@ -1064,7 +1258,9 @@ impl AgentHarborFsWinFsp {
                 let logical = Self::reconstruct_logical_path(ws_path);
                 self.core.classify_path_for_pid(&pid, &logical)
             }
-            // Handled above, before the zero-config bypass.
+            // Handled above, before the zero-config bypass — the early
+            // return covers both the allow (row 4 carve-out) and the deny
+            // (row 3) case, so this arm is unreachable.
             ResolvedPath::BranchPassthrough(_, _) => {
                 return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
             }
@@ -1367,7 +1563,7 @@ impl AgentHarborFsWinFsp {
 
         for &name in &virtual_entries[start..] {
             let mut entry = DirInfo::<255>::new();
-            entry.set_name(name)?;
+            Self::set_dir_entry_name(&mut entry, name)?;
             entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
             if !entry.append_to_buffer(buffer, &mut cursor) {
                 return Ok(cursor);
@@ -1392,7 +1588,7 @@ impl AgentHarborFsWinFsp {
                             }
                         }
                         let mut entry = DirInfo::<255>::new();
-                        if entry.set_name(&ws_entry.name).is_err() {
+                        if Self::set_dir_entry_name(&mut entry, &ws_entry.name).is_err() {
                             continue;
                         }
                         let f = entry.file_info_mut();
@@ -1433,7 +1629,7 @@ impl AgentHarborFsWinFsp {
                 continue;
             }
             let mut entry = DirInfo::<255>::new();
-            entry.set_name(name)?;
+            Self::set_dir_entry_name(&mut entry, &name)?;
             entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
             if !entry.append_to_buffer(buffer, &mut cursor) {
                 break;
@@ -1444,14 +1640,93 @@ impl AgentHarborFsWinFsp {
         Ok(cursor)
     }
 
-    /// Synthesize a single-entry listing for a branch-prefix ghost
-    /// directory.  `depth` is the number of prefix components already
-    /// traversed; the entry returned is the branch's
-    /// `workspace_prefix_components[depth]`, marked as a directory.
+    /// Absolute host path of a branch-prefix ghost directory — the first
+    /// `depth` prefix components joined onto the branch's drive root.
     ///
-    /// Used both for `BranchPrefixGhost(_, depth)` (depth >= 1) and
-    /// for `BranchRoot` when the workspace prefix is non-empty
-    /// (depth == 0).
+    /// `depth == 0` is the branch root, whose host counterpart is the drive
+    /// root itself (`D:\`).  `None` when the drive root cannot be derived,
+    /// which is the same fail-closed condition as
+    /// [`AgentHarborFsWinFsp::branch_drive_root`].
+    fn ghost_host_path(&self, branch_id: BranchId, depth: usize) -> Option<PathBuf> {
+        let prefix = self.branch_prefix_components(branch_id);
+        let mut host = self.branch_drive_root(branch_id)?;
+        for component in prefix.iter().take(depth) {
+            host.push(component);
+        }
+        Some(host)
+    }
+
+    /// Merge a ghost directory's host entries with the prefix component
+    /// that leads to the workspace.
+    ///
+    /// The workspace component is guaranteed to appear as a directory even
+    /// when it is absent from `host_entries` (an unreadable host directory,
+    /// or a workspace root that no longer exists on the host): the chain
+    /// from the branch root to the workspace must never be un-navigable.
+    /// A host entry of the same name is replaced rather than duplicated —
+    /// WinFsp callers treat a repeated name in one enumeration as
+    /// corruption, and `dir`/`FindNextFileW` would report the workspace
+    /// twice.
+    ///
+    /// Pure function so the merge rule is unit-testable without a mount.
+    fn merge_ghost_entries(
+        mut host_entries: Vec<(String, bool, u64)>,
+        workspace_component: Option<&str>,
+    ) -> Vec<(String, bool, u64)> {
+        if let Some(name) = workspace_component {
+            host_entries.retain(|(existing, _, _)| !existing.eq_ignore_ascii_case(name));
+            host_entries.push((name.to_string(), true, 0));
+        }
+        host_entries
+    }
+
+    /// List a branch-prefix ghost directory: the next workspace-prefix
+    /// component **plus** everything else the host has at the same path.
+    ///
+    /// `depth` is the number of prefix components already traversed.  Used
+    /// both for `BranchPrefixGhost(_, depth)` (depth >= 1) and for
+    /// `BranchRoot` when the workspace prefix is non-empty (depth == 0).
+    ///
+    /// # Why the host entries belong here
+    ///
+    /// The sandbox's per-process device map redirects an entire DOS drive
+    /// letter at the branch root, so every path on that drive arrives in
+    /// this adapter — and per
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
+    /// the non-workspace ones are **read-only passthrough**, not absent:
+    /// "out-of-workspace paths on the workspace's drive MUST stay readable"
+    /// (`crates/ah-cli/src/sandbox.rs`, the `use_winfsp_overlay_redirect`
+    /// rationale, citing
+    /// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+    /// M4 line 151 and M5 line 180).
+    ///
+    /// `open` has honoured that from the start — [`ResolvedPath::BranchPassthrough`]
+    /// resolves to the real host object.  This listing did not: it returned
+    /// the single prefix component and nothing else, so *lookup* and
+    /// *enumeration* disagreed about what exists. Every Win32 consumer that
+    /// resolves a name by enumerating its parent then failed on a
+    /// passthrough path while a direct open of the very same path
+    /// succeeded:
+    ///
+    /// * `cmd /c if exist D:\<non-workspace>\file` reported MISSING while
+    ///   `cmd /c type` on the same path printed its contents;
+    /// * `GetLongPathNameW` — which walks a path component by component
+    ///   through directory enumeration — failed, and with it
+    ///   Git-for-Windows' `mingw_getcwd`, so any `git` process whose CWD sat
+    ///   outside the workspace on the workspace's drive died with
+    ///   `fatal: unable to get current working directory: No such file or
+    ///   directory`. `git clone <source-outside-the-workspace>` spawns
+    ///   exactly such a process (`git upload-pack`, CWD = the source repo).
+    ///
+    /// This was latent until the device map reached descendants
+    /// (`9d5735213`): before that, only the directly launched child was
+    /// bound, so every `git`/`cmd`/toolchain process the sandboxed shell
+    /// spawned resolved the drive letter straight to the host volume and
+    /// never consulted this adapter at all.
+    ///
+    /// A host directory that cannot be read is not an error: the guaranteed
+    /// prefix component is still emitted, which degrades to exactly the old
+    /// behaviour instead of failing the enumeration.
     fn list_branch_prefix_ghost(
         &self,
         branch_id: BranchId,
@@ -1460,17 +1735,14 @@ impl AgentHarborFsWinFsp {
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
         let prefix = self.branch_prefix_components(branch_id);
-        let mut cursor = 0;
         // depth must be < prefix.len() — guarded by resolve_winfsp_path.
-        if depth < prefix.len() && marker.is_none() {
-            let name = &prefix[depth];
-            let mut entry = DirInfo::<255>::new();
-            entry.set_name(name.as_str())?;
-            entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-            let _ = entry.append_to_buffer(buffer, &mut cursor);
-        }
-        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
-        Ok(cursor)
+        let workspace_component = prefix.get(depth).map(String::as_str);
+        let host_entries = self
+            .ghost_host_path(branch_id, depth)
+            .and_then(|host| Self::read_host_dir_entries(&host).ok())
+            .unwrap_or_default();
+        let entries = Self::merge_ghost_entries(host_entries, workspace_component);
+        Self::emit_dir_entries(entries, marker, buffer)
     }
 
     fn list_control_dir(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
@@ -1479,7 +1751,7 @@ impl AgentHarborFsWinFsp {
         // we have exhausted the directory.
         if marker.is_none() {
             let mut control = DirInfo::<255>::new();
-            control.set_name("control")?;
+            Self::set_dir_entry_name(&mut control, "control")?;
             control.file_info_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
             let _ = control.append_to_buffer(buffer, &mut cursor);
         }
@@ -1525,7 +1797,7 @@ impl AgentHarborFsWinFsp {
                 }
             }
             let mut dir_info = DirInfo::<255>::new();
-            dir_info.set_name(entry.name)?;
+            Self::set_dir_entry_name(&mut dir_info, &entry.name)?;
             let f = dir_info.file_info_mut();
             f.file_attributes = if entry.is_dir {
                 FILE_ATTRIBUTE_DIRECTORY
@@ -1753,9 +2025,10 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 })
             }
             ResolvedPath::BranchPassthrough(branch_id, rel) => {
-                // Spec section 5.2 row 3.  `deny_if_readonly_write` above
-                // has already rejected any write-intent open, so reaching
-                // here means a pure read.
+                // Spec §5.2 rows 3 and 4.  `deny_if_readonly_write` above
+                // has already rejected a write-intent open of a row-3
+                // (read-only) target, so a write-capable handle here can
+                // only be a row-4 `--mount-rw` carve-out.
                 let host = self
                     .passthrough_host_path(branch_id, &rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
@@ -1763,10 +2036,22 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
                 let is_dir = meta.is_dir();
                 *file_info.as_mut() = Self::passthrough_file_info(&meta);
+                // Only ask the host for write access when the caller asked
+                // for it AND policy allows it: requesting write
+                // unconditionally would fail every read of a
+                // read-only-on-disk carve-out file.
+                let wants_write = (granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+                let writable = self.passthrough_is_writable_carveout(branch_id, &rel);
                 let file = if is_dir {
                     None
                 } else {
-                    Some(std::fs::File::open(&host).map_err(|e| Self::passthrough_io_error(&e))?)
+                    Some(
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(wants_write && writable)
+                            .open(&host)
+                            .map_err(|e| Self::passthrough_io_error(&e))?,
+                    )
                 };
                 Ok(FileContext {
                     handle_id: None,
@@ -1776,6 +2061,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     passthrough: Some(PassthroughContext {
                         host_path: host,
                         file: Mutex::new(file),
+                        writable,
                     }),
                 })
             }
@@ -1918,6 +2204,47 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     passthrough: None,
                 })
             }
+            // Spec §5.2 row 4, "Persistent carve-out (opt-in)": creation
+            // inside a `--mount-rw` target goes straight to the host and
+            // survives teardown.  `deny_if_readonly_write` above already
+            // refused every non-carve-out passthrough path, so reaching
+            // here means policy permits the write.
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                let host = self
+                    .passthrough_host_path(branch_id, &rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                let file = if is_dir_create {
+                    std::fs::create_dir(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                    None
+                } else {
+                    // `create` is dispatched for FILE_CREATE /
+                    // FILE_OVERWRITE{,_IF} / FILE_SUPERSEDE, all of which
+                    // mean "the resulting file starts empty", so truncate.
+                    Some(
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&host)
+                            .map_err(|e| Self::passthrough_io_error(&e))?,
+                    )
+                };
+                let meta =
+                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                *file_info.as_mut() = Self::passthrough_file_info(&meta);
+                Ok(FileContext {
+                    handle_id: None,
+                    path: file_name.to_string_lossy(),
+                    is_dir: is_dir_create,
+                    pending_delete: Mutex::new(false),
+                    passthrough: Some(PassthroughContext {
+                        host_path: host,
+                        file: Mutex::new(file),
+                        writable: true,
+                    }),
+                })
+            }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }
     }
@@ -1940,6 +2267,25 @@ impl FileSystemContext for AgentHarborFsWinFsp {
 
         let pending_delete = context.pending_delete.lock().map(|p| *p).unwrap_or(false);
         if !pending_delete {
+            return;
+        }
+
+        // Spec §5.2 row 4: a delete inside a `--mount-rw` carve-out is a
+        // host mutation like any other write, and `set_delete` already
+        // enforced the classification.  Row-3 handles never reach here
+        // with `writable` set.
+        if let Some(ref pt) = context.passthrough {
+            if pt.writable {
+                let result = if context.is_dir {
+                    std::fs::remove_dir(&pt.host_path)
+                } else {
+                    std::fs::remove_file(&pt.host_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, path = %pt.host_path.display(),
+                        "carve-out delete-on-close failed");
+                }
+            }
             return;
         }
 
@@ -1984,6 +2330,22 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         file_info: &mut FileInfo,
     ) -> WinFspResult<()> {
         if let Some(ctx) = context {
+            // Row-4 carve-out: the bytes live in a real host file, so a
+            // flush must reach the disk the same way it would outside the
+            // sandbox.  A failed sync is reported, not swallowed: a caller
+            // that asked for durability must not be told it got it.
+            if let Some(ref pt) = ctx.passthrough {
+                if pt.writable {
+                    let guard = pt
+                        .file
+                        .lock()
+                        .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                    if let Some(file) = guard.as_ref() {
+                        file.sync_all().map_err(|e| Self::passthrough_io_error(&e))?;
+                    }
+                }
+                return Ok(());
+            }
             if ctx.handle_id.is_some() {
                 self.get_file_info(ctx, file_info)?;
             }
@@ -2119,6 +2481,26 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // handle was issued (see the SECURITY note in
         // `crates/agentharborfs-core/src/vfs.rs` around `classify_path`).
         self.deny_if_readonly_write_by_context_path(&context.path)?;
+        // Spec §5.2 row 4 (`--mount-rw` carve-out): the bytes go straight
+        // to the host file, not through the overlay, so the write persists
+        // past sandbox teardown.  `writable` is false for every row-3
+        // handle, and the guard above already denied those.
+        if let Some(ref pt) = context.passthrough {
+            if !pt.writable {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+            }
+            use std::io::{Seek, SeekFrom, Write};
+            let mut guard =
+                pt.file.lock().map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+            let file = guard.as_mut().ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+            file.seek(SeekFrom::Start(offset)).map_err(|e| Self::passthrough_io_error(&e))?;
+            file.write_all(buffer).map_err(|e| Self::passthrough_io_error(&e))?;
+            // Refresh from the host so the caller sees the new size; the
+            // metadata read needs the lock released.
+            drop(guard);
+            self.get_file_info(context, file_info)?;
+            return Ok(buffer.len() as u32);
+        }
         let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
         let pid = self.get_client_pid();
         let wrote = self
@@ -2163,7 +2545,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             }
             ResolvedPath::BranchRoot(branch_id) => {
                 // With a non-empty workspace prefix, the branch root is
-                // itself a depth-0 ghost dir: synthesize a single entry
+                // itself a depth-0 ghost dir: list the prefix chain plus
+                // the drive root's other (read-only passthrough) entries,
                 // and skip the AgentHarborFS readdir.
                 if !self.branch_prefix_components(branch_id).is_empty() {
                     return self.list_branch_prefix_ghost(branch_id, 0, &marker, buffer);
@@ -2218,6 +2601,22 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     ) -> WinFspResult<()> {
         // M4: `set_file_size` truncates / extends the file — a WRITE.
         self.deny_if_readonly_write_by_context_path(&context.path)?;
+        // Row-4 carve-out: resize the host file directly (see `write`).
+        if let Some(ref pt) = context.passthrough {
+            if !pt.writable {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+            }
+            {
+                let guard = pt
+                    .file
+                    .lock()
+                    .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                let file =
+                    guard.as_ref().ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                file.set_len(new_size).map_err(|e| Self::passthrough_io_error(&e))?;
+            }
+            return self.get_file_info(context, file_info);
+        }
         let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
         let pid = self.get_client_pid();
         self.core
@@ -2384,6 +2783,22 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     .rename(&pid, &old_ws, &new_ws)
                     .map_err(AgentHarborFsWinFsp::map_fs_error)
             }
+            // Spec §5.2 row 4: both ends inside `--mount-rw` carve-outs —
+            // the guards above proved that — so the rename happens on the
+            // host, which is what "direct host R/W" means.  Cross-class
+            // renames stay denied by the fall-through.
+            (
+                ResolvedPath::BranchPassthrough(old_branch, old_rel),
+                ResolvedPath::BranchPassthrough(new_branch, new_rel),
+            ) => {
+                let old_host = self
+                    .passthrough_host_path(old_branch, &old_rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                let new_host = self
+                    .passthrough_host_path(new_branch, &new_rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                std::fs::rename(&old_host, &new_host).map_err(|e| Self::passthrough_io_error(&e))
+            }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }
     }
@@ -2513,12 +2928,48 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         Ok(response.len() as u32)
     }
 
+    /// Return an object's security descriptor.
+    ///
+    /// For everything AgentHarborFS itself serves this stays `0` ("no
+    /// descriptor"), the historical behaviour: the volume is mounted with
+    /// `persistent_acls(false)`, so WinFsp does not use our descriptors
+    /// for access checks and overlay objects have no NT security identity
+    /// of their own.
+    ///
+    /// A **read-only passthrough** object is different: it IS a real host
+    /// file, and spec §5.2 row 3 exposes it as "Read-only host access".
+    /// Ownership is part of what a faithful read-only view of a host file
+    /// means, and at least one very common consumer depends on it: Git
+    /// refuses to operate on a repository whose owner is not the current
+    /// user —
+    /// `fatal: detected dubious ownership in repository at '…'`
+    /// (the CVE-2022-24765 hardening, see
+    /// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-safedirectory>).
+    /// Reporting no owner made every `git` operation on a
+    /// passthrough repository fail, which is how
+    /// `git clone <source-outside-the-workspace>` broke once the
+    /// per-process device map reached descendants (`9d5735213`): before
+    /// that, `git` resolved the source's drive letter to the host volume
+    /// and read the real owner directly.
+    ///
+    /// `GetFileSecurityW` writes a *self-relative* descriptor straight
+    /// into the caller's buffer, which is exactly the shape WinFsp wants;
+    /// see
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfilesecurityw>.
+    /// OWNER + GROUP + DACL only: SACL retrieval needs
+    /// `SE_SECURITY_NAME`, which a sandbox host must not require.
     fn get_security(
         &self,
-        _context: &Self::FileContext,
-        _security_descriptor: Option<&mut [c_void]>,
+        context: &Self::FileContext,
+        security_descriptor: Option<&mut [c_void]>,
     ) -> WinFspResult<u64> {
-        Ok(0)
+        let Some(ref pt) = context.passthrough else {
+            return Ok(0);
+        };
+        Ok(read_host_security_descriptor(
+            &pt.host_path,
+            security_descriptor,
+        ))
     }
 
     fn set_security(
@@ -3473,6 +3924,311 @@ mod passthrough_path_tests {
             join_drive_relative(&root, Path::new("/a/./b")),
             Some(PathBuf::from(r"D:\a\b"))
         );
+    }
+}
+
+/// Ghost-directory listings: the prefix chain to the workspace **plus**
+/// the rest of the host directory as read-only passthrough entries.
+///
+/// The defect these guard: `list_branch_prefix_ghost` used to emit only
+/// `workspace_prefix_components[depth]`, so a ghost directory listed one
+/// entry while `open` on any of its host siblings succeeded (spec §5.2
+/// row 3, read-only passthrough). Lookup and enumeration disagreed, and
+/// every Win32 consumer that resolves a name by enumerating its parent
+/// — `cmd`'s `if exist`, `GetLongPathNameW`, and therefore
+/// Git-for-Windows' `mingw_getcwd` — reported a non-workspace path on the
+/// workspace's drive as missing. `git clone <outside-source>` died with
+/// `fatal: unable to get current working directory: No such file or
+/// directory` from the `git upload-pack` process whose CWD is that source.
+#[cfg(all(test, target_os = "windows"))]
+mod ghost_listing_tests {
+    use super::*;
+
+    fn names(entries: &[(String, bool, u64)]) -> Vec<String> {
+        let mut out: Vec<String> = entries.iter().map(|(n, _, _)| n.clone()).collect();
+        out.sort();
+        out
+    }
+
+    fn host(entries: &[(&str, bool, u64)]) -> Vec<(String, bool, u64)> {
+        entries.iter().map(|(n, d, l)| (n.to_string(), *d, *l)).collect()
+    }
+
+    /// The regression gate: a ghost directory must surface its host
+    /// siblings, not just the one component that leads to the workspace.
+    #[test]
+    fn ghost_listing_includes_host_siblings() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(
+            host(&[("src", true, 0), ("ws", true, 0), ("notes.txt", false, 17)]),
+            Some("ws"),
+        );
+        assert_eq!(
+            names(&merged),
+            vec!["notes.txt".to_string(), "src".to_string(), "ws".to_string()],
+            "a ghost directory that hides its host siblings makes enumeration \
+             disagree with lookup: `open` on `src` succeeds as read-only \
+             passthrough while `if exist`/`GetLongPathNameW` report it missing"
+        );
+    }
+
+    /// The workspace component must appear exactly once even though the
+    /// host directory contains it too — a repeated name in one WinFsp
+    /// enumeration makes `dir` / `FindNextFileW` report it twice.
+    #[test]
+    fn workspace_component_is_not_duplicated_and_is_a_directory() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(
+            host(&[("ws", false, 99), ("other", true, 0)]),
+            Some("ws"),
+        );
+        let ws: Vec<_> = merged.iter().filter(|(n, _, _)| n == "ws").collect();
+        assert_eq!(ws.len(), 1, "the workspace component must appear once");
+        assert!(
+            ws[0].1,
+            "the path from the branch root to the workspace must always be \
+             navigable, so the prefix component is a directory regardless of \
+             what the host reports for that name"
+        );
+        assert_eq!(ws[0].2, 0, "directories report size 0");
+    }
+
+    /// Case-insensitive de-duplication: Windows path lookup is
+    /// case-insensitive, and the volume is mounted with
+    /// `case_sensitive_search(false)`, so `WS` and `ws` are one name.
+    #[test]
+    fn workspace_component_dedup_is_case_insensitive() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(host(&[("WS", true, 0)]), Some("ws"));
+        assert_eq!(names(&merged), vec!["ws".to_string()]);
+    }
+
+    /// An unreadable host directory must degrade to the old behaviour —
+    /// the prefix chain stays navigable rather than the enumeration
+    /// failing.
+    #[test]
+    fn unreadable_host_directory_still_yields_the_prefix_component() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(Vec::new(), Some("ws"));
+        assert_eq!(names(&merged), vec!["ws".to_string()]);
+    }
+
+    /// Past the end of the prefix chain there is no workspace component to
+    /// guarantee; the listing is purely the host's.
+    #[test]
+    fn no_workspace_component_yields_only_host_entries() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(host(&[("a", true, 0)]), None);
+        assert_eq!(names(&merged), vec!["a".to_string()]);
+    }
+}
+
+/// Directory-entry name lengths reported to WinFsp.
+///
+/// The defect these guard: `winfsp::filesystem::WideNameInfo::set_name`
+/// NUL-terminates the name and counts the NUL in `FSP_FSCTL_DIR_INFO::Size`,
+/// from which WinFsp derives the name length. Every entry this host
+/// reported was therefore one character too long, ending in U+0000 —
+/// invisible to a plain `dir`, invisible to a prefix wildcard, and fatal to
+/// any pattern anchored at the end of the name, which is how Win32 resolves
+/// a single path component through a directory. See
+/// [`AgentHarborFsWinFsp::set_dir_entry_name`] for the measured symptoms.
+#[cfg(all(test, target_os = "windows"))]
+mod dir_entry_name_tests {
+    use super::*;
+
+    /// Decode the first `FSP_FSCTL_DIR_INFO` a `DirInfo` appends into a
+    /// readdir buffer, returning `(reported_name_length_in_bytes, name)`.
+    fn emitted_name(name: &str) -> (usize, String) {
+        let mut info = DirInfo::<255>::new();
+        AgentHarborFsWinFsp::set_dir_entry_name(&mut info, name).expect("set name");
+        let mut buffer = [0u8; 1024];
+        let mut cursor = 0u32;
+        assert!(
+            info.append_to_buffer(&mut buffer, &mut cursor),
+            "one entry must fit in a 1 KiB buffer"
+        );
+        // `FSP_FSCTL_DIR_INFO` starts with `UINT16 Size`, and the name is
+        // the trailing flexible array `FileNameBuf`, so WinFsp computes
+        // the name length as `Size - sizeof(FSP_FSCTL_DIR_INFO)`.
+        let size = u16::from_le_bytes([buffer[0], buffer[1]]) as usize;
+        let header = std::mem::size_of::<DirInfo<0>>();
+        let name_bytes = size - header;
+        let units: Vec<u16> = buffer[header..header + name_bytes]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        (name_bytes, String::from_utf16(&units).expect("utf16 name"))
+    }
+
+    #[test]
+    fn directory_entry_name_length_excludes_the_terminating_nul() {
+        let (name_bytes, decoded) = emitted_name("README.md");
+        assert_eq!(
+            name_bytes,
+            "README.md".encode_utf16().count() * 2,
+            "WinFsp derives the entry name length from FSP_FSCTL_DIR_INFO::Size; \
+             counting a terminating NUL makes every name one character too long, \
+             so `*.md` and the exact name `README.md` stop matching while `READ*` \
+             still does — which breaks single-component path lookup (cmd's \
+             `if exist`, GetLongPathNameW, Git's mingw_getcwd)"
+        );
+        assert_eq!(
+            decoded, "README.md",
+            "the reported bytes must be exactly the name, with no trailing NUL"
+        );
+    }
+
+    /// Non-ASCII names must report their UTF-16 length, not their byte
+    /// length — the split is by code unit, not by `char`.
+    #[test]
+    fn non_ascii_entry_names_report_their_utf16_length() {
+        let (name_bytes, decoded) = emitted_name("naïve-Ω.txt");
+        assert_eq!(name_bytes, "naïve-Ω.txt".encode_utf16().count() * 2);
+        assert_eq!(decoded, "naïve-Ω.txt");
+    }
+
+    /// Pins WHY this host cannot use `WideNameInfo::set_name`: it counts
+    /// the NUL it appends. If a future winfsp-rs stops doing that, this
+    /// test fails and [`AgentHarborFsWinFsp::set_dir_entry_name`] can go
+    /// away.
+    #[test]
+    fn the_crates_set_name_still_counts_the_nul_it_appends() {
+        let mut info = DirInfo::<255>::new();
+        info.set_name("README.md").expect("set name");
+        let mut buffer = [0u8; 1024];
+        let mut cursor = 0u32;
+        assert!(info.append_to_buffer(&mut buffer, &mut cursor));
+        let size = u16::from_le_bytes([buffer[0], buffer[1]]) as usize;
+        let name_bytes = size - std::mem::size_of::<DirInfo<0>>();
+        assert_eq!(
+            name_bytes,
+            ("README.md".encode_utf16().count() + 1) * 2,
+            "if winfsp-rs has stopped counting the terminating NUL, \
+             `set_dir_entry_name` is no longer needed — drop it and call \
+             `set_name` directly"
+        );
+    }
+}
+
+/// Write permission for host-passthrough targets reached through the
+/// redirected drive letter.
+///
+/// The defect these guard: `deny_if_readonly_write` returned
+/// `STATUS_ACCESS_DENIED` for **every** [`ResolvedPath::BranchPassthrough`]
+/// before consulting the classifier, so spec §5.2 row 4 ("Persistent
+/// carve-out (opt-in) … Direct host R/W", i.e. `--mount-rw`) silently
+/// behaved as row 3 whenever the carve-out sat on the workspace's own
+/// drive letter — which the per-process device map redirects wholesale,
+/// because a device map cannot redirect a subtree. Latent until
+/// `9d5735213` made the map cover descendants: before that, a carve-out
+/// write from anything but the directly launched child resolved the drive
+/// letter to the host volume and never reached this adapter.
+/// Security descriptors for read-only passthrough targets.
+///
+/// The defect these guard: `get_security` returned `Ok(0)` — "no
+/// descriptor" — for every object, including real host files exposed as
+/// read-only passthrough (spec §5.2 row 3, "Read-only host access"). The
+/// sandbox therefore reported no owner for them (`cmd /c dir /q` printed
+/// `...` where the host prints `DOMAIN\user`), and Git's `safe.directory`
+/// hardening refuses a repository it cannot attribute to the current
+/// user: `fatal: detected dubious ownership in repository at '…'`. That
+/// broke `git clone <source-outside-the-workspace>` as soon as the
+/// per-process device map reached descendants (`9d5735213`) and `git`
+/// stopped resolving the source's drive letter to the host volume.
+#[cfg(all(test, target_os = "windows"))]
+mod passthrough_security_tests {
+    use super::*;
+
+    /// Create a uniquely named file under the system temp directory and
+    /// remove it on drop, so a failing assertion cannot leave litter.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "agentharborfs-winfsp-host-sd-{tag}-{}-{:?}.tmp",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::write(&path, b"probe").expect("seed probe file");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_real_host_file_yields_a_non_empty_security_descriptor() {
+        let file = TempFile::new("present");
+        let needed = read_host_security_descriptor(&file.0, None);
+        assert!(
+            needed > 0,
+            "a host file must report a security-descriptor size; 0 means the \
+             sandbox shows the object with no owner, and Git then refuses it \
+             with `detected dubious ownership`"
+        );
+
+        let mut buffer = vec![0u8; needed as usize];
+        // SAFETY: `c_void` and `u8` have the same size and alignment
+        // requirements for a byte buffer that only the OS writes into.
+        let as_void: &mut [c_void] = unsafe {
+            std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<c_void>(), buffer.len())
+        };
+        let written = read_host_security_descriptor(&file.0, Some(as_void));
+        assert_eq!(
+            written, needed,
+            "the second call must fill exactly the size the probe reported"
+        );
+        assert!(
+            buffer.iter().any(|&b| b != 0),
+            "the descriptor buffer must actually be populated"
+        );
+    }
+
+    /// A path that does not exist reports 0 rather than failing, so a
+    /// vanished passthrough target degrades one consumer instead of
+    /// breaking every open of the volume.
+    #[test]
+    fn a_missing_host_file_reports_no_descriptor_instead_of_failing() {
+        let missing = std::env::temp_dir().join(format!(
+            "agentharborfs-winfsp-host-sd-absent-{}",
+            std::process::id()
+        ));
+        assert!(!missing.exists(), "probe path must not exist");
+        assert_eq!(read_host_security_descriptor(&missing, None), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod passthrough_write_policy_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_writable_carveout_class_may_write_through_the_redirected_drive() {
+        assert!(
+            passthrough_write_allowed(PathCategory::WritableCarveout),
+            "spec §5.2 row 4 makes `--mount-rw` targets direct host R/W that \
+             survive teardown; denying them turns the opt-in writable class \
+             into a read-only one"
+        );
+        for denied in [
+            PathCategory::ReadOnlyPassthrough,
+            PathCategory::Blacklisted,
+            PathCategory::OverlayBackedCache,
+            PathCategory::Workspace,
+        ] {
+            assert!(
+                !passthrough_write_allowed(denied),
+                "{denied:?} must NOT be writable through the host-passthrough \
+                 door: rows 2/3/5 either forbid host writes outright or (row 2) \
+                 require copy-up into the session upper, which this door cannot \
+                 do, and row 1 is served as BranchPath — reaching here means the \
+                 classifier and resolver disagree, so fail closed"
+            );
+        }
     }
 }
 

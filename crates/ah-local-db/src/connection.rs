@@ -1285,6 +1285,7 @@ pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
             &mut connection,
         )
         .await?;
+        crate::session_branch_compatibility::authenticate_before_current(&mut connection).await?;
         repair_known_migration_checksums_for_postgres(&mut connection).await?;
         repair_e7d_tenant_to_org_metadata_for_postgres(&mut connection).await?;
         crate::org_schema_compatibility::expand_legacy_org_schema(
@@ -1292,6 +1293,7 @@ pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
             crate::org_schema_compatibility::ExpandMode::RecordRename,
         )
         .await?;
+        crate::session_branch_compatibility::contract_before_current(&mut connection).await?;
         run_current_postgres_migration_manifest(&mut connection).await
     }
     .await;

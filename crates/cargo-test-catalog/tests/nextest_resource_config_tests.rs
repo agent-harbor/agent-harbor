@@ -8098,6 +8098,32 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
             }
             let source = fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+            // Cheap pre-filter on the RAW bytes, before any copy is made.
+            //
+            // `searchable_test_source` only ever SUBTRACTS text (it drops whole
+            // `//` lines and may take a suffix from `#[cfg(test)]`), so a file
+            // whose raw source contains no marker cannot contain one after that
+            // transformation. Skipping such files therefore cannot change which
+            // files are discovered — the exact-set assertions below are what
+            // prove that — it only keeps the allocating comment-strip off the
+            // hot path for the ~3,400 of 3,490 scanned files that match nothing.
+            // `cb72d87d3` widened the scan from 1,305 files / 29.6 MB to 3,490
+            // files / 95.8 MB by removing an earlier name-based short-circuit.
+            //
+            // HONEST SCOPE: this is a redundant-work removal, NOT the fix for
+            // this test's 2026-09-14 timeout. Measured on Windows: 42.4s fully
+            // warm and undisturbed, versus 407s-457s when another build had
+            // recently touched the shared target directory, versus >600s (the
+            // wall) inside a full `just test-rust`. The dominant cost is the 14
+            // nested `cargo nextest show-config` calls, each of which spawns a
+            // real `cargo test --no-run` for a heavy integration target (the
+            // process tree confirms it), so the walk sits far inside that
+            // variance. See `run_pgcrypto_nextest_group_resolution` below: the
+            // real fix is to generate `--cargo-metadata` / `--binaries-metadata`
+            // once and pass them to all 14 calls, which `show-config` supports.
+            if !mutation_markers.iter().any(|marker| source.contains(marker)) {
+                return None;
+            }
             let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
             let searchable = searchable_test_source(&relative, &source)
                 .or_else(|| file_name.contains("test").then(|| source.clone()))?;

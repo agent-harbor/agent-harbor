@@ -7,17 +7,49 @@
 //!
 //! SAFETY: This program only performs the memory attack when run inside
 //! the sandbox with the SANDBOX_TEST_MODE environment variable set.
+//!
+//! PLATFORM: resident-memory pressure is only containable by the cgroup v2
+//! `memory` controller, and the bounded probe needs `sysconf(_SC_PAGESIZE)` to
+//! fault pages individually. Both are Unix-only, so the non-Unix arm of `main`
+//! refuses to run rather than allocating without a containment guarantee.
 
+use cgroup_enforcement_tests::HELPER_ERROR_EXIT_CODE;
+#[cfg(unix)]
 use cgroup_enforcement_tests::{
-    HELPER_ERROR_EXIT_CODE, MEMORY_HOG_CEILING_ENV, MEMORY_HOG_HARD_CEILING_BYTES,
-    SAFETY_CEILING_EXIT_CODE, downward_only_ceiling,
+    MEMORY_HOG_CEILING_ENV, MEMORY_HOG_HARD_CEILING_BYTES, SAFETY_CEILING_EXIT_CODE,
+    downward_only_ceiling,
 };
+#[cfg(unix)]
 use std::alloc::{Layout, alloc};
+// `eprintln!` is disallowed repo-wide (`specs/Public/Logging-Guidelines.md`),
+// and `tracing` is not initialised on the refusal path.
+#[cfg(not(unix))]
+use std::io::Write as _;
+#[cfg(unix)]
 use tracing::{debug, error, info, warn};
 
+#[cfg(unix)]
 const SANDBOX_TEST_ENV: &str = "SANDBOX_TEST_MODE";
 
 fn main() {
+    #[cfg(unix)]
+    apply_bounded_memory_pressure();
+    #[cfg(not(unix))]
+    {
+        // Never exit 0 here: a helper that "passes" without applying any
+        // pressure would make an enforcement test prove nothing at all.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "memory_hog (cgroup-enforcement-tests) requires the cgroup v2 memory \
+             controller and sysconf(_SC_PAGESIZE), neither of which exists on this \
+             target; refusing to allocate without containment"
+        );
+        std::process::exit(HELPER_ERROR_EXIT_CODE);
+    }
+}
+
+#[cfg(unix)]
+fn apply_bounded_memory_pressure() {
     // Initialize tracing
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {

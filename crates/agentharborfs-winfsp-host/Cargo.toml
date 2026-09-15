@@ -27,6 +27,12 @@ tempfile = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  # `GetFileSecurityW`: read the real owner/group/DACL of a read-only
+  # passthrough target so the sandbox's view of a host file carries its
+  # host identity (spec §5.2 row 3).  Git's `safe.directory` check reads
+  # the owner SID and refuses a repository it cannot attribute to the
+  # current user.
+  "Win32_Security",
   "Win32_Storage_FileSystem",
   # `FormatMessageW` + `GetModuleHandleW`: used to decode an opaque
   # NTSTATUS/HRESULT from a WinFsp entry point into text at startup.

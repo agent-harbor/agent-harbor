@@ -331,8 +331,12 @@ async fn get_feedback(
     task_id: &str,
     feedback_id: &str,
 ) -> anyhow::Result<serde_json::Value> {
-    let response =
-        http.get(format!("{base_url}/api/v1/tasks/{task_id}/feedback/{feedback_id}")).send().await?;
+    let response = http
+        .get(format!(
+            "{base_url}/api/v1/tasks/{task_id}/feedback/{feedback_id}"
+        ))
+        .send()
+        .await?;
     assert_eq!(response.status(), StatusCode::OK);
     Ok(response.json().await?)
 }
@@ -703,8 +707,11 @@ async fn test_session_feedback_respond_resumes_dormant_session() -> anyhow::Resu
     assert_eq!(stored["response"], answer);
 
     // The resume left the session live rather than stranded in `resuming`.
-    let internal =
-        state.session_store.get_session(&session_id).await?.expect("session still exists");
+    let internal = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .expect("session still exists");
     assert_eq!(internal.session.status, SessionStatus::Running);
 
     log.record("dormant-resume respond verified");
@@ -853,6 +860,437 @@ async fn test_mock_control_plane_delivers_session_feedback() -> anyhow::Result<(
     assert_eq!(stored["response"], answer);
 
     log.record("mock control plane respond verified");
+    server.stop().await;
+    Ok(())
+}
+
+/// Minimal scenario whose timeline is idle for the duration of a test.
+///
+/// `ah_scenario_format::PlaybackIterator::new` unconditionally prepends
+/// `queued` then `running` at t=0, so *every* scenario session starts live.
+/// After that pair, this fixture's next event is an hour out, which makes the
+/// session status stable for the test and lets it pin the liveness it wants to
+/// exercise instead of racing the playback producer.
+const IDLE_AFTER_START_SCENARIO: &str = r#"
+name: m17-scenario-delivery-idle
+initialPrompt: m17 scenario control plane delivery
+timeline:
+  - llmResponse:
+      - think:
+          - relativeTime: 3600000
+            content: 'idle while the delivery regression drives the session explicitly'
+"#;
+
+/// Scenario whose timeline moves the session *after* `POST /tasks` has
+/// returned, so a status observed in SQL afterwards can only have come from
+/// playback's write-through and not from `create_task`'s session-row UPSERT.
+const DELAYED_STATUS_SCENARIO: &str = r#"
+name: m17-scenario-delayed-status
+initialPrompt: m17 scenario delayed status
+timeline:
+  - advanceMs: 1500
+  - status: paused
+  - llmResponse:
+      - think:
+          - relativeTime: 3600000
+            content: 'idle after the delayed transition'
+"#;
+
+/// Bring up the scenario-driven mock server -- the store `mock_server
+/// --scenarios <dir>` installs (`ScenarioSessionStore`).
+async fn create_scenario_mock_server(temp: &Path) -> anyhow::Result<(RunningServer, AppState)> {
+    let scenario = temp.join("m17-scenario-delivery-idle.yaml");
+    fs::write(&scenario, IDLE_AFTER_START_SCENARIO)?;
+
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    // A non-empty `scenario_files` is what selects `ScenarioSessionStore` over
+    // `MockControlSessionStore` in `MockServerDependencies::with_options`.
+    let state = MockServerDependencies::with_options(
+        config,
+        ScenarioPlaybackOptions {
+            scenario_files: vec![scenario],
+            speed_multiplier: 1.0,
+            linger_after_timeline_secs: None,
+            symbols: None,
+        },
+    )
+    .await?
+    .into_state();
+    let server = start_server(state.clone()).await?;
+    Ok((server, state))
+}
+
+/// Create a task on the scenario server and pin its session to `status`.
+///
+/// Playback is an *asynchronous* status producer for this store, so the pin has
+/// to happen after the timeline's mandatory `queued`/`running` pair, not before
+/// it. Waiting for `Running` synchronises with that documented start of every
+/// timeline rather than masking a race: the fixture's next event is an hour
+/// away, so nothing moves the session afterwards. `update_session` then writes
+/// the pinned status to both the cache and the durable `sessions` row, so the
+/// two agree regardless of how playback's write-through interleaved with
+/// `create_task`'s session-row UPSERT.
+async fn create_scenario_task_pinned_to(
+    server: &RunningServer,
+    state: &AppState,
+    workspace: &Path,
+    prompt: &str,
+    status: SessionStatus,
+) -> anyhow::Result<(String, String)> {
+    let rest_client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = rest_client.create_task(&sample_task_request(workspace, prompt)).await?;
+    let session_id = task.session_ids.first().cloned().expect("session id");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let observed = state
+            .session_store
+            .get_session(&session_id)
+            .await?
+            .expect("session exists after create_task")
+            .session
+            .status;
+        if observed == SessionStatus::Running {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scenario playback never reached Running (observed {observed})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut internal = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .expect("session exists after playback start");
+    internal.session.status = status;
+    state.session_store.update_session(&session_id, &internal).await?;
+    Ok((task.task_id, session_id))
+}
+
+/// The scenario-driven mock server must support session-bound feedback
+/// delivery, exactly like the no-scenario mock control plane.
+///
+/// `ScenarioSessionStore` had the same durable-inbox gap
+/// `MockControlSessionStore` was fixed for: it inherited
+/// `SessionStore::session_delivery_store`'s `None` default, so every
+/// session-bound `POST /tasks/{id}/feedback/{fid}/respond` answered
+/// `501 Not Implemented`. That is a harness capability gap read on the wire as
+/// a product limitation -- `DatabaseSessionStore` always returns `Some`, so the
+/// 501 is unreachable in production and was therefore invisible to the whole
+/// Rust suite.
+///
+/// This case pins the two mechanisms that make session-bound delivery work for
+/// a cache-backed store, and fails if either regresses:
+///
+/// 1. the durable inbox exists (otherwise: `501`); and
+/// 2. `get_session` reports the resume the inbox reserved directly in SQL
+///    (otherwise `RestSessionResumer::materialize_handle` aborts the dormant
+///    resume as `NotRunning`, the answer is never transported, and the session
+///    never reaches `Running`).
+///
+/// The asserted outcomes are the ones `specs/Public/REST-Service/API.md`
+/// documents for `/respond`.
+#[tokio::test]
+async fn test_scenario_control_plane_delivers_session_feedback() -> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-respond-scenario-control-plane");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let (server, state) = create_scenario_mock_server(temp.path()).await?;
+    let (task_id, session_id) = create_scenario_task_pinned_to(
+        &server,
+        &state,
+        &workspace,
+        "m17 scenario control plane feedback",
+        // Dormant, so the answer has to travel the durable reserve -> resume
+        // recipe and therefore exercises the SQL status read-back too.
+        SessionStatus::Queued,
+    )
+    .await?;
+    log.record(format!("task_id={task_id} session_id={session_id}"));
+
+    let http = reqwest::Client::new();
+    let feedback_id =
+        create_session_feedback(&http, &server.base_url, &task_id, &session_id).await?;
+
+    let answer = json!({ "environment": "staging", "release": "m17-scenario" });
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": answer }),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_ne!(
+        status,
+        StatusCode::NOT_IMPLEMENTED,
+        "the scenario control plane must own a durable delivery inbox: {body}"
+    );
+    assert_eq!(status, StatusCode::OK, "respond body={body}");
+    assert_eq!(body["status"], "answered", "respond body={body}");
+    assert_eq!(
+        body["delivery_operation_state"], "delivered",
+        "respond body={body}"
+    );
+
+    let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    assert_eq!(stored["status"], "answered", "stored={stored}");
+    assert_eq!(stored["response"], answer);
+
+    // The resume left the session live rather than stranded in `resuming`,
+    // which is only possible if the store adopted the durable inbox's SQL
+    // status transitions.
+    let internal = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .expect("session still exists");
+    assert_eq!(internal.session.status, SessionStatus::Running);
+
+    log.record("scenario control plane respond verified");
+    server.stop().await;
+    Ok(())
+}
+
+/// `POST /sessions/{id}/prompt` shares the same durable-inbox precondition as
+/// `/respond` (`handlers/sessions.rs`, "session delivery requires the durable
+/// inbox"), and had no mock-harness coverage at all -- so a scenario-driven
+/// server silently answered every prompt with `501 Not Implemented` too.
+#[tokio::test]
+async fn test_scenario_control_plane_delivers_session_prompt() -> anyhow::Result<()> {
+    let mut log = TestLog::new("prompt-scenario-control-plane");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let (server, state) = create_scenario_mock_server(temp.path()).await?;
+    let (task_id, session_id) = create_scenario_task_pinned_to(
+        &server,
+        &state,
+        &workspace,
+        "m17 scenario control plane prompt",
+        SessionStatus::Queued,
+    )
+    .await?;
+    log.record(format!("task_id={task_id} session_id={session_id}"));
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/sessions/{session_id}/prompt",
+            server.base_url
+        ))
+        .json(&json!({ "prompt": "scenario prompt must reach the resumed runtime" }))
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    let body: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({ "__unparsed_body__": text }));
+    log.record(format!("prompt status={status} body={body}"));
+
+    assert_ne!(
+        status,
+        StatusCode::NOT_IMPLEMENTED,
+        "the scenario control plane must own a durable delivery inbox: {body}"
+    );
+    assert_eq!(status, StatusCode::OK, "prompt body={body}");
+    assert_eq!(body["accepted"], true, "prompt body={body}");
+    assert_eq!(body["deliveryState"], "delivered", "prompt body={body}");
+
+    let internal = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .expect("session still exists");
+    assert_eq!(internal.session.status, SessionStatus::Running);
+
+    log.record("scenario control plane prompt verified");
+    server.stop().await;
+    Ok(())
+}
+
+/// A *live* scenario session must be delivered to over its live transport, not
+/// resumed.
+///
+/// `sessions.status` is the durable inbox's live-vs-dormant routing input
+/// (`SessionDeliveryOperation::enqueued_status`), and for a cache-backed store
+/// the only thing that keeps that column truthful is the status write-through in
+/// `ScenarioSessionStore::update_session` / `update_status`. Without it every
+/// scenario session looks `queued` to the inbox no matter how far its timeline
+/// has advanced, so a response to a *running* session takes the dormant resume
+/// recipe: it reserves `resuming`, publishes `Resuming` to every SSE subscriber
+/// and forces the session back to `Running`, overwriting whatever liveness the
+/// scenario timeline had established.
+///
+/// The "no `Resuming` event" assertion is what distinguishes the two routes:
+/// both end up `delivered`, only the dormant one churns the session's status.
+#[tokio::test]
+async fn test_scenario_control_plane_delivers_to_live_session_without_resuming()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-respond-scenario-live-route");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let (server, state) = create_scenario_mock_server(temp.path()).await?;
+    // Pinning through `update_session` both sets the cached status and writes it
+    // through to the durable row, and clears the session's buffered events, so
+    // everything observed below was produced by the delivery itself.
+    let (task_id, session_id) = create_scenario_task_pinned_to(
+        &server,
+        &state,
+        &workspace,
+        "m17 scenario control plane live feedback",
+        SessionStatus::Running,
+    )
+    .await?;
+    log.record(format!("task_id={task_id} session_id={session_id}"));
+
+    let http = reqwest::Client::new();
+    let feedback_id =
+        create_session_feedback(&http, &server.base_url, &task_id, &session_id).await?;
+    let answer = json!({ "environment": "production", "release": "m17-scenario-live" });
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": answer }),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_eq!(status, StatusCode::OK, "respond body={body}");
+    assert_eq!(body["status"], "answered", "respond body={body}");
+    assert_eq!(
+        body["delivery_operation_state"], "delivered",
+        "respond body={body}"
+    );
+
+    let events = state.session_store.get_session_events(&session_id).await?;
+    let resuming_events = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ah_rest_api_contract::SessionEvent::Status(status)
+                    if status.status == SessionStatus::Resuming
+            )
+        })
+        .count();
+    log.record(format!(
+        "resuming_events={resuming_events} events={events:?}"
+    ));
+    assert_eq!(
+        resuming_events, 0,
+        "a live session must be delivered to directly, never resumed: {events:?}"
+    );
+
+    let internal = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .expect("session still exists");
+    assert_eq!(internal.session.status, SessionStatus::Running);
+
+    log.record("scenario control plane live route verified");
+    server.stop().await;
+    Ok(())
+}
+
+/// Scenario *timeline* status transitions must reach the durable `sessions` row.
+///
+/// `update_session` is not the only status producer for this store: timeline
+/// playback drives `status` from a spawned task through `update_status`. That
+/// path needs the same write-through, for the same reason
+/// ([`test_scenario_control_plane_delivers_to_live_session_without_resuming`]):
+/// `sessions.status` is the durable inbox's routing input.
+///
+/// The fixture's transitions are deliberately scheduled ~1.5s out, i.e. after
+/// `POST /tasks` has returned and therefore after `create_task`'s session-row
+/// UPSERT (`ON CONFLICT(id) DO UPDATE SET ... status = excluded.status`) has
+/// already written `queued`. Observing `paused` in SQL afterwards can only mean
+/// playback wrote it through.
+#[tokio::test]
+async fn test_scenario_playback_status_reaches_the_durable_session_row() -> anyhow::Result<()> {
+    let mut log = TestLog::new("scenario-playback-status-write-through");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let scenario = temp.path().join("m17-scenario-delayed-status.yaml");
+    fs::write(&scenario, DELAYED_STATUS_SCENARIO)?;
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    let state = MockServerDependencies::with_options(
+        config,
+        ScenarioPlaybackOptions {
+            scenario_files: vec![scenario],
+            speed_multiplier: 1.0,
+            linger_after_timeline_secs: None,
+            symbols: None,
+        },
+    )
+    .await?
+    .into_state();
+    let server = start_server(state.clone()).await?;
+
+    let rest_client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = rest_client
+        .create_task(&sample_task_request(
+            &workspace,
+            "m17 scenario playback status write-through",
+        ))
+        .await?;
+    let session_id = task.session_ids.first().cloned().expect("session id");
+    log.record(format!("task_id={} session_id={session_id}", task.task_id));
+
+    // Synchronise with the timeline's scheduled `paused` transition.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let observed = state
+            .session_store
+            .get_session(&session_id)
+            .await?
+            .expect("session exists after create_task")
+            .session
+            .status;
+        if observed == SessionStatus::Paused {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scenario playback never reached Paused (observed {observed})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let persisted = ah_local_db::SessionStore::for_database(
+        state.db.as_ref(),
+        &ah_local_db::TenantContext::default(),
+    )
+    .get(&session_id)
+    .await?
+    .expect("create_task persisted a session row");
+    log.record(format!("persisted_status={}", persisted.status));
+    assert_eq!(
+        persisted.status, "paused",
+        "timeline playback must write its status through to the durable row"
+    );
+
+    log.record("scenario playback status write-through verified");
     server.stop().await;
     Ok(())
 }

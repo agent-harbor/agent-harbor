@@ -559,7 +559,15 @@ class ThisRepositoryTests(LoggedCargoTestCase):
 
         guard_files = re.compile(GUARD_FILES_PATTERN)
         for config_path in HOOK_CONFIGS:
-            candidate = str(config_path.relative_to(ROOT))
+            # `as_posix()`, not `str()`: the patterns these are checked against
+            # are pre-commit `files:` regexes, and pre-commit always presents
+            # repository-relative paths with forward slashes on every platform
+            # (it feeds them straight from `git diff --name-only`). `str()` on
+            # a `PurePath` yields the *native* separator, so on Windows this
+            # produced `scripts\windows-devenv\pre-commit-config.yaml` and no
+            # forward-slash pattern could ever match it -- failing the guard
+            # for a path the real hook matches correctly.
+            candidate = config_path.relative_to(ROOT).as_posix()
             self.assertIsNotNone(
                 guard_files.search(candidate),
                 self.detail(f"guard hook does not match {candidate}"),

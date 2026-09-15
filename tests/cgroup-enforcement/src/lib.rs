@@ -9,15 +9,52 @@
 //! - hard, downward-only ceilings inside each abusive program; and
 //! - a session/process-group guard that terminates and reaps the entire test
 //!   boundary, including descendants left behind after the direct child exits.
+//!
+//! # Platform split
+//!
+//! cgroups are a Linux kernel feature, so the enforcement harness only *runs*
+//! on Linux. The crate nonetheless has to *compile* wherever the repo-wide
+//! Clippy hook runs (`.pre-commit-config.yaml:177` lints `--workspace` with
+//! only a handful of macOS FUSE exclusions), so the platform boundary is
+//! declared to the compiler instead of being left implicit:
+//!
+//! - Portable items (ceilings, env overrides, the unique full-output
+//!   [`TestLog`], and the pure `/proc`/cgroup-file parsers) are unconditional.
+//! - The process-boundary guard and PID/signal probes rest on `setsid(2)`,
+//!   `kill(2)` and `waitpid(2)` and are therefore `#[cfg(unix)]`. The gate is
+//!   deliberately `unix`, not `target_os = "linux"`: macOS compiles all of it
+//!   today (see [`enable_child_subreaper`]) and narrowing the gate would
+//!   silently drop that code out of the macOS lint run.
+//! - Any attempt to use a Unix-only item on a non-Unix target is a *compile*
+//!   error, which is the loudest possible failure.
+//!
+//! Every binary in the crate keeps an unconditional `fn main` so its `[[bin]]`
+//! target still links, and every one of them **refuses on non-Unix** with a
+//! message naming the crate and the missing controller. That includes
+//! `fork_bomb` and `cpu_burner`, which would otherwise still *compile* off
+//! Unix: they are abusive by construction and their only containment is the
+//! cgroup controller they are written to provoke, so a host without it must not
+//! run them. They exit [`HELPER_ERROR_EXIT_CODE`], never `0` — a helper that
+//! "passed" without applying pressure would make an enforcement test prove
+//! nothing.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// Imports needed only by the Unix-only process-boundary guard below. Windows
+// has no `pre_exec`/`setsid` equivalent, so leaving these unconditional is
+// what made the whole crate fail to compile there.
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::process::Child;
+#[cfg(unix)]
+use std::time::Instant;
 
 /// Exit code emitted when an abusive helper reaches its independent ceiling.
 ///
@@ -212,6 +249,10 @@ pub struct CleanupOutcome {
 /// instead of PID 1. The cached process-group ID remains valid even after the
 /// direct child has exited, closing the parent-only-kill race that originally
 /// leaked `memory_hog`.
+///
+/// Unix-only: the atomic session placement uses `pre_exec` + `setsid(2)` and
+/// cleanup uses `kill(2)`/`waitpid(2)` on a negative PID.
+#[cfg(unix)]
 pub struct OwnedProcessGroup {
     child: Child,
     process_group: libc::pid_t,
@@ -220,6 +261,7 @@ pub struct OwnedProcessGroup {
     armed: bool,
 }
 
+#[cfg(unix)]
 impl OwnedProcessGroup {
     /// Spawn a command in a new session/process group and arm drop cleanup.
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
@@ -375,6 +417,7 @@ impl OwnedProcessGroup {
     }
 }
 
+#[cfg(unix)]
 impl Drop for OwnedProcessGroup {
     fn drop(&mut self) {
         if !self.armed {
@@ -419,7 +462,11 @@ fn enable_child_subreaper() -> io::Result<()> {
 /// containment guarantee it cannot deliver, so this fails loudly instead. The
 /// crate builds everywhere (the repo-wide clippy hook runs on macOS); only the
 /// Linux-only guarantee is withheld.
-#[cfg(not(target_os = "linux"))]
+///
+/// Scoped to `unix` because its only caller, [`OwnedProcessGroup::spawn`], is
+/// Unix-only; an unconditional definition would be dead code on Windows and
+/// the repo lints with `-D warnings`.
+#[cfg(all(unix, not(target_os = "linux")))]
 fn enable_child_subreaper() -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -429,6 +476,9 @@ fn enable_child_subreaper() -> io::Result<()> {
 }
 
 /// Probe whether any process (including a zombie) remains in a group.
+///
+/// Unix-only: Windows has no process groups addressable by a negative PID.
+#[cfg(unix)]
 pub fn process_group_exists(process_group: libc::pid_t) -> io::Result<bool> {
     // SAFETY: signal zero only probes the kernel process-group table.
     if unsafe { libc::kill(-process_group, 0) } == 0 {
@@ -443,6 +493,9 @@ pub fn process_group_exists(process_group: libc::pid_t) -> io::Result<bool> {
 }
 
 /// Probe whether a same-user PID still exists.
+///
+/// Unix-only: the probe is `kill(pid, 0)`.
+#[cfg(unix)]
 pub fn process_exists(pid: libc::pid_t) -> io::Result<bool> {
     // SAFETY: signal zero only probes the kernel process table.
     if unsafe { libc::kill(pid, 0) } == 0 {
@@ -456,6 +509,7 @@ pub fn process_exists(pid: libc::pid_t) -> io::Result<bool> {
     }
 }
 
+#[cfg(unix)]
 fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: negative PID addresses the owned process group.
     if unsafe { libc::kill(-process_group, signal) } == 0 {
@@ -470,13 +524,24 @@ fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) -> io::
 }
 
 /// Parse the unified cgroup v2 path from `/proc/<pid>/cgroup`.
+///
+/// The `0::<path>` line is defined by the kernel's cgroup v2 interface
+/// (<https://man7.org/linux/man-pages/man7/cgroups.7.html>, "/proc/[pid]/cgroup")
+/// and its payload is always a POSIX absolute path — that is a property of the
+/// text, not of the host doing the parsing. Absoluteness is therefore checked
+/// against the wire format rather than with [`Path::is_absolute`], which is
+/// host-dependent and reports `/user.slice/x.scope` as *relative* on Windows
+/// (a drive prefix is required there). On Linux the two are equivalent, so this
+/// is not a behaviour change for enforcement; it only stops the parser from
+/// rejecting every valid input when the crate is compiled and unit-tested on a
+/// non-Unix host.
 pub fn parse_unified_cgroup_path(contents: &str) -> Result<PathBuf, String> {
     let path = contents
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .ok_or_else(|| "no unified cgroup v2 entry found".to_string())?;
     let parsed = Path::new(path);
-    if !parsed.is_absolute()
+    if !path.starts_with('/')
         || parsed.components().any(|component| {
             matches!(
                 component,
@@ -490,6 +555,10 @@ pub fn parse_unified_cgroup_path(contents: &str) -> Result<PathBuf, String> {
 }
 
 /// Read the cgroup v2 path for a process.
+///
+/// Unix-only for its `libc::pid_t` signature; `/proc` itself is Linux-only and
+/// the read simply fails at runtime elsewhere.
+#[cfg(unix)]
 pub fn process_cgroup_path(pid: libc::pid_t) -> Result<PathBuf, String> {
     let contents = fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .map_err(|error| format!("failed to read cgroup for PID {pid}: {error}"))?;
@@ -497,6 +566,7 @@ pub fn process_cgroup_path(pid: libc::pid_t) -> Result<PathBuf, String> {
 }
 
 /// Resolve a process's unified cgroup path beneath the host cgroup v2 mount.
+#[cfg(unix)]
 pub fn process_cgroup_full_path(pid: libc::pid_t) -> Result<PathBuf, String> {
     let relative = process_cgroup_path(pid)?;
     let suffix = relative
@@ -551,6 +621,7 @@ pub fn validate_ah_child_path(outer: &Path, candidate: &Path) -> Result<PathBuf,
 }
 
 /// Return process IDs currently belonging to a Unix process group.
+#[cfg(unix)]
 pub fn process_group_members(process_group: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
     let mut members = Vec::new();
     for entry in fs::read_dir("/proc")? {
@@ -573,6 +644,7 @@ pub fn process_group_members(process_group: libc::pid_t) -> io::Result<Vec<libc:
     Ok(members)
 }
 
+#[cfg(unix)]
 fn parse_process_group_from_stat(stat: &str) -> Option<libc::pid_t> {
     // `/proc/<pid>/stat` encloses `comm` in parentheses and permits spaces in
     // it. Fields after the final ')' begin with state, ppid, then pgrp.
@@ -581,6 +653,7 @@ fn parse_process_group_from_stat(stat: &str) -> Option<libc::pid_t> {
 }
 
 /// Find a named systemd scope among the members of an owned process group.
+#[cfg(unix)]
 pub fn find_scope_cgroup(
     process_group: libc::pid_t,
     expected_leaf: &OsStr,
@@ -670,17 +743,25 @@ mod tests {
         logged_test(
             "unified-cgroup-parser-rejects-non-v2-and-traversal",
             |log| {
+                // The accepted case doubles as the host-independence guard: a
+                // POSIX absolute cgroup path must parse on every host the
+                // crate compiles for, including Windows, where
+                // `Path::is_absolute` would reject it.
                 let parsed = parse_unified_cgroup_path("0::/user.slice/test.scope\n")?;
                 let legacy = parse_unified_cgroup_path("2:memory:/legacy\n");
                 let traversal = parse_unified_cgroup_path("0::/user.slice/../escape\n");
+                // A genuinely relative payload must still be refused, so the
+                // absoluteness check cannot be dropped instead of corrected.
+                let relative = parse_unified_cgroup_path("0::user.slice/test.scope\n");
                 log.record(format!(
-                    "parsed={} legacy={legacy:?} traversal={traversal:?}",
+                    "parsed={} legacy={legacy:?} traversal={traversal:?} relative={relative:?}",
                     parsed.display()
                 ))
                 .map_err(|error| error.to_string())?;
                 if parsed != Path::new("/user.slice/test.scope")
                     || legacy.is_ok()
                     || traversal.is_ok()
+                    || relative.is_ok()
                 {
                     return Err("unified cgroup parser accepted an invalid path".to_string());
                 }

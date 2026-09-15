@@ -798,10 +798,10 @@ pub async fn respond_to_feedback(
         .session_store
         .session_delivery_store(tenant_ctx.org_id().as_str())
         .ok_or_else(|| {
-            ServerError::NotImplemented(
-                "session feedback delivery requires the durable inbox".to_string(),
-            )
-        })?;
+        ServerError::NotImplemented(
+            "session feedback delivery requires the durable inbox".to_string(),
+        )
+    })?;
     let response_json = serde_json::to_string(&response_payload)
         .map_err(|error| ServerError::Internal(format!("failed to serialize response: {error}")))?;
     let message = compose_feedback_message(&response_payload, comment.as_deref());

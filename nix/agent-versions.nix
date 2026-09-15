@@ -418,7 +418,14 @@
     };
   };
 
-  codex-default = "0.144.1";
+  # Must stay equal to `DIY_CODEX_VERSION` in
+  # `scripts/windows-devenv/toolchain-versions.env`: both are the singular
+  # "which Codex does a shell resolve" pin, and `scripts/agent_versions_common.py`
+  # treats them as one decision. `2315a6a59` bumped the Windows side to 0.153.4
+  # and left this one at 0.144.1; nothing compares the two, so the drift only
+  # surfaced days later as an unexplained request-shape mismatch in
+  # `native_tui_harness_tests`. Rolled forward here to match.
+  codex-default = "0.153.4";
   codex = [
     "0.137.0"
     "0.138.0"

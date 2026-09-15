@@ -5,6 +5,19 @@ import ssl
 import urllib.request
 import json
 
+# Pin the output encoding instead of inheriting the platform default.
+#
+# On Windows an interpreter launched outside UTF-8 mode encodes stdout/stderr
+# with the ANSI code page (cp1252 on this host), which has no mapping for the
+# U+23FA marker the agent transcript below prints — the write raised
+# UnicodeEncodeError and the mock died after having already talked to the
+# proxy. The transcript this mock emits is what the launcher parses, so the
+# bytes must be the same on every platform rather than degraded per-host.
+# `reconfigure` is available on the standard text streams since Python 3.7:
+# https://docs.python.org/3/library/io.html#io.TextIOWrapper.reconfigure
+for _stream in (sys.stdout, sys.stderr):
+    _stream.reconfigure(encoding="utf-8")
+
 if "--version" in sys.argv:
     print("agy 1.0.0")
     sys.exit(0)

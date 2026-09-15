@@ -25,7 +25,10 @@ use std::{
     fs,
     fs::File,
     io::{Read, Write},
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        net::UnixListener,
+    },
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
     process::Command,
@@ -1128,14 +1131,23 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("/run/systemd/system")
             && script.contains("$override_root/ah-bootstrap-from-carrier.service.d")
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
-            && script.contains("$override_root/agentharborfs-daemon.service.d")
+            && script.contains("$override_root/agentharborfs-daemon.service")
+            && script.contains("$override_root/multi-user.target.d/50-agentharborfs-daemon.conf")
+            && script.contains("Wants=agentharborfs-daemon.service")
+            && script.contains("install -d -o root -g root -m 0755 /usr/local/bin")
+            && script.contains("install -o root -g root -m 0755")
+            && script.contains("install -o root -g root -m 0644 \"$unit_tmp\" \"$unit_path\"")
             && script.contains("ExecStart=/usr/local/bin/agentharborfs-daemon")
             && script.contains("ExecStartPre=/run/current-system/sw/bin/sh -c")
+            && script.contains("/run/current-system/sw/bin/chmod g-s /var/lib/agentharborfs-daemon/backstore")
             && script.contains("/run/current-system/sw/bin/rm -f /var/lib/agentharborfs-daemon/agentharborfs.sock")
             && script.contains("UMask=0007")
             && script.contains("agentharborfs_group=ah-enroll-client")
             && script.contains("-m 2750 /var/lib/agentharborfs-daemon")
-            && script.contains("enable --now agentharborfs-daemon.service")
+            && script.contains("show --property=FragmentPath --value agentharborfs-daemon.service")
+            && script.contains("enable --runtime agentharborfs-daemon.service")
+            && script.contains("restart agentharborfs-daemon.service")
+            && script.contains("is-enabled --quiet agentharborfs-daemon.service")
             && script.contains("sudo -n test -S /var/lib/agentharborfs-daemon/agentharborfs.sock")
             && script.contains("sudo -n -u ah-enroll test -w /var/lib/agentharborfs-daemon/agentharborfs.sock")
             && script.contains("deferring strict agentharborfs-daemon verification until after nix develop warmup")
@@ -3669,6 +3681,276 @@ fn dependency_first_starting_point_preserves_checkout_identity_across_clean_and_
                     == "ah-layer3-dependencies/v1\n",
                 "{mode} starting-point cleanup deleted the dependency warmup marker"
             );
+        }
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+const STARTING_POINT_MARKER_VERSION: &str = "ah-layer3-checkout-materialized/v1";
+
+#[cfg(target_os = "linux")]
+fn starting_point_marker_bytes(identity: &str) -> Vec<u8> {
+    format!("{STARTING_POINT_MARKER_VERSION}\n{identity}\n").into_bytes()
+}
+
+#[cfg(target_os = "linux")]
+fn init_starting_point_marker_repo(
+    project: &Path,
+    common_contents: &[u8],
+    log: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let common = project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh");
+    fs::create_dir_all(
+        common
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("starting-point common fixture has no parent"))?,
+    )?;
+    fs::write(&common, common_contents)?;
+    fs::write(project.join("tracked.txt"), b"tracked\n")?;
+    run_dependency_fixture_git(project, &["init"], log)?;
+    run_dependency_fixture_git(project, &["add", "--all"], log)?;
+    run_dependency_fixture_git(
+        project,
+        &[
+            "-c",
+            "user.name=Agent Harbor Tests",
+            "-c",
+            "user.email=tests@agent-harbor.local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "starting-point carrier fixture",
+        ],
+        log,
+    )?;
+    let status = append_command_output(
+        log,
+        "starting-point fixture git status",
+        Command::new("git").arg("-C").arg(project).args([
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+        ]),
+    )?;
+    anyhow::ensure!(
+        status.stdout.is_empty(),
+        "starting-point fixture repository was not clean"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_starting_point_marker_stage(
+    project: &Path,
+    home: &Path,
+    carrier: &Path,
+    side_effect: Option<&Path>,
+    log: &mut Vec<u8>,
+) -> anyhow::Result<std::process::Output> {
+    let stage = repo_root().join("scripts/dev-vm/stages/agent-harbor-starting-point.sh");
+    let spoof_log = home.join("spoofed-provider-functions.log");
+    let mut command = Command::new(stage);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_PROJECT_BUILD_ROOT", project)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .env("AH_TEST_SPOOF_LOG", &spoof_log)
+        .env("AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER", carrier);
+    configure_spoofed_boundary_functions(&mut command);
+    if let Some(path) = side_effect {
+        command.env("AH_TEST_COMMON_SIDE_EFFECT", path);
+    }
+    writeln!(log, "\nstarting-point command={command:?}")?;
+    let output = command.output()?;
+    writeln!(
+        log,
+        "status={}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )?;
+    if let Ok(spoofed) = fs::read_to_string(&spoof_log) {
+        writeln!(log, "spoofed provider functions executed:\n{spoofed}")?;
+    }
+    anyhow::ensure!(
+        !spoof_log.exists(),
+        "starting-point stage executed an inherited provider-boundary function"
+    );
+    Ok(output)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_harbor_starting_point_publishes_valid_private_checkout_marker_carrier() {
+    run_logged_dependency_recipe_test("starting-point-private-marker-publication", |log| {
+        use std::os::unix::fs::MetadataExt as _;
+
+        verify_spoofed_boundary_functions_are_imported(log)?;
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let home = temp.path().join("home");
+        let carrier = temp.path().join("checkout-marker-carrier");
+        fs::create_dir_all(&home)?;
+        init_starting_point_marker_repo(
+            &project,
+            &fs::read(repo_root().join("scripts/dev-vm/stages/agent-harbor-project-common.sh"))?,
+            log,
+        )?;
+
+        let expected = starting_point_marker_bytes(&"0123456789abcdef".repeat(4));
+        fs::write(&carrier, &expected)?;
+        fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+
+        let output = run_starting_point_marker_stage(&project, &home, &carrier, None, log)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "starting-point stage rejected a valid private marker carrier"
+        );
+
+        let marker = project.join(".ah-layer3-checkout-materialized");
+        let metadata = fs::symlink_metadata(&marker)?;
+        anyhow::ensure!(
+            metadata.file_type().is_file(),
+            "published marker was not a file"
+        );
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o7777 == 0o600,
+            "published marker mode was {:o}, expected 600",
+            metadata.permissions().mode() & 0o7777
+        );
+        anyhow::ensure!(
+            metadata.nlink() == 1,
+            "published marker link count was {}, expected 1",
+            metadata.nlink()
+        );
+        anyhow::ensure!(
+            fs::read(&marker)? == expected,
+            "published marker bytes differed from the validated carrier"
+        );
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_harbor_starting_point_rejects_unsafe_checkout_marker_inputs_before_common() {
+    run_logged_dependency_recipe_test("starting-point-unsafe-marker-rejection", |log| {
+        #[derive(Clone, Copy)]
+        enum UnsafeMarkerCase {
+            Mode,
+            Symlink,
+            Hardlink,
+            InvalidBytes,
+            DestinationDirectory,
+        }
+
+        let cases = [
+            (
+                "unsafe-mode",
+                UnsafeMarkerCase::Mode,
+                "owner, mode, size, or link count is unsafe",
+            ),
+            (
+                "carrier-symlink",
+                UnsafeMarkerCase::Symlink,
+                "carrier is missing or unsafe",
+            ),
+            (
+                "carrier-hardlink",
+                UnsafeMarkerCase::Hardlink,
+                "owner, mode, size, or link count is unsafe",
+            ),
+            (
+                "invalid-bytes",
+                UnsafeMarkerCase::InvalidBytes,
+                "provider checkout marker carrier is invalid",
+            ),
+            (
+                "destination-directory",
+                UnsafeMarkerCase::DestinationDirectory,
+                "unsafe directory at reserved checkout marker path",
+            ),
+        ];
+
+        for (label, case, expected_error) in cases {
+            let temp = tempfile::tempdir()?;
+            let project = temp.path().join("project");
+            let home = temp.path().join("home");
+            let carrier = temp.path().join("checkout-marker-carrier");
+            let side_effect = temp.path().join("checkout-common-was-sourced");
+            fs::create_dir_all(&home)?;
+            init_starting_point_marker_repo(
+                &project,
+                b"#!/usr/bin/env bash\nprintf 'sourced\\n' >\"${AH_TEST_COMMON_SIDE_EFFECT:?}\"\nreturn 97\n",
+                log,
+            )?;
+
+            let valid = starting_point_marker_bytes(&"abcdef0123456789".repeat(4));
+            match case {
+                UnsafeMarkerCase::Mode => {
+                    fs::write(&carrier, &valid)?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o4600))?;
+                }
+                UnsafeMarkerCase::Symlink => {
+                    let target = temp.path().join("checkout-marker-target");
+                    fs::write(&target, &valid)?;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+                    std::os::unix::fs::symlink(&target, &carrier)?;
+                }
+                UnsafeMarkerCase::Hardlink => {
+                    fs::write(&carrier, &valid)?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+                    fs::hard_link(&carrier, temp.path().join("checkout-marker-alias"))?;
+                }
+                UnsafeMarkerCase::InvalidBytes => {
+                    fs::write(&carrier, starting_point_marker_bytes(&"g".repeat(64)))?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+                }
+                UnsafeMarkerCase::DestinationDirectory => {
+                    fs::write(&carrier, &valid)?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+                    fs::create_dir(project.join(".ah-layer3-checkout-materialized"))?;
+                }
+            }
+
+            let output = run_starting_point_marker_stage(
+                &project,
+                &home,
+                &carrier,
+                Some(&side_effect),
+                log,
+            )?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::ensure!(
+                !output.status.success(),
+                "{label} unexpectedly passed starting-point carrier validation"
+            );
+            anyhow::ensure!(
+                stderr.contains(expected_error),
+                "{label} did not report {expected_error:?}; stderr={stderr:?}"
+            );
+            anyhow::ensure!(
+                !side_effect.exists(),
+                "{label} sourced checkout-controlled common code before rejecting the marker"
+            );
+            let marker = project.join(".ah-layer3-checkout-materialized");
+            match case {
+                UnsafeMarkerCase::DestinationDirectory => anyhow::ensure!(
+                    marker.is_dir(),
+                    "destination collision fixture was unexpectedly replaced"
+                ),
+                _ => anyhow::ensure!(
+                    !marker.exists(),
+                    "{label} published a marker despite rejecting its carrier"
+                ),
+            }
         }
         Ok(())
     });
@@ -9632,6 +9914,541 @@ fn qemu_stale_image_dropins_stage_bootstrap_inside_daemon_state() {
         "QEMU stale-image enrollment repair must grant exactly the service state tree, not /var/lib/ah; full script: {}",
         log.display()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_vm_bootstrap_installs_a_missing_agentharborfs_service_idempotently() {
+    run_logged_dependency_recipe_test("linux-vm-missing-agentharborfs-service", |log| {
+        let script_path =
+            repo_root().join("scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh");
+        let script = fs::read_to_string(&script_path)?;
+        let systemd_helpers_start = script
+            .find("ah_linux_vm_systemd_override_root() {")
+            .ok_or_else(|| anyhow::anyhow!("systemd override-root helper is missing"))?;
+        let systemd_helpers_end = script[systemd_helpers_start..]
+            .find("ah_linux_vm_nix_conf_has_cache_trust() {")
+            .map(|offset| systemd_helpers_start + offset)
+            .ok_or_else(|| anyhow::anyhow!("systemd helper boundary is missing"))?;
+        let installer_start = script
+            .find("ah_linux_vm_install_agentharborfs_daemon_systemd_override() {")
+            .ok_or_else(|| anyhow::anyhow!("AgentHarborFS service installer is missing"))?;
+        let installer_end_marker = "\n}\n\nif ah_linux_vm_project_roots_are_equal; then";
+        let installer_end = script[installer_start..]
+            .find(installer_end_marker)
+            .map(|offset| installer_start + offset + 3)
+            .ok_or_else(|| {
+                anyhow::anyhow!("AgentHarborFS service installer boundary is missing")
+            })?;
+
+        let temp = tempfile::tempdir()?;
+        let etc = temp.path().join("etc");
+        let systemd_control = etc.join("systemd/system.control");
+        let obsolete_dropin = systemd_control
+            .join("agentharborfs-daemon.service.d/10-local-agentharborfs-daemon.conf");
+        let runtime_systemd = temp.path().join("run/systemd/system");
+        let usr_local = temp.path().join("usr-local");
+        let var_lib = temp.path().join("var-lib");
+        let input = temp.path().join("input");
+        let test_bin = temp.path().join("test-bin");
+        let results = temp.path().join("results");
+        for directory in [
+            obsolete_dropin.parent().expect("drop-in parent"),
+            runtime_systemd.as_path(),
+            usr_local.as_path(),
+            var_lib.as_path(),
+            input.as_path(),
+            test_bin.as_path(),
+            results.as_path(),
+        ] {
+            fs::create_dir_all(directory)?;
+        }
+        fs::write(
+            etc.join("passwd"),
+            b"root:x:0:0:root:/root:/bin/sh\nah-enroll:x:0:0:AH enrollment:/nonexistent:/bin/false\n",
+        )?;
+        fs::write(
+            etc.join("group"),
+            // Bubblewrap maps only the invoking user to namespace UID/GID 0.
+            // Give the named fixture group that mapped GID so GNU install can
+            // exercise the production group-selection path inside the namespace.
+            b"root:x:0:\nah-enroll-client:x:0:ah-enroll\n",
+        )?;
+        fs::write(
+            &obsolete_dropin,
+            b"[Service]\nExecStart=\nExecStart=/missing/stale-daemon\n",
+        )?;
+
+        let daemon = input.join("agentharborfs-daemon");
+        let bash = executable_on_path("bash")?.canonicalize()?;
+        let python = executable_on_path("python3")?.canonicalize()?;
+        fs::write(
+            &daemon,
+            format!(
+                "#!{}\n{}",
+                python.display(),
+                r#"import os
+import signal
+import socket
+import sys
+
+expected = [
+    "/var/lib/agentharborfs-daemon/agentharborfs.sock",
+    "--backstore-mode",
+    "HostFs",
+    "--backstore-root",
+    "/var/lib/agentharborfs-daemon/backstore",
+]
+if sys.argv[1:] != expected:
+    raise SystemExit(f"unexpected daemon argv: {sys.argv[1:]!r}")
+
+path = expected[0]
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(path)
+listener.listen(4)
+with open(os.environ["AH_TEST_DAEMON_LOG"], "a", encoding="utf-8") as log:
+    log.write("start argv=" + " ".join(sys.argv[1:]) + "\n")
+
+def stop(_signum, _frame):
+    listener.close()
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, stop)
+while True:
+    connection, _ = listener.accept()
+    with connection:
+        request = connection.recv(128)
+        with open(os.environ["AH_TEST_DAEMON_LOG"], "a", encoding="utf-8") as log:
+            log.write("request=" + request.decode("ascii") + "\n")
+        if request != b"agentharborfs-ping":
+            raise SystemExit(f"unexpected socket request: {request!r}")
+        connection.sendall(b"agentharborfs-pong")
+"#,
+            ),
+        )?;
+        fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755))?;
+
+        for executable in [
+            "cat", "chmod", "install", "ln", "mkdir", "mktemp", "readlink", "rm", "sleep", "stat",
+            "timeout",
+        ] {
+            std::os::unix::fs::symlink(
+                executable_on_path(executable)?.canonicalize()?,
+                test_bin.join(executable),
+            )?;
+        }
+
+        let shebang = format!("#!{}\n", bash.display());
+        fs::write(
+            test_bin.join("sudo"),
+            format!(
+                "{shebang}{}",
+                r#"set -euo pipefail
+test "${1:-}" = -n
+shift
+run_as=root
+if test "${1:-}" = -u; then
+  run_as="${2:?missing sudo user}"
+  shift 2
+fi
+printf 'user=%s command=' "$run_as" >>"${AH_TEST_SUDO_LOG:?}"
+printf ' %q' "$@" >>"$AH_TEST_SUDO_LOG"
+printf '\n' >>"$AH_TEST_SUDO_LOG"
+if test "$run_as" = ah-enroll; then
+  socket=/var/lib/agentharborfs-daemon/agentharborfs.sock
+  group_entry="$(getent group ah-enroll-client)"
+  group_gid="${group_entry#*:*:}"
+  group_gid="${group_gid%%:*}"
+  members="${group_entry##*:}"
+  test "$group_gid" = "$(stat -c %g "$socket")"
+  case ",$members," in
+    *,ah-enroll,*) ;;
+    *) exit 81 ;;
+  esac
+  socket_mode="$(stat -c %a "$socket")"
+  directory_mode="$(stat -c %a "${socket%/*}")"
+  (( (8#$socket_mode & 0020) != 0 ))
+  (( (8#$directory_mode & 0010) != 0 ))
+fi
+"$@"
+"#,
+            ),
+        )?;
+        fs::write(
+            test_bin.join("getent"),
+            format!(
+                "{shebang}{}",
+                "test \"$#\" -eq 2\ntest \"$1\" = group\ntest \"$2\" = ah-enroll-client\nprintf '%s\\n' 'ah-enroll-client:x:0:ah-enroll'\n",
+            ),
+        )?;
+        fs::write(
+            test_bin.join("id"),
+            format!("{shebang}{}", "test \"${1:-}\" = ah-enroll\n",),
+        )?;
+        fs::write(
+            test_bin.join("systemctl"),
+            format!(
+                "{shebang}{}",
+                r#"set -euo pipefail
+unit=/etc/systemd/system.control/agentharborfs-daemon.service
+target_dropin=/etc/systemd/system.control/multi-user.target.d/50-agentharborfs-daemon.conf
+socket=/var/lib/agentharborfs-daemon/agentharborfs.sock
+pid_file=/run/agentharborfs-daemon-test.pid
+printf '%s\n' "$*" >>"${AH_TEST_SYSTEMCTL_LOG:?}"
+case "$*" in
+  daemon-reload)
+    test -f "$unit"
+    test ! -e /etc/systemd/system.control/agentharborfs-daemon.service.d/10-local-agentharborfs-daemon.conf
+    test "$(stat -c '%u:%g:%a' "$unit")" = 0:0:644
+    test "$(stat -c '%u:%g:%a' "$target_dropin")" = 0:0:644
+    test "$(cat "$target_dropin")" = $'[Unit]\nWants=agentharborfs-daemon.service'
+    test "$(stat -c '%u:%g:%a' /usr/local/bin)" = 0:0:755
+    test "$(stat -c '%u:%g:%a' /usr/local/bin/agentharborfs-daemon)" = 0:0:755
+    test "$(stat -c '%u:%g:%a' /var/lib/agentharborfs-daemon)" = 0:0:2750
+    test "$(stat -c '%u:%g:%a' /var/lib/agentharborfs-daemon/backstore)" = 0:0:750
+    printf 'bin_dir=%s daemon=%s state=%s backstore=%s unit=%s target=%s\n' \
+      "$(stat -c '%u:%g:%a' /usr/local/bin)" \
+      "$(stat -c '%u:%g:%a' /usr/local/bin/agentharborfs-daemon)" \
+      "$(stat -c '%u:%g:%a' /var/lib/agentharborfs-daemon)" \
+      "$(stat -c '%u:%g:%a' /var/lib/agentharborfs-daemon/backstore)" \
+      "$(stat -c '%u:%g:%a' "$unit")" \
+      "$(stat -c '%u:%g:%a' "$target_dropin")" \
+      >>"${AH_TEST_SYSTEMD_VALIDATION_LOG:?}"
+    ;;
+  'show --property=FragmentPath --value agentharborfs-daemon.service')
+    test -f "$unit"
+    printf '%s\n' "$unit"
+    ;;
+  'reset-failed agentharborfs-daemon.service')
+    test -f "$unit"
+    ;;
+  'enable --runtime agentharborfs-daemon.service')
+    mkdir -p /run/systemd/system/multi-user.target.wants
+    ln -sfn "$unit" /run/systemd/system/multi-user.target.wants/agentharborfs-daemon.service
+    ;;
+  'restart agentharborfs-daemon.service')
+    enabled=/run/systemd/system/multi-user.target.wants/agentharborfs-daemon.service
+    test -L "$enabled"
+    test "$(readlink "$enabled")" = "$unit"
+    if test -s "$pid_file"; then
+      previous_pid="$(cat "$pid_file")"
+      kill "$previous_pid" 2>/dev/null || true
+      for _attempt in {1..50}; do
+        if ! kill -0 "$previous_pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.02
+      done
+    fi
+    rm -f "$socket"
+    (
+      umask 0007
+      exec /usr/local/bin/agentharborfs-daemon \
+        "$socket" \
+        --backstore-mode HostFs \
+        --backstore-root /var/lib/agentharborfs-daemon/backstore
+    ) </dev/null >>"${AH_TEST_DAEMON_STDERR_LOG:?}" 2>&1 &
+    daemon_pid=$!
+    printf '%s\n' "$daemon_pid" >"$pid_file"
+    for _attempt in {1..100}; do
+      if test -S "$socket" && kill -0 "$daemon_pid" 2>/dev/null; then
+        exit 0
+      fi
+      sleep 0.02
+    done
+    exit 82
+    ;;
+  'is-enabled --quiet agentharborfs-daemon.service')
+    enabled=/run/systemd/system/multi-user.target.wants/agentharborfs-daemon.service
+    test -L "$enabled"
+    test "$(readlink "$enabled")" = "$unit"
+    ;;
+  'is-active --quiet agentharborfs-daemon.service')
+    test -S "$socket"
+    test -s "$pid_file"
+    kill -0 "$(cat "$pid_file")"
+    ;;
+  *)
+    printf 'unexpected systemctl invocation: %s\n' "$*" >&2
+    exit 90
+    ;;
+esac
+"#,
+            ),
+        )?;
+        for fixture in ["sudo", "getent", "id", "systemctl"] {
+            fs::set_permissions(test_bin.join(fixture), fs::Permissions::from_mode(0o755))?;
+        }
+
+        let harness = temp.path().join("harness.sh");
+        let mut harness_body = String::from("set -euo pipefail\n");
+        harness_body.push_str(&script[systemd_helpers_start..systemd_helpers_end]);
+        harness_body.push_str(&script[installer_start..installer_end]);
+        harness_body.push_str(
+            r#"
+BASE_FLAVOR=nixos
+SOURCE_TARGET_ROOT=/missing-source-target
+TARGET_ROOT=/missing-target
+id_bin=/test-bin/id
+AH_HOST_AGENTHARBORFS_DAEMON_BINARY=/input/agentharborfs-daemon
+ah_project_can_sudo() { return 0; }
+ah_project_run_devshell_command() { return 99; }
+cleanup_daemon() {
+  if test -s /run/agentharborfs-daemon-test.pid; then
+    kill "$(cat /run/agentharborfs-daemon-test.pid)" 2>/dev/null || true
+  fi
+}
+probe_daemon_as_enrollment_user() {
+  local response
+  response="$(sudo -n -u ah-enroll "${AH_TEST_PYTHON:?}" -c 'import socket; client = socket.socket(socket.AF_UNIX); client.connect("/var/lib/agentharborfs-daemon/agentharborfs.sock"); client.sendall(b"agentharborfs-ping"); print(client.recv(128).decode("ascii"))')"
+  test "$response" = agentharborfs-pong
+  printf '%s\n' "$response" >>/results/socket-probes.log
+}
+trap cleanup_daemon EXIT
+test ! -e /etc/systemd/system.control/agentharborfs-daemon.service
+ah_linux_vm_install_agentharborfs_daemon_systemd_override
+probe_daemon_as_enrollment_user
+ah_linux_vm_install_agentharborfs_daemon_systemd_override
+probe_daemon_as_enrollment_user
+"#,
+        );
+        fs::write(&harness, harness_body)?;
+
+        let bwrap = executable_on_path("bwrap")?;
+        let output = Command::new(bwrap)
+            .args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--uid",
+                "0",
+                "--gid",
+                "0",
+                "--tmpfs",
+                "/",
+                "--ro-bind",
+                "/nix",
+                "/nix",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--dir",
+                "/tmp",
+                "--dir",
+                "/usr",
+                "--dir",
+                "/var",
+                "--dir",
+                "/provider",
+                "--dir",
+                "/input",
+                "--dir",
+                "/results",
+            ])
+            .arg("--bind")
+            .arg(&etc)
+            .arg("/etc")
+            .arg("--bind")
+            .arg(temp.path().join("run"))
+            .arg("/run")
+            .arg("--bind")
+            .arg(&usr_local)
+            .arg("/usr/local")
+            .arg("--bind")
+            .arg(&var_lib)
+            .arg("/var/lib")
+            .arg("--ro-bind")
+            .arg(&input)
+            .arg("/input")
+            .arg("--ro-bind")
+            .arg(&test_bin)
+            .arg("/test-bin")
+            .arg("--bind")
+            .arg(&results)
+            .arg("/results")
+            .arg("--ro-bind")
+            .arg(&harness)
+            .arg("/provider/harness.sh")
+            .arg(&bash)
+            .arg("-p")
+            .arg("/provider/harness.sh")
+            .env("PATH", "/test-bin")
+            .env("TMPDIR", "/tmp")
+            .env("AH_TEST_PYTHON", &python)
+            .env("AH_TEST_DAEMON_LOG", "/results/daemon.log")
+            .env("AH_TEST_DAEMON_STDERR_LOG", "/results/daemon-stderr.log")
+            .env("AH_TEST_SUDO_LOG", "/results/sudo.log")
+            .env("AH_TEST_SYSTEMCTL_LOG", "/results/systemctl.log")
+            .env(
+                "AH_TEST_SYSTEMD_VALIDATION_LOG",
+                "/results/systemd-validation.log",
+            )
+            .output()?;
+
+        writeln!(
+            log,
+            "status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )?;
+        for artifact in [
+            "daemon.log",
+            "daemon-stderr.log",
+            "socket-probes.log",
+            "sudo.log",
+            "systemctl.log",
+            "systemd-validation.log",
+        ] {
+            let contents = fs::read_to_string(results.join(artifact))
+                .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+            writeln!(log, "{artifact}:\n{contents}")?;
+        }
+        anyhow::ensure!(
+            output.status.success(),
+            "missing-unit AgentHarborFS bootstrap fixture failed"
+        );
+
+        let unit_path = systemd_control.join("agentharborfs-daemon.service");
+        let unit = fs::read_to_string(&unit_path)?;
+        writeln!(log, "installed unit:\n{unit}")?;
+        let expected_unit = r#"[Unit]
+Description=AgentHarborFS control-plane daemon (in-VM compatibility unit)
+Documentation=https://github.com/blocksense-network/agent-harbor
+After=local-fs.target
+ConditionPathIsExecutable=/usr/local/bin/agentharborfs-daemon
+
+[Service]
+Type=simple
+ExecStartPre=/run/current-system/sw/bin/sh -c 'agentharborfs_group=root; if /run/current-system/sw/bin/getent group ah-enroll-client >/dev/null 2>&1; then agentharborfs_group=ah-enroll-client; fi; /run/current-system/sw/bin/install -d -o root -g "$agentharborfs_group" -m 2750 /var/lib/agentharborfs-daemon; /run/current-system/sw/bin/install -d -o root -g root -m 0750 /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/chmod g-s /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/rm -f /var/lib/agentharborfs-daemon/agentharborfs.sock'
+ExecStart=/usr/local/bin/agentharborfs-daemon /var/lib/agentharborfs-daemon/agentharborfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentharborfs-daemon/backstore
+User=root
+Group=root
+Restart=on-failure
+RestartSec=5
+UMask=0007
+ProtectSystem=strict
+ProtectHome=false
+PrivateTmp=false
+ReadWritePaths=/var/lib/agentharborfs-daemon /run
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agentharborfs-daemon
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
+"#;
+        anyhow::ensure!(
+            unit == expected_unit,
+            "installed compatibility unit did not match the complete audited unit"
+        );
+        anyhow::ensure!(
+            fs::metadata(&unit_path)?.permissions().mode() & 0o7777 == 0o644,
+            "compatibility unit is not mode 0644"
+        );
+        anyhow::ensure!(
+            fs::read_to_string(
+                systemd_control.join("multi-user.target.d/50-agentharborfs-daemon.conf")
+            )? == "[Unit]\nWants=agentharborfs-daemon.service\n",
+            "persistent target dependency is incomplete"
+        );
+        let runtime_enable =
+            runtime_systemd.join("multi-user.target.wants/agentharborfs-daemon.service");
+        anyhow::ensure!(
+            fs::read_link(&runtime_enable)?
+                == Path::new("/etc/systemd/system.control/agentharborfs-daemon.service"),
+            "runtime enablement did not target the installed compatibility unit"
+        );
+        anyhow::ensure!(
+            !obsolete_dropin.exists(),
+            "obsolete daemon drop-in survived complete-unit installation"
+        );
+
+        let installed_daemon = usr_local.join("bin/agentharborfs-daemon");
+        anyhow::ensure!(
+            fs::read(&installed_daemon)? == fs::read(&daemon)?,
+            "host-built daemon was not installed byte-for-byte"
+        );
+        anyhow::ensure!(
+            fs::metadata(&installed_daemon)?.permissions().mode() & 0o7777 == 0o755,
+            "installed daemon is not mode 0755"
+        );
+        let socket = var_lib.join("agentharborfs-daemon/agentharborfs.sock");
+        let socket_metadata = fs::metadata(&socket)?;
+        anyhow::ensure!(
+            socket_metadata.file_type().is_socket(),
+            "service restart did not create an AgentHarborFS Unix socket"
+        );
+        anyhow::ensure!(
+            socket_metadata.permissions().mode() & 0o7777 == 0o770,
+            "AgentHarborFS socket does not preserve cooperative group access"
+        );
+        anyhow::ensure!(
+            fs::read_to_string(results.join("socket-probes.log"))?
+                == "agentharborfs-pong\nagentharborfs-pong\n",
+            "the enrollment-user probes did not use the live daemon socket on both runs"
+        );
+        let expected_daemon_log = concat!(
+            "start argv=/var/lib/agentharborfs-daemon/agentharborfs.sock ",
+            "--backstore-mode HostFs --backstore-root ",
+            "/var/lib/agentharborfs-daemon/backstore\n",
+            "request=agentharborfs-ping\n",
+            "start argv=/var/lib/agentharborfs-daemon/agentharborfs.sock ",
+            "--backstore-mode HostFs --backstore-root ",
+            "/var/lib/agentharborfs-daemon/backstore\n",
+            "request=agentharborfs-ping\n",
+        );
+        anyhow::ensure!(
+            fs::read_to_string(results.join("daemon.log"))? == expected_daemon_log,
+            "the installed daemon fixture did not start with the production argv and serve both probes"
+        );
+
+        let expected_systemctl = [
+            "daemon-reload",
+            "show --property=FragmentPath --value agentharborfs-daemon.service",
+            "reset-failed agentharborfs-daemon.service",
+            "enable --runtime agentharborfs-daemon.service",
+            "restart agentharborfs-daemon.service",
+            "is-enabled --quiet agentharborfs-daemon.service",
+            "is-active --quiet agentharborfs-daemon.service",
+        ]
+        .repeat(2)
+        .join("\n")
+            + "\n";
+        anyhow::ensure!(
+            fs::read_to_string(results.join("systemctl.log"))? == expected_systemctl,
+            "bootstrap did not execute the exact reload/load/enable/restart/verify sequence twice"
+        );
+        let validation_log = fs::read_to_string(results.join("systemd-validation.log"))?;
+        let validation_line = concat!(
+            "bin_dir=0:0:755 daemon=0:0:755 state=0:0:2750 ",
+            "backstore=0:0:750 unit=0:0:644 target=0:0:644\n",
+        );
+        anyhow::ensure!(
+            validation_log == validation_line.repeat(2),
+            "systemd observed non-root ownership or unsafe installed modes: {validation_log:?}"
+        );
+        let sudo_log = fs::read_to_string(results.join("sudo.log"))?;
+        anyhow::ensure!(
+            sudo_log
+                .matches(
+                "user=ah-enroll command= test -w /var/lib/agentharborfs-daemon/agentharborfs.sock"
+                )
+                .count()
+                == 2,
+            "bootstrap did not validate enrollment-client write access on both runs"
+        );
+        anyhow::ensure!(
+            sudo_log.matches("user=ah-enroll command=").count() == 4,
+            "both bootstrap checks and both live socket probes must cross the enrollment-user boundary"
+        );
+        Ok(())
+    });
 }
 
 #[test]

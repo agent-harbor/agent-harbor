@@ -289,6 +289,78 @@ threads-required = "num-test-threads"
 slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.default.overrides]]
+# The `ah-vm-recipe` LIB tests that capture an isolated Git snapshot.
+#
+# These read as pure hashing/carrier-contract unit tests, but each cache-key or
+# carrier-plan computation on a recipe with `[layer3_source]` re-runs
+# `capture_layer3_source_plan` (`crates/ah-vm-recipe/src/git_seed.rs`), which
+# builds a COMPLETE fresh isolated Git snapshot of the fixture repository via
+# `ah-source-snapshot`. One capture is ~45-50 serial `git` process spawns (the
+# fixed per-repo set: `ensure_repository_root`, `inspect_repository`,
+# `validate_index_flags` alone is 5, `initialize_generated_repository` ~13,
+# `validate_generated_repository` 5, plus the carrier's own `ls-tree`/
+# `ls-files`/`diff`). The fixtures are ~18 tiny files, so the cost is process
+# creation, not data — which is why it is a Windows problem specifically, and
+# why it appeared only after `6f9129b2f` (2026-09-05) ported the isolated Git
+# snapshot to Windows. The 60s default predates that port by ten months
+# (`236a089cc`, 2025-11-05) and was never sized for it.
+#
+# Measured, both on this repo's Windows host:
+#
+#   * Near-idle, `--profile single`:
+#       cache::…::layer3_semantic_identity_excludes_transport_…   85.75s (35 captures)
+#       git_seed::…::checkout_materialization_marker_is_reserved  17.06s (8 captures)
+#     => ~2.45s per capture with nothing else running.
+#
+#   * Under a full `just test-rust` (2026-09-14, target/nextest/default/junit.xml):
+#       frozen_source_plan_ignores_dependency_mutation_after_capture  17.15s (2)
+#       frozen_source_plan_ignores_dirty_source_mutation_after_capture 24.54s (2)
+#       bounded_carrier_preserves_dirty_superproject_submodule_…      40.19s (2)
+#       dependency_only_layer3_identity_excludes_ordinary_source      42.37s (3)
+#       carrier_rejects_nested_and_staged_submodule_gitlinks          46.33s (?)
+#       driver::…::dependency_only_layer3_vm_build_excludes_…         48.21s (2-3)
+#       frozen_source_plan_cache_key_ignores_live_mutation_…          51.82s (3)
+#       dependency_boundary_separates_source_and_warmup_invalidation  58.61s (5)
+#     => 8.6-17s per capture, i.e. a 3.5-7x contention factor, and SIX of the
+#        eight passing siblings were already within 20s of the 60s wall. The two
+#        that crossed it were simply the two with the most captures.
+#
+# So this is a mis-sized budget rather than a regression: the work is not newly
+# slow (the 35-capture shape of the `layer3_semantic_identity` test is unchanged
+# since `d978398a0`, 2026-08-24; `28a455540`, 2026-09-08, added 2 of the ~47
+# spawns per capture, ~4%), and the slowest member cannot fit 60s even with the
+# machine otherwise idle.
+#
+# 720s = 12 x 60s is ~1.2x the loaded projection for the slowest member
+# (35 captures x 17s ~= 600s). The period stays 60s so nextest still prints one
+# SLOW notice per minute and a genuinely wedged `git` child is still reported as
+# slow long before it is killed.
+#
+# THE REAL FIX IS NOT THIS. It is to stop paying ~47 `git` process spawns per
+# capture: `ah-source-snapshot` already proved the pattern with `7422af118`,
+# which collapsed per-object validation into one `git cat-file --batch-check`.
+# The same collapse is available for the config/index validators (five separate
+# `git config`/`ls-files`/`diff` reads in `validate_index_flags`). That is a
+# change to a hardened path and needs its own verification, so it is recorded
+# here rather than smuggled in beside a timeout.
+#
+# `[profile.single]` needs no mirror: its 600s default already covers the
+# measured 85.75s worst case.
+#
+# The selector is a name pattern rather than a hand-kept list of the ten
+# capture-performing tests, so a new sibling authored into this family inherits
+# the budget instead of timing out once and being rediscovered. It therefore
+# also picks up a handful of CHEAP members of the same area
+# (`layer3_cache_identity_distinguishes_bootstrap_carrier_policy`,
+# `carrier_classifies_core_symlinks_false_entries_as_symlinks`,
+# `schema::tests::test_recipe_ir_separates_layer3_and_layer4_stages`, …) which
+# finish in milliseconds and gain nothing from the longer wall except a later
+# hang report. 16 tests match today; verify with
+# `cargo nextest list -p ah-vm-recipe --lib -E '<this filter>'`.
+filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_source_plan|checkout_materialization)/)'
+slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The production-derived Layer-4 budget test evaluates the shipped Nix Layer-2
 # expression and renders every downstream production recipe. Under the full
 # workspace schedule, unrelated Nix, Cargo, and host-heavy tests can starve that
@@ -534,15 +606,67 @@ slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 #                                   inside one case — twice the contention
 #                                   surface of any sibling.
 #
-#   loop_mode_spec_refine_rigid_amp M14's documented `Every provider failed`
+#   loop_mode_spec_refine_rigid_amp DOES NOT pass in isolation, so it does not
+#                                   meet this list's own admission rule. Kept
+#                                   here, with the evidence, rather than left
+#                                   silently mis-justified.
+#
+#                                   The earlier justification was "M14's
+#                                   documented `Every provider failed`
 #                                   contention signature: the amp backend's
 #                                   provider probe races the other five agents'
-#                                   probes when the group is saturated.
+#                                   probes when the group is saturated". That is
+#                                   refuted by measurement. Run ALONE on an
+#                                   otherwise idle Windows host (
+#                                   `just test-rust-package-focused
+#                                   loop-modes-e2e --test loop_modes
+#                                   loop_mode_spec_refine_rigid_amp`, 95 sibling
+#                                   cases filtered out, no other agent running),
+#                                   2026-09-15:
+#
+#                                     run 1: TRY 1 FAILED at 52.8s, TRY 2 ok at
+#                                            84.9s  (reported "1 flaky")
+#                                     run 2: TRY 1 ok at 134.3s
+#
+#                                   i.e. 1 failure in 3 attempts with nothing to
+#                                   contend with, and the identical signature:
+#
+#                                     Every provider failed while generating the
+#                                     amp:beta review of full-spec:
+#                                       - amp: amp exited with exit code: 1:
+#                                         Error: Unexpected error inside Amp CLI.
+#
+#                                   The contention is INSIDE the case. A
+#                                   refinement round dispatches its reviewers
+#                                   concurrently (`Promise.all` over
+#                                   `reviewers.map` in
+#                                   `ah-lib/loops/refinement.ts`), so
+#                                   `--reviewers amp:alpha,amp:beta` runs TWO amp
+#                                   CLIs at once. They share one agent home, and
+#                                   on Windows they also share one
+#                                   `%LOCALAPPDATA%\amp`, because
+#                                   `crates/ah-agents/src/amp.rs` redirects
+#                                   `HOME`/`XDG_*` per SESSION but never
+#                                   `APPDATA`/`LOCALAPPDATA` — the loop-modes
+#                                   harness sets those itself
+#                                   (`tests/e2e-tests/loop-modes/src/lib.rs`)
+#                                   and only per TEST. Combined with the amp
+#                                   file-open/stat stall measured in the `_amp`
+#                                   override above (0.70s-24.23s spread, and
+#                                   amp's own ping watchdog trips on a stall in
+#                                   the 10-15s band), that shared state
+#                                   directory is the leading suspect. It is a
+#                                   SUSPECT, not a proven cause: nobody has yet
+#                                   run the arm with per-session
+#                                   `APPDATA`/`LOCALAPPDATA` and shown the
+#                                   failures stop.
 #
 # Removing a name from here is the right move the moment its root cause is
 # fixed. Adding one requires the same thing every entry above has: evidence that
 # it passes in isolation and fails only under contention. A test that fails
-# alone is a regression and does not belong in this list.
+# alone is a regression and does not belong in this list — which is exactly why
+# the `spec_refine_rigid_amp` entry above records that it does fail alone
+# instead of claiming otherwise.
 [[profile.default.overrides]]
 filter = '''
 (

@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -58,6 +58,11 @@ const STARTING_POINT_GENERATED_DIR: &str = "target/ah-vm-starting-point";
 const STARTING_POINT_BUNDLE_MANIFEST_DEST: &str = "/tmp/ah-vm-build/git-bundles/manifest.tsv";
 const STARTING_POINT_SUPERPROJECT_BUNDLE_DEST: &str =
     "/tmp/ah-vm-build/git-bundles/superproject.bundle";
+const STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST: &str =
+    "/tmp/ah-vm-build/git-bundles/checkout-materialized.marker";
+const STARTING_POINT_CHECKOUT_MARKER_FILE: &str = "checkout-materialized.marker";
+const STARTING_POINT_CHECKOUT_MARKER_PROJECT_PATH: &str = ".ah-layer3-checkout-materialized";
+const STARTING_POINT_CHECKOUT_MARKER_VERSION: &str = "ah-layer3-checkout-materialized/v1";
 const STARTING_POINT_DELTA_DIR: &str = "target/ah-vm-starting-point/workspace-deltas";
 const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.json";
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
@@ -3710,6 +3715,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             layer3_fingerprint: None,
             ah_digest: &ah_digest,
             additional_host_files: &[],
+            checkout_marker: None,
         });
     let dry_run_tag_suffix =
         starting_point_tag_suffix(mode, &sha_output, &dry_run_materialization_key);
@@ -3743,6 +3749,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                     "AH_STARTING_POINT_BUILD_COMMAND": recipe_stage_env_value(&recipe, "AH_STARTING_POINT_BUILD_COMMAND")
                         .unwrap_or_else(|| "cargo check --workspace --all-targets --locked".to_string()),
                     "AH_STARTING_POINT_BUNDLE_MANIFEST": STARTING_POINT_BUNDLE_MANIFEST_DEST,
+                    "AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER": STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST,
                     "AH_WORKSPACE_DELTA_FILE": STARTING_POINT_DELTA_DEST,
                     "AH_WORKSPACE_DELTA_APPLIED": "<optional dirty-mode override when the delta was already applied>",
                 },
@@ -3938,6 +3945,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                 layer3_fingerprint: Some(parent_artifact_identity),
                 ah_digest: &ah_digest,
                 additional_host_files: &starting_point_host_files,
+                checkout_marker: Some(&git_bundle_plan.checkout_marker),
             })
         },
     );
@@ -4210,6 +4218,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             layer3_fingerprint: Some(&parent_layer.artifact_identity),
             ah_digest: &ah_digest,
             additional_host_files: &starting_point_host_files,
+            checkout_marker: Some(&git_bundle_plan.checkout_marker),
         });
     let tag_suffix = starting_point_tag_suffix(mode, &sha_output, &materialization_key);
 
@@ -4658,6 +4667,7 @@ struct StartingPointGitBundlePlan {
     bundle_root_rel: PathBuf,
     manifest: String,
     identity_json: Vec<u8>,
+    checkout_marker: Vec<u8>,
     submodules: Vec<StartingPointSubmoduleBundle>,
 }
 
@@ -4678,6 +4688,11 @@ fn plan_starting_point_git_bundles(
     let recipe_root = recipe_root
         .canonicalize()
         .with_context(|| format!("canonicalize recipe root {}", recipe_root.display()))?;
+    ensure_starting_point_provider_path_available(
+        &recipe_root,
+        target_commit,
+        STARTING_POINT_CHECKOUT_MARKER_PROJECT_PATH,
+    )?;
     let gitlinks = gitlinks_at_commit(&recipe_root, target_commit)?;
     let source_identity = starting_point_git_source_identity(target_commit, &gitlinks);
     let bundle_root_rel = PathBuf::from(STARTING_POINT_BUNDLE_DIR).join(&source_identity);
@@ -4716,6 +4731,8 @@ fn plan_starting_point_git_bundles(
             .collect::<Vec<_>>(),
     }))
     .context("serialize clean starting-point Git source identity")?;
+    let checkout_marker =
+        format!("{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{source_identity}\n").into_bytes();
 
     Ok(StartingPointGitBundlePlan {
         recipe_root,
@@ -4724,6 +4741,7 @@ fn plan_starting_point_git_bundles(
         bundle_root_rel,
         manifest,
         identity_json,
+        checkout_marker,
         submodules,
     })
 }
@@ -4935,6 +4953,13 @@ fn materialize_starting_point_git_bundles(
                 tmp_bundle_root.join("source-identity.json").display()
             )
         })?;
+        let checkout_marker = tmp_bundle_root.join(STARTING_POINT_CHECKOUT_MARKER_FILE);
+        write_private_regular_file(&checkout_marker, &plan.checkout_marker).with_context(|| {
+            format!(
+                "write private checkout marker carrier {}",
+                checkout_marker.display()
+            )
+        })?;
         validate_starting_point_git_bundles(plan, &tmp_bundle_root)
             .context("validate newly generated clean starting-point Git bundles")?;
         std::fs::rename(&tmp_bundle_root, &bundle_root).with_context(|| {
@@ -4983,6 +5008,16 @@ fn validate_starting_point_git_bundles(
         .with_context(|| format!("read bundle source identity in {}", bundle_root.display()))?;
     if identity != plan.identity_json {
         bail!("bundle source identity does not match the canonical Git source plan");
+    }
+    let checkout_marker = bundle_root.join(STARTING_POINT_CHECKOUT_MARKER_FILE);
+    let marker = read_private_regular_file_no_follow(&checkout_marker).with_context(|| {
+        format!(
+            "read private checkout marker carrier in {}",
+            bundle_root.display()
+        )
+    })?;
+    if marker != plan.checkout_marker {
+        bail!("checkout marker carrier does not match the canonical Git source plan");
     }
 
     verify_git_bundle_contains_commit(
@@ -5137,8 +5172,14 @@ fn ensure_regular_file_no_symlink(path: &Path) -> Result<()> {
 }
 
 fn read_regular_file_no_follow(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read as _;
+    let mut file = open_regular_file_no_follow(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read regular file {}", path.display()))?;
+    Ok(bytes)
+}
 
+fn open_regular_file_no_follow(path: &Path) -> Result<std::fs::File> {
     ensure_regular_file_no_symlink(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -5147,7 +5188,7 @@ fn read_regular_file_no_follow(path: &Path) -> Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     }
-    let mut file = options.open(path).with_context(|| {
+    let file = options.open(path).with_context(|| {
         format!(
             "open regular file without following symlinks {}",
             path.display()
@@ -5163,10 +5204,77 @@ fn read_regular_file_no_follow(path: &Path) -> Result<Vec<u8>> {
             path.display()
         );
     }
+    Ok(file)
+}
+
+fn read_private_regular_file_no_follow(path: &Path) -> Result<Vec<u8>> {
+    let mut file = open_regular_file_no_follow(path)?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspect opened private file {}", path.display()))?;
+    validate_private_regular_file_metadata(path, &metadata)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
-        .with_context(|| format!("read regular file {}", path.display()))?;
+        .with_context(|| format!("read private regular file {}", path.display()))?;
     Ok(bytes)
+}
+
+fn write_private_regular_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // The creation mode is never broader than 0600, even before the
+        // exact mode is restored below in case the process umask removed bits.
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create private regular file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", path.display()))?;
+    }
+    file.write_all(contents)
+        .with_context(|| format!("write private regular file {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspect created private file {}", path.display()))?;
+    validate_private_regular_file_metadata(path, &metadata)
+}
+
+fn validate_private_regular_file_metadata(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+    if !metadata.file_type().is_file() {
+        bail!(
+            "{} is not a private regular non-symlink file",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // SAFETY: geteuid is a thread-safe process identity query.
+        let current_uid = unsafe { libc::geteuid() };
+        if metadata.permissions().mode() & 0o7777 != 0o600
+            || metadata.nlink() != 1
+            || metadata.uid() != current_uid
+        {
+            bail!(
+                "{} has unsafe owner, mode, or link count (owner={}, mode={:o}, links={})",
+                path.display(),
+                metadata.uid(),
+                metadata.permissions().mode() & 0o7777,
+                metadata.nlink()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn remove_bundle_cache_entry(path: &Path) -> Result<()> {
@@ -5234,6 +5342,18 @@ fn starting_point_host_files_for_plan(plan: &StartingPointGitBundlePlan) -> Vec<
         mode: "0644".to_string(),
         strip: false,
         cache_key: HostFileCacheKeyMode::Metadata,
+        optional: false,
+    });
+    host_files.push(StageHostFile {
+        source: plan
+            .bundle_root_rel
+            .join(STARTING_POINT_CHECKOUT_MARKER_FILE)
+            .display()
+            .to_string(),
+        dest: STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST.to_string(),
+        mode: "0600".to_string(),
+        strip: false,
+        cache_key: HostFileCacheKeyMode::Content,
         optional: false,
     });
     host_files
@@ -5505,6 +5625,47 @@ fn gitlinks_at_commit(repo_root: &Path, target_ref: &str) -> Result<Vec<(String,
     Ok(gitlinks)
 }
 
+fn ensure_starting_point_provider_path_available(
+    repo_root: &Path,
+    target_ref: &str,
+    reserved_path: &str,
+) -> Result<()> {
+    for (label, args) in [
+        (
+            "commit",
+            vec![
+                "ls-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                target_ref,
+                "--",
+                reserved_path,
+            ],
+        ),
+        ("index", vec!["ls-files", "-z", "--", reserved_path]),
+    ] {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(&args)
+            .output()
+            .with_context(|| format!("inspect {label} for reserved path {reserved_path}"))?;
+        if !output.status.success() {
+            bail!(
+                "git {args:?} failed while inspecting reserved provider path '{reserved_path}': {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        if !output.stdout.is_empty() {
+            bail!(
+                "tracked source path '{reserved_path}' in the {label} conflicts with reserved provider metadata"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn git_commit_exists(repo_root: &Path, commit: &str) -> Result<bool> {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -5537,6 +5698,7 @@ struct StartingPointMaterializationKeyInput<'a> {
     layer3_fingerprint: Option<&'a str>,
     ah_digest: &'a str,
     additional_host_files: &'a [StageHostFile],
+    checkout_marker: Option<&'a [u8]>,
 }
 
 fn starting_point_materialization_key(input: StartingPointMaterializationKeyInput<'_>) -> String {
@@ -5614,6 +5776,14 @@ fn starting_point_materialization_key(input: StartingPointMaterializationKeyInpu
             }
             match host_file.cache_key {
                 HostFileCacheKeyMode::Content => {
+                    if host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST {
+                        if let Some(marker) = input.checkout_marker {
+                            hasher.update((marker.len() as u64).to_le_bytes());
+                            hasher.update(marker);
+                            hasher.update(b"\n");
+                            continue;
+                        }
+                    }
                     let source = Path::new(&host_file.source);
                     let resolved = if source.is_absolute() {
                         source.to_path_buf()
@@ -5718,6 +5888,15 @@ fn configure_starting_point_stage(
     additional_host_files: Vec<StageHostFile>,
 ) {
     stage.env.0.extend(derived_starting_point_stage_env(recipe, mode, target_ref));
+    if additional_host_files
+        .iter()
+        .any(|host_file| host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST)
+    {
+        stage.env.0.insert(
+            "AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER".to_string(),
+            STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST.to_string(),
+        );
+    }
     stage.host_files.extend(additional_host_files);
 }
 
@@ -5727,7 +5906,16 @@ fn derived_starting_point_stage_with_host_files(
     target_ref: &str,
     additional_host_files: Vec<StageHostFile>,
 ) -> Stage {
-    let env = derived_starting_point_stage_env(recipe, mode, target_ref);
+    let mut env = derived_starting_point_stage_env(recipe, mode, target_ref);
+    if additional_host_files
+        .iter()
+        .any(|host_file| host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST)
+    {
+        env.insert(
+            "AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER".to_string(),
+            STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST.to_string(),
+        );
+    }
     let mut host_files = vec![StageHostFile {
         source: AGENT_HARBOR_PROJECT_COMMON_SCRIPT.to_string(),
         dest: STARTING_POINT_PROJECT_COMMON_DEST.to_string(),
@@ -6821,6 +7009,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             layer3_fingerprint: Some("layer3-cache-key"),
             ah_digest: "ah-digest",
             additional_host_files: &[],
+            checkout_marker: None,
         });
         write_file(
             &root
@@ -6840,6 +7029,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             layer3_fingerprint: Some("layer3-cache-key"),
             ah_digest: "ah-digest",
             additional_host_files: &[],
+            checkout_marker: None,
         });
 
         assert_ne!(
@@ -6848,6 +7038,87 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
         );
         assert_eq!(before.len(), 12);
         assert_eq!(after.len(), 12);
+    }
+
+    #[test]
+    fn starting_point_materialization_key_hashes_planned_marker_without_cache_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            "#!/usr/bin/env bash\nexit 0\n",
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            "#!/usr/bin/env bash\n",
+        );
+        let recipe = Recipe::from_str(LINUX_VM_RECIPE).expect("recipe parses");
+        let nonexistent_source = PathBuf::from(STARTING_POINT_BUNDLE_DIR)
+            .join("not-materialized")
+            .join(STARTING_POINT_CHECKOUT_MARKER_FILE);
+        let carrier = StageHostFile {
+            source: nonexistent_source.display().to_string(),
+            dest: STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST.to_string(),
+            mode: "0600".to_string(),
+            strip: false,
+            cache_key: HostFileCacheKeyMode::Content,
+            optional: false,
+        };
+        let marker_a = format!(
+            "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+            "a".repeat(64)
+        )
+        .into_bytes();
+        let marker_b = format!(
+            "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+            "b".repeat(64)
+        )
+        .into_bytes();
+        let log_path = write_m66_log(
+            "starting_point_materialization_key_hashes_planned_marker_without_cache_file",
+            format!(
+                "root={}\nnonexistent_source={}\n",
+                root.display(),
+                root.join(&nonexistent_source).display()
+            ),
+        );
+        let key_for = |marker: &[u8]| {
+            starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                recipe_bytes: LINUX_VM_RECIPE.as_bytes(),
+                recipe: &recipe,
+                recipe_root: root,
+                mode: "clean",
+                target_ref: "1111111111111111111111111111111111111111",
+                sha_output: "1111111",
+                layer3_fingerprint: Some("layer3-cache-key"),
+                ah_digest: "ah-digest",
+                additional_host_files: std::slice::from_ref(&carrier),
+                checkout_marker: Some(marker),
+            })
+        };
+
+        assert!(
+            !root.join(&nonexistent_source).exists(),
+            "fixture must not materialize the transient cache carrier; {}",
+            m66_log_context(&log_path)
+        );
+        let key_a = key_for(&marker_a);
+        let key_b = key_for(&marker_b);
+        append_m66_log(&log_path, format!("key_a={key_a}\nkey_b={key_b}"));
+        assert_ne!(
+            key_a,
+            key_b,
+            "planned marker bytes must participate in exact materialization identity without a cache file; {}",
+            m66_log_context(&log_path)
+        );
     }
 
     #[test]
@@ -6890,6 +7161,21 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
                 && host_file.cache_key == HostFileCacheKeyMode::Metadata),
             "bundle manifest must be copied into the starting-point stage"
         );
+        let marker_carrier = host_files
+            .iter()
+            .find(|host_file| host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST)
+            .expect("provider checkout marker carrier host file");
+        assert_eq!(marker_carrier.mode, "0600");
+        assert_eq!(marker_carrier.cache_key, HostFileCacheKeyMode::Content);
+        assert!(!marker_carrier.optional);
+        assert_eq!(
+            std::fs::read(root.join(&marker_carrier.source)).unwrap(),
+            format!(
+                "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+                starting_point_git_source_identity(&new_commit, &[])
+            )
+            .as_bytes()
+        );
 
         let stale_checkout = tmp.path().join("stale-checkout");
         let clone_status = std::process::Command::new("git")
@@ -6922,6 +7208,75 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
         assert_eq!(
             std::fs::read_to_string(stale_checkout.join("tracked.txt")).unwrap(),
             "new\n"
+        );
+    }
+
+    #[test]
+    fn production_derived_starting_point_recipe_carries_checkout_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        write_file(&root.join("tracked.txt"), "source\n");
+        run_git_for_test(root, &["add", "tracked.txt"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "source"]);
+        let commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let plan = plan_starting_point_git_bundles(root, &commit).unwrap();
+        let host_files = materialize_starting_point_git_bundles(&plan).unwrap();
+        let source_recipe = Recipe::from_str(LINUX_VM_RECIPE).expect("production-shaped recipe");
+        let derived = derived_starting_point_recipe(
+            &source_recipe,
+            "ah-layer3-parent:immutable",
+            "startingpoint-test",
+            "clean",
+            &commit,
+            host_files,
+        )
+        .expect("derive starting-point recipe");
+        let log_path = write_m66_log(
+            "production_derived_starting_point_recipe_carries_checkout_marker",
+            format!(
+                "root={}\ncommit={commit}\nsource_identity={}\nderived={derived:#?}\n",
+                root.display(),
+                plan.source_identity
+            ),
+        );
+
+        assert!(
+            derived.layer3_source.is_none(),
+            "derived Layer 4 must clear layer3_source; {}",
+            m66_log_context(&log_path)
+        );
+        let stage = derived.stages.first().expect("derived starting-point stage");
+        assert_eq!(
+            stage.env.0.get("AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER").map(String::as_str),
+            Some(STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST),
+            "{}",
+            m66_log_context(&log_path)
+        );
+        let carrier = stage
+            .host_files
+            .iter()
+            .find(|host_file| host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST)
+            .expect("derived stage marker carrier");
+        assert_eq!(carrier.mode, "0600", "{}", m66_log_context(&log_path));
+        assert_eq!(
+            carrier.cache_key,
+            HostFileCacheKeyMode::Content,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert!(!carrier.optional, "{}", m66_log_context(&log_path));
+        assert_eq!(
+            std::fs::read(root.join(&carrier.source)).unwrap(),
+            format!(
+                "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+                plan.source_identity
+            )
+            .as_bytes(),
+            "{}",
+            m66_log_context(&log_path)
         );
     }
 
@@ -6967,6 +7322,51 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             different_commit,
             different_gitlink,
             "{}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn starting_point_git_bundle_plan_rejects_reserved_marker_in_index_or_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        write_file(&root.join("tracked.txt"), "source\n");
+        run_git_for_test(root, &["add", "tracked.txt"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "source"]);
+        let clean_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let log_path = write_m66_log(
+            "starting_point_git_bundle_plan_rejects_reserved_marker_in_index_or_commit",
+            format!("root={}\nclean_commit={clean_commit}\n", root.display()),
+        );
+
+        write_file(
+            &root.join(STARTING_POINT_CHECKOUT_MARKER_PROJECT_PATH),
+            "checkout-controlled collision\n",
+        );
+        run_git_for_test(root, &["add", STARTING_POINT_CHECKOUT_MARKER_PROJECT_PATH]);
+        let index_error = plan_starting_point_git_bundles(root, &clean_commit)
+            .expect_err("indexed reserved provider marker must be rejected");
+        append_m66_log(&log_path, format!("index_error={index_error:#}"));
+        assert!(
+            format!("{index_error:#}").contains("in the index"),
+            "unexpected indexed collision error: {index_error:#}; {}",
+            m66_log_context(&log_path)
+        );
+
+        run_git_for_test(root, &["commit", "--quiet", "-m", "reserved collision"]);
+        let colliding_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let commit_error = plan_starting_point_git_bundles(root, &colliding_commit)
+            .expect_err("committed reserved provider marker must be rejected");
+        append_m66_log(
+            &log_path,
+            format!("colliding_commit={colliding_commit}\ncommit_error={commit_error:#}"),
+        );
+        assert!(
+            format!("{commit_error:#}").contains("in the commit"),
+            "unexpected committed collision error: {commit_error:#}; {}",
             m66_log_context(&log_path)
         );
     }
@@ -7401,7 +7801,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     #[test]
     #[cfg(unix)]
     fn starting_point_git_bundle_cache_rejects_symlink_and_file_type_attacks() {
-        use std::os::unix::fs::{MetadataExt as _, symlink};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
@@ -7457,6 +7857,68 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             std::fs::read(&external_manifest).unwrap(),
             plan.manifest.as_bytes(),
             "cache repair must not modify an external symlink target; {}",
+            m66_log_context(&log_path)
+        );
+
+        let marker_path = bundle_root.join(STARTING_POINT_CHECKOUT_MARKER_FILE);
+        std::fs::write(
+            &marker_path,
+            format!(
+                "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+                "f".repeat(64)
+            ),
+        )
+        .unwrap();
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert_eq!(
+            std::fs::read(&marker_path).unwrap(),
+            plan.checkout_marker,
+            "tampered marker bytes must force a cache rebuild; {}",
+            m66_log_context(&log_path)
+        );
+
+        let external_marker = tmp.path().join("external-checkout-marker");
+        std::fs::write(&external_marker, &plan.checkout_marker).unwrap();
+        std::fs::set_permissions(&external_marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&marker_path).unwrap();
+        symlink(&external_marker, &marker_path).unwrap();
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert!(
+            std::fs::symlink_metadata(&marker_path).unwrap().file_type().is_file(),
+            "marker symlink must be rebuilt as a real file; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            std::fs::read(&external_marker).unwrap(),
+            plan.checkout_marker,
+            "marker repair must not modify a symlink target; {}",
+            m66_log_context(&log_path)
+        );
+
+        std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o4600)).unwrap();
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert_eq!(
+            std::fs::symlink_metadata(&marker_path).unwrap().permissions().mode() & 0o7777,
+            0o600,
+            "marker cache mode including special bits must force a rebuild; {}",
+            m66_log_context(&log_path)
+        );
+
+        std::fs::remove_file(&marker_path).unwrap();
+        std::fs::hard_link(&external_marker, &marker_path).unwrap();
+        assert_eq!(std::fs::metadata(&marker_path).unwrap().nlink(), 2);
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert_eq!(
+            std::fs::symlink_metadata(&marker_path).unwrap().nlink(),
+            1,
+            "hard-linked marker cache must be rebuilt as a private single-link file; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&marker_path).unwrap().uid(),
+            // SAFETY: geteuid is a thread-safe process identity query.
+            unsafe { libc::geteuid() },
+            "rebuilt marker cache must belong to the current user; {}",
             m66_log_context(&log_path)
         );
 
@@ -7920,6 +8382,7 @@ tags = ["latest"]
                 layer3_fingerprint: Some("layer3-cache-key"),
                 ah_digest: "sha256:portable-ah",
                 additional_host_files: std::slice::from_ref(&carrier),
+                checkout_marker: None,
             })
         };
         let before = materialization_key();
@@ -7977,8 +8440,10 @@ tags = ["latest"]
         const EXPECTED_OVERLAY2_MAX_DEPTH: u64 = 128;
         const EXPECTED_LAYER2_5_FILESYSTEM_LAYERS: u64 = 17;
         const EXPECTED_LAYER3_FILESYSTEM_LAYERS: u64 = 6;
-        const EXPECTED_LAYER4_FILESYSTEM_LAYERS: u64 = 26;
-        const EXPECTED_LAYER4_HOST_FILES: usize = 5;
+        // The checkout marker carrier adds a private host-file mkdir/COPY/chmod
+        // sequence while retaining 25 layers of future image-depth headroom.
+        const EXPECTED_LAYER4_FILESYSTEM_LAYERS: u64 = 29;
+        const EXPECTED_LAYER4_HOST_FILES: usize = 6;
         const MINIMUM_FUTURE_HEADROOM: u64 = 24;
 
         struct MeasuredBudget {
@@ -8406,6 +8871,7 @@ in
                 layer3_fingerprint: Some("stable-layer3-identity"),
                 ah_digest: "stable-ah-digest",
                 additional_host_files: &host_files,
+                checkout_marker: None,
             })
         };
         let clean_delta_key = key_for_current_delta();
@@ -8463,6 +8929,7 @@ in
                 layer3_fingerprint: Some("stable-layer3-identity"),
                 ah_digest: "stable-ah-digest",
                 additional_host_files: &relocated_host_files,
+                checkout_marker: None,
             });
         assert_eq!(
             relocated_carrier_key,

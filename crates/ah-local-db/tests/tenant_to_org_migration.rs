@@ -6,10 +6,11 @@
 
 use ah_local_db::{
     Database, PoolConfig, PostgresConfig, SessionRecord, SessionStore, TenantContext, TenantId,
-    expand_postgres_org_schema,
+    expand_postgres_org_schema, migrate_postgres_to_current,
 };
 use sha2::{Digest, Sha384};
 use sqlx::migrate::Migrator;
+use sqlx::any::{AnyPoolOptions, install_default_drivers};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AnyPool, Executor, Row};
@@ -3305,4 +3306,276 @@ async fn test_pre_agentfs_postgres_upgrade_preserves_branch_and_current_session_
     log.record(
         "upgraded and fresh PostgreSQL session paths passed; idempotent rerun succeeded and ambiguous data failed closed",
     );
+}
+
+#[tokio::test]
+async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sessions() {
+    let mut log = TestLog::new("postgres-schema-only-agentharborfs-branch");
+    let postgres = EphemeralPostgres::start(&mut log);
+    let old = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&postgres.url)
+        .await
+        .expect("connect real PostgreSQL branch compatibility fixture");
+    migrator_through(&POSTGRES_MIGRATOR, PRE_RENAME_MAX_VERSION)
+        .run(&old)
+        .await
+        .expect("install the authentic old SQLx migration manifest");
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1::uuid, 'Old org', 'old-org')")
+        .bind(ORG_A)
+        .execute(&old)
+        .await
+        .expect("seed pre-rename tenant");
+    sqlx::query("INSERT INTO tasks (id, prompt, tenant_id) VALUES ('old-task', 'old prompt', $1::uuid)")
+        .bind(ORG_A)
+        .execute(&old)
+        .await
+        .expect("seed old task for session");
+    sqlx::query(
+        "INSERT INTO sessions (id, task_id, status, started_at, tenant_id, agentfs_branch_id) \
+         VALUES ('old-session', 'old-task', 'running', '2026-09-14T00:00:00Z', $1::uuid, 'old-branch')",
+    )
+    .bind(ORG_A)
+    .execute(&old)
+    .await
+    .expect("seed non-null old branch identity");
+
+    expand_postgres_org_schema(&old)
+        .await
+        .expect("schema-only compatibility must admit both session generations");
+    let initial: (String, String) = sqlx::query_as(
+        "SELECT agentfs_branch_id, agentharborfs_branch_id FROM sessions WHERE id = 'old-session'",
+    )
+    .fetch_one(&old)
+    .await
+    .expect("current server reads branch from old session");
+    assert_eq!(initial, ("old-branch".into(), "old-branch".into()));
+    sqlx::query("UPDATE sessions SET agentfs_branch_id = 'old-updated' WHERE id = 'old-session'")
+        .execute(&old)
+        .await
+        .expect("old binary writes its branch column");
+    let current_read: String = sqlx::query_scalar(
+        "SELECT agentharborfs_branch_id FROM sessions WHERE id = 'old-session'",
+    )
+    .fetch_one(&old)
+    .await
+    .expect("current binary reads old branch update");
+    assert_eq!(current_read, "old-updated");
+    sqlx::query(
+        "INSERT INTO tasks (id, prompt, org_id) VALUES ('current-task', 'current prompt', $1::uuid)",
+    )
+    .bind(ORG_A)
+    .execute(&old)
+    .await
+    .expect("create a current-generation task while old binary can restart");
+    sqlx::query(
+        "INSERT INTO sessions (id, task_id, status, started_at, org_id, agentharborfs_branch_id) \
+         VALUES ('current-session', 'current-task', 'running', '2026-09-14T00:00:01Z', \
+                 $1::uuid, 'current-branch')",
+    )
+    .bind(ORG_A)
+    .execute(&old)
+    .await
+    .expect("current session writer uses the canonical branch column");
+    let old_read: String = sqlx::query_scalar(
+        "SELECT agentfs_branch_id FROM sessions WHERE id = 'current-session'",
+    )
+    .fetch_one(&old)
+    .await
+    .expect("old binary reads current session branch");
+    assert_eq!(old_read, "current-branch");
+    sqlx::query(
+        "UPDATE sessions SET agentharborfs_branch_id = 'current-updated' \
+         WHERE id = 'current-session'",
+    )
+    .execute(&old)
+    .await
+    .expect("current binary updates its branch column");
+    let old_after_update: String = sqlx::query_scalar(
+        "SELECT agentfs_branch_id FROM sessions WHERE id = 'current-session'",
+    )
+    .fetch_one(&old)
+    .await
+    .expect("old binary reads current branch update");
+    assert_eq!(old_after_update, "current-updated");
+    install_default_drivers();
+    let current_serving_pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&postgres.url)
+        .await
+        .expect("open current SessionStore without running full-current DDL");
+    let current_context = TenantContext::new(TenantId::new(ORG_A).expect("fixture org UUID"));
+    let prepared_sessions = SessionStore::new(&current_serving_pool, &current_context)
+        .list()
+        .await
+        .expect("current session startup reads schema-only task/session rows");
+    assert_eq!(prepared_sessions.len(), 2);
+    assert!(prepared_sessions.iter().any(|session| {
+        session.id == "old-session"
+            && session.task_id.as_deref() == Some("old-task")
+            && session.agentharborfs_branch_id.as_deref() == Some("old-updated")
+    }));
+    assert!(prepared_sessions.iter().any(|session| {
+        session.id == "current-session"
+            && session.task_id.as_deref() == Some("current-task")
+            && session.agentharborfs_branch_id.as_deref() == Some("current-updated")
+    }));
+    let prepared_store = SessionStore::new(&current_serving_pool, &current_context);
+    let mut written = test_session_record("store-written-session", "store-written-branch");
+    written.task_id = Some("current-task".to_string());
+    prepared_store
+        .insert(&written)
+        .await
+        .expect("current product SessionStore writes into schema-only old-manifest state");
+    let prepared_write: (String, String) = sqlx::query_as(
+        "SELECT agentfs_branch_id, agentharborfs_branch_id FROM sessions \
+         WHERE id = 'store-written-session'",
+    )
+    .fetch_one(&old)
+    .await
+    .expect("old binary sees the current product writer's branch identity");
+    assert_eq!(
+        prepared_write,
+        ("store-written-branch".into(), "store-written-branch".into())
+    );
+    written.agentharborfs_branch_id = Some("store-updated-branch".to_string());
+    prepared_store
+        .update(&written)
+        .await
+        .expect("current product SessionStore updates schema-only branch identity");
+    let prepared_update: (String, String) = sqlx::query_as(
+        "SELECT agentfs_branch_id, agentharborfs_branch_id FROM sessions \
+         WHERE id = 'store-written-session'",
+    )
+    .fetch_one(&old)
+    .await
+    .expect("old binary sees the current product writer's branch update");
+    assert_eq!(
+        prepared_update,
+        ("store-updated-branch".into(), "store-updated-branch".into())
+    );
+    current_serving_pool.close().await;
+    let conflicting = sqlx::query(
+        "UPDATE sessions SET agentfs_branch_id = 'wrong-old', \
+         agentharborfs_branch_id = 'wrong-current' WHERE id = 'current-session'",
+    )
+    .execute(&old)
+    .await;
+    assert!(conflicting.is_err(), "divergent branch identity must fail closed");
+    expand_postgres_org_schema(&old)
+        .await
+        .expect("schema-only rerun authenticates and preserves branch values");
+    migrator_through(&POSTGRES_MIGRATOR, PRE_RENAME_MAX_VERSION)
+        .run(&old)
+        .await
+        .expect("exact old SQLx manifest can restart after schema-only preparation");
+    let new_records: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = $1",
+    )
+    .bind(AGENTHARBORFS_RENAME_VERSION)
+    .fetch_one(&old)
+    .await
+    .expect("inspect branch rename migration metadata");
+    assert_eq!(new_records, 0, "schema-only must not record a new SQLx version");
+    sqlx::query("ALTER TABLE sessions DISABLE TRIGGER ah_session_branch_compat")
+        .execute(&old)
+        .await
+        .expect("inject hostile disabled synchronization trigger");
+    assert!(
+        expand_postgres_org_schema(&old).await.is_err(),
+        "schema-only rerun must reject a disabled branch trigger"
+    );
+    let after_disabled: (String, String) = sqlx::query_as(
+        "SELECT agentfs_branch_id, agentharborfs_branch_id FROM sessions \
+         WHERE id = 'store-written-session'",
+    )
+    .fetch_one(&old)
+    .await
+    .expect("hostile-trigger rejection preserves branch data");
+    assert_eq!(after_disabled, prepared_update);
+    sqlx::query("ALTER TABLE sessions ENABLE TRIGGER ah_session_branch_compat")
+        .execute(&old)
+        .await
+        .expect("restore exact trigger posture");
+    sqlx::query("ALTER TABLE sessions DISABLE TRIGGER ah_session_branch_compat")
+        .execute(&old)
+        .await
+        .expect("inject divergent stored branch identity");
+    sqlx::query(
+        "UPDATE sessions SET agentharborfs_branch_id = 'hostile-divergence' \
+         WHERE id = 'store-written-session'",
+    )
+    .execute(&old)
+    .await
+    .expect("write divergent branch while trigger is disabled");
+    sqlx::query("ALTER TABLE sessions ENABLE TRIGGER ah_session_branch_compat")
+        .execute(&old)
+        .await
+        .expect("restore trigger without repairing divergent data");
+    assert!(
+        expand_postgres_org_schema(&old).await.is_err(),
+        "schema-only rerun must reject divergent stored branch identities"
+    );
+    let divergent: (String, String) = sqlx::query_as(
+        "SELECT agentfs_branch_id, agentharborfs_branch_id FROM sessions \
+         WHERE id = 'store-written-session'",
+    )
+    .fetch_one(&old)
+    .await
+    .expect("failed expansion must not rewrite divergent branch ownership");
+    assert_eq!(
+        divergent,
+        ("store-updated-branch".into(), "hostile-divergence".into())
+    );
+    assert!(
+        migrate_postgres_to_current(&old).await.is_err(),
+        "full-current preflight must reject divergent branches before mutation"
+    );
+    let after_full_current_refusal: (String, String) = sqlx::query_as(
+        "SELECT agentfs_branch_id, agentharborfs_branch_id FROM sessions \
+         WHERE id = 'store-written-session'",
+    )
+    .fetch_one(&old)
+    .await
+    .expect("failed full-current preflight preserves both branch columns");
+    assert_eq!(after_full_current_refusal, divergent);
+    let rename_after_refusal: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN ($1, $2)",
+    )
+    .bind(RENAME_VERSION)
+    .bind(AGENTHARBORFS_RENAME_VERSION)
+    .fetch_one(&old)
+    .await
+    .expect("failed full-current preflight preserves migration metadata");
+    assert_eq!(rename_after_refusal, 0);
+    sqlx::query(
+        "UPDATE sessions SET agentharborfs_branch_id = agentfs_branch_id \
+         WHERE id = 'store-written-session'",
+    )
+    .execute(&old)
+    .await
+    .expect("restore exact branch identity through synchronized writer");
+    expand_postgres_org_schema(&old)
+        .await
+        .expect("repaired schema-only state remains repeatable");
+    old.close().await;
+
+    let current = Database::open_postgres(&postgres.url, &PostgresConfig::default())
+        .await
+        .expect("full-current migration contracts authenticated branch projection");
+    assert_current_agentharborfs_postgres_schema(current.pool()).await;
+    let context = TenantContext::new(TenantId::new(ORG_A).expect("fixture org UUID"));
+    let sessions = SessionStore::new(current.pool(), &context)
+        .list()
+        .await
+        .expect("current session startup reads both migrated task sessions");
+    assert_eq!(sessions.len(), 3);
+    let branches: Vec<_> = sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session.agentharborfs_branch_id.as_deref()))
+        .collect();
+    assert!(branches.contains(&("old-session", Some("old-updated"))));
+    assert!(branches.contains(&("current-session", Some("current-updated"))));
+    assert!(branches.contains(&("store-written-session", Some("store-updated-branch"))));
+    log.record("old/current task-session branch roundtrip, current SessionStore writes, hostile drift rejection, old restart, and full-current contraction passed");
 }

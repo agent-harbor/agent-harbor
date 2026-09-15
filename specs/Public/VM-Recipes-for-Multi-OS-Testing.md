@@ -16,7 +16,7 @@ This document was written assuming a single Nix-centric VM-recipes pipeline. Sub
 
 - **Audience 1 — reprobuild driver validation** (the user's personal need). Disposable macOS guests on a Mac host. Tool: Tart.
 - **Audience 2 — Agent Harbor production users**. End users install AH via `curl | sh` and expect VM spawning to work without Nix. Tools: Tart on Mac hosts, libvirt/QEMU on Linux hosts, Hyper-V on Windows hosts — all installable via the host's native package manager, no Nix.
-- **Audience 3 — Nix-managed desktop users**. Long-lived performance-tuned guests with CPU pinning, hugepages, GPU passthrough. Tool: `metacraft/nixos-modules/modules/virtualisation/desktop-vms.nix` libvirt module.
+- **Audience 3 — Nix-managed desktop users**. Long-lived performance-tuned guests with CPU pinning, hugepages, GPU passthrough. Tool: `metacraft-labs/devops-modules/modules/virtualisation/desktop-vms.nix` libvirt module.
 
 **Scope of the recipes documented in _this_ file** (post-2026-05-31): primarily Audience 3, plus the macOS-on-Linux-host CI case (which still needs the OCR/OpenCore path because Apple Virtualization.framework requires an Apple Silicon host). The macOS-on-macOS-host pipeline is _not_ in this document — it is tracked in [Multi-OS-VM-Automation-Campaign.milestones.org](./Multi-OS-VM-Automation-Campaign.milestones.org) (M8–M9), which uses Tart's CLI + a fork of [cirruslabs/macos-image-templates](https://github.com/cirruslabs/macos-image-templates) and has _no_ Nix surface for the end user.
 

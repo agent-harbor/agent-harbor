@@ -101,7 +101,7 @@ async function durableTerminalStatus(sessionId: string): Promise<boolean> {
     }
     if (status && COMPLETED_STATUSES.has(status)) return true;
     if (Date.now() >= deadline) return false;
-    await new Promise((resolve) => setTimeout(resolve, DURABLE_STATUS_POLL_MS));
+    await new Promise(resolve => setTimeout(resolve, DURABLE_STATUS_POLL_MS));
   }
 }
 

@@ -32,6 +32,7 @@ pub mod models;
 pub mod operations;
 pub mod org_cell_directory;
 mod org_schema_compatibility;
+mod session_branch_compatibility;
 pub mod pending_drafts;
 pub mod placement;
 pub mod quarantine;
