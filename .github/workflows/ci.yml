@@ -332,6 +332,12 @@ jobs:
         env:
           AH_REQUIRE_PLATFORM: '1'
 
+      # OT8 schema-only session compatibility starts its own real PostgreSQL
+      # cluster and runs separately before broader hosted boot tests so those
+      # tests cannot mask this required mixed-version branch-column regression.
+      - name: Run schema-only AgentHarborFS branch compatibility against real Postgres
+        run: just test-hosted-schema-only-agentharborfs-branch-pg
+
       # OT8/product integration: exercise the one-shot product+platform
       # migrator and the DDL-free ah-rest-server prepared-serving path under the
       # same required private-platform checkout. The target provisions its own
