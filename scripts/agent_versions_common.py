@@ -25,12 +25,14 @@ callers can plain ``import`` it.
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, List, Sequence, Tuple
+from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENV_FILE = REPO_ROOT / "scripts" / "windows-devenv" / "toolchain-versions.env"
@@ -789,17 +791,93 @@ def semver_key(version: str) -> Tuple[int, ...]:
         return tuple(9_999_999 for _ in version.split("."))
 
 
+def github_headers() -> dict:
+    """
+    Request headers for the GitHub REST API.
+
+    Honours ``GITHUB_TOKEN``/``GH_TOKEN`` when present.  Unauthenticated
+    callers get 60 requests/hour and are the first to be shed when a repo with
+    a very large release feed (openai/codex publishes ~150 assets per release)
+    makes the API time out, so CI and local runs both want the token.
+    """
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "agent-harbor discover-agent-versions",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+# GitHub sheds load with 5xx on big release feeds, and 429/403 on secondary
+# rate limits.  Both are transient, so retry with a linear backoff rather than
+# failing a daily workflow (or a developer's one-shot run) on a blip.
+RETRY_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
+RETRY_ATTEMPTS = 4
+RETRY_BACKOFF_SECONDS = 3
+
+
+def urlopen_json_with_retry(
+    url: str,
+    headers: dict,
+    timeout: int = 30,
+    attempts: int = RETRY_ATTEMPTS,
+    sleep: Optional[Callable[[float], None]] = None,
+):
+    """
+    GET ``url`` and decode the JSON body, retrying transient HTTP failures.
+
+    ``sleep`` is injectable so tests can exercise the backoff without waiting.
+    Non-retryable statuses (notably 404) propagate to the caller unchanged.
+    """
+    pause = sleep if sleep is not None else time.sleep
+    last: Exception | None = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRY_STATUSES:
+                raise
+            last = exc
+        except urllib.error.URLError as exc:
+            last = exc
+        if attempt + 1 < attempts:
+            pause(RETRY_BACKOFF_SECONDS * (attempt + 1))
+    assert last is not None  # the loop only exits here after a failure
+    raise last
+
+
 def fetch_releases(url: str, timeout: int = 30) -> list[dict]:
     """Fetch the raw GitHub Releases payload for a repo."""
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "agent-harbor discover-agent-versions",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        return json.load(response)
+    return urlopen_json_with_retry(url, github_headers(), timeout)
+
+
+def fetch_release_by_tag(
+    releases_url: str, tag: str, timeout: int = 30
+) -> Optional[dict]:
+    """
+    Fetch a single GitHub release by tag name.
+
+    ``releases_url`` is the same ``.../releases?per_page=100`` URL the TOOLS
+    table carries; the query string is dropped and ``/tags/<tag>`` appended,
+    per https://docs.github.com/en/rest/releases/releases#get-a-release-by-tag-name.
+
+    Used to reach releases that have fallen off the first page of the feed
+    (the paged listing only returns the 100 most recent), so callers can read
+    authoritative per-asset ``digest`` values without downloading artifacts.
+    Returns ``None`` when the tag does not exist.
+    """
+    url = f"{releases_url.split('?', 1)[0]}/tags/{tag}"
+    try:
+        return urlopen_json_with_retry(url, github_headers(), timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
 
 
 def load_cached_releases(cache_dir: Path, filename: str):

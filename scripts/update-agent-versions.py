@@ -73,6 +73,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -106,6 +107,8 @@ from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-fou
     GROK_NIX_SHA_KEY,
     GROK_PLATFORMS,
     REPO_ROOT,
+    RETRY_BACKOFF_SECONDS,
+    RETRY_STATUSES,
     TOOLS,
     WINDOW_DAYS,
     classify_release_versions,
@@ -117,6 +120,7 @@ from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-fou
     fetch_cursor_latest_version,
     fetch_grok_stable_version,
     fetch_npm_registry,
+    fetch_release_by_tag,
     fetch_releases,
     grok_minor,
     grok_version_key,
@@ -142,6 +146,22 @@ from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-fou
 # ─────────────────────────────────────────────────────────────────────────
 # Checksum acquisition
 # ─────────────────────────────────────────────────────────────────────────
+
+# Since 0.143.0, Codex spawns a sibling `codex-code-mode-host` executable to
+# serve Code Mode, resolved next to the `codex` binary itself.  Without it the
+# CLI prints "Code Mode is unavailable because failed to spawn code-mode host"
+# and fails closed, so the Nix packaging has to install it alongside `codex`.
+# Upstream ships it as a separate per-target release asset rather than inside
+# the main `codex-<triple>.tar.gz`; see
+# https://github.com/openai/codex/releases (asset `codex-code-mode-host-*`).
+CODEX_CODE_MODE_HOST_ASSET_TEMPLATE = "codex-code-mode-host-{target}.tar.gz"
+
+# Nix attribute (inside a `codex-sources.<version>.<platform>` block) and the
+# ``--cache`` checksums.json target-key suffix used for that asset.  Both are
+# optional: releases older than the feature simply omit them.
+CODEX_CODE_MODE_HOST_NIX_KEY = "code-mode-host-sha256"
+CODEX_CODE_MODE_HOST_CACHE_SUFFIX = "-code-mode-host"
+
 
 class ChecksumSource:
     """
@@ -210,20 +230,39 @@ class ChecksumSource:
     # ---- live-mode helpers ---------------------------------------------
 
     @staticmethod
-    def _fetch_bytes(url: str, timeout: int = 60) -> Optional[bytes]:
-        try:
+    def _fetch_bytes(url: str, timeout: int = 60, attempts: int = 3) -> Optional[bytes]:
+        """
+        Download ``url``, or return ``None`` when it does not exist (404).
+
+        Deliberately sends no credentials: this reaches vendor CDNs
+        (downloads.claude.ai, downloads.cursor.com, x.ai) as well as GitHub,
+        and a token must never be attached to a third-party host.  Transient
+        failures are retried so a multi-hundred-megabyte run does not abort
+        near the end.
+        """
+        last: Exception | None = None
+        for attempt in range(attempts):
             req = urllib.request.Request(
                 url,
                 headers={
                     "User-Agent": "agent-harbor update-agent-versions",
                 },
             )
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                return response.read()
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return None
-            raise
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as response:
+                    return response.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    return None
+                if exc.code not in RETRY_STATUSES:
+                    raise
+                last = exc
+            except urllib.error.URLError as exc:
+                last = exc
+            if attempt + 1 < attempts:
+                time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
+        assert last is not None  # only reachable after a failed attempt
+        raise last
 
     def _fetch_manifest(self, manifest_url: str) -> dict[str, str]:
         """
@@ -350,6 +389,14 @@ class ChecksumSource:
             if asset_filename in manifest:
                 return manifest[asset_filename]
 
+        # Next, GitHub's own per-asset `digest` field (populated for releases
+        # published since 2025). It is the sha256 of the very asset we are
+        # about to fetch, so trusting it saves a full download — codex's
+        # per-target tarballs are ~100 MB each.
+        digest = self._release_asset_digests(tool, version).get(asset_filename)
+        if digest is not None:
+            return digest
+
         # Fall back: download the asset itself and hash it.  This is the
         # slow path but it always works.
         asset_url = tool["download_url_template"].format(
@@ -473,6 +520,82 @@ class ChecksumSource:
         if shape == "sources-asset":
             return self._github_asset_sha(tool, version, target_key)
         return self.fetch_live(tool, version, target_key)
+
+    # ---- optional companion assets --------------------------------------
+
+    def _release_asset_digests(self, tool: dict, version: str) -> dict[str, str]:
+        """
+        Best-effort ``{asset_name: sha256hex}`` for one release.
+
+        Prefers the already-cached paged feed (one request for every version);
+        falls back to a per-tag lookup for versions that have scrolled off it.
+        An empty mapping means "we could not enumerate this release's assets",
+        which callers must distinguish from "the asset is absent".
+        """
+        by_version = self._github_digest_map(tool).get(version)
+        if by_version:
+            return by_version
+
+        # download_url_template is ".../download/{tag}/{asset}", so the segment
+        # before {asset} yields the release tag for this version.
+        release_base = tool["download_url_template"].split("{asset}")[0].format(
+            version=version
+        )
+        tag = release_base.rstrip("/").rsplit("/", 1)[-1]
+        release = fetch_release_by_tag(tool["releases_url"], tag)
+        digests: dict[str, str] = {}
+        if release is not None:
+            for asset in release.get("assets", []) or []:
+                digest = asset.get("digest") or ""
+                if digest.startswith("sha256:"):
+                    digests[asset["name"]] = digest.split(":", 1)[1].lower()
+        # Memoise so a second platform on the same version costs no request.
+        self._github_digest_cache.setdefault(tool["tool_slug"], {})[version] = digests
+        return digests
+
+    def optional_asset_sha256(
+        self,
+        tool: dict,
+        version: str,
+        target_key: str,
+        asset: str,
+    ) -> Optional[str]:
+        """
+        SHA256 of a release asset that only *some* versions publish.
+
+        Returns ``None`` when the release predates the asset, so the caller can
+        omit the corresponding Nix attribute instead of failing the run.
+        ``target_key`` is the checksums.json key used in ``--cache`` mode.
+        """
+        if self._cache_dir is not None:
+            return self.lookup_cached(tool["tool_slug"], version, target_key)
+
+        digests = self._release_asset_digests(tool, version)
+        if digests:
+            # Authoritative asset list: absence here means the release really
+            # does not publish it, so do not waste a download proving it.
+            return digests.get(asset)
+
+        url = tool["download_url_template"].format(version=version, asset=asset)
+        body = self._fetch_bytes(url)
+        if body is None:
+            return None
+        return hashlib.sha256(body).hexdigest()
+
+    def codex_code_mode_host_sha256(
+        self,
+        tool: dict,
+        version: str,
+        platform: str,
+        target: str,
+    ) -> Optional[str]:
+        """SHA256 of `codex-code-mode-host-<target>.tar.gz`, or None if absent."""
+        return self.optional_asset_sha256(
+            tool,
+            version,
+            f"{platform}{CODEX_CODE_MODE_HOST_CACHE_SUFFIX}",
+            CODEX_CODE_MODE_HOST_ASSET_TEMPLATE.format(target=target),
+        )
 
 
 def _asset_filename(tool: dict, target_key: str) -> Optional[str]:
@@ -750,15 +873,31 @@ def _find_nix_attrset(nix_text: str, key: str) -> tuple[int, int, str]:
     raise RuntimeError(f"unclosed nix attrset {key!r}")
 
 
-def _render_claude_sha_entry(indent: str, version: str, shas: dict[str, str]) -> str:
-    """Render one version block for claude-code-sha256."""
+# The `<version> = { "<platform>" = "<sha256>"; }` attrset shape is shared by
+# claude-code, cursor and grok — but NOT their platform vocabularies: grok is
+# keyed by xAI's own download tokens (linux-x86_64, macos-aarch64, ...), not the
+# nix platform slugs.  Callers therefore pass both the attribute name and the
+# platform order; hardcoding claude-code's used to rewrite `grok-sha256` into a
+# second `claude-code-sha256` block (and raise "missing sha256 ... platform
+# darwin-arm64" before it got that far).
+CLAUDE_SHA_PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64")
+
+
+def _render_platform_sha_entry(
+    indent: str,
+    version: str,
+    shas: dict[str, str],
+    platforms: Sequence[str],
+    nix_key: str,
+) -> str:
+    """Render one `"<version>" = { "<platform>" = "<sha>"; ... };` block."""
     child_indent = indent + "  "
     lines = [f'{indent}"{version}" = {{']
-    for platform in ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"):
+    for platform in platforms:
         sha = shas.get(platform)
         if sha is None:
             raise RuntimeError(
-                f"missing sha256 for claude-code {version} platform {platform}"
+                f"missing sha256 for {nix_key} {version} platform {platform}"
             )
         lines.append(f'{child_indent}"{platform}" = "{sha}";')
     lines.append(f"{indent}}};")
@@ -783,6 +922,12 @@ def _render_codex_sha_entry(
         lines.append(f'{child_indent}"{platform}" = {{')
         lines.append(f'{grandchild}target = "{entry["target"]}";')
         lines.append(f'{grandchild}sha256 = "{entry["sha256"]}";')
+        # Optional: only releases that publish the Code Mode host carry it.
+        code_mode_host = entry.get(CODEX_CODE_MODE_HOST_NIX_KEY)
+        if code_mode_host:
+            lines.append(
+                f'{grandchild}{CODEX_CODE_MODE_HOST_NIX_KEY} = "{code_mode_host}";'
+            )
         lines.append(f"{child_indent}}};")
     lines.append(f"{indent}}};")
     return "\n".join(lines)
@@ -864,12 +1009,22 @@ def _parse_existing_codex_sources(body: str) -> dict[str, dict[str, dict[str, st
                 pj += 1
             block = inner[pm.end():pj]
             target_m = re.search(r'target\s*=\s*"([^"]+)"', block)
-            sha_m = re.search(r'sha256\s*=\s*"([0-9a-fA-F]+)"', block)
+            # Anchor on a word boundary so this does not also match the
+            # `code-mode-host-sha256` attribute that may follow it.
+            sha_m = re.search(r'(?<![\w-])sha256\s*=\s*"([0-9a-fA-F]+)"', block)
+            code_mode_host_m = re.search(
+                rf'{re.escape(CODEX_CODE_MODE_HOST_NIX_KEY)}\s*=\s*"([0-9a-fA-F]+)"',
+                block,
+            )
             if target_m and sha_m:
                 platforms[plat] = {
                     "target": target_m.group(1),
                     "sha256": sha_m.group(1).lower(),
                 }
+                if code_mode_host_m:
+                    platforms[plat][CODEX_CODE_MODE_HOST_NIX_KEY] = (
+                        code_mode_host_m.group(1).lower()
+                    )
             pi = pj + 1
         if platforms:
             result[ver] = platforms
@@ -877,14 +1032,22 @@ def _parse_existing_codex_sources(body: str) -> dict[str, dict[str, dict[str, st
     return result
 
 
-def _rebuild_claude_sha_attrset(
+def _rebuild_platform_sha_attrset(
     indent: str,
     entries: dict[str, dict[str, str]],
+    nix_key: str = "claude-code-sha256",
+    platforms: Sequence[str] = CLAUDE_SHA_PLATFORMS,
+    sort_key=semver_key,
 ) -> str:
+    """Rebuild a whole `<nix_key> = { "<version>" = { ... }; };` attrset."""
     inner = indent + "  "
-    lines = [f"{indent}claude-code-sha256 = {{"]
-    for version in sorted(entries.keys(), key=semver_key):
-        lines.append(_render_claude_sha_entry(inner, version, entries[version]))
+    lines = [f"{indent}{nix_key} = {{"]
+    for version in sorted(entries.keys(), key=sort_key):
+        lines.append(
+            _render_platform_sha_entry(
+                inner, version, entries[version], platforms, nix_key
+            )
+        )
     lines.append(f"{indent}}};")
     return "\n".join(lines)
 
@@ -1179,7 +1342,13 @@ def apply_cursor_nix_updates(
                 platform: _cursor_platform_sha256(sha_source, version, platform)
                 for platform in CURSOR_PLATFORMS
             }
-    rebuilt = _rebuild_claude_sha_attrset(indent, entries)
+    rebuilt = _rebuild_platform_sha_attrset(
+        indent,
+        entries,
+        nix_key=CURSOR_NIX_SHA_KEY,
+        platforms=list(CURSOR_PLATFORMS),
+        sort_key=cursor_version_key,
+    )
     nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
 
     newest = sorted(new_versions, key=cursor_version_key)[-1]
@@ -1257,7 +1426,13 @@ def apply_grok_nix_updates(
                 platform: _grok_platform_sha256(sha_source, version, platform)
                 for platform in GROK_PLATFORMS
             }
-    rebuilt = _rebuild_claude_sha_attrset(indent, entries)
+    rebuilt = _rebuild_platform_sha_attrset(
+        indent,
+        entries,
+        nix_key=GROK_NIX_SHA_KEY,
+        platforms=GROK_PLATFORMS,
+        sort_key=grok_version_key,
+    )
     nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
 
     default = stable if stable in new_versions else sorted(new_versions, key=grok_version_key)[-1]
@@ -1408,7 +1583,9 @@ def apply_nix_updates(
                 entries[v] = {
                     plat: sha_source.sha256(tool, v, plat) for plat in tool["unix_targets"]
                 }
-        rebuilt = _rebuild_claude_sha_attrset(indent, entries)
+        rebuilt = _rebuild_platform_sha_attrset(
+            indent, entries, nix_key=tool["nix_sha_key"]
+        )
     else:
         entries = _parse_existing_codex_sources(sha_body)
         for r in removals:
@@ -1422,6 +1599,18 @@ def apply_nix_updates(
                         "sha256": sha_source.sha256(tool, v, plat),
                     }
                 entries[v] = block
+            # Backfill the optional Code Mode host digest for entries recorded
+            # before this attribute existed. Releases that never published the
+            # asset stay without it, and re-probing them costs no download (see
+            # ChecksumSource.optional_asset_sha256).
+            for plat, platform_entry in entries[v].items():
+                if CODEX_CODE_MODE_HOST_NIX_KEY in platform_entry:
+                    continue
+                code_mode_host = sha_source.codex_code_mode_host_sha256(
+                    tool, v, plat, platform_entry["target"]
+                )
+                if code_mode_host:
+                    platform_entry[CODEX_CODE_MODE_HOST_NIX_KEY] = code_mode_host
         rebuilt = _rebuild_codex_sources_attrset(indent, entries)
 
     nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
@@ -1483,6 +1672,34 @@ def _fmt_planline(plan: dict) -> str:
     if not parts:
         parts.append("no changes")
     return f"  {tool}: {'; '.join(parts)}"
+
+
+def stale_pin_warning(tool: dict, singular_value: str, window_days: int) -> str:
+    """
+    Render the operator-facing message for a singular pin that has fallen out
+    of the rolling window.
+
+    Kept separate from ``main`` so every tool shape stays exercised by tests:
+    the npm-channel tools (gemini, qwen, copilot) carry no un-versioned
+    ``<TOOL>_SHA256_<TARGET>`` env keys, so naming them unconditionally used to
+    raise ``KeyError: 'env_sha_prefix'`` and crash the workflow exactly when it
+    was trying to page a human.
+    """
+    singular_key = tool["singular_env_key"]
+    env_sha_prefix = tool.get("env_sha_prefix")
+    sha_hint = (
+        f" + the matching un-versioned {env_sha_prefix}_<TARGET> keys"
+        if env_sha_prefix
+        else ""
+    )
+    return (
+        f"WARNING: {singular_key}={singular_value} ({tool['tool_slug']}) is "
+        f"outside the {window_days}-day rolling window; refusing to auto-bump "
+        "the singular pin. A human must roll it forward: pick a fresh "
+        f"in-window version, update {singular_key}{sha_hint} and the "
+        f"{tool['nix_default_key']} pin in nix/agent-versions.nix, then re-run "
+        "this workflow."
+    )
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -1584,16 +1801,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     stale_pins = [p for p in plans if p["singular_stale"]]
     if stale_pins:
         for plan in stale_pins:
-            tool_slug = plan["tool"]["tool_slug"]
-            singular_key = plan["tool"]["singular_env_key"]
-            singular = plan["singular_value"]
             print(
-                f"WARNING: {singular_key}={singular} ({tool_slug}) is outside the "
-                f"{args.window_days}-day rolling window; refusing to auto-bump the "
-                "singular pin. A human must roll it forward: pick a fresh in-window "
-                f"version, update {singular_key} + the matching un-versioned "
-                f"{plan['tool']['env_sha_prefix']}_<TARGET> keys, then re-run this "
-                "workflow.",
+                stale_pin_warning(
+                    plan["tool"], plan["singular_value"], args.window_days
+                ),
                 file=sys.stderr,
             )
         # Still print any concurrent changes we would have made, for context.

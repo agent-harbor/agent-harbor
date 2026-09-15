@@ -25,10 +25,7 @@ use std::{
     fs,
     fs::File,
     io::{Read, Write},
-    os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
-        net::UnixListener,
-    },
+    os::unix::{fs::PermissionsExt, net::UnixListener},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
     process::Command,
@@ -43,6 +40,15 @@ use ah_vm_recipe::{
 };
 use flate2::read::MultiGzDecoder;
 use tar::Archive;
+
+// `FileTypeExt::is_socket` is only reached from the
+// `#[cfg(target_os = "linux")]` VM-bootstrap regression below, which asserts
+// that the AgentHarborFS daemon really created its Unix socket. Importing the
+// trait unconditionally trips `-D unused-imports` on macOS, so gate the import
+// on the same predicate as its sole user instead of dropping it (which would
+// break the Linux CI leg).
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileTypeExt;
 
 const OVERLAY2_MAX_DEPTH: u64 = 128;
 const DOCKER_RUNNABLE_IMAGE_MAX_LAYERS: u64 = 125;

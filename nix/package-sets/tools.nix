@@ -127,6 +127,22 @@
                 codex ${version} has no ${agentPlatformKey} source in
                 nix/agent-versions.nix
               '');
+            # Since 0.143.0 Codex resolves a sibling `codex-code-mode-host`
+            # executable next to its own binary to serve Code Mode; without it
+            # the CLI fails closed with "Code Mode is unavailable because
+            # failed to spawn code-mode host". Upstream ships it as a separate
+            # per-target release asset, not inside codex-<triple>.tar.gz, so
+            # fetch and install it alongside `codex`. Releases that predate the
+            # feature carry no `code-mode-host-sha256` and simply skip this.
+            codeModeHostSha = source.code-mode-host-sha256 or null;
+            codeModeHostSrc =
+              if codeModeHostSha == null then
+                null
+              else
+                pkgs.fetchurl {
+                  url = "https://github.com/openai/codex/releases/download/rust-v${version}/codex-code-mode-host-${source.target}.tar.gz";
+                  sha256 = codeModeHostSha;
+                };
           in
           pkgs.stdenvNoCC.mkDerivation {
             pname = "codex";
@@ -143,6 +159,20 @@
             installPhase = ''
               runHook preInstall
               install -Dm755 codex-${source.target} "$out/bin/codex"
+              ${lib.optionalString (codeModeHostSrc != null) ''
+                # Unpack into a scratch subdirectory: the code-mode-host
+                # archive is extracted after `src`, whose contents are already
+                # in the build cwd.
+                mkdir -p code-mode-host
+                tar -xzf ${codeModeHostSrc} -C code-mode-host
+                install -Dm755 \
+                  code-mode-host/codex-code-mode-host-${source.target} \
+                  "$out/bin/codex-code-mode-host"
+              ''}
+              # `codex` resolves its Code Mode host relative to the *real*
+              # executable, and makeBinaryWrapper leaves that at
+              # $out/bin/.codex-wrapped, so the sibling lookup still lands in
+              # $out/bin. Wrap after installing the host for clarity.
               wrapProgram "$out/bin/codex" --prefix PATH : ${
                 lib.makeBinPath ([ pkgs.ripgrep ] ++ lib.optionals isLinux [ pkgs.bubblewrap ])
               }
@@ -160,6 +190,14 @@
                   exit 1
                   ;;
               esac
+              ${lib.optionalString (codeModeHostSrc != null) ''
+                # Guard the exact failure this packaging exists to prevent:
+                # codex spawns `codex-code-mode-host` from its own bin dir.
+                if [ ! -x "$out/bin/codex-code-mode-host" ]; then
+                  echo "codex ${version}: codex-code-mode-host missing from $out/bin" >&2
+                  exit 1
+                fi
+              ''}
             '';
             passthru = (pkgs.codex.passthru or { }) // {
               agentHarborVersionOverride = true;
