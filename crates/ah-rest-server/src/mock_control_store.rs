@@ -14,11 +14,9 @@
 
 use crate::config::DeploymentMode;
 use crate::mock_control::{MockControlState, TenantKey};
-use crate::models::{DatabaseSessionStore, InternalSession, SessionStore};
-use ah_local_db::{
-    DEFAULT_TENANT_ID, Database, SessionDeliveryStore as DbSessionDeliveryStore,
-    SessionStore as DbSessionRowStore, TenantContext, TenantId,
-};
+use crate::models::{InternalSession, SessionStore};
+use crate::session_status_mirror::DurableSessionStatusMirror;
+use ah_local_db::{DEFAULT_TENANT_ID, Database, SessionDeliveryStore as DbSessionDeliveryStore};
 use ah_rest_api_contract::LogEntry;
 use ah_rest_api_contract::{FilterQuery, LogQuery, Session, SessionEvent, SessionStatus};
 use async_trait::async_trait;
@@ -35,27 +33,17 @@ use tokio::sync::broadcast;
 pub struct MockControlSessionStore {
     mock_state: MockControlState,
     deployment_mode: DeploymentMode,
-    /// The mock server's database — the very same `Arc<Database>` that becomes
-    /// [`crate::state::AppState::db`].
+    /// Bridge to the surrounding `AppState`'s database: the durable delivery
+    /// inbox this store exposes, plus the `sessions.status` reconciliation that
+    /// makes the inbox's resume reservations visible to
+    /// `SessionStore::get_session`.
     ///
-    /// This store is a *cache*, not a second database: `POST /tasks` already
-    /// persists a minimal `sessions` row for every session it creates (see
-    /// `crate::handlers::tasks::create_task`, "Create minimal session record in
-    /// the database"), and the feedback / suggestion / session-delivery journals
-    /// all live in this same database. Holding the handle is what lets the mock
-    /// control plane expose the durable delivery inbox those journals require
-    /// instead of degrading session-bound delivery to `501 Not Implemented`.
-    db: Arc<Database>,
-    /// A local/self-hosted [`DatabaseSessionStore`] consulted **only** for its
-    /// durable session-delivery inbox accessors.
-    ///
-    /// Delegating (rather than re-deriving `SessionDeliveryStore::for_database`
-    /// / `::new` here) keeps the mock control plane automatically in step with
-    /// however the local deployment wires its journal access. Its own session
-    /// cache is intentionally never used: session *visibility* stays owned by
-    /// `MockControlState`, whose per-tenant buckets are what keep parallel
-    /// Playwright fixtures isolated (see `list_sessions_for_tenant`).
-    delivery: Arc<DatabaseSessionStore>,
+    /// Holding it is what lets the mock control plane serve session-bound
+    /// delivery instead of degrading it to `501 Not Implemented`. Session
+    /// *visibility* stays owned by `MockControlState`, whose per-tenant buckets
+    /// are what keep parallel Playwright fixtures isolated (see
+    /// `list_sessions_for_tenant`); only `status` is read back from SQL.
+    durable: Arc<DurableSessionStatusMirror>,
 }
 
 impl MockControlSessionStore {
@@ -76,95 +64,7 @@ impl MockControlSessionStore {
         Self {
             mock_state,
             deployment_mode,
-            delivery: Arc::new(DatabaseSessionStore::new(Arc::clone(&db))),
-            db,
-        }
-    }
-
-    /// Read the authoritative persisted lifecycle status of a session, if the
-    /// session has a durable row at all.
-    ///
-    /// # Why the cache cannot own `status`
-    ///
-    /// Session-Lifecycle's durable inbox mutates `sessions.status` *directly in
-    /// SQL*, outside this store:
-    ///
-    /// * `ah_local_db::SessionDeliveryStore::enqueue*` reserves a dormant resume
-    ///   with `UPDATE sessions SET status = 'resuming'` in the same transaction
-    ///   that appends the input, so a concurrent producer queues behind it
-    ///   instead of launching a second materializer.
-    /// * `ah_local_db::SessionDeliveryStore::activate_session_if_queue_empty`
-    ///   completes the transition with
-    ///   `UPDATE sessions SET status = 'running' WHERE status = 'resuming'`.
-    ///
-    /// `crate::session_delivery::RestSessionResumer::materialize_handle` then
-    /// re-reads the status back through [`SessionStore::get_session`] and
-    /// requires exactly `Resuming` before it materializes a runtime. A store
-    /// that answered that read from an in-memory cache would report the
-    /// pre-reservation status and abort every resume as `NotRunning` — which is
-    /// precisely how the mock control plane used to fail session-bound feedback
-    /// delivery even once it had an inbox.
-    ///
-    /// So: SQL is authoritative for `status`; `MockControlState` remains
-    /// authoritative for everything else (mock namespace partitioning,
-    /// broadcasters, and `__mock__` fixtures, which have no SQL row and are
-    /// therefore left entirely alone by returning `None` here).
-    async fn persisted_status(
-        &self,
-        session_id: &str,
-        org_id: Option<&str>,
-    ) -> Option<SessionStatus> {
-        let store = self.session_row_store(org_id)?;
-        match store.get(session_id).await {
-            Ok(Some(record)) => Some(DatabaseSessionStore::string_to_session_status(
-                &record.status,
-            )),
-            // No durable row: a `__mock__`-seeded fixture. The cache is the only
-            // source of truth for it, exactly as before.
-            Ok(None) => None,
-            Err(error) => {
-                // Never let a transient read failure silently rewrite a
-                // session's status; fall back to the cache and say why.
-                tracing::warn!(
-                    session_id,
-                    %error,
-                    "mock control store could not read persisted session status; using cached value"
-                );
-                None
-            }
-        }
-    }
-
-    /// Build the tenant-scoped durable session-row store for `org_id`.
-    ///
-    /// Returns `None` when the owning organization is not a valid tenant id, in
-    /// which case the session cannot have a durable row to reconcile against
-    /// (`sessions.org_id` is a UUID column).
-    fn session_row_store(&self, org_id: Option<&str>) -> Option<DbSessionRowStore> {
-        let org_id = org_id.filter(|id| !id.is_empty()).unwrap_or(DEFAULT_TENANT_ID);
-        let tenant = TenantId::new(org_id).ok().map(TenantContext::new)?;
-        Some(DbSessionRowStore::for_database(self.db.as_ref(), &tenant))
-    }
-
-    /// Mirror a cached status change into the durable row so the two
-    /// representations cannot drift apart from this store's side.
-    ///
-    /// A missing row is not an error: `__mock__` fixtures are cache-only.
-    async fn persist_status(&self, session_id: &str, session: &Session) {
-        let Some(store) = self.session_row_store(session.org_id.as_deref()) else {
-            return;
-        };
-        let status = DatabaseSessionStore::session_status_to_string(session.status.clone());
-        // Carry `ended_at` through rather than passing `None`: `update_status`
-        // writes the column unconditionally, so dropping it here would clear a
-        // terminal session's end time on the next unrelated status write.
-        let ended_at = session.ended_at.map(|ended| ended.to_rfc3339());
-        if let Err(error) = store.update_status(session_id, &status, ended_at.as_deref()).await {
-            tracing::warn!(
-                session_id,
-                %error,
-                "mock control store could not persist session status"
-            );
+            durable: Arc::new(DurableSessionStatusMirror::new(db, "mock control store")),
         }
     }
 
@@ -240,15 +140,15 @@ impl SessionStore for MockControlSessionStore {
     // record directly" fallback, which would reintroduce the non-atomic
     // finalization `specs/Public/Session-Lifecycle.md` exists to close.
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
-        self.delivery.session_delivery_pool()
+        self.durable.session_delivery_pool()
     }
 
     fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
-        self.delivery.session_delivery_store(org_id)
+        self.durable.session_delivery_store(org_id)
     }
 
     fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
-        self.delivery.session_delivery_worker_store()
+        self.durable.session_delivery_worker_store()
     }
 
     async fn create_session(
@@ -372,9 +272,16 @@ impl SessionStore for MockControlSessionStore {
             // materializer's routing authority, so it must report the
             // authoritative persisted lifecycle status rather than a cached one
             // the durable inbox has already superseded in SQL. See
-            // [`Self::persisted_status`] for the full mechanism.
+            // [`crate::session_status_mirror`] for the full mechanism.
+            //
+            // Adoption is unconditional here: nothing writes this store's
+            // cached status concurrently — every transition arrives through
+            // `update_session`, which writes through to SQL — so a difference
+            // can only mean SQL is ahead. (The scenario playback store, whose
+            // status *is* driven by a concurrent producer, deliberately narrows
+            // this; see `mock_dependencies::ScenarioSessionStore::get_session`.)
             if let Some(persisted) =
-                self.persisted_status(session_id, session.org_id.as_deref()).await
+                self.durable.persisted_status(session_id, session.org_id.as_deref()).await
             {
                 if persisted != session.status {
                     // Adopt it into the cache too, so every other read path
@@ -524,7 +431,7 @@ impl SessionStore for MockControlSessionStore {
         // back from SQL (the durable inbox writes it there directly), so
         // skipping this write-through would let a cache-only status update be
         // silently reverted by the next read.
-        self.persist_status(session_id, &session.session).await;
+        self.durable.persist_status(session_id, &session.session).await;
 
         Ok(())
     }
