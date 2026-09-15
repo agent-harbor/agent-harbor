@@ -59,6 +59,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
+        TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
     }
 }
 
@@ -2970,6 +2971,22 @@ impl GenericLocalTaskManager {
                         "Ignoring repeated prompt-subscriber registration on task manager event stream"
                     );
                 }
+                Ok(TaskManagerMessage::ProducerDrained(version)) => {
+                    // The portable publication barrier. Treat it exactly like
+                    // the clean EOF above so the status that arrived before it
+                    // is the authoritative process-exit status. See
+                    // `TaskManagerMessage::ProducerDrained` for why an EOF
+                    // barrier alone cannot work on a Windows named pipe.
+                    if version != crate::task_manager_wire::PRODUCER_DRAINED_VERSION_CURRENT {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            version,
+                            "Producer announced its drain with an unrecognized version; honoring the barrier"
+                        );
+                    }
+                    producer_drained = true;
+                    break;
+                }
                 Ok(TaskManagerMessage::SendPromptOperation(_))
                 | Ok(TaskManagerMessage::PromptDeliveryAck(_))
                 | Ok(TaskManagerMessage::PromptSubscriberReady(_))
@@ -4766,6 +4783,128 @@ mod tests {
         );
 
         client.shutdown().await.expect("half-close event runner");
+        let acknowledgement = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication acknowledgement timeout")
+        .expect("terminal publication acknowledgement missing");
+        handler.await.expect("handler join");
+        let _ = writeln!(
+            log.file,
+            "acknowledgement={acknowledgement:?} final_watch={:?}",
+            *status_rx.borrow()
+        );
+
+        assert_eq!(
+            acknowledgement,
+            TaskManagerMessage::TerminalStatusPublished(1)
+        );
+        assert_eq!(*status_rx.borrow(), ah_domain_types::TaskState::Completed);
+    }
+
+    /// The explicit [`TaskManagerMessage::ProducerDrained`] frame must be a
+    /// sufficient publication barrier *on its own*, with no transport
+    /// half-close at all. That is the only barrier available over a Windows
+    /// named pipe, whose `poll_shutdown` tokio implements as a plain flush.
+    ///
+    /// The connection deliberately stays open for the whole assertion, so this
+    /// cannot accidentally pass via the legacy EOF path.
+    #[tokio::test]
+    async fn event_runner_terminal_publication_honors_explicit_producer_drain() {
+        let mut log =
+            TestLog::new("event_runner_terminal_publication_honors_explicit_producer_drain");
+        let (server, mut client) = tokio::io::duplex(4096);
+        let session_id = "event-runner-explicit-producer-drain".to_string();
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), event_tx)]),
+        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (status_tx, status_rx) =
+            tokio::sync::watch::channel(ah_domain_types::TaskState::Running);
+        let status_watchers = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), status_tx)]),
+        ));
+
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            event_senders,
+            status_watchers,
+            recorder_senders,
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        ));
+        TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: crate::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .expect("register event runner");
+        let capability = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication capability timeout")
+        .expect("terminal publication capability missing");
+        assert_eq!(capability, TaskManagerMessage::TerminalStatusPublished(0));
+
+        // Same shape as the clean-EOF sibling: a failed ACP turn, recovery, and
+        // only then the real process-exit status.
+        for status in [
+            ah_rest_api_contract::SessionStatus::Failed,
+            ah_rest_api_contract::SessionStatus::Running,
+            ah_rest_api_contract::SessionStatus::Completed,
+        ] {
+            TaskManagerMessage::SessionEvent(ah_rest_api_contract::SessionEvent::status(
+                status,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ))
+            .write_to(&mut client)
+            .await
+            .expect("write runner status");
+        }
+        for expected in [
+            ah_domain_types::TaskState::Failed,
+            ah_domain_types::TaskState::Running,
+            ah_domain_types::TaskState::Completed,
+        ] {
+            let received = tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+                .await
+                .expect("status event timeout")
+                .expect("status event missing");
+            let _ = writeln!(log.file, "before drain event: {received:?}");
+            assert!(matches!(
+                received,
+                crate::task_manager::SessionEvent::Status { status, .. } if status == expected
+            ));
+        }
+        assert_eq!(
+            *status_rx.borrow(),
+            ah_domain_types::TaskState::Running,
+            "terminal-looking turn events must not advance authoritative process state"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                TaskManagerMessage::read_from(&mut client),
+            )
+            .await
+            .is_err(),
+            "terminal publication was acknowledged before the producer drain"
+        );
+
+        TaskManagerMessage::ProducerDrained(
+            crate::task_manager_wire::PRODUCER_DRAINED_VERSION_CURRENT,
+        )
+        .write_to(&mut client)
+        .await
+        .expect("announce the producer drain");
         let acknowledgement = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             TaskManagerMessage::read_from(&mut client),

@@ -8748,8 +8748,6 @@ impl AgentStartArgs {
         // await it after the session ends to ensure all events are flushed.
         let mut writer = writer;
         let socket_writer_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-
             while let Some((sid, event)) = event_rx.recv().await {
                 if let Some(session_event) = task_event_to_session_event(&sid, &event) {
                     let msg = TaskManagerMessage::SessionEvent(session_event);
@@ -8757,21 +8755,27 @@ impl AgentStartArgs {
                 }
             }
 
-            // Flush every event and then half-close the producer side. The task
-            // manager treats this clean EOF as the publication barrier: only
-            // then can it know that the last status frame is the process-exit
-            // status rather than an earlier turn-level failure.
-            match tokio::time::timeout(TASK_MANAGER_SOCKET_WRITE_TIMEOUT, async {
-                writer.flush().await?;
-                writer.shutdown().await
-            })
+            // Flush every event and then announce the producer drain. The task
+            // manager treats that barrier as the publication point: only then
+            // can it know that the last status frame is the process-exit status
+            // rather than an earlier turn-level failure.
+            //
+            // `finish_producer_stream` sends the explicit
+            // `TaskManagerMessage::ProducerDrained` frame *and* attempts the
+            // transport half-close, because a Windows named pipe cannot
+            // half-close at all and a task manager predating the frame only
+            // understands EOF.
+            match tokio::time::timeout(
+                TASK_MANAGER_SOCKET_WRITE_TIMEOUT,
+                ah_core::task_manager_wire::finish_producer_stream(&mut writer),
+            )
             .await
             {
                 Ok(result) => result,
                 Err(_) => Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
-                        "task-manager socket flush/shutdown timed out after {} seconds",
+                        "task-manager producer drain timed out after {} seconds",
                         TASK_MANAGER_SOCKET_WRITE_TIMEOUT.as_secs()
                     ),
                 )),
