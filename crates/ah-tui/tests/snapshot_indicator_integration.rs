@@ -6900,9 +6900,15 @@ fn validate_shim_trace_log(
             // The NAMES here are the codex build's own declared vocabulary, not
             // "whatever the last run printed". The authority is this repo's
             // recorded contract for the pinned build —
-            // `agent-requests/codex/0.144.1/tools.json`, the version
-            // `nix/agent-versions.nix` sets as `codex-default` — whose complete
+            // `agent-requests/codex/0.144.1/tools.json` — whose complete
             // `name` set is:
+            //
+            // `codex-default` has since moved to 0.153.4, which DECLARES four
+            // further tools (`clock`, `functions`, `request_user_input_async`,
+            // `sleep`). None is reachable from this scenario, so the reconciled
+            // names below are unchanged; the 0.144.1 set is kept as the table's
+            // stated authority because it is the narrowest build that produces
+            // exactly these names.
             //
             //   collaboration, exec, followup_task, interrupt_agent,
             //   list_agents, request_user_input, send_message, spawn_agent,
