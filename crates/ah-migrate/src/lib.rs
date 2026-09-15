@@ -384,14 +384,43 @@ async fn converge_session_delivery_policy(
                 // role which inherits the platform worker's already-audited
                 // capabilities, but never gives the platform role authority on
                 // a relation absent from its pinned registry.
+                //
+                // A production migration login has CREATEROLE but is neither a
+                // superuser nor a replication/BYPASSRLS administrator. It can
+                // establish the safe bits when creating this role, but cannot
+                // issue ALTER ROLE ... NOSUPERUSER/NOREPLICATION/NOBYPASSRLS.
+                // Validate every privileged bit before mutating memberships,
+                // then converge only the ordinary LOGIN/INHERIT attributes.
                 sqlx::raw_sql(&format!(
                     "DO $ah_delivery_role$ \
-                     DECLARE related_role name; \
+                     DECLARE related_role name; role_is_safe boolean; \
+                             compatible_creator_edges bigint; \
                      BEGIN \
                        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles \
                                       WHERE rolname = '{delivery_worker_name}') THEN \
                          CREATE ROLE {delivery_worker} LOGIN NOSUPERUSER NOCREATEDB \
                            NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS; \
+                       END IF; \
+                       SELECT NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole \
+                                AND NOT rolreplication AND NOT rolbypassrls \
+                         INTO role_is_safe \
+                         FROM pg_catalog.pg_roles \
+                         WHERE rolname = '{delivery_worker_name}'; \
+                       IF role_is_safe IS DISTINCT FROM TRUE THEN \
+                         RAISE EXCEPTION 'unsafe session delivery worker role' \
+                           USING ERRCODE = '42501'; \
+                       END IF; \
+                       SELECT COUNT(*) INTO compatible_creator_edges \
+                         FROM pg_catalog.pg_auth_members membership \
+                         JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+                         WHERE membership.roleid = '{delivery_worker}'::regrole \
+                           AND membership.admin_option \
+                           AND NOT membership.inherit_option \
+                           AND NOT membership.set_option \
+                           AND grantor.rolsuper; \
+                       IF compatible_creator_edges > 1 THEN \
+                         RAISE EXCEPTION 'ambiguous session delivery worker creator membership' \
+                           USING ERRCODE = '42501'; \
                        END IF; \
                        FOR related_role IN \
                          SELECT parent.rolname FROM pg_catalog.pg_auth_members membership \
@@ -404,14 +433,29 @@ async fn converge_session_delivery_policy(
                        FOR related_role IN \
                          SELECT member.rolname FROM pg_catalog.pg_auth_members membership \
                          JOIN pg_catalog.pg_roles member ON member.oid = membership.member \
+                         JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
                          WHERE membership.roleid = '{delivery_worker}'::regrole \
+                           AND NOT (membership.admin_option \
+                                    AND NOT membership.inherit_option \
+                                    AND NOT membership.set_option \
+                                    AND grantor.rolsuper) \
                        LOOP \
                          EXECUTE pg_catalog.format( \
                            'REVOKE {delivery_worker} FROM %I', related_role); \
                        END LOOP; \
+                       IF EXISTS ( \
+                         SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                         JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+                         WHERE membership.roleid = '{delivery_worker}'::regrole \
+                           AND NOT (membership.admin_option \
+                                    AND NOT membership.inherit_option \
+                                    AND NOT membership.set_option \
+                                    AND grantor.rolsuper)) THEN \
+                         RAISE EXCEPTION 'unsafe session delivery worker member role' \
+                           USING ERRCODE = '42501'; \
+                       END IF; \
                      END $ah_delivery_role$; \
-                     ALTER ROLE {delivery_worker} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE \
-                       INHERIT NOREPLICATION NOBYPASSRLS; \
+                     ALTER ROLE {delivery_worker} LOGIN INHERIT; \
                      GRANT {worker} TO {delivery_worker} \
                        WITH ADMIN FALSE, INHERIT TRUE, SET TRUE"
                 ))
