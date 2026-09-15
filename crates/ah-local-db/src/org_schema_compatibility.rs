@@ -1936,6 +1936,7 @@ pub(crate) async fn expand_legacy_org_schema(
     }
     if mode == ExpandMode::SchemaOnly {
         prepare_hosted_current_additive_catalog(&mut transaction).await?;
+        crate::session_branch_compatibility::prepare_schema_only(&mut transaction).await?;
     }
     if mode == ExpandMode::RecordRename
         && matches!(
