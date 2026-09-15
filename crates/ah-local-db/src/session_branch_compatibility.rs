@@ -17,6 +17,22 @@ const CANONICAL: &str = "agentharborfs_branch_id";
 const FUNCTION: &str = "ah_session_branch_compat_fn";
 const TRIGGER: &str = "ah_session_branch_compat";
 
+/// One `pg_proc` row reduced to the exact posture the sync routine must have:
+/// `(prosrc, prosecdef, proleakproof, provolatile, owned_by_current_user,
+/// takes_no_arguments, returns_trigger, is_unconfigured_plpgsql)`.
+///
+/// The catalog is inspected positionally rather than by name because the audit
+/// must be exact: every attribute that could change the routine's behavior is
+/// compared, so a named struct would add no safety and the shape is matched in
+/// exactly one place.
+type SessionBranchRoutinePosture = (String, bool, bool, String, bool, bool, bool, bool);
+
+/// One `pg_trigger` row reduced to the exact posture the sync trigger must have:
+/// `(tgtype, tgenabled, has_no_when_clause, takes_no_arguments,
+/// has_no_column_list, is_not_internal, is_not_constraint_or_deferred,
+/// points_at_the_audited_routine)`.
+type SessionBranchTriggerPosture = (i16, String, bool, bool, bool, bool, bool, bool);
+
 // `pg_proc.prosrc` retains this body verbatim. Comparing it on every retry
 // refuses a changed trigger rather than silently replacing one that could
 // corrupt branch ownership before the old replicas have retired.
@@ -67,10 +83,7 @@ async fn product_schema(connection: &mut PgConnection) -> crate::Result<String> 
         .map_err(|error| refusal(format!("cannot resolve product schema: {error}")))
 }
 
-async fn column_state(
-    connection: &mut PgConnection,
-    schema: &str,
-) -> crate::Result<(bool, bool)> {
+async fn column_state(connection: &mut PgConnection, schema: &str) -> crate::Result<(bool, bool)> {
     let columns: Vec<(String, String, bool, bool, bool)> = sqlx::query_as(
         "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), \
                 a.attnotnull, a.attgenerated <> '', d.oid IS NOT NULL \
@@ -104,7 +117,7 @@ async fn compatibility_artifacts_are_exact(
     schema: &str,
     require_present: bool,
 ) -> crate::Result<()> {
-    let routine: Option<(String, bool, bool, String, bool, bool, bool, bool)> = sqlx::query_as(
+    let routine: Option<SessionBranchRoutinePosture> = sqlx::query_as(
         "SELECT p.prosrc, p.prosecdef, p.proleakproof, p.provolatile::text, \
                 p.proowner = current_user::regrole::oid, p.pronargs = 0, \
                 p.prorettype = 'pg_catalog.trigger'::regtype, \
@@ -118,7 +131,7 @@ async fn compatibility_artifacts_are_exact(
     .fetch_optional(&mut *connection)
     .await
     .map_err(|error| refusal(format!("cannot inspect session branch routine: {error}")))?;
-    let trigger: Option<(i16, String, bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
+    let trigger: Option<SessionBranchTriggerPosture> = sqlx::query_as(
         "SELECT t.tgtype, t.tgenabled::text, t.tgqual IS NULL, t.tgnargs = 0, \
                 t.tgattr = ''::int2vector, NOT t.tgisinternal, \
                 t.tgconstraint = 0 AND NOT t.tgdeferrable AND NOT t.tginitdeferred, \
@@ -139,10 +152,14 @@ async fn compatibility_artifacts_are_exact(
             || !matches!(trigger, Some((23, ref enabled, true, true, true, true, true, true))
                          if enabled == "O")
         {
-            return Err(refusal("session branch synchronization artifacts are not exact"));
+            return Err(refusal(
+                "session branch synchronization artifacts are not exact",
+            ));
         }
     } else if routine.is_some() || trigger.is_some() {
-        return Err(refusal("unexpected session branch synchronization artifacts"));
+        return Err(refusal(
+            "unexpected session branch synchronization artifacts",
+        ));
     }
     Ok(())
 }
@@ -157,7 +174,9 @@ async fn values_are_equal(connection: &mut PgConnection, schema: &str) -> crate:
     .await
     .map_err(|error| refusal(format!("cannot verify session branch values: {error}")))?;
     if divergent {
-        return Err(refusal("session branch columns contain divergent identities"));
+        return Err(refusal(
+            "session branch columns contain divergent identities",
+        ));
     }
     Ok(())
 }
@@ -180,9 +199,7 @@ pub(crate) async fn authenticate_before_current(
 }
 
 /// Called inside the tenant/org expansion transaction, with `sessions` locked.
-pub(crate) async fn prepare_schema_only(
-    connection: &mut PgConnection,
-) -> crate::Result<()> {
+pub(crate) async fn prepare_schema_only(connection: &mut PgConnection) -> crate::Result<()> {
     let schema = product_schema(connection).await?;
     let (legacy, canonical) = column_state(connection, &schema).await?;
     if !legacy {
@@ -239,9 +256,7 @@ pub(crate) async fn prepare_schema_only(
 
 /// Remove only the authenticated dual-column layer before the immutable
 /// `20260914000001` SQLx migration. No old binary may restart after this phase.
-pub(crate) async fn contract_before_current(
-    connection: &mut PgConnection,
-) -> crate::Result<()> {
+pub(crate) async fn contract_before_current(connection: &mut PgConnection) -> crate::Result<()> {
     let schema = product_schema(connection).await?;
     let (legacy, canonical) = column_state(connection, &schema).await?;
     if !legacy && !canonical {
@@ -253,9 +268,10 @@ pub(crate) async fn contract_before_current(
         compatibility_artifacts_are_exact(connection, &schema, false).await?;
         return Ok(());
     }
-    let mut transaction = connection.begin().await.map_err(|error| {
-        refusal(format!("cannot begin session branch contraction: {error}"))
-    })?;
+    let mut transaction = connection
+        .begin()
+        .await
+        .map_err(|error| refusal(format!("cannot begin session branch contraction: {error}")))?;
     let table = format!("{}.\"sessions\"", quote_ident(&schema));
     let routine = format!("{}.{}", quote_ident(&schema), quote_ident(FUNCTION));
     transaction
@@ -276,7 +292,8 @@ pub(crate) async fn contract_before_current(
         .execute(format!("ALTER TABLE {table} DROP COLUMN \"{LEGACY}\"").as_str())
         .await
         .map_err(|error| refusal(format!("cannot retire legacy branch column: {error}")))?;
-    transaction.commit().await.map_err(|error| {
-        refusal(format!("cannot commit session branch contraction: {error}"))
-    })
+    transaction
+        .commit()
+        .await
+        .map_err(|error| refusal(format!("cannot commit session branch contraction: {error}")))
 }
