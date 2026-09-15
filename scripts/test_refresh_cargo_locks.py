@@ -29,11 +29,20 @@ import time
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    # The hooks run this as `python3 -m unittest scripts.test_refresh_cargo_locks`
+    # from the repository root, which already puts ROOT on the path; running the
+    # file directly puts `scripts/` there instead. Append rather than insert so
+    # the repository can never shadow a stdlib module.
+    sys.path.append(str(ROOT))
+
+from scripts.hook_test_env import scrubbed_git_env  # noqa: E402
 
 MODULE_PATH = ROOT / "scripts" / "refresh-cargo-locks.py"
 SPEC = importlib.util.spec_from_file_location("refresh_cargo_locks", MODULE_PATH)
@@ -55,8 +64,12 @@ HOOK_CONFIGS = (
 # imports DEFAULT_WORKSPACES from it: editing the workspace list there changes
 # what `refresh-cargo-locks.py` regenerates without touching the refresher at
 # all, so it is precisely the edit that must re-run these tests.
+# `scripts/hook_test_env.py` is in it because this suite imports the `GIT_*`
+# scrub from there: weakening the scrub would otherwise re-expose the host
+# repository without re-running the test that checks for it.
 REFRESHER_FILES_PATTERN = (
-    r"^(?:\.pre-commit-config\.yaml|Justfile|scripts/hooks/check-cargo-lock\.py|"
+    r"^(?:\.pre-commit-config\.yaml|Justfile|scripts/hook_test_env\.py|"
+    r"scripts/hooks/check-cargo-lock\.py|"
     r"scripts/refresh-cargo-locks\.py|"
     r"scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|"
     r"scripts/windows-devenv/pre-commit-config\.yaml)$"
@@ -253,6 +266,12 @@ class TwoWorkspaceFixture:
             encoding="utf-8",
             errors="replace",
             check=False,
+            # Load-bearing, not hygiene: see `scripts/hook_test_env.py`. This
+            # suite runs as the `verify-cargo-lock-refresher` hook, so without
+            # the scrub the refresher — and anything it or a future edit to it
+            # shells out to — would see a `GIT_DIR` naming the HOST repository
+            # while `cwd` points at the fixture.
+            env=scrubbed_git_env(),
         )
 
     def seed_locks(self) -> list[subprocess.CompletedProcess]:
@@ -280,6 +299,10 @@ class TwoWorkspaceFixture:
                 encoding="utf-8",
                 errors="replace",
                 check=False,
+                # See `scripts/hook_test_env.py`: cargo consults git for
+                # git-sourced dependencies, and an inherited `GIT_DIR` would
+                # point it at the HOST repository instead of the fixture.
+                env=scrubbed_git_env(),
             )
             for manifest in (self.root_manifest, self.platform_manifest)
         ]
@@ -293,7 +316,12 @@ class TwoWorkspaceFixture:
             encoding="utf-8",
             errors="replace",
             check=False,
-            env={**os.environ, "NO_COLOR": "1"},
+            # The most exposed of the three sites: `bump-version.sh` is a
+            # release script, exactly the kind that grows a `git tag` or `git
+            # commit`. `{**os.environ, ...}` used to pass `GIT_DIR` straight
+            # through, which would have aimed any such call at the HOST
+            # repository. See `scripts/hook_test_env.py`.
+            env={**scrubbed_git_env(), "NO_COLOR": "1"},
         )
 
 
@@ -483,6 +511,92 @@ class RefreshCargoLocksTests(LoggedRefresherTestCase):
         )
 
 
+class GitEnvironmentIsolationTests(LoggedRefresherTestCase):
+    """No fixture subprocess may inherit the host repository's `GIT_*` pointers.
+
+    This suite runs as the `verify-cargo-lock-refresher` pre-commit hook, and
+    git exports `GIT_DIR`/`GIT_INDEX_FILE`/`GIT_PREFIX` to its hooks. `cwd` does
+    not undo that — see `scripts/hook_test_env.py` for the two incidents the
+    sibling suites caused before they scrubbed. The assertion is made on the
+    environment mapping actually handed to `subprocess.run`, so it fails the
+    moment a site drops the scrub, whether or not the command it spawns happens
+    to call git today.
+    """
+
+    # A hook-shaped environment. The paths are deliberately nonexistent: if a
+    # variable leaks through, the assertion below catches it before anything
+    # can act on it.
+    DECOY_GIT_ENV = {
+        "GIT_DIR": "/nonexistent/decoy.git",
+        "GIT_INDEX_FILE": "/nonexistent/decoy.git/index",
+        "GIT_WORK_TREE": "/nonexistent/decoy",
+        "GIT_PREFIX": "scripts/",
+        "GIT_OBJECT_DIRECTORY": "/nonexistent/decoy.git/objects",
+    }
+
+    # `run_refresher`, both halves of `seed_locks`, and `run_bump`.
+    EXPECTED_SITES = 4
+
+    def test_no_fixture_subprocess_inherits_a_git_variable(self) -> None:
+        directory = Path(tempfile.mkdtemp(prefix="cargo-lock-refresh-env-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        fixture = TwoWorkspaceFixture(directory)
+
+        captured: list[tuple[object, object]] = []
+
+        def capture(command, **kwargs):  # type: ignore[no-untyped-def]
+            # Record the environment as passed; a missing `env=` and an explicit
+            # `env=None` both mean "inherit everything", which is the defect.
+            captured.append((command, kwargs.get("env")))
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with (
+            mock.patch.dict(os.environ, self.DECOY_GIT_ENV),
+            mock.patch.object(subprocess, "run", capture),
+        ):
+            fixture.run_refresher()
+            fixture.seed_locks()
+            fixture.run_bump("minor")
+
+        self.note("captured fixture commands", [command for command, _ in captured])
+        self.assertEqual(
+            len(captured),
+            self.EXPECTED_SITES,
+            self.detail(
+                "the fixture's subprocess sites changed; confirm each new one "
+                "passes env=scrubbed_git_env() and update EXPECTED_SITES"
+            ),
+        )
+        for command, env in captured:
+            self.assertIsNotNone(
+                env,
+                self.detail(
+                    f"{command!r} was spawned without an explicit env, so it "
+                    "inherits the host repository's GIT_* pointers"
+                ),
+            )
+            leaked = sorted(key for key in env if key.startswith("GIT_"))
+            self.assertEqual(
+                leaked,
+                [],
+                self.detail(f"{command!r} was handed host GIT_* variables: {leaked}"),
+            )
+            self.assertIn(
+                "PATH",
+                env,
+                self.detail(f"{command!r} lost the rest of the environment along with GIT_*"),
+            )
+
+        # Scrubbing must not cost the bump its color suppression: the logged
+        # output stays plain, which is what makes failures readable.
+        _, bump_env = captured[-1]
+        self.assertEqual(
+            bump_env.get("NO_COLOR"),
+            "1",
+            self.detail("the version bump lost NO_COLOR=1 when its environment was scrubbed"),
+        )
+
+
 class ThisRepositoryTests(LoggedRefresherTestCase):
     def test_the_refresher_covers_exactly_the_workspaces_the_gate_checks(self) -> None:
         """One list, two consumers: the gate's. They cannot drift apart."""
@@ -566,6 +680,8 @@ class ThisRepositoryTests(LoggedRefresherTestCase):
             # The gate owns DEFAULT_WORKSPACES, which the refresher imports; an
             # edit there must re-run these tests. See REFRESHER_FILES_PATTERN.
             "scripts/hooks/check-cargo-lock.py",
+            # The shared `GIT_*` scrub this suite's fixture depends on.
+            "scripts/hook_test_env.py",
             ".pre-commit-config.yaml",
             "scripts/windows-devenv/pre-commit-config.yaml",
         ):

@@ -62,7 +62,10 @@ repos:
         name: verify the cross-platform Cargo.lock guard
         entry: python3 -m unittest scripts.test_check_cargo_lock
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
+        # fixtures spawn their subprocesses with; weakening it would
+        # re-expose the host repository, so it belongs in this list too.
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
         pass_filenames: false
 
       - id: verify-cargo-lock-refresher
@@ -76,7 +79,10 @@ repos:
         # `scripts/hooks/check-cargo-lock.py`, so editing the workspace list
         # there silently changes what this script refreshes -- exactly the
         # edit that most needs the coupling test re-run. Keep it in the list.
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/hooks/check-cargo-lock\.py|scripts/refresh-cargo-locks\.py|scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|scripts/windows-devenv/pre-commit-config\.yaml)$
+        # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
+        # fixtures spawn their subprocesses with; weakening it would
+        # re-expose the host repository, so it belongs in this list too.
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/refresh-cargo-locks\.py|scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|scripts/windows-devenv/pre-commit-config\.yaml)$
         pass_filenames: false
 
       - id: prettier
