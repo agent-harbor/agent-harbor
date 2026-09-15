@@ -200,7 +200,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
+// `error!` is reached only from the Linux-gated combined working-copy + sandbox
+// regression below (namespace isolation is Linux-only). Leaving the import
+// unconditional made this target fail the repo-wide Clippy hook
+// (`-D unused-imports`) on every non-Linux host, the same way
+// `tests/cgroup-enforcement/tests/enforcement_e2e.rs` documents for its own
+// imports.
+#[cfg(target_os = "linux")]
+use tracing::error;
 
 // =============================================================================
 // Test Infrastructure

@@ -24,6 +24,12 @@ use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use sqlx::Row;
+// Line-framed ACP I/O is used only by the Unix-domain-socket route below, which
+// is itself `#[cfg(unix)]`. Leaving the imports unconditional made this target
+// fail the repo-wide Clippy hook (`-D unused-imports`, `-D dead-code`) on every
+// non-Unix host — the same reason `tests/cgroup-enforcement/tests/enforcement_e2e.rs`
+// gates its imports alongside the items that need them.
+#[cfg(unix)]
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -226,6 +232,7 @@ async fn read_acp_response(
     panic!("ACP response with id {target_id} not received");
 }
 
+#[cfg(unix)]
 async fn read_line_acp_response<R>(lines: &mut Lines<R>, target_id: i64) -> serde_json::Value
 where
     R: AsyncBufRead + Unpin,
