@@ -5016,6 +5016,17 @@ test-durable-ha-pg *args:
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             {{args}}
 
+# OT8's branch-column mixed-version regression starts and tears down its own
+# real PostgreSQL cluster. Select the one mandatory test explicitly so hosted
+# boot failures cannot prevent CI from exercising this schema-only contract.
+# A renamed or accidentally excluded test must fail rather than pass vacuously.
+test-hosted-schema-only-agentharborfs-branch-pg:
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+        {{CARGO_DEBUG_ENV}} \
+        cargo nextest run -p ah-local-db --profile single \
+            --test tenant_to_org_migration --no-tests fail \
+            -E 'test(/^postgres_schema_only_agentharborfs_branch_supports_old_and_current_sessions$/)'
+
 # Product/platform migration-owner split gate. These tests are deliberately
 # panic-not-skip when PostgreSQL is absent, so this canonical target always
 # provisions a fresh real server before exercising the one-shot migrator and

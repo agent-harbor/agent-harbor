@@ -822,7 +822,7 @@
       file: crates/ah-local-db/tests/tenant_to_org_migration.rs
     - test_name: postgres_schema_only_agentharborfs_branch_supports_old_and_current_sessions
       description: Mandatory real PostgreSQL applies the authentic old manifest, preserves an old task/session branch through schema-only expansion, exercises old and current task/session inserts and branch updates in both directions including current SessionStore insert/update/list before full-current DDL, rejects conflicting writes, disabled trigger and divergent stored values without partial mutation or rename metadata, proves the exact old SQLx binary can restart with no new metadata, then contracts into canonical-only full-current migration and reads all three sessions again.
-      status: pending (new focused regression added 2026-09-15; local Nix setup exceeded the 120-second cap before the test binary ran; hosted PostgreSQL CI execution required)
+      status: pending (new focused regression added 2026-09-15; local Nix setup exceeded the 120-second cap before the test binary ran; targeted =just test-hosted-schema-only-agentharborfs-branch-pg= now precedes hosted boot in =.github/workflows/ci.yml=, but a successful mandatory real-PostgreSQL CI execution is still required)
       file: crates/ah-local-db/tests/tenant_to_org_migration.rs
     - test_name: postgres_additive_org_expansion_rejects_hostile_states_without_partial_mutation
       description: Mandatory ephemeral PostgreSQL corrupts an immutable checksum; released root, column type/default, index, and FK shapes; partial-column/root and divergent-root states; and expanded function body/owner/PUBLIC ACL, trigger, check, index, and FK definitions. Every expansion fails closed without repair or metadata advancement.
