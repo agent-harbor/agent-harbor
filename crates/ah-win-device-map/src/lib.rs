@@ -926,8 +926,9 @@ mod tests {
     /// must not cost the drives that did resolve.
     #[test]
     fn a_valid_record_survives_alongside_broken_ones() {
-        let decoded =
-            parse_drive_volume_identities(r"bogus;D:=\\?\Volume{1}|\Device\HarddiskVolume1;also-bogus");
+        let decoded = parse_drive_volume_identities(
+            r"bogus;D:=\\?\Volume{1}|\Device\HarddiskVolume1;also-bogus",
+        );
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].drive_letter, 'D');
     }

@@ -454,8 +454,9 @@ fn resolve_drive_volume_identity(drive: &str) -> Option<ah_win_device_map::Drive
         return None;
     }
     let first_nul = nt_buf.iter().position(|&c| c == 0).unwrap_or(nt_buf.len());
-    let nt_form =
-        std::ffi::OsString::from_wide(&nt_buf[..first_nul]).to_string_lossy().into_owned();
+    let nt_form = std::ffi::OsString::from_wide(&nt_buf[..first_nul])
+        .to_string_lossy()
+        .into_owned();
 
     if guid_form.is_empty() || nt_form.is_empty() {
         return None;
@@ -1289,8 +1290,7 @@ mod drive_volume_identity_tests {
                  GUID / NT forms"
             )
         });
-        let expected_letter =
-            drive.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('C');
+        let expected_letter = drive.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('C');
         assert_eq!(identity.drive_letter, expected_letter);
         assert!(
             identity.guid_form.starts_with(r"\\?\Volume{"),

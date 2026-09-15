@@ -331,8 +331,12 @@ async fn get_feedback(
     task_id: &str,
     feedback_id: &str,
 ) -> anyhow::Result<serde_json::Value> {
-    let response =
-        http.get(format!("{base_url}/api/v1/tasks/{task_id}/feedback/{feedback_id}")).send().await?;
+    let response = http
+        .get(format!(
+            "{base_url}/api/v1/tasks/{task_id}/feedback/{feedback_id}"
+        ))
+        .send()
+        .await?;
     assert_eq!(response.status(), StatusCode::OK);
     Ok(response.json().await?)
 }
@@ -703,8 +707,11 @@ async fn test_session_feedback_respond_resumes_dormant_session() -> anyhow::Resu
     assert_eq!(stored["response"], answer);
 
     // The resume left the session live rather than stranded in `resuming`.
-    let internal =
-        state.session_store.get_session(&session_id).await?.expect("session still exists");
+    let internal = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .expect("session still exists");
     assert_eq!(internal.session.status, SessionStatus::Running);
 
     log.record("dormant-resume respond verified");

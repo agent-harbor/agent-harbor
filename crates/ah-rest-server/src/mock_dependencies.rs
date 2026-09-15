@@ -1486,11 +1486,7 @@ impl AcpBridgeSessionStore {
     /// database the surrounding `AppState` uses, because the inner mock store
     /// reconciles session status against its `sessions` rows and exposes its
     /// durable session-delivery inbox.
-    pub fn new(
-        working_dir: PathBuf,
-        deployment_mode: DeploymentMode,
-        db: Arc<Database>,
-    ) -> Self {
+    pub fn new(working_dir: PathBuf, deployment_mode: DeploymentMode, db: Arc<Database>) -> Self {
         // Create a mock control state for this store
         let mock_control_state = MockControlState::new();
         // Create the store in an Arc so we can share it with the bridge

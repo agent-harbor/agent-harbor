@@ -165,7 +165,7 @@ Updated for TOM Select integration:
 - ✅ Draft task card renders with text area
 - ✅ Repository selector (TOM Select) displays
 - ✅ Branch selector (TOM Select) displays **once a repository is selected**
-      (absent while the draft is repository-free — see "Branch Selector" above)
+  (absent while the draft is repository-free — see "Branch Selector" above)
 - ✅ Model selector (TOM Select multi-select) displays
 - ✅ Go button disabled until all fields valid
 - ✅ Form validation shows errors

@@ -849,8 +849,11 @@ mod tests {
     #[tokio::test]
     async fn task_scoped_list_sessions_uses_inserted_task_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("inserted-task-id")?;
-        let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
+        let store = MockControlSessionStore::new(
+            MockControlState::new(),
+            DeploymentMode::SingleUser,
+            test_db().await?,
+        );
 
         store
             .insert_session(
@@ -884,8 +887,11 @@ mod tests {
     #[tokio::test]
     async fn task_scoped_list_sessions_uses_associated_task_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("associated-task-id")?;
-        let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
+        let store = MockControlSessionStore::new(
+            MockControlState::new(),
+            DeploymentMode::SingleUser,
+            test_db().await?,
+        );
 
         store.insert_session(make_internal_session("session-one"), None, None).await?;
         store.insert_session(make_internal_session("session-two"), None, None).await?;
@@ -924,8 +930,11 @@ mod tests {
         // SingleUser/Playwright scenario (`allow_unscoped = true`): the URL query
         // org_id is the source of truth for per-test isolation, while the
         // middleware-resolved tenant is the default tenant.
-        let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
+        let store = MockControlSessionStore::new(
+            MockControlState::new(),
+            DeploymentMode::SingleUser,
+            test_db().await?,
+        );
 
         let default_session = make_internal_session("default-session");
         store.insert_session(default_session, None, None).await?;
@@ -959,8 +968,11 @@ mod tests {
         // be able to list that tenant's sessions.
         let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
         let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::MultiTenant, test_db().await?);
+        let store = MockControlSessionStore::new(
+            MockControlState::new(),
+            DeploymentMode::MultiTenant,
+            test_db().await?,
+        );
 
         let mut session_a = make_internal_session("session-a");
         session_a.session.org_id = Some(tenant_a.to_string());
@@ -1035,8 +1047,11 @@ mod tests {
         let mut log = TestLog::new("single-user-legacy-id-lookup")?;
         // SingleUser scenario (`allow_unscoped = true`): a legacy/unscoped
         // session (non-UUID tenant) is readable by the default tenant.
-        let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
+        let store = MockControlSessionStore::new(
+            MockControlState::new(),
+            DeploymentMode::SingleUser,
+            test_db().await?,
+        );
         let mut tenant_session = make_internal_session("tenant-session");
         tenant_session.session.org_id = Some("tenant-e2e".to_string());
         tenant_session.session.project_id = Some("project-e2e".to_string());
@@ -1064,8 +1079,11 @@ mod tests {
         // another authenticated tenant gets `None` (translated to 404).
         let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
         let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
-        let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::MultiTenant, test_db().await?);
+        let store = MockControlSessionStore::new(
+            MockControlState::new(),
+            DeploymentMode::MultiTenant,
+            test_db().await?,
+        );
 
         let mut session_a = make_internal_session("session-a");
         session_a.session.org_id = Some(tenant_a.to_string());
@@ -1101,8 +1119,11 @@ mod tests {
     async fn single_user_cache_only_sessions_remain_partitioned_and_visible() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("single-user-cache-only-partitioning")?;
-        let store =
-            MockControlSessionStore::new(MockControlState::new(), DeploymentMode::SingleUser, test_db().await?);
+        let store = MockControlSessionStore::new(
+            MockControlState::new(),
+            DeploymentMode::SingleUser,
+            test_db().await?,
+        );
         let default_session_id = "single-user-default-cache-only-session";
         let namespaced_session_id = "single-user-namespaced-cache-only-session";
         let namespace = "tenant-e2e";

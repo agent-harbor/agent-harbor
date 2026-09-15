@@ -667,7 +667,10 @@ fn network_posture_guard_flags_remote_probes_and_ignores_local_ones() {
 fn shim_log_root_never_lands_on_the_workspace_drive() {
     // Drive-letter extraction, including the extended-length spelling
     // `ah agent sandbox` may hand around.
-    assert_eq!(drive_letter_of(std::path::Path::new(r"d:\ah-temp\x")), Some('D'));
+    assert_eq!(
+        drive_letter_of(std::path::Path::new(r"d:\ah-temp\x")),
+        Some('D')
+    );
     assert_eq!(
         drive_letter_of(std::path::Path::new(r"\\?\C:\Users\u")),
         Some('C')

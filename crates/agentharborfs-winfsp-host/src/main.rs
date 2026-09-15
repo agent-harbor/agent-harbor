@@ -2492,8 +2492,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             use std::io::{Seek, SeekFrom, Write};
             let mut guard =
                 pt.file.lock().map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-            let file =
-                guard.as_mut().ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+            let file = guard.as_mut().ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
             file.seek(SeekFrom::Start(offset)).map_err(|e| Self::passthrough_io_error(&e))?;
             file.write_all(buffer).map_err(|e| Self::passthrough_io_error(&e))?;
             // Refresh from the host so the caller sees the new size; the
@@ -3960,20 +3959,12 @@ mod ghost_listing_tests {
     #[test]
     fn ghost_listing_includes_host_siblings() {
         let merged = AgentHarborFsWinFsp::merge_ghost_entries(
-            host(&[
-                ("src", true, 0),
-                ("ws", true, 0),
-                ("notes.txt", false, 17),
-            ]),
+            host(&[("src", true, 0), ("ws", true, 0), ("notes.txt", false, 17)]),
             Some("ws"),
         );
         assert_eq!(
             names(&merged),
-            vec![
-                "notes.txt".to_string(),
-                "src".to_string(),
-                "ws".to_string()
-            ],
+            vec!["notes.txt".to_string(), "src".to_string(), "ws".to_string()],
             "a ghost directory that hides its host siblings makes enumeration \
              disagree with lookup: `open` on `src` succeeds as read-only \
              passthrough while `if exist`/`GetLongPathNameW` report it missing"
@@ -4005,8 +3996,7 @@ mod ghost_listing_tests {
     /// `case_sensitive_search(false)`, so `WS` and `ws` are one name.
     #[test]
     fn workspace_component_dedup_is_case_insensitive() {
-        let merged =
-            AgentHarborFsWinFsp::merge_ghost_entries(host(&[("WS", true, 0)]), Some("ws"));
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(host(&[("WS", true, 0)]), Some("ws"));
         assert_eq!(names(&merged), vec!["ws".to_string()]);
     }
 
@@ -4023,8 +4013,7 @@ mod ghost_listing_tests {
     /// guarantee; the listing is purely the host's.
     #[test]
     fn no_workspace_component_yields_only_host_entries() {
-        let merged =
-            AgentHarborFsWinFsp::merge_ghost_entries(host(&[("a", true, 0)]), None);
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(host(&[("a", true, 0)]), None);
         assert_eq!(names(&merged), vec!["a".to_string()]);
     }
 }
@@ -4204,8 +4193,10 @@ mod passthrough_security_tests {
     /// breaking every open of the volume.
     #[test]
     fn a_missing_host_file_reports_no_descriptor_instead_of_failing() {
-        let missing = std::env::temp_dir()
-            .join(format!("agentharborfs-winfsp-host-sd-absent-{}", std::process::id()));
+        let missing = std::env::temp_dir().join(format!(
+            "agentharborfs-winfsp-host-sd-absent-{}",
+            std::process::id()
+        ));
         assert!(!missing.exists(), "probe path must not exist");
         assert_eq!(read_host_security_descriptor(&missing, None), 0);
     }

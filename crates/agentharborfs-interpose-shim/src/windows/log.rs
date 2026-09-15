@@ -492,8 +492,11 @@ fn timestamp() -> (u64, String) {
 #[cold]
 fn write_debugger_line(line: &str) {
     // One allocation, NUL-terminated UTF-16, as the API requires.
-    let wide: Vec<u16> =
-        line.encode_utf16().chain("\r\n".encode_utf16()).chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = line
+        .encode_utf16()
+        .chain("\r\n".encode_utf16())
+        .chain(std::iter::once(0))
+        .collect();
     // SAFETY: `wide` is NUL-terminated and outlives the call.
     unsafe { raw::OutputDebugStringW(wide.as_ptr()) };
 }

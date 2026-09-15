@@ -180,9 +180,9 @@ without the per-host-prefix limitation that an earlier design hit.
 ##### The device map must be bound per process, not per sandbox
 
 `NtSetInformationProcess(ProcessDeviceMap)` binds the map to **exactly one
-process and is not inherited by its children** — *"This is only used when the
+process and is not inherited by its children** — _"This is only used when the
 lookup is occurring within the same process, no other process on the system
-see the new DosDevices map"*
+see the new DosDevices map"_
 ([Project Zero, "Windows Drivers are True'ly Tricky"](https://projectzero.google/2015/10/windows-drivers-are-truely-tricky.html);
 reproduced on Windows 11 26200).
 
@@ -202,7 +202,7 @@ itself:
    (`\Sessions\0\DosDevices\<logon-id>\ah-sandbox-<session-id>`) in
    `AGENTHARBORFS_DEVICE_MAP_DIRECTORY`. It must be the absolute path, not the
    `\??\…` form: `\??` is rewritten by the object manager against the
-   *reader's* device map, so a `\??\…` name does not resolve in a process that
+   _reader's_ device map, so a `\??\…` name does not resolve in a process that
    is already bound;
 2. the AgentHarborFS interpose shim — injected in WinFsp mode as well as in
    interpose mode, and propagated by Detours into every descendant — opens
