@@ -42,6 +42,60 @@ pub const PRODUCT_POLICY_APPLICATION_NAME: &str = "ah-migrate-product-policy";
 /// PostgreSQL application identity for the isolated policy-only bridge phase.
 pub const LEGACY_CONTEXT_MIGRATION_APPLICATION_NAME: &str = "ah-migrate-legacy-context";
 
+/// Record the CAUSE of an opaque platform-migration failure in the log, and
+/// return the deliberately cause-free [`MigrationError::PlatformMigration`].
+///
+/// Why the split: `MigrationError` is rendered to operators and to CLI output,
+/// and the inputs it could otherwise quote — the migration database URL and its
+/// password — are credentials, so the RETURNED error stays redacted. The log is
+/// the recoverable channel, per
+/// [specs/Public/Logging-Guidelines.md](../../specs/Public/Logging-Guidelines.md)
+/// ("Never log sensitive information: API keys, passwords, tokens").
+///
+/// What is safe to log here: every pool this crate builds calls
+/// [`ConnectOptions::disable_statement_logging`], so a `sqlx` error's `Display`
+/// cannot contain the failing statement or its bound parameters — only the
+/// PostgreSQL server's own diagnostic (for example `column
+/// "agentharborfs_branch_id" does not exist`), which is what makes a real
+/// migration failure diagnosable. See
+/// <https://docs.rs/sqlx/latest/sqlx/trait.ConnectOptions.html#method.disable_statement_logging>.
+/// Sites whose error value can embed the connection URL itself (URL parsing and
+/// pool construction) deliberately do NOT use this helper; they keep their own
+/// distinct, already-unambiguous `MigrationError` variants.
+///
+/// `phase` names WHICH step failed. Three distinct phases previously shared the
+/// single `PlatformMigration` label, so a failure in any of them was
+/// indistinguishable from the others.
+fn platform_migration_failure(
+    phase: &'static str,
+    error: impl std::fmt::Display,
+) -> MigrationError {
+    tracing::warn!(
+        component = "ah-migrate",
+        operation = "hosted_platform_migration",
+        phase,
+        error = %error,
+        "hosted platform migration phase failed; the returned error stays \
+         redacted as MigrationError::PlatformMigration"
+    );
+    MigrationError::PlatformMigration
+}
+
+/// Same as [`platform_migration_failure`] for failures that have no underlying
+/// error value: a structural precondition the migrator itself rejected. `detail`
+/// is a compile-time constant, so it can never carry runtime data.
+fn platform_migration_violation(phase: &'static str, detail: &'static str) -> MigrationError {
+    tracing::warn!(
+        component = "ah-migrate",
+        operation = "hosted_platform_migration",
+        phase,
+        violation = detail,
+        "hosted platform migration precondition violated; the returned error \
+         stays redacted as MigrationError::PlatformMigration"
+    );
+    MigrationError::PlatformMigration
+}
+
 /// Product migration phase selected by the operator.
 ///
 /// There is deliberately no `Default` implementation. The OT8 mixed-version
@@ -276,7 +330,7 @@ pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError
         names: config.platform_names,
     })
     .await
-    .map_err(|_| MigrationError::PlatformMigration)?;
+    .map_err(|error| platform_migration_failure("platform_catalog", error))?;
 
     // The product journal is available both from the current manifest and from
     // schema-only rolling preparation. Re-run convergence after the platform
@@ -293,18 +347,26 @@ async fn converge_session_delivery_policy(
     // Product migrations are embedded against the product `public` schema.
     // Test fixtures may place the platform catalog in a suffixed schema, but
     // that must not redirect product policy convergence away from its table.
-    let schema = quote_ident("public").map_err(|_| MigrationError::PlatformMigration)?;
-    let security_schema =
-        quote_ident(&names.sec_schema).map_err(|_| MigrationError::PlatformMigration)?;
-    let owner = quote_ident(&names.owner).map_err(|_| MigrationError::PlatformMigration)?;
-    let request = quote_ident(&names.request).map_err(|_| MigrationError::PlatformMigration)?;
-    let worker = quote_ident(&names.worker).map_err(|_| MigrationError::PlatformMigration)?;
+    // Identifier derivation. These errors name a rejected role/schema
+    // identifier, never a credential, so the phase label plus the rejection
+    // reason is exactly what an operator needs.
+    const IDENTIFIERS: &str = "policy_identifier_derivation";
+    let schema =
+        quote_ident("public").map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let security_schema = quote_ident(&names.sec_schema)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let owner = quote_ident(&names.owner)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let request = quote_ident(&names.request)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let worker = quote_ident(&names.worker)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
     let delivery_worker_name = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
-        .map_err(|_| MigrationError::PlatformMigration)?;
-    let delivery_worker =
-        quote_ident(&delivery_worker_name).map_err(|_| MigrationError::PlatformMigration)?;
-    let maintenance =
-        quote_ident(&names.maintenance).map_err(|_| MigrationError::PlatformMigration)?;
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let delivery_worker = quote_ident(&delivery_worker_name)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let maintenance = quote_ident(&names.maintenance)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
     let table = format!("{schema}.\"session_delivery_operations\"");
 
     let connect_options = PgConnectOptions::from_str(migration_database_url)
@@ -319,10 +381,13 @@ async fn converge_session_delivery_policy(
         .map_err(|_| MigrationError::ProductConnection)?;
 
     let operation = async {
-        let mut connection = pool.acquire().await.map_err(|_| MigrationError::PlatformMigration)?;
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(|error| platform_migration_failure("policy_pool_acquire", error))?;
         sqlx::migrate::Migrate::lock(&mut *connection)
             .await
-            .map_err(|_| MigrationError::PlatformMigration)?;
+            .map_err(|error| platform_migration_failure("policy_migration_lock", error))?;
         let policy_result = async {
             let relation: Option<(bool, bool)> = sqlx::query_as(
                 "SELECT TRUE, EXISTS (\
@@ -339,12 +404,15 @@ async fn converge_session_delivery_policy(
             .bind("public")
             .fetch_optional(&mut *connection)
             .await
-            .map_err(|_| MigrationError::PlatformMigration)?;
+            .map_err(|error| platform_migration_failure("policy_relation_probe", error))?;
             let Some((_exists, has_org_id)) = relation else {
                 return Ok(());
             };
             if !has_org_id {
-                return Err(MigrationError::PlatformMigration);
+                return Err(platform_migration_violation(
+                    "policy_relation_probe",
+                    "public.session_delivery_operations exists without an org_id column",
+                ));
             }
 
             let platform_prerequisites: bool = sqlx::query_scalar(
@@ -367,17 +435,23 @@ async fn converge_session_delivery_policy(
             .bind(&names.sec_schema)
             .fetch_one(&mut *connection)
             .await
-            .map_err(|_| MigrationError::PlatformMigration)?;
+            .map_err(|error| platform_migration_failure("policy_prerequisite_probe", error))?;
             if !platform_prerequisites {
                 return if require_platform_prerequisites {
-                    Err(MigrationError::PlatformMigration)
+                    Err(platform_migration_violation(
+                        "policy_prerequisite_probe",
+                        "a platform role or the signed org-context function is absent after \
+                         the authoritative platform migration",
+                    ))
                 } else {
                     Ok(())
                 };
             }
 
-            let mut transaction =
-                connection.begin().await.map_err(|_| MigrationError::PlatformMigration)?;
+            let mut transaction = connection
+                .begin()
+                .await
+                .map_err(|error| platform_migration_failure("policy_transaction_begin", error))?;
             let result = async {
                 // The platform worker's relation registry is deliberately
                 // exact. Keep this newer product-owned journal on a dedicated
@@ -737,17 +811,28 @@ async fn converge_session_delivery_policy(
             }
             .await;
             match result {
-                Ok(()) => transaction.commit().await.map_err(|_| MigrationError::PlatformMigration),
-                Err(_) => {
-                    transaction.rollback().await.map_err(|_| MigrationError::PlatformMigration)?;
-                    Err(MigrationError::PlatformMigration)
+                Ok(()) => transaction
+                    .commit()
+                    .await
+                    .map_err(|error| platform_migration_failure("policy_commit", error)),
+                Err(error) => {
+                    // This is the diagnostic the opaque error used to destroy:
+                    // a product-catalog mismatch (historically `column
+                    // "agentharborfs_branch_id" does not exist`) surfaces here
+                    // and nowhere else.
+                    let converge = platform_migration_failure("policy_convergence", error);
+                    transaction
+                        .rollback()
+                        .await
+                        .map_err(|error| platform_migration_failure("policy_rollback", error))?;
+                    Err(converge)
                 }
             }
         }
         .await;
         let unlock = sqlx::migrate::Migrate::unlock(&mut *connection)
             .await
-            .map_err(|_| MigrationError::PlatformMigration);
+            .map_err(|error| platform_migration_failure("policy_migration_unlock", error));
         match (policy_result, unlock) {
             (Ok(()), Ok(())) => Ok(()),
             _ => Err(MigrationError::PlatformMigration),
@@ -1224,6 +1309,106 @@ mod tests {
                 eprintln!("test log: {} ({size} bytes)", self.path.display());
             }
         }
+    }
+
+    /// A `tracing` writer that accumulates rendered events in memory so a test
+    /// can assert on what the migrator actually logged.
+    #[derive(Clone)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured log mutex").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Render `emit`'s `tracing` output to a string.
+    fn captured_tracing<T>(emit: impl FnOnce() -> T) -> (T, String) {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CapturedLog(std::sync::Arc::clone(&buffer)))
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let value = tracing::subscriber::with_default(subscriber, emit);
+        let rendered = String::from_utf8(buffer.lock().expect("captured log mutex").clone())
+            .expect("captured log is UTF-8");
+        (value, rendered)
+    }
+
+    /// Regression for the diagnostic gap that turned one migration bug into
+    /// eleven identical `PlatformMigration` failures: the cause must reach the
+    /// log, and must NOT reach the returned error.
+    ///
+    /// Both directions matter. Logging nothing destroys the diagnostic (the real
+    /// incident was a one-line `column "agentharborfs_branch_id" does not
+    /// exist`); returning the cause would put a credential-bearing DSN into
+    /// operator-visible output, which `MigrationError`'s doc comment forbids.
+    #[test]
+    fn platform_migration_failures_are_logged_and_still_returned_redacted() {
+        let mut log = TestLog::new("platform_migration_failures_are_logged");
+        let cause = "error returned from database: column \
+                     \"agentharborfs_branch_id\" does not exist";
+        let (returned, rendered) =
+            captured_tracing(|| platform_migration_failure("policy_convergence", cause));
+        log.record(&rendered);
+
+        assert_eq!(
+            returned,
+            MigrationError::PlatformMigration,
+            "the returned error must stay the redacted platform-migration variant"
+        );
+        assert!(
+            rendered.contains("policy_convergence"),
+            "the log must name WHICH phase failed so the three phases stop \
+             sharing one label; rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("agentharborfs_branch_id"),
+            "the log must carry the recoverable cause; rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("ah-migrate"),
+            "the log must carry the `component` field the logging guidelines \
+             prescribe; rendered={rendered}"
+        );
+
+        // The returned error is what operator-facing output prints. It must
+        // reveal nothing beyond the variant's own static message.
+        let displayed = returned.to_string();
+        assert!(
+            !displayed.contains("agentharborfs_branch_id") && !displayed.contains("column"),
+            "the returned error must not carry the cause: {displayed}"
+        );
+
+        // A structural precondition has no error value, only a constant detail.
+        let (violation, rendered) = captured_tracing(|| {
+            platform_migration_violation("policy_relation_probe", "detail-under-test")
+        });
+        log.record(&rendered);
+        assert_eq!(violation, MigrationError::PlatformMigration);
+        assert!(
+            rendered.contains("policy_relation_probe") && rendered.contains("detail-under-test"),
+            "a precondition violation must log its phase and detail; rendered={rendered}"
+        );
+        assert!(
+            !violation.to_string().contains("detail-under-test"),
+            "a precondition violation must not leak its detail into the returned error"
+        );
+        log.pass();
     }
 
     fn env_file(directory: &tempfile::TempDir, name: &str, contents: &str) -> std::path::PathBuf {
