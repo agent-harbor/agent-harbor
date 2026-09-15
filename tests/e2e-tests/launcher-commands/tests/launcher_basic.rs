@@ -98,6 +98,37 @@ fn file_count_recursive(path: &Path) -> Result<usize> {
     Ok(count)
 }
 
+/// Directory holding this suite's mock AntiGravity CLI.
+///
+/// Resolved from the working directory because the test is run both from the
+/// crate root (`cargo test` inside `launcher-commands`) and from the workspace
+/// root (`cargo nextest run` for the whole workspace).
+fn agy_mock_bin_dir() -> Result<std::path::PathBuf> {
+    let current = std::env::current_dir()?;
+    Ok(if current.ends_with("launcher-commands") {
+        current.join("mock-bin")
+    } else {
+        current.join("tests/e2e-tests/launcher-commands/mock-bin")
+    })
+}
+
+/// The mock AntiGravity program the production launch path can actually spawn.
+///
+/// The mock is an extension-less `#!/usr/bin/env python3` script. Windows has
+/// no shebang support, so `CreateProcess` on it fails with
+/// ERROR_BAD_EXE_FORMAT (193, "%1 is not a valid Win32 application") and
+/// `ah agy` dies before reaching the proxy. `mock-bin/agy.cmd` is a shim that
+/// runs the same script through a Python interpreter off `PATH`, and Rust's
+/// `std::process::Command` dispatches `.cmd` programs through `cmd.exe`, so it
+/// is spawnable by the unmodified product launch path.
+fn agy_mock_program(mock_bin: &Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        mock_bin.join("agy.cmd")
+    } else {
+        mock_bin.join("agy")
+    }
+}
+
 async fn run_basic_launcher_scenario(
     launcher: &str,
     proxy_agent_type: &str,
@@ -105,14 +136,22 @@ async fn run_basic_launcher_scenario(
 ) -> Result<()> {
     let log_path = test_log_path(launcher);
     if launcher == "agy" {
-        let current = std::env::current_dir()?;
-        let mock_bin = if current.ends_with("launcher-commands") {
-            current.join("mock-bin")
-        } else {
-            current.join("tests/e2e-tests/launcher-commands/mock-bin")
-        };
-        let path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{}:{}", mock_bin.display(), path);
+        let mock_bin = agy_mock_bin_dir()?;
+        let program = agy_mock_program(&mock_bin);
+        assert!(
+            program.exists(),
+            "mock AntiGravity CLI missing at {}",
+            program.display()
+        );
+        // Prepend the mock directory using the platform's own `PATH` separator
+        // (`;` on Windows, `:` elsewhere). Hand-splicing `:` produced a single
+        // bogus `<mock-bin>:C:\...` entry on Windows, which silently left the
+        // mock unreachable and let `require_agent_binary` below pass only
+        // because a real `agy` happened to be installed on the machine.
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let mut entries = vec![mock_bin];
+        entries.extend(std::env::split_paths(&existing));
+        let new_path = std::env::join_paths(entries)?;
         std::env::set_var("PATH", &new_path);
     }
     require_agent_binary(launcher);
@@ -161,13 +200,8 @@ async fn run_basic_launcher_scenario(
     cmd.arg("Write a greeting file");
 
     if launcher == "agy" {
-        let current = std::env::current_dir().unwrap();
-        let mock_bin = if current.ends_with("launcher-commands") {
-            current.join("mock-bin")
-        } else {
-            current.join("tests/e2e-tests/launcher-commands/mock-bin")
-        };
-        cmd.env("AH_ANTIGRAVITY_BINARY", mock_bin.join("agy"));
+        let mock_bin = agy_mock_bin_dir().expect("resolve mock AntiGravity directory");
+        cmd.env("AH_ANTIGRAVITY_BINARY", agy_mock_program(&mock_bin));
     }
 
     let child = cmd
