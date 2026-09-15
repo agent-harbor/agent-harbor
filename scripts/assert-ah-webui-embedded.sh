@@ -32,7 +32,7 @@
 set -euo pipefail
 
 AH_BIN="${1:-${AH_BIN:-ah}}"
-PORT="${AH_WEBUI_PORT:-18099}"
+PORT="${AH_WEBUI_PORT:-$((18000 + RANDOM % 30000))}"
 HOST="127.0.0.1"
 MAX_WAIT_SECS="${AH_WEBUI_MAX_WAIT_SECS:-30}"
 
@@ -66,21 +66,26 @@ cleanup() {
 trap cleanup EXIT
 
 log "Using ah binary: ${AH_BIN}"
-log "Starting 'ah webui' on ${HOST}:${PORT} (embedded assets; AH_WEBUI_DIR unset)..."
+log "Starting server on ${HOST}:${PORT} (embedded assets; AH_WEBUI_DIR unset)..."
 
 # Unset AH_WEBUI_DIR so the server is forced to use the COMPILE-TIME embedded
 # assets — exactly what a packaged binary serves in production.
-env -u AH_WEBUI_DIR \
-  AH_HOME="${TEST_HOME}" \
-  "${AH_BIN}" webui --port "${PORT}" --host "${HOST}" >"${STDOUT_FILE}" 2>&1 &
+# Use `server start --no-access-point-loop` so WEBUI_PID tracks the foreground
+# server process rather than the thin `ah webui` launcher which forks and exits.
+if "${AH_BIN}" server start --help >/dev/null 2>&1; then
+  env -u AH_WEBUI_DIR \
+    AH_HOME="${TEST_HOME}" \
+    "${AH_BIN}" server start --no-access-point-loop --rest-port "${PORT}" --rest-host "${HOST}" >"${STDOUT_FILE}" 2>&1 &
+else
+  env -u AH_WEBUI_DIR \
+    AH_HOME="${TEST_HOME}" \
+    "${AH_BIN}" webui --port "${PORT}" --host "${HOST}" >"${STDOUT_FILE}" 2>&1 &
+fi
 WEBUI_PID=$!
 
 base_url="http://${HOST}:${PORT}"
 
-# Wait for the HTTP listener to come up. `ah webui` may either run the server
-# in the foreground or spawn a daemon and exit after printing the URL; in the
-# latter case the listener is still bound, so we poll the socket rather than
-# the CLI process liveness.
+# Wait for the HTTP listener to come up.
 up=0
 deadline=$((SECONDS + MAX_WAIT_SECS))
 while [ "${SECONDS}" -lt "${deadline}" ]; do
@@ -89,15 +94,15 @@ while [ "${SECONDS}" -lt "${deadline}" ]; do
     up=1
     break
   fi
-  # If the foreground process died AND nothing is listening, fail fast.
+  # If the server process died, fail fast.
   if [ -n "${WEBUI_PID}" ] && ! kill -0 "${WEBUI_PID}" 2>/dev/null; then
     if ! curl --max-time 5 -s -o /dev/null "${base_url}/" 2>/dev/null; then
-      echo "--- ah webui output ---" >&2
+      echo "--- server output ---" >&2
       cat "${STDOUT_FILE}" >&2 || true
-      die "'ah webui' exited and nothing is listening on ${base_url}"
+      die "server process exited and nothing is listening on ${base_url}"
     fi
   fi
-  sleep 0.3
+  sleep 0.5
 done
 
 [ "${up}" -eq 1 ] || {

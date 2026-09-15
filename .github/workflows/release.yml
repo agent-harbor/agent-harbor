@@ -1103,7 +1103,10 @@ jobs:
       # Electron build above runs the CSR build before compiling `ah`, but
       # nothing else asserted the embed reached the shipped binary.
       - name: Verify macOS ah serves the embedded WebUI
-        run: ./scripts/assert-ah-webui-embedded.sh target/aarch64-apple-darwin/release/ah
+        run: |
+          AH_BIN="ah-macos-arm64/ah"
+          [[ -x "$AH_BIN" ]] || AH_BIN="target/aarch64-apple-darwin/release/ah"
+          ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
 
       - name: Upload CLI tarball
         uses: actions/upload-artifact@v4
