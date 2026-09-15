@@ -251,10 +251,40 @@ fn fixed_sampler() -> FixedBenchmarkResourceSampler {
     FixedBenchmarkResourceSampler::deterministic()
 }
 
+/// The golden L8 benchmark report for [`fixture_benchmark_config`].
+///
+/// Several fields below are *derived from the length of the fixture case text*,
+/// so they must be recomputed whenever `FIXTURE_CASE_TEXT` changes. Renaming a
+/// domain term inside the text silently invalidates them, which is exactly what
+/// happened when `AgentFS` became `AgentHarborFS` (20 -> 26 characters):
+///
+/// - `wer.reference_units` / `hypothesis_units`: whitespace-separated word count
+///   of the case text (3 words).
+/// - `cer.reference_units` / `hypothesis_units`: `char` count of the case text,
+///   spaces included (26 for `"AgentHarborFS checks WebUI"`).
+/// - The TTS run's `audio_duration_ms`: the fixture TTS backend synthesizes
+///   `sample_rate_hz / 50` samples per character (see
+///   `crates/ah-voice/src/fixtures.rs::fixture_samples_for_text`), i.e. exactly
+///   20 ms of audio per character at the fixture's 16 kHz rate — 26 * 20 = 520 ms.
+/// - The TTS run's `processing_duration_ms` and `realtime_margin_ms`: the
+///   deterministic TTS real-time factor is 0.1, so processing is
+///   `audio_duration_ms / 10` (52 ms) and the margin is the remainder (468 ms).
 fn expected_fixture_json() -> String {
+    // Kept in one place so the derived constants below can cite it.
+    const FIXTURE_CASE_TEXT: &str = "AgentHarborFS checks WebUI";
+    // Sanity-check the derivations documented above against the text they are
+    // derived from. This is not the assertion under test: it only stops the
+    // golden from silently going stale again after a rename, by failing loudly
+    // in the helper instead of producing a mismatch nobody can interpret.
+    assert_eq!(
+        FIXTURE_CASE_TEXT.chars().count(),
+        26,
+        "golden CER unit counts and the TTS duration below are derived from a \
+         26-character case text; recompute them for the new text"
+    );
     let case = VoiceBenchmarkCase {
         id: "agentharborfs-webui".to_string(),
-        text: "AgentHarborFS checks WebUI".to_string(),
+        text: FIXTURE_CASE_TEXT.to_string(),
     };
     VoiceBenchmarkReport {
         schema_version: 1,
@@ -291,8 +321,9 @@ fn expected_fixture_json() -> String {
                 }),
                 cer: Some(ErrorRateMetrics {
                     distance: 0,
-                    reference_units: 20,
-                    hypothesis_units: 20,
+                    // `"AgentHarborFS checks WebUI"` is 26 characters.
+                    reference_units: 26,
+                    hypothesis_units: 26,
                     rate: 0.0,
                 }),
                 domain_recovery: Some(expected_domain_recovery()),
@@ -307,10 +338,12 @@ fn expected_fixture_json() -> String {
                 availability: BackendAvailability::Available,
                 resources: expected_resources_report(),
                 latency: Some(LatencyMetrics {
-                    audio_duration_ms: 400,
-                    processing_duration_ms: 40,
+                    // 26 characters * 20 ms of synthesized audio per character.
+                    audio_duration_ms: 520,
+                    // Deterministic TTS real-time factor is 0.1 of the audio.
+                    processing_duration_ms: 52,
                     real_time_factor: Some(0.1),
-                    realtime_margin_ms: 360,
+                    realtime_margin_ms: 468,
                     faster_than_realtime: Some(true),
                 }),
                 wer: None,
@@ -361,8 +394,9 @@ fn expected_fixture_json() -> String {
                 }),
                 cer: Some(ErrorRateMetrics {
                     distance: 0,
-                    reference_units: 20,
-                    hypothesis_units: 20,
+                    // `"AgentHarborFS checks WebUI"` is 26 characters.
+                    reference_units: 26,
+                    hypothesis_units: 26,
                     rate: 0.0,
                 }),
                 domain_recovery: Some(expected_domain_recovery()),
