@@ -28,6 +28,15 @@ Cases (matching the M8 verification list):
      WARNING, leave the file untouched, and exit 3.
   5. idempotence: a tree already reflecting the fixture's in-window
      versions produces no diff and exits 0.
+  6. codex-code-mode-host: the optional per-release
+     ``code-mode-host-sha256`` attribute is recorded (and backfilled) only
+     for codex releases that publish the asset, and round-trips on re-run.
+  7. stale-pin-warning: the "page a human" message renders for every tool
+     shape in ``TOOLS``, including npm channels that have no env SHA keys.
+  8. github-retries: transient GitHub API failures (5xx / rate limits) are
+     retried and ``GITHUB_TOKEN`` is forwarded; a 404 still propagates.
+  9. platform-sha-attrset: the renderer shared by claude-code/cursor/grok
+     emits each tool's own attribute name and platform vocabulary.
 """
 
 from __future__ import annotations
@@ -69,9 +78,24 @@ _HEX_TEMPLATES = {
 }
 
 
-def _mk_checksums(claude_versions: list[str], codex_versions: list[str]) -> dict:
+# Codex publishes its Code Mode host as a separate, optional per-target
+# release asset; in --cache mode its digest is keyed by "<platform>-code-mode-host".
+_CODE_MODE_HOST_SUFFIX = "-code-mode-host"
+_CODE_MODE_HOST_HEX = "9900" + "0" * 60
+
+
+def _mk_checksums(
+    claude_versions: list[str],
+    codex_versions: list[str],
+    codex_code_mode_host_versions: list[str] | None = None,
+) -> dict:
     """Build a checksums.json fixture matching update-agent-versions.py's
-    expected shape."""
+    expected shape.
+
+    ``codex_code_mode_host_versions`` selects which codex versions also
+    publish a ``codex-code-mode-host-<triple>.tar.gz`` asset; the rest
+    deliberately have no entry so the script must omit the attribute.
+    """
     result: dict = {"claude-code": {}, "codex": {}}
     for v in claude_versions:
         result["claude-code"][v] = {
@@ -91,6 +115,10 @@ def _mk_checksums(claude_versions: list[str], codex_versions: list[str]) -> dict
             "linux-arm64":             _HEX_TEMPLATES["linux-arm64"],
             "linux-x64":               _HEX_TEMPLATES["linux-x64"],
         }
+    for v in codex_code_mode_host_versions or []:
+        entry = result["codex"].setdefault(v, {})
+        for plat in ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"):
+            entry[plat + _CODE_MODE_HOST_SUFFIX] = _CODE_MODE_HOST_HEX
     return result
 
 
@@ -241,6 +269,7 @@ def _write_cache_dir(
     codex_releases: list[dict],
     claude_versions_needing_hashes: list[str],
     codex_versions_needing_hashes: list[str],
+    codex_code_mode_host_versions: list[str] | None = None,
 ) -> None:
     (cache_dir / "claude-code-releases.json").write_text(
         json.dumps(claude_releases, indent=2), encoding="utf-8"
@@ -248,7 +277,11 @@ def _write_cache_dir(
     (cache_dir / "codex-releases.json").write_text(
         json.dumps(codex_releases, indent=2), encoding="utf-8"
     )
-    checksums = _mk_checksums(claude_versions_needing_hashes, codex_versions_needing_hashes)
+    checksums = _mk_checksums(
+        claude_versions_needing_hashes,
+        codex_versions_needing_hashes,
+        codex_code_mode_host_versions,
+    )
     (cache_dir / "checksums.json").write_text(
         json.dumps(checksums, indent=2), encoding="utf-8"
     )
@@ -710,6 +743,316 @@ def test_idempotence() -> None:
             raise TestFailure("idempotence: nix file changed on a no-op run")
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# Case 6: codex's optional Code Mode host asset
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_codex_code_mode_host() -> None:
+    """`code-mode-host-sha256` is recorded only for releases that publish it.
+
+    Regression test for the dev-shell failure "Code Mode is unavailable
+    because failed to spawn code-mode host": codex resolves a sibling
+    `codex-code-mode-host` binary, shipped as a separate release asset that
+    older releases lack, so the digest has to be both recorded and optional.
+    """
+    with tempfile.TemporaryDirectory(prefix="ah-update-agents-cmh-") as tmp:
+        tmp_path = Path(tmp)
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        env_file = tmp_path / "toolchain-versions.env"
+        nix_file = tmp_path / "agent-versions.nix"
+
+        seed_claude_shas = _seed_shas(["2.1.180"])
+        seed_codex_shas = _seed_shas(["0.140.0", "0.144.1"])
+
+        _mk_env_file(
+            env_file,
+            claude_singular="2.1.180",
+            claude_versions=["2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_singular="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+        # The seeded nix tree predates the attribute entirely, so this also
+        # covers backfilling versions that were recorded without it.
+        _mk_nix_file(
+            nix_file,
+            claude_default="2.1.180",
+            claude_versions=["2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_default="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+
+        _write_cache_dir(
+            cache_dir,
+            claude_releases=_mk_releases([
+                ("v2.1.180", "2026-07-01T00:00:00Z", "2.1.180"),
+            ]),
+            codex_releases=_mk_releases([
+                ("rust-v0.140.0", "2026-06-15T00:00:00Z", "0.140.0"),
+                ("rust-v0.144.1", "2026-07-05T00:00:00Z", "0.144.1"),
+                ("rust-v0.150.0", "2026-07-09T00:00:00Z", "0.150.0"),
+            ]),
+            claude_versions_needing_hashes=[],
+            codex_versions_needing_hashes=["0.150.0"],
+            # 0.140.0 predates the Code Mode host; the other two ship it.
+            codex_code_mode_host_versions=["0.144.1", "0.150.0"],
+        )
+
+        result = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--env-file", str(env_file),
+                "--nix-file", str(nix_file),
+                "--cache", str(cache_dir),
+                "--now", NOW_ISO,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 2:
+            raise TestFailure(
+                f"expected exit code 2 (changes made), got {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+
+        spec = importlib.util.spec_from_file_location("update_agent_versions", SCRIPT)
+        if spec is None or spec.loader is None:
+            raise TestFailure(f"could not load update script from {SCRIPT}")
+        update_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(update_module)
+        key = update_module.CODEX_CODE_MODE_HOST_NIX_KEY
+
+        nix_text = nix_file.read_text(encoding="utf-8")
+        start, end, _indent = update_module._find_nix_attrset(nix_text, "codex-sources")
+        body = nix_text[nix_text.find("{", start) + 1:end - 2]
+        entries = update_module._parse_existing_codex_sources(body)
+
+        for version in ("0.144.1", "0.150.0"):
+            block = entries.get(version)
+            if block is None:
+                raise TestFailure(f"codex-sources lost {version}:\n{nix_text}")
+            for plat, platform_entry in block.items():
+                if platform_entry.get(key) != _CODE_MODE_HOST_HEX:
+                    raise TestFailure(
+                        f"codex {version}/{plat}: expected {key}="
+                        f"{_CODE_MODE_HOST_HEX}, got {platform_entry.get(key)!r}"
+                    )
+                # The main artifact digest must not be confused with it.
+                if platform_entry["sha256"] == _CODE_MODE_HOST_HEX:
+                    raise TestFailure(
+                        f"codex {version}/{plat}: sha256 picked up the "
+                        "code-mode-host digest"
+                    )
+
+        for plat, platform_entry in entries["0.140.0"].items():
+            if key in platform_entry:
+                raise TestFailure(
+                    f"codex 0.140.0/{plat}: {key} recorded for a release that "
+                    "does not publish the asset"
+                )
+
+        # Re-running must round-trip the new attribute rather than re-adding
+        # or dropping it.
+        rerun = _run_script(env_file, nix_file, cache_dir)
+        if rerun.returncode != 0 or "No changes" not in rerun.stdout:
+            raise TestFailure(
+                "expected a clean no-op re-run, got exit "
+                f"{rerun.returncode}\nstdout={rerun.stdout}\nstderr={rerun.stderr}"
+            )
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Case 7: the stale-pin warning renders for every tool shape
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_stale_pin_warning_covers_every_tool() -> None:
+    """The "page a human" message must not crash on npm-channel tools.
+
+    gemini/qwen/copilot have no un-versioned ``<TOOL>_SHA256_<TARGET>`` env
+    keys, so referencing ``env_sha_prefix`` unconditionally raised
+    ``KeyError`` and aborted the run precisely when it needed to warn.
+    """
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    from agent_versions_common import TOOLS  # noqa: PLC0415
+
+    spec = importlib.util.spec_from_file_location("update_agent_versions", SCRIPT)
+    if spec is None or spec.loader is None:
+        raise TestFailure(f"could not load update script from {SCRIPT}")
+    update_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(update_module)
+
+    for tool in TOOLS:
+        message = update_module.stale_pin_warning(tool, "9.9.9", 60)
+        for expected in (
+            "WARNING:",
+            tool["singular_env_key"],
+            tool["tool_slug"],
+            tool["nix_default_key"],
+            "9.9.9",
+        ):
+            if expected not in message:
+                raise TestFailure(
+                    f"{tool['tool_slug']}: warning omits {expected!r}: {message}"
+                )
+        prefix = tool.get("env_sha_prefix")
+        if prefix and f"{prefix}_<TARGET>" not in message:
+            raise TestFailure(
+                f"{tool['tool_slug']}: warning omits the env SHA hint: {message}"
+            )
+        if not prefix and "_<TARGET>" in message:
+            raise TestFailure(
+                f"{tool['tool_slug']}: warning names env SHA keys it has none of: "
+                f"{message}"
+            )
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Case 8: transient GitHub failures are retried, 404s are not
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_github_retries_transient_failures() -> None:
+    """openai/codex's release feed is large enough to 504 intermittently."""
+    import io  # noqa: PLC0415
+    import urllib.error  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import agent_versions_common as common  # noqa: PLC0415
+
+    class _Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.close()
+            return False
+
+    def _make_urlopen(statuses: list[int]):
+        attempts: list[str] = []
+
+        def _urlopen(req, timeout=None):  # noqa: ARG001
+            attempts.append(req.full_url)
+            if len(attempts) <= len(statuses):
+                raise urllib.error.HTTPError(
+                    req.full_url, statuses[len(attempts) - 1], "boom", {}, None
+                )
+            return _Response(b'[{"tag_name": "v1.2.3"}]')
+
+        return _urlopen, attempts
+
+    slept: list[float] = []
+    original = urllib.request.urlopen
+    try:
+        # Two transient failures, then success.
+        urlopen, attempts = _make_urlopen([504, 502])
+        urllib.request.urlopen = urlopen
+        payload = common.urlopen_json_with_retry(
+            "https://api.github.com/x", common.github_headers(), sleep=slept.append
+        )
+        if payload != [{"tag_name": "v1.2.3"}]:
+            raise TestFailure(f"unexpected payload after retry: {payload!r}")
+        if len(attempts) != 3:
+            raise TestFailure(f"expected 3 attempts, got {len(attempts)}")
+        if len(slept) != 2:
+            raise TestFailure(f"expected 2 backoff sleeps, got {slept!r}")
+
+        # A 404 is a real answer, not a blip: no retries.
+        urlopen, attempts = _make_urlopen([404])
+        urllib.request.urlopen = urlopen
+        try:
+            common.urlopen_json_with_retry(
+                "https://api.github.com/x", common.github_headers(), sleep=slept.append
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise TestFailure(f"expected the 404 to propagate, got {exc.code}")
+        else:
+            raise TestFailure("expected the 404 to propagate")
+        if len(attempts) != 1:
+            raise TestFailure(f"404 must not be retried, got {len(attempts)} attempts")
+    finally:
+        urllib.request.urlopen = original
+
+    # The token, when present, must be sent to the GitHub API.
+    saved = {k: os.environ.get(k) for k in ("GITHUB_TOKEN", "GH_TOKEN")}
+    try:
+        os.environ.pop("GH_TOKEN", None)
+        os.environ["GITHUB_TOKEN"] = "sekrit"
+        if common.github_headers().get("Authorization") != "Bearer sekrit":
+            raise TestFailure("GITHUB_TOKEN not forwarded to the GitHub API")
+        os.environ.pop("GITHUB_TOKEN")
+        if "Authorization" in common.github_headers():
+            raise TestFailure("Authorization header set without a token")
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Case 9: the shared platform-sha renderer honours each tool's vocabulary
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_platform_sha_attrset_is_not_claude_specific() -> None:
+    """grok/cursor reuse claude-code's attrset shape, not its attribute name.
+
+    The renderer used to hardcode ``claude-code-sha256`` and claude-code's
+    four platform slugs, so rebuilding ``grok-sha256`` (xAI keys its downloads
+    ``linux-x86_64``/``macos-aarch64``) crashed — and would have renamed the
+    attribute had it not.
+    """
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    from agent_versions_common import GROK_PLATFORMS, grok_version_key  # noqa: PLC0415
+
+    spec = importlib.util.spec_from_file_location("update_agent_versions", SCRIPT)
+    if spec is None or spec.loader is None:
+        raise TestFailure(f"could not load update script from {SCRIPT}")
+    update_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(update_module)
+
+    grok_entries = {
+        "1.0.30": {plat: f"{i}a" + "0" * 62 for i, plat in enumerate(GROK_PLATFORMS)},
+        "1.0.29": {plat: f"{i}b" + "0" * 62 for i, plat in enumerate(GROK_PLATFORMS)},
+    }
+    rendered = update_module._rebuild_platform_sha_attrset(
+        "  ",
+        grok_entries,
+        nix_key="grok-sha256",
+        platforms=GROK_PLATFORMS,
+        sort_key=grok_version_key,
+    )
+    if "claude-code-sha256" in rendered:
+        raise TestFailure(f"grok attrset rendered under claude's name:\n{rendered}")
+    if not rendered.startswith("  grok-sha256 = {"):
+        raise TestFailure(f"grok attrset has the wrong header:\n{rendered}")
+    for plat in GROK_PLATFORMS:
+        if f'"{plat}" = "' not in rendered:
+            raise TestFailure(f"grok attrset omits platform {plat}:\n{rendered}")
+    if rendered.index('"1.0.29"') > rendered.index('"1.0.30"'):
+        raise TestFailure(f"grok versions are not sorted ascending:\n{rendered}")
+
+    # Round-trips through the parser the update path reads it back with.
+    reparsed = update_module._parse_existing_claude_sha(rendered)
+    if reparsed != grok_entries:
+        raise TestFailure(f"grok attrset does not round-trip: {reparsed!r}")
+
+    # The claude-code defaults still apply when no overrides are passed.
+    claude_entries = {
+        "2.1.272": {plat: "ab" + "0" * 62 for plat in update_module.CLAUDE_SHA_PLATFORMS}
+    }
+    claude_rendered = update_module._rebuild_platform_sha_attrset("  ", claude_entries)
+    if not claude_rendered.startswith("  claude-code-sha256 = {"):
+        raise TestFailure(f"claude-code attrset regressed:\n{claude_rendered}")
+
+
 def main() -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / (
@@ -725,6 +1068,10 @@ def main() -> int:
     test_drop_out_of_window()
     test_singular_pin_outside_window()
     test_idempotence()
+    test_codex_code_mode_host()
+    test_stale_pin_warning_covers_every_tool()
+    test_github_retries_transient_failures()
+    test_platform_sha_attrset_is_not_claude_specific()
     print("ok")
     return 0
 
