@@ -66,8 +66,40 @@ fn validate_zfs_mount_root(root: &Path, directory: &std::fs::File) -> Result<(),
         .metadata()
         .map_err(|error| format!("failed to restat ZFS mount root {root:?}: {error}"))?;
     let uid = unsafe { libc::geteuid() };
-    let gid = unsafe { libc::getegid() };
-    if metadata.uid() != uid || metadata.gid() != gid || metadata.mode() & 0o022 != 0 {
+    // The property this guard must establish is that *no principal other than
+    // the daemon can modify the contents of the mount root* — creating,
+    // renaming, or removing entries inside a directory requires write
+    // permission on that directory. Two conditions are necessary and together
+    // sufficient for that:
+    //
+    //   * `st_uid == geteuid()` — the daemon is the owner, so it is the only
+    //     non-root principal that can `chmod`/`chown` the root back open, and
+    //     the owner-write bit belongs to the daemon itself. A local attacker
+    //     cannot fabricate this: only root may `chown` a directory to another
+    //     uid, and the sticky bit on the world-writable parents this root
+    //     lives under (`/tmp`) stops the root itself from being swapped.
+    //   * `mode & 0o022 == 0` — neither the owning group nor other may write.
+    //
+    // The group *identity* is deliberately not constrained. Once the
+    // group-write bit is clear, no member of the owning group gains the
+    // ability to plant or remove entries, so which group owns the root cannot
+    // affect this guard's property — and the read/execute bits it does leave
+    // available (`0o055`) are unaffected by the gid either way. A previous
+    // `st_gid == getegid()` conjunct was therefore redundant for the stated
+    // invariant while being actively wrong in portability terms: directory
+    // group ownership is *inherited from the parent* under BSD semantics
+    // (macOS always, and on Linux under any setgid parent, which is the norm
+    // for shared project and scratch trees), so a root the daemon legitimately
+    // owns routinely carries the parent's group rather than the daemon's egid.
+    // That made the check fail closed on directories it was never meant to
+    // reject. See `open(2)`/`mkdir(2)` group-inheritance rules:
+    // https://man.freebsd.org/cgi/man.cgi?query=mkdir&sektion=2
+    //
+    // A setgid root is likewise harmless here: it can only propagate its group
+    // to newly created children, and every child staged by
+    // `prepare_created_temporary_zfs_mountpoint_in` is explicitly `fchown`ed to
+    // the daemon's (euid, egid) and `fchmod`ed to 0o755 before it is used.
+    if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
         return Err(format!(
             "ZFS mount root {root:?} is not owned by the daemon with non-writable group/other permissions"
         ));
@@ -153,8 +185,25 @@ fn directory_identity_at(
     if status.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err("protected temporary ZFS mountpoint is no longer a directory".to_string());
     }
+    // `libc::stat::st_dev` is `dev_t`, whose width is platform-specific: it is
+    // `i32` on Apple platforms and `u64` on Linux/glibc. The *expected* identity
+    // this value is compared against is produced by
+    // `CreatedTemporaryZfsMountpoint::identity()`, which goes through
+    // `std::os::unix::fs::MetadataExt::dev()`. That accessor is defined as
+    // `st_dev as u64` on every unix target, so performing the identical widening
+    // cast here keeps the two code paths numerically identical (including the
+    // sign extension Apple's signed `dev_t` implies). Anything else would let
+    // the TOCTOU guard in `remove_created_temporary_zfs_mountpoint` compare two
+    // different encodings of the same device and silently stop guarding a
+    // privileged `unlinkat(AT_REMOVEDIR)`.
+    //
+    // On Linux the cast is a no-op, which clippy flags as `unnecessary_cast`;
+    // the allow is scoped to this one binding because the cast is load-bearing
+    // on Apple targets and value-defining on all of them.
+    #[allow(clippy::unnecessary_cast)]
+    let device = status.st_dev as u64;
     Ok(DirectoryIdentity {
-        device: status.st_dev,
+        device,
         inode: status.st_ino,
     })
 }
@@ -2868,6 +2917,180 @@ exit 1
             "unexpected mountpoint authorization error: {error}; log={}",
             log.display()
         );
+    }
+
+    /// Returns a gid the process is a member of but which is *not* its
+    /// effective gid, or `None` when the process has no such supplementary
+    /// group. A non-root owner may `chown` a file's group to any gid in its own
+    /// group set, so such a gid is the portable way to build a directory the
+    /// daemon owns under a group that is not its egid.
+    fn supplementary_gid_other_than_egid() -> Option<libc::gid_t> {
+        let egid = unsafe { libc::getegid() };
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if count <= 0 {
+            return None;
+        }
+        let mut groups = vec![0 as libc::gid_t; count as usize];
+        // SAFETY: the buffer holds exactly the `count` entries the kernel just
+        // reported, and `getgroups` writes at most that many.
+        let written = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        if written < 0 {
+            return None;
+        }
+        groups.truncate(written as usize);
+        groups.into_iter().find(|gid| *gid != egid)
+    }
+
+    /// The mount-root guard must key on *write authority* — daemon ownership
+    /// plus a non-group/other-writable mode — and must not additionally demand
+    /// that the root's group equal the daemon's effective gid. Directory group
+    /// ownership is inherited from the parent under BSD semantics (always on
+    /// macOS, and on Linux beneath any setgid parent), so a legitimately
+    /// daemon-owned root routinely carries a foreign group. Demanding equality
+    /// made the daemon fail closed on its own mount roots.
+    #[test]
+    fn protected_zfs_mount_root_accepts_a_foreign_group_but_never_group_write() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let log = write_zfs_operation_test_log(
+            "zfs-mount-root-group-policy",
+            "verifies mount-root acceptance keys on write authority, not on group identity\n",
+        );
+        let _failure_log = FailureLog(&log);
+
+        let Some(foreign_gid) = supplementary_gid_other_than_egid() else {
+            // Nothing to assert on a host where the test user has no
+            // supplementary group; the guard is unchanged in that case.
+            return;
+        };
+        let egid = unsafe { libc::getegid() };
+        let temp = tempfile::tempdir().expect("create temporary ZFS root parent");
+        let mount_root = temp.path().join("ah-zfs-clones");
+        std::fs::create_dir(&mount_root).expect("create protected mount root");
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o755))
+            .expect("protect mount root");
+        let root_c = CString::new(mount_root.as_os_str().as_encoded_bytes())
+            .expect("mount root path without interior NUL");
+        // `chown(-1, gid)` leaves the owner untouched, so the root stays
+        // daemon-owned while acquiring a group the daemon's egid is not.
+        assert_eq!(
+            unsafe { libc::chown(root_c.as_ptr(), libc::uid_t::MAX, foreign_gid) },
+            0,
+            "failed to regroup mount root: {}; log={}",
+            std::io::Error::last_os_error(),
+            log.display()
+        );
+        let regrouped = std::fs::symlink_metadata(&mount_root).expect("stat regrouped mount root");
+        assert_eq!(
+            regrouped.gid(),
+            foreign_gid,
+            "fixture failed to install a foreign group; log={}",
+            log.display()
+        );
+        assert_ne!(
+            regrouped.gid(),
+            egid,
+            "fixture group must differ from the daemon egid; log={}",
+            log.display()
+        );
+
+        let dataset = "pool/work-ah_foreign_group";
+        let accepted = prepare_temporary_zfs_mountpoint_in(&mount_root, dataset);
+
+        // Same foreign group, but now group-writable: members of that group
+        // could plant or remove entries, so the root must be refused.
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o775))
+            .expect("make regrouped mount root group-writable");
+        let group_writable = prepare_temporary_zfs_mountpoint_in(&mount_root, "pool/work-ah_gw");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "egid={egid}\nforeign_gid={foreign_gid}\naccepted={accepted:?}\ngroup_writable={group_writable:?}"
+                )
+            })
+            .expect("append mount-root group policy log");
+
+        let accepted = accepted.unwrap_or_else(|error| {
+            panic!(
+                "daemon-owned, non-group-writable mount root with an inherited group must be accepted: {error}; log={}",
+                log.display()
+            )
+        });
+        assert!(
+            accepted.starts_with(&mount_root),
+            "staged mountpoint escaped the mount root; log={}",
+            log.display()
+        );
+        let error = group_writable.expect_err("group-writable mount root must still fail closed");
+        assert!(
+            error.contains("not owned by the daemon with non-writable group/other permissions"),
+            "unexpected group-writable rejection: {error}; log={}",
+            log.display()
+        );
+
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o755))
+            .expect("restore mount root mode for cleanup");
+        remove_temporary_zfs_mountpoint_in(&mount_root, dataset)
+            .expect("remove staged mountpoint through protected parent");
+    }
+
+    /// `DirectoryIdentity` is produced by two different syscall paths that are
+    /// compared against each other in the TOCTOU guard protecting a privileged
+    /// `unlinkat(AT_REMOVEDIR)`: `directory_identity_at` reads a raw
+    /// `libc::stat`, while `CreatedTemporaryZfsMountpoint::identity` reads
+    /// `std::os::unix::fs::MetadataExt`. `libc::stat::st_dev` is a
+    /// platform-width `dev_t` (`i32` on Apple, `u64` on Linux), so the two
+    /// paths only agree if the raw value is widened exactly the way std widens
+    /// it. If they ever disagree the guard silently stops guarding, because
+    /// every comparison reports "identity changed" — or, worse under a future
+    /// refactor, fails to notice a real change.
+    #[test]
+    fn directory_identity_agrees_between_the_raw_stat_and_std_metadata_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = write_zfs_operation_test_log(
+            "directory-identity-path-agreement",
+            "verifies fstatat-derived and MetadataExt-derived directory identities are equal\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("create identity agreement tempdir");
+        let mount_root = temp.path().join("ah-zfs-clones");
+        std::fs::create_dir(&mount_root).expect("create protected mount root");
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o700))
+            .expect("protect mount root");
+        let dataset = "pool/work-ah_identity_agreement";
+        let staging = prepare_created_temporary_zfs_mountpoint_in(&mount_root, dataset)
+            .expect("prepare exact staging directory");
+
+        let from_std = staging.identity().expect("std metadata identity");
+        let from_raw_stat = directory_identity_at(&staging.parent, &staging.component)
+            .expect("raw fstatat identity");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "from_std={from_std:?}\nfrom_raw_stat={from_raw_stat:?}"
+                )
+            })
+            .expect("append identity agreement log");
+
+        assert_eq!(
+            from_raw_stat,
+            from_std,
+            "the two directory identity paths disagree, disabling the pre-unlinkat TOCTOU guard; log={}",
+            log.display()
+        );
+        // The guard itself must therefore accept the directory it just staged.
+        staging.remove().expect("identity-guarded removal of the staged directory");
     }
 
     #[test]
