@@ -80,7 +80,17 @@ pub fn posix_errno_to_win32(errno: u32) -> u32 {
         38 => 120,  // ENOSYS -> ERROR_CALL_NOT_IMPLEMENTED
         39 => 145,  // ENOTEMPTY -> ERROR_DIR_NOT_EMPTY
         40 => 1921, // ELOOP -> ERROR_CANT_RESOLVE_FILENAME
-        95 => 50,   // ENOTSUP -> ERROR_NOT_SUPPORTED
+        // EREMOTE -> ERROR_NOT_SUPPORTED.  This is the interpose
+        // `FORWARDING_UNAVAILABLE` decline (see
+        // `agentharborfs_proto::FORWARDING_UNAVAILABLE_ERRNO`).  It only
+        // reaches an application when the per-file KBP fallback is
+        // unavailable, i.e. when there is no verifiably-live device map
+        // to route the retry through — see `super::kbp_fallback`.  Map it
+        // to a specific, diagnosable code rather than letting it fall
+        // into ERROR_GEN_FAILURE, which is the masked-errno trap that has
+        // cost this project several misdiagnoses.
+        66 => 50,
+        95 => 50, // ENOTSUP -> ERROR_NOT_SUPPORTED
         // Unknown errno: a generic failure, NOT a claim about implementedness.
         _ => ERROR_GEN_FAILURE,
     }
@@ -183,6 +193,9 @@ pub fn posix_errno_to_ntstatus(errno: u32) -> i32 {
         38 => STATUS_NOT_IMPLEMENTED, // ENOSYS
         39 => STATUS_DIRECTORY_NOT_EMPTY,
         40 => STATUS_OBJECT_NAME_INVALID,
+        // EREMOTE — the interpose `FORWARDING_UNAVAILABLE` decline; see
+        // the Win32 twin above for why it gets an explicit arm.
+        66 => STATUS_NOT_SUPPORTED,
         95 => STATUS_NOT_SUPPORTED, // ENOTSUP
         _ => STATUS_UNSUCCESSFUL,
     }

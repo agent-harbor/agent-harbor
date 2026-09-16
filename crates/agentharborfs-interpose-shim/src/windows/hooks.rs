@@ -542,13 +542,36 @@ fn should_skip_path(path: &str) -> bool {
 /// `"CreateFileW"`, `"CreateFile2"`, etc.  `raw_path` is the path the
 /// application originally provided (pre-canonicalisation); `abs_path` is
 /// the workspace-absolute form the daemon will consume.
+/// What the caller of [`fd_open_via_daemon`] must do next.
+///
+/// The `Declined` arm exists because the shim cannot itself reach the
+/// KBP mount: the only route is the hook's own `call_next!`, whose
+/// trampoline pointer lives in the hook body.  See
+/// `super::kbp_fallback` for why calling the unhooked API on the
+/// *original* path is an open "via the mount" and not a real syscall,
+/// and for the fail-closed gate that makes that true.
+pub(super) enum FdOpenOutcome {
+    /// Forwarding succeeded (or failed in a way the application must
+    /// see).  Return this HANDLE verbatim; `SetLastError` has already
+    /// been applied for the failure case.
+    Handle(HANDLE),
+    /// `fd_open` declined forwarding for this one file
+    /// (`FORWARDING_UNAVAILABLE`) **and** the KBP mount is verifiably
+    /// reachable.  The hook must pass the original call through to the
+    /// next hook / the real API, which resolves into the mount via the
+    /// §5.8 device map.  Specified by `AgentHarborFS-Core.md`
+    /// § "Per-file fallback (KBP only, never real syscalls)"; asserted by
+    /// `AgentHarborFS-Core-Testing.md` T8.
+    Declined,
+}
+
 unsafe fn fd_open_via_daemon(
     api: &'static str,
     raw_path: &str,
     abs_path: &str,
     desired_access: u32,
     creation_disposition: u32,
-) -> HANDLE {
+) -> FdOpenOutcome {
     let posix_flags = win32_to_posix_flags(desired_access, creation_disposition);
     let request = Request::fd_open(abs_path.to_string(), posix_flags, 0o644);
     match send_daemon_request(request) {
@@ -571,9 +594,40 @@ unsafe fn fd_open_via_daemon(
                 super::handle_map::HandleKind::File,
                 resp.fd_id,
             );
-            handle
+            FdOpenOutcome::Handle(handle)
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
+            // `FORWARDING_UNAVAILABLE` is a negotiation outcome, not a
+            // failure: the specified response is to open this one file
+            // through the KBP mount.  Only take that route when the
+            // device map is verifiably live — otherwise the pass-through
+            // would reach the host workspace, which would be a sandbox
+            // escape.  See `super::kbp_fallback`.
+            if super::kbp_fallback::is_forwarding_declined(resp) {
+                if super::kbp_fallback::kbp_fallback_available() {
+                    log_hook_str(
+                        api,
+                        Some(raw_path),
+                        Some(abs_path),
+                        "KbpFallback",
+                        Outcome::Ok,
+                    );
+                    return FdOpenOutcome::Declined;
+                }
+                // Fail closed. The application sees ERROR_NOT_SUPPORTED
+                // (the mapping for this errno), which is diagnosable and
+                // distinct from the generic failure below.
+                let code = daemon_error_to_win32(resp);
+                log_hook_str(
+                    api,
+                    Some(raw_path),
+                    Some(abs_path),
+                    "KbpFallbackUnavailable",
+                    Outcome::Error(code),
+                );
+                set_last_error(code);
+                return FdOpenOutcome::Handle(INVALID_HANDLE_VALUE);
+            }
             let code = daemon_error_to_win32(resp);
             log_hook_str(
                 api,
@@ -583,7 +637,7 @@ unsafe fn fd_open_via_daemon(
                 Outcome::Error(code),
             );
             set_last_error(code);
-            INVALID_HANDLE_VALUE
+            FdOpenOutcome::Handle(INVALID_HANDLE_VALUE)
         }
         Some(Ok(_)) => {
             log_hook_str(
@@ -595,7 +649,7 @@ unsafe fn fd_open_via_daemon(
             );
             // Unexpected response variant; treat as error.
             set_last_error(ERROR_GEN_FAILURE);
-            INVALID_HANDLE_VALUE
+            FdOpenOutcome::Handle(INVALID_HANDLE_VALUE)
         }
         Some(Err(_)) | None => {
             log_hook_str(
@@ -608,7 +662,7 @@ unsafe fn fd_open_via_daemon(
             // Daemon unreachable or transport failure. Per AgentHarborFS.md:127-134,
             // NEVER fall back to the unhooked CreateFileW — fail the call.
             set_last_error(ERROR_GEN_FAILURE);
-            INVALID_HANDLE_VALUE
+            FdOpenOutcome::Handle(INVALID_HANDLE_VALUE)
         }
     }
 }
@@ -620,13 +674,19 @@ fn daemon_error_to_errno(response: &Response) -> u32 {
     }
 }
 
+/// Returns `Some(fd_or_minus_one)` when the CRT hook must report that
+/// result, or `None` when `fd_open` declined forwarding for this one file
+/// (`FORWARDING_UNAVAILABLE`) **and** the KBP mount is verifiably
+/// reachable — in which case the caller passes the call through to the
+/// real CRT `_open`, which resolves into the AgentHarborFS branch via the
+/// §5.8 device map.  See `super::kbp_fallback`.
 unsafe fn crt_fd_open_via_daemon(
     api: &'static str,
     raw_path: &str,
     abs_path: &str,
     oflag: i32,
     pmode: i32,
-) -> i32 {
+) -> Option<i32> {
     let posix_flags = crt_to_posix_flags(oflag);
     let mode = if (oflag & CRT_O_CREAT) != 0 {
         (pmode as u32) & 0o7777
@@ -650,7 +710,7 @@ unsafe fn crt_fd_open_via_daemon(
                     "FdOpen",
                     Outcome::Error(CRT_EIO),
                 );
-                return -1;
+                return Some(-1);
             };
 
             let fd_flags = crt_open_osfhandle_flags(oflag);
@@ -667,7 +727,7 @@ unsafe fn crt_fd_open_via_daemon(
                     "FdOpen",
                     Outcome::Error(CRT_EIO),
                 );
-                return -1;
+                return Some(-1);
             }
 
             super::handle_map::get().register(
@@ -677,9 +737,34 @@ unsafe fn crt_fd_open_via_daemon(
                 resp.fd_id,
             );
             log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
-            fd
+            Some(fd)
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
+            // `FORWARDING_UNAVAILABLE`: per-file KBP fallback, gated on
+            // positive evidence that the device map is live.  See
+            // `super::kbp_fallback`.
+            if super::kbp_fallback::is_forwarding_declined(resp) {
+                if super::kbp_fallback::kbp_fallback_available() {
+                    log_hook_str(
+                        api,
+                        Some(raw_path),
+                        Some(abs_path),
+                        "KbpFallback",
+                        Outcome::Ok,
+                    );
+                    return None;
+                }
+                let errno = daemon_error_to_errno(resp);
+                unsafe { set_crt_errno(errno) };
+                log_hook_str(
+                    api,
+                    Some(raw_path),
+                    Some(abs_path),
+                    "KbpFallbackUnavailable",
+                    Outcome::Error(errno),
+                );
+                return Some(-1);
+            }
             let errno = daemon_error_to_errno(resp);
             unsafe { set_crt_errno(errno) };
             log_hook_str(
@@ -689,7 +774,7 @@ unsafe fn crt_fd_open_via_daemon(
                 "FdOpen",
                 Outcome::Error(errno),
             );
-            -1
+            Some(-1)
         }
         Some(Ok(_)) => {
             unsafe { set_crt_errno(CRT_EIO) };
@@ -700,7 +785,7 @@ unsafe fn crt_fd_open_via_daemon(
                 "FdOpen",
                 Outcome::Error(CRT_EIO),
             );
-            -1
+            Some(-1)
         }
         Some(Err(_)) | None => {
             unsafe { set_crt_errno(CRT_EIO) };
@@ -711,7 +796,7 @@ unsafe fn crt_fd_open_via_daemon(
                 "FdOpen",
                 Outcome::Error(CRT_EIO),
             );
-            -1
+            Some(-1)
         }
     }
 }
@@ -819,7 +904,11 @@ unsafe fn msvcrt_open_impl(
         }
     };
 
-    Some(unsafe { crt_fd_open_via_daemon(api, raw_path, &abs_path, oflag, pmode) })
+    // `None` propagates two distinct meanings to the hook, both of which
+    // want the same action (pass through to the real CRT `_open`):
+    // "not our path" from the checks above, and "declined for this file,
+    // open it via the KBP mount" from `crt_fd_open_via_daemon`.
+    unsafe { crt_fd_open_via_daemon(api, raw_path, &abs_path, oflag, pmode) }
 }
 
 unsafe fn msvcrt_mkdir_impl(api: &'static str, raw_path: &str) -> Option<i32> {
@@ -979,7 +1068,20 @@ stackable_hooks::hook! {
             }
         };
 
-        fd_open_via_daemon("CreateFileW", &path, &abs_path, dwDesiredAccess, dwCreationDisposition)
+        match fd_open_via_daemon(
+            "CreateFileW", &path, &abs_path, dwDesiredAccess, dwCreationDisposition,
+        ) {
+            FdOpenOutcome::Handle(h) => h,
+            // Declined for this one file, and the §5.8 device map is
+            // verifiably live — so this pass-through resolves into the
+            // AgentHarborFS branch, not onto the host.  T8's "same app can
+            // still open via mount".
+            FdOpenOutcome::Declined => stackable_hooks::call_next!(
+                lpFileName, dwDesiredAccess, dwShareMode,
+                lpSecurityAttributes, dwCreationDisposition,
+                dwFlagsAndAttributes, hTemplateFile
+            ),
+        }
     }
 }
 
@@ -1025,13 +1127,20 @@ stackable_hooks::hook! {
             }
         };
 
-        fd_open_via_daemon(
+        match fd_open_via_daemon(
             "CreateFileA",
             &path,
             &abs_path,
             dwDesiredAccess,
             dwCreationDisposition,
-        )
+        ) {
+            FdOpenOutcome::Handle(h) => h,
+            FdOpenOutcome::Declined => stackable_hooks::call_next!(
+                lpFileName, dwDesiredAccess, dwShareMode,
+                lpSecurityAttributes, dwCreationDisposition,
+                dwFlagsAndAttributes, hTemplateFile
+            ),
+        }
     }
 }
 
@@ -1072,7 +1181,15 @@ stackable_hooks::hook! {
             }
         };
 
-        fd_open_via_daemon("CreateFile2", &path, &abs_path, dwDesiredAccess, dwCreationDisposition)
+        match fd_open_via_daemon(
+            "CreateFile2", &path, &abs_path, dwDesiredAccess, dwCreationDisposition,
+        ) {
+            FdOpenOutcome::Handle(h) => h,
+            FdOpenOutcome::Declined => stackable_hooks::call_next!(
+                lpFileName, dwDesiredAccess, dwShareMode,
+                dwCreationDisposition, pCreateExParams
+            ),
+        }
     }
 }
 

@@ -1278,6 +1278,24 @@ const PROPAGATED_ENV_VARS: &[&str] = &[
     // wrongly denied by M4 (the shim in the exec'd `touch.exe` would
     // see CARVEOUT_ROOTS empty).
     super::ENV_INTERPOSE_CARVEOUT,
+    // T8's per-file KBP fallback (`AgentHarborFS-Core-Testing.md`:19).
+    // Same MSYS2-bash env-strip issue as the two above, and the same
+    // consequence shape: without these, a grandchild that receives a
+    // `FORWARDING_UNAVAILABLE` decline has no way to know a device map
+    // exists, so it fails the open closed instead of satisfying it
+    // through the mount. Observed exactly that way — `bash` satisfied the
+    // fallback while the `od.exe` it spawned logged
+    // `req=gate:no-kbp-env` and returned STATUS_NOT_SUPPORTED.
+    //
+    // Propagating a *permission* into a child is only safe because it is
+    // not trusted on its own: before its first fallback the shim calls
+    // `QueryDosDeviceW` and requires the drive to actually resolve to the
+    // handed-over NT target in **its own** process (see
+    // `super::kbp_fallback`). A grandchild that somehow lacks the device
+    // map therefore still fails closed — the variable grants nothing by
+    // itself.
+    super::kbp_fallback::ENV_KBP_DRIVE,
+    super::kbp_fallback::ENV_KBP_DEVICE,
 ];
 
 /// Build a UTF-16 environment block (`KEY=VALUE\0KEY=VALUE\0\0`) that

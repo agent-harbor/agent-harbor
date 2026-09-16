@@ -282,6 +282,12 @@ fn fs_error_to_errno(e: &agentharborfs_core::error::FsError) -> u32 {
         FsError::TooManySymlinks => libc::ELOOP as u32,
         FsError::NameTooLong => libc::ENAMETOOLONG as u32,
         FsError::CrossDeviceLink => libc::EXDEV as u32,
+        // Interpose forwarding declined for one file. Carried on the wire
+        // as a dedicated errno so the shim can tell "open this file via
+        // the mount" from "fail" — see
+        // `agentharborfs_proto::FORWARDING_UNAVAILABLE_ERRNO` and the
+        // `forwarding_unavailable_errno_is_unique` test below.
+        FsError::ForwardingUnavailable => agentharborfs_core::error::FORWARDING_UNAVAILABLE_ERRNO,
         FsError::Io(_) => libc::EIO as u32,
     }
 }
@@ -311,7 +317,9 @@ fn fs_error_to_errno(e: &agentharborfs_core::error::FsError) -> u32 {
         FsError::TooManySymlinks => 40,      // ELOOP
         FsError::NameTooLong => 36,          // ENAMETOOLONG
         FsError::CrossDeviceLink => 18,      // EXDEV
-        FsError::Io(_) => 5,                 // EIO
+        // See the `#[cfg(unix)]` twin above.
+        FsError::ForwardingUnavailable => agentharborfs_core::error::FORWARDING_UNAVAILABLE_ERRNO,
+        FsError::Io(_) => 5, // EIO
     }
 }
 
@@ -737,13 +745,10 @@ impl AgentHarborFsDaemon {
                 // Windows this is mandatory: see
                 // `agentharborfs_core::config::default_case_sensitivity_for_host`.
                 case_sensitivity: agentharborfs_core::config::default_case_sensitivity_for_host(),
-                interpose: InterposeConfig {
-                    enabled: true,
-                    max_copy_bytes: 64 * 1024 * 1024, // 64MB
-                    require_reflink: false,
-                    allow_windows_reparse: false,
-                    safety_net_subst: true,
-                },
+                // One place for the interpose knobs, instead of four
+                // copies of the same literal that agreed by luck. See
+                // `InterposeConfig::for_interpose_session`.
+                interpose: InterposeConfig::for_interpose_session(),
                 security: SecurityPolicy {
                     enforce_posix_permissions: true,
                     default_uid: owner_uid,
@@ -774,13 +779,10 @@ impl AgentHarborFsDaemon {
                 // Windows this is mandatory: see
                 // `agentharborfs_core::config::default_case_sensitivity_for_host`.
                 case_sensitivity: agentharborfs_core::config::default_case_sensitivity_for_host(),
-                interpose: InterposeConfig {
-                    enabled: true,
-                    max_copy_bytes: 64 * 1024 * 1024, // 64MB
-                    require_reflink: false,
-                    allow_windows_reparse: false,
-                    safety_net_subst: true,
-                },
+                // One place for the interpose knobs, instead of four
+                // copies of the same literal that agreed by luck. See
+                // `InterposeConfig::for_interpose_session`.
+                interpose: InterposeConfig::for_interpose_session(),
                 security: SecurityPolicy {
                     enforce_posix_permissions: true,
                     default_uid: Self::effective_uid(),
@@ -899,13 +901,10 @@ impl AgentHarborFsDaemon {
                 // Windows this is mandatory: see
                 // `agentharborfs_core::config::default_case_sensitivity_for_host`.
                 case_sensitivity: agentharborfs_core::config::default_case_sensitivity_for_host(),
-                interpose: InterposeConfig {
-                    enabled: true,
-                    max_copy_bytes: 64 * 1024 * 1024, // 64MB
-                    require_reflink: false,
-                    allow_windows_reparse: false,
-                    safety_net_subst: true,
-                },
+                // One place for the interpose knobs, instead of four
+                // copies of the same literal that agreed by luck. See
+                // `InterposeConfig::for_interpose_session`.
+                interpose: InterposeConfig::for_interpose_session(),
                 security: SecurityPolicy {
                     enforce_posix_permissions: true,
                     default_uid: owner_uid,
@@ -937,13 +936,10 @@ impl AgentHarborFsDaemon {
                 // Windows this is mandatory: see
                 // `agentharborfs_core::config::default_case_sensitivity_for_host`.
                 case_sensitivity: agentharborfs_core::config::default_case_sensitivity_for_host(),
-                interpose: InterposeConfig {
-                    enabled: true,
-                    max_copy_bytes: 64 * 1024 * 1024, // 64MB
-                    require_reflink: false,
-                    allow_windows_reparse: false,
-                    safety_net_subst: true,
-                },
+                // One place for the interpose knobs, instead of four
+                // copies of the same literal that agreed by luck. See
+                // `InterposeConfig::for_interpose_session`.
+                interpose: InterposeConfig::for_interpose_session(),
                 security: SecurityPolicy {
                     enforce_posix_permissions: true,
                     default_uid: owner_uid,
@@ -5723,6 +5719,27 @@ pub(crate) fn windows_fd_open(
                     format!("fd_open(windows): unsupported open of '{}'", path_str),
                     posix_errno::EIO,
                 ),
+                // `FORWARDING_UNAVAILABLE`, the last rung of the copy-up
+                // ladder in `AgentHarborFS-Core.md` § "Interpose / FD
+                // forwarding control-plane".  This is a *negotiation
+                // outcome*, not a failure: the shim is expected to open
+                // this one file through the mounted AgentHarborFS volume
+                // (KBP) instead — see `AgentHarborFS-Core.md:54` and
+                // `AgentHarborFS-Core-Testing.md` T8.  It therefore gets
+                // its own wire errno, distinct from the `EIO` that
+                // `Unsupported` carries; collapsing the two is what made
+                // a >`max_copy_bytes` first open a hard `EIO` on Windows
+                // and T8 unimplementable there.
+                FsError::ForwardingUnavailable => (
+                    format!(
+                        "fd_open(windows): FORWARDING_UNAVAILABLE for '{}' \
+                         (over interpose.max_copy_bytes with no clone-capable \
+                         backstore); the shim should fall back to the mounted \
+                         AgentHarborFS volume for this file",
+                        path_str
+                    ),
+                    agentharborfs_core::error::FORWARDING_UNAVAILABLE_ERRNO,
+                ),
                 _ => (
                     format!("fd_open(windows): {:?} for '{}'", e, path_str),
                     posix_errno::EIO,
@@ -6009,5 +6026,66 @@ mod error_translation_tests {
             }
         }
         assert_eq!(assert_error_type(Err(FsError::TooManyOpenFiles)), 24);
+    }
+
+    /// `FORWARDING_UNAVAILABLE` must be the **only** `FsError` that maps to
+    /// its wire errno.
+    ///
+    /// The shim's entire T8 decision keys on that number (see
+    /// `agentharborfs-interpose-shim`'s `windows::kbp_fallback::
+    /// is_forwarding_declined`): if any other error shared it, an
+    /// unrelated failure would be read as "forwarding declined for this
+    /// file" and silently routed to the mount instead of surfacing.
+    ///
+    /// This test exists because the obvious choice, `ENOTSUP` (95), is
+    /// already taken by `FsError::Unsupported` — the collision was
+    /// caught here rather than in production. Adding a new `FsError`
+    /// variant that reuses 66 will fail this test.
+    #[test]
+    fn forwarding_unavailable_errno_is_unique() {
+        use agentharborfs_core::error::FORWARDING_UNAVAILABLE_ERRNO;
+
+        // Every variant except `ForwardingUnavailable` itself. Listed
+        // explicitly rather than iterated because `FsError` is not an
+        // enumerable enum — and listing it means adding a variant forces
+        // a visit to this test.
+        let others = [
+            FsError::NotFound,
+            FsError::AlreadyExists,
+            FsError::AccessDenied,
+            FsError::OperationNotPermitted,
+            FsError::InvalidArgument,
+            FsError::InvalidName,
+            FsError::NotADirectory,
+            FsError::IsADirectory,
+            FsError::Busy,
+            FsError::DirectoryNotEmpty,
+            FsError::TooManyOpenFiles,
+            FsError::BadFileDescriptor,
+            FsError::NoSpace,
+            FsError::Unsupported,
+            FsError::NotImplemented,
+            FsError::PathOutsideWorkspace,
+            FsError::ReadOnlyFilesystem,
+            FsError::TooManySymlinks,
+            FsError::NameTooLong,
+            FsError::CrossDeviceLink,
+            FsError::Io(std::io::Error::other("x")),
+        ];
+
+        assert_eq!(
+            fs_error_to_errno(&FsError::ForwardingUnavailable),
+            FORWARDING_UNAVAILABLE_ERRNO,
+            "the decline must travel on its own errno"
+        );
+        for e in &others {
+            assert_ne!(
+                fs_error_to_errno(e),
+                FORWARDING_UNAVAILABLE_ERRNO,
+                "{e:?} collides with FORWARDING_UNAVAILABLE_ERRNO \
+                 ({FORWARDING_UNAVAILABLE_ERRNO}); the shim would read it as \
+                 a per-file KBP fallback request"
+            );
+        }
     }
 }
