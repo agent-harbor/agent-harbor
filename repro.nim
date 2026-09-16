@@ -57,6 +57,37 @@
 import std/[os, strutils]
 import repro_project_dsl
 
+# Every package this recipe names in ``uses:`` is imported here, one module
+# per package, BEFORE the ``package`` macro fires below.
+#
+# This is load-bearing rather than tidy. Provisioning metadata reaches a
+# ``uses:`` entry through ``toInterfaceToolUse``, which walks the packages
+# registered IN THIS PROVIDER's process — so a package whose module was never
+# imported resolves as a bare selector with no realization, and the dev-env
+# activation degrades to the ambient PATH with a warning. That degradation is
+# deliberate (one unprovisionable tool must not cost you a shell), which is
+# exactly what makes a missing import hard to spot: the environment still
+# works, it just silently stops being the one the recipe describes.
+#
+# Imported individually rather than through
+# ``repro_dsl_stdlib/catalog_registry`` so this provider compiles the six-odd
+# modules it actually uses instead of the whole catalog — the same rule
+# ``reprobuild-packages`` states as "do not add aggregate imports that make
+# every package part of every provider compile".
+import repro_dsl_stdlib/packages/rustc
+import repro_dsl_stdlib/packages/cargo
+import repro_dsl_stdlib/packages/rustfmt
+import repro_dsl_stdlib/packages/clippy
+import repro_dsl_stdlib/packages/cargo_nextest
+import repro_dsl_stdlib/packages/python3
+import repro_dsl_stdlib/packages/just
+import repro_dsl_stdlib/packages/node
+import repro_dsl_stdlib/packages/uv
+import repro_dsl_stdlib/packages/prek
+import repro_dsl_stdlib/packages/shfmt
+import repro_dsl_stdlib/packages/addlicense
+import repro_dsl_stdlib/packages/jq
+
 package agentHarbor:
   ## Pinned, content-addressed realizations out of the Reprobuild store.
   ##
@@ -94,6 +125,25 @@ package agentHarbor:
     ## The Justfile itself. Recipes run inside the activated environment,
     ## so ``just`` has to come from it too.
     "just >=1"
+
+    ## The Node stack. ``yarn`` is PnP here, and the WebUI and Electron
+    ## builds both run through it.
+    "node >=24"
+
+    ## ``uv`` drives the bench and script Python closure. The catalog pin
+    ## was behind this repo's; bumping it was part of this campaign, and
+    ## both Windows digests now match the ones
+    ## ``toolchain-versions.env`` had harvested independently.
+    "uv >=0.9"
+
+    ## The contributor gate: ``prek run`` reads the same
+    ## ``.pre-commit-config.yaml`` as pre-commit but needs no Python
+    ## environment of its own, ``shfmt`` and ``addlicense`` are hooks in
+    ## it, and ``jq`` is used by several scripts the recipes call.
+    "prek >=0.3"
+    "shfmt >=3.12"
+    "addlicense >=1.2"
+    "jq >=1.7"
 
   devEnv:
     ## ``AH_DEV_MODE`` selects the worktree-isolated daemon paths. The nix
