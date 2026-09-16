@@ -95,6 +95,16 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   endpoint; the GUI's existing process-discovery logic
   ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_PID File and Port
   Discovery_) extends naturally.
+- **Zero-ceremony fleet membership**: whenever the daemon is running and the
+  user holds a platform session, the daemon enrolls this host with that server
+  automatically — no `ah enroll install`, no pasted bootstrap token. See
+  _Automatic fleet enrollment_ below and
+  [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine).
+- **Modes, not installs**: the service artifacts are laid down once by the
+  installer/OS package; what the user chooses afterwards is which modes are
+  live. The two that onboarding asks about — "start at startup" and "accept
+  remote tasks" — are a per-user registration and a data row respectively, so
+  neither costs a privilege prompt. See _Resident modes_ below.
 
 ## Non-goals
 
@@ -104,8 +114,14 @@ demand, with the same lifecycle that `ah acp` already proves out**.
 - **Multi-user / shared daemons.** One daemon per OS user. Permissions
   on the UDS remain `0o600` as in
   [`acp.rs:1161`](../../crates/ah-cli/src/acp.rs).
-- **System-level service installation.** No automatic systemd unit,
-  launchd plist, or Windows service. Spawning is the CLI's job.
+- **Installing services from the CLI or the onboarding wizard.** System-scope
+  services are the installer's and the OS package's job, and they are already
+  handled there ([Packaging.md](Packaging.md)). On-demand spawn remains the
+  floor: a fresh install with every mode off still works the first time any
+  `ah` command runs. What this spec adds is the **activation** of modes on
+  already-installed software — a per-user login registration and a data row,
+  neither of which is a system-wide LaunchDaemon, a root systemd unit, or a
+  privileged operation. See _Resident modes_ below.
 - **Changing the REST contract.** This spec adds endpoints (AHR
   streaming) and clarifies who hosts them; it does not redesign
   [REST-Service/API.md](REST-Service/API.md).
@@ -526,6 +542,169 @@ This mirrors the executor-enrollment streaming model: a worker
 produces events locally; a long-lived coordinator forwards them
 reliably to the central authority.
 
+## Automatic fleet enrollment
+
+The daemon is already the process that holds this machine's long-lived state and
+outlives any single `ah` command. That makes it the right — and the only
+sensible — owner of the machine's membership in the user's fleet.
+
+**Rule:** while the daemon is running and a platform session exists for a server
+(established by `ah login`), the daemon keeps this host enrolled as an executor
+of that server. The enrollment comes up with the daemon and goes away with it.
+The full mechanism — self-minted bootstrap token, stable device identity,
+`source = "auto"` rows, the `executor.self_enroll` permission, and the presence
+semantics for a machine that sleeps — is normative in
+[Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine).
+What belongs here is the daemon-side lifecycle:
+
+1. **On start**, after the REST/control/task-manager listeners are bound, the
+   daemon runs a **fleet-reconciliation pass** on a background task: for each
+   platform session in the login store, ensure an `auto` enrollment row exists
+   and its connection loop is up; for each `auto` row with no matching session
+   (the user logged out), disconnect it and wipe its identity material.
+2. **On `ah login` / `ah logout`**, the CLI pokes the daemon's control socket
+   with a `ReconcileFleet` RPC so the change takes effect immediately instead of
+   at the next daemon start. If no daemon is running, `ah login` spawns one —
+   logging in is precisely the moment the user asked to be reachable.
+3. **Failures never escalate.** A reconciliation error (offline, expired
+   session, `executor.self_enroll` denied by tenant policy) is recorded on the
+   row, logged, and surfaced by `ah enroll status` and in the GUI's connection
+   indicator. It does **not** fail the command that spawned the daemon and does
+   **not** stop the daemon from serving local work. A machine with no network
+   is a fully functional Agent Harbor install.
+4. **On shutdown** (idle timeout, SIGTERM, or host shutdown), the daemon sends
+   `Goodbye` on each `auto` enrollment so the server can mark the executor
+   offline promptly rather than waiting out the heartbeat timeout. Foreground
+   agents are still not killed (see _Graceful shutdown_); a session that
+   outlives the daemon is re-adopted, and its executor re-enrolled, when the
+   next daemon starts.
+
+The local executor role itself is unchanged — this is the same per-host
+enrollment daemon of
+[Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon),
+multiplexing N connection loops in one process. Automatic enrollment adds rows
+to that pool; it does not add a process, a unit, or a second transport.
+
+## Resident modes — what the user actually chooses
+
+Agent Harbor's background process is **not** something onboarding installs. The
+service artifacts are laid down once, by the installer or the OS package, using
+the privileges that step already has. What onboarding (and the GUI settings, and
+the CLI) toggles afterwards is **which modes of that already-installed software
+are live**. Every toggle below is a data change plus, at most, a per-user
+registration; none of them prompts for a password, and none of them re-runs an
+installer.
+
+Three scopes, with different owners:
+
+| Scope                                                                                                   | Installed by                                                                                                                                                                                      | Activated by                                                         | Needs privilege?                 |
+| ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------- |
+| **System services** (`ah-fs-snapshots-daemon`; on VM images `ah-bootstrap`, the enrollment-daemon unit) | Installer / OS package, shipped **inactive** where activation is a policy choice ([Packaging.md](Packaging.md), [Executor-Enrollment.md §2.3.2](Executor-Enrollment.md#232-nixos-specific-notes)) | `systemctl enable`, `launchctl bootstrap`, `ah enroll daemon enable` | Yes — paid once, at install time |
+| **Per-user resident registration** (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry)           | Written by AH itself, because writing into the user's own login items needs no privilege                                                                                                          | `ah daemon autostart enable`                                         | **No**                           |
+| **Data-only modes** (fleet enrollment rows, hotkey bindings, always-on voice)                           | Nothing — these are rows in `enrollments.toml` and config keys                                                                                                                                    | `ah daemon remote-tasks`, Tier-1 settings                            | **No**                           |
+
+That split is why onboarding can offer meaningful switches without ever showing
+an admin prompt: the privileged step already happened, and the remaining choices
+are per-user registrations and configuration.
+
+### The mode matrix
+
+| Mode                       | What it means                                                                                                                          | Default                                                        | Off behavior                                                                      |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                     | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled |
+| **Start at startup**       | The per-user resident registration is active, so the daemon (and the Tier-1 launcher / tray it hosts) comes up without the user asking | **On** after onboarding                                        | Pure on-demand: the daemon appears when used and idles out                        |
+| **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                     | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity  |
+| **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                              | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | Launcher reachable from the tray and CLI only                                     |
+| **Always-on voice**        | Leader-keyword listening                                                                                                               | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                      |
+
+The first four rows are genuinely independent, and the interesting combinations
+are real:
+
+- _Start at startup on, accept remote tasks off_ — a laptop that is always
+  ready for local work and shows its own sessions in the dashboard, but that
+  nobody's scheduler may place work on. A common preference for a personal
+  machine on a metered connection or a battery.
+- _Start at startup off, accept remote tasks on_ — the machine contributes
+  capacity while the user is actively working and disappears from the fleet
+  when the daemon idles out. Honest, and occasionally exactly what someone
+  wants on a shared desk.
+
+### The two choices onboarding presents
+
+Onboarding does not enumerate the matrix. It asks two questions, both
+pre-checked, on one screen ([User-Onboarding.md](User-Onboarding.md)):
+
+> ☑ **Start Agent Harbor automatically when this computer starts**
+> Keeps your shortcuts, the menu-bar icon, and your running sessions available
+> without opening a terminal first.
+>
+> ☑ **Let me start tasks on this computer from anywhere**
+> Adds this computer to your fleet on agent-harbor.com, so you can start and
+> attach to agent sessions here from the web dashboard or from another machine.
+> Only you can do this, until you choose to share the computer with a team.
+
+The second checkbox is the fleet-enrollment mode. Its wording is deliberate and
+worth stating as a requirement rather than leaving to whoever writes the string:
+
+- **The user is the actor, not the product.** "Allow Agent Harbor to control
+  this computer" describes the same bytes and reads like spyware. The truthful
+  framing is that _you_ gain the ability to reach _your own_ machine — the
+  capability is the user's, exercised by the user.
+- **Name the scope in the same breath.** A self-enrolled executor is
+  owner-scoped ([Executor-Enrollment.md §2.4.5](Executor-Enrollment.md#245-authorization-self-enrolling-your-own-machine-is-not-an-admin-action)),
+  so "only you, until you share it" is not reassurance — it is the actual
+  authorization rule, and saying it here is what makes the default defensible.
+- **Do not name the mechanism.** No "executor", no "enrollment", no "QUIC".
+  Those are real and specified, and they belong in `ah enroll status` and the
+  fleet view, not in a consent checkbox.
+
+When the user is not signed in, the second checkbox is shown **disabled** with
+"Sign in to enable" rather than hidden, so the capability is discoverable and
+the reason it is unavailable is visible.
+
+### Toggling afterwards
+
+Both modes are switchable at any time from the GUI settings, the TUI, or the
+CLI — the CLI being the contract the other two call:
+
+```
+ah daemon autostart enable|disable|status        # start at startup
+ah daemon remote-tasks enable|disable|status     # accept remote tasks
+```
+
+Per-platform registration for `autostart`, reusing the three backends that
+`crates/ah-tier1/src/autostart.rs` already implements for the Tier-1 launcher
+rather than growing a fourth:
+
+| Platform | Mechanism                                                                                                                                                                                         |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS    | `~/Library/LaunchAgents/<label>.plist` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`                                                                                                             |
+| Linux    | `systemd --user` unit under `$XDG_CONFIG_HOME/systemd/user/` + `systemctl --user enable --now`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
+| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no UAC prompt, unlike an SCM service)                                                                                                       |
+
+Four properties are non-negotiable:
+
+- **No privilege escalation, ever.** Neither toggle prompts for a password. A
+  convenience that costs an admin prompt is not a convenience, and the
+  privileged work was already done at install time. A platform that cannot
+  offer a per-user registration without elevation reports `unsupported`, and
+  onboarding omits that checkbox rather than degrading it into a sudo prompt.
+- **Idempotent and self-healing.** Enabling twice is a no-op; a registration
+  pointing at a stale binary path (after an upgrade or a new Nix generation) is
+  rewritten in place on the next `enable` or daemon start.
+- **Honest status.** `status` reports what the platform supervisor actually
+  says, not what AH last wrote — a registration removed behind AH's back reads
+  `disabled`, and a machine whose package never shipped a resident unit reads
+  `unmanaged`.
+- **Off is a supported configuration, not a degraded one.** With both toggles
+  off, every local feature still works through on-demand spawn. Nothing in the
+  product may treat "off" as an error state to nag about.
+
+`autostart` is orthogonal to `daemon.idleTimeoutSecs`: a machine may start the
+daemon at login and still let it idle out, in which case the executor goes
+offline and any `ah` command (or an incoming dispatch, per the socket-activation
+path in [REST-Service/API.md](REST-Service/API.md)) brings it back.
+
 ## Tray-icon data feed
 
 The tray icon spec ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)
@@ -543,6 +722,45 @@ unified daemon:
 - Because the daemon is per-user and per-host, this is true even
   when no remote server is configured. The GUI works the same way in
   local-only and remote modes.
+
+### Local scope vs. fleet scope
+
+Which sessions the numbers cover depends on whether this machine is connected to
+a remote server:
+
+| Condition                                          | `scope` | What the tray shows                                                                                |
+| -------------------------------------------------- | ------- | -------------------------------------------------------------------------------------------------- |
+| No platform session (not logged in)                | `local` | Sessions on **this machine** only — today's behavior, unchanged.                                   |
+| Logged in, auto-enrollment live                    | `fleet` | Every session the user is running **across every executor in their fleet**, this machine included. |
+| Logged in, but the server is currently unreachable | `local` | Falls back to local, with `degraded: true` so the GUI can say so.                                  |
+
+This is the behavior the user asks for when they connect a machine to the
+central control plane: the menu-bar icon stops being a per-laptop gauge and
+becomes a **fleet** gauge. A user running twelve agents across a laptop, a
+workstation, and four cloud VMs should see `12`, not `2`.
+
+Mechanically, the daemon does not aggregate the fleet itself — the server
+already holds every executor's session and token stream, and re-deriving the
+rollup on each client would double-count sessions visible through more than one
+path. Instead:
+
+1. The daemon subscribes to the server's rollup stream,
+   `GET /api/v1/metrics/tokens?scope=fleet`, over its authenticated client.
+2. It **re-publishes** the received snapshots on its own local
+   `GET /api/v1/metrics/tokens` SSE endpoint, merging in nothing and rewriting
+   nothing except `targetTokensPerSec` (a client-side preference the server has
+   no business owning).
+3. If the upstream subscription drops, the daemon reverts to its local
+   aggregation, sets `scope: "local"` and `degraded: true`, and retries with
+   exponential backoff. The tray therefore never goes blank because the network
+   blinked.
+
+`TrayActivity` is extended with `scope`, an optional `degraded` flag, and an
+optional `executors` breakdown (`[{ deviceName, activeAgents, tokensPerSec }]`)
+that the GUI uses for the tooltip and the tray menu. The fields are additive:
+an older GUI reading a newer daemon sees the same four fields it already
+understands. The full shape is in
+[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Data source_.
 
 ## Memory footprint and idle strategy
 
@@ -875,6 +1093,32 @@ inherits. The new spec inherits and extends those tests:
 - **Tray feed**: with two simulated active sessions emitting token
   events, verify `GET /api/v1/metrics/tokens` (SSE) emits a snapshot
   matching the tray's `TrayActivity` shape every ~2 s.
+- **Automatic fleet enrollment**: against a real `ah server` (no mocks below
+  the LLM), start the daemon with no platform session and assert the server's
+  executor list is empty; run `ah login` against that server and assert the
+  executor appears, `source=auto`, without any `ah enroll` invocation; stop the
+  daemon and assert the executor transitions to offline; restart and assert the
+  **same** executor id returns rather than a second row.
+- **Reconciliation on logout**: with a live auto-enrollment, run `ah logout`
+  and assert the connection loop is torn down, the identity material under
+  `$STATE/.../<name>/` is wiped, and an operator-installed row on the same host
+  is left untouched.
+- **Offline tolerance**: with a platform session pointing at an unreachable
+  server, assert `ah task` still runs a local session to completion and that
+  the enrollment failure is visible in `ah enroll status` and nowhere else.
+- **Resident modes**: `ah daemon autostart enable` then `status` reports
+  `enabled` and names a per-user registration; the registration's program path
+  is rewritten after the binary moves; `disable` removes it and `status`
+  reports `disabled`. `ah daemon remote-tasks disable` drops the automatic
+  enrollment while leaving the platform session, credential sync, and
+  cross-machine attach working. No step in either command prompts for
+  elevation, and with both modes off every local feature still works through
+  on-demand spawn.
+- **Fleet tray scope**: with one local session and one session on a second
+  (container-backed) executor enrolled with the same server, assert the local
+  `/api/v1/metrics/tokens` stream reports `scope: "fleet"` and `activeAgents:
+2`; kill the upstream connection and assert it degrades to `scope: "local"`,
+  `degraded: true`, `activeAgents: 1` without dropping the stream.
 - **Cross-platform**: Linux is the reference; macOS uses the same
   paths; Windows is documented as "named-pipe equivalent + manual
   daemon start" until the `setsid()` equivalent lands (matching

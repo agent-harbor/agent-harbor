@@ -83,26 +83,106 @@
     - [X] Generate golden fixture contracts (expected tree shapes, role names, state sets) for each fixture.
 
 *** Verification
-    - test_name: smoke_all_fixture_apps_build_and_match_golden_contracts
-      description: Smoke test. Build all fixture applications from the Nix flake, assert each produces a runnable binary or bundle, and validate each fixture's golden contract file exists and is well-formed.
+    - test_name: just computer-use-fixtures-smoke
+      description: Smoke test (=tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh=). Assert every fixture's source files exist, build the macOS AppKit fixture into its =Fixture.app= bundle with the dev shell clang against the Nix-pinned macOS SDK and assert the built binary links only system libraries (both skipped on non-macOS hosts), assert the AppKit fixture's =Info.plist= =CFBundleName= equals the AppKit golden contract's root node name, syntax-check the interpreted Electron and GTK fixtures, and validate that each fixture's golden contract file exists, is well-formed JSON, and conforms to the golden-contract schema.
       status: passing
+      file: Justfile
 
 *** Implementation Details
     Four fixture applications created under =fixtures/computer-use/=:
     - *Electron* (shared): Minimal main.js + index.html with login form, disabled button, scrollable list, slider, canvas, timer dialog, and status text.
     - *GTK* (Linux): Python/GTK4 single-file app (fixture.py) with login form, disabled button, scrollable list, slider, drawing area, timer dialog, and status label.
-    - *AppKit* (macOS): Single Swift file with NSApplication login form, disabled button, Cmd+S shortcut, and status text.
+    - *AppKit* (macOS): Single Objective-C file (=fixture.m=) plus an =Info.plist=, built into a minimal =Fixture.app= bundle, with an NSApplication login form, disabled button, Cmd+S shortcut, and status text.
     - *WPF* (Windows): XAML + C# .NET 8 app with login form, disabled button, Ctrl+S shortcut, and status text.
 
     Each fixture includes a =golden-contract.json= describing the expected accessibility tree shape, required roles, and required states. A JSON schema (=golden-contract.schema.json=) defines the contract format.
 
-    The smoke test validates source file existence, JSON well-formedness, schema conformance (via jq), and syntax validity for JS and Python fixtures.
+    *Why the macOS fixture is Objective-C, not Swift.* The fixture must build
+    hermetically inside the repository dev shell. That shell pins the macOS SDK
+    through Nix (=pkgs.apple-sdk_15=, exported as =SDKROOT= / =DEVELOPER_DIR=) and
+    provides a Nix =clang=, but it cannot provide an Apple Swift toolchain —
+    Apple's Swift compiler is not redistributable through nixpkgs, and the
+    nixpkgs =swift= package is too old for AppKit fixture code. A Swift build
+    therefore has to fall back to Xcode's =/usr/bin/swiftc=, which pairs an
+    Xcode-versioned compiler with the independently versioned Nix SDK and fails
+    (=no such module 'SwiftShims'= / "this SDK is not supported by the
+    compiler"). Bumping the pinned SDK does not decouple the two; the coupling
+    is structural. Objective-C removes it: =clang -o
+    Fixture.app/Contents/MacOS/fixture fixture.m -framework Cocoa -fobjc-arc=
+    builds against the pinned SDK with no Xcode dependency and no SDK/compiler
+    version coupling. Measured with =otool -L= on the resulting binary, it
+    links only against system frameworks (Cocoa, Foundation, AppKit,
+    CoreFoundation, =/usr/lib/libobjc.A.dylib=, =/usr/lib/libSystem.B.dylib=) —
+    no Xcode paths and no =/nix/store= paths. The build is warning-free under
+    =-Wall=. The smoke test re-checks the =otool -L= property on every run so a
+    future change cannot silently leak a toolchain path into the artifact.
+
+    The Objective-C fixture exposes the same accessibility tree as the golden
+    contract requires: explicit accessibility labels on the username field
+    (=text=), password field (=password text=, via NSSecureTextField), the
+    enabled =Login= and disabled =Disabled Action= push buttons, and the status
+    =label=. The status label's accessibility label tracks its displayed string
+    so the exposed name stays in sync when the form is submitted (=Status:
+    Logged in=) or Cmd+S is pressed (=Status: Saved=).
+    =golden-contract.json= is unchanged by the port.
+
+    *Why the fixture is an =.app= bundle.* The golden contract's root node is
+    =role: "application", name: "Agent Harbor Test Fixture"=, and on macOS that
+    name is supplied by LaunchServices, not by the process. Neither of the two
+    bundle-less options works, and both were measured rather than assumed on
+    macOS 26.5 / arm64, built against the Nix-pinned macOS 15.5 SDK:
+    - =[[NSProcessInfo processInfo] setProcessName:]= changes
+      =NSProcessInfo.processName= only. The window server and LaunchServices
+      keep naming the app after the executable file.
+    - Embedding the plist into the Mach-O with =-sectcreate __TEXT
+      __info_plist= is not sufficient either. CFBundle *does* read the embedded
+      section (=NSBundle.mainBundle= reports the embedded =CFBundleIdentifier=
+      and =CFBundleName=), but LaunchServices ignores it for a bundle-less
+      executable: =lsappinfo= shows =bundleID=[ NULL ]= and
+      ="LSDisplayName"="fixture"=.
+
+    With both approaches the app was observed as =fixture=, not as the contract
+    name, by all three of =NSRunningApplication.localizedName=,
+    =CGWindowListCopyWindowInfo='s =kCGWindowOwnerName=, and =lsappinfo info
+    -only name=. Building the same binary into
+    =Fixture.app/Contents/MacOS/fixture= next to
+    =Fixture.app/Contents/Info.plist= makes all three report =Agent Harbor Test
+    Fixture=, and =NSRunningApplication.bundleIdentifier= becomes
+    =dev.agentharbor.computer-use.fixture.appkit=. The bundle also launches
+    with =NSApplicationActivationPolicyRegular= (policy =0=) on its own;
+    =main()= still sets it explicitly so the fixture does not depend on that
+    default silently. No code signing is required — the bundle is launched
+    directly through its =Contents/MacOS= path, not via =open=. Assembling the
+    bundle is =mkdir= + =cp= + the same =clang= invocation, so hermeticity is
+    unchanged.
+
+    Not verified here: the root node's name was *not* read back through the
+    accessibility API itself (=kAXTitleAttribute= on the application element),
+    because =AXIsProcessTrusted()= is false in this development environment and
+    the API returns =kAXErrorAPIDisabled= (-25211). The three permission-free
+    measurements above all read the same LaunchServices display name that the
+    accessibility application element reports, but the end-to-end assertion
+    against the real accessibility tree belongs to M3.a's
+    =e2e_macos_current_user_tree_query_against_appkit_fixture=, on a runner
+    where accessibility permission has been granted.
+
+    The smoke test validates source file existence, JSON well-formedness, schema
+    conformance (via jq), syntax validity for the JS and Python fixtures, the
+    equality of the AppKit =Info.plist= =CFBundleName= and the AppKit golden
+    contract's root node name, and — on macOS — a real =clang= build of the
+    AppKit fixture into its bundle layout plus the =otool -L= system-libraries
+    check, failing with the compiler diagnostics if it does not build. On
+    non-macOS hosts those two macOS-only checks report =SKIP= rather than
+    failing. The smoke test builds the bundle exactly the way the fixture is
+    meant to be built, so it cannot pass against an artifact that would not
+    satisfy the contract at run time. The WPF fixture is still only checked for
+    file existence and contract conformance; no Windows build is performed.
 
 *** Key Source Files
     - =fixtures/computer-use/golden-contract.schema.json= — golden contract JSON schema
     - =fixtures/computer-use/electron/= — Electron fixture (main.js, index.html, package.json, golden-contract.json)
     - =fixtures/computer-use/gtk/= — GTK fixture (fixture.py, golden-contract.json)
-    - =fixtures/computer-use/appkit/= — AppKit fixture (fixture.swift, golden-contract.json)
+    - =fixtures/computer-use/appkit/= — AppKit fixture (fixture.m, Info.plist, golden-contract.json)
     - =fixtures/computer-use/wpf/= — WPF fixture (Fixture.csproj, MainWindow.xaml, MainWindow.xaml.cs, golden-contract.json)
     - =tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh= — smoke test
     - =Justfile= — =computer-use-fixtures-smoke= target

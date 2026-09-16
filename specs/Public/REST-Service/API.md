@@ -154,6 +154,11 @@ In its standard form
     `ExecutorControl`;
   - **executor → server streams** for push traffic (recording
     frames, status, log lines);
+  - **`AttachSessionTerminal` streams** — long-lived bidirectional
+    streams carrying the session-socket follower protocol, which is
+    how a client on any machine attaches to a live session's terminal
+    (`WS /api/v1/sessions/{id}/terminal`). The server byte-pumps
+    between the client's WebSocket and this stream.
   - **`OpenTcp` tunnel streams** for byte-pipe needs (SSH
     pass-through today; reserved for any future port proxy).
 - Identity is SPIFFE-issued and rotated by the IdentityProvider
@@ -245,12 +250,19 @@ presence transitions ("Lost"/"Reaped") are the trigger for the
 server-side activation. Idle shutdown is opt-out via
 `ah enroll daemon set --idle-shutdown=never`.
 
-**Multi-server enrollment** is the user's escape hatch for
-broader deployments. The same local executor can enroll with
-additional remote servers
-(`ah enroll install --remote-server https://team.example.com`),
-in which case the user's local UIs can either continue to point at
-the local server (default) or be directed at a remote one. The
+**Multi-server enrollment** is how a workstation joins a wider
+fleet. The same local executor enrolls with additional remote
+servers, and for the user's own machine this happens
+**automatically**: signing in with `ah login` gives the daemon a
+platform session, and the daemon self-enrolls this host with that
+server for as long as it runs (see
+[Executor-Enrollment.md §2.4](../Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
+`ah enroll install --remote-server https://team.example.com`
+remains available for hosts nobody is interactively signed in to —
+shared build machines, cloud VMs, air-gapped deployments — and for
+promoting an automatic enrollment to an operator-managed one.
+Either way the user's local UIs can continue to point at the local
+server (default) or be directed at a remote one. The
 executor's loyalty is per-session: each session is owned by one
 enrolled server, and per-enrollment SVID isolation guarantees
 that records and pull-RPCs flow to the right one.
@@ -1204,6 +1216,57 @@ Streams PTY backlog followed by live terminal output for a session. Events are S
 - `type: "terminal_resize"`, `cols`, `rows`, `timestamp`
 
 Auth: same as other session endpoints (API key/JWT/tenant scoped). Intended for follower terminals and dashboards that do not use ACP.
+
+`/pty` is **read-only** and lossy-by-design (SSE, JSON-wrapped, no upstream
+channel). Interactive attachment uses the WebSocket endpoint below.
+
+#### Attach Session Terminal (interactive)
+
+- `WS /api/v1/sessions/{id}/terminal?mode=rw|ro&backlog=screen|<bytes>|none&cols=&rows=`
+
+The bidirectional, `tmux attach`-shaped counterpart to `/pty`, and the single
+endpoint behind both `ah session attach` ([CLI.md](../CLI.md)) and the WebUI /
+Electron terminal panel. It works regardless of which machine in the fleet is
+running the session.
+
+**Framing.** Binary WebSocket messages carrying the session-socket follower
+protocol verbatim — length-prefixed SSZ `TaskManagerMessage` frames, the same
+bytes a local follower exchanges over the recorder's UNIX session socket
+(`crates/ah-passthrough-protocol`). Client→server frames are `Keystrokes`,
+`Resize`, and `Ping`; server→client frames are `PtyData`, `Resize`, `Pong`,
+`CommandChunk`, and `ExitStatus`. The server does not translate, re-wrap, or
+inspect frame bodies, so the protocol has exactly one definition and a new
+frame type needs no server change.
+
+**Routing.** The server resolves the session's executor row:
+
+- If the authoritative recorder is local to the server process, it connects to
+  that session socket directly.
+- Otherwise it opens an `AttachSessionTerminal` stream over that executor's
+  existing QUIC enrollment channel
+  ([Executor-Enrollment.md §6.3](../Executor-Enrollment.md#63-service-definition-pattern))
+  and becomes a byte-pump between the WebSocket and the QUIC stream. The
+  executor needs no public address and no inbound port — the enrollment channel
+  is already established outbound.
+
+**Semantics.** Backlog is replayed before live frames so the attaching terminal
+paints the current screen; closing the socket detaches without affecting the
+session; reattaching replays and resumes; multiple concurrent attachments are
+supported with output fan-out, interleaved input, and a PTY sized to the
+smallest attached viewport. These are specified normatively under
+`AttachSessionTerminal` in Executor-Enrollment.md §6.3 — this endpoint is a
+transport for them, not a second definition.
+
+**Auth.** Standard session auth, plus the `executor.attach_terminal` permission
+for `mode=rw` (§3.4.1 of Executor-Enrollment.md); `mode=ro` requires only
+`executor.read_logs`. Read-only is re-enforced at the executor, which drops
+`Keystrokes` frames on a read-only stream rather than trusting the edge. Every
+attach — allow and deny — appends a `policy_decision_log` row.
+
+Errors: `404 session_not_found`, `409 no_live_execution` (the session has
+ended; use the recording replay endpoints), `403 attach_forbidden`,
+`503 executor_unreachable` (the executor is `Lost`/`Reaped`; the response names
+the machine and its last-seen time).
 
 #### Get Session
 
@@ -2495,6 +2558,56 @@ merge semantics: only the fields present in the request body are updated.
 #### Executor Fleet
 
 Endpoints for querying registered executor hosts and fleet availability.
+
+- `POST /api/v1/executors/self-enroll` → Mint a single-use bootstrap capability
+  for **the calling user's own machine**.
+
+  This is the endpoint behind automatic enrollment
+  ([Executor-Enrollment.md §2.4](../Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)):
+  a per-user daemon that holds a platform session calls it with that session's
+  bearer token, then redeems the returned token at the existing
+  `POST /api/v1/executors/enroll`. No human copies anything.
+
+  Request:
+
+  ```json
+  {
+    "device_id": "9f2c4b7e1a3d5c8f0b6e2a4d7c9f1b3e",
+    "device_name": "alice-mbp",
+    "platform": { "os": "macos", "arch": "aarch64", "version": "15.4" }
+  }
+  ```
+
+  Response `200 OK` — the same shape the operator-facing
+  `POST /api/v1/executors/enrollment-tokens` returns:
+
+  ```json
+  {
+    "executor_id": "byo-9f2c4b7e1a3d5c8f-alice-mbp",
+    "bootstrap_token": "<single-use, ≤15 min>",
+    "expires_at_unix": 1799999999,
+    "fleet_url": "https://exec.agent-harbor.com:443"
+  }
+  ```
+
+  Differences from the operator endpoint, all deliberate:
+  - **Permission**: `executor.self_enroll`, granted to ordinary members by
+    default — not `executor.admin`/`ManageExecutors`. Adding your own laptop is
+    not an administrative act on a shared fleet (§2.4.5).
+  - **Scope**: the resulting executor is **owner-scoped**. Placement considers
+    it only for sessions whose requesting principal is the enrolling user,
+    until it is widened (`ah enroll share --team <id>`).
+  - **Identity**: `executor_id` is derived deterministically from
+    `(tenant, device_id)`, so a machine that was reaped and comes back is bound
+    to the **same** executor row rather than creating a second fleet entry.
+    `device_name` is display metadata and is never an identity.
+  - **Idempotency**: repeated calls for the same `(user, device_id)` while a
+    valid SVID is outstanding return `409 enrollment_already_active` with the
+    existing `executor_id`, so a daemon restart cannot fragment the fleet.
+
+  Errors: `403 self_enroll_forbidden` (tenant policy withholds the permission —
+  the body names the policy so the daemon can say so), `429` under the standard
+  per-user mint rate limit, `503 enrollment_disabled`.
 
 - `GET /api/v1/executors` → List registered executors.
 
@@ -4437,7 +4550,38 @@ not a marketplace-specific RPC.
 ### Observability
 
 - Metrics: per‑session counts, durations, success rates.
-- `GET /api/v1/metrics/tokens` streams tray-icon token/activity frames as SSE. It returns `501 Not Implemented` when the daemon has not configured tray metrics.
+- `GET /api/v1/metrics/tokens[?scope=local|fleet]` streams tray-icon
+  token/activity frames as SSE. It returns `501 Not Implemented` when the daemon
+  has not configured tray metrics.
+
+  `scope` defaults to `local` — the sessions this server process owns. A server
+  that holds a fleet (the hosted control plane, or any `ah server` with enrolled
+  executors) also accepts `scope=fleet`, which rolls up **every session the
+  authenticated principal is running across every executor in their fleet**.
+  The rollup is computed on the server, which already receives each executor's
+  session and token streams; clients MUST NOT aggregate it themselves, because
+  a session reachable through more than one path would be double-counted.
+
+  Frames extend the `TrayActivity` shape defined in
+  [Agent-Harbor-GUI.md](../Agent-Harbor-GUI.md) §_Data source_ with `scope`, an
+  optional `degraded` flag, and an optional `executors` array giving the
+  per-machine breakdown (`deviceName`, `activeAgents`, `tokensPerSec`,
+  `online`). The additions are additive: a client that knows only the original
+  four fields reads a fleet frame correctly.
+
+  The **per-user daemon** is both a consumer and a producer of this endpoint:
+  when a platform session exists it subscribes upstream with `scope=fleet` and
+  re-publishes the frames on its own local `/api/v1/metrics/tokens`, falling
+  back to local aggregation with `degraded: true` if the upstream drops. The
+  Electron tray therefore subscribes to exactly one stream — the local one —
+  in every configuration. See
+  [Auto-Daemonization.md](../Auto-Daemonization.md) §_Local scope vs. fleet
+  scope_.
+
+  A `scope=fleet` request against a server with no fleet returns the same shape
+  with `scope: "local"`, not an error: asking a single-host server about its
+  fleet is a reasonable question with a truthful one-machine answer.
+
 - Tracing: provision → run → delivery spans with session id.
 
 ### Versioning and Compatibility

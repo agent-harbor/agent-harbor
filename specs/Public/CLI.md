@@ -1166,7 +1166,7 @@ must include a note and are not treated as implemented mappings.
 | implemented | POST /api/v1/tasks/{id}/memory/search                   | none                                                                        | TaskOrchestrationSDK manager memory search                                                 |
 | implemented | POST /api/v1/manager/notifications                      | none                                                                        | TaskOrchestrationSDK outbound notification                                                 |
 | planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume                        |
-| planned     | none                                                    | ah session attach <SESSION_ID>                                              | Local multiplexer attach has no REST endpoint or CLI implementation in M18                 |
+| planned     | WS /api/v1/sessions/{id}/terminal                       | ah session attach <SESSION_ID>                                              | Cross-machine terminal attach; server mediates over the executor enrollment channel        |
 | planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18           |
 | planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                               |
 | planned     | POST /api/v1/scheduled-tasks                            | ah task --schedule <SPEC>                                                   | Creates a ScheduledTask record; see Scheduled-Tasks.md                                     |
@@ -1712,10 +1712,55 @@ SESSION IDENTIFIERS:
 #### ah session attach
 
 ```text
-ah session attach <SESSION_ID>
+ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
+                               [--backlog <screen|N|none>]
 
 DESCRIPTION
-  Attach to the terminal multiplexer started for this session.
+  Attach your terminal to a running session's live terminal, wherever that
+  session is running. Works like `tmux attach`: you see the real terminal
+  output, your keystrokes go to the session, and detaching leaves it running.
+
+  Locality is not something you have to know or state. `ah session attach`
+  resolves <SESSION_ID> in this order and uses whichever matches first:
+
+    1. A session on this machine        → attaches directly over the recorder's
+                                          local session socket (no network).
+    2. A session on any machine in your → the server you are signed in to
+       fleet                              mediates: it opens a terminal stream
+                                          over that executor's enrollment
+                                          channel and pipes it to you.
+    3. A share permalink / token         → `ah session join` semantics.
+
+  Case 2 requires a server (`ah login`, or `--remote-server`); the machine
+  running the session does NOT need a public address, an SSH daemon, or an open
+  inbound port. Its executor already holds an outbound connection to the
+  server, and the terminal stream rides that.
+
+BEHAVIOR
+  - On attach the current screen is repainted from the session's scrollback
+    before live output resumes, so you never land on a blank terminal.
+    `--backlog` selects how much: `screen` (default), a byte count, or `none`.
+  - Detaching (Ctrl-b d by default, or just closing the terminal) does not stop
+    the agent, does not end the session, and does not lose output — the session
+    keeps recording. Reattaching later replays and resumes.
+  - Several people may attach at once. Output fans out to everyone; keystrokes
+    from every read-write attachment interleave into the one terminal, exactly
+    as a shared tmux window behaves.
+  - The terminal is sized to the smallest attached client so nobody sees a
+    truncated screen; detaching may grow it back.
+  - `--read-only` attaches without the ability to send input. Read-only is
+    enforced on the machine running the session, not merely in your client.
+  - A dropped network connection detaches; it never kills the session.
+
+AUTHORIZATION
+  Read-write attachment requires the `executor.attach_terminal` permission,
+  which is deliberately distinct from `executor.read_logs` — reading a
+  recording is observation, typing into a live agent is control. See
+  Executor-Enrollment.md §3.4.1.
+
+SEE ALSO
+  `ah session join` — the same runtime reached through a share permalink or
+  capability token, for people outside your organization.
 ```
 
 #### ah session run
@@ -1872,8 +1917,10 @@ For copied files outside those directories, pass `--agent` or `--from`.
 
 Defaults: REST-backed `logs`, `pause`, `resume`, `cancel`, `files`, `diff`,
 and `snapshots` require an explicit `<SESSION_ID>`. Discover recent sessions
-with `ah session list --status running`; attach/run remain local multiplexer
-ideas unless implemented by a specific launcher.
+with `ah session list --status running`. `attach` resolves a session locally
+first and falls through to the fleet when a server is configured (see
+[`ah session attach`](#ah-session-attach)); `run` remains a local-namespace
+operation unless implemented by a specific launcher.
 
 Behavior:
 
@@ -1882,8 +1929,8 @@ Behavior:
 
 Remote sessions:
 
-- When a session runs on another machine (VM or remote host), the REST service returns SSH connection details. `ah attach` uses these to open a remote multiplexer session (e.g., `ssh -t host tmux attach -t <name>`), or zellij/screen equivalents.
-- Connectivity when hosts lack public IPs: SSH over HTTP CONNECT via access points, with optional client‑side relay in hybrid fleets. See [Multi‑OS Testing](Multi-OS-Testing.md) and [Can SSH work over HTTPS?](../Research/Can-SSH-work-over-HTTPS.md).
+- When a session runs on another machine (VM or remote host), `ah session attach` does **not** shell out to SSH. The server mediates: it opens a terminal stream over the target executor's existing enrollment channel (`AttachSessionTerminal`, [Executor-Enrollment.md §6.3](Executor-Enrollment.md#63-service-definition-pattern)) and pipes it to the client over `WS /api/v1/sessions/{id}/terminal`. The remote host needs no public address, no inbound port, and no reachable `sshd` — it already dials out to the server. This is the same stream the WebUI's terminal panel consumes, so CLI and browser attachment cannot diverge.
+- SSH remains available for _shell_ access to an executor host (as opposed to attaching to a session's terminal) via HTTP CONNECT through the access point, with optional client‑side relay in hybrid fleets. See [Multi‑OS Testing](Multi-OS-Testing.md) and [Can SSH work over HTTPS?](../Research/Can-SSH-work-over-HTTPS.md).
 
 ### 5) Repositories and Projects
 
@@ -2807,9 +2854,52 @@ ah logout [--server <NAME|URL>] [--forget-device] [--wipe] [--all] [--json]
 
 DESCRIPTION
 
-`ah login` authenticates to the Agent Harbor platform, stores a local platform session, and prepares vault unlock/sync plumbing. It uses local-browser Authorization-Code + PKCE when available unless `--device-code` is specified; otherwise it falls back to device flow.
+`ah login` is how you connect this machine to a central Agent Harbor control
+plane — by default the hosted one at `https://agent-harbor.com`, or any
+self-hosted `ah server` via `--server`. It authenticates to the platform,
+stores a local platform session, and prepares vault unlock/sync plumbing. It
+uses local-browser Authorization-Code + PKCE when available unless
+`--device-code` is specified; otherwise it falls back to device flow.
 
-`ah logout` revokes the local platform session and locks the local vault. `--all` attempts best-effort remote sign-out, `--wipe` deletes local synced ciphertext objects, and `--forget-device` is currently a scaffold for platform device de-enrollment.
+**What logging in gets you.** The session is not only a credential store — it
+is what turns a single machine into a fleet:
+
+- **This machine joins your fleet automatically.** There is no enrollment step
+  to run and no bootstrap token to paste: the per-user daemon notices the new
+  platform session and enrolls the host as an owner-scoped executor for as long
+  as it runs (see
+  [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
+  `ah login` pokes the running daemon so this takes effect immediately, and
+  spawns one if none is running.
+- **Remote control of the whole fleet from one WebUI.** Every machine you sign
+  in from appears in the same dashboard; tasks you start there are placed on
+  whichever machine can run them.
+- **Attach to any session from any terminal.** `ah session attach` works across
+  machines once a server mediates — see
+  [`ah session attach`](#ah-session-attach).
+- **A fleet-wide tray icon.** The menu-bar indicator switches from "agents on
+  this laptop" to "agents I am running anywhere"
+  ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Fleet scope_).
+- **Credential sync**, as specified in
+  [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md).
+
+`--no-sync` stops after authentication (no vault enrollment). It does **not**
+disable fleet enrollment; use `ah enroll pause <name>` for that, or stay signed
+out. If the tenant's policy does not grant `executor.self_enroll`, login
+succeeds and reports that this machine cannot join the fleet — you can still
+reach the fleet's other machines.
+
+Signing in is optional. Every Agent Harbor feature that does not inherently
+require a second machine works fully signed out, and onboarding's sign-in step
+is skippable.
+
+`ah logout` revokes the local platform session and locks the local vault. It
+also tears down the automatic enrollment for that server and wipes its identity
+material, so the machine leaves the fleet; operator-installed enrollments
+(`ah enroll install`) on the same host are untouched. `--all` attempts
+best-effort remote sign-out, `--wipe` deletes local synced ciphertext objects,
+and `--forget-device` is currently a scaffold for platform device
+de-enrollment.
 
 #### ah desktop
 
@@ -4405,6 +4495,79 @@ NOTE: Legacy ACP transport flags (`--acp-uds`, `--acp-ws`) that
 historically appeared on `ah server` directly are preserved on the
 access-point handler; see `ah server start` above.
 
+#### ah daemon autostart / ah daemon remote-tasks
+
+```text
+ah daemon autostart    <enable|disable|status> [--json]
+ah daemon remote-tasks <enable|disable|status> [--json]
+
+DESCRIPTION
+  The two user-facing switches for how Agent Harbor runs on this computer.
+  Onboarding presents both as checkboxes, on by default; these commands are the
+  contract the wizard and the GUI settings call, and the way to change either
+  afterwards.
+
+  Neither command installs software. Service artifacts are laid down once by
+  the installer or the OS package, with the privileges that step already has
+  (see Packaging.md). These commands activate *modes* of already-installed
+  software: `autostart` writes a per-user login registration, `remote-tasks`
+  writes a config key and reconciles a data row. Neither prompts for a
+  password. The full mode model — including the modes onboarding does not ask
+  about, quick-launch shortcuts and always-on voice — is in Auto-Daemonization.md
+  §"Resident modes".
+
+ah daemon autostart
+  "Start Agent Harbor automatically when this computer starts."
+
+  Activates the per-user login registration so the daemon, and the Tier-1
+  launcher and tray it hosts, come up without the user asking. With it off,
+  every `ah` command still spawns the daemon on demand — that is the floor, not
+  a degraded mode.
+
+  Registration per platform, through the same three backends
+  `crates/ah-tier1/src/autostart.rs` already implements:
+    macOS    ~/Library/LaunchAgents/<label>.plist + launchctl bootstrap gui/<uid>
+    Linux    $XDG_CONFIG_HOME/systemd/user/<unit> + systemctl --user enable --now
+    Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+
+  On Linux with user lingering disabled the command reports that Agent Harbor
+  will start at login rather than at boot and prints the `loginctl enable-linger`
+  command; it never runs it, because lingering is a system-level policy change.
+
+ah daemon remote-tasks
+  "Let me start tasks on this computer from anywhere."
+
+  Controls whether the daemon keeps an automatic executor enrollment live with
+  the server you are signed in to, so agent sessions can be started here from
+  the web dashboard or another machine (Executor-Enrollment.md §2.4). Sets
+  `daemon.accept-remote-tasks` and pokes the running daemon to reconcile
+  immediately.
+
+  Turning it off does NOT make the machine local-only: the platform session,
+  credential sync, the fleet view, and `ah session attach` to sessions on other
+  machines all keep working. This machine simply contributes no capacity. It
+  does not affect `ah enroll install` rows, which stay operator-managed.
+
+  `status` reports enabled | disabled | not-signed-in | policy-denied, plus the
+  live enrollment state when there is one.
+
+SHARED NOTES
+  - No privilege escalation, ever. A platform with no non-elevating per-user
+    mechanism reports `unsupported` for `autostart`; `enable` then fails with
+    that reason rather than escalating.
+  - `enable` is idempotent and self-healing: a registration pointing at a stale
+    binary path (after an upgrade or a new Nix generation) is rewritten in
+    place on the next `enable` or daemon start.
+  - `status` reports what the platform supervisor and the daemon actually say,
+    not what AH last wrote — a registration removed behind AH's back reads
+    `disabled`, and a build whose package ships no resident unit reads
+    `unmanaged`.
+  - Both off is a supported configuration. Nothing in the product treats it as
+    an error state to nag about.
+  - `autostart` is orthogonal to `daemon.idleTimeoutSecs`: a machine may start
+    the daemon at login and still let it idle out.
+```
+
 #### ah server enrollment-agent
 
 ```text
@@ -4487,8 +4650,18 @@ bootstrap` target differ. The plist's `ProgramArguments` invoke
 ah enroll [GLOBAL OPTIONS] <SUBCOMMAND>
 
 DESCRIPTION
-  User-facing management of the per-host enrollment-daemon's enrollment
-  registry. All mutating subcommands write
+  Management of the per-host enrollment-daemon's enrollment registry.
+
+  NOTE: You do not need `ah enroll` to use your own machine with Agent Harbor.
+  Signing in with `ah login` enrolls this host automatically for as long as the
+  daemon runs, and `ah daemon autostart enable` is the whole of the "keep it
+  enrolled across reboots" decision (Executor-Enrollment.md §2.4). `ah enroll`
+  is for the cases automatic enrollment deliberately does not cover: a shared
+  build machine or cloud VM administered on someone else's behalf, a host
+  enrolled with a server nobody is interactively signed in to, an air-gapped
+  deployment, or a machine whose enrollment must outlive any user session.
+
+  All mutating subcommands write
   `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` atomically
   and signal the running daemon over its control socket so it
   hot-reloads its connection pool. Reading subcommands prefer the live
@@ -4511,8 +4684,19 @@ SUBCOMMANDS
                        Add or update an enrollment row. Idempotent keyed by
                        --name (defaults to the URL host).
 
-  list                 Print one row per enrollment with state + remote-server.
-  status [<NAME>]      Detailed status for one or all enrollments.
+                       Running `install` against a server that already has an
+                       automatic (`source=auto`) row PROMOTES that row to
+                       `source=operator` in place, keeping its existing SVID,
+                       so the enrollment stops being daemon-managed.
+
+  list                 Print one row per enrollment with state, remote-server,
+                       and source (`auto` = daemon-managed, created by
+                       `ah login`; `operator` = created by `ah enroll install`).
+  status [<NAME>]      Detailed status for one or all enrollments, including
+                       the reason an automatic enrollment is not connected
+                       (offline, expired login, permission denied).
+  share --team <ID>    Widen an owner-scoped automatic enrollment so the named
+                       team's sessions may be placed on this machine.
   pause <NAME>         Pause an enrollment — keep config, disconnect.
   resume <NAME>        Resume a paused enrollment.
   set-default <NAME>   Mark which enrollment local sessions use by default.

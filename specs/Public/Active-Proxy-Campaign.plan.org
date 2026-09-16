@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete parent-reviewed EX18b regression/CI qualification and candidate commit, integrate fetched upstream at the stable boundary, then add account-authenticated evidence before persisted grants and install/runtime integration.
+  :next_steps: Finish reviewed upstream-sync publication and the separate required CI-purpose documentation lint repair, then add account-authenticated evidence before persisted grants and install/runtime integration; retain Unix and full-suite/CI qualification as open gates.
   :last_updated: 2026-09-16
   :current_milestone: EX18b
   :executive_summary: EX18b passes 106 native tests and 24 semantic mutation probes; the actual broad run has 375 root failures/timeouts and 579 platform passes. Unix/full-suite-green/CI qualification remains open. EX18 and Active Proxy M0–M14 are not complete.
@@ -724,6 +724,52 @@
     supported behavior is retained and tested. The verified account is selected
     through the registry designation. Account-bound grants require new explicit
     account-authenticated evidence; this slice must not silently confer it.
+
+    The parent accepted the signed EX18b candidate
+    =b03ae2baef4cef22ddbfcd458de5d9835dff9027=. At the stable source boundary,
+    the next independent reviewer checked the conflict-free merge of upstream
+    =b66e0ebc7dbc1761f22311410491fc6f13f0545c= (23 upstream paths, no EX18b
+    source overlap). On this merged source, native ah-extras passes 106/106
+    cases with zero skips; ah-lib-loader passes 17/17 with zero skips, both
+    before and after a compiled runtime-root-discovery mutation. That mutation
+    failed the real expected-path assertion, while the other 16 cases passed;
+    exact source SHA256 restoration was verified. No GC mutation was attempted
+    after discovering that its enclosing test module is Linux/macOS-only.
+
+    The native =ah-cli --lib vm_gc_= selection compiled but ran zero tests
+    (nextest exit 4, 1999 filtered). This is not a passing test result. The
+    whole =daemon_installed_version_activation= target is also Unix-only and
+    was not executed here. GC behavior, Nix wrapper
+    and activation propagation, and actual AppKit build/runtime qualification
+    remain for their supported operating systems. These focused checks do not
+    relabel the preceding broad epoch as post-sync or full-suite green. The
+    preserved broad log and both JUnit report hashes are unchanged.
+
+    Sync evidence is retained under =D:/ah/repro-support/= in
+    =campaign-sync-loader-20260916.log=,
+    =campaign-sync-loader-restored-20260916.log=,
+    =campaign-sync-mut-loader-runtime-20260916.log=,
+    =campaign-sync-mutation-evidence-20260916.md=,
+    =campaign-sync-vm-20260916.log= and =campaign-sync-extras-20260916.log=.
+    The actual =just lint-specs= invocation again fails only at the unchanged
+    vendored =third_party/winfsp-sys/README.md= Markdown errors (MD009/MD047);
+    later lint phases do not execute. Evidence:
+    =campaign-sync-lint-specs-20260916.log=. The fetched Fleet tray presentation
+    wording must be reconciled with this campaign's single daemon-owned tray
+    during its original tray milestone, not treated as changed ownership.
+    Upstream AppKit smoke also prints its temporary build log on failure and
+    then removes the temporary directory; retained-failure-log qualification
+    remains open on its supported platform. No AppKit repair is mixed into
+    this synchronization.
+
+    All applicable unchanged native Windows hooks passed against the 23
+    nondeleted staged paths, including both-workspace Clippy and fresh CLI
+    Org lint. Seven hooks had no applicable files. There were no formatter
+    edits, platform changes or hook bypasses. Evidence:
+    =campaign-sync-native-hooks-20260916.log=. The recorded cargo-fmt hook
+    limitation above still prevents interpreting its label as global-format
+    qualification. Final ledger validation is retained separately in
+    =campaign-sync-final-ledger-hook-20260916.log=.
 
 *** Outstanding Tasks
     - [ ] Complete current broad-gate qualification, parent status acceptance and
