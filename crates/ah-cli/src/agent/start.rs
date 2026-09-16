@@ -98,9 +98,6 @@ struct DirectSocketPrompt {
     completed: tokio::sync::oneshot::Sender<Result<(), String>>,
 }
 const CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
-// Keep this aligned with ah-agents' CLAUDE_OAUTH_REFRESH_BUFFER_SECS. The CLI
-// decides whether the stricter typed refresh path is needed before calling it.
-const CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS: i64 = 300;
 const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential is unavailable, invalid, expired, or could not be refreshed before launch. Re-authenticate Claude and re-import the credential, or select another Agent Harbor account, then retry.";
 
 /// Root of Agent Harbor's own on-disk state — `$AH_HOME`, or `~/.agent-harbor`.
@@ -3206,44 +3203,31 @@ impl AgentStartArgs {
             return true;
         }
 
-        let Some(access_token) =
-            Self::json_string_at(credentials, &["claudeAiOauth", "accessToken"])
-        else {
-            if api_key_material == RemoteApiKeyMaterial::PlaceholderOnly {
+        match ah_credentials::claude::assess_claude_oauth(credentials, chrono::Utc::now()) {
+            Ok(Some(_)) => true,
+            Ok(None) if api_key_material == RemoteApiKeyMaterial::PlaceholderOnly => {
                 tracing::warn!(
                     path = %path.display(),
                     "Skipping Claude credential file for remote executor because it contains only a placeholder API key"
                 );
-                return false;
+                false
             }
-            tracing::warn!(
-                path = %path.display(),
-                "Skipping Claude credential file for remote executor because it has no supported auth material"
-            );
-            return false;
-        };
-
-        let has_refresh_token =
-            Self::json_string_at(credentials, &["claudeAiOauth", "refreshToken"]).is_some();
-        let Some(expires_at) =
-            Self::json_timestamp_at(credentials, &["claudeAiOauth", "expiresAt"])
-                .or_else(|| Self::json_timestamp_at(credentials, &["claudeAiOauth", "expires_at"]))
-        else {
-            return true;
-        };
-
-        let now = chrono::Utc::now().timestamp();
-        if expires_at <= now && !has_refresh_token {
-            tracing::warn!(
-                path = %path.display(),
-                expires_at,
-                access_token_len = access_token.len(),
-                "Skipping expired Claude OAuth credentials without a refresh token for remote executor"
-            );
-            return false;
+            Ok(None) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Skipping Claude credential file for remote executor because it has no supported auth material"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    reason = ?error.kind(),
+                    "Skipping Claude credential file that failed launch-readiness validation"
+                );
+                false
+            }
         }
-
-        true
     }
 
     fn codex_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
@@ -3599,43 +3583,24 @@ impl AgentStartArgs {
             // remain authoritative even though they need no OAuth refresh.
             return Ok(true);
         }
-        if !credentials.get("claudeAiOauth").is_some_and(serde_json::Value::is_object) {
+        let assessment =
+            ah_credentials::claude::assess_claude_oauth(&credentials, chrono::Utc::now()).map_err(
+                |error| {
+                    tracing::warn!(
+                        reason = ?error.kind(),
+                        "Selected Claude OAuth projection failed launch-readiness validation"
+                    );
+                    Self::claude_credential_preflight_error()
+                },
+            )?;
+        let Some(assessment) = assessment else {
             tracing::warn!(
                 "Selected Claude credential projection had no supported credential material"
             );
             return Err(Self::claude_credential_preflight_error());
-        }
-        if Self::json_string_at(&credentials, &["claudeAiOauth", "accessToken"]).is_none() {
-            tracing::warn!("Selected Claude OAuth projection had no usable access token");
-            return Err(Self::claude_credential_preflight_error());
-        }
-        let refreshable =
-            Self::json_string_at(&credentials, &["claudeAiOauth", "refreshToken"]).is_some();
-        let oauth = credentials
-            .get("claudeAiOauth")
-            .and_then(serde_json::Value::as_object)
-            .expect("claudeAiOauth object was checked above");
-        let expiry_values = [oauth.get("expiresAt"), oauth.get("expires_at")];
-        let expires_at = expiry_values
-            .iter()
-            .flatten()
-            .find_map(|value| Self::parse_credential_timestamp(value));
-        if expiry_values.iter().any(Option::is_some) && expires_at.is_none() {
-            tracing::warn!("Selected Claude OAuth projection had an invalid expiry timestamp");
-            return Err(Self::claude_credential_preflight_error());
-        }
-        let Some(expires_at) = expires_at else {
-            return Ok(true);
         };
-        let now = chrono::Utc::now().timestamp();
-        if expires_at > now.saturating_add(CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS) {
+        if assessment.state == ah_credentials::claude::ClaudeOAuthState::Current {
             return Ok(true);
-        }
-        if !refreshable {
-            tracing::warn!(
-                "Selected Claude OAuth projection expires inside the launch safety window and has no refresh token"
-            );
-            return Err(Self::claude_credential_preflight_error());
         }
 
         refresh(path).await.map(|_| true).map_err(|_| {
@@ -16255,7 +16220,7 @@ mod tests {
         let refresh_boundary_ms = u64::try_from(
             chrono::Utc::now()
                 .timestamp()
-                .saturating_add(CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS),
+                .saturating_add(ah_credentials::claude::CLAUDE_OAUTH_REFRESH_BUFFER_SECS),
         )
         .expect("current epoch should be positive")
         .saturating_mul(1_000);

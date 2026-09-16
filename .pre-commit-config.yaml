@@ -100,7 +100,10 @@ repos:
         name: verify the CRLF guard
         entry: python3 -m unittest scripts.test_check_crlf
         language: system
-        files: ^(?:\.gitattributes|\.pre-commit-config\.yaml|scripts/(?:hooks/check-crlf|test_check_crlf)\.py)$
+        # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
+        # fixtures spawn their subprocesses with; weakening it would
+        # re-expose the host repository, so it belongs in this list too.
+        files: ^(?:\.gitattributes|\.pre-commit-config\.yaml|scripts/(?:hooks/check-crlf|test_check_crlf|hook_test_env)\.py)$
         pass_filenames: false
 
       - id: cargo-lock-is-locked
@@ -122,16 +125,61 @@ repos:
         name: verify the cross-platform Cargo.lock guard
         entry: python3 -m unittest scripts.test_check_cargo_lock
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
+        # fixtures spawn their subprocesses with; weakening it would
+        # re-expose the host repository, so it belongs in this list too.
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        pass_filenames: false
+
+      - id: verify-cargo-lock-refresher
+        name: verify both Cargo lockfiles are refreshed together
+        # The repair side of cargo-lock-is-locked. `platform/` is a separate
+        # Cargo workspace that pins the root [workspace.package] version through
+        # relative path dependencies, so a root version bump invalidates BOTH
+        # lockfiles while `cargo update -w` refreshes only one -- which is how
+        # the 0.5.0 bump (e214be408) left nine 0.4.0 pins in platform/Cargo.lock
+        # and held this very hook red. These tests run the coupling against a
+        # throwaway two-workspace fixture; they never touch the real locks.
+        entry: python3 -m unittest scripts.test_refresh_cargo_locks
+        language: system
+        # `refresh-cargo-locks.py` imports DEFAULT_WORKSPACES from
+        # `scripts/hooks/check-cargo-lock.py`, so editing the workspace list
+        # there silently changes what this script refreshes -- exactly the
+        # edit that most needs the coupling test re-run. Keep it in the list.
+        # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
+        # fixtures spawn their subprocesses with; weakening it would
+        # re-expose the host repository, so it belongs in this list too.
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/refresh-cargo-locks\.py|scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|scripts/windows-devenv/pre-commit-config\.yaml)$
         pass_filenames: false
 
       - id: verify-rust-gates-locked
         name: verify Rust gates preserve Cargo.lock
+        # The guard covers every lock-writing cargo subcommand in every hook of
+        # BOTH hook configurations, plus the `just` recipes those hooks delegate
+        # to — so the Windows config and the Justfile belong in this list. It
+        # was previously clippy-only, which is how `cargo build -p ah-cli` in the
+        # two milestone hooks stayed unlocked: an unlocked resolve rewrites the
+        # cross-platform Cargo.lock mid-run, and prek reports that as "files were
+        # modified by this hook".
         entry: >-
           bash -c 'python3 -m unittest scripts/test_check_rust_gates_locked.py &&
           exec python3 scripts/check_rust_gates_locked.py'
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        pass_filenames: false
+
+      - id: verify-drift-watcher-is-passive
+        name: verify the drift watcher does not write to the repository
+        # `just prek-watched` polls `git diff` at 5 Hz while prek is running.
+        # `git diff` refreshes and REWRITES the index as a side effect, and
+        # `--no-optional-locks` — which the script used to rely on — is honoured
+        # by `git status` but is not implemented for `git diff`. An observer that
+        # writes to the tree it is diagnosing manufactures the very "files were
+        # modified by this hook" failure it exists to explain, so the reads go
+        # through a private `GIT_INDEX_FILE` copy and that stays tested.
+        entry: python3 -m unittest scripts/test_watch_tracked_file_drift.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/watch-tracked-file-drift\.py|scripts/test_watch_tracked_file_drift\.py)$
         pass_filenames: false
 
       - id: verify-rustfmt-wrapper
@@ -463,8 +511,15 @@ repos:
           #      binary accepts.
           # A no-op incremental build costs ~2s, which is the right price for a
           # gate that is otherwise not gating.
+          #
+          # `--locked` for the same reason the clippy hook carries it: the
+          # committed lock is cross-platform, and a hook that resolves the graph
+          # without it is free to normalize target-only edges into Cargo.lock
+          # mid-run. prek compares the worktree against the pre-run index after
+          # every hook, so such a write is reported as "files were modified by
+          # this hook" on a checkout the developer never touched.
           AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
-          cargo build -p ah-cli --bin ah >/dev/null
+          cargo build --locked -p ah-cli --bin ah >/dev/null
           exec "$AH_BIN" lint "$@"
           ' --
         language: system
@@ -494,8 +549,10 @@ repos:
           # Same resolution as the milestone-lint hook above, and for the same
           # reason: a stale ./target/debug/ah shadowed the real binary under
           # $CARGO_TARGET_DIR, so this gate ran code that predated its own rules.
+          # `--locked` for the same reason too: no gate may rewrite the
+          # cross-platform Cargo.lock as a side effect of resolving the graph.
           AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
-          cargo build -p ah-cli --bin ah >/dev/null
+          cargo build --locked -p ah-cli --bin ah >/dev/null
           exec "$AH_BIN" lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
           ' --
         language: system

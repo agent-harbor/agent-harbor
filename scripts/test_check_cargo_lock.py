@@ -33,6 +33,15 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    # The hooks run this as `python3 -m unittest scripts.test_check_cargo_lock`
+    # from the repository root, which already puts ROOT on the path; running
+    # the file directly puts `scripts/` there instead. Append rather than
+    # insert so the repository can never shadow a stdlib module.
+    sys.path.append(str(ROOT))
+
+from scripts.hook_test_env import scrubbed_git_env  # noqa: E402
+
 MODULE_PATH = ROOT / "scripts" / "hooks" / "check-cargo-lock.py"
 SPEC = importlib.util.spec_from_file_location("check_cargo_lock", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
@@ -65,8 +74,12 @@ HOOK_CONFIGS = (
     ROOT / "scripts" / "windows-devenv" / "pre-commit-config.yaml",
 )
 CARGO_FILES_PATTERN = r"^(?:.*/)?Cargo\.(?:lock|toml)$"
+# `scripts/hook_test_env.py` is in this list because these fixtures import the
+# `GIT_*` scrub from there: weakening that scrub would otherwise re-expose the
+# host repository without re-running the tests that check for it.
 GUARD_FILES_PATTERN = (
-    r"^(?:\.pre-commit-config\.yaml|scripts/hooks/check-cargo-lock\.py|"
+    r"^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|"
+    r"scripts/hooks/check-cargo-lock\.py|"
     r"scripts/test_check_cargo_lock\.py|"
     r"scripts/windows-devenv/pre-commit-config\.yaml)$"
 )
@@ -149,35 +162,6 @@ def _record_result(
         )
 
 
-def _scrubbed_git_env() -> dict[str, str]:
-    """The ambient environment with every `GIT_*` variable removed.
-
-    Load-bearing, and the reason is a defect this file caused rather than
-    caught. Git exports `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_PREFIX` and friends
-    to the processes it runs, so when these tests execute as the
-    `verify-cargo-lock-guard` hook they inherit a pointer to the HOST
-    repository. `subprocess.run(..., cwd=<fixture repo>)` does not undo that:
-    `cwd` moves the working directory, while `GIT_DIR` still names the real
-    repository, and git believes the explicit variable.
-
-    The fixtures below then run `git config user.name/user.email`,
-    `commit.gpgsign false` and `core.hooksPath .git/no-hooks` — intending a
-    throwaway repo, but writing into the SHARED config of this one, which every
-    worktree reads. Observed: three commits authored `Test
-    <test@example.invalid>`, GPG signing silently disabled, and hooks pointed at
-    a directory that does not exist, so later commits skipped every gate. A
-    stray fixture commit also landed on the branch.
-
-    Scrubbing the whole `GIT_*` namespace rather than a hand-list is deliberate:
-    `GIT_WORK_TREE`, `GIT_OBJECT_DIRECTORY` and
-    `GIT_ALTERNATE_OBJECT_DIRECTORIES` reach the same repository by other
-    routes, and a future git may add more. `scripts/test_check_crlf.py` carries
-    the same guard for the same reason.
-    """
-
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-
-
 def _run_fixture_command(
     command: list[str],
     *,
@@ -193,7 +177,7 @@ def _run_fixture_command(
         encoding="utf-8",
         errors="replace",
         check=False,
-        env=_scrubbed_git_env(),
+        env=scrubbed_git_env(),
     )
     _record_result(log_path, label, result)
     if result.returncode != 0:
@@ -575,6 +559,8 @@ class ThisRepositoryTests(LoggedCargoTestCase):
         for candidate in (
             "scripts/hooks/check-cargo-lock.py",
             "scripts/test_check_cargo_lock.py",
+            # The shared `GIT_*` scrub these fixtures depend on.
+            "scripts/hook_test_env.py",
         ):
             self.assertIsNotNone(
                 guard_files.search(candidate),
@@ -746,7 +732,7 @@ class GitEnvironmentIsolationTests(unittest.TestCase):
     """The fixtures must not reach the repository git points them at.
 
     These tests run as the `verify-cargo-lock-guard` pre-commit hook, and git
-    exports `GIT_DIR`/`GIT_INDEX_FILE` to its hooks. Before `_scrubbed_git_env`
+    exports `GIT_DIR`/`GIT_INDEX_FILE` to its hooks. Before `scrubbed_git_env`
     the fixtures' `git config` calls wrote into the HOST repository's shared
     config — disabling GPG signing, pointing `core.hooksPath` at a directory
     that does not exist, and replacing the committer identity, so subsequent
@@ -768,7 +754,7 @@ class GitEnvironmentIsolationTests(unittest.TestCase):
                 cwd=decoy,
                 check=True,
                 capture_output=True,
-                env=_scrubbed_git_env(),
+                env=scrubbed_git_env(),
             )
             config_path = decoy / ".git" / "config"
             config_before = config_path.read_bytes()
@@ -805,7 +791,7 @@ class GitEnvironmentIsolationTests(unittest.TestCase):
         os.environ["GIT_DIR"] = "/nonexistent/decoy.git"
         os.environ["GIT_WORK_TREE"] = "/nonexistent/worktree"
         try:
-            scrubbed = _scrubbed_git_env()
+            scrubbed = scrubbed_git_env()
             leaked = sorted(k for k in scrubbed if k.startswith("GIT_"))
             self.assertEqual(leaked, [], f"GIT_* variables survived the scrub: {leaked}")
             self.assertIn("PATH", scrubbed, "the scrub must preserve the rest of the env")

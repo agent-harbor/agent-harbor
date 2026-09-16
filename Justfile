@@ -349,6 +349,36 @@ ci-all:
     just ci-pjdfstest
     just ci-backstore-macos
 
+# Diagnostic, on demand only: run the hooks under a tracked-file drift watcher.
+#
+# Use this when `prek run --all-files` reports
+#
+#     files were modified by this hook
+#
+# but names no file, and a re-run passes. prek's own `--show-diff-on-failure`
+# cannot diagnose that: it runs `git diff` once, AFTER the whole run, so a
+# write-then-restore prints nothing. The watcher polls prek's exact diff command
+# while the run happens and lstat-sweeps the tracked set every second, so a
+# transient write is caught in the act with a filename, a timestamp, and the
+# processes that were alive at that instant.
+#
+# Output goes to `target/prek-watch/<timestamp>/` (gitignored): `watch.log`
+# interleaves the hook output with DIFF/STAT records, and each drift transition
+# also lands as a `drift-NNN.patch`. See the script's module docstring for how to
+# read it -- the short version is "scroll up from a DIFF line to the nearest OUT
+# line to learn which hook was running".
+#
+# Costs ~15% of one core and passes prek's exit code through unchanged. It is
+# NOT part of `just ci-lint`; run it only when chasing this failure.
+#
+# Start from a clean tree: a dirty one still works (drift is a transition) but
+# the watcher will say so, and prek's own detection is less trustworthy there.
+
+# Run the prek hooks under the tracked-file drift watcher (diagnostic)
+prek-watched *args:
+    python3 scripts/watch-tracked-file-drift.py -- \
+        {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files {{args}}
+
 # Match the lint job in .github/workflows/ci.yml
 ci-lint:
     yarn install
@@ -645,6 +675,28 @@ telegram-bot-stats:
 # Assert every workspace lockfile satisfies `cargo metadata --locked`
 check-cargo-lock:
     python3 "{{root-dir}}/scripts/hooks/check-cargo-lock.py"
+
+# The repair side of the gate above, and the reason the two locks cannot drift.
+# `platform/` resolves against its OWN lock but depends on root crates by
+# relative path, so the root `[workspace.package] version` is pinned inside
+# `platform/Cargo.lock`. A root version bump invalidates BOTH locks while
+# `cargo update -w` at the root refreshes only one — which is what left 0.4.0
+# pins in the platform lock at the 0.5.0 bump (e214be408) and held
+# `cargo-lock-is-locked` red until they were fixed by hand.
+#
+# Refreshes both with `cargo metadata --offline` (deliberately NOT `--locked`,
+# NOT `generate-lockfile`, NOT `update`): the resolver keeps every pin it can,
+# and `--offline` makes a third-party bump impossible rather than merely
+# unlikely. Builds nothing, downloads nothing, and is a no-op when the locks
+# already agree. FAILS — never skips — when `platform/` is not checked out.
+#
+# `scripts/bump-version.sh` (hence `just bump-patch|bump-minor|bump-major|
+# set-version`) runs this automatically; call it by hand after any other edit
+# that moves a version or a cross-workspace path dependency.
+
+# Regenerate every workspace lockfile together (root + commercial platform)
+refresh-cargo-locks *args:
+    python3 "{{root-dir}}/scripts/refresh-cargo-locks.py" {{args}}
 
 # Check Rust code for compilation errors (both workspaces)
 check: check-workspace-dep-alignment check-cargo-lock
@@ -1968,6 +2020,27 @@ legacy-publish-gem:
 # Validate all JSON Schemas with ajv (meta-schema compile)
 conf-schema-validate:
     scripts/conf-schema-validate.sh
+
+# `specs/config.schema.expected.json` is a GENERATED artifact that is checked in
+# on purpose: it is the reviewable record of the `ah` configuration surface, and
+# a schema change should show up as a diff in a pull request.
+#
+# `crates/config-core/build.rs` renders it from the `SchemaRoot` mirror it
+# carries and VERIFIES the checked-in copy on every build. A mismatch fails the
+# build and names this recipe; the build script deliberately does NOT rewrite the
+# file on its own, because a build script that edits a tracked file turns every
+# cargo-invoking pre-commit hook into a source of "files were modified by this
+# hook" — a worktree mutation the developer never asked for and cannot attribute.
+#
+# Run this after changing the configuration surface, then review and commit the
+# resulting diff. Equivalent to `AH_UPDATE_GENERATED=1 cargo build -p config-core`;
+# `AH_UPDATE_GENERATED` is the same opt-in `ah-domain-types` uses for its
+# generated TypeScript view.
+
+# Regenerate the checked-in config JSON Schema (specs/config.schema.expected.json)
+regen-config-schema:
+    AH_UPDATE_GENERATED=1 cargo build --locked -p config-core
+    @git --no-pager diff --stat -- specs/config.schema.expected.json
 
 # Check TOML files with Taplo (uses schema mapping if configured)
 conf-schema-taplo-check:
@@ -6145,6 +6218,7 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     # portability gate. Overwrite them with the portable musl-static binaries (the same
     # ones shipped as /usr/bin/ah) so the bundled CLI is self-contained on any distro.
     @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
+    mkdir -p target/x86_64-unknown-linux-gnu/release
     cp -f "$(nix build .#ah-portable --no-link --print-out-paths)/bin/ah" target/x86_64-unknown-linux-gnu/release/ah
     cp -f "$(nix build .#ah-fs-snapshots-daemon-portable --no-link --print-out-paths)/bin/ah-fs-snapshots-daemon" target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
     cp -f "$(nix build .#llm-api-proxy-portable --no-link --print-out-paths)/bin/llm-api-proxy" target/x86_64-unknown-linux-gnu/release/llm-api-proxy
@@ -6565,13 +6639,19 @@ verify-electron-macos path="":
 #   - Cargo.toml (workspace.package.version) - primary source of truth
 #   - package.json files (electron-app, webui, js-libs, etc.)
 #   - Info.plist files (macOS app and extensions)
+#   - BOTH Cargo.lock files (root and platform/), which pin the workspace
+#     version through cross-workspace path dependencies. The bump- recipes
+#     refresh them via `just refresh-cargo-locks`; see that recipe's comment
+#     for why refreshing only the root lock breaks `just check-cargo-lock`.
 #
 # Workflow:
 #   1. Bump version: just bump-patch  (or bump-minor, bump-major)
-#   2. Review:       git diff
-#   3. Commit:       git add -A && git commit -m "chore(release): Bump version to X.Y.Z"
-#   4. Tag:          just create-version-tag
-#   5. Push:         git push && git push --tags
+#   2. Review:       git diff && git -C platform diff
+#   3. Commit the refreshed submodule lock, then bump the gitlink:
+#                    git -C platform commit -m "chore(release): refresh Cargo.lock" Cargo.lock
+#   4. Commit:       git add -A && git commit -m "chore(release): Bump version to X.Y.Z"
+#   5. Tag:          just create-version-tag
+#   6. Push:         git push && git push --tags
 
 # Show current version
 show-version:

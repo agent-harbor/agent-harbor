@@ -15,9 +15,15 @@
 //! - On startup when `auto-verify-on-start` is enabled
 
 use crate::{
+    claude::{
+        ClaudeCredentialError as ClaudeOAuthError, ClaudeCredentialErrorKind,
+        ClaudeOAuthRefreshConfig, validate_or_refresh_claude_oauth,
+    },
     config::{AutoVerifyConfig, CredentialsConfig},
     error::Error,
-    storage::read_account_credentials,
+    storage::{
+        lock_account_credentials, read_account_credentials, write_account_credentials_while_locked,
+    },
     types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult},
 };
 use chrono::{DateTime, Utc};
@@ -29,6 +35,7 @@ use tracing::{debug, info, instrument, warn};
 const DEFAULT_CLAUDE_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Options for controlling health verification behavior
 #[derive(Debug, Clone, Default)]
@@ -69,6 +76,10 @@ pub struct ClaudeProbeConfig {
     /// Base URL for an Anthropic-compatible API. The probe appends `/v1/models`.
     pub base_url: String,
 
+    /// Provider-pinned OAuth token endpoint used only when stored OAuth is
+    /// expired or inside the launch refresh window.
+    pub oauth_token_url: String,
+
     /// HTTP timeout for the credential-validity probe.
     pub timeout: Duration,
 }
@@ -77,6 +88,7 @@ impl Default for ClaudeProbeConfig {
     fn default() -> Self {
         Self {
             base_url: DEFAULT_CLAUDE_BASE_URL.to_string(),
+            oauth_token_url: crate::claude::CLAUDE_OAUTH_TOKEN_URL.to_string(),
             timeout: DEFAULT_PROBE_TIMEOUT,
         }
     }
@@ -187,8 +199,10 @@ pub async fn check_account_health(
         return result;
     }
 
-    // Check if credentials are known to be expired
-    if account.telemetry.is_known_expired() {
+    // Claude OAuth may be refreshable even when prior telemetry says the old
+    // access token has expired. Its credential payload is the authority for
+    // pre-launch refresh, so read it before deciding the account is expired.
+    if account.agent != AgentSoftware::Claude && account.telemetry.is_known_expired() {
         debug!(
             account = %account.name,
             expires_at = ?account.telemetry.expires_at,
@@ -232,6 +246,26 @@ pub async fn check_account_health(
         None
     };
 
+    // Serialize Claude verification with every credential writer. Refresh tokens
+    // can rotate, so a second verifier must re-read only after the first one has
+    // committed its replacement payload.
+    let _credential_lock = if account.agent == AgentSoftware::Claude {
+        match lock_account_credentials(config, account).await {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                let error_msg = sanitize_error_message(&error);
+                result.error = Some(error_msg.clone());
+                result.telemetry.record_failure(VerifyResult::Error, Some(error_msg));
+                result.new_status = AccountStatus::Error;
+                account.status = result.new_status.clone();
+                account.telemetry = result.telemetry.clone();
+                return result;
+            }
+        }
+    } else {
+        None
+    };
+
     match read_account_credentials(config, account, passphrase).await {
         Ok(credential_data) => {
             result.credential_readable = true;
@@ -251,16 +285,44 @@ pub async fn check_account_health(
                     &options.provider_probe,
                 )
                 .await;
-                result.api_verified = Some(api_result.is_ok());
-
                 match api_result {
-                    Ok(telemetry_update) => {
+                    Ok(probe) => {
+                        result.api_verified = probe.api_verified;
+
+                        if let Some(refreshed_credentials) = probe.refreshed_credentials {
+                            if let Err(error) = write_account_credentials_while_locked(
+                                config,
+                                account,
+                                &refreshed_credentials,
+                                passphrase,
+                                None,
+                            )
+                            .await
+                            {
+                                let error_message = sanitize_error_message(&error);
+                                warn!(
+                                    account = %account.name,
+                                    error = %error_message,
+                                    "Failed to persist refreshed credentials"
+                                );
+                                result.error = Some(error_message.clone());
+                                result
+                                    .telemetry
+                                    .record_failure(VerifyResult::Error, Some(error_message));
+                                result.new_status = AccountStatus::Error;
+                                account.status = result.new_status.clone();
+                                account.telemetry = result.telemetry.clone();
+                                return result;
+                            }
+                        }
+
+                        let telemetry_update = probe.telemetry;
                         // Merge telemetry updates
                         if let Some(rate_limits) = telemetry_update.rate_limits {
                             result.telemetry.rate_limits = Some(rate_limits);
                         }
-                        if let Some(expires_at) = telemetry_update.expires_at {
-                            result.telemetry.expires_at = Some(expires_at);
+                        if telemetry_update.expires_at_observed {
+                            result.telemetry.expires_at = telemetry_update.expires_at;
                         }
                         if let Some(plan_tier) = telemetry_update.plan_tier {
                             result.telemetry.plan_tier = Some(plan_tier);
@@ -278,6 +340,7 @@ pub async fn check_account_health(
                         );
                     }
                     Err(e) => {
+                        result.api_verified = e.provider_attempted().then_some(false);
                         let verify_result = e.verify_result();
                         let error_message = e.to_string();
                         warn!(
@@ -286,8 +349,12 @@ pub async fn check_account_health(
                             "API probe failed"
                         );
                         result.error = Some(error_message.clone());
-                        result.telemetry.record_failure(verify_result, Some(error_message));
-                        result.new_status = AccountStatus::Error;
+                        result.telemetry.record_failure(verify_result.clone(), Some(error_message));
+                        result.new_status = if verify_result == VerifyResult::Expired {
+                            AccountStatus::Expired
+                        } else {
+                            AccountStatus::Error
+                        };
                     }
                 }
             } else {
@@ -407,25 +474,93 @@ pub async fn check_health_status(
     }
 }
 
-/// Telemetry data extracted from API probe response
-#[derive(Debug, Clone, Default)]
+/// Telemetry data extracted from a credential probe.
+#[derive(Clone, Default)]
 struct ApiProbeTelemetry {
     rate_limits: Option<RateLimitInfo>,
     expires_at: Option<DateTime<Utc>>,
+    expires_at_observed: bool,
     plan_tier: Option<String>,
+}
+
+/// Probe outcome separated from the secret-bearing replacement payload.
+///
+/// This type deliberately does not implement `Debug` so a refreshed credential
+/// cannot be emitted accidentally by tracing or assertion output.
+struct ApiProbeOutcome {
+    telemetry: ApiProbeTelemetry,
+    api_verified: Option<bool>,
+    refreshed_credentials: Option<serde_json::Value>,
+}
+
+impl ApiProbeOutcome {
+    fn provider_verified(telemetry: ApiProbeTelemetry) -> Self {
+        Self {
+            telemetry,
+            api_verified: Some(true),
+            refreshed_credentials: None,
+        }
+    }
+
+    fn structural(telemetry: ApiProbeTelemetry) -> Self {
+        Self {
+            telemetry,
+            api_verified: None,
+            refreshed_credentials: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ApiProbeError {
-    InvalidCredentials(String),
-    Verification(String),
+    InvalidCredentials {
+        message: String,
+        provider_attempted: bool,
+    },
+    Expired {
+        message: String,
+        provider_attempted: bool,
+    },
+    Verification {
+        message: String,
+        provider_attempted: bool,
+    },
 }
 
 impl ApiProbeError {
+    fn invalid(message: impl Into<String>, provider_attempted: bool) -> Self {
+        Self::InvalidCredentials {
+            message: message.into(),
+            provider_attempted,
+        }
+    }
+
+    fn verification(message: impl Into<String>, provider_attempted: bool) -> Self {
+        Self::Verification {
+            message: message.into(),
+            provider_attempted,
+        }
+    }
+
     fn verify_result(&self) -> VerifyResult {
         match self {
-            Self::InvalidCredentials(_) => VerifyResult::Invalid,
-            Self::Verification(_) => VerifyResult::Error,
+            Self::InvalidCredentials { .. } => VerifyResult::Invalid,
+            Self::Expired { .. } => VerifyResult::Expired,
+            Self::Verification { .. } => VerifyResult::Error,
+        }
+    }
+
+    fn provider_attempted(&self) -> bool {
+        match self {
+            Self::InvalidCredentials {
+                provider_attempted, ..
+            }
+            | Self::Expired {
+                provider_attempted, ..
+            }
+            | Self::Verification {
+                provider_attempted, ..
+            } => *provider_attempted,
         }
     }
 }
@@ -433,7 +568,30 @@ impl ApiProbeError {
 impl std::fmt::Display for ApiProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidCredentials(message) | Self::Verification(message) => f.write_str(message),
+            Self::InvalidCredentials { message, .. }
+            | Self::Expired { message, .. }
+            | Self::Verification { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+impl From<ClaudeOAuthError> for ApiProbeError {
+    fn from(error: ClaudeOAuthError) -> Self {
+        let provider_attempted = error.provider_attempted();
+        let message = error.to_string();
+        match error.kind() {
+            ClaudeCredentialErrorKind::Invalid => Self::InvalidCredentials {
+                message,
+                provider_attempted,
+            },
+            ClaudeCredentialErrorKind::Expired => Self::Expired {
+                message,
+                provider_attempted,
+            },
+            ClaudeCredentialErrorKind::Verification => Self::Verification {
+                message,
+                provider_attempted,
+            },
         }
     }
 }
@@ -449,28 +607,28 @@ impl std::fmt::Display for ApiProbeError {
 /// - Cursor: Check authentication status
 ///
 /// # Returns
-/// - Ok(ApiProbeTelemetry) with rate limit/expiry info on success
+/// - Ok(ApiProbeOutcome) with verification provenance and telemetry on success
 /// - Err(error message) on failure
 async fn probe_provider_api(
     agent: &AgentSoftware,
     credential_data: &serde_json::Value,
     _existing_telemetry: &mut HealthTelemetry,
     probe_config: &ProviderProbeConfig,
-) -> std::result::Result<ApiProbeTelemetry, ApiProbeError> {
+) -> std::result::Result<ApiProbeOutcome, ApiProbeError> {
     match agent {
         AgentSoftware::Claude => {
             probe_claude_credentials(credential_data, &probe_config.claude).await
         }
-        AgentSoftware::Codex => {
-            probe_codex_credentials(credential_data).map_err(ApiProbeError::Verification)
-        }
-        AgentSoftware::CursorCli => {
-            probe_cursor_credentials(credential_data).map_err(ApiProbeError::Verification)
-        }
+        AgentSoftware::Codex => probe_codex_credentials(credential_data)
+            .map(ApiProbeOutcome::structural)
+            .map_err(|error| ApiProbeError::verification(error, false)),
+        AgentSoftware::CursorCli => probe_cursor_credentials(credential_data)
+            .map(ApiProbeOutcome::structural)
+            .map_err(|error| ApiProbeError::verification(error, false)),
         _ => {
             // For unsupported agents, just verify the data is valid JSON
             debug!(agent = %agent.cli_arg(), "No specific probe available for agent");
-            Ok(ApiProbeTelemetry::default())
+            Ok(ApiProbeOutcome::structural(ApiProbeTelemetry::default()))
         }
     }
 }
@@ -478,13 +636,13 @@ async fn probe_provider_api(
 /// Probe Claude credentials for validity.
 ///
 /// API-key credentials are validated with a lightweight authenticated
-/// Anthropic-compatible HTTP request. Claude Code OAuth/session credentials do
-/// not have a safe provider validation endpoint wired in this bounded slice, so
-/// they remain structural-only and are reported as verified by local shape.
+/// Anthropic-compatible HTTP request. Claude Code OAuth credentials share the
+/// launcher's expiry and refresh validation. A current OAuth/session credential
+/// that requires no provider request remains explicitly structural-only.
 async fn probe_claude_credentials(
     credential_data: &serde_json::Value,
     probe_config: &ClaudeProbeConfig,
-) -> std::result::Result<ApiProbeTelemetry, ApiProbeError> {
+) -> std::result::Result<ApiProbeOutcome, ApiProbeError> {
     // Check for API key presence (common field names)
     let api_key = credential_data
         .get("api_key")
@@ -496,16 +654,35 @@ async fn probe_claude_credentials(
 
     if let Some(api_key) = api_key {
         debug!("Claude credentials include API key; probing provider");
-        probe_claude_api_key(api_key, probe_config).await
+        probe_claude_api_key(api_key, probe_config)
+            .await
+            .map(ApiProbeOutcome::provider_verified)
     } else {
-        // Current Claude Code releases store OAuth credentials under this exact
-        // native object path. Keep this structural check separate from API-key
-        // probing: an OAuth access token is not an Anthropic API key.
-        let has_oauth_access_token = credential_data
-            .get("claudeAiOauth")
-            .and_then(|oauth| oauth.get("accessToken"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|token| !token.trim().is_empty());
+        let oauth_config = ClaudeOAuthRefreshConfig::for_allowlisted_endpoint(
+            &probe_config.oauth_token_url,
+            probe_config.timeout,
+        )?;
+        if let Some(validation) =
+            validate_or_refresh_claude_oauth(credential_data, Utc::now(), &oauth_config).await?
+        {
+            let provider_verified = validation.provider_verified();
+            let telemetry = ApiProbeTelemetry {
+                expires_at: validation.expires_at(),
+                expires_at_observed: true,
+                ..Default::default()
+            };
+            let refreshed_credentials = validation.into_refreshed_credentials();
+            debug!(
+                provider_verified,
+                refreshed = refreshed_credentials.is_some(),
+                "Claude OAuth credential launch-readiness validation completed"
+            );
+            return Ok(ApiProbeOutcome {
+                telemetry,
+                api_verified: provider_verified.then_some(true),
+                refreshed_credentials,
+            });
+        }
 
         // Check for session token (Claude Code uses this)
         let has_session = credential_data
@@ -514,17 +691,15 @@ async fn probe_claude_credentials(
             .map(|v| v.as_str().map(|s| !s.is_empty()).unwrap_or(false))
             .unwrap_or(false);
 
-        if has_oauth_access_token {
-            debug!("Claude OAuth credentials structurally validated; API probe not implemented");
-            Ok(ApiProbeTelemetry::default())
-        } else if has_session {
+        if has_session {
             debug!("Claude session credentials structurally validated; API probe not implemented");
-            Ok(ApiProbeTelemetry::default())
+            Ok(ApiProbeOutcome::structural(ApiProbeTelemetry::default()))
         } else {
-            Err(ApiProbeError::InvalidCredentials(
+            Err(ApiProbeError::invalid(
                 "Missing required credential fields (api_key, claudeAiOauth.accessToken, or \
                  sessionKey)"
                     .to_string(),
+                false,
             ))
         }
     }
@@ -538,13 +713,21 @@ async fn probe_claude_api_key(
     // https://docs.anthropic.com/en/api/models-list
     let url = claude_models_url(&probe_config.base_url)?;
     let response = reqwest::Client::builder()
+        .connect_timeout(probe_config.timeout.min(DEFAULT_PROBE_CONNECT_TIMEOUT))
         .timeout(probe_config.timeout)
+        // `x-api-key` is not one of reqwest's built-in sensitive headers, so
+        // following a cross-origin redirect could disclose it to the Location
+        // target. Provider probes must validate only the configured endpoint.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| {
-            ApiProbeError::Verification(redact_probe_message(
-                format!("Failed to build Claude API probe client: {e}"),
-                api_key,
-            ))
+            ApiProbeError::verification(
+                redact_probe_message(
+                    format!("Failed to build Claude API probe client: {e}"),
+                    api_key,
+                ),
+                false,
+            )
         })?
         .get(url)
         .header("x-api-key", api_key)
@@ -552,10 +735,10 @@ async fn probe_claude_api_key(
         .send()
         .await
         .map_err(|e| {
-            ApiProbeError::Verification(redact_probe_message(
-                format!("Claude API probe request failed: {e}"),
-                api_key,
-            ))
+            ApiProbeError::verification(
+                redact_probe_message(format!("Claude API probe request failed: {e}"), api_key),
+                true,
+            )
         })?;
 
     let status = response.status();
@@ -565,26 +748,30 @@ async fn probe_claude_api_key(
         debug!(status = status.as_u16(), "Claude API key probe succeeded");
         Ok(telemetry)
     } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        Err(ApiProbeError::InvalidCredentials(format!(
-            "Claude API rejected credentials with HTTP {}",
-            status.as_u16()
-        )))
+        Err(ApiProbeError::invalid(
+            format!(
+                "Claude API rejected credentials with HTTP {}",
+                status.as_u16()
+            ),
+            true,
+        ))
     } else if status == StatusCode::TOO_MANY_REQUESTS {
         debug!("Claude API key probe was rate limited; treating credential as valid");
         Ok(telemetry)
     } else {
-        Err(ApiProbeError::Verification(format!(
-            "Claude API probe failed with HTTP {}",
-            status.as_u16()
-        )))
+        Err(ApiProbeError::verification(
+            format!("Claude API probe failed with HTTP {}", status.as_u16()),
+            true,
+        ))
     }
 }
 
 fn claude_models_url(base_url: &str) -> std::result::Result<String, ApiProbeError> {
     let base_url = base_url.trim();
     if base_url.is_empty() {
-        return Err(ApiProbeError::Verification(
-            "Claude API probe base URL is empty".to_string(),
+        return Err(ApiProbeError::verification(
+            "Claude API probe base URL is empty",
+            false,
         ));
     }
 
@@ -745,7 +932,7 @@ pub fn results_by_account(summary: &HealthCheckSummary) -> HashMap<String, &Acco
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::setup_test_logging;
+    use crate::test_utils::{TestLog, setup_test_logging};
     use crate::types::AccountStatus;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -773,6 +960,7 @@ mod tests {
         ProviderProbeConfig {
             claude: ClaudeProbeConfig {
                 base_url: mock_server.uri(),
+                oauth_token_url: format!("{}/v1/oauth/token", mock_server.uri()),
                 timeout: Duration::from_secs(5),
             },
         }
@@ -814,6 +1002,10 @@ mod tests {
         assert!(!result.skipped, "Should not be skipped");
         assert!(result.error.is_none(), "Should have no error");
         assert_eq!(
+            result.api_verified, None,
+            "structural token validation must not be reported as an API verification"
+        );
+        assert_eq!(
             result.new_status,
             AccountStatus::Active,
             "Status should be Active"
@@ -838,7 +1030,7 @@ mod tests {
         let _log = setup_test_logging("health_check_expiry");
         let (config, _temp_dir) = create_test_config();
 
-        let mut account = create_test_account("test-expired", AgentSoftware::Claude);
+        let mut account = create_test_account("test-expired", AgentSoftware::Codex);
 
         // Set expiry time in the past
         account.telemetry.expires_at = Some(Utc::now() - chrono::Duration::hours(1));
@@ -1224,6 +1416,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_claude_api_key_probe_valid_with_mock_server() {
+        let _log = TestLog::new("claude_api_key_probe_valid");
         let mock_server = MockServer::start().await;
         let api_key = "sk-ant-valid-key-with-secret-suffix";
 
@@ -1245,11 +1438,58 @@ mod tests {
         let result = probe_claude_credentials(&cred_with_api_key, &probe_config).await;
 
         assert!(result.is_ok(), "Should accept provider-verified api_key");
-        let telemetry = result.unwrap();
-        let rate_limits = telemetry.rate_limits.expect("rate limit headers should be captured");
+        let outcome = result.unwrap();
+        assert_eq!(outcome.api_verified, Some(true));
+        let rate_limits =
+            outcome.telemetry.rate_limits.expect("rate limit headers should be captured");
         assert_eq!(rate_limits.requests_limit, Some(100));
         assert_eq!(rate_limits.requests_remaining, Some(42));
         assert_eq!(rate_limits.requests_used, Some(58));
+    }
+
+    #[tokio::test]
+    async fn test_claude_api_key_probe_does_not_follow_redirects() {
+        let log = TestLog::new("claude_api_key_probe_redirect_rejected");
+        let redirect_source = MockServer::start().await;
+        let redirect_target = MockServer::start().await;
+        let api_key = "sk-ant-redirect-must-not-leak";
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/capture", redirect_target.uri())),
+            )
+            .expect(1)
+            .mount(&redirect_source)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/capture"))
+            .and(header("x-api-key", api_key))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&redirect_target)
+            .await;
+
+        let credentials = serde_json::json!({"api_key": api_key});
+        let probe_config = claude_probe_config_for(&redirect_source).claude;
+        let error = probe_claude_credentials(&credentials, &probe_config)
+            .await
+            .err()
+            .expect("redirect response must fail closed");
+
+        assert!(error.provider_attempted());
+        assert!(error.to_string().contains("HTTP 307"));
+        assert!(!error.to_string().contains(api_key));
+        assert!(
+            redirect_target
+                .received_requests()
+                .await
+                .expect("inspect redirect target")
+                .is_empty(),
+            "redirect target must not receive the API key"
+        );
+        log.append("307 rejected at source; redirect target received no request");
     }
 
     #[tokio::test]
@@ -1258,7 +1498,8 @@ mod tests {
         let cred_with_session = serde_json::json!({"sessionKey": "valid-session"});
         let result =
             probe_claude_credentials(&cred_with_session, &ClaudeProbeConfig::default()).await;
-        assert!(result.is_ok(), "Should accept sessionKey");
+        let outcome = result.expect("Should accept sessionKey");
+        assert_eq!(outcome.api_verified, None);
     }
 
     #[tokio::test]
@@ -1291,7 +1532,10 @@ mod tests {
             "credential file should be readable"
         );
         assert!(result.credential_valid, "credential JSON should be valid");
-        assert_eq!(result.api_verified, Some(true));
+        assert_eq!(
+            result.api_verified, None,
+            "local OAuth expiry validation is not a provider API verification"
+        );
         assert_eq!(result.new_status, AccountStatus::Active);
         assert_eq!(account.status, AccountStatus::Active);
         assert_eq!(
@@ -1317,6 +1561,260 @@ mod tests {
                 .is_empty(),
             "structural OAuth verification must not make an API-key HTTP probe"
         );
+    }
+
+    #[tokio::test]
+    async fn test_health_check_rejects_expired_unrefreshable_claude_oauth() {
+        let _log = TestLog::new("health_check_expired_unrefreshable_claude_oauth");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account =
+            create_test_account("test-expired-unrefreshable-oauth", AgentSoftware::Claude);
+        let access_token = "expired-access-token-super-secret";
+        let credential_data = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": access_token,
+                "expiresAt": 1_000_000_u64
+            }
+        });
+        crate::storage::write_account_credentials(&config, &account, &credential_data, None, None)
+            .await
+            .expect("write expired OAuth credentials");
+
+        let options = HealthCheckOptions {
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert!(result.credential_readable);
+        assert!(result.credential_valid);
+        assert_eq!(
+            result.api_verified, None,
+            "no provider request was attempted"
+        );
+        assert_eq!(result.new_status, AccountStatus::Expired);
+        assert_eq!(account.status, AccountStatus::Expired);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Expired)
+        );
+        assert_eq!(result.telemetry.consecutive_failures, 1);
+        let error = result.error.as_deref().expect("expired credential error");
+        assert!(error.contains("expired or near expiry"));
+        assert!(!error.contains(access_token));
+        assert!(
+            !result
+                .telemetry
+                .verify_notes
+                .as_deref()
+                .unwrap_or_default()
+                .contains(access_token)
+        );
+        assert!(
+            mock_server
+                .received_requests()
+                .await
+                .expect("recorded mock requests")
+                .is_empty(),
+            "missing refresh material must fail before network access"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_health_check_refreshes_expired_claude_oauth_and_updates_telemetry() {
+        let _log = TestLog::new("health_check_refreshes_expired_claude_oauth");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-refreshable-oauth", AgentSoftware::Claude);
+        account.status = AccountStatus::Error;
+        account.telemetry.consecutive_failures = 3;
+        account.telemetry.next_verify_after = Some(Utc::now() + chrono::Duration::hours(1));
+        account.telemetry.expires_at = Some(Utc::now() - chrono::Duration::hours(1));
+        let old_access_token = "old-access-token-super-secret";
+        let old_refresh_token = "old-refresh-token-super-secret";
+        let fresh_access_token = "fresh-access-token-super-secret";
+        let fresh_refresh_token = "fresh-refresh-token-super-secret";
+        let credential_data = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": old_access_token,
+                "refreshToken": old_refresh_token,
+                "expiresAt": 1_000_000_u64,
+                "subscriptionType": "max"
+            },
+            "mcpOAuth": {"provider": {"clientSecret": "preserved-mcp-secret"}}
+        });
+        crate::storage::write_account_credentials(&config, &account, &credential_data, None, None)
+            .await
+            .expect("write refreshable OAuth credentials");
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": fresh_access_token,
+                "refresh_token": fresh_refresh_token,
+                "expires_in": 28_800_u64
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let options = HealthCheckOptions {
+            force: true,
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert_eq!(result.api_verified, Some(true));
+        assert_eq!(result.new_status, AccountStatus::Active);
+        assert_eq!(account.status, AccountStatus::Active);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Success)
+        );
+        assert_eq!(result.telemetry.consecutive_failures, 0);
+        assert!(result.telemetry.next_verify_after.is_none());
+        assert!(result.telemetry.expires_at.is_some_and(|expiry| expiry > Utc::now()));
+        assert!(result.error.is_none());
+        let persisted = crate::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("read refreshed OAuth credentials");
+        assert_eq!(
+            persisted["claudeAiOauth"]["accessToken"],
+            fresh_access_token
+        );
+        assert_eq!(
+            persisted["claudeAiOauth"]["refreshToken"],
+            fresh_refresh_token
+        );
+        assert_eq!(persisted["claudeAiOauth"]["subscriptionType"], "max");
+        assert_eq!(
+            persisted["mcpOAuth"]["provider"]["clientSecret"],
+            "preserved-mcp-secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_health_check_refreshes_encrypted_claude_oauth_atomically() {
+        let log = TestLog::new("health_check_refreshes_encrypted_claude_oauth");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-encrypted-oauth", AgentSoftware::Claude);
+        account.encrypted = true;
+        let passphrase = "encrypted-oauth-test-passphrase";
+        let credential_data = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "encrypted-expired-access",
+                "refreshToken": "encrypted-old-refresh",
+                "expiresAt": 1_000_000_u64
+            },
+            "preserved": {"value": true}
+        });
+        let credential_path = crate::storage::write_account_credentials(
+            &config,
+            &account,
+            &credential_data,
+            Some(passphrase),
+            None,
+        )
+        .await
+        .expect("write encrypted OAuth credentials");
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "encrypted-fresh-access",
+                "refresh_token": "encrypted-rotated-refresh",
+                "expires_in": 28_800_u64
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let options = HealthCheckOptions {
+            passphrase: Some(passphrase.to_string()),
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert_eq!(result.api_verified, Some(true));
+        assert_eq!(result.new_status, AccountStatus::Active);
+        assert!(result.error.is_none());
+        let encrypted_bytes =
+            tokio::fs::read(&credential_path).await.expect("read encrypted credential file");
+        for secret in ["encrypted-fresh-access", "encrypted-rotated-refresh"] {
+            assert!(
+                !encrypted_bytes.windows(secret.len()).any(|window| window == secret.as_bytes()),
+                "encrypted persistence exposed {secret}"
+            );
+        }
+        let persisted =
+            crate::storage::read_account_credentials(&config, &account, Some(passphrase))
+                .await
+                .expect("decrypt refreshed OAuth credentials");
+        assert_eq!(
+            persisted["claudeAiOauth"]["accessToken"],
+            "encrypted-fresh-access"
+        );
+        assert_eq!(
+            persisted["claudeAiOauth"]["refreshToken"],
+            "encrypted-rotated-refresh"
+        );
+        assert_eq!(persisted["preserved"]["value"], true);
+        log.append("encrypted account refreshed and re-encrypted under the credential lock");
+    }
+
+    #[tokio::test]
+    async fn test_health_check_redacts_rejected_claude_refresh() {
+        let _log = TestLog::new("health_check_redacts_rejected_claude_refresh");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-rejected-oauth", AgentSoftware::Claude);
+        let access_token = "rejected-access-token-super-secret";
+        let refresh_token = "rejected-refresh-token-super-secret";
+        let response_secret = "secret-bearing-provider-response";
+        let credential_data = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": access_token,
+                "refreshToken": refresh_token,
+                "expiresAt": 1_000_000_u64
+            }
+        });
+        crate::storage::write_account_credentials(&config, &account, &credential_data, None, None)
+            .await
+            .expect("write rejected OAuth credentials");
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/token"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": response_secret
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let options = HealthCheckOptions {
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert_eq!(result.api_verified, Some(false));
+        assert_eq!(result.new_status, AccountStatus::Expired);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Expired)
+        );
+        let error = result.error.as_deref().expect("provider rejection error");
+        assert!(error.contains("HTTP 401"));
+        let notes = result.telemetry.verify_notes.as_deref().unwrap_or_default();
+        for secret in [access_token, refresh_token, response_secret] {
+            assert!(!error.contains(secret), "error exposed {secret}");
+            assert!(!notes.contains(secret), "telemetry exposed {secret}");
+        }
+        let persisted = crate::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("read unchanged OAuth credentials");
+        assert_eq!(persisted, credential_data);
     }
 
     #[tokio::test]
@@ -1409,7 +1907,10 @@ mod tests {
                 "{case}: file should be readable"
             );
             assert!(result.credential_valid, "{case}: JSON should be valid");
-            assert_eq!(result.api_verified, Some(false), "{case}");
+            assert_eq!(
+                result.api_verified, None,
+                "{case}: no provider request was performed"
+            );
             assert_eq!(result.new_status, AccountStatus::Error, "{case}");
             assert_eq!(account.status, AccountStatus::Error, "{case}");
             assert_eq!(
@@ -1420,8 +1921,8 @@ mod tests {
             assert!(!result.skipped, "{case}: verification must not be skipped");
             let error = result.error.as_deref().expect("malformed OAuth error");
             assert!(
-                error.contains("claudeAiOauth.accessToken"),
-                "{case}: error should identify the required field: {error}"
+                error.contains("claudeAiOauth"),
+                "{case}: error should identify the malformed OAuth path: {error}"
             );
             let notes = result.telemetry.verify_notes.as_deref().unwrap_or_default();
             for secret in secret_markers {

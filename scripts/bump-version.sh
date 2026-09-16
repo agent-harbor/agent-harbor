@@ -8,6 +8,20 @@
 #   - Cargo.toml (workspace.package.version)
 #   - All project package.json files
 #   - macOS Info.plist files (CFBundleShortVersionString and CFBundleVersion)
+#   - The lockfiles of both first-party Cargo workspaces: the root Cargo.lock
+#     and platform/Cargo.lock (via scripts/refresh-cargo-locks.py)
+#
+# The lockfile step is not optional bookkeeping. `platform/` is a separate Cargo
+# workspace that depends on root crates by relative path, so the workspace
+# version is pinned inside `platform/Cargo.lock` as well as the root lock.
+# Bumping the version without refreshing both leaves the platform lock pinning
+# the OLD version, which fails `scripts/hooks/check-cargo-lock.py` on every
+# subsequent commit (this is what happened at 0.4.0 -> 0.5.0, e214be408).
+#
+# The repository's other tracked lockfiles are intentionally untouched: the
+# golden-test-crate fixture and the vendored agent-client-protocol-schema are
+# each their own workspace root, so neither carries the workspace version and
+# neither can be invalidated by a bump. See refresh-cargo-locks.py's header.
 #
 # Usage:
 #   ./scripts/bump-version.sh <major|minor|patch>
@@ -44,6 +58,24 @@ info() { echo -e "${BLUE}[INFO]${NC} $*"; }
 success() { echo -e "${GREEN}[OK]${NC} $*"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+# In-place sed that works with both GNU and BSD sed.
+#
+# The two disagree about `-i`: BSD sed requires a backup suffix argument (the
+# familiar `-i ''`), GNU sed takes the suffix only when it is ATTACHED to the
+# flag and otherwise consumes `''` as the script. `uname` is the wrong probe
+# for the difference — on macOS inside this repository's Nix dev shell `sed` is
+# GNU sed, so the Darwin branch failed with `sed: can't read /^\[workspace…`
+# and aborted the bump before any file was touched. Ask the binary what it is.
+sed_inplace() {
+  local expression="$1"
+  local file="$2"
+  if sed --version >/dev/null 2>&1; then
+    sed -i "$expression" "$file"
+  else
+    sed -i '' "$expression" "$file"
+  fi
+}
 
 # Package.json files to update (relative to project root)
 # Excludes: vendor/, node_modules/, .yarn/sdks/
@@ -144,12 +176,9 @@ update_cargo_toml() {
 
   # Use sed to update the version in [workspace.package] section
   # Match the version line that comes after [workspace.package]
-  if [[ "$(uname)" == "Darwin" ]]; then
-    # macOS sed requires different syntax
-    sed -i '' "/^\[workspace\.package\]/,/^\[/ s/^version = \"[^\"]*\"/version = \"${new_version}\"/" "$cargo_file"
-  else
-    sed -i "/^\[workspace\.package\]/,/^\[/ s/^version = \"[^\"]*\"/version = \"${new_version}\"/" "$cargo_file"
-  fi
+  sed_inplace \
+    "/^\[workspace\.package\]/,/^\[/ s/^version = \"[^\"]*\"/version = \"${new_version}\"/" \
+    "$cargo_file"
 
   success "  Updated Cargo.toml to ${new_version}"
 }
@@ -172,11 +201,7 @@ update_package_json() {
     jq ".version = \"${new_version}\"" "$full_path" >"$tmp_file"
     mv "$tmp_file" "$full_path"
   else
-    if [[ "$(uname)" == "Darwin" ]]; then
-      sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"${new_version}\"/" "$full_path"
-    else
-      sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"${new_version}\"/" "$full_path"
-    fi
+    sed_inplace "s/\"version\": \"[^\"]*\"/\"version\": \"${new_version}\"/" "$full_path"
   fi
 
   success "  Updated $file"
@@ -207,17 +232,36 @@ update_info_plist() {
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${short_version}" "$full_path"
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${new_build}" "$full_path"
   else
-    # Linux: use sed to update the plist
-    if [[ "$(uname)" == "Darwin" ]]; then
-      sed -i '' "/<key>CFBundleShortVersionString<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${short_version}<\/string>/; }" "$full_path"
-      sed -i '' "/<key>CFBundleVersion<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${new_build}<\/string>/; }" "$full_path"
-    else
-      sed -i "/<key>CFBundleShortVersionString<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${short_version}<\/string>/; }" "$full_path"
-      sed -i "/<key>CFBundleVersion<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${new_build}<\/string>/; }" "$full_path"
-    fi
+    # No PlistBuddy (i.e. not macOS): edit the XML directly.
+    sed_inplace \
+      "/<key>CFBundleShortVersionString<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${short_version}<\/string>/; }" \
+      "$full_path"
+    sed_inplace \
+      "/<key>CFBundleVersion<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${new_build}<\/string>/; }" \
+      "$full_path"
   fi
 
   success "  Updated $file (${short_version}, build ${new_build})"
+}
+
+# Regenerate both first-party Cargo lockfiles so neither keeps pinning the old
+# version. (The fixture and vendored locks are separate workspace roots that do
+# not carry the workspace version -- see refresh-cargo-locks.py's header.)
+#
+# Hard failure on purpose. The alternative — warn and continue — produces a
+# commit whose root lock says the new version and whose platform lock says the
+# old one, and the developer only finds out when an unrelated commit trips the
+# lock gate. If the platform submodule is not checked out, the refresher says so
+# and exits non-zero; initialize it and re-run rather than committing half a
+# version bump.
+refresh_cargo_locks() {
+  info "Refreshing Cargo lockfiles (root + platform/ submodule)..."
+  if ! python3 "${PROJECT_ROOT}/scripts/refresh-cargo-locks.py"; then
+    error "Cargo lockfile refresh failed — the version bump is INCOMPLETE."
+    error "Fix the problem above and re-run, or revert with: git checkout -- ."
+    exit 1
+  fi
+  success "  Refreshed the root and platform/ Cargo.lock files"
 }
 
 # Main logic
@@ -283,13 +327,18 @@ main() {
     update_info_plist "$plist_file" "$new_version"
   done
 
+  # Must run AFTER update_cargo_toml: it re-resolves against the new version.
+  refresh_cargo_locks
+
   echo ""
   success "Version bumped to ${new_version}"
   echo ""
   info "Next steps:"
-  echo "  1. Review changes: git diff"
-  echo "  2. Commit: git add -A && git commit -m \"chore(release): Bump version to ${new_version}\""
-  echo "  3. Create tag: just create-version-tag"
+  echo "  1. Review changes: git diff && git -C platform diff"
+  echo "  2. Commit the platform lock IN THE SUBMODULE first, then bump the gitlink:"
+  echo "       git -C platform commit -m \"chore(release): refresh Cargo.lock for ${new_version}\" Cargo.lock"
+  echo "  3. Commit: git add -A && git commit -m \"chore(release): Bump version to ${new_version}\""
+  echo "  4. Create tag: just create-version-tag"
 }
 
 main "$@"
