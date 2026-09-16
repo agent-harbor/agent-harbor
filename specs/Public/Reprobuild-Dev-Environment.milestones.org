@@ -74,6 +74,75 @@
    recorded as =partially_completed= with the residue named, never as
    completion.
 
+* DIY Parity Checklist
+
+  The capability set =env.ps1= provides, enumerated from the script itself
+  rather than from memory, so "fully replicated" is a checklist and not a
+  feeling. Every row is either replaced by a package the dev env provisions,
+  replaced by a =devEnv:= contribution, or explicitly out of scope with a
+  reason. A row stays unticked until the dev env delivers it on a host whose
+  =PATH= does not already carry it.
+
+** PATH contributions (23, in env.ps1's own order)
+
+   | # | env.ps1 entry | provides | status |
+   |---+---+---+---|
+   |  1 | =mingwGccBinDir= | mingw-w64 gcc | [ ] |
+   |  2 | =dev-bin= | repo-local cargo intercept shims | [ ] |
+   |  3 | =$InstallRoot/bin= | shfmt, addlicense | [ ] |
+   |  4 | =node-tools/node_modules/.bin= | cspell, markdownlint-cli2, prettier | [ ] |
+   |  5 | =repo node_modules/.bin= | hoisted yarn workspace binaries | [ ] |
+   |  6 | =cargoBin= | rust toolchain + just, nextest, cargo-sort, taplo, nixpkgs-fmt-rnix | [~] rust floor + just + nextest done |
+   |  7 | =nodeDir= | node, yarn | [ ] |
+   |  8 | =python-tools/.venv/Scripts= | project python venv | [ ] |
+   |  9 | =pythonBin= | CPython | [X] python3 3.12.10 |
+   | 10 | =uvBin= | uv | [ ] |
+   | 11 | =llvmBin= | LLVM/clang | [ ] |
+   | 12 | =jqDir= | jq | [ ] |
+   | 13 | =prekDir= | prek | [ ] |
+   | 14 | =neovimBin= | neovim | [ ] |
+   | 15 | =wtBin= | Windows Terminal | [ ] |
+   | 16 | =tmuxBinDir= | tmux + libevent + ncurses | [ ] |
+   | 17 | =wixBinDir= | WiX candle/light | [ ] |
+   | 18 | =piperBinDir= | piper TTS | [ ] |
+   | 19 | =mailpitBinDir= | mailpit | [ ] |
+   | 20 | =ergoBinDir= | ergo IRC | [ ] |
+   | 21 | =postgresqlBinDir= | PostgreSQL | [ ] |
+   | 22 | =dendriteBinDir= | dendrite Matrix | [ ] |
+   | 23 | =winfspBinDir= | WinFsp | [ ] |
+
+   Plus the MSVC/SDK bin dir, which =Ensure-MsvcSdkEnvironment= prepends
+   separately: [X] done in =devEnv:=.
+
+** Environment variables
+
+   | variable | status |
+   |---+---|
+   | =INCLUDE= / =LIB= | [X] |
+   | =CC= / =CXX= | [ ] |
+   | =RUSTUP_HOME= / =CARGO_HOME= | [ ] |
+   | =PLAYWRIGHT_BROWSERS_PATH= | [ ] |
+   | =AH_INSTALLED_{CODEX,CLAUDE_CODE,GOOSE,OPENCODE,GEMINI,QWEN,COPILOT}_VERSIONS= | [ ] |
+   | =WINDOWS_DIY_INSTALL_ROOT= | [-] out of scope — names the DIY root this campaign removes |
+
+** Agent shims
+
+   =env.ps1= hard-fails when any of these is missing, so they are load-bearing
+   for the acp-client-runs-scenario and launcher-commands e2e suites:
+   =opencode=, =codex=, =codex-acp=, =claude=, =claude-code-acp=, =goose=.
+   All [ ]; they are the consumer side of campaign M6 and of the
+   =reprobuild-llm-agent-packages= catalog.
+
+** Behaviours that are not PATH or env
+
+   | behaviour | disposition |
+   |---+---|
+   | Shared cache + per-worktree env split | [X] superseded — the store is content-addressed and shared by construction |
+   | =-Sync= / =-Gc= install-root maintenance | [-] superseded — store GC is the engine's concern, not the project's |
+   | =windows-diy-mark-used.ps1= LRU marking | [-] superseded by the same |
+   | Hard-fail on a missing pinned artifact | [X] equivalent — an unsatisfiable selector fails the activation |
+   | Re-exec into bash with =env.sh= | [ ] the Justfile's =set windows-shell= still routes through env.ps1 (M9) |
+
 * Milestones
 
 ** M0: Catalog plumbing and a dev env that activates
