@@ -1,0 +1,544 @@
+## Agent Harbor project file — the Reprobuild dev environment.
+##
+## This file is the first landing of
+## ``specs/Public/Reprobuild-Dev-Environment.milestones.org`` M0. Its job is
+## to replace two hand-maintained provisioning systems with one declaration:
+##
+##   * ``env.ps1`` + ``scripts/windows-devenv/toolchain-versions.env`` on
+##     Windows, which drives a "Windows DIY" install root out of 58 pinned
+##     tools and several hundred pinned SHA-256 digests.
+##   * ``flake.nix`` + ``scripts/nix-env.sh`` on Linux and macOS, where every
+##     ``just`` recipe re-enters ``nix develop``.
+##
+## Neither of those is consumable by any other repository in the workspace,
+## and both encode the same bill of materials. What replaces them is a
+## ``uses:`` list naming PACKAGES and a ``devEnv:`` block shaping the shell.
+## No URL, no digest, and no install root appears in this file: those live in
+## the package catalogs (``reprobuild-packages`` for canonical interfaces and
+## from-source realizations, ``reprobuild-scoop-packages`` /
+## ``reprobuild-nix-packages`` for alternative realizations), where every
+## other project in the workspace can share them.
+##
+## **Why not ``defaultToolProvisioning "path"``.** Every other ``repro.nim``
+## in this workspace declares ``path``, which resolves each ``uses:``
+## selector against the caller's ``$PATH``. That is exactly the property this
+## migration removes — under ``path`` the build is a function of whatever the
+## developer happened to install, which is what ``env.ps1`` exists to
+## normalise and what makes it impossible to delete. The default here is
+## ``tarball``: each selector resolves to a pinned, content-addressed
+## realization in the Reprobuild store, so the toolchain is substituted from
+## the shared binary cache rather than discovered on the host.
+##
+## **Scope of this landing.** M0 establishes activation, not coverage. The
+## ``uses:`` list below is the subset of Agent Harbor's toolchain floor that
+## already has a Windows realization in Reprobuild's package stdlib, pinned
+## at versions this repo already agrees with:
+##
+##   | selector | stdlib pin | ``toolchain-versions.env`` |
+##   |----------|------------|----------------------------|
+##   | rustc / cargo / rustfmt | 1.92.0 | ``RUST_VERSION=1.92.0`` |
+##   | python3  | 3.12.10    | ``PYTHON_VERSION=3.12.10`` |
+##   | just     | 1.51.0     | ``JUST_VERSION=1.46.0`` (catalog ahead) |
+##   | node     | 20.18.0    | ``DIY_NODE_VERSION`` (catalog behind) |
+##
+## The remaining floor — ``clippy``, ``cargo-nextest``, the MSVC link half,
+## ``yarn``, ``uv`` at the pinned version, the lint tier, PostgreSQL, WinFsp,
+## and the ten coding-agent CLIs — is M1 through M7 of the campaign. Until
+## those land this file does NOT claim to build the repo; ``env.ps1`` and the
+## flake remain the supported paths and are untouched.
+##
+## **No ``build:`` block yet, deliberately.** Agent Harbor's build is a
+## Cargo workspace plus a yarn PnP tree plus an Electron packaging step, all
+## driven from a 7142-line ``Justfile``. Modelling that as engine edges is a
+## separate question from provisioning the tools it needs, and doing both at
+## once would make the provisioning change impossible to review. M0 provides
+## the environment; the Justfile keeps driving the work inside it.
+
+import std/[os, strutils]
+import repro_project_dsl
+
+# Every package this recipe names in ``uses:`` is imported here, one module
+# per package, BEFORE the ``package`` macro fires below.
+#
+# This is load-bearing rather than tidy. Provisioning metadata reaches a
+# ``uses:`` entry through ``toInterfaceToolUse``, which walks the packages
+# registered IN THIS PROVIDER's process — so a package whose module was never
+# imported resolves as a bare selector with no realization, and the dev-env
+# activation degrades to the ambient PATH with a warning. That degradation is
+# deliberate (one unprovisionable tool must not cost you a shell), which is
+# exactly what makes a missing import hard to spot: the environment still
+# works, it just silently stops being the one the recipe describes.
+#
+# Imported individually rather than through
+# ``repro_dsl_stdlib/catalog_registry`` so this provider compiles the six-odd
+# modules it actually uses instead of the whole catalog — the same rule
+# ``reprobuild-packages`` states as "do not add aggregate imports that make
+# every package part of every provider compile".
+import repro_dsl_stdlib/packages/rustc
+import repro_dsl_stdlib/packages/cargo
+import repro_dsl_stdlib/packages/rustfmt
+import repro_dsl_stdlib/packages/clippy
+import repro_dsl_stdlib/packages/cargo_nextest
+import repro_dsl_stdlib/packages/python3
+import repro_dsl_stdlib/packages/just
+import repro_dsl_stdlib/packages/node
+import repro_dsl_stdlib/packages/uv
+import repro_dsl_stdlib/packages/prek
+import repro_dsl_stdlib/packages/shfmt
+import repro_dsl_stdlib/packages/addlicense
+import repro_dsl_stdlib/packages/jq
+import repro_dsl_stdlib/packages/clang
+import repro_dsl_stdlib/packages/go
+import repro_dsl_stdlib/packages/ninja
+import repro_dsl_stdlib/packages/mingw_gcc
+import repro_dsl_stdlib/packages/neovim
+import repro_dsl_stdlib/packages/windows_terminal
+import repro_dsl_stdlib/packages/mailpit
+import repro_dsl_stdlib/packages/ergo
+import repro_dsl_stdlib/packages/postgresql
+import repro_dsl_stdlib/packages/piper
+import repro_dsl_stdlib/packages/taplo
+import repro_dsl_stdlib/packages/cargo_sort
+import repro_dsl_stdlib/packages/wix
+
+# The coding-agent interfaces and their realizations live in a separate
+# federated catalog, `reprobuild-llm-agent-packages`, checked out as a
+# sibling of this repository by the workspace manifest.
+#
+# Imported by a path RELATIVE TO THIS FILE, and a `config.nims` adding the
+# sibling to the search path would not work: the interface extractor
+# generates its runner in a temp directory and compiles THAT, so Nim reads a
+# `config.nims` from the temp dir rather than from this repository. A
+# relative import resolves against the importing file, which is this one, so
+# it is unaffected.
+#
+# Hyphenated directory names need the quoted form; the directory name is the
+# public package name and renaming it to suit Nim would make the selector a
+# developer types differ from the directory it resolves to.
+import "../reprobuild-llm-agent-packages/packages/interfaces/claude-code/repro" as claudeCodeInterface
+import "../reprobuild-llm-agent-packages/packages/interfaces/codex/repro" as codexInterface
+import "../reprobuild-llm-agent-packages/packages/interfaces/goose/repro" as gooseInterface
+import "../reprobuild-llm-agent-packages/packages/interfaces/opencode/repro" as opencodeInterface
+import "../reprobuild-llm-agent-packages/packages/vendor/claude-code/repro" as claudeCodeVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/codex/repro" as codexVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/goose/repro" as gooseVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/opencode/repro" as opencodeVendor
+
+package agentHarbor:
+  ## Pinned, content-addressed realizations out of the Reprobuild store.
+  ##
+  ## ``tarball`` rather than ``from-source`` for this first landing because
+  ## the from-source resolver maps each selector onto a sibling recipe at
+  ## ``recipes/packages/source/<name>/`` and hard-fails when one is missing —
+  ## and the Windows-capable source corpus does not yet contain a Rust or
+  ## Node toolchain (``From-Source-DSL-Realignment`` M9.R.5's 84-recipe sweep
+  ## is still pending). Campaign M2 adds the genuine from-source tier for the
+  ## tools where building from source is tractable — the small Rust and Go
+  ## CLIs — and re-points those selectors. The distinction that matters for
+  ## THIS file is that neither mode consults ``$PATH``.
+  defaultToolProvisioning "tarball"
+
+  uses:
+    ## The Rust floor. ``rustc`` / ``cargo`` / ``rustfmt`` are one upstream
+    ## distribution (``rust-1.92.0-x86_64-pc-windows-msvc.tar.xz``) split
+    ## into three package interfaces, so naming all three costs one fetch.
+    ##
+    ## ``clippy`` and ``cargo-nextest`` come from the same 1.92.0 archive
+    ## and the pinned nextest release respectively. Both gained a
+    ## direct-download realization as part of this campaign's M1: before
+    ## that they were Nix-only, so naming either here resolved on a Nix
+    ## host and nowhere else.
+    "rustc >=1.92"
+    "cargo >=1.92"
+    "rustfmt >=1.92"
+    "clippy >=1.92"
+    "cargo-nextest >=0.9"
+
+    ## ``scripts/parse-test-results.py`` and ``bench/ah_bench.py`` are
+    ## invoked directly by Justfile recipes.
+    "python3 >=3.12"
+
+    ## The Justfile itself. Recipes run inside the activated environment,
+    ## so ``just`` has to come from it too.
+    "just >=1"
+
+    ## The Node stack. ``yarn`` is PnP here, and the WebUI and Electron
+    ## builds both run through it.
+    "node >=24"
+
+    ## ``uv`` drives the bench and script Python closure. The catalog pin
+    ## was behind this repo's; bumping it was part of this campaign, and
+    ## both Windows digests now match the ones
+    ## ``toolchain-versions.env`` had harvested independently.
+    "uv >=0.9"
+
+    ## The contributor gate: ``prek run`` reads the same
+    ## ``.pre-commit-config.yaml`` as pre-commit but needs no Python
+    ## environment of its own, ``shfmt`` and ``addlicense`` are hooks in
+    ## it, and ``jq`` is used by several scripts the recipes call.
+    "prek >=0.3"
+    "shfmt >=3.12"
+    "addlicense >=1.2"
+    "jq >=1.7"
+
+    ## The native toolchain beside MSVC. ``clang`` brings the whole LLVM
+    ## bin dir, which several build scripts reach into for ``llvm-ar`` and
+    ## friends; ``mingw-gcc`` is the GNU ABI some sources need and goes
+    ## FIRST on PATH, as it does under env.ps1.
+    "clang >=21"
+    "mingw-gcc"
+    "ninja >=1.13"
+    "go >=1.25"
+
+    ## Servers the suites run against rather than mock. Each one exists
+    ## here because its absence turns a test into a silent skip:
+    ## ``postgresql`` for the platform workspace's forced-RLS cases,
+    ## ``mailpit`` for the email channel, ``ergo`` for the IRC channel.
+    "postgresql >=16"
+    "mailpit >=1.30"
+    "ergo >=2.18"
+
+    ## The terminal, editor and speech engine the TUI, PTY and voice
+    ## suites drive.
+    "neovim >=0.11"
+    "windows-terminal"
+    "piper"
+
+    ## The remaining two contributor-gate hooks. ``nixpkgs-fmt-rnix`` is
+    ## deliberately NOT here: env.ps1 cargo-installs it, but nothing in the
+    ## repository runs it — the Windows hook config has no nix formatting
+    ## hook at all and the root one uses ``nixfmt``, which short-circuits on
+    ## Windows. It is a residual of the old system rather than a capability
+    ## this one has to reproduce.
+    "taplo >=0.10"
+    "cargo-sort >=2"
+
+    ## The WiX toolset electron-builder's MSI target expects, pinned to the
+    ## byte-identical artifact it would otherwise download at build time.
+    "wix"
+
+    ## The coding agents this project drives. env.ps1 hard-fails when any of
+    ## its shims is missing, because the acp-client-runs-scenario and
+    ## launcher-commands suites exec them by name.
+    "claude-code >=2.1"
+    "codex >=0.154"
+    "goose >=1.50"
+    "opencode >=1.18"
+
+  devEnv:
+    ## ---------------------------------------------------------------
+    ## Repository-local PATH entries.
+    ## ---------------------------------------------------------------
+    ##
+    ## These are not packages and never will be — they are directories
+    ## inside this checkout, and their contents are produced by this
+    ## repository's own build. env.ps1 puts them on PATH in this order and
+    ## the order is load-bearing.
+    ##
+    ## ``dev-bin`` holds the cargo intercept shims and must come FIRST. A
+    ## bare ``cargo test`` typed into the shell has to hit the guard in
+    ## ``dev-bin/cargo.cmd`` rather than the real cargo, because the guard
+    ## is what routes the run through ``scripts/run-test-suite.sh`` and its
+    ## per-worktree tmux socket. Native ``CreateProcess`` callers — rustup,
+    ## IDEs, build scripts — still reach ``cargo.exe`` directly, because
+    ## PATHEXT resolution is a shell-only behaviour.
+    ##
+    ## The root ``node_modules/.bin`` is needed because the workspace uses
+    ## ``nodeLinker: node-modules`` with hoisting, so a workspace whose deps
+    ## are all hoisted has no package-local ``.bin`` and its scripts resolve
+    ## their binaries off PATH instead.
+    ##
+    ## The dev-env body runs with the project root as its working directory,
+    ## which is what makes ``getCurrentDir()`` the right anchor here — the
+    ## same way codetracer's recipe derives it. A ``currentSourcePath()``
+    ## anchor would bake the AUTHORING checkout's path into the compiled
+    ## provider and point every other worktree at this one.
+    let projectRoot = getCurrentDir()
+
+    prependPath "PATH", projectRoot / "node_modules" / ".bin"
+    prependPath "PATH", projectRoot / "dev-bin"
+
+    ## ---------------------------------------------------------------
+    ## Rust home directories: deliberately NOT set.
+    ## ---------------------------------------------------------------
+    ##
+    ## env.ps1 points CARGO_HOME and RUSTUP_HOME at its DIY install root.
+    ## Neither is reproduced, and both are worth saying out loud rather than
+    ## quietly dropping.
+    ##
+    ## CARGO_HOME is where cargo keeps its registry cache, its git checkouts
+    ## and the binaries ``cargo install`` produces. The third of those is why
+    ## the DIY environment owned it — that is where its ``just``, ``taplo``,
+    ## ``cargo-sort`` and ``cargo-nextest`` lived. Those are packages now, so
+    ## nothing is installed into it any more, and what remains is a pure
+    ## content-addressed cache that cargo validates against ``Cargo.lock``.
+    ## Sharing it is safe, and REDIRECTING it is actively costly: a
+    ## per-checkout CARGO_HOME makes every worktree re-download the whole
+    ## registry. Cargo's default (``~/.cargo``) is already shared, already
+    ## correct, and is what a developer who never sourced env.ps1 would get.
+    ##
+    ## RUSTUP_HOME is moot: this environment provisions ``rustc`` and
+    ## ``cargo`` as packages and never invokes rustup, so pointing the
+    ## variable anywhere would describe a toolchain that is not in play.
+
+    ## Playwright resolves its browser downloads here. env.ps1 puts it under
+    ## the worktree; the same choice holds, since a browser set is large,
+    ## version-coupled to the Playwright package, and cheap to re-fetch.
+    setEnv "PLAYWRIGHT_BROWSERS_PATH",
+      projectRoot / ".repro" / "playwright-browsers"
+
+    ## ---------------------------------------------------------------
+    ## The locked Python tool environment.
+    ## ---------------------------------------------------------------
+    ##
+    ## Several repository scripts ``import yaml``, and the ``python3`` this
+    ## environment provisions on Windows is upstream's EMBEDDABLE build — no
+    ## pip, and a deliberately restricted import path. So a third-party
+    ## module needs somewhere to live, and
+    ## ``scripts/windows-devenv/python-tools/requirements.lock`` is where the
+    ## repository already says which ones and at which hashes.
+    ##
+    ## Materialized by a task rather than at activation. A dev env must not
+    ## do network I/O every time a shell opens, and a hash-locked install is
+    ## a one-time step whose result is reused — the same shape env.ps1 has,
+    ## where the venv is created by ``windows-diy-sync.ps1`` and the shell
+    ## only puts it on PATH. What changes is that ``uv`` is provisioned and
+    ## the install is ``--require-hashes``, so the result is pinned rather
+    ## than whatever resolution happened to produce.
+    ##
+    ## The PATH entry is conditional and the absence is DIAGNOSED rather than
+    ## ignored, because the failure it prevents is a hook dying with
+    ## ``ModuleNotFoundError: No module named 'yaml'`` — a message that names
+    ## the symptom and not the cause.
+    let pythonToolsVenv = projectRoot / ".repro" / "python-tools" / ".venv"
+    let pythonToolsBin =
+      when defined(windows): pythonToolsVenv / "Scripts"
+      else: pythonToolsVenv / "bin"
+    if dirExists(pythonToolsBin):
+      prependPath "PATH", pythonToolsBin
+    else:
+      diagnostic(
+        "the locked Python tool environment is not materialized, so scripts " &
+        "that import third-party modules (PyYAML, and anything else in " &
+        "scripts/windows-devenv/python-tools/requirements.lock) will fail " &
+        "with ModuleNotFoundError. Run `repro run setup-python-tools` once.",
+        dedsInfo)
+
+    task("setup-python-tools",
+      "uv venv --python python3 .repro/python-tools/.venv && " &
+      "uv pip install --python .repro/python-tools/.venv " &
+      "--require-hashes -r scripts/windows-devenv/python-tools/requirements.lock",
+      description =
+        "Materialize the hash-locked Python tool environment (one-time)")
+
+    ## ---------------------------------------------------------------
+    ## WinFsp — located, for the same reason MSVC is.
+    ## ---------------------------------------------------------------
+    ##
+    ## WinFsp is a KERNEL-MODE filesystem driver. A driver is loaded by the
+    ## OS from a signed, machine-wide install; it cannot run out of a
+    ## content-addressed prefix in a user's store, so there is nothing for a
+    ## package to realize. This is a genuine platform constraint rather than
+    ## an unpackaged dependency, and the difference matters for coverage
+    ## reporting: no future milestone will "finish" WinFsp by pinning a
+    ## tarball.
+    ##
+    ## What the dev env can do is find the user-mode half — ``winfsp-x64.dll``
+    ## and the launcher live in the install's ``bin`` — put it on PATH, and
+    ## say precisely what is missing when it is not installed. Without that,
+    ## the AgentHarborFS WinFSP transport cases SKIP, and a skipped test
+    ## reports green while proving nothing.
+    ##
+    ## Both roots are probed because the installer's target depends on the
+    ## host architecture: x64 installs under Program Files (x86), arm64 under
+    ## Program Files.
+    when defined(windows):
+      block winfspProbe:
+        var winfspBin = ""
+        for programFiles in ["C:/Program Files (x86)", "C:/Program Files"]:
+          let candidate = programFiles / "WinFsp" / "bin"
+          if dirExists(candidate):
+            winfspBin = candidate
+            break
+        if winfspBin.len > 0:
+          prependPath "PATH", winfspBin
+        else:
+          diagnostic(
+            "WinFsp is not installed, so AgentHarborFS cannot mount and the " &
+            "WinFSP transport cases will skip rather than run. It is a " &
+            "kernel-mode driver, so it cannot be provisioned into the " &
+            "Reprobuild store — install it machine-wide from " &
+            "https://github.com/winfsp/winfsp/releases (the version this " &
+            "repository targets is in scripts/windows-devenv/" &
+            "toolchain-versions.env as DIY_WINFSP_VERSION).",
+            dedsWarning)
+
+    ## ``AH_DEV_MODE`` selects the worktree-isolated daemon paths. The nix
+    ## dev shell exports it from its ``shellHook`` and ``scripts/nix-env.sh``
+    ## re-exports it for direnv caches that predate that hook; the dev env is
+    ## the single place it belongs.
+    setEnv "AH_DEV_MODE", "1"
+
+    ## ---------------------------------------------------------------
+    ## The MSVC link half.
+    ## ---------------------------------------------------------------
+    ##
+    ## Rust's ``x86_64-pc-windows-msvc`` target links with ``link.exe``, and
+    ## a dev env that provisions rustc without it produces a failure that
+    ## names the wrong thing. Git for Windows ships a POSIX ``link`` (the
+    ## coreutils hard-link utility) in its ``usr/bin``, so on a host whose
+    ## PATH carries msys ahead of Visual Studio, every crate's build script
+    ## dies with::
+    ##
+    ##   /usr/bin/link: extra operand '...rcgu.o'
+    ##
+    ## — a coreutils usage error, from a program that is not a linker, about
+    ## an object file. Putting the MSVC tools on PATH HERE, ahead of whatever
+    ## the host had, is what stops that; leaving it to the ambient PATH makes
+    ## the toolchain work or not depending on the order two unrelated
+    ## installers happened to write.
+    ##
+    ## **Why this is located rather than fetched.** Every other entry in this
+    ## file names a package and lets the catalog fetch it. The MSVC tools and
+    ## the Windows SDK cannot work that way: Microsoft's licence does not
+    ## permit redistribution, so there is no artifact to pin and nothing to
+    ## publish to a shared cache. The dev env's job for this one component is
+    ## therefore to LOCATE and VERIFY what the host was licensed to install,
+    ## and to say so precisely when it is absent. The campaign's M1 carries
+    ## this as an explicit exception rather than an omission.
+    ##
+    ## **Why the pins are read rather than copied.** The versions come from
+    ## ``scripts/windows-devenv/toolchain-versions.env`` — the file this
+    ## migration is retiring — through ``readDevEnvFile``, which registers
+    ## the read as an evaluation input so the dev env re-derives when the pin
+    ## changes. Copying the two numbers here would create a second place for
+    ## them to be wrong while the first place still exists. When M9 reduces
+    ## that file to its irreducible residue, these two pins are the residue.
+    when defined(windows):
+      const ToolchainPins = "scripts/windows-devenv/toolchain-versions.env"
+
+      proc pinnedVersion(pins, key: string): string =
+        ## The value of ``key`` in a ``KEY=VALUE`` pin file, or "" when the
+        ## key is absent. Comment and blank lines are skipped, matching the
+        ## reader in ``scripts/windows-devenv/msvc-env.ps1``.
+        for rawLine in pins.splitLines():
+          let line = rawLine.strip()
+          if line.len == 0 or line.startsWith("#"):
+            continue
+          let eq = line.find('=')
+          if eq <= 0:
+            continue
+          if line[0 ..< eq].strip() == key:
+            return line[eq + 1 .. ^1].strip()
+        ""
+
+      if not fileExists(ToolchainPins):
+        diagnostic(
+          "missing " & ToolchainPins & ", so the MSVC toolchain was not " &
+          "resolved and linking Rust code will fail.", dedsWarning)
+      else:
+        let pins = readDevEnvFile(ToolchainPins)
+        let vcToolsVersion = pinnedVersion(pins, "WINDOWS_VCTOOLS_VERSION")
+        let sdkVersion = pinnedVersion(pins, "WINDOWS_SDK_VERSION")
+
+        # The x64 host/target slice only. arm64 Windows is a real target for
+        # this repo, but a cross slice that is declared and never exercised
+        # is worse than one that is absent: it reports success on a host
+        # where nothing verified it. Campaign M1 adds it with a runner.
+        const TargetArch = "x64"
+
+        # Visual Studio's install root is not discoverable from a registry
+        # value that survives side-by-side installs, which is why Microsoft
+        # ships `vswhere.exe` — and why `msvc-env.ps1` shells out to it. A
+        # dev-env provider deliberately does NOT spawn a process to find out
+        # about its own environment: that is ambient execution, it is
+        # unmonitored, and it would make every activation pay for it. The
+        # default install layout is stable and the pinned toolset version
+        # discriminates it, so probing the documented locations answers the
+        # same question without running anything.
+        var vcRoot = ""
+        for programFiles in ["C:/Program Files", "C:/Program Files (x86)"]:
+          for edition in ["Enterprise", "Professional", "Community",
+                          "BuildTools", "Preview"]:
+            let candidate = programFiles / "Microsoft Visual Studio" /
+              "2022" / edition / "VC" / "Tools" / "MSVC" / vcToolsVersion
+            if dirExists(candidate / "bin" / ("Host" & TargetArch) /
+                TargetArch):
+              vcRoot = candidate
+              break
+          if vcRoot.len > 0:
+            break
+
+        let sdkRoot = "C:/Program Files (x86)" / "Windows Kits" / "10"
+        let sdkInclude = sdkRoot / "Include" / sdkVersion
+        let sdkLib = sdkRoot / "Lib" / sdkVersion
+
+        if vcRoot.len == 0:
+          diagnostic(
+            "no Visual Studio 2022 installation carries MSVC tools " &
+            vcToolsVersion & ", so `cargo build` will fail at the link " &
+            "step. Install the \"Desktop development with C++\" workload " &
+            "(or the standalone Build Tools) with that toolset version. " &
+            "This is the one component the dev env locates instead of " &
+            "fetching: Microsoft does not permit redistributing it.",
+            dedsWarning)
+        elif not dirExists(sdkInclude) or not dirExists(sdkLib):
+          diagnostic(
+            "Windows SDK " & sdkVersion & " is not installed under " &
+            sdkRoot & ", so `cargo build` will fail at the link step even " &
+            "though MSVC " & vcToolsVersion & " was found. Add the SDK " &
+            "component to the Visual Studio installation.", dedsWarning)
+        else:
+          # PATH: the host/target toolset bin dir carries cl.exe, link.exe
+          # and the toolset DLLs they load. Prepended, so it wins over the
+          # msys `link` described above.
+          prependPath "PATH", vcRoot / "bin" / ("Host" & TargetArch) /
+            TargetArch
+
+          # INCLUDE / LIB are how cl.exe and link.exe find the CRT and the
+          # SDK; `cc`-style `-I` / `-L` flags do not reach them, because the
+          # crates that need these are driven by rustc's own linker
+          # invocation rather than by a build system this file can flag.
+          setPathList "INCLUDE", [
+            vcRoot / "include",
+            sdkInclude / "ucrt",
+            sdkInclude / "um",
+            sdkInclude / "shared",
+            sdkInclude / "winrt",
+            sdkInclude / "cppwinrt"
+          ]
+          setPathList "LIB", [
+            vcRoot / "lib" / TargetArch,
+            sdkLib / "ucrt" / TargetArch,
+            sdkLib / "um" / TargetArch
+          ]
+
+          # CC / CXX name the compiler that `cc`-style build scripts invoke.
+          # Set to the bare program name rather than an absolute path,
+          # because the MSVC driver must be spawned with the INCLUDE and LIB
+          # above in its environment — resolving it off PATH keeps the two
+          # halves together, and PATH already carries the toolset bin dir.
+          #
+          # On x64 that is `cl.exe`. env.ps1 selects `clang-cl.exe` for the
+          # arm64 slice instead, because aws-lc-sys needs clang to build its
+          # ARM assembly sources; that arm64 branch is not reproduced here
+          # for the same reason the arm64 toolchain slice is not — nothing
+          # exercises it yet, and an unexercised cross branch reports success
+          # on a host where nothing verified it.
+          setEnv "CC", "cl.exe"
+          setEnv "CXX", "cl.exe"
+
+    ## The commercial platform workspace is a SEPARATE Cargo workspace inside
+    ## the ``platform/`` submodule — invisible to ``--workspace``, so
+    ## ``just test-platform`` has to be told where it is.
+    ## ``scripts/nix-env.sh`` probes for ``platform/crates`` and exports this;
+    ## the probe belongs here, where a missing submodule is reported once
+    ## rather than silently skipping the second test leg.
+    if fileExists("platform/Cargo.toml"):
+      setEnv "AH_PLATFORM_DIR", "platform"
+    else:
+      diagnostic(
+        "platform/ submodule is not checked out, so `just test-platform` " &
+        "will skip the commercial workspace. Run " &
+        "`git submodule update --init --remote platform` to populate it.",
+        dedsWarning)

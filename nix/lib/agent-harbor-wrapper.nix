@@ -19,6 +19,16 @@
 
   export AH_RUNTIME_ROOT="\''${AH_RUNTIME_ROOT:-$out}"
   export AH_RUNTIME_ROOT_CHANNEL="\''${AH_RUNTIME_ROOT_CHANNEL:-nix}"
+  # Keep wrapper-generated defaults aligned with an activated runtime while
+  # preserving a genuinely operator-supplied AH_LIB_DIR. The companion value
+  # records provenance across the successor-wrapper exec during hot upgrades.
+  if [ "\''${AH_LIB_DIR:-}" = "" ] || \
+     [ "\''${AH_LIB_DIR:-}" = "\''${AH_LIB_DIR_PACKAGE_DEFAULT:-}" ]; then
+    export AH_LIB_DIR="\$AH_RUNTIME_ROOT/share/agent-harbor/ah-lib"
+    export AH_LIB_DIR_PACKAGE_DEFAULT="\$AH_LIB_DIR"
+  else
+    unset AH_LIB_DIR_PACKAGE_DEFAULT
+  fi
   export AH_BIN="\''${AH_BIN:-$out/bin/ah}"
   export AH_NIX_STORE_BIN="\''${AH_NIX_STORE_BIN:-${pkgs.nix}/bin/nix-store}"
   export AH_SANDBOX_TOOLS_DIR="\''${AH_SANDBOX_TOOLS_DIR:-${sandboxToolsDir}}"

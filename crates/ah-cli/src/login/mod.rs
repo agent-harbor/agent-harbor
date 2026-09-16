@@ -63,6 +63,9 @@ pub struct LoginArgs {
     pub server: Option<String>,
 
     /// Human-readable name advertised to the platform for this device.
+    /// Defaults to this host's hostname (Executor-Enrollment.md §2.4.3). It is
+    /// display metadata only — the fleet identity is the derived `device_id`,
+    /// never this label.
     #[arg(long = "device-name")]
     pub device_name: Option<String>,
 
@@ -97,6 +100,11 @@ impl LoginArgs {
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
         let server = resolve_server(self.server.as_deref(), config)?;
         let credentials_dir = credentials_dir(config)?;
+
+        // Executor-Enrollment.md §2.4.3: the human-facing device name defaults
+        // to the hostname. Resolve it once here so the value the platform is
+        // told and the value persisted in `session.json` can never disagree.
+        let device_name = self.resolved_device_name();
 
         // Headless passphrase plumbing: accept the value so M3 vault unlock can
         // consume it, but store nothing secret in M2.
@@ -166,7 +174,7 @@ impl LoginArgs {
             access_token,
             refresh_token,
             access_token_expires_at: expires_at,
-            device_name: self.device_name.clone(),
+            device_name: Some(device_name),
         };
         store.upsert(entry);
         store.save(&session_path)?;
@@ -250,12 +258,21 @@ impl LoginArgs {
         let reporter = device_flow::StdoutReporter { quiet: self.json };
         device_flow::run_device_flow(
             server,
-            self.device_name.clone(),
+            Some(self.resolved_device_name()),
             &reporter,
             |d: Duration| tokio::time::sleep(d),
         )
         .await
         .context("device authorization flow failed")
+    }
+
+    /// The human-facing device name for this login: `--device-name` when
+    /// given, this host's hostname otherwise (Executor-Enrollment.md §2.4.3).
+    ///
+    /// Display metadata only. Nothing derives a fleet identity from it — that
+    /// is the [`ah_device_id`] crate's job.
+    fn resolved_device_name(&self) -> String {
+        ah_device_id::resolve_device_name(self.device_name.as_deref())
     }
 }
 

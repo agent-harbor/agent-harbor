@@ -376,8 +376,57 @@ interface TrayActivity {
   targetTokensPerSec: number; // user-configured target (<= 0 disables grading)
   idleSinceMs?: number | null; // Date.now() when activeAgents last fell to 0
   rateHistory?: number[]; // recent rate samples, oldest first (cap 16)
+
+  // Fleet-scope extension (additive; older consumers ignore these).
+  scope?: 'local' | 'fleet'; // what the counts cover; defaults to 'local'
+  degraded?: boolean; // true when a fleet feed fell back to local
+  executors?: TrayExecutorActivity[]; // per-machine breakdown when scope === 'fleet'
+}
+
+interface TrayExecutorActivity {
+  deviceName: string; // human-readable machine name
+  activeAgents: number;
+  tokensPerSec: number;
+  online: boolean;
 }
 ```
+
+###### Fleet scope
+
+The counts are **local** on a machine that is not connected to a remote server,
+and **fleet-wide** on one that is. When the user has signed in with `ah login`
+and their daemon is auto-enrolled with that server
+([Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)),
+the tray stops reporting "agents on this laptop" and starts reporting "agents I
+am running anywhere" — across every executor in the user's fleet, this machine
+included. That is the payoff the user bought by signing in, and the menu bar is
+where they should see it without opening anything.
+
+The transport does not change: the daemon still serves
+`GET /api/v1/metrics/tokens` locally, and the GUI still subscribes to exactly
+that one stream. The daemon decides the scope and re-publishes the server's
+rollup when one is available (see
+[Auto-Daemonization.md](Auto-Daemonization.md) §_Local scope vs. fleet scope_).
+The GUI never talks to the remote server for tray data, so nothing about the
+tray's wiring, tests, or offline behavior changes.
+
+Rendering differences when `scope === 'fleet'`:
+
+- **Tooltip** names the breadth: `Agent Harbor — 12 active on 5 machines · 3.4k
+tok/s · 88% of target`. With `degraded: true` it appends
+  `(fleet offline — showing this machine)` so a fallback is never mistaken for
+  a real drop in activity.
+- **Context menu** gains a read-only fleet section listing each executor from
+  `executors` with its agent count, offline machines dimmed. Selecting one opens
+  the WebUI fleet view for that machine.
+- **The icon itself is unchanged.** Fill level, color grading, badge, and
+  animation all read the same `activeAgents` / `tokensPerSec` / target inputs;
+  only their meaning widened. A user who signs in sees their badge go from `2`
+  to `12`, not a different visual language.
+
+`degraded` never changes the activity classification — a fleet feed dropping to
+local is a **reporting** problem, and rendering it as `stalled` or `idleFresh`
+would be a lie about the agents themselves.
 
 These snapshots come from the REST service defined in [REST-Service/API.md](REST-Service/API.md):
 

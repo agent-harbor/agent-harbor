@@ -300,3 +300,7 @@ tmp-agentharborfs-repro/
 # testing (bench-nim-bootstrap*.{json,html} are already covered by the
 # bench-nim-*.{json,html} patterns above).
 /crates/agentharborfs-core/bin/
+# Reprobuild build scratch: the compiled project provider, the cached dev-env
+# artifact, and the per-worktree tool store `repro develop` realizes packages
+# into. Disposable — regenerated from `repro.nim` plus the package catalogs.
+.repro/

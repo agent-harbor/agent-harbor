@@ -48,7 +48,7 @@ use ah_cloud_bootstrap::{
 #[cfg(unix)]
 use ah_enroll_config::CURRENT_SCHEMA_VERSION;
 use ah_enroll_config::{
-    EnrollmentEntry, EnrollmentRegistry, EnrollmentState, IdentityProviderKind,
+    EnrollmentEntry, EnrollmentRegistry, EnrollmentSource, EnrollmentState, IdentityProviderKind,
 };
 
 /// Default install target for the service-owned redemption copy.
@@ -1495,6 +1495,10 @@ fn seed_enrollment(
         identity_exec_command: None,
         bootstrap_source: Some(bootstrap_json.to_path_buf()),
         state: EnrollmentState::Active,
+        // Executor-Enrollment.md §2.4.4: a carrier-seeded cloud VM was placed
+        // in the fleet by an operator (§3.7), not by a signed-in user's
+        // daemon, so the row is operator-owned.
+        source: EnrollmentSource::Operator,
     };
     let mut changed = match registry.get(&name) {
         Some(existing) if existing == &entry => false,

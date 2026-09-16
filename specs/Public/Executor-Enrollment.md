@@ -308,7 +308,175 @@ fails closed, with a diagnostic naming the user and the path. The full
 rules, the `agent-session-user` key and its scoping are in
 [Configuration.md §Agent session identity](Configuration.md#agent-session-identity).
 
-### 2.4 Transports at a glance
+### 2.4 Automatic enrollment — the default path for a user's own machine
+
+§2.3 describes how an **operator** enrolls a host they administer. That is the
+right shape for a shared build machine, a cloud VM, or an air-gapped executor,
+and it stays exactly as specified. It is the **wrong** shape for the single most
+common case: a developer who installed Agent Harbor on their own laptop and
+wants the machine they are already sitting at to show up in their own fleet.
+
+For that case there is **no enrollment ceremony at all**.
+
+> **The rule.** Whenever the per-user daemon
+> ([Auto-Daemonization.md](Auto-Daemonization.md)) is running **and** the user
+> holds a platform session for a server (`ah login`, see
+> [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)),
+> the daemon enrolls this host with that server **automatically**, for as long
+> as the daemon runs. Nothing is typed, nothing is pasted, and no org
+> administrator is in the loop.
+
+#### 2.4.1 What "as long as the daemon is running" means
+
+The auto-enrollment's lifetime is the **daemon's** lifetime, not the disk's.
+When the daemon idles out, is killed, or the machine sleeps or shuts down, the
+executor stops heartbeating and the server walks it through the normal presence
+state machine (§6.7.1) to `Lost` and then `Reaped`. Nothing is left behind
+claiming the machine is available. When the daemon comes back — because the
+user ran another `ah` command, opened the GUI, or the machine booted with
+the "start automatically" mode enabled — it re-enrolls and the executor
+reappears.
+
+This is a deliberate inversion of the §2.3 model's durability. An operator-
+enrolled executor is durable **because the operator asserted the host is part of
+the fleet**; a laptop is part of the fleet exactly while it is awake and the
+user's daemon is up, and pretending otherwise produces a fleet view full of
+machines that cannot accept work.
+
+Persistence is therefore **not** a property of the enrollment record. It falls
+out of two **resident modes** the user switches on this computer
+([Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_), presented
+during onboarding as two checkboxes, **both checked by default**:
+
+> ☑ **Start Agent Harbor automatically when this computer starts**
+> ☑ **Let me start tasks on this computer from anywhere**
+
+The first governs whether the daemon is resident, and therefore whether the
+enrollment comes back after a reboot; the second governs whether an automatic
+enrollment is kept at all. They are independent: a machine can be resident but
+decline remote work, or accept remote work only while the user is actively
+using Agent Harbor.
+
+Neither checkbox installs anything. The service artifacts are laid down once by
+the installer or the OS package with the privileges that step already has;
+"start at startup" activates a **per-user login registration** and "start tasks
+from anywhere" sets a **config key plus a data row** in `enrollments.toml`. That
+is why onboarding can offer both without an admin prompt. The CLI equivalents
+are `ah daemon autostart` and `ah daemon remote-tasks`
+([CLI.md](CLI.md#ah-daemon-autostart--ah-daemon-remote-tasks)).
+
+Both default to on for the same reason: a machine that silently drops out of
+the user's fleet every time they close a terminal is a worse default than one
+that stays reachable, and a fleet whose owner just signed in is not much of a
+fleet if the machine they are sitting at contributes nothing to it. Turning
+either off is fully supported and never degrades local work.
+
+What **is** durable is the **device identity** (§2.4.3), not the connection and
+not necessarily the SVID. Two cases:
+
+- **Short absence** (sleep, daemon restart, brief network loss): the SVID under
+  `$STATE/agent-harbor/enrollment-daemon/<name>/` is still valid, the daemon
+  reconnects with it, and §6.7.1's reattach window applies unchanged.
+- **Long absence** (the executor was `Reaped`, so its SVID was revoked per
+  §6.7.1): the daemon notices the revocation on reconnect, transparently
+  re-runs the §2.4.2 self-enroll mint, and gets a fresh SVID. Because the mint
+  is keyed by the stable `device_id`, the server binds the new SVID to the
+  **same executor row** — the machine reappears as itself, not as a second
+  fleet entry, and its history is continuous. No human is involved in either
+  case; that is the whole point of the token being daemon-minted.
+
+Only `ah logout`, an explicit `ah enroll uninstall <name>`, or a server-side
+revoke removes the device from the fleet for good.
+
+#### 2.4.2 How the daemon enrolls itself
+
+The auto-enrollment reuses the §3.7 `jwt_token` bootstrap path end to end; the
+only thing that changes is **who asks for the token**. Instead of a human
+copying a token out of a web UI, the daemon mints one for itself using the
+platform session it already holds:
+
+1. The daemon resolves the target server from the platform session store
+   (`ah login`'s `session.json`), preferring the server named by
+   `remote-server` when several sessions exist.
+2. It derives a **stable device id** for this host (see §2.4.3) and calls
+   `POST /api/v1/executors/self-enroll` with the user's bearer token. The
+   server mints a single-use, ≤15-minute bootstrap token scoped to that
+   `(user, device_id)` pair and returns it alongside the fleet QUIC URL —
+   the same `MintBootstrapTokenResponse` shape the operator flow returns.
+3. The daemon writes an enrollment row into `enrollments.toml` — the same
+   atomic, lock-guarded upsert keyed by the server's derived `<name>` that
+   §2.3 mandates — marked `source = "auto"` (§2.4.4), redeems the
+   token at `POST /api/v1/executors/enroll`, receives its SVID + trust bundle,
+   and brings up the connection loop — one more loop inside the **same**
+   single per-host daemon process of §2.2.
+4. On a later start with a still-valid SVID present, step 2 is skipped
+   entirely: the daemon reconnects with the stored identity. A mint happens on
+   first enrollment and after a revocation (§2.4.1), never on every daemon
+   start.
+
+Steps 2–3 run in the background and never block the `ah` command that spawned
+the daemon. A self-enrollment failure — offline, expired login, server
+unreachable, permission denied — is recorded on the enrollment row and surfaced
+by `ah enroll status`, but it **never** fails the user's actual command. Local
+work does not depend on the fleet being reachable.
+
+#### 2.4.3 Device identity
+
+`device_id` must be stable across reboots and daemon restarts, must not collide
+between two machines, and must not leak a user-identifying value to the server
+in the clear. It is derived as
+`blake3(host_machine_id ‖ os_user_id ‖ "agent-harbor/device/v1")`, truncated to
+128 bits and rendered as hex, where `host_machine_id` is
+`/etc/machine-id` (Linux), the `IOPlatformUUID` (macOS), or the
+`MachineGuid` (Windows). A host with no readable machine id falls back to a
+random id persisted under `$STATE/agent-harbor/device-id`, which is stable for
+as long as that state directory survives.
+
+The human-facing **device name** defaults to the hostname and is what
+`ah enroll list`, the WebUI fleet view, and the tray tooltip display; it is
+settable with `ah login --device-name` and is never used as an identity.
+
+#### 2.4.4 `source = "auto"` rows are daemon-owned
+
+An enrollment row carries a `source` field: `operator` (the §2.3 default, written
+by `ah enroll install`) or `auto` (written by the daemon). The distinction is
+load-bearing in exactly three places:
+
+- **Reconciliation.** On every start the daemon reconciles `auto` rows against
+  the current platform sessions: a session with no row gets one, and a row whose
+  session was removed by `ah logout` is disconnected and its identity wiped.
+  `operator` rows are never touched by reconciliation — the daemon has no
+  authority to un-enroll something a human asserted.
+- **Presence semantics.** An `auto` executor going `Lost` is the expected
+  outcome of closing a laptop and MUST NOT raise the operator alert an
+  `operator` executor's disappearance raises (§6.7.1).
+- **Display.** `ah enroll list` tags the row so it is obvious which enrollments
+  a user manages and which the daemon manages on their behalf.
+
+`ah enroll install --remote-server <url>` against a server that already has an
+`auto` row **promotes** that row to `operator` in place, keeping the existing
+SVID. This is the escape hatch for a user who wants their machine to stay
+enrolled on terms they control rather than the daemon's.
+
+#### 2.4.5 Authorization: self-enrolling your own machine is not an admin action
+
+The operator flow gates `POST /api/v1/executors/bootstrap-token` on
+`executor.admin` / `ManageExecutors` — correct, because it adds a machine to a
+**shared** fleet that other members' work may be scheduled onto.
+Self-enrollment is a different act with a different blast radius: the caller is
+adding **their own** device, for **their own** sessions.
+
+It is therefore gated on a distinct verb, `executor.self_enroll` (§3.4.1),
+granted to ordinary members by default, and the resulting executor is created
+**owner-scoped**: placement only considers it for sessions whose requesting
+principal is its enrolling user, unless the user (or an admin acting on the
+tenant's policy) explicitly widens it with `ah enroll share --team <id>`. A
+tenant that does not want personal laptops in its fleet at all revokes
+`executor.self_enroll` org-wide, and the daemon's self-enrollment then fails
+closed with a diagnostic naming the policy — it does not silently fall back to
+an unauthenticated local-only mode.
+
+### 2.5 Transports at a glance
 
 - **Executor ↔ Server:** QUIC (UDP/443) via `quinn`, with **mTLS** using SPIFFE SVIDs. Multiplex **many independent streams** (control/RPC/tunnels) over one connection.
 - **Client ↔ Server:** HTTPS (TCP/443). Two modes:
@@ -410,8 +578,22 @@ The canonical verbs:
 | `executor.launch_session`   | `LaunchSession` placement onto an executor (§6.3)                            |
 | `executor.dispatch_process` | `DispatchProcess` / `ah session run` against a live session (§6.3)           |
 | `executor.read_logs`        | reading session logs / live-tail / recordings                                |
+| `executor.attach_terminal`  | opening a read-write terminal attachment to a live session (§6.3.1)          |
 | `executor.stop`             | stop / cancel / terminate a session or executor (cost + safety path)         |
+| `executor.self_enroll`      | enrolling **the caller's own** device as an owner-scoped executor (§2.4.5)   |
 | `executor.admin`            | enroll / revoke / reconfigure an executor, feature reannounce, mutate labels |
+
+`executor.attach_terminal` is deliberately separate from `executor.read_logs`:
+reading a recording is an observation, while attaching a terminal **injects
+keystrokes into a live agent's PTY** and is an act of control. A reviewer role
+that may watch every session in the org must not thereby acquire the ability to
+type into them. It is equally separate from `executor.dispatch_process`, which
+starts a _new_ process rather than steering a running one.
+
+`executor.self_enroll` is separate from `executor.admin` for the reason given in
+§2.4.5: adding your own laptop is not the same act as adding a machine other
+people's work will be scheduled onto, and collapsing the two forces every
+personal install through an org administrator.
 
 **Enforcement points.** Every executor-facing entry point checks the matching
 permission **before** any side effect: the HTTP **CONNECT** handler, the
@@ -925,18 +1107,78 @@ Force termination (`ah session cancel`, REST `DELETE /sessions/{id}`). Includes 
 
 Implements `ah session run <SESSION_ID> …`. Request contains command argv, environment delta, working directory, stdio routing, and execution policy (foreground, background, restart-on-exit). Response returns `pid`, `process_id` (stable handle), and a `log_token` for streaming output via the existing event transport.
 
+#### AttachSessionTerminal
+
+Implements `ah session attach <SESSION_ID>` (and the WebUI terminal panel) for a
+session running on **any** executor in the fleet. Unlike every other entry in
+this catalog it is not a request/response call: it opens a **long-lived
+bidirectional QUIC stream** that carries the session-socket follower protocol
+(`crates/ah-passthrough-protocol`) verbatim in both directions, the same frames a
+local follower exchanges over the recorder's UNIX session socket.
+
+Request (server → executor, opening the stream):
+
+| Field          | Type                    | Notes                                                                      |
+| -------------- | ----------------------- | -------------------------------------------------------------------------- |
+| `session_id`   | ULID                    | Session whose PTY is being attached.                                       |
+| `execution_id` | Option\<String\>        | Which execution within the session; defaults to the session's live leader. |
+| `mode`         | `ReadWrite \| ReadOnly` | Resolved server-side from `executor.attach_terminal` (§3.4.1).             |
+| `backlog`      | `BacklogRequest`        | How much scrollback to replay before live frames (see below).              |
+| `viewport`     | `{ cols, rows }`        | The attaching client's terminal size.                                      |
+
+The executor answers `AttachOk { execution_id, cols, rows }` or
+`AttachErr { code }` (`session_not_found`, `no_live_execution`,
+`already_terminal`), and thereafter the stream is a byte-pipe for
+`ServerToFollower` frames downstream and `FollowerToServer` frames upstream. A
+`ReadOnly` attachment is enforced **on the executor**, not only at the edge: the
+executor drops `Keystrokes` frames on a read-only stream rather than trusting
+the server to have filtered them.
+
+Semantics that make this behave like `tmux attach` rather than a log tail:
+
+- **Backlog then live.** On attach the executor replays its cached frames as
+  ordinary `PtyData`/`Resize` frames before subscribing the stream to the live
+  broadcast, so the attaching terminal paints the current screen instead of
+  starting blank. `BacklogRequest` selects `FromLastClear` (default — enough to
+  reconstruct the visible screen), `Bytes(n)`, or `None`.
+- **Detach is free.** Dropping the stream detaches; the agent keeps running and
+  the executor keeps recording. There is no "the session died because you closed
+  your laptop" failure mode, which is precisely the property that makes
+  cross-machine attach usable over a flaky link.
+- **Reattach is idempotent.** A later attach opens a fresh stream and replays
+  backlog again. The session has no notion of "the" attached client.
+- **Multiple concurrent attachments are allowed**, and each gets its own stream.
+  PTY output fans out to all of them. Keystrokes from any read-write attachment
+  are interleaved into the single PTY, exactly as tmux does with a shared
+  window — this is a collaboration feature, not a race to be prevented.
+- **Resize is negotiated, not commanded.** The PTY is sized to the
+  **smallest** `cols`×`rows` across live attachments (tmux's rule), so no
+  attached client sees a truncated screen. Each attachment is told the resulting
+  size via a `Resize` frame; a detach recomputes and may grow the PTY back.
+- **Idle attachments do not keep anything alive.** An attachment is not work:
+  it does not reset the executor's idle-shutdown timer beyond the normal
+  connection activity, and it never prevents a session from completing.
+
+`AttachSessionTerminal` is the executor-side half of the client-facing
+`WS /api/v1/sessions/{id}/terminal` endpoint
+([REST-Service/API.md](REST-Service/API.md)). The server is a byte-pump between
+the two after authorizing the verb; it does not parse or rewrite frames, which
+keeps the protocol single-sourced in `ah-passthrough-protocol` and means a
+future frame type needs no server change.
+
 This catalog intentionally excludes direct filesystem RPCs. Workspace access happens via the SSH tunnel (`OpenTcp`) for POSIX tooling or through the artifact subsystem. HashiCorp Nomad follows the same pattern—out-of-band HTTP endpoints for file streaming rather than primary RPC methods—so we keep the control surface minimal and auditable.
 
 Mapping summary:
 
-| CLI / REST action                                  | RPC method        |
-| -------------------------------------------------- | ----------------- |
-| `ah task …` / `POST /api/v1/tasks`                 | `LaunchSession`   |
-| `ah session pause` / `POST /sessions/{id}/pause`   | `PauseSession`    |
-| `ah session resume` / `POST /sessions/{id}/resume` | `ResumeSession`   |
-| `ah session stop` / `POST /sessions/{id}/stop`     | `StopSession`     |
-| `ah session cancel` / `DELETE /sessions/{id}`      | `CancelSession`   |
-| `ah session run`                                   | `DispatchProcess` |
+| CLI / REST action                                  | RPC method              |
+| -------------------------------------------------- | ----------------------- |
+| `ah task …` / `POST /api/v1/tasks`                 | `LaunchSession`         |
+| `ah session pause` / `POST /sessions/{id}/pause`   | `PauseSession`          |
+| `ah session resume` / `POST /sessions/{id}/resume` | `ResumeSession`         |
+| `ah session stop` / `POST /sessions/{id}/stop`     | `StopSession`           |
+| `ah session cancel` / `DELETE /sessions/{id}`      | `CancelSession`         |
+| `ah session run`                                   | `DispatchProcess`       |
+| `ah session attach` / `WS /sessions/{id}/terminal` | `AttachSessionTerminal` |
 
 ### 6.4 Namespacing & lanes
 
@@ -1025,6 +1267,16 @@ State machine the server tracks per executor:
   4-tuple, same SVID) and resume reporting; if it does, the server
   re-emits any RPC-in-flight responses it buffered and resumes
   Heartbeat counting.
+- **Auto-enrolled desktops are expected to disappear.** For an executor whose
+  enrollment row is `source = "auto"` (§2.4.4), the whole `Degraded → Lost →
+Reaped` walk is the **normal** consequence of a closed laptop lid or a daemon
+  idle-shutdown, and the server MUST NOT raise the operator alert it raises for
+  an `operator`-enrolled host vanishing. The transitions still happen — new
+  placements stop immediately, running sessions are handled per their
+  `RestartPolicy` — but the UI phrases it as "this machine is offline" rather
+  than as a fleet incident. Because the SVID survives on disk (§2.4.1), the same
+  device reconnecting later is recognized as the same executor and not as a new
+  fleet member.
 - **`Reaped`** — `reattach_window` expired. The server reschedules
   the executor's running sessions per each session's
   `RestartPolicy` (rerun-on-new-executor / hold-for-manual-recovery
@@ -1576,6 +1828,8 @@ service ExecutorControl {
   rpc StopSession(StopSessionRequest)     returns (ControlAck);
   rpc CancelSession(CancelSessionRequest) returns (ControlAck);
   rpc DispatchProcess(DispatchProcessRequest) returns (DispatchProcessResponse);
+  // Bidirectional; the stream body is the session-socket follower protocol.
+  rpc AttachSessionTerminal(stream FollowerFrame) returns (stream RecorderFrame);
 }
 ```
 

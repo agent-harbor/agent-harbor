@@ -24,7 +24,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use tracing::warn;
 
 use ah_enroll_config::{
-    EnrollmentEntry, EnrollmentRegistry, EnrollmentState, IdentityProviderKind,
+    EnrollmentEntry, EnrollmentRegistry, EnrollmentSource, EnrollmentState, IdentityProviderKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
@@ -257,6 +257,12 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
         identity_exec_command: args.identity_exec_command.clone(),
         bootstrap_source,
         state: EnrollmentState::Active,
+        // Executor-Enrollment.md §2.4.4: `ah enroll install` is the operator
+        // flow, so the row it writes is operator-owned. When it lands on top
+        // of an existing `auto` row this is the spec's documented escape
+        // hatch — the row is *promoted* to operator in place, and the daemon
+        // stops reconciling it away.
+        source: EnrollmentSource::Operator,
     };
 
     let replaced = registry.upsert(entry);
@@ -345,13 +351,7 @@ async fn run_list(paths: &paths::EnrollmentPaths) -> Result<()> {
             } else {
                 for e in &registry.enrollments {
                     let default = registry.default.as_deref() == Some(&e.name);
-                    println_line(&format!(
-                        "{name:<24}  state={state:?}  default={default}  {url}  (daemon offline)",
-                        name = e.name,
-                        state = e.state,
-                        default = default,
-                        url = e.remote_server,
-                    ));
+                    println_line(&format_registry_list_line(e, default));
                 }
             }
             Ok(())
@@ -614,11 +614,40 @@ fn derive_name(args: &InstallArgs) -> Result<String> {
     Ok(host.to_string())
 }
 
+/// Reason an **automatic** (daemon-owned, §2.4.4) enrollment is not currently
+/// connected, or `None` when the row looks healthy.
+///
+/// Operator rows always return `None`: their disconnection is an operator
+/// alert raised elsewhere (§6.7.1), not something `ah enroll status`
+/// editorialises about. For auto rows the reason is the daemon's own last
+/// error when it recorded one, and otherwise the state that explains the
+/// absence of a connection — a laptop that is merely paused is not a failure,
+/// but the user still deserves to be told why nothing is connected.
+fn auto_row_disconnect_reason(st: &control_protocol::EnrollmentStatus) -> Option<String> {
+    if !st.source.is_daemon_owned() {
+        return None;
+    }
+    if let Some(err) = st.last_error.as_deref().filter(|err| !err.is_empty()) {
+        return Some(err.to_string());
+    }
+    match st.state {
+        control_protocol::EnrollmentStatusState::Paused => Some(format!(
+            "paused; run `ah enroll resume {}` to reconnect this device",
+            st.name
+        )),
+        control_protocol::EnrollmentStatusState::Active if st.spawned_secs == 0 => Some(
+            "the daemon has not established this device's enrollment connection yet".to_string(),
+        ),
+        control_protocol::EnrollmentStatusState::Active => None,
+    }
+}
+
 fn format_enrollment_list_line(st: &control_protocol::EnrollmentStatus) -> String {
     let mut line = format!(
-        "{name:<24}  {state:?}  default={default}  {url}",
+        "{name:<24}  {state:?}  source={source}  default={default}  {url}",
         name = st.name,
         state = st.state,
+        source = st.source,
         default = st.is_default,
         url = st.remote_server,
     );
@@ -631,14 +660,32 @@ fn format_enrollment_list_line(st: &control_protocol::EnrollmentStatus) -> Strin
 
 fn format_enrollment_status_line(st: &control_protocol::EnrollmentStatus) -> String {
     let mut line = format!(
-        "{}: state={:?} remote-server={} default={} spawned-secs={}",
-        st.name, st.state, st.remote_server, st.is_default, st.spawned_secs
+        "{}: state={:?} source={} remote-server={} default={} spawned-secs={}",
+        st.name, st.state, st.source, st.remote_server, st.is_default, st.spawned_secs
     );
     if let Some(err) = st.last_error.as_deref().filter(|err| !err.is_empty()) {
         line.push_str(" last-error=");
         line.push_str(err);
     }
+    if let Some(reason) = auto_row_disconnect_reason(st) {
+        line.push_str(" not-connected-because=");
+        line.push_str(&reason);
+    }
     line
+}
+
+/// `ah enroll list` fallback rendering when the daemon is unreachable: the
+/// on-disk registry knows the provenance even though it knows nothing about
+/// connection state, so the source column is still honest here.
+fn format_registry_list_line(entry: &EnrollmentEntry, is_default: bool) -> String {
+    format!(
+        "{name:<24}  state={state:?}  source={source}  default={default}  {url}  (daemon offline)",
+        name = entry.name,
+        state = entry.state,
+        source = entry.source,
+        default = is_default,
+        url = entry.remote_server,
+    )
 }
 
 /// User-facing line of output. Avoids `println!` directly so we can
@@ -657,9 +704,12 @@ mod tests {
 
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
+    use ah_enroll_config::{EnrollmentEntry, EnrollmentSource, EnrollmentState};
+
     use super::control_protocol::{EnrollmentStatus, EnrollmentStatusState};
     use super::{
-        format_enrollment_list_line, format_enrollment_status_line, write_bootstrap_source,
+        format_enrollment_list_line, format_enrollment_status_line, format_registry_list_line,
+        write_bootstrap_source,
     };
     use crate::enroll::paths::EnrollmentPaths;
 
@@ -734,6 +784,7 @@ mod tests {
             last_error: Some(
                 "LR4: redeem bootstrap JWT: enrollment response missing cert_pem".to_string(),
             ),
+            source: EnrollmentSource::Operator,
         };
 
         let list_line = format_enrollment_list_line(&status);
@@ -746,6 +797,134 @@ mod tests {
         assert!(
             status_line.contains("enrollment response missing cert_pem"),
             "status output should expose the full failure context, got: {status_line}"
+        );
+    }
+
+    /// Fleet Connect M0 verification: "`ah enroll list` output distinguishes
+    /// daemon-managed rows from operator rows, and `ah enroll status` names
+    /// the failure reason on a disconnected auto row."
+    ///
+    /// Exercises the two renderers `run_list`/`run_status` print through, plus
+    /// the daemon-offline fallback renderer, because a user whose daemon is
+    /// down still needs to see which rows the daemon owns.
+    ///
+    /// @tag fleet-connect
+    /// @spec specs/Public/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
+    #[test]
+    fn test_enroll_list_renders_source_column() {
+        let mut log = TestLog::new("test_enroll_list_renders_source_column");
+
+        let operator = EnrollmentStatus {
+            name: "ops.example.com".to_string(),
+            remote_server: "https://ops.example.com:4111".to_string(),
+            state: EnrollmentStatusState::Active,
+            spawned_secs: 120,
+            is_default: false,
+            last_error: None,
+            source: EnrollmentSource::Operator,
+        };
+        let auto = EnrollmentStatus {
+            name: "fleet.example.com".to_string(),
+            remote_server: "https://fleet.example.com:4111".to_string(),
+            state: EnrollmentStatusState::Active,
+            spawned_secs: 0,
+            is_default: true,
+            last_error: Some("self-enroll refused: executor.self_enroll not granted".to_string()),
+            source: EnrollmentSource::Auto,
+        };
+
+        let operator_line = format_enrollment_list_line(&operator);
+        let auto_line = format_enrollment_list_line(&auto);
+        log.record(format!("list operator: {operator_line}"));
+        log.record(format!("list auto:     {auto_line}"));
+        assert!(
+            operator_line.contains("source=operator"),
+            "`ah enroll list` must tag operator rows, got: {operator_line}"
+        );
+        assert!(
+            auto_line.contains("source=auto"),
+            "`ah enroll list` must tag daemon-managed rows, got: {auto_line}"
+        );
+        assert_ne!(
+            operator_line.contains("source=auto"),
+            auto_line.contains("source=auto"),
+            "the two row kinds must be distinguishable in `ah enroll list` output"
+        );
+
+        // `ah enroll status` names *why* a daemon-managed row is not connected.
+        let auto_status = format_enrollment_status_line(&auto);
+        log.record(format!("status auto: {auto_status}"));
+        assert!(
+            auto_status.contains("source=auto"),
+            "status output must carry the provenance too, got: {auto_status}"
+        );
+        assert!(
+            auto_status.contains("not-connected-because=")
+                && auto_status.contains("executor.self_enroll not granted"),
+            "status must name the reason the auto row is not connected, got: {auto_status}"
+        );
+
+        // A healthy auto row is not editorialised about...
+        let healthy_auto = EnrollmentStatus {
+            last_error: None,
+            spawned_secs: 30,
+            ..auto.clone()
+        };
+        let healthy_line = format_enrollment_status_line(&healthy_auto);
+        log.record(format!("status healthy auto: {healthy_line}"));
+        assert!(
+            !healthy_line.contains("not-connected-because="),
+            "a connected auto row must not claim a failure, got: {healthy_line}"
+        );
+
+        // ...but a paused one is, because "nothing is connected" still needs an
+        // explanation the user can act on.
+        let paused_auto = EnrollmentStatus {
+            state: EnrollmentStatusState::Paused,
+            last_error: None,
+            spawned_secs: 30,
+            ..auto.clone()
+        };
+        let paused_line = format_enrollment_status_line(&paused_auto);
+        log.record(format!("status paused auto: {paused_line}"));
+        assert!(
+            paused_line.contains("not-connected-because=paused")
+                && paused_line.contains("ah enroll resume fleet.example.com"),
+            "a paused auto row must name the reason and the remedy, got: {paused_line}"
+        );
+
+        // An operator row that is down is an operator alert (§6.7.1), not
+        // something `ah enroll status` narrates on the daemon's behalf.
+        let down_operator = EnrollmentStatus {
+            state: EnrollmentStatusState::Paused,
+            ..operator.clone()
+        };
+        let down_line = format_enrollment_status_line(&down_operator);
+        log.record(format!("status paused operator: {down_line}"));
+        assert!(
+            !down_line.contains("not-connected-because="),
+            "operator rows must not get the auto-row reason annotation, got: {down_line}"
+        );
+
+        // Daemon-offline fallback: the registry still knows the provenance.
+        let offline_auto = format_registry_list_line(
+            &EnrollmentEntry::new("fleet.example.com", "https://fleet.example.com:4111")
+                .with_source(EnrollmentSource::Auto),
+            true,
+        );
+        let mut offline_operator_entry =
+            EnrollmentEntry::new("ops.example.com", "https://ops.example.com:4111");
+        offline_operator_entry.state = EnrollmentState::Paused;
+        let offline_operator = format_registry_list_line(&offline_operator_entry, false);
+        log.record(format!("offline auto:     {offline_auto}"));
+        log.record(format!("offline operator: {offline_operator}"));
+        assert!(
+            offline_auto.contains("source=auto") && offline_auto.contains("(daemon offline)"),
+            "the offline listing must still tag daemon-managed rows, got: {offline_auto}"
+        );
+        assert!(
+            offline_operator.contains("source=operator"),
+            "the offline listing must still tag operator rows, got: {offline_operator}"
         );
     }
 

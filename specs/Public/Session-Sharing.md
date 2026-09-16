@@ -197,6 +197,20 @@ figures out what to do:
 - a **bare `<session_id>` with an explicit `--token <tok> --server <URL>`**, for
   reaching a share whose link you do not have in full.
 
+**`join` is for shares; `attach` is for your own fleet.** The two commands run
+the same follower runtime and differ only in _how authority is established_.
+`ah session join` answers "someone sent me a link" — the authority is a
+capability token, the grantee may be outside the organization, and the mode
+(view / suggest / drive) is whatever the link grants. `ah session attach`
+answers "this is my session, on one of my machines" — the authority is the
+caller's ordinary org-context access, resolved through the
+`executor.attach_terminal` permission, and the server mediates the terminal over
+the target executor's enrollment channel
+([CLI.md](CLI.md#ah-session-attach),
+[Executor-Enrollment.md §6.3](Executor-Enrollment.md#63-service-definition-pattern)).
+Neither is a special case of the other, and neither requires the target machine
+to be reachable inbound.
+
 **Local-first resolution.** A bare id/name with no token is treated as a local
 session and dispatched down the exact same path as `ah session view <ID>` (the
 live in-process follower over the recorder session socket) — joining a local

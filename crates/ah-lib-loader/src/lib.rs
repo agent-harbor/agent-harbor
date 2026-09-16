@@ -10,10 +10,12 @@
 //! Resolution order:
 //! 1. **Overlay directory** (`--ah-lib-overlay`): checked first; files here
 //!    take precedence over the base.
-//! 2. **Base directory** (`--ah-lib`): a full replacement of the built-in
-//!    ah-lib when specified.
-//! 3. **Embedded assets** (compiled in via `rust-embed`): the default when
-//!    no external paths are configured.
+//! 2. **Base directory**: an explicit `--ah-lib` is a full replacement. When
+//!    no explicit base is supplied, packaged binaries discover the ah-lib that
+//!    ships with their runtime through `AH_LIB_DIR`, `AH_RUNTIME_ROOT`, or a
+//!    supported executable-relative distribution layout.
+//! 3. **Embedded assets** (compiled in via `rust-embed`): the final fallback
+//!    when no external base is configured or discovered.
 
 use rust_embed::Embed;
 use std::path::{Path, PathBuf};
@@ -28,11 +30,80 @@ use std::path::{Path, PathBuf};
 #[allow_missing = true]
 struct EmbeddedAhLib;
 
+const AH_LIB_DIR_ENV: &str = "AH_LIB_DIR";
+const AH_RUNTIME_ROOT_ENV: &str = "AH_RUNTIME_ROOT";
+
+/// Find a shipped ah-lib under a package or activation runtime root.
+///
+/// The candidates cover the layouts documented in `specs/Public/Packaging.md`:
+/// unified/native packages, portable tarballs, and macOS application bundles.
+fn ah_lib_under_runtime_root(runtime_root: &Path) -> Option<PathBuf> {
+    [
+        runtime_root.join("share/agent-harbor/ah-lib"),
+        runtime_root.join("share/ah-lib"),
+        runtime_root.join("Contents/Resources/ah-lib"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_dir())
+}
+
+/// Discover a packaged ah-lib without relying on an operating-system-specific
+/// installation prefix.
+///
+/// Stable package launchers set `AH_RUNTIME_ROOT`. Executable-relative lookup
+/// keeps directly extracted portable tarballs and the CLI inside a macOS app
+/// bundle usable even when no launcher is involved.
+fn discover_packaged_ah_lib(
+    runtime_root: Option<&Path>,
+    current_executable: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = runtime_root.and_then(ah_lib_under_runtime_root) {
+        return Some(path);
+    }
+
+    let bin_dir = current_executable?.parent()?;
+    let install_root = bin_dir.parent()?;
+    ah_lib_under_runtime_root(install_root)
+        // macOS stores the CLI in Contents/Resources/cli and ah-lib beside it.
+        .or_else(|| {
+            let candidate = install_root.join("ah-lib");
+            candidate.is_dir().then_some(candidate)
+        })
+}
+
+fn packaged_ah_lib_from_environment() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(AH_LIB_DIR_ENV).filter(|path| !path.is_empty()) {
+        // AH_LIB_DIR is an explicit launcher/operator contract. Preserve the
+        // configured path even when it is missing so failures identify package
+        // corruption instead of silently selecting a different library.
+        return Some(PathBuf::from(path));
+    }
+
+    let runtime_root = std::env::var_os(AH_RUNTIME_ROOT_ENV)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let current_executable = std::env::current_exe().ok();
+    discover_packaged_ah_lib(runtime_root.as_deref(), current_executable.as_deref())
+}
+
 /// Errors returned by the ah-lib loader.
 #[derive(Debug, thiserror::Error)]
 pub enum AhLibError {
-    #[error("asset not found: {category}/{name}")]
-    NotFound { category: String, name: String },
+    #[error(
+        "asset not found: {category}/{name}{base_hint}",
+        base_hint = base_path
+            .as_ref()
+            .map(|path| format!(" in ah-lib base {}", path.display()))
+            .unwrap_or_default()
+    )]
+    NotFound {
+        category: String,
+        name: String,
+        /// External base selected for this lookup, if any. Retaining it in the
+        /// diagnostic makes a broken packaged `AH_LIB_DIR` distinguishable
+        /// from an unavailable embedded asset.
+        base_path: Option<PathBuf>,
+    },
 
     #[error("failed to read asset {path}: {source}")]
     ReadError {
@@ -63,9 +134,16 @@ impl AhLib {
     }
 
     /// Create a new loader with optional base and overlay paths.
+    ///
+    /// An explicit base remains a full replacement and takes precedence over
+    /// packaged-library discovery. Without one, the loader uses the ah-lib
+    /// shipped with the active runtime when available, then embedded assets.
     pub fn new(base_path: Option<PathBuf>, overlay_path: Option<PathBuf>) -> Self {
+        let explicit_base = base_path.is_some();
+        let base_path = base_path.or_else(packaged_ah_lib_from_environment);
         if let Some(ref p) = base_path {
-            tracing::info!(path = %p.display(), "Using custom ah-lib base path");
+            let source = if explicit_base { "custom" } else { "packaged" };
+            tracing::info!(path = %p.display(), source, "Using ah-lib base path");
         }
         if let Some(ref p) = overlay_path {
             tracing::info!(path = %p.display(), "Using ah-lib overlay path");
@@ -274,6 +352,7 @@ impl AhLib {
             return Err(AhLibError::NotFound {
                 category: category.to_string(),
                 name: filename.to_string(),
+                base_path: Some(base.clone()),
             });
         }
 
@@ -283,12 +362,14 @@ impl AhLib {
             return String::from_utf8(file.data.to_vec()).map_err(|_| AhLibError::NotFound {
                 category: category.to_string(),
                 name: filename.to_string(),
+                base_path: None,
             });
         }
 
         Err(AhLibError::NotFound {
             category: category.to_string(),
             name: filename.to_string(),
+            base_path: None,
         })
     }
 }
@@ -485,6 +566,97 @@ mod tests {
         assert_eq!(
             explicit.review_fragment("Project-Instructions").unwrap(),
             "explicit project instructions"
+        );
+    }
+
+    #[test]
+    fn packaged_library_discovery_covers_supported_runtime_layouts() {
+        let log = write_test_log(
+            "packaged-library-discovery-supported-layouts",
+            "starting packaged ah-lib discovery regression\n",
+        );
+        let failure_hint = || log_failure_hint(&log);
+        let fixture = tempfile::tempdir()
+            .unwrap_or_else(|err| panic!("create package fixture: {err}; {}", failure_hint()));
+
+        let unified_root = fixture.path().join("unified");
+        let unified_ah_lib = unified_root.join("share/agent-harbor/ah-lib");
+        std::fs::create_dir_all(&unified_ah_lib).unwrap_or_else(|err| {
+            panic!("create unified package layout: {err}; {}", failure_hint())
+        });
+
+        let portable_root = fixture.path().join("portable");
+        let portable_ah_lib = portable_root.join("share/ah-lib");
+        std::fs::create_dir_all(portable_root.join("bin")).unwrap_or_else(|err| {
+            panic!(
+                "create portable binary directory: {err}; {}",
+                failure_hint()
+            )
+        });
+        std::fs::create_dir_all(&portable_ah_lib).unwrap_or_else(|err| {
+            panic!("create portable package layout: {err}; {}", failure_hint())
+        });
+
+        let app_root = fixture.path().join("Agent Harbor.app");
+        let app_resources = app_root.join("Contents/Resources");
+        let app_ah_lib = app_resources.join("ah-lib");
+        std::fs::create_dir_all(app_resources.join("cli"))
+            .unwrap_or_else(|err| panic!("create app CLI directory: {err}; {}", failure_hint()));
+        std::fs::create_dir_all(&app_ah_lib)
+            .unwrap_or_else(|err| panic!("create app ah-lib: {err}; {}", failure_hint()));
+
+        let unified = discover_packaged_ah_lib(Some(&unified_root), None);
+        let portable_from_runtime = discover_packaged_ah_lib(Some(&portable_root), None);
+        let portable_from_executable =
+            discover_packaged_ah_lib(None, Some(&portable_root.join("bin/ah")));
+        let app_from_runtime = discover_packaged_ah_lib(Some(&app_root), None);
+        let app_from_executable =
+            discover_packaged_ah_lib(None, Some(&app_resources.join("cli/ah")));
+        let windows_app_from_executable =
+            discover_packaged_ah_lib(None, Some(&app_resources.join("cli/ah.exe")));
+        std::fs::write(
+            &log,
+            format!(
+                "unified={unified:?}\nportable_runtime={portable_from_runtime:?}\nportable_executable={portable_from_executable:?}\napp_runtime={app_from_runtime:?}\napp_executable={app_from_executable:?}\nwindows_app_executable={windows_app_from_executable:?}\n"
+            ),
+        )
+        .unwrap_or_else(|err| panic!("write discovery evidence: {err}; {}", failure_hint()));
+
+        assert_eq!(
+            unified.as_deref(),
+            Some(unified_ah_lib.as_path()),
+            "{}",
+            failure_hint()
+        );
+        assert_eq!(
+            portable_from_runtime.as_deref(),
+            Some(portable_ah_lib.as_path()),
+            "{}",
+            failure_hint()
+        );
+        assert_eq!(
+            portable_from_executable.as_deref(),
+            Some(portable_ah_lib.as_path()),
+            "{}",
+            failure_hint()
+        );
+        assert_eq!(
+            app_from_runtime.as_deref(),
+            Some(app_ah_lib.as_path()),
+            "{}",
+            failure_hint()
+        );
+        assert_eq!(
+            app_from_executable.as_deref(),
+            Some(app_ah_lib.as_path()),
+            "{}",
+            failure_hint()
+        );
+        assert_eq!(
+            windows_app_from_executable.as_deref(),
+            Some(app_ah_lib.as_path()),
+            "{}",
+            failure_hint()
         );
     }
 

@@ -3421,13 +3421,6 @@ fn vm_gc_selected_backend_hints(
             | StartingPointArtifactKind::CloudVmImage => has_nonlocal_kind = true,
         }
     }
-    if !has_local_image_kind
-        && !has_oci_image_kind
-        && (has_nonlocal_kind || !storage_declares_image)
-    {
-        return Vec::new();
-    }
-
     let indexed_provider = record
         .provider_artifact_ref_json
         .as_deref()
@@ -3444,8 +3437,9 @@ fn vm_gc_selected_backend_hints(
         .and_then(|json| serde_json::from_str::<StartingPointExecutionEnvironment>(json).ok());
 
     // Validation failures must fence every selected backend identified by any
-    // persisted ownership projection. Trusting only artifact_json here would
-    // let a conflicting indexed provider escape the fail-closed boundary.
+    // persisted ownership projection. Do not classify the record as a
+    // non-image before collecting these projections: its kind and storage may
+    // be the corrupt fields while an indexed provider still names its owner.
     let providers = artifact
         .as_ref()
         .map(|artifact| artifact.provider_native_artifact_ref.provider.as_str())
@@ -13857,6 +13851,311 @@ mod tests { fn actual_test() {} }
                 .is_some(),
             "malformed ownership must remain available for diagnosis; {}",
             m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_surviving_ownership_projection_fences_only_its_selected_backend() {
+        struct CorruptionCase {
+            name: &'static str,
+            artifact_json: Option<&'static str>,
+            artifact_kind: Option<&'static str>,
+            storage_json: &'static str,
+            keep_provider_projection: bool,
+            keep_environment_projection: bool,
+        }
+
+        let log = VmGcTestLog::new("vm-gc-surviving-ownership-projection-fails-closed");
+        let cases = [
+            CorruptionCase {
+                name: "provider-with-absent-discriminators",
+                artifact_json: None,
+                artifact_kind: None,
+                storage_json: "{}",
+                keep_provider_projection: true,
+                keep_environment_projection: false,
+            },
+            CorruptionCase {
+                name: "provider-with-malformed-json-discriminators",
+                artifact_json: Some("{"),
+                artifact_kind: None,
+                storage_json: "{",
+                keep_provider_projection: true,
+                keep_environment_projection: false,
+            },
+            CorruptionCase {
+                name: "provider-with-contradictory-filesystem-discriminators",
+                artifact_json: Some("{"),
+                artifact_kind: Some("filesystem-snapshot"),
+                storage_json: r#"{"type":"fs-snapshot","snapshot_id":"wrong-kind","provider_kind":"git","snapshot_meta":{}}"#,
+                keep_provider_projection: true,
+                keep_environment_projection: false,
+            },
+            CorruptionCase {
+                name: "environment-with-absent-discriminators",
+                artifact_json: None,
+                artifact_kind: None,
+                storage_json: "{}",
+                keep_provider_projection: false,
+                keep_environment_projection: true,
+            },
+        ];
+
+        for case in cases {
+            let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+            let reference = format!("ah-surviving-ownership-{}", case.name);
+            let malformed = seed_vm_gc_artifact(
+                &database,
+                &tenant,
+                "qemu",
+                &reference,
+                StartingPointArtifactKind::LocalVmImage,
+                StartingPointExecutionEnvironmentKind::LocalVm,
+                "qemu",
+            )
+            .await;
+            let provider_projection = case
+                .keep_provider_projection
+                .then(|| malformed.provider_artifact_ref_json.clone())
+                .flatten();
+            let environment_projection = case
+                .keep_environment_projection
+                .then(|| malformed.execution_environment_json.clone())
+                .flatten();
+            sqlx::query(
+                "UPDATE starting_points \
+                 SET artifact_json = ?, artifact_kind = ?, artifact_identity = NULL, \
+                     provider_artifact_ref_json = ?, execution_environment_json = ?, \
+                     storage_json = ? \
+                 WHERE id = ?",
+            )
+            .bind(case.artifact_json)
+            .bind(case.artifact_kind)
+            .bind(provider_projection.as_deref())
+            .bind(environment_projection.as_deref())
+            .bind(case.storage_json)
+            .bind(&malformed.id)
+            .execute(database.pool())
+            .await
+            .unwrap_or_else(|error| panic!("corrupt {} fixture: {error}", case.name));
+            let qemu =
+                ah_vm::mock::MockVmOrchestrator::new().with_id("qemu").with_image(&reference);
+            let docker_reference = format!("ah-unrelated-docker-{}", case.name);
+            let docker = ah_vm::mock::MockVmOrchestrator::new()
+                .with_id("docker")
+                .with_image(&docker_reference);
+            let args = VmGcArgs {
+                keep: Some(0),
+                ..vm_gc_reconcile_args(false)
+            };
+            let output = run_vm_gc_with_format_and_stale_after_and_registry(
+                &[&qemu, &docker],
+                &args,
+                true,
+                Duration::ZERO,
+                Some(&registry),
+            )
+            .unwrap_or_else(|error| panic!("reconcile {} fixture: {error}", case.name));
+            log.record(format!(
+                "case={}\noutput={output}\nqemu_calls={:#?}\ndocker_calls={:#?}\n",
+                case.name,
+                qemu.calls(),
+                docker.calls()
+            ));
+            let json: serde_json::Value = serde_json::from_str(&output).unwrap_or_else(|error| {
+                panic!(
+                    "parse {} GC JSON: {error}; {}",
+                    case.name,
+                    m66_log_context(&log.path)
+                )
+            });
+
+            assert_eq!(
+                json["image_candidate_count"],
+                1,
+                "{} ownership projection must suppress only QEMU deletion; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                json["metadata_residue_failure_count"],
+                1,
+                "{} ownership projection must report its malformed record; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            let failure = &json["metadata_residue_failures"][0];
+            assert_eq!(
+                failure["record_id"],
+                malformed.id,
+                "{} audit failure must identify the malformed row; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                failure["orchestrator"],
+                "qemu",
+                "{} ownership projection must attribute the failure to QEMU; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                failure["operation"],
+                "validate-metadata",
+                "{} audit failure must identify metadata validation; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert!(
+                failure["error"].as_str().is_some_and(|error| !error.is_empty()),
+                "{} audit failure must explain why validation failed; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert!(
+                qemu.calls_for("delete_image").is_empty(),
+                "{} ownership projection must fence QEMU deletion; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                docker.calls_for("delete_image").len(),
+                1,
+                "{} must not fence an unrelated selected backend; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                qemu.list_images().expect("list retained QEMU image"),
+                vec![reference],
+                "{} native image must remain present; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert!(
+                docker.list_images().expect("list collected Docker image").is_empty(),
+                "{} unrelated Docker image must be collected; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            let reloaded = StartingPointStore::new(database.pool(), &tenant)
+                .get(&malformed.id)
+                .await
+                .unwrap_or_else(|error| panic!("reload {} fixture: {error}", case.name))
+                .unwrap_or_else(|| panic!("{} malformed metadata was removed", case.name));
+            assert_eq!(
+                reloaded.artifact_json.as_deref(),
+                case.artifact_json,
+                "{} malformed artifact metadata must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                reloaded.artifact_kind.as_deref(),
+                case.artifact_kind,
+                "{} malformed kind projection must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                reloaded.provider_artifact_ref_json,
+                provider_projection,
+                "{} provider projection must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                reloaded.execution_environment_json,
+                environment_projection,
+                "{} environment projection must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                reloaded.storage_json,
+                case.storage_json,
+                "{} malformed storage metadata must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vm_gc_unselected_ownership_projections_do_not_fence_selected_backend() {
+        let log = VmGcTestLog::new("vm-gc-unselected-ownership-does-not-fence");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let unselected = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "lima",
+            "ah-unselected-lima",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "lima",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE starting_points \
+             SET artifact_json = NULL, artifact_kind = NULL, artifact_identity = NULL, \
+                 storage_json = '{}' \
+             WHERE id = ?",
+        )
+        .bind(&unselected.id)
+        .execute(database.pool())
+        .await
+        .expect("corrupt unselected ownership fixture");
+        let qemu = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-selected-qemu-candidate");
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&qemu],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("unselected ownership reconciliation report");
+        log.record(format!("output={output}\nqemu_calls={:#?}\n", qemu.calls()));
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap_or_else(|error| {
+            panic!("parse GC JSON: {error}; {}", m66_log_context(&log.path))
+        });
+
+        assert_eq!(
+            json["image_candidate_count"],
+            1,
+            "unselected ownership must not suppress selected-backend collection; {}",
+            m66_log_context(&log.path)
+        );
+        assert_eq!(
+            json["metadata_residue_failure_count"],
+            0,
+            "unselected ownership must not be attributed to QEMU; {}",
+            m66_log_context(&log.path)
+        );
+        assert_eq!(
+            qemu.calls_for("delete_image").len(),
+            1,
+            "selected QEMU candidate must be deleted; {}",
+            m66_log_context(&log.path)
+        );
+        assert!(
+            qemu.list_images().expect("list collected QEMU image").is_empty(),
+            "selected QEMU candidate must not remain; {}",
+            m66_log_context(&log.path)
+        );
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get(&unselected.id)
+                .await
+                .expect("reload unselected ownership fixture")
+                .is_some(),
+            "unselected malformed metadata must remain untouched; {}",
+            m66_log_context(&log.path)
         );
     }
 
