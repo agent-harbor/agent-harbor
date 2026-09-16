@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,10 +29,10 @@ CONTRACT_RUNNER = ROOT / "tests" / "devops-modules-ci-contract-test"
 SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 EXPECTED_SETUP_CALLS = 50
-EXPECTED_PLATFORM_REV = "78b084a7a85c651dc0c85d5496bab895e844c7c1"
+EXPECTED_PLATFORM_REV = "2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1789412384,
-    "narHash": "sha256-IxpHrfDxXQMGXyY3HjilfTwqEJQvWaqiH9xtv5/A6R8=",
+    "lastModified": 1789531230,
+    "narHash": "sha256-9BQtmnG1PZOUPq+VQ0yZdIoiWEZUHwqppHUsHE+O1LM=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,
@@ -158,22 +159,45 @@ def source_for(path: Path, overrides: dict[Path, str]) -> str:
 
 
 def effective_platform_revision() -> str:
-    """Return the checked-out revision, or the committed gitlink in a plain CI clone."""
+    """Bind the committed gitlink and, when present, its exact checkout HEAD."""
 
+    def git_revision(command: list[str], diagnostic: str) -> str:
+        try:
+            result = subprocess.run(
+                command,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        except OSError as error:
+            raise ContractError(diagnostic) from error
+        revision = result.stdout.strip()
+        require(
+            result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", revision) is not None,
+            diagnostic,
+        )
+        return revision
+
+    gitlink = git_revision(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD:platform"],
+        "cannot resolve committed platform gitlink",
+    )
+    require(
+        gitlink == EXPECTED_PLATFORM_REV,
+        "committed platform gitlink differs from reviewed lock revision",
+    )
     platform = ROOT / "platform"
     if (platform / ".git").exists():
-        command = ["git", "-C", str(platform), "rev-parse", "HEAD"]
-    else:
-        command = ["git", "-C", str(ROOT), "rev-parse", "HEAD:platform"]
-    result = subprocess.run(
-        command,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    require(result.returncode == 0, f"cannot resolve platform source: {result.stderr}")
-    return result.stdout.strip()
+        checkout_head = git_revision(
+            ["git", "-C", str(platform), "rev-parse", "HEAD"],
+            "cannot resolve platform checkout HEAD",
+        )
+        require(
+            checkout_head == gitlink,
+            "platform checkout HEAD differs from committed gitlink",
+        )
+    return gitlink
 
 
 def validate_sources(overrides: dict[Path, str] | None = None) -> None:
@@ -668,11 +692,29 @@ def source_mutation_tests() -> int:
         ("rev", "0" * 40, "drift platform locked revision"),
         ("narHash", "sha256-hostile", "drift platform locked narHash"),
         ("lastModified", 0, "drift platform locked timestamp"),
+        ("rev", "78b084a7a85c651dc0c85d5496bab895e844c7c1",
+         "restore concrete previous platform locked revision"),
+        ("narHash", "sha256-IxpHrfDxXQMGXyY3HjilfTwqEJQvWaqiH9xtv5/A6R8=",
+         "restore concrete previous platform locked NAR"),
+        ("lastModified", 1789412384,
+         "restore concrete previous platform locked timestamp"),
     ):
         mutant = copy.deepcopy(lock)
         mutant["nodes"]["platform"]["locked"][key] = value
         expect_rejected({FLAKE_LOCK: json.dumps(mutant)}, label)
         mutations += 1
+
+    previous_lock = copy.deepcopy(lock)
+    previous_lock["nodes"]["platform"]["locked"].update({
+        "rev": "78b084a7a85c651dc0c85d5496bab895e844c7c1",
+        "narHash": "sha256-IxpHrfDxXQMGXyY3HjilfTwqEJQvWaqiH9xtv5/A6R8=",
+        "lastModified": 1789412384,
+    })
+    expect_rejected(
+        {FLAKE_LOCK: json.dumps(previous_lock)},
+        "restore concrete previous platform lock and NAR metadata",
+    )
+    mutations += 1
 
     expect_rejected(
         {
@@ -708,6 +750,94 @@ def source_mutation_tests() -> int:
     )
     mutations += 1
     return mutations
+
+
+def platform_git_binding_tests() -> int:
+    """Fake Git proves neither a stale checkout nor a moved gitlink can mask drift."""
+
+    require((ROOT / "platform" / ".git").exists(),
+            "current recursive checkout is required for platform Git binding tests")
+    current = EXPECTED_PLATFORM_REV
+    previous = "78b084a7a85c651dc0c85d5496bab895e844c7c1"
+    gitlink_argv = ["git", "-C", str(ROOT), "rev-parse", "HEAD:platform"]
+    checkout_argv = ["git", "-C", str(ROOT / "platform"), "rev-parse", "HEAD"]
+    sensitive_stderr = "FAKE_GIT_ERROR_SENTINEL_MUST_NOT_APPEAR"
+    scenarios = (
+        ("current-identities", current, current, 0, 0, None,
+         [gitlink_argv, checkout_argv]),
+        ("previous-checkout-current-gitlink", current, previous, 0, 0,
+         "platform checkout HEAD differs from committed gitlink",
+         [gitlink_argv, checkout_argv]),
+        ("moved-gitlink-current-checkout", previous, current, 0, 0,
+         "committed platform gitlink differs from reviewed lock revision",
+         [gitlink_argv]),
+        ("self-consistent-previous-checkout-and-gitlink", previous, previous, 0, 0,
+         "committed platform gitlink differs from reviewed lock revision",
+         [gitlink_argv]),
+        ("failed-gitlink", current, current, 47, 0,
+         "cannot resolve committed platform gitlink", [gitlink_argv]),
+        ("failed-checkout", current, current, 0, 47,
+         "cannot resolve platform checkout HEAD",
+         [gitlink_argv, checkout_argv]),
+    )
+    cases = 0
+    for label, gitlink, checkout, gitlink_status, checkout_status, error_text, expected_calls in scenarios:
+        calls: list[list[str]] = []
+
+        def fake_git(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            require(argv in (gitlink_argv, checkout_argv),
+                    f"{label}: unexpected Git command escaped fake runner")
+            if argv == gitlink_argv:
+                return subprocess.CompletedProcess(argv, gitlink_status,
+                                                   gitlink + "\n", sensitive_stderr)
+            return subprocess.CompletedProcess(argv, checkout_status,
+                                               checkout + "\n", sensitive_stderr)
+
+        with mock.patch.object(subprocess, "run", side_effect=fake_git):
+            if error_text is None:
+                require(effective_platform_revision() == current,
+                        f"{label}: reviewed platform revision was not returned")
+            else:
+                try:
+                    effective_platform_revision()
+                except ContractError as error:
+                    require(
+                        str(error) == error_text
+                        and sensitive_stderr not in str(error),
+                        f"{label}: drift did not fail with its fixed diagnostic: {error}",
+                    )
+                else:
+                    raise ContractError(f"{label}: weak platform binding accepted hostile Git")
+        require(calls == expected_calls,
+                f"{label}: gitlink/checkout identity calls were skipped or reordered")
+        cases += 1
+
+    # The whole previous lock plus previous checkout is hostile even when the
+    # committed gitlink is current. The separate checkout case above proves
+    # the Git binding independently of this earlier lock-identity rejection.
+    previous_lock = json.loads(read(FLAKE_LOCK))
+    previous_lock["nodes"]["platform"]["locked"].update({
+        "rev": previous,
+        "narHash": "sha256-IxpHrfDxXQMGXyY3HjilfTwqEJQvWaqiH9xtv5/A6R8=",
+        "lastModified": 1789412384,
+    })
+    def previous_checkout_git(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv == gitlink_argv:
+            return subprocess.CompletedProcess(argv, 0, current + "\n", "")
+        if argv == checkout_argv:
+            return subprocess.CompletedProcess(argv, 0, previous + "\n", "")
+        raise ContractError("unexpected Git command in previous lock/checkout mutant")
+
+    with mock.patch.object(subprocess, "run", side_effect=previous_checkout_git):
+        try:
+            validate_sources({FLAKE_LOCK: json.dumps(previous_lock)})
+        except ContractError as error:
+            require("platform locked identity drifted" in str(error),
+                    "previous lock/checkout mutant failed for an incidental reason")
+        else:
+            raise ContractError("previous lock and checkout masked the current gitlink")
+    return cases + 1
 
 
 def executable_runner_tests() -> int:
@@ -836,11 +966,13 @@ def executable_runner_tests() -> int:
 def main() -> None:
     validate_sources()
     mutations = source_mutation_tests()
+    platform_cases = platform_git_binding_tests()
     executable_cases = executable_runner_tests()
     print(
         f"validated {EXPECTED_SETUP_CALLS} setup callers, locked shared source, and "
         f"platform {EXPECTED_PLATFORM_REV}; "
-        f"rejected {mutations} hostile mutations; ran {executable_cases} argv cases"
+        f"rejected {mutations} hostile mutations; ran {platform_cases} platform Git binding "
+        f"and {executable_cases} argv cases"
     )
 
 

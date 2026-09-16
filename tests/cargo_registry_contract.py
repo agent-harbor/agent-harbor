@@ -45,11 +45,20 @@ EXPECTED_GIT_HASHES = {
     "agent-client-protocol-0.4.7": "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=",
     "detours-rs-0.2.0": "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=",
     "fuser-0.16.0": "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=",
-    "sqlx-core-0.8.0": "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM=",
+    "sqlx-core-0.8.0": "sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk=",
     "tui-textarea-0.7.0": "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=",
     "vt100-0.16.2": "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=",
     "winfsp-sys-0.12.1+winfsp-2.1": "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=",
 }
+SQLX_CORE_SOURCE = (
+    "git+https://github.com/agent-harbor/sqlx?"
+    "branch=v0.8.0-numidle-fix-3645#166dbaa99d0609daa94982d5d775de5bad6f4aab"
+)
+OLD_SQLX_CORE_SOURCE = SQLX_CORE_SOURCE.replace(
+    "166dbaa99d0609daa94982d5d775de5bad6f4aab",
+    "228b8d33549011d98ccbf1358617d68791efff17",
+)
+OLD_SQLX_CORE_HASH = "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM="
 
 
 class ContractError(RuntimeError):
@@ -61,6 +70,7 @@ class SourceFiles:
     """All source documents that connect the policy to packages and CI."""
 
     packages: str
+    cargo_lock: str
     lock_policy: str
     rust_platform: str
     justfile: str
@@ -79,6 +89,7 @@ def read(path: Path) -> str:
 def repository_sources() -> SourceFiles:
     return SourceFiles(
         packages=read(PACKAGES),
+        cargo_lock=read(WORKSPACE_LOCK),
         lock_policy=read(LOCK_POLICY),
         rust_platform=read(RUST_PLATFORM),
         justfile=read(JUSTFILE),
@@ -167,6 +178,25 @@ def validate_source_contract(sources: SourceFiles) -> None:
     require(
         parsed_hashes == EXPECTED_GIT_HASHES,
         "the exact seven workspace git output hashes changed",
+    )
+
+    # The SQLx fixed-output hash belongs to this exact Cargo Git revision.
+    # A hash-only oracle would accept an older lock while still compiling the
+    # minimal crates.io fixture below, which has no SQLx dependency.
+    locked_packages = tomllib.loads(sources.cargo_lock).get("package")
+    require(
+        isinstance(locked_packages, list), "workspace Cargo.lock packages are missing"
+    )
+    sqlx_core = [
+        package
+        for package in locked_packages
+        if isinstance(package, dict)
+        and package.get("name") == "sqlx-core"
+        and package.get("version") == "0.8.0"
+    ]
+    require(
+        len(sqlx_core) == 1 and sqlx_core[0].get("source") == SQLX_CORE_SOURCE,
+        "Cargo.lock SQLx core must use the exact accepted Git revision",
     )
 
     lock_policy = sources.lock_policy
@@ -269,6 +299,18 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
         "        run: true\n",
         "CI disconnection",
     )
+    old_sqlx_hash = replace_once(
+        sources.packages,
+        f'"sqlx-core-0.8.0" = "{EXPECTED_GIT_HASHES["sqlx-core-0.8.0"]}";',
+        f'"sqlx-core-0.8.0" = "{OLD_SQLX_CORE_HASH}";',
+        "old SQLx Nix hash",
+    )
+    old_sqlx_lock = replace_once(
+        sources.cargo_lock,
+        f'source = "{SQLX_CORE_SOURCE}"',
+        f'source = "{OLD_SQLX_CORE_SOURCE}"',
+        "old SQLx Cargo.lock revision",
+    )
     mutants = (
         (
             SourceFiles(**{**sources.__dict__, "lock_policy": old_registry}),
@@ -293,6 +335,14 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
         (
             SourceFiles(**{**sources.__dict__, "workflow": ci_disconnected}),
             "required lint CI must run the Cargo registry contract exactly once",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "packages": old_sqlx_hash}),
+            "the exact seven workspace git output hashes changed",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "cargo_lock": old_sqlx_lock}),
+            "Cargo.lock SQLx core must use the exact accepted Git revision",
         ),
     )
     for index, (mutant, expected_error) in enumerate(mutants):
@@ -1031,32 +1081,56 @@ def credential_free_environment() -> dict[str, str]:
 
 
 def build_exact_fod(crate_drv: str) -> None:
-    """Force the known failing archive through the static endpoint."""
+    """Realize the archive before comparing a forced static-CDN rebuild.
 
-    result = run(
-        [
-            "nix",
-            "build",
-            "--rebuild",
-            "--option",
-            "substitute",
-            "false",
-            "--no-link",
-            "--print-out-paths",
-            "--print-build-logs",
-            f"{crate_drv}^out",
-        ],
+    Nix's ``--rebuild`` compares against an *already built* store output. A
+    fresh runner has no output to compare, so its first invocation must be an
+    ordinary, non-substituted build of the same exact derivation. See
+    https://releases.nixos.org/nix/nix-2.13.5/manual/command-ref/new-cli/nix3-build.html.
+    """
+
+    build_command = [
+        "nix",
+        "build",
+        "--option",
+        "substitute",
+        "false",
+        "--no-link",
+        "--print-out-paths",
+        "--print-build-logs",
+        f"{crate_drv}^out",
+    ]
+    realized = run(build_command, env=credential_free_environment())
+    require(realized.returncode == 0, "exact crate FOD realization failed:\n" + realized.stderr)
+    realized_outputs = realized.stdout.splitlines()
+    require(
+        len(realized_outputs) == 1,
+        f"crate FOD realization returned unexpected outputs: {realized_outputs!r}",
+    )
+    require(API_URL not in realized.stderr, "FOD realization contacted the crates.io API")
+    realized_archive = Path(realized_outputs[0])
+    require(realized_archive.is_file(), "realized crate FOD is not a regular file")
+    require(
+        hashlib.sha256(realized_archive.read_bytes()).hexdigest() == CRATE_CHECKSUM,
+        "realized crate archive checksum changed",
+    )
+
+    rebuilt = run(
+        build_command[:2] + ["--rebuild"] + build_command[2:],
         env=credential_free_environment(),
     )
-    require(result.returncode == 0, "exact crate FOD rebuild failed:\n" + result.stderr)
-    outputs = result.stdout.splitlines()
-    require(len(outputs) == 1, f"crate FOD returned unexpected outputs: {outputs!r}")
-    require(STATIC_URL in result.stderr, "FOD rebuild did not fetch the static URL")
-    require(API_URL not in result.stderr, "FOD rebuild contacted the crates.io API")
-    built = Path(outputs[0])
-    require(built.is_file(), "crate FOD output is not a regular file")
+    require(rebuilt.returncode == 0, "exact crate FOD rebuild failed:\n" + rebuilt.stderr)
+    rebuilt_outputs = rebuilt.stdout.splitlines()
     require(
-        hashlib.sha256(built.read_bytes()).hexdigest() == CRATE_CHECKSUM,
+        rebuilt_outputs == realized_outputs,
+        f"crate FOD rebuild returned unexpected output: {rebuilt_outputs!r}",
+    )
+    require(STATIC_URL in rebuilt.stderr, "FOD rebuild did not fetch the static URL")
+    require(API_URL not in rebuilt.stderr, "FOD rebuild contacted the crates.io API")
+    rebuilt_archive = Path(rebuilt_outputs[0])
+    require(rebuilt_archive.is_file(), "rebuilt crate FOD is not a regular file")
+    require(
+        hashlib.sha256(rebuilt_archive.read_bytes()).hexdigest() == CRATE_CHECKSUM,
         "rebuilt crate archive checksum changed",
     )
 
@@ -1120,6 +1194,11 @@ def build_offline_package(
 
 
 def main() -> None:
+    # Keep the cold/warm fake-Nix regression oracle inside the mandatory real
+    # policy gate, so a fresh-runner repair cannot silently drop the rebuild.
+    from cargo_registry_fod_contract import verify_fod_regressions
+
+    verify_fod_regressions()
     sources = repository_sources()
     validate_source_contract(sources)
     source_mutants = require_source_mutations_rejected(sources)

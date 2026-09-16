@@ -38,6 +38,37 @@ let
   workspaceMembers = rootPackageJson.workspaces.packages;
   localMembers = builtins.filter (m: m != "platform") workspaceMembers;
 
+  # Yarn normally fetches only optional native packages compatible with the
+  # builder's architecture. A fixed-output cache shared by Linux and Darwin
+  # must instead contain the complete set used by all four flake systems.
+  # Scope this override to the dependency fetch: the offline CSR build keeps
+  # the project's ordinary host-specific linker configuration.
+  dependencyArchitecturesRc = ''
+    supportedArchitectures:
+      os: [linux, darwin]
+      cpu: [x64, arm64]
+      libc: [glibc, musl]
+  '';
+
+  # A fixed-output derivation's store path is determined by its output hash,
+  # not by its manifest source. Without this assertion, Nix can substitute an
+  # old cache under a stale output hash after yarn.lock changes. The separate
+  # source fingerprint makes every dependency or architecture change fail at
+  # evaluation until both pins have been reviewed and updated together.
+  dependencyManifestFingerprint = builtins.hashString "sha256" (
+    builtins.toJSON (
+      [
+        "package.json\n${builtins.readFile ../package.json}"
+        "yarn.lock\n${builtins.readFile ../yarn.lock}"
+        ".yarnrc.yml\n${builtins.readFile ../.yarnrc.yml}"
+        "platform/package.json\n${builtins.readFile "${inputs.platform}/package.json"}"
+        "deps-architectures.yml\n${dependencyArchitecturesRc}"
+      ]
+      ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
+    )
+  );
+  expectedDependencyManifestFingerprint = "76842d42564df03856ad27ecd0360fd9d84bfe0ebd193da7ee3556506440280f";
+
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
   copyMemberManifests = lib.concatMapStringsSep "\n" (m: ''
@@ -59,17 +90,22 @@ let
 
   # ---- Dependency-resolution source (manifests + lock + yarnrc only) ---------
   # Kept minimal so the expensive network fetch only re-runs when deps change.
-  webuiDepsSrc = pkgs.runCommandLocal "ah-webui-deps-src" { } ''
-    mkdir -p "$out"
-    cp ${../package.json} "$out/package.json"
-    cp ${../yarn.lock} "$out/yarn.lock"
-    cp ${../.yarnrc.yml} "$out/.yarnrc.yml"
-    ${copyMemberManifests}
-    # platform submodule workspace member manifest
-    mkdir -p "$out/platform"
-    cp ${inputs.platform}/package.json "$out/platform/package.json"
-    chmod -R u+w "$out"
-  '';
+  webuiDepsSrc =
+    assert lib.assertMsg (dependencyManifestFingerprint == expectedDependencyManifestFingerprint)
+      "WebUI dependency inputs changed: expected fingerprint ${expectedDependencyManifestFingerprint}, got ${dependencyManifestFingerprint}; repin the fingerprint and fixed-output cache together";
+    pkgs.runCommandLocal "ah-webui-deps-src" { } ''
+      mkdir -p "$out"
+      cp ${../package.json} "$out/package.json"
+      cp ${../yarn.lock} "$out/yarn.lock"
+      cp ${../.yarnrc.yml} "$out/.yarnrc.yml"
+      chmod u+w "$out/.yarnrc.yml"
+      printf '\n%s\n' ${lib.escapeShellArg dependencyArchitecturesRc} >> "$out/.yarnrc.yml"
+      ${copyMemberManifests}
+      # platform submodule workspace member manifest
+      mkdir -p "$out/platform"
+      cp ${inputs.platform}/package.json "$out/platform/package.json"
+      chmod -R u+w "$out"
+    '';
 
   # ---- Full build source (all workspace sources + platform overlay) ----------
   webuiBuildSrc = pkgs.runCommandLocal "ah-webui-build-src" { } ''
@@ -131,7 +167,7 @@ let
     # Hash of the populated yarn-berry cache for the whole workspace. Recompute
     # (set to lib.fakeHash, build, pin the reported value) whenever yarn.lock or
     # any workspace dependency set changes.
-    outputHash = "sha256-TNCGv65J95BnAy5eylymxT2cIXvUGkME4kEz6gExF1E=";
+    outputHash = "sha256-SRBkPgXTrskTEs1HW6lTDUOIx2zazUg11DN716zi+OM=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------

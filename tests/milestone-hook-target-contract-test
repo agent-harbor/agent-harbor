@@ -17,4 +17,4 @@ fail() {
 
 python3 "${root}/tests/milestone_hook_target_contract.py" >"$log_file" 2>&1 || fail
 
-printf 'ok: milestone hooks honor relocated and default Cargo target directories\n'
+printf 'ok: milestone hooks build fresh ah for relocated and default Cargo targets\n'

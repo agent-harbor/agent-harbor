@@ -41,19 +41,56 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: ghcr.io/cirruslabs/macos-runner:tahoe
+            runner: [self-hosted, nix-darwin, aarch64-darwin]
             system: aarch64-darwin
 
     name: Build devshell | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - name: List Installed Xcodes
+      # Persistent macOS workspaces can retain read-only generated Nix output
+      # directories. Checkout's clean runs after this bootstrap, so remove only
+      # the verified generated path before minting a private-source token.
+      - name: Verify macOS toolchain
         if: runner.os == 'macOS'
-        run: xcodes installed
-      - name: Select Xcode 26.3
+        shell: /bin/bash -e {0}
+        run: |
+          /usr/bin/xcode-select -p
+          /usr/bin/xcrun --find swift
+
+      - name: Clean stale macOS Nix outputs before checkout
         if: runner.os == 'macOS'
-        run: sudo xcodes select 26.3
+        shell: /bin/bash -e {0}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GITHUB_WORKSPACE:-}" || "$GITHUB_WORKSPACE" != /* || ! -d "$GITHUB_WORKSPACE" || -L "$GITHUB_WORKSPACE" ]]; then
+            echo "::error::Invalid macOS checkout workspace" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            */../*|*/..|*/./*|*/.|*//*)
+              echo "::error::macOS checkout workspace contains path traversal" >&2
+              exit 1
+              ;;
+          esac
+          workspace="$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+          if [[ "$workspace" == / ]]; then
+            echo "::error::macOS checkout workspace resolves to root" >&2
+            exit 1
+          fi
+          output="$workspace/nix-out"
+          if [[ -L "$output" ]]; then
+            echo "::error::Generated Nix output path is a symlink" >&2
+            exit 1
+          fi
+          if [[ -e "$output" ]]; then
+            if [[ ! -d "$output" ]]; then
+              echo "::error::Generated Nix output path is not a directory" >&2
+              exit 1
+            fi
+            /usr/bin/find -P "$output" -type d -exec /bin/chmod u+w {} +
+            /bin/rm -r "$output"
+          fi
 
       - name: Generate token for internal submodules
         id: submodule-token
@@ -71,6 +108,7 @@ jobs:
       - name: Checkout code with internal submodules
         uses: actions/checkout@v5
         with:
+          clean: true
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
           persist-credentials: false
@@ -81,6 +119,17 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+        # print-dev-env resolves the private lock before the local Git-source
+        # publisher shim runs. Keep this App token only in this setup step.
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+
+      - name: Verify ephemeral Nix fetch token confinement
+        run: |
+          if [[ -n "${NIX_CONFIG:-}" ]]; then
+            echo "Private-source Nix token escaped setup" >&2
+            exit 1
+          fi
 
       # Force Nix to use the authenticated checkout. The locked platform
       # archive is private and cannot be fetched by credential-free Nix.
@@ -106,19 +155,56 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3, bare-metal]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: ghcr.io/cirruslabs/macos-runner:tahoe
+            runner: [self-hosted, nix-darwin, aarch64-darwin]
             system: aarch64-darwin
 
     name: Build package | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - name: List Installed Xcodes
+      # Persistent macOS workspaces can retain read-only generated Nix output
+      # directories. Checkout's clean runs after this bootstrap, so remove only
+      # the verified generated path before minting a private-source token.
+      - name: Verify macOS toolchain
         if: runner.os == 'macOS'
-        run: xcodes installed
-      - name: Select Xcode 26.3
+        shell: /bin/bash -e {0}
+        run: |
+          /usr/bin/xcode-select -p
+          /usr/bin/xcrun --find swift
+
+      - name: Clean stale macOS Nix outputs before checkout
         if: runner.os == 'macOS'
-        run: sudo xcodes select 26.3
+        shell: /bin/bash -e {0}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GITHUB_WORKSPACE:-}" || "$GITHUB_WORKSPACE" != /* || ! -d "$GITHUB_WORKSPACE" || -L "$GITHUB_WORKSPACE" ]]; then
+            echo "::error::Invalid macOS checkout workspace" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            */../*|*/..|*/./*|*/.|*//*)
+              echo "::error::macOS checkout workspace contains path traversal" >&2
+              exit 1
+              ;;
+          esac
+          workspace="$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+          if [[ "$workspace" == / ]]; then
+            echo "::error::macOS checkout workspace resolves to root" >&2
+            exit 1
+          fi
+          output="$workspace/nix-out"
+          if [[ -L "$output" ]]; then
+            echo "::error::Generated Nix output path is a symlink" >&2
+            exit 1
+          fi
+          if [[ -e "$output" ]]; then
+            if [[ ! -d "$output" ]]; then
+              echo "::error::Generated Nix output path is not a directory" >&2
+              exit 1
+            fi
+            /usr/bin/find -P "$output" -type d -exec /bin/chmod u+w {} +
+            /bin/rm -r "$output"
+          fi
 
       - name: Generate token for internal submodules
         id: submodule-token
@@ -136,6 +222,7 @@ jobs:
       - name: Checkout code with internal submodules
         uses: actions/checkout@v5
         with:
+          clean: true
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
           persist-credentials: false
@@ -146,6 +233,17 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+        # print-dev-env resolves the private lock before the local Git-source
+        # publisher shim runs. Keep this App token only in this setup step.
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+
+      - name: Verify ephemeral Nix fetch token confinement
+        run: |
+          if [[ -n "${NIX_CONFIG:-}" ]]; then
+            echo "Private-source Nix token escaped setup" >&2
+            exit 1
+          fi
 
       - name: Verify ah-migrate reproducibility
         if: matrix.system == 'x86_64-linux'

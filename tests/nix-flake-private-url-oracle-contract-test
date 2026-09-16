@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/nix-flake-private-url-oracle-contract.XXXXXX.log")"
+
+if ! python3 "${root}/tests/nix_flake_output_contract.py" --private-url-only >"$log_file" 2>&1; then
+  printf 'Nix private URL oracle regression failed; log: %s (%s bytes)\n' \
+    "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+fi
+
+printf 'ok: local platform URL oracle rejects remote refs in fake-Nix calls\n'

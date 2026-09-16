@@ -16,5 +16,7 @@ fail() {
 }
 
 python3 "${root}/tests/nix_flake_output_contract.py" >"$log_file" 2>&1 || fail
+python3 "${root}/tests/webui_csr_deps_contract.py" >>"$log_file" 2>&1 || fail
+(cd "$root" && nix derivation show .#webui-csr-deps) >>"$log_file" 2>&1 || fail
 
-printf 'ok: executable consumers use current Nix flake outputs and fail closed\n'
+printf 'ok: executable Nix outputs and cross-platform WebUI dependency pins fail closed\n'
