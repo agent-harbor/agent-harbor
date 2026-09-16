@@ -11,6 +11,7 @@ The system provides:
 - **Multi-account support** for each agent type
 - **Secure credential storage** with encryption at rest
 - **Account selection** during task creation
+- **User-selectable credential failover modes** for agents that support rotation (see addendum)
 - **Health monitoring** across all accounts
 - **Interactive credential acquisition** via specialized CLI commands
 
@@ -1261,3 +1262,146 @@ Solution: Run 'ah credentials add claude' to add an account
 - **Full workflow**: Create account → Launch task → Verify usage tracking
 - **Multi-account scenarios**: Test account switching and selection
 - **Health monitoring**: Validate `ah health` output accuracy
+
+## Addendum: Native-Agent Restart Failover
+
+This addendum extends the existing credential rotation design for Claude Code and Codex subscription sessions. The goal is to support failover without proxying first-party subscription traffic: AH supervises the native agent process, detects an eligible usage-limit message, provisions the next same-agent credential, transplants the native session state into the new credential home, and starts the same agent in its native resume/continue path.
+
+The failover mode remains user-configurable per agent/auth mode:
+
+- `native-restart`: restart the native agent against a transplanted native session state. This is the default for Claude Code and Codex subscription credentials.
+- `proxy-switch`: use `llm-api-proxy` credential switching where the user has selected a proxy-compatible integration.
+- `disabled`: do not automatically rotate credentials mid-session.
+
+For Claude Code and Codex subscription credentials, `proxy-switch` is allowed only through explicit configuration with `acknowledge-subscription-proxy-risk = true`. AH should reject that override without the acknowledgement and surface a TUI warning when the risky mode is active.
+
+```toml
+[credentials]
+failover-mode = "native-restart" # disabled|native-restart|proxy-switch
+proxy-auto-switch = false
+
+[[credentials.failover-overrides]]
+agent = "claude"
+auth-mode = "oauth_subscription"
+mode = "proxy-switch"
+acknowledge-subscription-proxy-risk = true
+acknowledged-by = "user"
+acknowledged-at = "2026-04-28T00:00:00Z"
+```
+
+### Supported Agents and Context Files
+
+v1 is macOS-first and same-agent only: Claude→Claude and Codex→Codex. Cross-agent failover, such as Claude→Codex, is out of scope.
+
+Claude Code session context:
+
+- Process metadata: `~/.claude/sessions/<pid>.json`
+- Transcript: `~/.claude/projects/<cwd-slug>/<sessionId>.jsonl`
+- Optional companion state for diagnostics: `session-env/`, `file-history/`, `todos/`, and `tasks/`
+
+Codex session context:
+
+- Transcript: `~/.codex/sessions/YYYY/MM/DD/rollout-<ISO-timestamp>-<session-uuid>.jsonl`
+- The first `session_meta` record contains cwd/session metadata.
+- Native telemetry appears in `event_msg` records where `payload.type = "token_count"` and may include `rate_limits.primary`, `rate_limits.secondary`, `rate_limits.credits`, and `rate_limits.plan_type`.
+- The supervised process's open rollout file is the primary discovery path; newest-file heuristics are diagnostic fallbacks only.
+
+### Eligible Limit Signals
+
+Claude failover triggers only on these Usage limits messages:
+
+- `You've hit your session limit`
+- `You've hit your weekly limit`
+- `You've hit your Opus limit`
+- `API Error: Request rejected (429)`
+- `Credit balance is too low`
+
+`API Error: Server is temporarily limiting requests` is explicitly excluded because Claude's guide says it is not tied to the user's plan quota. Auth, network, context-window, server overload, model availability, and tool execution errors must not trigger credential failover.
+
+Codex failover is gated by native usage telemetry. AH parses the latest Codex `token_count.rate_limits` events from the supervised rollout file and updates cached per-account telemetry during the session. A Codex error can trigger failover only when the latest native telemetry shows the account is exhausted or effectively exhausted, such as primary or secondary usage at the configured exhaustion threshold, or credits unavailable/empty when credits are required. Unknown 401/403/429-shaped text is not enough.
+
+If Codex telemetry is stale or unavailable, AH treats the event as ambiguous and surfaces it instead of rotating accounts. Direct calls to internal ChatGPT/Codex backend usage endpoints are out of scope for the default native failover path unless the user explicitly opts into an integration that uses those endpoints.
+
+### Native Session Transplant
+
+The primary v1 path must not paste the entire old transcript as a new user prompt. That approach is brittle for exactly the long coding sessions where failover matters, because the old local transcript can exceed the restarted agent's input/request limits even when the agent could have resumed its own compacted session state.
+
+Instead, AH transplants the native session state into the new credential home and asks the native agent to resume or continue that session. The transplant preserves the provider agent's own transcript format and any native compaction records. AH may rewrite only the minimal fields required for the resumed process to own the session safely, such as process metadata, home-relative paths, or a synthetic continuation session id. AH must not summarize, compact, reinterpret, or drop transcript entries.
+
+Implementation must verify the actual resume mechanism for each agent before shipping:
+
+- Claude Code: transplant the project transcript and companion per-session directories into the new `CLAUDE_HOME`, then launch through Claude's native resume/continue affordance for that session.
+- Codex: transplant the rollout JSONL into the new `CODEX_HOME` session tree and launch through Codex's native rollout resume path.
+
+If native transplant or resume fails, AH falls back to prompt-based full transcript injection. If that fallback also fails, including when the transcript is too large, AH stops and surfaces a recoverable failover error rather than summarizing. The error must include the exhausted account, attempted next account, transplant/resume failure reason, prompt-injection failure reason, and preserved session/transcript paths so the user can retry manually.
+
+### AH-Aware Native Resume
+
+Native agent resume hints are not sufficient once AH account isolation and failover are involved. A first-party CLI may print a command such as `claude --resume <session-id>`, but that command searches the caller's current native home. AH runs each stored account under an isolated account home, so a plain shell resume may look in the user's global `~/.claude` or `~/.codex` directory instead of the account home that owns the session.
+
+Failover adds another complication: after Claude→Claude or Codex→Codex restart failover, the visible original session id may refer to the exhausted source account's transcript, while the useful continuation may have been transplanted and resumed under the target account home. Users need an AH command that resolves the correct account home and continuation target without requiring manual `HOME=...` reconstruction.
+
+Add:
+
+```bash
+ah agent resume \
+  --agent claude \
+  --account work \
+  <session-id>
+```
+
+The command should also support lookup without an explicit account when the session id is unique:
+
+```bash
+ah agent resume --agent claude <session-id>
+```
+
+Behavior:
+
+- Resolve the requested native session id against AH-managed account homes before falling back to global native homes.
+- Search the native session lineage index written by `ah agent start` and native failover before searching filesystem paths directly.
+- If the session was failed over, resume the latest successful continuation account by default, not the exhausted source account.
+- Print a clear ambiguity error if the same native session id exists in more than one AH account home and `--account` was omitted.
+- Launch the official native agent CLI with the correct isolated home and first-party resume arguments.
+- Preserve the working directory recorded for the session unless the user passes an explicit `--working-copy` override.
+- Never copy credentials or transcript files during a manual resume unless the user explicitly asks for repair or transplant.
+- Emit the exact native command context in verbose/debug output with secrets and token-bearing paths redacted.
+
+The session lineage index should be AH-owned metadata, not a native agent file. It should record:
+
+- AH session id, if available;
+- native agent family;
+- original user-visible native session id;
+- source account;
+- source native home;
+- source transcript path;
+- failover target account, if any;
+- target native home;
+- target native session id or transcript path after resume, if the native agent creates a new id;
+- working directory;
+- created/updated timestamps;
+- failover reason and reset metadata when known.
+
+The index should be updated at these points:
+
+- initial native session discovery during supervised `ah agent start`;
+- native session transplant preparation;
+- target account restart;
+- successful resumed-session discovery after restart;
+- recoverable failure, preserving enough paths for manual inspection.
+
+This command is same-agent only in v1. It does not provide cross-agent context swapping; that belongs to the separate context-bundle workflow.
+
+### Red/Green TDD Path
+
+Each behavior starts as a failing or pending test that demonstrably fails when enabled, then implementation turns that test green:
+
+- `claude_usage_limit_classifier_accepts_only_quota_limits`
+- `codex_failover_requires_native_rate_limit_telemetry`
+- `subscription_proxy_switch_requires_acknowledgement`
+- `native_session_transplant_preserves_resume_state`
+- `native_failover_restarts_with_next_same_agent_account`
+- `agent_resume_uses_account_home_for_native_session`
+- `agent_resume_prefers_failover_target_lineage`
+
+Use a `mock-native-agent` fixture to exercise failover without real provider limits. The fixture writes Claude/Codex-shaped session files into a fake home, emits configured limit messages through controls such as `AH_TEST_AGENT_LIMIT_SIGNAL=claude_session_limit`, writes Codex `token_count.rate_limits` records for telemetry-gated tests, and proves the restarted mock agent loaded the transplanted native session rather than receiving the whole transcript as a first prompt.

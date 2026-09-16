@@ -63,6 +63,8 @@ pub struct SchemaRoot {
     /// See `specs/Public/Plugin-Framework.md`.
     pub experimental: Option<ah_config_types::experimental::ExperimentalConfig>,
 
+    /// Credentials management configuration.
+    pub credentials: Option<ah_config_types::credentials::CredentialsSection>,
     /// Collections stay at known top-level keys
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,

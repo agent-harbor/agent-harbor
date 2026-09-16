@@ -1667,6 +1667,7 @@ async fn add_account(
         }
     };
 
+    persist_claude_app_state_if_available(config, &acquisition.account).await?;
     print_add_output(&acquisition.account, &acquisition.credential_file, false);
     Ok(())
 }
@@ -1842,6 +1843,8 @@ async fn import_account(
     let credential_file =
         write_account_credentials(config, &account, &credentials, passphrase, kdf).await?;
 
+    persist_claude_app_state_if_available(config, &account).await?;
+
     if json_output {
         println!(
             "{}",
@@ -1931,6 +1934,13 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
             let _ = tokio::fs::remove_dir(parent).await; // Only succeeds if empty
         }
     }
+    if target.agent == AgentSoftware::Claude {
+        if let Ok(path) = claude_app_state_path(config, &target.name) {
+            if path.exists() {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+        }
+    }
 
     if json {
         println!(
@@ -2003,6 +2013,7 @@ async fn verify_account(
         );
     } else if verified {
         println!("{} verified successfully", account.name.as_str().green());
+        print_credential_telemetry(&account.telemetry);
     }
 
     if health.skipped {
@@ -2011,9 +2022,7 @@ async fn verify_account(
             account.name,
             health.skip_reason.as_deref().unwrap_or("verification skipped")
         );
-    }
-
-    if let Some(error) = health.error {
+    } else if let Some(error) = health.error {
         anyhow::bail!(
             "Credential verification failed for '{}': {}",
             account.name,
@@ -2021,15 +2030,24 @@ async fn verify_account(
         );
     }
 
-    if !verified {
-        anyhow::bail!(
-            "Credential verification failed for '{}': status is {}",
-            account.name,
-            account_status_json_label(&account.status)
-        );
-    }
-
     Ok(())
+}
+
+fn print_credential_telemetry(telemetry: &ah_credentials::HealthTelemetry) {
+    if let Some(plan_tier) = &telemetry.plan_tier {
+        println!("  Plan: {}", plan_tier);
+    }
+    if let Some(expires_at) = telemetry.expires_at {
+        println!("  Token expires: {}", expires_at.to_rfc3339());
+    }
+    if let Some(rate_limits) = &telemetry.rate_limits {
+        if let Some(usage_percent) = rate_limits.usage_percent {
+            println!("  Usage: {}%", usage_percent);
+        }
+        if let Some(reset_at) = rate_limits.reset_at {
+            println!("  Resets: {}", reset_at.to_rfc3339());
+        }
+    }
 }
 
 async fn reauth_account(
@@ -2153,6 +2171,7 @@ async fn reauth_account(
         .await?;
     registry.add_account(updated.clone()).await?;
     registry.save().await?;
+    persist_claude_app_state_if_available(config, &updated).await?;
 
     if json {
         println!(
@@ -2192,6 +2211,50 @@ async fn acquire_reauth<A: CredentialAcquirer>(
     }
 }
 
+fn claude_app_state_path(config: &CredentialsConfig, account_name: &str) -> Result<PathBuf> {
+    Ok(config.keys_dir()?.join(account_name).join("claude-app-state.json"))
+}
+
+async fn persist_claude_app_state_if_available(
+    config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+) -> Result<Option<PathBuf>> {
+    if account.agent != AgentSoftware::Claude {
+        return Ok(None);
+    }
+    let Some(home) = ah_core::resolve_real_user_home() else {
+        return Ok(None);
+    };
+    let source = home.join(".claude.json");
+    let Ok(content) = tokio::fs::read_to_string(&source).await else {
+        return Ok(None);
+    };
+    if !is_claude_account_app_state(&content) {
+        return Ok(None);
+    }
+
+    let target = claude_app_state_path(config, &account.name)?;
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&target, content).await?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = tokio::fs::metadata(&target).await?.permissions();
+        perms.set_mode(0o600);
+        tokio::fs::set_permissions(&target, perms).await?;
+    }
+
+    Ok(Some(target))
+}
+
+fn is_claude_account_app_state(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content).ok().is_some_and(|value| {
+        value.get("oauthAccount").is_some() && value.get("claudeAiOauth").is_none()
+    })
+}
 async fn encrypt_account(
     config: &CredentialsConfig,
     identifier: &str,
@@ -2435,19 +2498,11 @@ fn print_add_output(account: &ah_credentials::Account, path: &std::path::Path, i
 mod tests {
     use super::*;
     use ah_credentials::{Account, AccountStatus, AgentSoftware};
-    use std::collections::HashMap;
 
     fn test_credentials_config(temp_dir: &tempfile::TempDir) -> CredentialsConfig {
         CredentialsConfig {
             storage_path: Some(temp_dir.path().to_path_buf()),
-            default_accounts: HashMap::new(),
-            auto_verify: Default::default(),
-            usage_refresh: Default::default(),
-            crypto: Default::default(),
-            selection_strategy: Default::default(),
-            proxy_auto_switch: false,
-            base_config_dir: None,
-            ah_home_override: None,
+            ..Default::default()
         }
     }
 

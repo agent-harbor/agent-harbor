@@ -466,6 +466,8 @@ pub enum AgentCommands {
     /// (Hidden) Use `ah codex`, `ah claude`, etc. instead.
     #[command(hide = true)]
     Start(Box<agent::start::AgentStartArgs>),
+    /// Resume a native agent session from the AH-managed account home.
+    Resume(agent::resume::AgentResumeArgs),
     /// List available models for an agent
     Models(agent::models::AgentModelsArgs),
     Record(ah_tui::record::RecordArgs),

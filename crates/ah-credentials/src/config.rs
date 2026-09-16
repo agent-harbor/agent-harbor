@@ -7,6 +7,34 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::str::FromStr;
 
+/// Credential failover mode for mid-session account rotation.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum FailoverMode {
+    /// Do not rotate credentials mid-session.
+    Disabled,
+    /// Restart the native agent and resume native session state.
+    #[default]
+    NativeRestart,
+    /// Switch credentials inside the LLM API proxy.
+    ProxySwitch,
+}
+
+/// Per-agent/auth-mode failover override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct FailoverOverride {
+    pub agent: String,
+    pub auth_mode: String,
+    pub mode: FailoverMode,
+    #[serde(default)]
+    pub acknowledge_subscription_proxy_risk: bool,
+    pub acknowledged_by: Option<String>,
+    pub acknowledged_at: Option<String>,
+}
+
 /// Strategy for selecting which credential account to use when multiple are available.
 ///
 /// This controls how the system chooses between multiple active accounts for the same
@@ -119,6 +147,14 @@ pub struct CredentialsConfig {
     /// This provides defense-in-depth alongside selection strategies.
     #[serde(default)]
     pub proxy_auto_switch: bool,
+
+    /// Default mid-session failover mode.
+    #[serde(default)]
+    pub failover_mode: FailoverMode,
+
+    /// Agent/auth-mode specific failover overrides.
+    #[serde(default)]
+    pub failover_overrides: Vec<FailoverOverride>,
 
     /// Base configuration directory (resolved by config-core)
     /// This is set when extracting from resolved configuration
@@ -238,6 +274,7 @@ impl CredentialsConfig {
 
         // Set the base config directory from config-core resolution
         config.base_config_dir = Some(base_config_dir);
+        config.validate_failover_overrides()?;
 
         Ok(config)
     }
@@ -299,6 +336,31 @@ impl CredentialsConfig {
         self.default_accounts.get(agent).map(|s| s.as_str())
     }
 
+    /// Resolve the effective failover mode for an agent/auth-mode pair.
+    ///
+    /// Claude and Codex subscription credentials default to native restart even
+    /// when the global mode is `proxy-switch`; routing those subscriptions
+    /// through the proxy requires an explicit acknowledged override.
+    pub fn effective_failover_mode(&self, agent: &str, auth_mode: &str) -> FailoverMode {
+        let normalized_agent = normalize_failover_value(agent);
+        let normalized_auth_mode = normalize_failover_value(auth_mode);
+
+        if let Some(override_entry) = self.failover_overrides.iter().find(|override_entry| {
+            normalize_failover_value(&override_entry.agent) == normalized_agent
+                && normalize_failover_value(&override_entry.auth_mode) == normalized_auth_mode
+        }) {
+            return override_entry.mode;
+        }
+
+        if matches!(self.failover_mode, FailoverMode::ProxySwitch)
+            && is_guarded_subscription_proxy(&normalized_agent, &normalized_auth_mode)
+        {
+            return FailoverMode::NativeRestart;
+        }
+
+        self.failover_mode
+    }
+
     /// Build KDF parameters from tunables, generating a fresh salt.
     pub fn kdf_params(&self) -> crate::error::Result<crate::crypto::KdfParams> {
         crate::crypto::KdfParams::new(
@@ -314,6 +376,39 @@ impl CredentialsConfig {
         crate::crypto::KeyCache::with_ttl(std::time::Duration::from_secs(
             self.crypto.cache_ttl_secs,
         ))
+    }
+
+    /// Validate failover overrides that require explicit user acknowledgement.
+    pub fn validate_failover_overrides(&self) -> crate::error::Result<()> {
+        for override_entry in &self.failover_overrides {
+            let risky_subscription_proxy = matches!(override_entry.mode, FailoverMode::ProxySwitch)
+                && is_guarded_subscription_proxy(
+                    &normalize_failover_value(&override_entry.agent),
+                    &normalize_failover_value(&override_entry.auth_mode),
+                );
+
+            if risky_subscription_proxy && !override_entry.acknowledge_subscription_proxy_risk {
+                return Err(crate::Error::Config(format!(
+                    "{} oauth_subscription proxy-switch requires acknowledge-subscription-proxy-risk = true",
+                    override_entry.agent
+                )));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn is_guarded_subscription_proxy(agent: &str, auth_mode: &str) -> bool {
+    matches!(agent, "claude" | "codex") && matches!(auth_mode, "oauth_subscription")
+}
+
+fn normalize_failover_value(value: &str) -> String {
+    let normalized = value.trim().replace('-', "_").to_ascii_lowercase();
+    if normalized == "o_auth_subscription" {
+        "oauth_subscription".to_string()
+    } else {
+        normalized
     }
 }
 
@@ -334,6 +429,8 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            failover_mode: Default::default(),
+            failover_overrides: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         };
@@ -377,6 +474,8 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            failover_mode: Default::default(),
+            failover_overrides: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         };
@@ -457,21 +556,31 @@ mod tests {
         let config = CredentialsConfig::default();
         assert_eq!(config.selection_strategy, SelectionStrategy::Default);
         assert!(!config.proxy_auto_switch);
+        assert_eq!(config.failover_mode, FailoverMode::NativeRestart);
+        assert!(config.failover_overrides.is_empty());
 
         // Test with custom values
         let toml_config = r#"
 selection-strategy = "round-robin"
 proxy-auto-switch = true
+failover-mode = "proxy-switch"
 
 [usage-refresh]
 enabled = true
 interval-seconds = 900
+
+[[failover-overrides]]
+agent = "custom-agent"
+auth-mode = "api_key"
+mode = "proxy-switch"
 "#;
         let parsed: CredentialsConfig = toml::from_str(toml_config).unwrap();
         assert_eq!(parsed.selection_strategy, SelectionStrategy::RoundRobin);
         assert!(parsed.proxy_auto_switch);
         assert!(parsed.usage_refresh.enabled);
         assert_eq!(parsed.usage_refresh.interval_seconds, 900);
+        assert_eq!(parsed.failover_mode, FailoverMode::ProxySwitch);
+        assert_eq!(parsed.failover_overrides.len(), 1);
     }
 
     /// Verifies rotation_state_file returns correct path.
@@ -485,6 +594,100 @@ interval-seconds = 900
         assert_eq!(
             rotation_file,
             std::path::PathBuf::from("/custom/path/rotation-state.toml")
+        );
+    }
+
+    #[test]
+    fn test_subscription_proxy_switch_requires_acknowledgement() {
+        let config: CredentialsConfig = toml::from_str(
+            r#"
+[[failover-overrides]]
+agent = "codex"
+auth-mode = "oauth_subscription"
+mode = "proxy-switch"
+"#,
+        )
+        .unwrap();
+
+        let error = config.validate_failover_overrides().unwrap_err().to_string();
+        assert!(
+            error.contains("acknowledge-subscription-proxy-risk"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_acknowledged_subscription_proxy_switch_is_accepted() {
+        let config: CredentialsConfig = toml::from_str(
+            r#"
+[[failover-overrides]]
+agent = "claude"
+auth-mode = "oauth_subscription"
+mode = "proxy-switch"
+acknowledge-subscription-proxy-risk = true
+"#,
+        )
+        .unwrap();
+
+        config.validate_failover_overrides().unwrap();
+    }
+
+    #[test]
+    fn test_non_subscription_proxy_switch_does_not_require_acknowledgement() {
+        let config: CredentialsConfig = toml::from_str(
+            r#"
+[[failover-overrides]]
+agent = "some-proxy-compatible-agent"
+auth-mode = "api_key"
+mode = "proxy-switch"
+"#,
+        )
+        .unwrap();
+
+        config.validate_failover_overrides().unwrap();
+    }
+
+    #[test]
+    fn native_failover_does_not_route_default_subscription_through_proxy() {
+        let config = CredentialsConfig {
+            failover_mode: FailoverMode::ProxySwitch,
+            proxy_auto_switch: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            config.effective_failover_mode("claude", "oauth_subscription"),
+            FailoverMode::NativeRestart
+        );
+        assert_eq!(
+            config.effective_failover_mode("codex", "o_auth_subscription"),
+            FailoverMode::NativeRestart
+        );
+        assert_eq!(
+            config.effective_failover_mode("custom-agent", "oauth_subscription"),
+            FailoverMode::ProxySwitch
+        );
+    }
+
+    #[test]
+    fn explicit_acknowledged_proxy_override_routes_through_proxy() {
+        let config: CredentialsConfig = toml::from_str(
+            r#"
+failover-mode = "native-restart"
+
+[[failover-overrides]]
+agent = "codex"
+auth-mode = "oauth_subscription"
+mode = "proxy-switch"
+acknowledge-subscription-proxy-risk = true
+"#,
+        )
+        .unwrap();
+
+        config.validate_failover_overrides().unwrap();
+        assert_eq!(
+            config.effective_failover_mode("codex", "o_auth_subscription"),
+            FailoverMode::ProxySwitch
         );
     }
 }

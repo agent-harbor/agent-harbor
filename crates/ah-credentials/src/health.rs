@@ -26,7 +26,7 @@ use crate::{
     },
     types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult},
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use reqwest::{StatusCode, header::HeaderMap};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -612,14 +612,14 @@ impl From<ClaudeOAuthError> for ApiProbeError {
 async fn probe_provider_api(
     agent: &AgentSoftware,
     credential_data: &serde_json::Value,
-    _existing_telemetry: &mut HealthTelemetry,
+    existing_telemetry: &mut HealthTelemetry,
     probe_config: &ProviderProbeConfig,
 ) -> std::result::Result<ApiProbeOutcome, ApiProbeError> {
     match agent {
         AgentSoftware::Claude => {
             probe_claude_credentials(credential_data, &probe_config.claude).await
         }
-        AgentSoftware::Codex => probe_codex_credentials(credential_data)
+        AgentSoftware::Codex => probe_codex_credentials(credential_data, existing_telemetry)
             .map(ApiProbeOutcome::structural)
             .map_err(|error| ApiProbeError::verification(error, false)),
         AgentSoftware::CursorCli => probe_cursor_credentials(credential_data)
@@ -669,6 +669,9 @@ async fn probe_claude_credentials(
             let telemetry = ApiProbeTelemetry {
                 expires_at: validation.expires_at(),
                 expires_at_observed: true,
+                plan_tier: credential_data
+                    .get("claudeAiOauth")
+                    .and_then(claude_plan_tier),
                 ..Default::default()
             };
             let refreshed_credentials = validation.into_refreshed_credentials();
@@ -829,30 +832,97 @@ fn redact_probe_message(message: String, secret: &str) -> String {
 /// Checks for expected credential structure (session token, OAuth tokens).
 fn probe_codex_credentials(
     credential_data: &serde_json::Value,
+    existing_telemetry: &HealthTelemetry,
 ) -> std::result::Result<ApiProbeTelemetry, String> {
-    // Codex uses access_token or session cookies
-    let has_token = credential_data
-        .get("access_token")
+    let oauth = credential_data.get("oauth");
+    let tokens = credential_data.get("tokens");
+    let has_token = oauth
+        .and_then(|oauth| oauth.get("access_token"))
+        .or_else(|| tokens.and_then(|tokens| tokens.get("access_token")))
+        .or_else(|| credential_data.get("access_token"))
         .or_else(|| credential_data.get("accessToken"))
         .or_else(|| credential_data.get("refresh_token"))
+        .or_else(|| oauth.and_then(|oauth| oauth.get("refresh_token")))
+        .or_else(|| tokens.and_then(|tokens| tokens.get("refresh_token")))
         .map(|v| v.as_str().map(|s| !s.is_empty()).unwrap_or(false))
         .unwrap_or(false);
 
-    if has_token {
-        debug!("Codex credentials have valid token structure");
+    let has_api_key = credential_data
+        .get("OPENAI_API_KEY")
+        .or_else(|| credential_data.get("api_key"))
+        .or_else(|| credential_data.get("apiKey"))
+        .map(|v| v.as_str().map(|s| !s.is_empty()).unwrap_or(false))
+        .unwrap_or(false);
 
-        // Try to extract expiry if available
+    if has_token || has_api_key {
+        debug!("Codex credentials have valid auth structure");
+
         let mut telemetry = ApiProbeTelemetry::default();
-        if let Some(expires_at) = credential_data.get("expires_at").and_then(|v| v.as_str()) {
-            if let Ok(dt) = expires_at.parse::<DateTime<Utc>>() {
-                telemetry.expires_at = Some(dt);
-            }
-        }
+        telemetry.expires_at = oauth
+            .and_then(|oauth| oauth.get("expires_at"))
+            .or_else(|| tokens.and_then(|tokens| tokens.get("expires_at")))
+            .or_else(|| credential_data.get("expires_at"))
+            .and_then(parse_unix_seconds_or_rfc3339_datetime);
+        telemetry.plan_tier =
+            codex_auth_plan_tier(credential_data).or_else(|| existing_telemetry.plan_tier.clone());
+        telemetry.rate_limits = existing_telemetry.rate_limits.clone();
 
         Ok(telemetry)
     } else {
         Err("Missing required credential fields (access_token or refresh_token)".to_string())
     }
+}
+
+fn claude_plan_tier(oauth: &serde_json::Value) -> Option<String> {
+    let subscription = oauth
+        .get("subscriptionType")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty());
+    let rate_limit_tier = oauth
+        .get("rateLimitTier")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty());
+
+    match (subscription, rate_limit_tier) {
+        (Some(subscription), Some(rate_limit_tier)) => {
+            Some(format!("{subscription} ({rate_limit_tier})"))
+        }
+        (Some(subscription), None) => Some(subscription.to_string()),
+        (None, Some(rate_limit_tier)) => Some(rate_limit_tier.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn codex_auth_plan_tier(credential_data: &serde_json::Value) -> Option<String> {
+    let auth_mode = credential_data
+        .get("auth_mode")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty());
+    match auth_mode {
+        Some("oauth_subscription") => Some("chatgpt subscription".to_string()),
+        Some("chatgpt") => Some("chatgpt".to_string()),
+        Some("api_key") => Some("api key".to_string()),
+        Some(other) => Some(other.to_string()),
+        None => None,
+    }
+}
+
+fn parse_unix_millis_datetime(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    let millis = value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|value| value.parse::<i64>().ok()))?;
+    Utc.timestamp_millis_opt(millis).single()
+}
+
+fn parse_unix_seconds_or_rfc3339_datetime(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    if let Some(seconds) = value.as_i64() {
+        return Utc.timestamp_opt(seconds, 0).single();
+    }
+    let text = value.as_str()?;
+    if let Ok(seconds) = text.parse::<i64>() {
+        return Utc.timestamp_opt(seconds, 0).single();
+    }
+    DateTime::parse_from_rfc3339(text).ok().map(|dt| dt.with_timezone(&Utc))
 }
 
 /// Probe Cursor credentials for validity.
@@ -1445,6 +1515,27 @@ mod tests {
         assert_eq!(rate_limits.requests_limit, Some(100));
         assert_eq!(rate_limits.requests_remaining, Some(42));
         assert_eq!(rate_limits.requests_used, Some(58));
+    }
+
+    #[tokio::test]
+    async fn test_claude_oauth_probe_plan_tier() {
+        let cred_with_oauth = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-valid",
+                "refreshToken": "sk-ant-ort01-valid",
+                "expiresAt": 1893456000000_i64,
+                "subscriptionType": "max",
+                "rateLimitTier": "default_claude_max_20x"
+            }
+        });
+        let outcome = probe_claude_credentials(&cred_with_oauth, &ClaudeProbeConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.telemetry.plan_tier.as_deref(),
+            Some("max (default_claude_max_20x)")
+        );
+        assert!(outcome.telemetry.expires_at.is_some());
     }
 
     #[tokio::test]
@@ -2067,12 +2158,26 @@ mod tests {
     #[test]
     fn test_codex_credential_probe_valid() {
         let cred_with_token = serde_json::json!({"access_token": "valid-token-123"});
-        let result = probe_codex_credentials(&cred_with_token);
+        let result = probe_codex_credentials(&cred_with_token, &HealthTelemetry::default());
         assert!(result.is_ok(), "Should accept access_token");
 
         let cred_with_refresh = serde_json::json!({"refresh_token": "refresh-xyz"});
-        let result = probe_codex_credentials(&cred_with_refresh);
+        let result = probe_codex_credentials(&cred_with_refresh, &HealthTelemetry::default());
         assert!(result.is_ok(), "Should accept refresh_token");
+
+        let cred_with_oauth = serde_json::json!({
+            "auth_mode": "oauth_subscription",
+            "oauth": {
+                "access_token": "access",
+                "id_token": "id",
+                "refresh_token": "refresh",
+                "expires_at": 1893456000_i64
+            }
+        });
+        let telemetry = probe_codex_credentials(&cred_with_oauth, &HealthTelemetry::default())
+            .expect("Should accept nested oauth credentials");
+        assert_eq!(telemetry.plan_tier.as_deref(), Some("chatgpt subscription"));
+        assert!(telemetry.expires_at.is_some());
     }
 
     #[test]
@@ -2082,12 +2187,32 @@ mod tests {
             "access_token": "valid-token",
             "expires_at": future_time
         });
-        let result = probe_codex_credentials(&cred_with_expiry);
+        let result = probe_codex_credentials(&cred_with_expiry, &HealthTelemetry::default());
         assert!(result.is_ok());
         let telemetry = result.unwrap();
         assert!(
             telemetry.expires_at.is_some(),
             "Should extract expires_at from credentials"
         );
+    }
+
+    #[test]
+    fn test_codex_credential_probe_preserves_cached_rate_limits() {
+        let mut existing = HealthTelemetry::default();
+        existing.rate_limits = Some(RateLimitInfo {
+            requests_limit: None,
+            requests_remaining: None,
+            reset_at: None,
+            usage_percent: Some(42),
+        });
+        existing.plan_tier = Some("plus".to_string());
+
+        let cred = serde_json::json!({"tokens": {"access_token": "access"}});
+        let telemetry = probe_codex_credentials(&cred, &existing).unwrap();
+        assert_eq!(
+            telemetry.rate_limits.as_ref().and_then(|limits| limits.usage_percent),
+            Some(42)
+        );
+        assert_eq!(telemetry.plan_tier.as_deref(), Some("plus"));
     }
 }

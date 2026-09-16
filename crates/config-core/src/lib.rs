@@ -467,6 +467,27 @@ mod tests {
         assert!(loader::validate_against_schema(&json).is_ok());
     }
 
+    #[test]
+    fn test_credentials_section_schema_validation() {
+        let valid_toml = r#"
+            [credentials]
+            selection-strategy = "highest-limit"
+            failover-mode = "native-restart"
+
+            [credentials.default-accounts]
+            claude = "work"
+
+            [[credentials.failover-overrides]]
+            agent = "codex"
+            auth-mode = "oauth_subscription"
+            mode = "proxy-switch"
+            acknowledge-subscription-proxy-risk = true
+        "#;
+
+        let json = loader::parse_toml_to_json(valid_toml).unwrap();
+        assert!(loader::validate_against_schema(&json).is_ok());
+    }
+
     /// Verifies that invalid configuration values (e.g., unrecognized enum variants) fail schema validation.
     #[test]
     fn test_invalid_schema_validation() {

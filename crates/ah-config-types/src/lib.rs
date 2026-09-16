@@ -14,6 +14,7 @@ pub mod ask;
 pub mod branch;
 pub mod bundles;
 pub mod command_execution;
+pub mod credentials;
 pub mod experimental;
 pub mod extras;
 pub mod fleetctl;

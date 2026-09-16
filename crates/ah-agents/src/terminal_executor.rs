@@ -245,6 +245,9 @@ pub struct TerminalHandle {
     /// Working directory (if specified).
     pub cwd: Option<PathBuf>,
 
+    /// Child process id when the PTY backend exposes it.
+    pub process_id: Option<u32>,
+
     /// Whether the terminal is still running.
     /// This is updated by the executor when the command exits.
     running: Arc<Mutex<bool>>,
@@ -743,7 +746,7 @@ impl TerminalCommandExecutor {
         let remote_cmd_socket_clone = remote_cmd_socket.clone();
 
         // Use a oneshot channel to signal when the recorder has started and socket is ready
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<Option<u32>>>();
 
         // Spawn PassthroughRecorder in a dedicated thread with its own runtime.
         // PassthroughRecorder uses non-Send types internally, so it cannot be spawned
@@ -814,7 +817,7 @@ impl TerminalCommandExecutor {
                         lifecycle_tx.send_replace(TerminalLifecycle::Running(
                             recorder.shutdown_handle(),
                         ));
-
+                        let process_id = recorder.process_id();
                         // Verify the session socket is ready.
                         // On Unix, IpcListener creates a socket file on disk, so
                         // we verify it exists. On Windows, IpcListener creates a
@@ -853,10 +856,11 @@ impl TerminalCommandExecutor {
                         if socket_ready {
                             info!(
                                 execution_id = %exec_id_clone,
+                                process_id = ?process_id,
                                 command = %full_cmd_clone,
                                 "Terminal execution started successfully"
                             );
-                            let _ = ready_tx.send(Ok(()));
+                            let _ = ready_tx.send(Ok(process_id));
                         } else {
                             lifecycle_tx.send_replace(TerminalLifecycle::Failed(Arc::<str>::from(
                                 "session socket file was not created",
@@ -936,13 +940,13 @@ impl TerminalCommandExecutor {
         });
 
         // Wait for the recorder to start and socket to be created (with async timeout)
-        let recorder_ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        let process_id = tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .context("Timeout waiting for terminal recorder to start")?
             .context("Terminal recorder startup channel closed")?;
 
         // Check if recorder started successfully
-        recorder_ready.context("Terminal recorder failed to start")?;
+        let process_id = process_id.context("Terminal recorder failed to start")?;
 
         // Create terminal handle
         let handle = TerminalHandle {
@@ -950,6 +954,7 @@ impl TerminalCommandExecutor {
             session_socket_path: session_socket_path.clone(),
             command: full_command,
             cwd: effective_cwd,
+            process_id,
             running,
             exit_status,
             output_stats,
@@ -1034,6 +1039,28 @@ impl TerminalCommandExecutor {
         Ok(exit_status)
     }
 
+    /// Terminate a running terminal execution.
+    ///
+    /// This is intentionally separate from `release()`: callers use this when
+    /// they need the supervised process to stop, then continue reading captured
+    /// output and exit status until the recorder observes process exit.
+    pub async fn terminate(&self, execution_id: &str) -> Result<()> {
+        let handle = self
+            .get_terminal(execution_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("terminal execution '{execution_id}' not found"))?;
+        let pid = handle.process_id.ok_or_else(|| {
+            anyhow::anyhow!("terminal execution '{execution_id}' has no process id")
+        })?;
+
+        terminate_process(pid)?;
+        debug!(
+            execution_id = %execution_id,
+            pid,
+            "Requested terminal process termination"
+        );
+        Ok(())
+    }
     /// Get the number of active terminal executions.
     pub async fn active_count(&self) -> usize {
         self.active_terminals.lock().await.len()
@@ -1107,6 +1134,38 @@ impl TerminalCommandExecutor {
             String::new()
         }
     }
+}
+
+#[cfg(unix)]
+fn terminate_process(pid: u32) -> Result<()> {
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .context(format!("failed to execute kill for process {pid}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "kill failed for process {pid} with status {status}"
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_process(pid: u32) -> Result<()> {
+    std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .status()
+        .context(format!("failed to execute taskkill for process {pid}"))
+        .and_then(|status| {
+            if status.success() {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "taskkill failed for process {pid} with status {status}"
+                ))
+            }
+        })
 }
 
 #[cfg(test)]
@@ -1250,6 +1309,7 @@ mod tests {
             session_socket_path: PathBuf::from("/tmp/test.sock"),
             command: "echo test".to_string(),
             cwd: None,
+            process_id: Some(12345),
             running: running.clone(),
             exit_status: Arc::new(Mutex::new(None)),
             output_stats: Arc::new(Mutex::new(None)),
@@ -1427,6 +1487,11 @@ mod tests {
         );
 
         // Get exit status
+        let handle = executor.get_terminal(&execution_id).await.unwrap();
+        assert!(
+            handle.process_id.is_some(),
+            "child process id should be captured for supervised native agents"
+        );
         let exit_status = executor.get_exit_status(&execution_id).await;
         assert!(exit_status.is_some(), "Exit status should be captured");
         let status = exit_status.unwrap();
@@ -1614,6 +1679,61 @@ mod tests {
         executor.release(&exited_id).await;
     }
 
+    /// Verifies a caller can terminate a supervised PTY process before natural exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_terminal_executor_terminate_running_process() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let config = TerminalExecConfig {
+            session_socket_dir: session_socket_dir.clone(),
+            session_socket_grace_period: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let mut executor = TerminalCommandExecutor::new(config);
+
+        let (execution_id, _socket_path) = executor
+            .create_terminal(
+                "sh",
+                &["-c".to_string(), "printf ready; sleep 30".to_string()],
+                None,
+                &[],
+            )
+            .await
+            .expect("Failed to create terminal");
+
+        let mut attempts = 0;
+        while !executor.get_output(&execution_id).await.contains("ready") && attempts < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            attempts += 1;
+        }
+        assert!(
+            executor.get_output(&execution_id).await.contains("ready"),
+            "command should have started before termination"
+        );
+
+        executor
+            .terminate(&execution_id)
+            .await
+            .expect("terminate should signal child process");
+
+        let mut attempts = 0;
+        while executor.is_running(&execution_id).await && attempts < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            attempts += 1;
+        }
+
+        assert!(
+            !executor.is_running(&execution_id).await,
+            "command should stop after terminate"
+        );
+
+        executor.release(&execution_id).await;
+        let _ = std::fs::remove_dir_all(&session_socket_dir);
+    }
     // Note: Full integration tests for TerminalCommandExecutor with actual
     // PassthroughRecorder execution should be in integration tests, not unit tests,
     // as they require spawning real processes and platform IPC endpoints.

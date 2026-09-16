@@ -124,6 +124,7 @@ type PipedBackend = (
     std::thread::JoinHandle<Result<()>>,
     Box<dyn portable_pty::ChildKiller + Send + Sync>,
     mpsc::UnboundedReceiver<PtyEvent>,
+    Option<u32>,
 );
 
 /// Configuration for the passthrough recorder
@@ -1165,6 +1166,7 @@ pub struct PassthroughRecorder {
     config: PassthroughRecorderConfig,
     session_socket: Option<SessionSocket>,
     pty_source: Option<PtySource>,
+    process_id: Option<u32>,
     inject_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
     /// FM1 (passthrough): externally-fed native session-file events, routed into
@@ -1248,6 +1250,7 @@ impl PassthroughRecorder {
             None
         };
 
+
         // Create AHR writer (only if output file is specified)
         let writer = if let Some(ref path) = config.out_file {
             let writer_config = WriterConfig::default().with_brotli_quality(config.brotli_q);
@@ -1271,10 +1274,10 @@ impl PassthroughRecorder {
         // (the child's own output is captured verbatim, including any ANSI
         // sequences the child emits).
         #[cfg(not(windows))]
-        let (pty_writer, recorder_handle, child_killer, rx, residual_process_group) =
+        let (pty_writer, recorder_handle, child_killer, rx, residual_process_group, process_id) =
             Self::spawn_pty_backend(&config)?;
         #[cfg(windows)]
-        let (pty_writer, recorder_handle, child_killer, rx) = Self::spawn_piped_backend(&config)?;
+        let (pty_writer, recorder_handle, child_killer, rx, process_id) = Self::spawn_piped_backend(&config)?;
 
         // Create recording session
         let mut recording_session = RecordingSession::new(
@@ -1331,6 +1334,7 @@ impl PassthroughRecorder {
             config,
             session_socket,
             pty_source: Some(PtySource::Spawned(recording_session)),
+            process_id,
             inject_rx,
             resize_rx,
             snapshot_rx: None,
@@ -1450,6 +1454,7 @@ impl PassthroughRecorder {
         Box<dyn portable_pty::ChildKiller + Send + Sync>,
         mpsc::UnboundedReceiver<PtyEvent>,
         Option<crate::pty_utils::ResidualPtyProcessGroup>,
+        Option<u32>,
     )> {
         // SC17: merge any MITM proxy env + trace-shim env on top of the
         // caller's baseline env before handing to portable-pty. The
@@ -1466,9 +1471,10 @@ impl PassthroughRecorder {
 
         let (mut recorder, rx) = PtyRecorder::spawn(&config.command, &config.args, pty_config)
             .context("Failed to spawn command in PTY")?;
+        let process_id = recorder.process_id();
         let residual_process_group = recorder.residual_process_group();
 
-        info!("Command spawned in PTY");
+        info!(process_id = ?process_id, "Command spawned in PTY");
 
         let pty_writer = recorder.take_writer();
         let (recorder_handle, child_killer, _pty_control) = recorder.start_capture_and_get_killer();
@@ -1478,6 +1484,7 @@ impl PassthroughRecorder {
             child_killer,
             rx,
             residual_process_group,
+            process_id,
         ))
     }
 
@@ -1541,8 +1548,9 @@ impl PassthroughRecorder {
             .spawn()
             .with_context(|| format!("Failed to spawn `{}` with piped stdio", config.command))?;
 
+        let child_pid = child.id();
         info!(
-            pid = child.id(),
+            pid = child_pid,
             "Command spawned with piped stdio (Windows)"
         );
 
@@ -1617,7 +1625,12 @@ impl PassthroughRecorder {
             Ok(())
         });
 
-        Ok((pty_writer, recorder_handle, child_killer, rx))
+        Ok((pty_writer, recorder_handle, child_killer, rx, Some(child_pid)))
+    }
+
+    /// Return the spawned process id when this recorder launched the command.
+    pub fn process_id(&self) -> Option<u32> {
+        self.process_id
     }
 
     /// Create a passthrough recorder from an externally-provided PTY master.
@@ -1674,6 +1687,7 @@ impl PassthroughRecorder {
             config,
             session_socket,
             pty_source: Some(PtySource::External { reader, writer }),
+            process_id: None,
             inject_rx,
             resize_rx,
             snapshot_rx: None,
@@ -1857,6 +1871,7 @@ impl PassthroughRecorder {
         Ok(Self {
             config,
             session_socket,
+            process_id: None,
             pty_source: Some(PtySource::Remote {
                 session: recording_session,
                 remote_writer,
@@ -2110,6 +2125,14 @@ impl PassthroughRecorder {
                             // Track output stats for Data events and capture to buffer
                             if let PtyEvent::Data(ref data) = pty_event {
                                 stats.process_data(data);
+                                if let Some(response) = terminal_auto_response_for_output(data) {
+                                    if let Err(error) = session.write_input(&response) {
+                                        debug!(
+                                            error = %error,
+                                            "Failed to write terminal auto-response to PTY"
+                                        );
+                                    }
+                                }
                                 // Append to output buffer if provided
                                 if let Some(ref buf) = self.config.output_buffer {
                                     append_to_output_buffer(
@@ -2298,6 +2321,16 @@ impl PassthroughRecorder {
                         Ok(n) => {
                             let data = read_buf[..n].to_vec();
                             trace!(bytes = n, "Read from external PTY");
+                            if let Some(response) = terminal_auto_response_for_output(&data) {
+                                let mut w = writer.lock().await;
+                                if let Err(error) = w.write_all(&response).await {
+                                    debug!(
+                                        error = %error,
+                                        "Failed to write terminal auto-response to external PTY"
+                                    );
+                                }
+                                let _ = w.flush().await;
+                            }
 
                             // Track output stats and capture to buffer
                             stats.process_data(&data);
@@ -2517,6 +2550,64 @@ impl PassthroughRecorder {
     /// Request graceful shutdown of the recorder
     pub fn shutdown(&self) {
         self.shutdown_handle().shutdown();
+    }
+}
+
+fn terminal_auto_response_for_output(data: &[u8]) -> Option<Vec<u8>> {
+    // Native TUIs probe the terminal during startup. When AH supervises a nested
+    // TUI, those probes can be emitted before a follower terminal has connected
+    // to the session socket. Answer the common probes inside the supervised PTY
+    // so the child process does not block waiting for the user's outer terminal.
+    let mut response = Vec::new();
+    let mut keyboard_flags = None;
+    let mut index = 0;
+
+    while index < data.len() {
+        if !data[index..].starts_with(b"\x1b[") {
+            index += 1;
+            continue;
+        }
+
+        if data[index..].starts_with(b"\x1b[6n") {
+            response.extend_from_slice(b"\x1b[1;1R");
+            index += b"\x1b[6n".len();
+            continue;
+        }
+
+        if data[index..].starts_with(b"\x1b[c") {
+            response.extend_from_slice(b"\x1b[?62;22;52c");
+            index += b"\x1b[c".len();
+            continue;
+        }
+
+        if data[index..].starts_with(b"\x1b[?u") {
+            let flags = keyboard_flags.unwrap_or(0);
+            response.extend_from_slice(format!("\x1b[?{flags}u").as_bytes());
+            index += b"\x1b[?u".len();
+            continue;
+        }
+
+        if data[index..].starts_with(b"\x1b[>") {
+            let mut cursor = index + b"\x1b[>".len();
+            let start = cursor;
+            while cursor < data.len() && data[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor > start && data.get(cursor) == Some(&b'u') {
+                keyboard_flags =
+                    std::str::from_utf8(&data[start..cursor]).ok().and_then(|raw| raw.parse().ok());
+                index = cursor + 1;
+                continue;
+            }
+        }
+
+        index += 1;
+    }
+
+    if response.is_empty() {
+        None
+    } else {
+        Some(response)
     }
 }
 
@@ -3535,6 +3626,22 @@ mod tests {
         assert_eq!(loader_value, shim.display().to_string());
     }
 
+    #[test]
+    fn terminal_auto_response_answers_cursor_position_query() {
+        assert_eq!(
+            terminal_auto_response_for_output(b"before\x1b[6nafter"),
+            Some(b"\x1b[1;1R".to_vec())
+        );
+        assert_eq!(terminal_auto_response_for_output(b"plain output"), None);
+    }
+
+    #[test]
+    fn terminal_auto_response_answers_codex_startup_probe_burst() {
+        assert_eq!(
+            terminal_auto_response_for_output(b"\x1b[>7u\x1b[6n\x1b[?u\x1b[c"),
+            Some(b"\x1b[1;1R\x1b[?7u\x1b[?62;22;52c".to_vec())
+        );
+    }
     #[cfg(unix)]
     use crate::pty_utils::{PtyMasterHandle, create_pty_pair, dup_fd};
     #[cfg(unix)]
@@ -3862,6 +3969,7 @@ mod tests {
             config,
             session_socket: Some(session_socket),
             pty_source: Some(PtySource::External { reader, writer }),
+            process_id: None,
             inject_rx,
             resize_rx,
             snapshot_rx: None,

@@ -467,6 +467,7 @@ async fn run() -> Result<()> {
                 }
                 args.run().await
             }
+            AgentCommands::Resume(ref args) => args.clone().run().await,
             AgentCommands::Models(ref args) => {
                 let mut args = args.clone();
                 // Apply global --json flag
