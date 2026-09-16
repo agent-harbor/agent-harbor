@@ -243,11 +243,11 @@ On systems where `~/.cache` is unavailable, providers fall back to platform-appr
 
 The `ah-fs-snapshots-daemon` is a privileged helper process that manages filesystem operations requiring elevated permissions (ZFS/Btrfs snapshots, FUSE mounts). The daemon is **required on Linux and macOS** but **not needed on Windows**.
 
-| Platform | Daemon Required | Communication | Purpose                                               |
-| -------- | --------------- | ------------- | ----------------------------------------------------- |
-| Linux    | Yes             | Unix socket   | ZFS/Btrfs operations (sudo), AgentHarborFS FUSE mount |
-| macOS    | Yes             | Unix socket   | AgentHarborFS interpose mode, sandbox launch helper   |
-| Windows  | No              | Direct ioctl  | WinFSP handles filesystem directly via ioctl          |
+| Platform | Daemon Required                | Communication         | Purpose                                                                                                                                                                                                                                                                                                                                                                              |
+| -------- | ------------------------------ | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Linux    | Yes                            | Unix socket           | ZFS/Btrfs operations (sudo), AgentHarborFS FUSE mount                                                                                                                                                                                                                                                                                                                                |
+| macOS    | Yes                            | Unix socket           | AgentHarborFS interpose transport, sandbox launch helper                                                                                                                                                                                                                                                                                                                             |
+| Windows  | Not for the shipping transport | Direct ioctl (WinFSP) | The WinFSP adapter — the Windows transport intended for end users — handles the filesystem directly via ioctl and needs no `ah-fs-snapshots-daemon`. A `--fs-snapshots agentharborfs-interpose` session is the exception: it spawns a per-session `agentharborfs-daemon` over a named pipe. See [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1 |
 
 #### Platform-Specific Socket and Mount Paths
 
@@ -268,7 +268,7 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
 
 **Windows:**
 
-- No daemon socket (uses WinFSP ioctl directly)
+- No `ah-fs-snapshots-daemon` socket for the WinFSP transport (uses WinFSP ioctl directly). A `--fs-snapshots agentharborfs-interpose` session does run a per-session `agentharborfs-daemon` on a named pipe whose name begins with `agentharborfs-interpose-`
 - WinFSP mount: `\\.\AgentHarborFS\branches\{branch-id}`
 - Control path: `\\.\AgentHarborFS\.agentharborfs\control`
 

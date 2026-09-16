@@ -15,6 +15,18 @@
   :related_specs: [[file:AgentHarborFS.md][AgentHarborFS.md]], [[file:Windows-FS-Hooks.md][Windows-FS-Hooks.md]], [[file:macOS-FS-Hooks.md][macOS-FS-Hooks.md]], [[file:AgentHarborFS-WinFsp-Adapter.md][AgentHarborFS-WinFsp-Adapter.md]], [[file:Branch-Directory-Architecture.md][Branch-Directory-Architecture.md]], [[file:Retarget-Behavior-Windows.md][Retarget-Behavior-Windows.md]], [[file:../Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]], [[file:../FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:../../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
+  *Terminology, read first.* "Interpose" names two orthogonal axes in this
+  repository: the *sandbox isolation mode* (=--sandbox-mode interpose=, the
+  default) and the *AgentHarborFS filesystem transport*
+  (=--fs-snapshots agentharborfs-interpose=). *This initiative is about the
+  filesystem transport only.* On Windows the filesystem transport that ships
+  to end users is *WinFsp*; the interpose transport is a measurement
+  instrument (it prices =FsCore= with no transport in the data path) and a
+  parity/development vehicle. Nothing in this file should be read as ranking
+  the two transports. See
+  [[file:../Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]]
+  section 1.1.
+
   *Two modes, do not conflate.* On Windows, =--fs-snapshots agentharborfs=
   uses the WinFsp adapter: AgentHarborFS is mounted as a kernel filesystem
   over a drive letter; `subst` (or per-process device map) replaces
@@ -24,7 +36,10 @@
   the simpler-on-Windows architecture and is covered elsewhere.
 
   =--fs-snapshots agentharborfs-interpose= is a different architecture
-  entirely. There is no kernel-level mount. The shim DLL is injected
+  entirely. There is no kernel-level mount. [[AMENDED 2026-09-16 — see
+  the amendment note at the end of this section: on Windows an interpose
+  session DOES mount a WinFsp volume today, and points the workspace's
+  drive letter at it.]] The shim DLL is injected
   into each sandboxed process via Detours
   (=DetourCreateProcessWithDllsW=) and hooks the Win32 + NT path-
   level APIs listed in =Windows-FS-Hooks.md= sections A-F. Each
@@ -47,6 +62,54 @@
   primary write-isolation mechanism is the shim's hook coverage +
   daemon-side FD forwarding. subst is not required for correctness;
   it's required only if we want defense-in-depth against shim bugs.
+
+  *Amendment (2026-09-16) — "there is no kernel-level mount" is no longer
+  true on Windows.* This file's =:last_updated:= is 2026-05-27 and predates
+  two changes that together make an interpose session mount a WinFsp volume:
+
+  1. =crates/ah-fs-snapshots/src/agentharborfs.rs=:1210 gates the
+     mode-dispatch block to =#[cfg(any(target_os = "macos", target_os =
+     "linux"))]=. The Windows block at =:1427-1509= runs for *every*
+     =AgentHarborFsMode=, never reads =self.mode=, and calls
+     =ensure_process_winfsp_host= at =:1492=. So an interpose session gets
+     the same =PreparedWorkspace= shape as a WinFsp session, with
+     =exec_path= inside =<mount>\branches\<id>\...= (=:3719-3725=).
+  2. The 2026-07-30 decision record in
+     [[file:../Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org][Windows-Sandbox-Path-Class-Enforcement.milestones.org]]:182-224
+     changed the interpose safety net's *target* from an unreachable NT
+     device to that branch root, because an unreachable whole-drive
+     redirect also severed =bash.exe=, its MSYS DLLs and the injected shim
+     itself (=STATUS_DLL_NOT_FOUND=). =crates/ah-cli/src/sandbox.rs=:2362-2367
+     therefore includes =AgentHarborFsInterpose= in
+     =use_winfsp_overlay_redirect=.
+
+  What *remains* true is the paragraph above it: FD forwarding is the
+  primary data path *for opens a hook sees*, and the daemon is out of that
+  data path. What is no longer true is that the mount is absent, and M4
+  below (=:527=) still describes the pre-2026-07-30 unreachable-device
+  design. Both need a rewrite.
+
+  The consequence that matters most is *diagnostic*, not
+  product-facing. Interpose mode's value is that the kernel delivers file
+  I/O on a forwarded handle, which is the only way to separate =FsCore='s
+  cost from a transport's cost — and that separation is the prerequisite
+  for knowing whether the WinFsp transport's overhead is an adapter
+  problem or a core problem. With the device map installed, everything no
+  hook sees transits =agentharborfs-winfsp-host=, so a default interpose
+  session measures the WinFsp path too and the separation is unavailable.
+  =AGENTHARBORFS_INTERPOSE_SAFETY_NET=0= restores it.
+
+  There is also a two-=FsCore= consequence: the forwarded handles live in
+  the per-session daemon's backstore
+  (=tempfile::tempdir()=, =crates/ah-cli/src/sandbox.rs=:5892-5896) while
+  the redirected drive letter resolves into the WinFsp host's backstore
+  (=default_backstore_root(<ws>)=), and the Windows shim never issues
+  =branch_bind= (=crates/agentharborfs-interpose-shim/src/unix/mod.rs=:2423
+  is the only call site), so the daemon serves
+  =BranchId::DEFAULT= while the mount serves =\branches\<created id>=.
+
+  See =docs/AgentHarborFS-Overhead-Research-Log.md= (2026-09-16, H1
+  assessment) for the full trace.
 
   *Why this differs from the Unix shim — and why that's fine.* The
   Unix shim hooks ~95 libc functions and uses =SCM_RIGHTS= over a
@@ -1085,16 +1148,16 @@
 *** Implementation Details
     The formatter (=format_final_path=) is intentionally pure-Rust + unit-testable in isolation.  Tests pass in a synthetic =VolumeInfo { guid_form, nt_form }= so the GUID / NT branches can be exercised on any host (including macOS / Linux CI runners) without mocking the Win32 volume lookup API.  In production the GUID / NT branches in the hook body look up =VolumeInfo= via =lookup_volume_info(drive_letter)= which is gated on =#[cfg(windows)]= and backed by the per-drive cache.
 
-    Drive-letter normalisation: =format_final_path= upper-cases the drive letter in the =\\?\D:\…= DOS form output for parity with the real Win32 API's behaviour.  The cache key is the upper-cased drive letter so =c:\foo= and =C:\foo= share a cache entry.
+    Drive-letter normalization: =format_final_path= upper-cases the drive letter in the =\\?\D:\…= DOS form output for parity with the real Win32 API's behaviour.  The cache key is the upper-cased drive letter so =c:\foo= and =C:\foo= share a cache entry.
 
-    Cache shape: =OnceLock<Mutex<HashMap<char, Arc<VolumeInfo>>>>= rather than =OnceLock<HashMap<…>>= because the map is mutated lazily (entries inserted on the first hit per drive) — =OnceLock= only protects the initialisation of the outer wrapper.  Lookups use =Mutex::lock()= → clone the =Arc= → drop the guard before issuing the kernel call to avoid holding the lock across an out-of-process round trip.
+    Cache shape: =OnceLock<Mutex<HashMap<char, Arc<VolumeInfo>>>>= rather than =OnceLock<HashMap<…>>= because the map is mutated lazily (entries inserted on the first hit per drive) — =OnceLock= only protects the initialization of the outer wrapper.  Lookups use =Mutex::lock()= → clone the =Arc= → drop the guard before issuing the kernel call to avoid holding the lock across an out-of-process round trip.
 
     Buffer-size semantics: per learn.microsoft.com on =GetFinalPathNameByHandleW=, the return value is (a) chars WRITTEN excluding the NUL on success, (b) chars REQUIRED including the NUL when the buffer is too small, (c) 0 on failure.  The new =compute_required_buffer_size_in_wchars(out) -> u32= helper is the canonical computation; a dedicated unit test pins both the "no string + NUL = 1" and "ASCII path + NUL" branches.
 
     Lookup failure handling: if =GetVolumeNameForVolumeMountPointW= or =QueryDosDeviceW= fails for the workspace drive letter, the hook returns 0 + =SetLastError(ERROR_GEN_FAILURE)= rather than falling back to the DOS form.  Callers can then either retry with =VOLUME_NAME_DOS= or surface the error — pretending the GUID / NT lookup succeeded by returning the DOS form would silently violate the caller's intent.
 
 *** Key Source Files
-    - =crates/agentharborfs-interpose-shim/src/windows/handle_hooks.rs= — added =VolumeForm=, =NameForm=, =decode_flags=, =VolumeInfo=, =split_drive=, =normalize_path_components=, =format_final_path=, =compute_required_buffer_size_in_wchars=, =lookup_volume_info=, =resolve_volume_info_uncached=, =VOLUME_CACHE=; rewrote the =GetFinalPathNameByHandleW= hook body to consume them; added 29 unit tests covering flag decoding, path splitting / normalisation, all eight format combinations (with synthetic =VolumeInfo=), and the buffer-size helper.
+    - =crates/agentharborfs-interpose-shim/src/windows/handle_hooks.rs= — added =VolumeForm=, =NameForm=, =decode_flags=, =VolumeInfo=, =split_drive=, =normalize_path_components=, =format_final_path=, =compute_required_buffer_size_in_wchars=, =lookup_volume_info=, =resolve_volume_info_uncached=, =VOLUME_CACHE=; rewrote the =GetFinalPathNameByHandleW= hook body to consume them; added 29 unit tests covering flag decoding, path splitting / normalization, all eight format combinations (with synthetic =VolumeInfo=), and the buffer-size helper.
     - =crates/ah-cli/src/bin/get_final_path_probe.rs= — added the optional =<flag_set>= CLI arg.  =resolve_flag_set= maps =dos-normalized= / =dos-opened= / =guid-normalized= / =guid-opened= / =nt-normalized= / =nt-opened= / =none-normalized= / =none-opened= to the matching =dwFlags= bitmask; =all= mode emits one =RESOLVED_<form>=…= line per combination.  The single-form mode keeps the M3.6 =RESOLVED=…= line shape for backward compatibility.
     - =crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs= — added =e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants=.
 

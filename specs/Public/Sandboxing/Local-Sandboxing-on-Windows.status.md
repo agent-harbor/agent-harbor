@@ -7,12 +7,19 @@ Goal: deliver a Windows local sandbox with two operational modes (interpose-firs
 
 ### Dual-Mode Architecture
 
+> **Axis note.** Every "interpose" in this section is the **sandbox isolation
+> mode** (`--sandbox-mode interpose`), not the AgentHarborFS **filesystem
+> transport** (`--fs-snapshots agentharborfs-interpose`). The two are
+> orthogonal, and the default Windows session is `--sandbox-mode interpose`
+> _with the WinFsp filesystem transport_. See
+> [Local-Sandboxing-on-Windows.md § 1.1](Local-Sandboxing-on-Windows.md#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport).
+
 The Windows sandbox supports two isolation modes:
 
 - **Interpose mode** (default): Detours-based DLL injection hooks FS/net/process APIs. Job Objects provide containment and resource limits. Drive substitution maps a virtual drive to the AgentHarborFS overlay. Best compatibility with dev tools.
 - **AppContainer mode** (opt-in): Adds a per-session AppContainer kernel boundary, restricted token, low integrity, process DACLs, and WFP rules. Hooks still provide the developer illusion; the kernel enforces the security backstop.
 
-Both modes share the interpose shim, Job Object lifecycle, and AgentHarborFS overlay. Interpose mode ships first; AppContainer mode is added as a hardening layer.
+Both modes share the interpose shim, Job Object lifecycle, and AgentHarborFS overlay. Interpose **sandbox** mode ships first; AppContainer mode is added as a hardening layer. (Again: this is the `--sandbox-mode` axis. It is not a statement that the interpose _filesystem transport_ ships — on Windows that is WinFsp.)
 
 ### Implementation Crates
 

@@ -11,13 +11,13 @@
 #
 # This script is for the bypass case: when a user runs
 #
-#     ah agent sandbox --fs-snapshots agentharborfs-fuse -- bash some-workload.sh
+#     ah agent sandbox --fs-snapshots agentharborfs-winfsp -- bash some-workload.sh
 #
 # directly (without the harness), no Python wrapper is in the loop and no
 # integrity check fires. Wrap that pattern with:
 #
 #     ./bench/scripts/check-workspace-isolation.sh before <workspace>
-#     ah agent sandbox --fs-snapshots agentharborfs-fuse \
+#     ah agent sandbox --fs-snapshots agentharborfs-winfsp \
 #         -- bash some-workload.sh
 #     ./bench/scripts/check-workspace-isolation.sh after <workspace>
 #
@@ -34,8 +34,11 @@
 #   - Matches the bench harness's own check verbatim, so manual + harness
 #     runs report leaks identically
 #
-# Verified against the WinFSP-passthrough regression: this script would
-# have caught the Chromium chrome.exe / out/Release leak in 2 seconds.
+# Verified against the AgentHarborFS passthrough write-leak regression (first
+# seen on the WinFsp transport): this script would have caught the Chromium
+# chrome.exe / out/Release leak in 2 seconds.  Note the leak class is not
+# WinFsp-specific -- do not use "WinFSP" as shorthand for "AgentHarborFS"; see
+# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
 
 set -euo pipefail
 

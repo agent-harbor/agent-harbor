@@ -1033,7 +1033,15 @@ Notes:
 - **Success criteria**:
   - Snapshot time scales with _changed set_ (or native snapshot constant time).
 
-**M24. Interpose (FD-forwarding) – Zero-overhead path** (8–12d)
+**M24. Interpose (FD-forwarding) – Zero-overhead _data_ path** (8–12d)
+
+> Scope note: "zero-overhead" here is about bulk read/write/mmap on an
+> already-forwarded handle (the property `AgentHarborFS-Core-Testing.md` T4
+> asserts). It is not a claim that the interpose transport is faster overall —
+> its path-level operations are daemon IPC round-trips and are slower than the
+> mounted adapter's. On Windows the mounted (WinFsp) transport is the one that
+> ships; interpose is a measurement instrument. See
+> `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1.
 
 - **Deliverables**:
   - **Eager upperization**: Core always creates upper entries for interposed opens (never returns lower handles).
@@ -1212,7 +1220,7 @@ Notes:
 **M24.f - Eager upperization policy and fallbacks** ✅ **COMPLETED** (5–7d)
 
 - **Goal**: Implement and verify the eager-upperize policy for interposed opens along with fallback behavior when forwarding is declined.
-- **Enforcement details**: prefer `reflink`/clone; otherwise perform bounded copy within `interpose.max_copy_bytes`; if the request exceeds bounds or `interpose.require_reflink=true`, decline and fall back to the mounted volume (KBP path).
+- **Enforcement details**: prefer `reflink`/clone; otherwise perform bounded copy within `interpose.max_copy_bytes`; if the request exceeds bounds or `interpose.require_reflink=true`, decline **for that file** and fall back to the mounted volume (KBP path) for that file only — the bounded T8 case, not a transport switch.
 - **Automated tests**:
   - Matrix over reflink availability and file size versus `max_copy_bytes`, combined with `require_reflink` true/false, asserting success via reflink, success via bounded copy, and `FORWARDING_UNAVAILABLE` fallbacks.
   - `ah agent fs interpose set/get` round-trips policy knobs.
@@ -1324,7 +1332,7 @@ Notes:
   - Spec refs: zero-copy intent and regression guard guidance.
 
 - **Success criteria**:
-- Target app I/O bypasses adapter with identical AgentHarborFS semantics; no handle leaks; failure falls back to KBP.
+- Target app I/O bypasses adapter with identical AgentHarborFS semantics; no handle leaks; a declined forwarding for an individual file falls back to KBP **for that file** (the bounded T8 case), never a transport switch.
 - Read-after-write visibility: RO reader sees writes from other processes without reopening.
 - Large file handling: Files above threshold fall back gracefully when no reflink available.
 
@@ -1487,7 +1495,7 @@ Notes:
 - CI limitations for privileged mounts: use dedicated runners and containerized privileged lanes only where required; keep unit/component coverage high.
 - Performance regressions under spill: tune chunking, batching, and cache policy; benchmark thresholds enforced in CI with opt‑out for noisy environments.
 - FFI complexity: Use established patterns from Rust/Swift interop projects; extensive testing of memory management and error handling.
-- FSKit/WinFsp lack cross-FS handle splice → rely on KBP + shim for zero-overhead.
+- FSKit/WinFsp lack cross-FS handle splice → rely on KBP + shim for the zero-overhead **bulk data** path. (Scope: this is about the interpose transport's data path, not a ranking of the transports — on Windows the mounted WinFsp transport is the one that ships. See `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1.)
 
 ### Parallelization notes
 

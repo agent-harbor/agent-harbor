@@ -6917,14 +6917,18 @@ bench-ah-self-host-all *args:
 #
 #   • vanilla            — git worktree, no Agent Harbor at all
 #   • sandbox-only       — AH sandbox, snapshots disabled (no FS overlay)
-#   • sandbox-agentharborfs    — AH sandbox + AgentHarborFS FUSE/WinFsp mount; ×2 cells
+#   • sandbox-agentharborfs    — AH sandbox + AgentHarborFS kernel mount (FUSE on
+#                          Linux/macOS, WinFsp on Windows -- the Windows
+#                          transport that SHIPS); ×2 cells
 #                          via --snapshot-modes:
 #                          snap=none  — overlay active, but no per-phase
 #                                       ah_snapshot calls
 #                          snap=taken — same as above, plus an
 #                                       `ah agent fs snapshot` after each
 #                                       phase of the build script
-#   • sandbox-agentharborfs-interpose — AH sandbox + AgentHarborFS in interpose mode
+#   • sandbox-agentharborfs-interpose — AH sandbox + the AgentHarborFS interpose
+#                                 TRANSPORT (a measurement instrument, not a
+#                                 product path -- see the note below)
 #                                 (LD_PRELOAD on Linux, Detours DLL
 #                                 injection on Windows via
 #                                 agentharborfs-interpose-shim; same ×2 with
@@ -6934,12 +6938,27 @@ bench-ah-self-host-all *args:
 # worktree, (b) what does the FUSE-style AgentHarborFS cost on top of the bare
 # sandbox, (c) what does the interpose-style AgentHarborFS cost, and (d) what
 # does taking a per-phase snapshot cost on top of either AgentHarborFS mode.
+#
+# HOW TO READ (c): the two AgentHarborFS arms are NOT two product options
+# being priced against each other.  On Windows the kernel-mount arm
+# (agentharborfs-winfsp) is the transport that ships to end users and is the
+# one whose cost matters commercially; the interpose arm is a MEASUREMENT
+# INSTRUMENT -- the kernel serves file I/O on a forwarded handle, so it prices
+# FsCore with no transport in the data path.  Its number is an input to
+# "is the WinFsp arm's overhead adapter or core?", not a recommendation.
+# It is also not a fallback for the other; see
+# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
+# Caveat for Windows interpose cells specifically: with the default
+# per-process device map installed, everything the shim does not hook transits
+# the WinFsp host, so the instrument is not clean -- set
+# AGENTHARBORFS_INTERPOSE_SAFETY_NET=0 when the number is meant to isolate
+# FsCore.
 
 # Print the per-provider availability matrix for the current host so you
 # can see which cells `just bench-nim` can run, which are normal platform
 # skips, and which missing runtime prerequisites will block the recipe.
-# Useful for diagnosing a missing zfs/agentharborfs-fuse/agentharborfs-fskit cell on a
-# fresh dev machine.
+# Useful for diagnosing a missing zfs/agentharborfs-winfsp/agentharborfs-fuse/
+# agentharborfs-fskit cell on a fresh dev machine.
 bench-providers:
     python3 bench/ah_bench.py --list-providers
 

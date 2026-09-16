@@ -2907,27 +2907,54 @@ impl SandboxRunArgs {
             }
 
             // Optional per-process device map installed on the child
-            // before resume.  Two mutually-exclusive variants:
+            // before resume.  Two variants, and at most one is installed:
             //
-            // - **WinFsp overlay redirect** (active when
+            // - **Branch-overlay redirect** (active when
             //   `winfsp_overlay_map.is_some()`): redirects the workspace
-            //   drive to the AgentHarborFS branch root.  Subst IS the primary
-            //   isolation mechanism here; without it the child would see
-            //   the WinFsp backing path as its CWD (the spec violation
-            //   the user described).
+            //   drive — and every other drive named by a policy entry —
+            //   to the AgentHarborFS branch root.
             //
-            // - **Interpose safety-net** (active when interpose plumbing
-            //   is set up AND we're NOT in WinFsp mode): redirects the
-            //   workspace drive to an unreachable NT target so unhooked
-            //   syscalls fail closed.  Defaults ON for `agentharborfs-interpose`
-            //   sessions; tests disable it via `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0`.
+            //   In the **WinFsp transport** this redirect IS the isolation
+            //   mechanism and the data path
+            //   (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196,
+            //   `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`:303);
+            //   without it the child would see the WinFsp backing path as
+            //   its CWD.
             //
-            // Both can never be active simultaneously: the WinFsp overlay
-            // map is only built for the WinFsp-transport spellings
-            // (`FsSnapshotsType::AgentHarborFs` and `FsSnapshotsType::AgentHarborFsFuse`,
-            // the latter also reachable as `agentharborfs-winfsp`), and the
-            // safety net is only built for `AgentHarborFsInterpose` (gated by
-            // `needs_interpose_plumbing` AND `winfsp_overlay_map.is_none()`).
+            //   In the **interpose transport** it is defense in depth, NOT
+            //   the mechanism — there the shim's hook coverage is
+            //   (§5.8, first paragraph).  Interpose sessions install it
+            //   too, at the same target, per the 2026-07-30 decision
+            //   record in
+            //   `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`:182-224;
+            //   see the long rationale on `use_winfsp_overlay_redirect`
+            //   above.
+            //
+            // - **Interpose safety-net** (active only when the redirect
+            //   above was NOT built): redirects the workspace drive to an
+            //   unreachable NT target so unhooked syscalls fail closed.
+            //   Superseded in production by the branch-overlay target for
+            //   the reasons the decision record gives (an unreachable
+            //   whole-drive target also severs `bash.exe`, its MSYS DLLs
+            //   and the injected shim itself), and retained because
+            //   `e2e_windows_sandbox_interpose_safety_net_catches_hook_gap`
+            //   still pins the primitive against an *unused* drive letter,
+            //   where a whole-drive redirect has no legitimate paths to
+            //   sever.
+            //
+            // The two are mutually exclusive by construction — the `else`
+            // on the `winfsp_overlay_map.is_none()` guard below — NOT
+            // because the redirect is limited to the WinFsp-transport
+            // spellings.  It is not: `use_winfsp_overlay_redirect` above
+            // covers `AgentHarborFsInterpose` as well (gated only by
+            // `interpose_device_map_enabled()`, i.e. on by default), so in
+            // practice production interpose sessions take the FIRST branch
+            // and the safety net is reached only when
+            // `AGENTHARBORFS_INTERPOSE_SAFETY_NET` is off — in which case
+            // `build_interpose_safety_net` also returns `None`.  The
+            // previous wording here claimed the opposite and predates that
+            // change; see `docs/AgentHarborFS-Overhead-Research-Log.md`
+            // (2026-09-16, H1 assessment).
             let safety_net = if needs_interpose_plumbing && winfsp_overlay_map.is_none() {
                 build_interpose_safety_net(&workspace_path, &cleanup_token)
             } else {

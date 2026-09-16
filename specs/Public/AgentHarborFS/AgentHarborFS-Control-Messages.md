@@ -31,7 +31,7 @@ Versioning is handled via a message prefix: `(version, length, ssz_bytes)`. Curr
 
 - `fd.open { path, flags, access, share } -> { ok, handle } | { err: FORWARDING_UNAVAILABLE, reason: "no_reflink|size_threshold|policy" }`
   - On success: Unix returns handle via `SCM_RIGHTS` on the control socket; Windows duplicates via `DuplicateHandle`.
-  - On failure: Server declines FD-forwarding; shim falls back to KBP (mounted volume) for that process/file.
+  - On failure: the server declines FD-forwarding **for that one file** and the shim falls back to KBP (the mounted volume) for that file only — the bounded T8 case in [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md). It is a per-open decision inside interpose mode, not a transport-selection statement; see [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1.
 - `path.op { op: "rename|unlink|chmod|..." , args... } -> { ok }`
 
 ## New: Interpose policy configuration

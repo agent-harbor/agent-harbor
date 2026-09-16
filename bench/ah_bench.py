@@ -2678,8 +2678,10 @@ def _find_fuse_mount() -> Path | None:
             pass
 
     # Fallback: search for worktree-specific mounts in XDG_RUNTIME_DIR.
-    # Linux/macOS only — Windows AgentHarborFS uses WinFsp via ioctl, not a
-    # POSIX-style /run/user mount, and `os.getuid()` itself is Unix-only.
+    # Linux/macOS only. The Windows AgentHarborFS *WinFsp* transport is driven
+    # by ioctl on the mount rather than a POSIX-style /run/user socket, and
+    # `os.getuid()` itself is Unix-only. (The interpose transport does run a
+    # daemon on Windows, but over a named pipe — see `_find_daemon_socket`.)
     if not IS_WINDOWS:
         import glob
         runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -3605,9 +3607,22 @@ def _find_daemon_socket(ah_binary: Path) -> str | None:
         except (subprocess.TimeoutExpired, Exception):
             pass
 
-    # Fallback: search common paths. Linux/macOS only — Windows has
-    # no daemon at all (per FS-Snapshots-Overview spec: "Windows: No
-    # daemon. WinFSP handles filesystem directly via ioctl.")
+    # Fallback: search common paths. Linux/macOS only.
+    #
+    # This function locates the *`ah-fs-snapshots-daemon`* Unix socket, which
+    # genuinely does not exist on Windows: the WinFSP adapter — the Windows
+    # transport that ships — is driven by ioctl on the mount, with no
+    # snapshots daemon in the loop.
+    #
+    # Do NOT read this as "Windows has no daemon at all". A
+    # `--fs-snapshots agentharborfs-interpose` session spawns a per-session
+    # `agentharborfs-daemon` on a *named pipe*, which is a different process,
+    # a different protocol and not discoverable through this path. That
+    # over-generalization used to be quoted here as spec authority; see
+    # specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1 and
+    # specs/Public/FS-Snapshots/FS-Snapshots-Overview.md, both corrected
+    # 2026-09-16. If a future caller needs the interpose daemon, it must look
+    # for the pipe, not for this socket.
     if not IS_WINDOWS:
         import glob
         runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -3644,12 +3659,27 @@ class WarmupVariant:
 # `agentharborfs-interpose` entries pin a specific transport so a cross-platform
 # matrix run records each transport's overhead separately.
 #
-# `agentharborfs-winfsp` is the Windows-friendly alias for `agentharborfs-fuse` — the
-# kernel-mount backend on Windows uses WinFSP (vs libfuse on Linux,
-# macFUSE on macOS).  See `ah agent sandbox --help` and
+# `agentharborfs-winfsp` is the Windows spelling of the kernel-mount transport
+# that `agentharborfs-fuse` names on POSIX (libfuse on Linux, macFUSE on macOS,
+# WinFSP on Windows).  See `ah agent sandbox --help` and
 # `crates/ah-cli/src/sandbox.rs::FsProviderArg` for the matching decoder.
 # Both names produce the same cell so a cross-platform matrix
 # invocation can pass either.
+#
+# IMPORTANT for reading results: these entries are peers on the *axis*, not
+# peers as products.  On Windows, `agentharborfs-winfsp` is the transport that
+# ships to end users and is the one whose cost matters commercially;
+# `agentharborfs-interpose` is a measurement instrument (it prices FsCore with
+# no transport in the data path) and is explicitly not recommended for
+# production.  A report that presents them as two equivalent options invites
+# the wrong conclusion.  See
+# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
+#
+# Note also that `_FS_PROVIDER_ALIASES` below normalizes the WinFsp spelling to
+# the FUSE one for `BenchConfig.name`, so the *identity* a cell carries through
+# `analyze.py` is the FUSE one while its label says WinFSP.  That is the
+# mechanism by which a cell has previously been reported under the wrong
+# transport (see the regression tests in `test_ah_bench.py`).
 _ALL_FS_PROVIDERS = [
     "disable",
     "git",
