@@ -1025,6 +1025,49 @@ sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 
 Agent Harbor provides onboarding wizards for initial configuration (selecting terminal multiplexer, configuring AI agents, importing credentials). Most onboarding steps are performed automatically during installation (e.g., daemon installation, FSKit extension activation on macOS), while others require user interaction (e.g., agent credential setup).
 
+### Installed Services vs. Activated Modes
+
+Agent Harbor draws a hard line between **installing** a service and **activating
+a mode of it**, and packaging owns only the first half.
+
+**Installed at install time, using privileges the installer already has:**
+
+| Artifact                                                      | Scope              | Shipped state                                                      |
+| ------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------ |
+| `ah-fs-snapshots-daemon` (LaunchDaemon / systemd system unit) | System             | Installed; enabled where the platform requires it for sandboxing   |
+| Enrollment-daemon unit (`ah-enrollment-daemon`)               | System             | Installed **dormant** — activated by `ah enroll daemon enable`     |
+| VM-image units (`ah-bootstrap`, TTL guard)                    | System             | Image-only; see [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md) |
+| Unified server plist (`com.agent-harbor.server`)              | System or per-user | Installed by `ah server install` for shared/production hosts       |
+
+The installer pays the privilege cost **once**, at a moment the user has already
+consented to it. Nothing after install may re-open that dialog for a
+convenience feature.
+
+**Not installed by packaging — activated later, without privileges:**
+
+| Mode                                    | What activation actually does                                                                                                                                                                                                                                      |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Start at startup                        | Writes a **per-user** login registration: `~/Library/LaunchAgents/*.plist`, `$XDG_CONFIG_HOME/systemd/user/*.service`, or `HKCU\…\Run`. Writing into the user's own login items needs no elevation, which is why AH does this itself rather than in a postinstall. |
+| Accept remote tasks                     | Sets a config key and a row in `enrollments.toml`. There is no unit at all.                                                                                                                                                                                        |
+| Quick-launch shortcuts, always-on voice | Config keys read by the Tier-1 launcher.                                                                                                                                                                                                                           |
+
+Packaging requirements that follow:
+
+- A package postinstall **MUST NOT** enable a per-user resident unit, register a
+  login item, or enroll the machine with any server. Those are user decisions
+  made in onboarding, and a package that pre-makes them removes the consent the
+  checkbox exists to obtain.
+- A package **MUST NOT** leave a system-scope unit enabled whose activation is a
+  policy choice (the enrollment daemon is the standing example: shipped, dormant,
+  activated by an explicit command).
+- Uninstall **MUST** remove the per-user login registration for the uninstalling
+  user, since nothing else will.
+
+The mode model, the defaults, and the CLI switches are specified in
+[Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_ and
+[CLI.md](CLI.md) (`ah daemon autostart`, `ah daemon remote-tasks`); the
+onboarding presentation is in [User-Onboarding.md](User-Onboarding.md).
+
 ### Packaging-Specific Requirements
 
 **macOS DMG:**
