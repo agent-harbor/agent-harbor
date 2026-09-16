@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "nix/webui-csr.nix"
 EXPECTED_FINGERPRINT = "e7eb196ae5ecfad16bfe5ddd9633b526bcaa53a38288d0496bec6502f4b53c32"
-EXPECTED_CACHE_HASH = "sha256-SRBkPgXTrskTEs1HW6lTDUOIx2zazUg11DN716zi+OM="
+EXPECTED_CACHE_HASH = "sha256-0000000000000000000000000000000000000000000="
 
 
 class ContractError(RuntimeError):
