@@ -1689,11 +1689,7 @@ jobs:
           # Cloudflare Pages serves index.html at root (https://install.agent-harbor.com)
           # while install.sh serves direct script downloads (https://install.agent-harbor.com/install.sh).
           cp dist/install.sh dist/index.html
-          cat > dist/_headers << 'EOF'
-/*
-  Content-Type: text/plain; charset=utf-8
-  X-Content-Type-Options: nosniff
-EOF
+          printf '/*\n  Content-Type: text/plain; charset=utf-8\n  X-Content-Type-Options: nosniff\n' > dist/_headers
 
       - name: Upload install script
         uses: actions/upload-artifact@v4
