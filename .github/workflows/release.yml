@@ -1707,11 +1707,15 @@ jobs:
           command: pages deploy dist --project-name=install-agent-harbor-com --branch=main --commit-hash=${{ github.sha }}
 
       - name: Purge Cloudflare cache for install.agent-harbor.com
-        if: ${{ !inputs.dry_run && vars.CLOUDFLARE_ZONE_ID != '' && secrets.CLOUDFLARE_API_TOKEN != '' }}
+        if: ${{ !inputs.dry_run && vars.CLOUDFLARE_ZONE_ID != '' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
         run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "Skipping cache purge: CLOUDFLARE_API_TOKEN not configured"
+            exit 0
+          fi
           echo "Purging Cloudflare cache for install.agent-harbor.com..."
           curl -s -X POST "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/purge_cache" \
             -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
