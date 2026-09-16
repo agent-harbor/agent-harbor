@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Fix and independently verify PR546 CI failures, merge the reviewed EX18a candidate with required checks intact, then continue the entire campaign with serial implementation/review and frequent mainline landings.
+  :next_steps: Publish the reviewed source-pin repair and dev synchronization to PR546, qualify required CI without bypasses, and continue EX18 integration with serial implementation/review and frequent mainline landings.
   :last_updated: 2026-09-16
   :current_milestone: EX18a
   :executive_summary: EX18 core published in PR546; 81 tests and 11 mutation kills. Human approval gate removed by user direction; CI failures and full campaign implementation remain open.
@@ -395,8 +395,25 @@
     local Nix qualification, not an accepted full gate or a credential failure;
     =contract.TZNnYd.log= retains the attempt. Required Linux CI must finish it.
     No original Git metadata, platform Rust, credentials, or protection was
-    changed. Full shallow-Nix, Nix package builds, post-sync checks and required
+    changed. Full shallow-Nix, Nix package builds, complete root/platform suite and required
     CI remain open; no full-suite pass is claimed.
+
+    The repair was signed as =12fca38a04ff05b11a22c48ad50d21010b356f2d=;
+    =144125a3e79424bf13ba917c051725e3b1d639ad= then merged =c232d4275=.
+    Both normal applicable hooks and signatures passed; post-merge native source
+    and complete =ah-extras= package checks passed without skipped tests.
+    A final pre-publication fetch found =22d9da5d3= independently landing the same
+    immutable platform tuple. Review of its merge into =144125a3e= retained all
+    five executable/lock repair files byte-for-byte, including executable mode;
+    no production source changed and prior mutation evidence remains applicable.
+    Three upstream OT8 rows incorrectly relabeled older =2c915bc= logs as current
+    =7b31264= evidence; the merge preserves their historical identity and keeps
+    current full-Nix acceptance pending. On this resolved merge tree, native
+    =just test-devops-modules-ci-contract= again passed 50 callers, 51 mutations,
+    seven Git and three argv cases (=devops-modules-ci-contract.Ltli42.log=), and
+    =ah-extras= passed 81/81 with zero skipped in
+    =D:/ah/repro-support/platform-pin-review-22d9-merge-extras-20260916.log=.
+    Full required CI/root/platform qualification is not inferred from those runs.
 
 *** Outstanding Tasks
     - [x] Reviewer added/verified metadata-only update fallback, identical part
