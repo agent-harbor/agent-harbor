@@ -29,10 +29,10 @@ CONTRACT_RUNNER = ROOT / "tests" / "devops-modules-ci-contract-test"
 SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 EXPECTED_SETUP_CALLS = 50
-EXPECTED_PLATFORM_REV = "2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8"
+EXPECTED_PLATFORM_REV = "7b31264a1053dfd744429965d8ff4e2e61737e49"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1789531230,
-    "narHash": "sha256-9BQtmnG1PZOUPq+VQ0yZdIoiWEZUHwqppHUsHE+O1LM=",
+    "lastModified": 1789552728,
+    "narHash": "sha256-udbd+fbbR9WpQR9db+1rCt3Vii109V0bhn7quPHSLYU=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,
