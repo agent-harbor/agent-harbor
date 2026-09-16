@@ -288,6 +288,50 @@ package agentHarbor:
       projectRoot / ".repro" / "playwright-browsers"
 
     ## ---------------------------------------------------------------
+    ## The locked Python tool environment.
+    ## ---------------------------------------------------------------
+    ##
+    ## Several repository scripts ``import yaml``, and the ``python3`` this
+    ## environment provisions on Windows is upstream's EMBEDDABLE build — no
+    ## pip, and a deliberately restricted import path. So a third-party
+    ## module needs somewhere to live, and
+    ## ``scripts/windows-devenv/python-tools/requirements.lock`` is where the
+    ## repository already says which ones and at which hashes.
+    ##
+    ## Materialized by a task rather than at activation. A dev env must not
+    ## do network I/O every time a shell opens, and a hash-locked install is
+    ## a one-time step whose result is reused — the same shape env.ps1 has,
+    ## where the venv is created by ``windows-diy-sync.ps1`` and the shell
+    ## only puts it on PATH. What changes is that ``uv`` is provisioned and
+    ## the install is ``--require-hashes``, so the result is pinned rather
+    ## than whatever resolution happened to produce.
+    ##
+    ## The PATH entry is conditional and the absence is DIAGNOSED rather than
+    ## ignored, because the failure it prevents is a hook dying with
+    ## ``ModuleNotFoundError: No module named 'yaml'`` — a message that names
+    ## the symptom and not the cause.
+    let pythonToolsVenv = projectRoot / ".repro" / "python-tools" / ".venv"
+    let pythonToolsBin =
+      when defined(windows): pythonToolsVenv / "Scripts"
+      else: pythonToolsVenv / "bin"
+    if dirExists(pythonToolsBin):
+      prependPath "PATH", pythonToolsBin
+    else:
+      diagnostic(
+        "the locked Python tool environment is not materialized, so scripts " &
+        "that import third-party modules (PyYAML, and anything else in " &
+        "scripts/windows-devenv/python-tools/requirements.lock) will fail " &
+        "with ModuleNotFoundError. Run `repro run setup-python-tools` once.",
+        dedsInfo)
+
+    task("setup-python-tools",
+      "uv venv --python python3 .repro/python-tools/.venv && " &
+      "uv pip install --python .repro/python-tools/.venv " &
+      "--require-hashes -r scripts/windows-devenv/python-tools/requirements.lock",
+      description =
+        "Materialize the hash-locked Python tool environment (one-time)")
+
+    ## ---------------------------------------------------------------
     ## WinFsp — located, for the same reason MSVC is.
     ## ---------------------------------------------------------------
     ##

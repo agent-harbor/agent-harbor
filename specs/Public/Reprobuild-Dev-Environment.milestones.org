@@ -87,29 +87,29 @@
 
    | # | env.ps1 entry | provides | status |
    |---+---+---+---|
-   |  1 | =mingwGccBinDir= | mingw-w64 gcc | [ ] |
-   |  2 | =dev-bin= | repo-local cargo intercept shims | [ ] |
-   |  3 | =$InstallRoot/bin= | shfmt, addlicense | [ ] |
-   |  4 | =node-tools/node_modules/.bin= | cspell, markdownlint-cli2, prettier | [ ] |
-   |  5 | =repo node_modules/.bin= | hoisted yarn workspace binaries | [ ] |
-   |  6 | =cargoBin= | rust toolchain + just, nextest, cargo-sort, taplo, nixpkgs-fmt-rnix | [~] rust floor + just + nextest done |
-   |  7 | =nodeDir= | node, yarn | [ ] |
+   |  1 | =mingwGccBinDir= | mingw-w64 gcc | [X] mingw-gcc |
+   |  2 | =dev-bin= | repo-local cargo intercept shims | [X] |
+   |  3 | =$InstallRoot/bin= | shfmt, addlicense | [X] shfmt, addlicense |
+   |  4 | =node-tools/node_modules/.bin= | cspell, markdownlint-cli2, prettier | [X] folded into the workspace's own deps |
+   |  5 | =repo node_modules/.bin= | hoisted yarn workspace binaries | [X] |
+   |  6 | =cargoBin= | rust toolchain + just, nextest, cargo-sort, taplo, nixpkgs-fmt-rnix | [X] rust floor, just, nextest, cargo-sort, taplo |
+   |  7 | =nodeDir= | node, yarn | [X] node + vendored yarn |
    |  8 | =python-tools/.venv/Scripts= | project python venv | [ ] |
    |  9 | =pythonBin= | CPython | [X] python3 3.12.10 |
-   | 10 | =uvBin= | uv | [ ] |
-   | 11 | =llvmBin= | LLVM/clang | [ ] |
-   | 12 | =jqDir= | jq | [ ] |
-   | 13 | =prekDir= | prek | [ ] |
-   | 14 | =neovimBin= | neovim | [ ] |
-   | 15 | =wtBin= | Windows Terminal | [ ] |
+   | 10 | =uvBin= | uv | [X] uv 0.9.28 |
+   | 11 | =llvmBin= | LLVM/clang | [X] clang/LLVM 21.1.7 |
+   | 12 | =jqDir= | jq | [X] |
+   | 13 | =prekDir= | prek | [X] |
+   | 14 | =neovimBin= | neovim | [X] |
+   | 15 | =wtBin= | Windows Terminal | [X] |
    | 16 | =tmuxBinDir= | tmux + libevent + ncurses | [ ] |
-   | 17 | =wixBinDir= | WiX candle/light | [ ] |
-   | 18 | =piperBinDir= | piper TTS | [ ] |
-   | 19 | =mailpitBinDir= | mailpit | [ ] |
-   | 20 | =ergoBinDir= | ergo IRC | [ ] |
-   | 21 | =postgresqlBinDir= | PostgreSQL | [ ] |
+   | 17 | =wixBinDir= | WiX candle/light | [X] |
+   | 18 | =piperBinDir= | piper TTS | [X] |
+   | 19 | =mailpitBinDir= | mailpit | [X] |
+   | 20 | =ergoBinDir= | ergo IRC | [X] |
+   | 21 | =postgresqlBinDir= | PostgreSQL | [X] |
    | 22 | =dendriteBinDir= | dendrite Matrix | [ ] |
-   | 23 | =winfspBinDir= | WinFsp | [ ] |
+   | 23 | =winfspBinDir= | WinFsp | [X] located (kernel driver; cannot be a store prefix) |
 
    Plus the MSVC/SDK bin dir, which =Ensure-MsvcSdkEnvironment= prepends
    separately: [X] done in =devEnv:=.
@@ -119,9 +119,9 @@
    | variable | status |
    |---+---|
    | =INCLUDE= / =LIB= | [X] |
-   | =CC= / =CXX= | [ ] |
-   | =RUSTUP_HOME= / =CARGO_HOME= | [ ] |
-   | =PLAYWRIGHT_BROWSERS_PATH= | [ ] |
+   | =CC= / =CXX= | [X] |
+   | =RUSTUP_HOME= / =CARGO_HOME= | [-] superseded — see repro.nim; cargo's default is already shared and correct |
+   | =PLAYWRIGHT_BROWSERS_PATH= | [X] |
    | =AH_INSTALLED_{CODEX,CLAUDE_CODE,GOOSE,OPENCODE,GEMINI,QWEN,COPILOT}_VERSIONS= | [ ] |
    | =WINDOWS_DIY_INSTALL_ROOT= | [-] out of scope — names the DIY root this campaign removes |
 
@@ -130,8 +130,11 @@
    =env.ps1= hard-fails when any of these is missing, so they are load-bearing
    for the acp-client-runs-scenario and launcher-commands e2e suites:
    =opencode=, =codex=, =codex-acp=, =claude=, =claude-code-acp=, =goose=.
-   All [ ]; they are the consumer side of campaign M6 and of the
-   =reprobuild-llm-agent-packages= catalog.
+   =claude=, =codex=, =goose= and =opencode= are [X] — provisioned from the
+   =reprobuild-llm-agent-packages= catalog and each reporting its pinned
+   version. =codex-acp= and =claude-code-acp= remain [ ]: both are ACP
+   adapters rather than coding-agent CLIs, which is the M4 category of the
+   LLM-agent campaign and a different interface taxonomy.
 
 ** Behaviours that are not PATH or env
 
