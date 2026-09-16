@@ -4,6 +4,8 @@ status: Draft
 last_updated: 2026-09-14
 ---
 
+<!-- cspell:words GARM GOSTI -->
+
 # Using Agent Harbor for CI Purposes
 
 ## Summary
@@ -51,8 +53,8 @@ non-duplicated content is the cleanup policy in [Normative cleanup policies](#no
 Agent Harbor already carries a crash-safe resource-lifecycle chassis; a CI runtime
 RIDES it rather than reinventing it.
 
-- **`cleanup_token`** — an opaque handle whose contract is *idempotent teardown
-  across crashes and process boundaries* (the `FsSnapshotProvider` /
+- **`cleanup_token`** — an opaque handle whose contract is _idempotent teardown
+  across crashes and process boundaries_ (the `FsSnapshotProvider` /
   `PreparedWorkspace` contract; surfaced through the [REST API](REST-Service/API.md)).
 - **`ah gc` reconcile + reaper** — a DB-backed ledger swept against reality:
   reconcile → tombstone → orphan → stale-by-max-age → LRU/quota eviction.
@@ -77,7 +79,7 @@ Every CI job OWNS a resource set (a sandbox or VM or cloud instance + its
 `cleanup_token`, workspace snapshot, process tree, bound ports). The runtime MUST
 record the owning entry in the resource ledger **before** the resource is created
 (record-then-create). A recorded-but-not-yet-created entry is harmless (the reaper
-finds nothing to free); a created-but-unrecorded resource is an unreapable leak.
+finds nothing to free); a created-but-unrecorded resource is a leak that cannot be reaped.
 Cloud instances MUST be created with an owner tag (job id + a campaign tag) so they
 are reapable even if the ledger entry is lost.
 
@@ -98,7 +100,7 @@ free the job's resources with no grace beyond the deadline. A cloud instance MUS
 On startup after a **host restart** or an **agent-harbor crash**, the runtime MUST
 examine every job in the ledger and, per job, choose exactly one:
 
-- **(a) RESUME** — *iff* full connection to the job can be re-established **without
+- **(a) RESUME** — _iff_ full connection to the job can be re-established **without
   data loss**: the job's process/sandbox/VM is still alive, AND its workspace/state
   (AgentFS / DB) is intact, AND the runner's GitHub connection can be re-attached.
   Then reattach and let the job continue.

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish reviewed upstream-sync publication and the separate required CI-purpose documentation lint repair, then add account-authenticated evidence before persisted grants and install/runtime integration; retain Unix and full-suite/CI qualification as open gates.
+  :next_steps: Obtain parent acceptance and publish the independently reviewed CI-purpose documentation lint repair with the accepted payload and upstream-sync commits, then implement account-authenticated evidence before persisted grants and install/runtime integration; retain Unix and full-suite/CI qualification as open gates.
   :last_updated: 2026-09-16
   :current_milestone: EX18b
   :executive_summary: EX18b passes 106 native tests and 24 semantic mutation probes; the actual broad run has 375 root failures/timeouts and 579 platform passes. Unix/full-suite-green/CI qualification remains open. EX18 and Active Proxy M0–M14 are not complete.
@@ -771,9 +771,53 @@
     qualification. Final ledger validation is retained separately in
     =campaign-sync-final-ledger-hook-20260916.log=.
 
+    The reviewed upstream synchronization is signed commit
+    =e687577468ebd2eb42bc825d31be62ec793bd7a1=. The parent then authored the
+    separate PR546 lint repair in =Using-Agent-Harbor-for-CI-Purposes.md=:
+    a file-local spelling declaration for the GARM/GOSTI proper names,
+    equivalent prose for a resource that cannot be reaped, and repository
+    Prettier formatting. Cleanup requirements and CI gates are unchanged.
+    Actual scoped Prettier, CSpell (without its cache), and Markdown checks
+    pass in =campaign-ci-doc-author-20260916.log= (332 bytes). Full spec lint
+    still stops at the same vendored README diagnostics, recorded in
+    =campaign-ci-doc-author-full-specs-20260916.log=; later phases are not
+    qualified. The independent reviewer reran all three scoped checks before
+    and after two real negative controls: CSpell rejected an injected misspelling
+    with exit 1, and Prettier rejected a formatting defect with exit 1. Neither
+    was a setup failure. Both mutations were restored to the identical document
+    SHA256 =6B32A97BB341FDD901FEDDD6423D04531F6A09BCF4C3C38B1D812540D9141298=.
+    Review logs beside the author logs are
+    =campaign-ci-doc-review-baseline-20260916.log= (275 bytes),
+    =campaign-ci-doc-review-spelling-mutant-20260916.log= (138 bytes),
+    =campaign-ci-doc-review-format-mutant-20260916.log= (168 bytes), and
+    =campaign-ci-doc-review-restored-20260916.log= (388 bytes). No code, tests,
+    CI configuration or shared dictionary changed, and the reviewer confirmed
+    the preserved broad JUnit hashes and post-sync 106/17 package results.
+    All applicable normal Windows hooks passed against exactly these two paths,
+    including the fresh source CLI Org check; eleven hooks had no applicable
+    files. They made no edits. Evidence:
+    =campaign-ci-doc-review-native-hooks-20260916.log= (1539 bytes).
+    Independent =just lint-specs= still exits 1 at exactly the same three
+    vendor README errors (MD009/MD047), with later phases unexecuted:
+    =campaign-ci-doc-review-full-specs-20260916.log= (42791 bytes).
+    Final ledger validation is recorded separately in
+    =campaign-ci-doc-review-final-ledger-20260916.log=. No broad Rust rerun or
+    original milestone closure is claimed for this two-file documentation-only
+    repair.
+
+    A separate bounded parent control passed the real native
+    =guard_passes_clean_image= integration test (one selected, 24 filtered),
+    with both Cargo target/build directories set to
+    =C:/ah-build/active-proxy-20260916/build=, its =debug= directory on PATH,
+    and =AH_TEST_TMPDIR_BASE=D:/ah-ap-native-20260916=. The helper executable
+    and shim DLL exist in the expected layout; DLL loading and a new full-suite
+    epoch were not tested. Evidence: =campaign-native-layout-guard-20260916.log=
+    (4348 bytes). The next feature epoch should use this validated layout;
+    these documentation hooks retain their existing environment. No source,
+    assertions, guard, timeout or persistent environment configuration changed.
+
 *** Outstanding Tasks
-    - [ ] Complete current broad-gate qualification, parent status acceptance and
-      upstream integration before publishing; require CI before landing or
+    - [ ] Complete current broad-gate qualification and required CI before landing or
       closing this slice. The implementation author does not commit.
     - [ ] Run Unix-specific permission, FIFO and symlink assertions on Unix.
     - [ ] Finish authenticated grants/policies, typed part adapters, CLI/REST,
