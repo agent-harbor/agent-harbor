@@ -339,15 +339,17 @@ impl VmOrchestrator for LimaOrchestrator {
         let mut images: Vec<String> =
             WELL_KNOWN_TEMPLATES.iter().map(|s| (*s).to_string()).collect();
         let images_dir = lima_images_dir();
-        if images_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&images_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && is_lima_disk_image(&path) {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            images.push(stem.to_string());
-                        }
-                    }
+        let entries = match std::fs::read_dir(&images_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(images),
+            Err(error) => return Err(VmError::Io(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(VmError::Io)?;
+            let path = entry.path();
+            if entry.file_type().map_err(VmError::Io)?.is_file() && is_lima_disk_image(&path) {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    images.push(stem.to_string());
                 }
             }
         }
@@ -1262,6 +1264,37 @@ mod tests {
         // Unknown statuses map to Error.
         assert_eq!(parse_lima_status("SomeUnknownState"), VmState::Error);
         assert_eq!(parse_lima_status(""), VmState::Error);
+    }
+
+    #[test]
+    #[serial(lima_image_import_env)]
+    fn lima_image_inventory_and_probe_propagate_store_errors() {
+        let log_path = lima_test_log_path("lima-image-inventory-fails-closed");
+        let temp = tempfile::tempdir().expect("create Lima inventory fixture");
+        let invalid_store = temp.path().join("images");
+        std::fs::write(&invalid_store, b"not a directory")
+            .expect("create invalid Lima image-store fixture");
+        let _images_dir = EnvVarGuard::set("AH_LIMA_IMAGES_DIR", &invalid_store);
+        let orch = LimaOrchestrator {
+            limactl_path: "/nonexistent/limactl".to_string(),
+        };
+
+        let inventory_error = orch
+            .list_images()
+            .expect_err("failed Lima inventory must not become a partial list");
+        let probe_error = orch
+            .image_exists("ah-project-image")
+            .expect_err("failed Lima probe must not become authoritative absence");
+        append_lima_test_log(
+            &log_path,
+            format!("inventory_error={inventory_error:#}\nprobe_error={probe_error:#}"),
+        );
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        assert!(
+            matches!(inventory_error, VmError::Io(_)) && matches!(probe_error, VmError::Io(_)),
+            "Lima inventory uncertainty must remain an I/O error; log={} ({log_size} bytes)",
+            log_path.display()
+        );
     }
 
     /// Verify that [`LimaOrchestrator::parse_list_json`] correctly parses

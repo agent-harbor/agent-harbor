@@ -1829,7 +1829,10 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             HostFsMetadata::InMemory(_) => None,
             HostFsMetadata::Persistent(store) => Some(
                 store
-                    .claim_for_gc_if_not_in_use(id.as_str())
+                    .claim_for_gc_if_not_in_use(
+                        id.as_str(),
+                        starting_point.artifact.as_ref().map(|artifact| artifact.id.as_str()),
+                    )
                     .await
                     .with_context(|| format!("claim starting point {id} for deletion"))?
                     .ok_or_else(|| {
@@ -1866,10 +1869,20 @@ impl StartingPointProvider for HostFsStartingPointProvider {
                     bail!("starting point metadata changed during delete: {id}");
                 }
             }
-            HostFsMetadata::Persistent(store) => store
-                .delete(id.as_str())
-                .await
-                .with_context(|| format!("finalize starting point metadata deletion {id}"))?,
+            HostFsMetadata::Persistent(store) => {
+                let claim = claim.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("missing persistent deletion claim for starting point {id}")
+                })?;
+                let finalized =
+                    store.delete_gc_claim(id.as_str(), claim).await.with_context(|| {
+                        format!("finalize exact starting point metadata deletion claim {id}")
+                    })?;
+                if !finalized {
+                    bail!(
+                        "provider snapshot was deleted but the exact metadata claim changed before finalization: {id}"
+                    );
+                }
+            }
         }
         Ok(())
     }

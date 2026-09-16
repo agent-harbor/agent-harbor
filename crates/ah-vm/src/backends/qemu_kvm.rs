@@ -1256,17 +1256,20 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         let mut images = Vec::new();
 
         // Check for images in the base directory's "images" subdirectory.
+        // Missing storage is an authoritative empty inventory; every other
+        // inspection error must propagate so GC cannot treat uncertainty as
+        // proof that all provider images disappeared.
         let images_dir = self.base_dir.join("images");
-        if images_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&images_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if entry.file_type().is_ok_and(|file_type| file_type.is_file())
-                        && is_disk_image(&path)
-                    {
-                        images.push(path.to_string_lossy().into_owned());
-                    }
-                }
+        let entries = match fs::read_dir(&images_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(images),
+            Err(error) => return Err(VmError::Io(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(VmError::Io)?;
+            let path = entry.path();
+            if entry.file_type().map_err(VmError::Io)?.is_file() && is_disk_image(&path) {
+                images.push(path.to_string_lossy().into_owned());
             }
         }
 
@@ -2106,6 +2109,12 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             Err(VmError::NotFound(_)) => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    fn image_references_equivalent(&self, left: &str, right: &str) -> Result<bool, VmError> {
+        let left = self.resolve_image_path(left)?;
+        let right = self.resolve_image_path(right)?;
+        Ok(left == right)
     }
 
     fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
@@ -5095,6 +5104,27 @@ exit 17
         };
         orch.import_image(&source, "ah-exact-hit").expect("import qcow2 fixture");
         let image_path = orch.resolve_image_path("ah-exact-hit").expect("resolve imported image");
+        orch.import_image(&source, "ah-distinct-hit")
+            .expect("import distinct qcow2 fixture");
+        let distinct_path = orch
+            .resolve_image_path("ah-distinct-hit")
+            .expect("resolve distinct imported image");
+        assert!(
+            orch.image_references_equivalent("ah-exact-hit", image_path.to_str().unwrap())
+                .expect("compare alias with canonical provider path"),
+            "provider alias and canonical inventory path must identify the same image; log={}",
+            log_path.display()
+        );
+        assert!(
+            !orch
+                .image_references_equivalent(
+                    image_path.to_str().unwrap(),
+                    distinct_path.to_str().unwrap(),
+                )
+                .expect("compare distinct canonical provider paths"),
+            "distinct provider paths must never compare equivalent; log={}",
+            log_path.display()
+        );
         fs::set_permissions(&image_path, fs::Permissions::from_mode(0o000))
             .expect("make image content unreadable");
 
@@ -5156,6 +5186,32 @@ exit 17
                  direct_symlink=true\nlisted_images={listed_images:?}",
                 image_path.display()
             ),
+        );
+    }
+
+    #[test]
+    fn qemu_image_inventory_propagates_non_missing_store_errors() {
+        let log_path = qemu_test_log_path("qemu-image-inventory-fails-closed");
+        let temp = tempfile::tempdir().expect("temp QEMU inventory store");
+        let base_dir = temp.path().join("store");
+        fs::create_dir_all(&base_dir).expect("create QEMU base directory");
+        fs::write(base_dir.join("images"), b"not a directory")
+            .expect("create invalid image-store fixture");
+        let orch = QemuKvmOrchestrator {
+            base_dir,
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+
+        let error = orch
+            .list_images()
+            .expect_err("non-directory image storage must not become an empty inventory");
+        append_qemu_test_log(&log_path, format!("inventory_error={error:#}"));
+        let log_size = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        assert!(
+            matches!(error, VmError::Io(_)),
+            "inventory uncertainty must propagate as an I/O error; log={} ({log_size} bytes)",
+            log_path.display()
         );
     }
 

@@ -532,6 +532,43 @@ ah gc starting-points --known-repos "https://github.com/org/repo1,https://github
 ah gc starting-points --json
 ```
 
+### Local Image-Store GC
+
+`ah vm gc` reconciles a selected local VM or devcontainer image store with the
+active Layer-3 and Layer-4 image-artifact records in the local starting-point
+database. This is distinct from `ah gc starting-points`: it applies native
+image retention (`--keep` and `--older-than`), cleans backend-owned interrupted
+image operations, and removes catalog rows whose provider-native image no
+longer exists.
+
+Reconciliation is scoped to the selected backend. A local VM record's provider
+and `local-vm` execution-environment name must both identify that backend. OCI
+reconciliation currently requires an `oci` provider and the selected
+`devcontainer`/`docker` backend. Records for cloud providers, unselected local
+providers, non-image starting points, base images, and artifacts used by active
+or resumable sessions are not removed.
+
+Use `--dry-run` before applying cleanup:
+
+```bash
+ah vm --orchestrator qemu --json gc --keep 3 --dry-run
+ah vm --orchestrator qemu --json gc --keep 3
+```
+
+Dry-run reports native image candidates, interrupted-operation residue, stale
+metadata records, and inspection failures without creating GC claims or
+deleting provider/catalog state. Apply mode atomically claims each catalog row,
+checks session use again, and re-probes provider state before removal. A
+provider inspection error leaves the row and image unchanged. A failed native
+deletion restores the exact claim; successful deletion finalizes only that
+claim.
+
+JSON output includes `image_candidate_count`,
+`metadata_residue_candidate_count`, `metadata_residue_removed`,
+`metadata_records_removed`, and identity-bearing failure entries. Human-readable
+output names affected records and ends with candidate, deletion, metadata, and
+failure counts. Repeating a successful run is idempotent.
+
 ---
 
 ## Architecture (Developer Reference)

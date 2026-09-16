@@ -3010,6 +3010,30 @@
 
 *** Implementation Details
 
+     Increment delivered 2026-09-16:
+     - =ah vm gc= now reconciles selected local VM image inventory, plus the
+       Docker OCI image store, with active Layer-3/Layer-4 catalog ownership.
+       Dry-run reports missing-provider metadata without creating claims or
+       deleting state; apply atomically claims each row, re-probes provider
+       state, and finalizes only the exact claim token.
+     - Native retention deletion carries matching catalog records through the
+       same fence. Provider deletion failure restores exact claims, successful
+       deletion removes matching metadata, and active/resumable sessions,
+       unselected providers, cloud images, non-image rows, and base images stay
+       outside the cleanup set. QEMU alias and canonical-path references use
+       the backend's resolver rather than basename matching.
+     - JSON and table output now expose metadata identities, counts, and
+       failures. The production CLI regression drives the real =ah= binary,
+       SQLite store, and Docker orchestrator against a faithful fake Docker
+       executable, then verifies =starting-points list/status= become truthful
+       and a repeat run is empty.
+     - Deterministic SQLite/mock regressions cover dry-run, apply,
+       idempotence, provider/cloud scoping, inventory and probe uncertainty,
+       exact claim finalization, post-claim provider races, failed and
+       successful native deletion, QEMU provider-reference equivalence, and
+       active-session protection. No live provider cleanup is claimed by this
+       increment.
+
      Increment delivered 2026-08-22:
      - Added typed `SnapshotPresence::{Present, Missing}` to
        `FsSnapshotProvider`; unsupported providers return Err by default.
@@ -5384,6 +5408,16 @@
          finalize/import/tag operations before deleting. Automated process
          crash injection and an apply run against this retained forensic
          artifact remain outstanding.
+       - Partial: local =ah vm gc= now reconciles persisted Layer-3/Layer-4
+         QEMU and Docker ownership rows against the selected backend inventory.
+         Missing-provider rows use an exact atomic claim plus post-claim probe;
+         native retention deletion removes associated metadata only after a
+         successful delete and restores exact claims on provider failure.
+         SQLite/mock tests cover inventory/probe failures, provider races,
+         active sessions, scoping, native success/failure, and idempotence; a
+         production-binary/fake-Docker test verifies list/status correction.
+         Applying this to the retained live QEMU catalog is intentionally not
+         claimed here and remains part of live validation.
      - [-] WebUI/TUI/API validation: artifact status, build progress, selected artifact, and GC status are visible
        - Partial: REST branch-maintenance status exposes the completed build
          result and artifact; the Task Details ViewModel preserves
