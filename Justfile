@@ -6813,6 +6813,10 @@ computer-use-smoke:
 computer-use-fixtures-smoke:
     tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh
 
+# Smoke test: verify the Appium Mac2 driver is Nix-pinned and loads without network access
+computer-use-macos-appium-mac2:
+    tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh

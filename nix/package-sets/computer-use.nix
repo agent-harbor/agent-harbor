@@ -64,15 +64,29 @@
         patches = (old.patches or [ ]) ++ [ ../patches/wlrctl-ah-managed-pointer.patch ];
       });
 
+      # Version of the macOS Mac2 (XCTest/WebDriverAgentMac) Appium driver
+      # vendored by nix/npm/appium.  Declared here so the flake stays the single
+      # source of truth for the version; the build below asserts that the
+      # lockfile actually resolved to it, so the two cannot drift silently.
+      appiumMac2DriverVersion = "4.3.5";
+
       # Appium 3 — cross-platform desktop/mobile automation server.
       # The lockfile under nix/npm/appium keeps the runtime offline and
       # reproducible instead of asking npx to resolve packages at runtime.
-      appium = pkgs.buildNpmPackage rec {
+      #
+      # Appium drivers are normally added at run time with
+      # `appium driver install <name>`, which downloads from npm on first use
+      # and pins nothing.  That is incompatible with a hermetic runtime, so the
+      # macOS Mac2 driver is vendored as an ordinary dependency of the same
+      # lockfile and registered into Appium's extension manifest during the
+      # build.  The built package therefore already contains the driver, and no
+      # invocation ever performs a network install.
+      appium = pkgs.buildNpmPackage {
         pname = "appium";
         version = "3.3.0";
 
         src = ../npm/appium;
-        npmDepsHash = "sha256-PKVsBoBk8l8/Nia0pwPWM2t8k7BS/u3cY6WqS+6YjSE=";
+        npmDepsHash = "sha256-OZVhlLQBGNmLsO9Fp95uxvhlypppZj8+ZSLEgCvhamw=";
 
         dontNpmBuild = true;
 
@@ -80,7 +94,54 @@
           runHook preInstall
           mkdir -p "$out/lib/appium" "$out/bin"
           cp -R node_modules package.json package-lock.json "$out/lib/appium/"
-          ln -s "$out/lib/appium/node_modules/.bin/appium" "$out/bin/appium"
+
+          mac2Root="$out/lib/appium/node_modules/appium-mac2-driver"
+          if [ ! -d "$mac2Root" ]; then
+            echo "appium-mac2-driver is missing from the vendored lockfile" >&2
+            exit 1
+          fi
+          mac2Version=$(
+            ${pkgs.nodejs}/bin/node -e \
+              'process.stdout.write(require(process.argv[1] + "/package.json").version)' \
+              "$mac2Root"
+          )
+          if [ "$mac2Version" != "${appiumMac2DriverVersion}" ]; then
+            echo "appium-mac2-driver version drift: the lockfile resolved" \
+                 "$mac2Version but nix pins ${appiumMac2DriverVersion}" >&2
+            exit 1
+          fi
+
+          # Generate Appium's extension manifest while the store path is still
+          # writable.  Appium auto-discovers extensions from APPIUM_HOME the
+          # first time it runs without one, so pointing it at the freshly
+          # installed tree registers the vendored driver with no network access
+          # — this build runs in the Nix sandbox, so a download would fail here
+          # rather than silently succeed.
+          export HOME="$TMPDIR"
+          APPIUM_HOME="$out/lib/appium" \
+            "$out/lib/appium/node_modules/appium/index.js" \
+            driver list --installed --json >"$TMPDIR/installed-drivers.json"
+          ${pkgs.nodejs}/bin/node -e '
+            const drivers = require(process.argv[1]);
+            const mac2 = drivers.mac2;
+            if (!mac2) {
+              throw new Error(
+                "Appium does not report mac2 as installed: " + JSON.stringify(drivers)
+              );
+            }
+            if (mac2.version !== process.argv[2]) {
+              throw new Error(
+                "the manifest registered mac2 " + mac2.version +
+                ", expected " + process.argv[2]
+              );
+            }
+          ' "$TMPDIR/installed-drivers.json" "${appiumMac2DriverVersion}"
+
+          substitute ${./appium-launcher.sh} "$out/bin/appium" \
+            --subst-var-by appiumRoot "$out" \
+            --subst-var-by shell "${pkgs.runtimeShell}" \
+            --subst-var-by coreutils "${pkgs.coreutils}"
+          chmod +x "$out/bin/appium"
           runHook postInstall
         '';
       };
@@ -208,7 +269,7 @@
           [
             pkgs.nodejs # Node.js runtime (pinned by nixpkgs)
             pkgs.electron # Electron shell (pinned by nixpkgs)
-            appium # Appium 3 automation server (3.3.0, via npx)
+            appium # Appium 3 automation server (3.3.0) with the pinned Mac2 driver
             # Keep Darwin cache-friendly, but use ffmpeg-full on Linux so the
             # x11grab input device required by `ah desktop screenshot` is on the
             # first ffmpeg found in PATH.
