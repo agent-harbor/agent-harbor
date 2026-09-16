@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Runs the yarn release vendored at .yarn/releases/, with the `node` the dev
+# environment provisioned.
+#
+# Why a vendored release and a shim rather than Corepack:
+#
+#   Corepack's `prepare yarn@<version> --activate` downloads yarn from the
+#   npm registry the first time it runs and writes it into a mutable,
+#   user-global location. That is a network fetch at environment setup, of a
+#   version named in package.json but not pinned by content, into a directory
+#   nothing else in this repository controls. The DIY environment then needed
+#   a fallback that HAND-WROTE a yarn.cmd shim, because some Windows/Corepack
+#   combinations do not materialise one even after prepare+activate.
+#
+#   A vendored release is pinned by content, reviewable in a diff, identical
+#   on every machine, and needs no network at all. `yarnPath` in .yarnrc.yml
+#   points every other yarn entry point at the same file, so there is one
+#   yarn in play however it is invoked.
+#
+# This shim lives in dev-bin/ rather than being a package because it is not a
+# program: it is one line of dispatch onto a file inside this checkout.
+
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+release="${repo_root}/.yarn/releases/yarn-4.13.0.cjs"
+
+if [[ ! -f "${release}" ]]; then
+  echo "dev-bin/yarn: missing ${release}" >&2
+  echo "  The pinned yarn release is vendored in this repository; restore it" >&2
+  echo "  with 'git checkout -- .yarn/releases'." >&2
+  exit 127
+fi
+
+exec node "${release}" "$@"
