@@ -12,6 +12,7 @@
 //! Tests:
 //! - `ah_enroll_install_writes_toml_entry`
 //! - `ah_enroll_uninstall_wipes_identity_materials`
+//! - `ah_enroll_list_tags_row_provenance_at_the_cli_boundary`
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
@@ -181,5 +182,116 @@ fn ah_enroll_uninstall_wipes_identity_materials() {
         y_sentinel.exists(),
         "y sentinel was wiped at {}",
         y_sentinel.display()
+    );
+}
+
+/// Fleet Connect M0, higher-layer companion to
+/// `enroll::tests::test_enroll_list_renders_source_column`.
+///
+/// The unit test pins the two renderers; this one proves the rule survives
+/// being wired into the real binary, which is what the deliverable actually
+/// promises the user. Per
+/// `docs/contributors/Designing-Automated-Tests.md` ("then add a higher-layer
+/// test that proves the unit's fix shows up at the user-facing boundary"), the
+/// three things only this layer can check are:
+///
+/// 1. `ah enroll install` really stamps `source = "operator"` into
+///    `enrollments.toml` (Executor-Enrollment.md §2.4.4), rather than that
+///    merely being true of an in-memory `EnrollmentEntry`.
+/// 2. The real registry loader accepts a `source = "auto"` row — the shape the
+///    M1/M2 daemon will write — and does not reject the unknown-until-now key.
+/// 3. `ah enroll list` with no daemon listening reaches the on-disk fallback
+///    branch and tags both rows there.
+///
+/// No daemon is started, so the control-socket probe in `run_list` fails and
+/// the registry branch is the one under test; `XDG_RUNTIME_DIR` points at an
+/// empty temp dir precisely so no socket can be found.
+///
+/// @tag fleet-connect
+/// @spec specs/Public/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
+#[test]
+fn ah_enroll_list_tags_row_provenance_at_the_cli_boundary() {
+    let xdg_state = tempdir().expect("tempdir");
+    let xdg_runtime = tempdir().expect("tempdir");
+
+    let output = Command::new(ah_bin())
+        .args([
+            "enroll",
+            "install",
+            "--remote-server",
+            "https://ops.example",
+            "--name",
+            "ops",
+        ])
+        .env("XDG_STATE_HOME", xdg_state.path())
+        .env("XDG_RUNTIME_DIR", xdg_runtime.path())
+        .output()
+        .expect("ah enroll install must run");
+    assert!(
+        output.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // (1) The operator provenance is on disk, written by the real binary.
+    let toml_path = state_subdir(xdg_state.path()).join("enrollments.toml");
+    let body = fs::read_to_string(&toml_path).expect("read toml");
+    assert!(
+        body.contains("source = \"operator\""),
+        "`ah enroll install` must stamp operator provenance on disk: {body}"
+    );
+    assert!(
+        !body.contains("source = \"auto\""),
+        "`ah enroll install` must never write a daemon-owned row: {body}"
+    );
+
+    // (2) Append the row shape the daemon will write in M1/M2 and confirm the
+    // real loader accepts it.
+    fs::write(
+        &toml_path,
+        format!(
+            "{body}\n[[enrollment]]\nname = \"fleet\"\n\
+             remote-server = \"https://fleet.example\"\nsource = \"auto\"\n"
+        ),
+    )
+    .expect("append auto row");
+
+    // (3) The user-facing listing distinguishes the two.
+    let output = Command::new(ah_bin())
+        .args(["enroll", "list"])
+        .env("XDG_STATE_HOME", xdg_state.path())
+        .env("XDG_RUNTIME_DIR", xdg_runtime.path())
+        .output()
+        .expect("ah enroll list must run");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        output.status.success(),
+        "list failed: stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let ops_line = stdout
+        .lines()
+        .find(|line| line.starts_with("ops "))
+        .unwrap_or_else(|| panic!("no `ops` row in `ah enroll list` output:\n{stdout}"));
+    let fleet_line = stdout
+        .lines()
+        .find(|line| line.starts_with("fleet "))
+        .unwrap_or_else(|| panic!("no `fleet` row in `ah enroll list` output:\n{stdout}"));
+    assert!(
+        ops_line.contains("source=operator"),
+        "the operator row must be tagged at the CLI boundary: {ops_line}"
+    );
+    assert!(
+        fleet_line.contains("source=auto"),
+        "the daemon-managed row must be tagged at the CLI boundary: {fleet_line}"
+    );
+    assert!(
+        !ops_line.contains("source=auto"),
+        "the operator row must not be reported as daemon-managed: {ops_line}"
+    );
+    assert!(
+        fleet_line.contains("(daemon offline)"),
+        "this test must exercise the on-disk fallback branch, not a live daemon: {fleet_line}"
     );
 }

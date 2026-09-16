@@ -696,6 +696,9 @@ impl DaemonState {
                 spawned_secs: handle.spawned_secs(),
                 is_default: default.as_deref() == Some(name.as_str()),
                 last_error: status.last_error,
+                // §2.4.4: the row's provenance travels with its status so the
+                // CLI can distinguish daemon-owned rows from operator rows.
+                source: handle.entry.source,
             });
         }
         out

@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Land M0 — the stable device identity and the `source` provenance field on enrollment rows — since every later milestone keys off both.
+  :next_steps: M0 is landed: `ah-device-id` derives the stable device identity and `EnrollmentEntry.source` carries provenance. Next is M1 — the `executor.self_enroll` verb and the `POST /api/v1/executors/self-enroll` endpoint that mints a daemon-owned bootstrap token keyed by that `device_id`.
   :last_updated: 2026-09-16
-  :current_milestone: M0
+  :current_milestone: M1
   :executive_summary: Replaces explicit executor enrollment with daemon-owned automatic enrollment, reduces the user-facing choice to two resident-mode checkboxes, widens the tray to the whole fleet, and makes `ah session attach` work across machines.
   :END:
 
@@ -70,7 +70,7 @@
 
 ** M0: Device identity and enrollment-source provenance
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -83,46 +83,151 @@
     provenance the daemon cannot tell which rows it is allowed to tear down.
 
 *** Deliverables
-    - [ ] `device_id` derivation in `ah-domain-types` (or a new small crate):
+    - [X] `device_id` derivation in the new `ah-device-id` crate:
       `blake3(host_machine_id ‖ os_user_id ‖ "agent-harbor/device/v1")`
       truncated to 128 bits, hex-rendered, reading `/etc/machine-id` on Linux,
       `IOPlatformUUID` on macOS, `MachineGuid` on Windows
-    - [ ] Persisted random fallback under `$STATE/agent-harbor/device-id`
+    - [X] Persisted random fallback under `$STATE/agent-harbor/device-id`
       (mode 0600) for hosts with no readable machine id
-    - [ ] Human-facing device name defaulting to the hostname, overridable via
+    - [X] Human-facing device name defaulting to the hostname, overridable via
       `ah login --device-name`, never used as an identity
-    - [ ] `EnrollmentEntry.source: EnrollmentSource { Operator, Auto }` in
+    - [X] `EnrollmentEntry.source: EnrollmentSource { Operator, Auto }` in
       `ah-enroll-config`, defaulting to `Operator` when absent so existing
       `enrollments.toml` files load unchanged
-    - [ ] `ah enroll list` / `ah enroll status` render the source column and,
+    - [X] `ah enroll list` / `ah enroll status` render the source column and,
       for automatic rows, the reason a row is not connected
-    - [ ] Registry round-trip preserves `source` through the existing atomic
+    - [X] Registry round-trip preserves `source` through the existing atomic
       lock-guarded upsert path without disturbing operator rows
 
 *** Verification
     - test_name: test_device_id_is_stable_across_processes
       description: Two independent process invocations on the same host derive byte-identical device ids; a different OS user on the same host derives a different one
-      status: pending
+      status: passing
+      file: crates/ah-device-id/tests/device_id.rs
 
     - test_name: test_device_id_falls_back_to_persisted_random
       description: With the platform machine-id source unreadable, the id is generated once, persisted 0600, and reused verbatim on the next call
-      status: pending
+      status: passing
+      file: crates/ah-device-id/tests/device_id.rs
 
     - test_name: test_device_id_is_not_derivable_from_hostname_or_user
       description: Device ids for two hosts with identical hostname and username differ, and no plaintext hostname or username appears in the rendered id
-      status: pending
+      status: passing
+      file: crates/ah-device-id/tests/device_id.rs
 
     - test_name: test_enrollment_registry_roundtrips_source_field
       description: A registry containing both operator and auto rows round-trips through load/upsert/save with sources preserved and legacy rows defaulting to operator
-      status: pending
+      status: passing
+      file: crates/ah-enroll-config/src/lib.rs
 
     - test_name: test_enroll_list_renders_source_column
       description: `ah enroll list` output distinguishes daemon-managed rows from operator rows, and `ah enroll status` names the failure reason on a disconnected auto row
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/enroll/mod.rs
+
+    - test_name: ah_enroll_list_tags_row_provenance_at_the_cli_boundary
+      description: Higher-layer companion — the real `ah` binary stamps operator provenance into enrollments.toml, loads a daemon-written auto row, and tags both in `ah enroll list` output
+      status: passing
+      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs
 
 *** Out of scope
     - Anything that mints or redeems a token (M1)
     - Any daemon behavior change (M2)
+
+*** Implementation Details
+
+    **Crate placement.** The deliverable offered `ah-domain-types` "or a new
+    small crate"; the work landed in a new `crates/ah-device-id`.
+    `ah-domain-types` is a direct dependency of fifty-nine crates in this
+    workspace and a transitive dependency of a hundred and nineteen of the two
+    hundred and twenty-five, and it is deliberately free of platform probing,
+    so adding an `ioreg`/registry shell-out plus `blake3`, `rand_core` and
+    `gethostname` to it would have made half the workspace rebuild on any
+    change to the device-identity rules, for a type only the enrollment path
+    consumes. The new crate is one ~700-line module with eight runtime
+    dependencies (`blake3`, `hex`, `rand_core`, `serde`, `thiserror`,
+    `tracing`, `gethostname`, and `libc` on Unix) and exactly one dependent,
+    `ah-cli` — so the platform probing reaches nothing else.
+
+    **Derivation.** `DeviceId::derive` feeds the BLAKE3 hasher the machine id,
+    then the OS user id, then the literal `agent-harbor/device/v1`, and renders
+    the first sixteen digest bytes as lowercase hex. No separator is inserted
+    because §2.4.3's formula is a plain concatenation and because the platform
+    fixes the machine id's width on any given host, so the field boundary is
+    unambiguous for every pair of ids that could be compared. The `os_user_id`
+    is the numeric uid on Unix — stable across a `usermod -l` rename and
+    unspoofable from the environment, unlike `$USER` — and `%USERNAME%` on
+    Windows.
+
+    **Machine-id probe.** Linux reads `/etc/machine-id` and falls back to
+    `/var/lib/dbus/machine-id`; macOS parses `IOPlatformUUID` out of
+    `ioreg -rd1 -c IOPlatformExpertDevice`; Windows parses `MachineGuid` out of
+    `reg query HKLM\SOFTWARE\Microsoft\Cryptography`. Both output parsers are
+    compiled on every platform, not just their own, so they stay under test
+    wherever the suite runs — the macOS and Windows parsers are exercised by
+    unit tests against captured fixtures even on a Linux CI runner, and the
+    macOS-only `ioreg` invocation is the only line that is not.
+
+    **Fallback.** The persisted value at `$STATE/agent-harbor/device-id` is the
+    device id itself, not a substitute machine id: the file is named
+    `device-id`, and a random 128-bit value rendered as hex is already
+    indistinguishable in shape from a derived one, so nothing downstream has to
+    special-case a fallback host. It is written through a temp file that is
+    chmodded `0600` before the rename, so a racing reader never sees either a
+    partial id or a world-readable one. A malformed file is regenerated rather
+    than treated as fatal — a host that lost its fallback id is better served
+    by a fresh stable one than by a hard failure on every daemon start.
+
+    **Testability.** `DeviceIdentity::for_test` injects the machine-id source,
+    the OS user id and the fallback path, mirroring the `AutostartPaths::for_test`
+    precedent in `ah-tier1`; no test reads a real system location. The
+    cross-process guarantee is tested against a real second process by way of
+    the `device_id_probe` binary, because two calls inside one process would be
+    satisfied by a per-process random value memoised in a `OnceLock` — exactly
+    the bug the test exists to catch.
+
+    **Provenance.** `EnrollmentSource` defaults to `Operator`, which is both the
+    §2.3 default and the only thing a pre-M0 `enrollments.toml` could have
+    contained, so legacy files load unchanged. The three writers of operator
+    rows (`ah enroll install`, the deprecated `ah executor enroll`, and
+    `ah server bootstrap-from-carrier`) set it explicitly. `ah enroll install`
+    landing on an existing `auto` row therefore *promotes* it in place, which
+    is §2.4.4's documented escape hatch rather than an accident.
+
+    **Status rendering.** `EnrollmentStatus` gained a `#[serde(default)]`
+    `source` field so a client talking to a pre-Fleet-Connect daemon still
+    parses. `ah enroll status` annotates `not-connected-because=` on auto rows
+    only: an operator executor's disappearance is an operator alert (§6.7.1),
+    not something the CLI narrates on the daemon's behalf.
+
+    **Layering of the CLI coverage.** The renderer test is the lowest-layer
+    one: it drives `format_enrollment_list_line`,
+    `format_enrollment_status_line` and the daemon-offline
+    `format_registry_list_line` directly, which is where the rule is encoded.
+    `ah_enroll_list_tags_row_provenance_at_the_cli_boundary` is the
+    higher-layer companion Designing-Automated-Tests.md asks for: it runs the
+    real `ah` binary against a temp `XDG_STATE_HOME`, so it is the only test
+    that proves `ah enroll install` stamps `source = "operator"` onto disk,
+    that the real loader accepts the `source = "auto"` row the M1/M2 daemon
+    will write, and that `run_list` actually reaches the on-disk branch when no
+    daemon is listening. No LLM, server or daemon is involved because M0 adds
+    no runtime behavior for one to exercise — the milestone's first
+    daemon-driven acceptance test arrives with M1's mint.
+
+*** Key Source Files
+    - crates/ah-device-id/src/lib.rs - DeviceId, DeviceIdentity, MachineIdSource, the platform probes and their parsers, the persisted fallback, and resolve_device_name.
+    - crates/ah-device-id/src/bin/device_id_probe.rs - Diagnostic probe, and the second process the cross-process stability test spawns.
+    - crates/ah-device-id/tests/device_id.rs - The three device-identity verification tests.
+    - crates/ah-enroll-config/src/lib.rs - EnrollmentSource, EnrollmentEntry.source, and the registry round-trip verification test.
+    - crates/ah-cli/src/enroll/mod.rs - Source column, auto-row disconnect reason, daemon-offline fallback rendering, and the CLI verification test.
+    - crates/ah-cli/src/enroll/control_protocol.rs - Provenance carried on EnrollmentStatus over the daemon control protocol.
+    - crates/ah-cli/src/server/enrollment_agent.rs - Daemon-side status snapshot carries the row's provenance.
+    - crates/ah-cli/src/login/mod.rs - Device name defaults to the hostname and is persisted in session.json.
+    - crates/ah-cli/src/executor/mod.rs - Deprecated operator-row writer, now explicit about its operator provenance.
+    - crates/ah-cli/src/server/bootstrap_from_carrier.rs - Carrier-seeded operator-row writer, now explicit about its operator provenance.
+    - crates/ah-cli/tests/ah_enroll_cli_tests.rs - Higher-layer verification test driving the real `ah enroll install` / `ah enroll list` binary.
+    - crates/ah-cli/tests/enrollment_pool_multiplexer.rs - Existing daemon fixture updated for the new field.
+    - crates/ah-cli/tests/enrollment_daemon_reconnect.rs - Existing daemon fixture updated for the new field.
 
 ** M1: `executor.self_enroll` and the self-enroll endpoint
    :PROPERTIES:
