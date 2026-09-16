@@ -99,6 +99,30 @@ import repro_dsl_stdlib/packages/postgresql
 import repro_dsl_stdlib/packages/piper
 import repro_dsl_stdlib/packages/taplo
 import repro_dsl_stdlib/packages/cargo_sort
+import repro_dsl_stdlib/packages/wix
+
+# The coding-agent interfaces and their realizations live in a separate
+# federated catalog, `reprobuild-llm-agent-packages`, checked out as a
+# sibling of this repository by the workspace manifest.
+#
+# Imported by a path RELATIVE TO THIS FILE, and a `config.nims` adding the
+# sibling to the search path would not work: the interface extractor
+# generates its runner in a temp directory and compiles THAT, so Nim reads a
+# `config.nims` from the temp dir rather than from this repository. A
+# relative import resolves against the importing file, which is this one, so
+# it is unaffected.
+#
+# Hyphenated directory names need the quoted form; the directory name is the
+# public package name and renaming it to suit Nim would make the selector a
+# developer types differ from the directory it resolves to.
+import "../reprobuild-llm-agent-packages/packages/interfaces/claude-code/repro" as claudeCodeInterface
+import "../reprobuild-llm-agent-packages/packages/interfaces/codex/repro" as codexInterface
+import "../reprobuild-llm-agent-packages/packages/interfaces/goose/repro" as gooseInterface
+import "../reprobuild-llm-agent-packages/packages/interfaces/opencode/repro" as opencodeInterface
+import "../reprobuild-llm-agent-packages/packages/vendor/claude-code/repro" as claudeCodeVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/codex/repro" as codexVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/goose/repro" as gooseVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/opencode/repro" as opencodeVendor
 
 package agentHarbor:
   ## Pinned, content-addressed realizations out of the Reprobuild store.
@@ -189,6 +213,18 @@ package agentHarbor:
     "taplo >=0.10"
     "cargo-sort >=2"
 
+    ## The WiX toolset electron-builder's MSI target expects, pinned to the
+    ## byte-identical artifact it would otherwise download at build time.
+    "wix"
+
+    ## The coding agents this project drives. env.ps1 hard-fails when any of
+    ## its shims is missing, because the acp-client-runs-scenario and
+    ## launcher-commands suites exec them by name.
+    "claude-code >=2.1"
+    "codex >=0.154"
+    "goose >=1.50"
+    "opencode >=1.18"
+
   devEnv:
     ## ---------------------------------------------------------------
     ## Repository-local PATH entries.
@@ -250,6 +286,48 @@ package agentHarbor:
     ## version-coupled to the Playwright package, and cheap to re-fetch.
     setEnv "PLAYWRIGHT_BROWSERS_PATH",
       projectRoot / ".repro" / "playwright-browsers"
+
+    ## ---------------------------------------------------------------
+    ## WinFsp — located, for the same reason MSVC is.
+    ## ---------------------------------------------------------------
+    ##
+    ## WinFsp is a KERNEL-MODE filesystem driver. A driver is loaded by the
+    ## OS from a signed, machine-wide install; it cannot run out of a
+    ## content-addressed prefix in a user's store, so there is nothing for a
+    ## package to realize. This is a genuine platform constraint rather than
+    ## an unpackaged dependency, and the difference matters for coverage
+    ## reporting: no future milestone will "finish" WinFsp by pinning a
+    ## tarball.
+    ##
+    ## What the dev env can do is find the user-mode half — ``winfsp-x64.dll``
+    ## and the launcher live in the install's ``bin`` — put it on PATH, and
+    ## say precisely what is missing when it is not installed. Without that,
+    ## the AgentHarborFS WinFSP transport cases SKIP, and a skipped test
+    ## reports green while proving nothing.
+    ##
+    ## Both roots are probed because the installer's target depends on the
+    ## host architecture: x64 installs under Program Files (x86), arm64 under
+    ## Program Files.
+    when defined(windows):
+      block winfspProbe:
+        var winfspBin = ""
+        for programFiles in ["C:/Program Files (x86)", "C:/Program Files"]:
+          let candidate = programFiles / "WinFsp" / "bin"
+          if dirExists(candidate):
+            winfspBin = candidate
+            break
+        if winfspBin.len > 0:
+          prependPath "PATH", winfspBin
+        else:
+          diagnostic(
+            "WinFsp is not installed, so AgentHarborFS cannot mount and the " &
+            "WinFSP transport cases will skip rather than run. It is a " &
+            "kernel-mode driver, so it cannot be provisioned into the " &
+            "Reprobuild store — install it machine-wide from " &
+            "https://github.com/winfsp/winfsp/releases (the version this " &
+            "repository targets is in scripts/windows-devenv/" &
+            "toolchain-versions.env as DIY_WINFSP_VERSION).",
+            dedsWarning)
 
     ## ``AH_DEV_MODE`` selects the worktree-isolated daemon paths. The nix
     ## dev shell exports it from its ``shellHook`` and ``scripts/nix-env.sh``
