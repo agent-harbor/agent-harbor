@@ -873,6 +873,11 @@
       status: passing
       file: Justfile
 
+    - test_name: just computer-use-macos-xcode-toolchain
+      description: Smoke test (=tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh=). Assert that the dev shell satisfies both halves of the DEVELOPER_DIR conflict at once, since either is trivially restored by breaking the other. Xcode half: a full Xcode developer dir resolves, it is a genuine Xcode bundle (CFBundleIdentifier =com.apple.dt.Xcode=, the same identity check appium-xcode applies), =xcodebuild= on PATH is the =dev-bin= shim, plain =xcodebuild -version= reports Xcode >= 13 with no caller-supplied environment, a stub toolchain confirms the shim hands its child the Xcode =DEVELOPER_DIR= and no =SDKROOT= at all, and =appium driver doctor mac2= reports zero required fixes (which only passes if the =bin/appium= launcher itself corrects the variable, because appium-xcode reads =process.env.DEVELOPER_DIR= in-process). Nix-SDK half: the ambient =DEVELOPER_DIR= and =SDKROOT= still point into =/nix/store=, =xcrun --sdk macosx= still resolves there without "unable to find sdk: 'macosx'" (SC23 B4), a real =cc= link still stamps the pinned SDK version into =LC_BUILD_VERSION=, and =xcodebuild= resolves an SDK that is not the Nix one so an Xcode compiler is never paired with a foreign SDK. Verified non-vacuous by repointing the dev shell's =DEVELOPER_DIR= at Xcode (3 failures, including the Mach-O reading SDK 26.2 instead of 15.5) and by removing the shim (4 failures).
+      status: passing
+      file: Justfile
+
     - test_name: e2e_macos_current_user_tree_query_against_appkit_fixture
       description: Integration test. On a managed macOS runner, launch the AppKit fixture in the current user session, call `desktop_get_tree`, and assert the normalized tree contains the expected root, labels, buttons, and role names. Construct by using the real Mac2 session end to end on the actual runner image.
       status: pending
@@ -955,22 +960,82 @@
      Node 24.15.0) with identical results, which is the runtime the deliverable
      names.
 
-     *Known blocker for deliverables 2 and 3: XCTest is unreachable from the dev
-     shell.* Loading the driver is not the same as creating a Mac2 session —
-     Mac2 builds and runs the WebDriverAgentMac XCTest bundle through
-     =xcodebuild=. Inside the dev shell =nix/devshell.nix= exports
+**** Dev-shell access to the Xcode toolchain (resolved)
+
+     Loading the driver is not the same as creating a Mac2 session — Mac2 builds
+     and runs the WebDriverAgentMac XCTest bundle through =xcodebuild=, and that
+     was unreachable from the dev shell. =nix/devshell.nix= exported
      =DEVELOPER_DIR= as the SDK-only derivation =apple-sdk-15.5=, which contains
-     no toolchain, so =xcodebuild -version= fails with =error: tool 'xcodebuild'
-     not found= and =appium driver doctor mac2= reports two required fixes
+     no toolchain, so =xcodebuild -version= failed with =error: tool 'xcodebuild'
+     not found= and =appium driver doctor mac2= reported two required fixes
      ("Manually install Xcode and configure the active developer directory",
      "Install Xcode 13+ or upgrade the existing setup"). Unsetting =DEVELOPER_DIR=
-     does not help, because the machine's =xcode-select= default is
-     =/Library/Developer/CommandLineTools=, which also has no =xcodebuild=. With
-     =DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer= the same doctor
-     run reports =0 required fixes= (=xcodebuild= 26.2 ≥ 13), leaving only the
-     optional =automationmodetool= item. So the toolchain exists on the host and
-     only the dev shell's =DEVELOPER_DIR= hides it; resolving that is a
-     =nix/devshell.nix= decision and was deliberately left out of this change.
+     did not help either, because the machine's =xcode-select= default is
+     =/Library/Developer/CommandLineTools=, which also has no =xcodebuild=. The
+     same defect broke =build-agent-harbor-xcode=, the one recipe that invokes
+     =xcodebuild= directly. The other macOS build recipes
+     (=build-agentharborfs-extension-{debug,universal}=,
+     =build-fskit-test-host=) turned out to drive =swift build=, not
+     =xcodebuild=, and already carried their own copies of the system-toolchain
+     workaround; =just build-agentharborfs-extension-debug= completes and emits
+     =AgentHarborFSKitExtension.appex=.
+
+     *Why the export could not simply be repointed at Xcode.* =DEVELOPER_DIR= is
+     not only an =xcrun= hint. The Nix cc-wrapper's
+     =nix-support/darwin-sdk-setup.bash= *derives* =SDKROOT= from it
+     (=SDKROOT="$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"=)
+     on every =cc=/=clang= invocation, overwriting whatever the caller set. So
+     =DEVELOPER_DIR= — not =SDKROOT= — decides the sysroot of every compile and
+     link in the workspace. Measured with a one-file cargo crate whose build
+     script uses the workspace's =cc-rs= 1.2.63, reading the SDK the linker
+     stamps into the Mach-O (=LC_BUILD_VERSION sdk=):
+
+     - =DEVELOPER_DIR=<nix apple-sdk_15>=, =SDKROOT=<nix>= — embeds SDK *15.5*,
+       no "unable to find sdk" (this is what ships).
+     - =DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer=, =SDKROOT=<nix>=
+       — embeds SDK *26.2*. A blanket repoint therefore moves the entire Rust
+       workspace off the pinned SDK, silently.
+     - =SDKROOT=<nix>= with =DEVELOPER_DIR= unset — embeds SDK *14.4*, the
+       cc-wrapper's own hardcoded default. =SDKROOT= alone does not hold the pin.
+     - both unset — SDK *14.4* and one "unable to find sdk: 'macosx'", the
+       symptom the SC23 B4 export was added to prevent.
+
+     *Shape of the fix: keep the pin ambient, scope Xcode per invocation.* The
+     =DEVELOPER_DIR=/=SDKROOT= exports are unchanged, so cargo is bit-for-bit
+     unaffected. The dev shell additionally resolves the system Xcode once at
+     entry and publishes it as =AH_XCODE_DEVELOPER_DIR= (the same
+     shell-entry-cached pattern as =AH_TEST_FUSE_UNAVAILABLE=), and two
+     consumers apply it to their own process only:
+
+     - =dev-bin/xcodebuild= — =dev-bin= is already first on =PATH=, so this shim
+       intercepts every =xcodebuild= call, including the ones
+       =appium-mac2-driver= makes through =fs.which('xcodebuild')=. It sets
+       =DEVELOPER_DIR= to the real Xcode and *unsets* =SDKROOT=, so Xcode picks
+       its own matching SDK; leaving the Nix SDK in place would pair an
+       Xcode-versioned compiler with a foreign SDK, which Objective-C tolerates
+       but Swift rejects with =no such module 'SwiftShims'=, and the repo's Xcode
+       projects are Swift.
+     - =nix/package-sets/appium-launcher.sh= — a =PATH= shim cannot reach
+       Appium's own Xcode check: =appium-xcode='s =getPath()= reads
+       =process.env.DEVELOPER_DIR= directly and, once it is set, never consults
+       =xcode-select=, so the doctor failed in-process before spawning anything.
+       The launcher that already exists to project =APPIUM_HOME= now corrects
+       =DEVELOPER_DIR=/=SDKROOT= for the Appium process and everything it spawns.
+
+     Resolution order lives in =scripts/lib/system-xcode.sh=, shared with
+     =scripts/system-swift-build.sh= so the two cannot drift: honour an explicit
+     =AH_XCODE_DEVELOPER_DIR=, else the machine's own =xcode-select= selection,
+     else an installed =/Applications/Xcode*.app=. The probe must run with
+     =DEVELOPER_DIR= and =SDKROOT= unset, because =xcode-select -p= *echoes*
+     =$DEVELOPER_DIR= and would otherwise report the Nix path back.
+
+     *Measured, on macOS 26.5 / arm64 with Xcode 26.2.* In the dev shell with no
+     caller-supplied environment: =xcodebuild -version= prints =Xcode 26.2 / Build
+     version 17C52=; =appium driver doctor mac2= reports =0 required fixes
+     needed, 1 optional fix possible= (only the =automationmodetool= item);
+     =xcrun --sdk macosx --show-sdk-path= still resolves inside =/nix/store=; a
+     trivial link still carries =LC_BUILD_VERSION sdk 15.5=; and =xcodebuild -sdk
+     macosx -version Path= resolves =MacOSX26.2.sdk=, never the Nix SDK.
 
 *** Key Source Files
     - =nix/npm/appium/package.json= — vendored Appium runtime dependencies (=appium=, =appium-mac2-driver=)
@@ -978,10 +1043,14 @@
     - =nix/package-sets/computer-use.nix= — =appium= derivation, Mac2 version pin, build-time manifest generation
     - =nix/package-sets/appium-launcher.sh= — APPIUM_HOME projection wrapper installed as =bin/appium=
     - =tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh= — pin and offline-launch smoke test
-    - =Justfile= — =computer-use-macos-appium-mac2= target
+    - =nix/devshell.nix= — Nix-SDK pin (SC23 B4) and =AH_XCODE_DEVELOPER_DIR= resolution at shell entry
+    - =scripts/lib/system-xcode.sh= — shared system/Xcode developer-dir resolver
+    - =dev-bin/xcodebuild= — per-invocation Xcode toolchain shim (=dev-bin= is first on =PATH=)
+    - =tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh= — Xcode-works / SDK-still-pinned smoke test
+    - =Justfile= — =computer-use-macos-appium-mac2=, =computer-use-macos-xcode-toolchain= targets
 
 *** Outstanding Tasks
-    - [ ] Decide how Mac2 sessions reach a real =xcodebuild=; the dev shell's SDK-only =DEVELOPER_DIR= currently blocks WebDriverAgentMac.
+    - [X] Decide how Mac2 sessions reach a real =xcodebuild=. Resolved: the dev shell keeps =DEVELOPER_DIR= on the Nix SDK (it is what selects the sysroot for every cargo build) and gives Xcode tooling the real toolchain per invocation, via =dev-bin/xcodebuild= and the =bin/appium= launcher. See "Dev-shell access to the Xcode toolchain (resolved)" above.
     - [ ] Keep the current-user contract green before broadening macOS isolated-session features.
 
 ** M3.b1: macOS custom speech synthesis provider
