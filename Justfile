@@ -2309,9 +2309,19 @@ build-cgroup-test-binaries:
 build-overlay-test-binaries:
     cargo build {{CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS}}
 
-# Build interpose shim test binaries (agentharborfs-e2e-test-helper)
+# Build interpose shim test binaries (agentharborfs-e2e-test-helper).
+#
+# Uses CARGO_DEBUG_ENV — the same profile/incremental settings the
+# `test-*` recipes use — because the tests that consume these artifacts
+# (notably `just test-rust-package-focused ah-cli`) run under it. Without
+# it, alternating between this recipe and a test recipe invalidates the
+# whole dependency graph each way: the two disagree on
+# CARGO_PROFILE_DEV_DEBUG / CARGO_INCREMENTAL, so every switch triggers a
+# full rebuild of everything downstream of the shared dependencies. That
+# is measurement hazard #1 in docs/AgentHarborFS-Overhead-Research-Log.md,
+# and this is its fix rather than a note telling readers to work around it.
 build-interpose-test-binaries:
-    cargo build \
+    {{CARGO_DEBUG_ENV}} cargo build \
       {{CARGO_BUILD_AGENTHARBORFS_INTERPOSE_TEST}} \
       {{CARGO_BUILD_AGENTHARBORFS_DAEMON}} \
       {{CARGO_BUILD_AGENTHARBORFS_INTERPOSE_SHIM}}

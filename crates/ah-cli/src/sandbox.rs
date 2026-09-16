@@ -2673,8 +2673,29 @@ impl SandboxRunArgs {
             // to NTFS (AgentHarborFS.md:127-134 no-passthrough invariant), which
             // is exactly the leak `windows_sandbox_agentharborfs_auto_does_not_leak_writes`
             // catches when only the AgentHarborFsInterpose branch was wired here.
-            let needs_interpose_plumbing =
-                agentharborfs_windows_mode && workspace_path != prepared_workspace.exec_path;
+            //
+            // The condition is the **mode**, not the shape of `exec_path`.
+            // It used to be `agentharborfs_windows_mode && workspace_path
+            // != prepared_workspace.exec_path`, using "the workspace is
+            // not where the child will run" as a proxy for "the shim has
+            // to redirect". That proxy held only by accident: the Windows
+            // provider always returned an `exec_path` inside the WinFsp
+            // mount, so the inequality was always true. The moment
+            // interpose mode stopped mounting a volume it did not need
+            // and started returning the real workspace path
+            // (`AgentHarborFsProvider::prepare_windows_interpose_workspace`),
+            // the proxy went false, the daemon was never spawned, the
+            // shim came up with `pipe=<unset> workdir=<unset>` and every
+            // hook fell through to NTFS — caught immediately by
+            // `e2e_windows_sandbox_interpose_no_safety_net_still_isolates`
+            // as a write leaking to the host workspace.
+            //
+            // The real invariant is simpler and does not depend on path
+            // shapes: on Windows the injected shim IS the redirection
+            // mechanism for every AgentHarborFS transport, so every such
+            // session needs the daemon and the `AGENTHARBORFS_INTERPOSE_*`
+            // environment, full stop.
+            let needs_interpose_plumbing = agentharborfs_windows_mode;
             // Host-side path of the workspace-scoped TMPDIR created below,
             // remembered so teardown can remove it again.  The directory is
             // created on the HOST workspace purely so the logical path
@@ -2844,6 +2865,47 @@ impl SandboxRunArgs {
                     "AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL".to_string(),
                     if respell_allowed { "1" } else { "0" }.to_string(),
                 ));
+
+                // T8's per-file KBP fallback
+                // (`AgentHarborFS-Core-Testing.md`:19,
+                // `AgentHarborFS-Core.md:54`): when `fd_open` declines
+                // forwarding for one file with `FORWARDING_UNAVAILABLE`,
+                // the shim opens that file through the mounted
+                // AgentHarborFS volume instead of failing.
+                //
+                // On Windows the shim reaches the mount by letting the
+                // ORIGINAL path through to the unhooked API: with the
+                // §5.8 device map installed, `D:\ws\big.bin` resolves via
+                // `\??\D:` into the branch, i.e. into AgentHarborFS. With
+                // the map absent, that same call reaches the HOST
+                // workspace — a sandbox escape. So the permission is
+                // handed over only when we actually installed the map for
+                // the workspace's own drive, and we hand over the NT
+                // target as well so the shim can *verify* the redirect is
+                // live in its own process (`QueryDosDeviceW`) rather than
+                // trusting this variable. See the shim's
+                // `windows::kbp_fallback` module for the gate.
+                if let Some(ref overlay) = winfsp_overlay_map {
+                    // Same spelling rule `build_winfsp_overlay_device_map`
+                    // uses to key the map, so the two cannot disagree about
+                    // which drive the workspace is on. A disagreement would
+                    // either withhold the permission from a session that
+                    // has a map or — worse — hand it to one that does not.
+                    if let Some(ws_drive) = workspace_drive_letter(&workspace_path) {
+                        if let Some(redirect) =
+                            overlay.drives.iter().find(|d| d.drive.eq_ignore_ascii_case(&ws_drive))
+                        {
+                            env_vars.push((
+                                "AGENTHARBORFS_INTERPOSE_KBP_DRIVE".to_string(),
+                                redirect.drive.clone(),
+                            ));
+                            env_vars.push((
+                                "AGENTHARBORFS_INTERPOSE_KBP_DEVICE".to_string(),
+                                redirect.overlay_target.clone(),
+                            ));
+                        }
+                    }
+                }
 
                 tracing::info!(
                     target: "ah::sandbox::agentharborfs",
@@ -5916,11 +5978,58 @@ fn spawn_windows_interpose_daemon(
     // Backstore root for HostFs mode.  TempDir is dropped with the
     // WindowsInterposeDaemon struct, so it survives until the sandbox child
     // exits and is cleaned up afterwards.
-    let backstore_dir = tempfile::Builder::new()
-        .prefix("agentharborfs-interpose-backstore-")
-        .tempdir()
-        .context("create AgentHarborFS interpose backstore tempdir")?;
+    //
+    // **Placement matters, and used not to be considered.** This was a bare
+    // `tempdir()`, i.e. `%TEMP%` — the user-profile volume. Every clone
+    // primitive is intra-volume (`FSCTL_DUPLICATE_EXTENTS_TO_FILE` returns
+    // `ERROR_NOT_SAME_DEVICE` across volumes:
+    // <https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_duplicate_extents_to_file>),
+    // so on any host whose workspace is on a different volume from
+    // `%TEMP%` — the normal shape of a Windows dev box, and doubly so with
+    // a ReFS Dev Drive — the first rung of the copy-up ladder specified in
+    // `AgentHarborFS-Core.md` § "Interpose / FD forwarding control-plane"
+    // was unreachable by construction. Every interposed first open paid
+    // O(bytes).
+    //
+    // `backstore_placement_for_workspace` picks the workspace's own volume
+    // when that volume supports block cloning, and reports which it chose;
+    // the session's own backstore is then a tempdir *inside* that base, so
+    // teardown/GC semantics are unchanged (`TempDir` still owns it) while
+    // the volume is now the one that can clone.
+    let placement = agentharborfs_core::config::backstore_placement_for_workspace(workspace_path);
+    let session_base = placement.base.join("interpose-sessions");
+    let backstore_dir = match std::fs::create_dir_all(&session_base).and_then(|()| {
+        tempfile::Builder::new()
+            .prefix("agentharborfs-interpose-backstore-")
+            .tempdir_in(&session_base)
+    }) {
+        Ok(dir) => dir,
+        Err(e) => {
+            // Never fail the session over backstore *placement*: fall back
+            // to the historical `%TEMP%` location and say loudly that
+            // copy-up will byte-copy. A silent fallback here is precisely
+            // how the original defect stayed invisible.
+            tracing::warn!(
+                target: "ah::sandbox::agentharborfs",
+                session_base = %session_base.display(),
+                error = %e,
+                "Could not create the interpose backstore under the selected \
+                 base; falling back to %TEMP% (copy-up will byte-copy, not clone)"
+            );
+            tempfile::Builder::new()
+                .prefix("agentharborfs-interpose-backstore-")
+                .tempdir()
+                .context("create AgentHarborFS interpose backstore tempdir")?
+        }
+    };
     let backstore_root = backstore_dir.path();
+    tracing::info!(
+        target: "ah::sandbox::agentharborfs",
+        backstore = %backstore_root.display(),
+        clone_capable = placement.clone_capable,
+        placement_reason = placement.reason.as_str(),
+        "AgentHarborFS interpose backstore placement"
+    );
 
     tracing::info!(
         target: "ah::sandbox::agentharborfs",
@@ -6117,18 +6226,31 @@ fn env_value_is_disabled(value: &Option<String>) -> bool {
     }
 }
 
+/// Delegates to the provider's
+/// [`ah_fs_snapshots::agentharborfs::windows_interpose_safety_net_enabled`],
+/// which is the single source of truth for this decision.
+///
+/// It has to be shared rather than duplicated: the provider uses the same
+/// answer to decide whether to **mount a WinFsp volume at all** (the
+/// device map's redirect target, and the T8 per-file fallback target),
+/// and the launcher uses it to decide whether to **install the map**. A
+/// launcher that installs no map against a provider that mounted anyway
+/// pays for a host process, a second `FsCore` with a disjoint upper
+/// layer, and a branch nothing resolves through — which is exactly the
+/// state `docs/AgentHarborFS-Overhead-Research-Log.md` recorded, because
+/// the two decisions used to live in different files.
 #[cfg(target_os = "windows")]
 fn interpose_device_map_enabled() -> bool {
-    if env_value_is_disabled(&std::env::var("AGENTHARBORFS_INTERPOSE_SAFETY_NET").ok()) {
+    let enabled = ah_fs_snapshots::windows_interpose_safety_net_enabled();
+    if !enabled {
         tracing::info!(
             target: "ah::sandbox::agentharborfs",
             "AGENTHARBORFS_INTERPOSE_SAFETY_NET is disabled (env override); \
              the shim's hook coverage is the sole isolation mechanism \
              for this session — leak tests will catch any regression."
         );
-        return false;
     }
-    true
+    enabled
 }
 
 #[cfg(target_os = "windows")]
@@ -6180,6 +6302,28 @@ fn build_interpose_safety_net(
     })
 }
 
+/// The uppercase DOS drive spelling (`"D:"`) of `p`, or `None` when `p`
+/// has no drive-letter prefix — a UNC path, or a `\\?\` extended-length
+/// path whose next component is not a drive.
+///
+/// Shared by the device-map builder and the T8 KBP-fallback permission
+/// hand-over so the two cannot disagree about which drive the workspace
+/// is on. A disagreement would either withhold the permission from a
+/// session that has a map or, worse, hand it to one that does not — and
+/// the second case is a sandbox escape, which is why this is one function
+/// rather than two similar expressions.
+#[cfg(target_os = "windows")]
+fn workspace_drive_letter(p: &std::path::Path) -> Option<String> {
+    let raw = p.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        None
+    } else {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    }
+}
+
 /// Build the per-process WinFsp overlay device-map plan for an AgentHarborFS
 /// WinFsp sandbox launch.
 ///
@@ -6209,18 +6353,7 @@ fn build_winfsp_overlay_device_map(
     cleanup_token: &str,
     extra_policy_paths: &[std::path::PathBuf],
 ) -> Option<ah_sandbox_windows::WinFspOverlayDeviceMap> {
-    fn drive_letter_for(p: &std::path::Path) -> Option<String> {
-        let raw = p.to_string_lossy();
-        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
-        let bytes = stripped.as_bytes();
-        if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
-            None
-        } else {
-            Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
-        }
-    }
-
-    let drive = match drive_letter_for(workspace_path) {
+    let drive = match workspace_drive_letter(workspace_path) {
         Some(d) => d,
         None => {
             tracing::warn!(
@@ -6307,7 +6440,7 @@ fn build_winfsp_overlay_device_map(
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     seen.insert(drive.clone());
     for path in extra_policy_paths {
-        if let Some(d) = drive_letter_for(path) {
+        if let Some(d) = workspace_drive_letter(path) {
             if seen.insert(d.clone()) {
                 drives.push(ah_sandbox_windows::WinFspOverlayDriveRedirect {
                     drive: d,

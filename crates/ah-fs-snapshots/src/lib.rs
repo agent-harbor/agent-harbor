@@ -84,6 +84,16 @@ mod btrfs_stub;
 mod git;
 
 pub use agentharborfs::{AgentHarborFsMode, AgentHarborFsProvider};
+/// Single source of truth for whether a Windows interpose session
+/// installs the § 5.8 safety-net device map — and therefore whether the
+/// provider mounts a WinFsp volume for it to target at all.
+///
+/// Re-exported because `ah-cli`'s launcher must consult the *same*
+/// answer the provider did; two independent reads of the environment is
+/// how the provider ended up mounting a volume the launcher never
+/// redirected anything to.
+#[cfg(target_os = "windows")]
+pub use agentharborfs::{ENV_INTERPOSE_SAFETY_NET, windows_interpose_safety_net_enabled};
 
 #[cfg(all(feature = "zfs", unix))]
 pub use zfs::{
