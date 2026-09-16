@@ -19,7 +19,9 @@ lockfiles and the `platform/` submodule are never written to.
 from __future__ import annotations
 
 import importlib.util
+import ntpath
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -77,6 +79,22 @@ REFRESHER_FILES_PATTERN = (
 
 INITIAL_VERSION = "0.4.0"
 BUMPED_VERSION = "0.5.0"
+
+#: How the fixture spells `bump-version.sh` when it hands it to bash, relative to
+#: the fixture root (which is always the spawned process's cwd).
+#:
+#: Relative on purpose, and load-bearing on Windows. The fixture root comes from
+#: `tempfile.mkdtemp()`, and under the native CPython of `scripts/windows-devenv/`
+#: that is `C:\Users\...\Temp\cargo-lock-refresh-xxxx`. Handing that absolute
+#: path to bash breaks the script's own root resolution: `dirname` understands
+#: only `/`, so `dirname 'C:\...\scripts\bump-version.sh'` is `.` (verified),
+#: `SCRIPT_DIR` collapses to the cwd and `PROJECT_ROOT` to the cwd's parent --
+#: the bump then aborts on a nonexistent `%TEMP%\Cargo.toml`. A path relative to
+#: cwd sidesteps the question entirely: bash resolves it against the working
+#: directory the OS gave the process, so it is correct for Git Bash, MSYS and
+#: WSL alike without any path translation. It is also how every real caller
+#: spells it (`./scripts/bump-version.sh` in the Justfile's bump recipes).
+BUMP_SCRIPT = "scripts/bump-version.sh"
 
 # The fixture mirrors the real topology: a root workspace whose members inherit
 # `version.workspace = true`, a nested workspace that is NOT a member of it, and
@@ -308,8 +326,10 @@ class TwoWorkspaceFixture:
         ]
 
     def run_bump(self, *args: str) -> subprocess.CompletedProcess:
+        # `BUMP_SCRIPT` is relative to `cwd`; see the constant for why an
+        # absolute path would break this call on Windows.
         return subprocess.run(
-            ["bash", str(self.root / "scripts" / "bump-version.sh"), *args],
+            ["bash", BUMP_SCRIPT, *args],
             cwd=self.root,
             capture_output=True,
             text=True,
@@ -492,7 +512,18 @@ class RefreshCargoLocksTests(LoggedRefresherTestCase):
         self.assert_both_locked(fixture)
 
     def test_a_failed_refresh_fails_the_version_bump(self) -> None:
-        """A bump that cannot refresh every lock must not report success."""
+        """A bump that cannot refresh every lock must not report success.
+
+        The assertions pin the *reason* for the failure, not merely its exit
+        code. A bare `assertNotEqual(returncode, 0)` passes for any breakage at
+        all -- including one that aborts before the refresher is ever reached --
+        which is how this test stayed green on Windows while the thing it exists
+        to cover was never exercised (the fixture's absolute
+        `C:\\...\\bump-version.sh` defeated the script's own root resolution, so
+        the bump died in `get_current_version`). Requiring the refresher's own
+        diagnostic *and* a rewritten workspace version proves the run got all
+        the way to the lockfile step and failed there.
+        """
 
         fixture = self._fixture()
         shutil.rmtree(fixture.root / "platform")
@@ -504,10 +535,152 @@ class RefreshCargoLocksTests(LoggedRefresherTestCase):
             0,
             self.detail("a half-completed version bump was reported as successful"),
         )
+        self.assertIn(
+            f'version = "{BUMPED_VERSION}"',
+            fixture.root_manifest.read_text(encoding="utf-8"),
+            self.detail(
+                "the bump never reached the lockfile refresh -- it failed earlier, "
+                "so this test is not covering what it claims to cover"
+            ),
+        )
+        self.assertIn(
+            "git submodule update --init platform",
+            result.stderr,
+            self.detail("the failure is not the refuser's: the refresher never ran"),
+        )
+        self.assertIn(
+            "Cargo lockfile refresh failed",
+            result.stderr,
+            self.detail("the bump did not report the lockfile refresh as the cause"),
+        )
         self.assertNotIn(
             "Next steps",
             result.stdout,
             self.detail("the bump printed its success epilogue after failing"),
+        )
+
+    def test_the_bump_is_spawned_by_a_path_bash_resolves_on_every_platform(self) -> None:
+        r"""The fixture must not hand bash a host-native absolute path.
+
+        This is a Windows defect asserted from a POSIX host, so be precise about
+        what it does and does not prove. It proves the *shape* of the argv: that
+        the script is named relative to the spawned process's cwd, which bash
+        resolves against the working directory the OS gave it on every platform.
+        It does NOT prove anything about a Windows bash, which cannot be run
+        here. The failure it prevents is concrete: under the native CPython of
+        `scripts/windows-devenv/`, `str(mkdtemp()/...)` is
+        `C:\Users\...\scripts\bump-version.sh`, and `dirname` -- which knows only
+        `/` -- returns `.` for it, so `bump-version.sh` resolves SCRIPT_DIR to
+        the cwd and PROJECT_ROOT to the cwd's parent.
+
+        The complementary half, that a degenerate root resolution is refused
+        rather than acted on, is covered by
+        `test_a_bump_that_cannot_find_the_project_root_refuses_to_run`, which
+        reproduces the resulting state on this host.
+        """
+
+        directory = Path(tempfile.mkdtemp(prefix="cargo-lock-refresh-argv-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        fixture = TwoWorkspaceFixture(directory)
+
+        captured: list[tuple[list[str], object]] = []
+
+        def capture(command, **kwargs):  # type: ignore[no-untyped-def]
+            captured.append((command, kwargs.get("cwd")))
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with mock.patch.object(subprocess, "run", capture):
+            fixture.run_bump("minor")
+
+        (argv, cwd), = captured
+        self.note("bump argv", argv)
+        self.assertEqual(argv[0], "bash", self.detail("the bump is no longer spawned via bash"))
+        script = argv[1]
+        self.assertFalse(
+            ntpath.isabs(script) or posixpath.isabs(script),
+            self.detail(
+                f"the bump script is spawned by an absolute path ({script!r}); on "
+                "Windows that path is backslash-separated and defeats the "
+                "script's own `dirname`-based root resolution"
+            ),
+        )
+        self.assertNotIn(
+            "\\",
+            script,
+            self.detail(f"the bump script path {script!r} carries a Windows separator"),
+        )
+        # A relative path is only correct if the cwd is the fixture root, and
+        # only useful if it actually names the copied script.
+        self.assertEqual(cwd, fixture.root, self.detail("the bump no longer runs from the root"))
+        self.assertTrue(
+            (fixture.root / script).is_file(),
+            self.detail(f"{script!r} does not name the fixture's copy of the bump script"),
+        )
+
+    def test_a_bump_that_cannot_find_the_project_root_refuses_to_run(self) -> None:
+        r"""The Windows root-resolution failure, reproduced on this host.
+
+        `dirname 'C:\...\scripts\bump-version.sh'` is `.`, so on Windows the
+        script runs with SCRIPT_DIR = cwd and PROJECT_ROOT = cwd's parent. That
+        state is reachable on any platform -- invoke the script by a bare name
+        from a directory that is not `<root>/scripts` and `dirname` returns `.`
+        for the same reason -- so this drives the identical code path with the
+        identical values. What it does not reproduce is Windows itself; it
+        reproduces the state Windows put the script into.
+
+        Without the guard the script would go on to rewrite whatever happens to
+        live in that parent directory -- on Windows, the system temporary
+        directory.
+        """
+
+        # The fixture gets a PRIVATE enclosing directory rather than sitting
+        # directly under the system temporary root. The assertion below lists
+        # that enclosure to prove nothing above the checkout was written, and
+        # `mkdtemp`'s parent is shared with every other process on the machine --
+        # listing it would make this test fail whenever an unrelated process
+        # happened to create a temporary file during the run.
+        enclosure = Path(tempfile.mkdtemp(prefix="cargo-lock-refresh-enclosure-"))
+        self.addCleanup(shutil.rmtree, enclosure, ignore_errors=True)
+        checkout = enclosure / "checkout"
+        checkout.mkdir()
+        fixture = TwoWorkspaceFixture(checkout)
+        shutil.copy2(fixture.root / BUMP_SCRIPT, fixture.root / "bump-version.sh")
+        before = sorted(entry.name for entry in enclosure.iterdir())
+
+        result = subprocess.run(
+            # `bash bump-version.sh` from the fixture root: `dirname` yields `.`,
+            # exactly as it does for a Windows absolute path.
+            ["bash", "bump-version.sh", "minor"],
+            cwd=fixture.root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            env={**scrubbed_git_env(), "NO_COLOR": "1"},
+        )
+        self.record("bump-version.sh with a degenerate SCRIPT_DIR", result)
+        self.assertNotEqual(
+            result.returncode,
+            0,
+            self.detail("a bump that could not locate the repository root ran anyway"),
+        )
+        self.assertIn(
+            "Could not locate the Agent Harbor repository root",
+            result.stderr,
+            self.detail("the refusal does not say what went wrong"),
+        )
+        # Nothing outside the fixture may have been touched, and the fixture's
+        # own version must be untouched too: this is a refusal, not a partial run.
+        self.assertEqual(
+            sorted(entry.name for entry in enclosure.iterdir()),
+            before,
+            self.detail("the bump wrote into the directory above the fixture"),
+        )
+        self.assertIn(
+            f'version = "{INITIAL_VERSION}"',
+            fixture.root_manifest.read_text(encoding="utf-8"),
+            self.detail("the refused bump still rewrote the workspace version"),
         )
 
 

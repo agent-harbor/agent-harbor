@@ -673,7 +673,7 @@
         runs-on: ubuntu-latest
         steps:
           - uses: actions/checkout@v4
-          - uses: cachix/install-nix-action@v24
+          - uses: DeterminateSystems/nix-installer-action@v24
           - run: nix develop -c just test-mux-x11-all --record
           - uses: actions/upload-artifact@v4
             if: failure()
@@ -685,7 +685,7 @@
         runs-on: ubuntu-latest
         steps:
           - uses: actions/checkout@v4
-          - uses: cachix/install-nix-action@v24
+          - uses: DeterminateSystems/nix-installer-action@v24
           - run: nix develop -c just test-mux-wayland-all --record
           - uses: actions/upload-artifact@v4
             if: failure()

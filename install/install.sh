@@ -61,7 +61,7 @@ Usage:
   curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- [OPTIONS]
 
 Options:
-  --nix               Use Nix-based installation (uses Cachix binary cache)
+  --nix               Use Nix-based installation (uses Attic binary cache)
   --native            Use native package manager installation (APT/YUM/DNF/APK/Brew)
   --with-agents       Install AI coding agents without prompting (Nix only)
   --without-agents    Skip AI coding agent installation (Nix only)

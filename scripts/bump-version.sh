@@ -59,6 +59,37 @@ success() { echo -e "${GREEN}[OK]${NC} $*"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
+# Refuse to run against a PROJECT_ROOT that is not this repository.
+#
+# The resolution above has one silent failure mode, and it is reachable:
+# `dirname` understands only `/`, so when the script is spawned by a
+# *Windows-style* absolute path (`bash 'C:\...\scripts\bump-version.sh'`, which
+# is what Python's `str(Path)` produces under the native CPython in
+# `scripts/windows-devenv/`) `dirname` returns `.`. SCRIPT_DIR then becomes the
+# CURRENT DIRECTORY, PROJECT_ROOT becomes its parent, and every path below --
+# the Cargo.toml that is rewritten, the package.json list, the refresher that is
+# invoked -- points at a tree that has nothing to do with the release. Editing
+# an arbitrary parent directory is far worse than not bumping, so check the one
+# file whose presence defines the root and stop if it is not there.
+#
+# The fix on the caller's side is to spawn this script by a relative or
+# POSIX-style path (`bash scripts/bump-version.sh`), which every bash resolves
+# correctly; this guard is what turns the mistake into a diagnosable error
+# instead of damage.
+if [[ ! -f "${PROJECT_ROOT}/Cargo.toml" ]] ||
+  ! grep -q '^\[workspace\.package\]' "${PROJECT_ROOT}/Cargo.toml"; then
+  error "Could not locate the Agent Harbor repository root."
+  error "  script      : ${BASH_SOURCE[0]}"
+  error "  SCRIPT_DIR  : ${SCRIPT_DIR}"
+  error "  PROJECT_ROOT: ${PROJECT_ROOT}"
+  error "${PROJECT_ROOT}/Cargo.toml is missing or carries no [workspace.package]"
+  error "section, so this is not the workspace root and nothing was modified."
+  error "Run the script by a relative path from the repository root"
+  error "(e.g. 'bash scripts/bump-version.sh minor'); a Windows-style absolute"
+  error "path defeats 'dirname' and resolves SCRIPT_DIR to the current directory."
+  exit 1
+fi
+
 # In-place sed that works with both GNU and BSD sed.
 #
 # The two disagree about `-i`: BSD sed requires a backup suffix argument (the

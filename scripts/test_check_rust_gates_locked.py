@@ -504,6 +504,74 @@ class RustGateLockingTests(unittest.TestCase):
         found = lock_writing_commands("dev-bin/cargo build\n")
         self.assertEqual([(1, "build")], [(call.line, call.subcommand) for call in found])
 
+    def test_cargo_reached_through_a_windows_shim_is_seen(self) -> None:
+        """`cargo.cmd` is the *intended* cargo on Windows, not an edge case.
+
+        `dev-bin/cargo.cmd` is the intercept shim, and both environment scripts
+        prepend `dev-bin` to PATH so it wins over the real `cargo.exe`. Stripping
+        only `.exe` meant a hook spelled `cargo.cmd build` had the program name
+        `cargo.cmd`, compared unequal to `cargo`, and vanished from the report --
+        an unlocked build that the guard silently reported as absent.
+        """
+
+        for spelling in (
+            "cargo.cmd build --workspace",
+            "cargo.exe build --workspace",
+            "cargo.bat build --workspace",
+            "cargo.CMD build --workspace",
+            "dev-bin/cargo.cmd build --workspace",
+        ):
+            with self.subTest(spelling):
+                found = lock_writing_commands(spelling + "\n")
+                self.assertEqual(
+                    [(1, "build")],
+                    [(call.line, call.subcommand) for call in found],
+                    f"{spelling!r} was not recognised as a cargo invocation",
+                )
+
+    def test_an_unlocked_windows_shim_call_fails_the_policy(self) -> None:
+        """End to end, in the shape a Windows hook entry would carry."""
+
+        errors = validate_policy(
+            config_with("exec cargo clippy --locked --workspace"),
+            CLEAN_JUSTFILE,
+            two_hook_config("just lint-rust", "cargo.cmd run -q -p ah-cli --bin ah -- lint"),
+        )
+        self.assertTrue(
+            any(
+                "windows-devenv" in error and "cargo run must use --locked" in error
+                for error in errors
+            ),
+            self.failure_context(errors),
+        )
+
+    def test_a_windows_shim_call_on_an_unparseable_line_is_still_seen(self) -> None:
+        """The conservative fallback must know the same names the lexer path does.
+
+        A line the shell lexer refuses (here an unterminated quote) is scanned by
+        regex instead. If that regex stops at a bare `cargo`, the shim spelling
+        is invisible on exactly the lines where the guard is meant to fail closed.
+        """
+
+        found = lock_writing_commands("bash -lc 'cargo.cmd build -p ah-cli\n")
+        self.assertEqual([(1, "build")], [(call.line, call.subcommand) for call in found])
+
+    def test_a_just_delegation_through_a_windows_shim_is_followed(self) -> None:
+        """`dev-bin/just.cmd` exists for the same reason `cargo.cmd` does."""
+
+        self.assertEqual(delegated_recipes("just.cmd lint-rust"), ["lint-rust"])
+
+    def test_an_extension_does_not_turn_a_data_word_into_a_command(self) -> None:
+        """Only a stripped basename that *equals* cargo counts.
+
+        `cargo.toml` and `cargo-nextest.cmd` both keep a basename that is not
+        `cargo`, so widening the suffix list cannot manufacture findings.
+        """
+
+        self.assertEqual(cargo_commands("edit cargo.toml build now\n"), [])
+        self.assertEqual(cargo_commands("notcargo.cmd build --workspace\n"), [])
+        self.assertEqual(cargo_commands("cargo-nextest.cmd build --workspace\n"), [])
+
     def test_a_line_continuation_does_not_swallow_the_command(self) -> None:
         r"""`\<newline>` is a line continuation; it must produce no token.
 

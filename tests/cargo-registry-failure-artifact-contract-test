@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/cargo-registry-failure-artifact-contract.XXXXXX.log")"
+
+fail() {
+  printf 'Cargo registry failure artifact contract failed; log: %s (%s bytes)\n' "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+python3 "${root}/tests/cargo_registry_failure_artifact_contract.py" >"$log_file" 2>&1 || fail
+
+printf 'ok: required Cargo registry gate publishes only its current unique failure log\n'

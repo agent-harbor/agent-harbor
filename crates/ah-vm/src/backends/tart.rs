@@ -359,14 +359,23 @@ impl TartOrchestrator {
         }
     }
 
+    fn try_list_tart_vms(&self) -> Result<Vec<String>, VmError> {
+        let out = self.run_tart(&["list"], Duration::from_secs(30))?;
+        if !out.status.success() {
+            return Err(VmError::OperationFailed(format!(
+                "tart list failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(parse_tart_list(&String::from_utf8_lossy(&out.stdout)))
+    }
+
     /// Enumerate VMs registered with Tart (the `local` source rows from
-    /// `tart list`).
+    /// `tart list`). This legacy convenience remains best-effort; callers that
+    /// make destructive decisions use the fallible image inventory instead.
     pub fn list_tart_vms(&self) -> Vec<String> {
-        let out = match self.run_tart(&["list"], Duration::from_secs(30)) {
-            Ok(o) if o.status.success() => o,
-            _ => return Vec::new(),
-        };
-        parse_tart_list(&String::from_utf8_lossy(&out.stdout))
+        self.try_list_tart_vms().unwrap_or_default()
     }
 
     /// Stop a Tart VM by name. Best-effort; never returns an error.
@@ -656,7 +665,7 @@ impl VmOrchestrator for TartOrchestrator {
         // those local names so recipe retention can prune project images,
         // while preserving the two cirruslabs goldens as convenience
         // baselines for callers that expect them in the image list.
-        let mut images = self.list_tart_vms();
+        let mut images = self.try_list_tart_vms()?;
         for golden in [CIRRUSLABS_MACOS_GOLDEN, CIRRUSLABS_LINUX_ARM_GOLDEN] {
             if !images.iter().any(|image| image == golden) {
                 images.push(golden.to_string());
@@ -1107,7 +1116,7 @@ impl VmOrchestrator for TartOrchestrator {
         // and a stable string for known ones. This keeps the cache key
         // sensitive to "is this image present?" without misleadingly
         // claiming content-addressability.
-        let present = self.list_tart_vms().iter().any(|v| v == image);
+        let present = self.try_list_tart_vms()?.iter().any(|v| v == image);
         if present {
             // Stable alias-derived label until `tart` exposes a content
             // digest subcommand. Marking it `tart-alias:<image>` (vs the
@@ -1322,6 +1331,62 @@ mod tests {
     fn test_parse_tart_list_ignores_oci_rows() {
         let raw = "oci ghcr.io/foo bar baz\nlocal myvm 1 2 running\n";
         assert_eq!(parse_tart_list(raw), vec!["myvm"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tart_image_inventory_and_probe_propagate_list_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().expect("create Tart inventory fixture");
+        let tart = temp.path().join("tart");
+        std::fs::write(
+            &tart,
+            "#!/bin/sh\nprintf 'synthetic tart list failure\\n' >&2\nexit 17\n",
+        )
+        .expect("write failing Tart fixture");
+        let mut permissions = std::fs::metadata(&tart).expect("stat Tart fixture").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&tart, permissions).expect("make Tart fixture executable");
+        let mut orch = TartOrchestrator::for_test_no_tart_binary();
+        orch.tart_cmd = tart.to_string_lossy().into_owned();
+
+        let inventory_error = orch
+            .list_images()
+            .expect_err("failed Tart inventory must not become an empty list");
+        let probe_error = orch
+            .image_exists("ah-project-image")
+            .expect_err("failed Tart probe must not become authoritative absence");
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-vm-tart");
+        std::fs::create_dir_all(&log_dir).expect("create Tart test log directory");
+        let log_path = log_dir.join(format!(
+            "tart-image-inventory-fails-closed-{}-{}.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before epoch")
+                .as_nanos()
+        ));
+        let mut log = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&log_path)
+            .expect("create unique Tart test log");
+        writeln!(
+            log,
+            "inventory_error={inventory_error:#}\nprobe_error={probe_error:#}"
+        )
+        .expect("write Tart test log");
+        let log_size = log.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            matches!(inventory_error, VmError::OperationFailed(_))
+                && matches!(probe_error, VmError::OperationFailed(_)),
+            "Tart inventory uncertainty must remain an error; log={} ({log_size} bytes)",
+            log_path.display()
+        );
     }
 
     #[test]
