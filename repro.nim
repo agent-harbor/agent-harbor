@@ -97,6 +97,8 @@ import repro_dsl_stdlib/packages/mailpit
 import repro_dsl_stdlib/packages/ergo
 import repro_dsl_stdlib/packages/postgresql
 import repro_dsl_stdlib/packages/piper
+import repro_dsl_stdlib/packages/taplo
+import repro_dsl_stdlib/packages/cargo_sort
 
 package agentHarbor:
   ## Pinned, content-addressed realizations out of the Reprobuild store.
@@ -178,7 +180,77 @@ package agentHarbor:
     "windows-terminal"
     "piper"
 
+    ## The remaining two contributor-gate hooks. ``nixpkgs-fmt-rnix`` is
+    ## deliberately NOT here: env.ps1 cargo-installs it, but nothing in the
+    ## repository runs it — the Windows hook config has no nix formatting
+    ## hook at all and the root one uses ``nixfmt``, which short-circuits on
+    ## Windows. It is a residual of the old system rather than a capability
+    ## this one has to reproduce.
+    "taplo >=0.10"
+    "cargo-sort >=2"
+
   devEnv:
+    ## ---------------------------------------------------------------
+    ## Repository-local PATH entries.
+    ## ---------------------------------------------------------------
+    ##
+    ## These are not packages and never will be — they are directories
+    ## inside this checkout, and their contents are produced by this
+    ## repository's own build. env.ps1 puts them on PATH in this order and
+    ## the order is load-bearing.
+    ##
+    ## ``dev-bin`` holds the cargo intercept shims and must come FIRST. A
+    ## bare ``cargo test`` typed into the shell has to hit the guard in
+    ## ``dev-bin/cargo.cmd`` rather than the real cargo, because the guard
+    ## is what routes the run through ``scripts/run-test-suite.sh`` and its
+    ## per-worktree tmux socket. Native ``CreateProcess`` callers — rustup,
+    ## IDEs, build scripts — still reach ``cargo.exe`` directly, because
+    ## PATHEXT resolution is a shell-only behaviour.
+    ##
+    ## The root ``node_modules/.bin`` is needed because the workspace uses
+    ## ``nodeLinker: node-modules`` with hoisting, so a workspace whose deps
+    ## are all hoisted has no package-local ``.bin`` and its scripts resolve
+    ## their binaries off PATH instead.
+    ##
+    ## The dev-env body runs with the project root as its working directory,
+    ## which is what makes ``getCurrentDir()`` the right anchor here — the
+    ## same way codetracer's recipe derives it. A ``currentSourcePath()``
+    ## anchor would bake the AUTHORING checkout's path into the compiled
+    ## provider and point every other worktree at this one.
+    let projectRoot = getCurrentDir()
+
+    prependPath "PATH", projectRoot / "node_modules" / ".bin"
+    prependPath "PATH", projectRoot / "dev-bin"
+
+    ## ---------------------------------------------------------------
+    ## Rust home directories: deliberately NOT set.
+    ## ---------------------------------------------------------------
+    ##
+    ## env.ps1 points CARGO_HOME and RUSTUP_HOME at its DIY install root.
+    ## Neither is reproduced, and both are worth saying out loud rather than
+    ## quietly dropping.
+    ##
+    ## CARGO_HOME is where cargo keeps its registry cache, its git checkouts
+    ## and the binaries ``cargo install`` produces. The third of those is why
+    ## the DIY environment owned it — that is where its ``just``, ``taplo``,
+    ## ``cargo-sort`` and ``cargo-nextest`` lived. Those are packages now, so
+    ## nothing is installed into it any more, and what remains is a pure
+    ## content-addressed cache that cargo validates against ``Cargo.lock``.
+    ## Sharing it is safe, and REDIRECTING it is actively costly: a
+    ## per-checkout CARGO_HOME makes every worktree re-download the whole
+    ## registry. Cargo's default (``~/.cargo``) is already shared, already
+    ## correct, and is what a developer who never sourced env.ps1 would get.
+    ##
+    ## RUSTUP_HOME is moot: this environment provisions ``rustc`` and
+    ## ``cargo`` as packages and never invokes rustup, so pointing the
+    ## variable anywhere would describe a toolchain that is not in play.
+
+    ## Playwright resolves its browser downloads here. env.ps1 puts it under
+    ## the worktree; the same choice holds, since a browser set is large,
+    ## version-coupled to the Playwright package, and cheap to re-fetch.
+    setEnv "PLAYWRIGHT_BROWSERS_PATH",
+      projectRoot / ".repro" / "playwright-browsers"
+
     ## ``AH_DEV_MODE`` selects the worktree-isolated daemon paths. The nix
     ## dev shell exports it from its ``shellHook`` and ``scripts/nix-env.sh``
     ## re-exports it for direnv caches that predate that hook; the dev env is
@@ -318,6 +390,21 @@ package agentHarbor:
             sdkLib / "ucrt" / TargetArch,
             sdkLib / "um" / TargetArch
           ]
+
+          # CC / CXX name the compiler that `cc`-style build scripts invoke.
+          # Set to the bare program name rather than an absolute path,
+          # because the MSVC driver must be spawned with the INCLUDE and LIB
+          # above in its environment — resolving it off PATH keeps the two
+          # halves together, and PATH already carries the toolset bin dir.
+          #
+          # On x64 that is `cl.exe`. env.ps1 selects `clang-cl.exe` for the
+          # arm64 slice instead, because aws-lc-sys needs clang to build its
+          # ARM assembly sources; that arm64 branch is not reproduced here
+          # for the same reason the arm64 toolchain slice is not — nothing
+          # exercises it yet, and an unexercised cross branch reports success
+          # on a host where nothing verified it.
+          setEnv "CC", "cl.exe"
+          setEnv "CXX", "cl.exe"
 
     ## The commercial platform workspace is a SEPARATE Cargo workspace inside
     ## the ``platform/`` submodule — invisible to ``--workspace``, so
