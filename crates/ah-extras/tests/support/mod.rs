@@ -1,8 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Persistent, per-test output for the pure EX18 integration tests. Test bodies
-//! write diagnostics through the supplied file (they do not spawn subprocesses).
+//! Persistent, per-test output for EX18 integration tests. Test bodies write
+//! diagnostics and any fixture-command output through the supplied file.
 
 use std::fs::File;
 use std::io::Write;

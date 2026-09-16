@@ -11,8 +11,7 @@
 //! [`CredentialKind`] so unregistered kinds are rejected at parse time.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use ah_domain_types::McpTransportType;
 use serde::{Deserialize, Serialize};
@@ -672,6 +671,14 @@ impl ExtraManifest {
             )));
         }
 
+        for value in [&self.name, &self.version] {
+            crate::payload::validate_registry_component(value)
+                .map_err(|error| ExtraError::Validation(error.to_string()))?;
+        }
+        if let Some(readme) = &self.readme {
+            validate_relative_payload_path("readme", readme)?;
+        }
+
         for skill in &self.skills {
             validate_relative_payload_path(
                 &format!("extra '{}': skill path", self.name),
@@ -890,6 +897,18 @@ pub struct Extra {
 }
 
 impl Extra {
+    pub(crate) fn from_captured(
+        manifest: ExtraManifest,
+        raw_manifest: String,
+        content_address: String,
+    ) -> Self {
+        Self {
+            manifest,
+            raw_manifest,
+            content_address,
+        }
+    }
+
     /// Parse an Extra from a manifest TOML string (no payload). The content
     /// address is computed over the manifest bytes only; use [`load_extra`]
     /// when payload files should be folded into the address.
@@ -899,7 +918,7 @@ impl Extra {
     pub fn from_str(toml_str: &str) -> Result<Self, ExtraError> {
         let manifest: ExtraManifest = toml::from_str(toml_str)?;
         manifest.validate()?;
-        let content_address = compute_content_address(toml_str, &[]);
+        let content_address = compute_content_address(toml_str, []);
         Ok(Extra {
             manifest,
             content_address,
@@ -957,78 +976,25 @@ impl Extra {
 /// download reduce to (fetch to a dir, then add from it). It:
 ///
 /// 1. reads and parses `<dir>/extra.toml` (parse-then-validate);
-/// 2. validates that every referenced payload path (skill `path`, ...) exists
-///    and is readable relative to `dir`;
-/// 3. folds the payload bytes into the content address for provenance.
+/// 2. captures declared skills, readme and complete UI trees through bounded,
+///    no-follow handle-relative reads (never executing a plugin);
+/// 3. folds the captured bytes and portable executable intent into the address.
 pub fn load_extra<P: AsRef<Path>>(dir: P) -> Result<Extra, ExtraError> {
-    let dir = dir.as_ref();
-    let manifest_path = dir.join("extra.toml");
-    let raw_manifest = fs::read_to_string(&manifest_path).map_err(|source| ExtraError::Io {
-        path: manifest_path.clone(),
-        source,
-    })?;
-
-    let manifest: ExtraManifest = toml::from_str(&raw_manifest)?;
-    manifest.validate()?;
-
-    // Read the payload (referenced skill files); a missing/unreadable payload
-    // path is a hard error — the manifest promised it.
-    let mut payload: Vec<(String, Vec<u8>)> = Vec::new();
-    for skill in &manifest.skills {
-        let payload_path = dir.join(&skill.path);
-        let bytes = fs::read(&payload_path).map_err(|source| ExtraError::MissingPayload {
-            path: payload_path.clone(),
-            source,
-        })?;
-        payload.push((skill.path.clone(), bytes));
-    }
-
-    // Validate each `[[ui_plugins]]` directory carries a parseable
-    // `ah-plugin.json` (the Plugin-Framework manifest) and fold its bytes into
-    // the content address. The plugin is validated but NOT executed here — the
-    // Plugin Host loads it under EX11's enablement projection.
-    for ui_plugin in &manifest.ui_plugins {
-        let plugin_manifest_rel =
-            format!("{}/ah-plugin.json", ui_plugin.path.trim_end_matches('/'));
-        let plugin_manifest_path = dir.join(&ui_plugin.path).join("ah-plugin.json");
-        let bytes =
-            fs::read(&plugin_manifest_path).map_err(|source| ExtraError::MissingPayload {
-                path: plugin_manifest_path.clone(),
-                source,
-            })?;
-        // Parseability: it must be valid JSON with a string `id` (the
-        // Plugin-Framework manifest's stable plugin identifier).
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|source| {
-            ExtraError::Validation(format!(
-                "extra '{}': ui_plugin '{}' has an unparseable ah-plugin.json: {source}",
-                manifest.name, ui_plugin.path
-            ))
-        })?;
-        if parsed.get("id").and_then(serde_json::Value::as_str).is_none() {
-            return Err(ExtraError::Validation(format!(
-                "extra '{}': ui_plugin '{}' ah-plugin.json is missing a string 'id'",
-                manifest.name, ui_plugin.path
-            )));
-        }
-        payload.push((plugin_manifest_rel, bytes));
-    }
-
-    // Deterministic order so the content address is stable regardless of
-    // manifest declaration order.
-    payload.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let content_address = compute_content_address(&raw_manifest, &payload);
-    Ok(Extra {
-        manifest,
-        content_address,
-        raw_manifest,
-    })
+    crate::payload::PayloadSnapshot::capture(dir.as_ref())
+        .map(|snapshot| snapshot.extra().clone())
+        .map_err(|error| match error.downcast::<ExtraError>() {
+            Ok(typed) => typed,
+            Err(error) => ExtraError::Validation(format!("invalid Extra payload: {error:#}")),
+        })
 }
 
 /// Compute a blake3 content address over the manifest and (optionally) its
 /// payload. Uses tagged, length-prefixed framing (the agentharborfs-cas idiom) so
 /// the digest is unambiguous and stable.
-fn compute_content_address(manifest: &str, payload: &[(String, Vec<u8>)]) -> String {
+pub(crate) fn compute_content_address<'a>(
+    manifest: &str,
+    payload: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"ah.extra.manifest.v1");
     hasher.update(&(manifest.len() as u64).to_le_bytes());
@@ -1047,36 +1013,7 @@ fn compute_content_address(manifest: &str, payload: &[(String, Vec<u8>)]) -> Str
 /// under the Extra root (no absolute paths or `..` traversal, POSIX
 /// separators).
 fn validate_relative_payload_path(field: &str, value: &str) -> Result<(), ExtraError> {
-    if value.is_empty() {
-        return Err(ExtraError::Validation(format!(
-            "{field} must be a non-empty extra-relative path"
-        )));
-    }
-    if value.contains('\\') {
-        return Err(ExtraError::Validation(format!(
-            "{field} = '{value}' must use POSIX '/' separators and stay under the extra root"
-        )));
-    }
-
-    let mut has_normal_component = false;
-    for component in Path::new(value).components() {
-        match component {
-            Component::Normal(_) => has_normal_component = true,
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(ExtraError::Validation(format!(
-                    "{field} = '{value}' must stay under the extra root and must not contain \
-                     absolute paths or '..' components"
-                )));
-            }
-        }
-    }
-
-    if !has_normal_component {
-        return Err(ExtraError::Validation(format!(
-            "{field} = '{value}' must name a file under the extra root"
-        )));
-    }
-
-    Ok(())
+    crate::payload::validate_path(value).map_err(|error| ExtraError::Validation(format!(
+        "{field} = '{value}' must stay under the extra root with unambiguous POSIX '/' separators: {error}"
+    )))
 }

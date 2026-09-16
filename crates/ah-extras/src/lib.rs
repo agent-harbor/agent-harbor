@@ -40,6 +40,7 @@ pub mod manage;
 pub mod market;
 pub mod options;
 pub mod org;
+mod payload;
 pub mod provenance;
 pub mod resolver;
 pub mod revocation;
@@ -60,7 +61,10 @@ pub use fragment::{
     clear_disabled, disabled_extras, effective_enabled_set, enabled_flags, has_enabled_key,
     option_value, remove_enabled,
 };
-pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
+pub use market::{
+    PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry, VerifiedArtifact,
+    VerifiedFetch,
+};
 pub use options::{WithSelector, parse_with_selector};
 pub use org::OrgContext;
 pub use provenance::{ExtraProvenance, InstallSource, TrustClass};

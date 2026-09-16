@@ -872,6 +872,88 @@ install Extras. Design borrows the deferred adapter-marketplace framing
   fail-closed. The platform SKU catalog + per-SKU entitlement endpoint is the
   server side, tracked as PM1 (cross-repo `platform/`).
 
+### Immutable verified payload boundary
+
+An artifact consists only of `extra.toml`, every declared skill and readme, and
+the complete trees of declared UI plugins (including code, assets, and empty
+directories). Unrelated root files are not published. The loader, publisher,
+verifier, and staging path share one bounded, immutable byte snapshot; none of
+these operations executes a plugin or install hook. Inspection of a UI manifest
+checks JSON and its nonempty string `id`; runtime compatibility remains a
+separate check, and service-only plugins need not declare a `main` entry.
+
+Capture opens each descendant relative to a held directory handle without
+following links, then checks the opened object's metadata. Symlinks, Windows
+reparse points, hard-linked files, special files, overlapping declarations,
+case aliases, reserved metadata paths, and non-portable path spellings are
+rejected. Names and versions are safe single components before registry path
+construction. Current limits are 1 MiB of manifest, 32 MiB per payload file,
+128 MiB of payload, 4096 distinct path entries, and 32 path components. These
+filesystem rules do not change the logical capability-scope grammar.
+Manifest declarations are count-bounded before overlap checks or payload reads;
+overlap detection checks bounded ancestor prefixes and an ordered descendant
+range rather than comparing every declaration with every previous declaration.
+
+Skill-only bundles retain the original v1 content-address framing. Bundles with
+a readme or UI tree use the complete-payload v2 domain and sign all captured
+bytes, UI directories, and portable executable-file markers. A strict, bounded,
+generated `payload-metadata.toml` sidecar carries the canonical executable set
+across Windows and Unix; unknown, duplicate, out-of-payload, and non-file markers
+are rejected. Unix capture checks supplied markers against held file modes;
+mode drift fails instead of silently accepting stale metadata. Staging restores
+only safe `0644`/`0755` modes, never setuid, setgid, or other publisher mode bits.
+Windows retains signed intent without treating NTFS mode emulation as evidence.
+Generated metadata must itself fit the 1 MiB verifier limit before capture
+returns: compact input or inferred Unix modes can expand during serialization.
+An artifact must never be published with metadata that its own verifier refuses
+to read back solely because of that expansion.
+Legacy skill-only bundles remain non-executable data with unchanged v1 hashes.
+There is **no fallback** accepting old signatures that
+covered only `ah-plugin.json` while leaving plugin code unsigned. Such publishers
+must issue a new complete, signed version.
+
+`Registry::verify` returns a private-field, non-deserializable `VerifiedArtifact`
+with immutable manifest/identity access and the exact publisher account and key
+from the designation that actually verified its signature. Materialization uses
+only captured bytes, even if the source or registry subsequently changes. This
+proves verification at that instant, not current revocation status, capability
+consent, or activation authority. Advisory installed provenance sidecars are not
+fresh cryptographic evidence; EX18 installation/activation must revalidate its
+current hard checks and persist authenticated grants separately.
+
+The current `AH/extra/publish/v1` signature binds the version tuple, **not the
+publisher account string**. Existing CLI and REST callers can share one persisted
+signing seed across distinct account designations. Thus the returned account is
+the registry-selected designation whose key verified, not an independently
+account-signed claim. Duplicate publisher IDs in the trust anchor fail closed,
+including duplicates with identical keys; distinct IDs may still share a key.
+Before issuing account-bound capability grants, EX18 must add explicitly
+account-authenticated evidence and keep legacy tuple-only verification ineligible
+for that stronger authority. Legacy byte verification and staging remain useful
+without silently promoting their evidence level.
+
+Registry and installed-store revocation readers share the bounded no-follow
+file boundary. The caller supplies the trusted parent directory; the final
+component must be a regular, non-hard-linked file of at most 1 MiB. Only a
+missing file or root means an empty list. Directories, reparse points, symlinks,
+special files, malformed content, unknown list or entry fields, and other read
+errors fail closed. These read semantics do not imply atomic revocation writes
+or installation transactions, which remain separate integration requirements.
+
+Publishing rejects stale loaded bytes and mutations of the caller's public typed
+manifest before registry effects. An atomic directory reservation refuses every
+existing version, including identical republishing. Captured files are written
+with no-clobber opens; the complete detached signature is the final publication
+marker. Discovery ignores absent or short markers, and installation still
+verifies the complete content and signature. A failed write can leave an
+unavailable reserved generation that requires administrator recovery; it never
+overwrites a previously published version. Publisher registration holds a short
+per-registry file lock while rereading and validating the trust anchor, then
+replaces it atomically. Concurrent generations cannot silently re-key one
+account or lose other publisher entries; payload capture and plugin execution
+are not serialized by this management-plane lock. This is not yet the atomic
+installed-store plus configuration transaction required by EX18.
+
 ### Catalog management via the general config reload
 
 The Marketplace catalog has two sources of truth: the **signed filesystem

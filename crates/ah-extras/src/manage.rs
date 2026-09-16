@@ -628,8 +628,8 @@ pub fn install_extra(
             &name,
             &ExtraProvenance::known_publisher(
                 InstallSource::Marketplace,
-                verified.publisher_id.clone(),
-                verified.identity.to_string(),
+                verified.publisher_id().to_string(),
+                verified.identity().to_string(),
             ),
         )?;
 

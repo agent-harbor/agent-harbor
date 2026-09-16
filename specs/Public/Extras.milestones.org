@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete parent acceptance and current root/platform regression qualification of the independently reviewed EX18 pure core, then connect authenticated grants and policies through the extras fragment, typed adapters, CLI/REST, and runtime projections. EX18–EX20 remain open; fetch/integrate upstream at campaign boundaries.
+  :next_steps: Qualify and publish the independently reviewed EX18b candidate, integrate upstream at the stable boundary, then add account-authenticated evidence before persisted grants, typed adapters, CLI/REST and runtime projections. EX18–EX20 remain open.
   :last_updated: 2026-09-16
   :current_milestone: EX18
-  :executive_summary: EX18 core reviewed; on upstream 6e5b08aeb ah-extras 81/81 and scoped Clippy pass, retaining 11 mutation kills. Native gates and full integration remain open.
+  :executive_summary: EX18b has 106 native passes and 24 compiled mutation kills; the broad native attempt records 375 root failures/timeouts and 579 platform passes. Full-suite-green/Unix/CI qualification and account-authenticated install/runtime integration remain open.
   :END:
 
 * Introduction
@@ -3075,9 +3075,34 @@
     Parent authorization covers a scoped unmerged candidate commit, not full EX18
     completion or bypassing the protected branch's required CI and review.
 
+    EX18b (2026-09-16, separate author branch at =bcaf6d991=) adds the actual
+    immutable artifact prerequisite: shared bounded no-follow capture of all
+    declared bytes, authenticated portable executable markers, non-forgeable
+    point-in-time verification results, no-clobber version reservation and
+    complete-signature discovery. Skills-only v1 addresses remain stable; old
+    incompletely signed UI artifacts require a new signed release. Real signed
+    integration tests cover frozen bytes/key, tamper, stale inputs, collisions,
+    hostile paths, limits, native links and absent execution. Exact native
+    evidence (106 native passes, 24 compiled semantic mutation kills), completed
+    broad native attempt (20,478 root passes, 375 failures/timeouts, 82 nextest
+    skips; 579 platform passes, zero skips), runtime-skip distinctions and pending
+    Unix/full-suite-green/CI gates are in
+    [[file:Active-Proxy-Campaign.plan.org][the EX18b campaign ledger]].
+    This does not implement authenticated persisted grants, current activation
+    checks, or an atomic installed-store/config transaction; EX18 remains open.
+    Review also bounds generated metadata and shared revocation reads, rejects
+    duplicate publisher IDs and unknown revocation fields, and bounds declaration
+    overlap work. Legacy signatures authenticate the tuple, not the account
+    string; account-selected designations cannot become account-bound grants
+    until explicit account-authenticated evidence is implemented.
+
 *** Key Source Files
     - crates/ah-extras/src/capability.rs - Strict typed envelope and four-way resolver.
     - crates/ah-extras/src/update_policy.rs - Whole-artifact update-policy decision core.
+    - crates/ah-extras/src/payload.rs - Bounded immutable byte/mode capture and materialization.
+    - crates/ah-extras/src/market.rs - Signed verification evidence and immutable publication.
+    - crates/ah-extras/src/revocation.rs - Shared bounded fail-closed install/launch policy reads.
+    - crates/ah-extras/tests/verified_payload.rs - Real signed artifact and filesystem regressions.
     - crates/ah-extras/tests/capability_grants.rs - Canonicalization, isolation, and intersection tests.
     - crates/ah-extras/tests/update_policy.rs - Policy matrix and independent hard-block oracle.
     - crates/ah-extras/tests/support/mod.rs - Unique retained test output and panic/error logging.
