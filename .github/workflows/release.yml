@@ -54,8 +54,8 @@
 #                                   Required for uploading release artifacts to the public repo
 #
 # Optional Repository Variables:
-#   ENABLE_PUBLIC_RELEASE         - Set to 'true' to enable uploading artifacts to the public
-#                                   agent-harbor/agent-harbor repository (M5)
+#   ENABLE_PUBLIC_RELEASE         - Defaults to true (set to 'false' to disable uploading
+#                                   artifacts to the public repo)
 #   PUBLIC_RELEASE_REPO           - Public repo for release artifacts (default: agent-harbor/agent-harbor-public)
 #   CLOUDFLARE_ZONE_ID            - Zone ID for agent-harbor.com (for deterministic purge)
 #   CLOUDFLARE_ZONE_NAME          - Zone name override (default: agent-harbor.com)
@@ -331,6 +331,19 @@ jobs:
         with:
           name: linux-packages
           path: dist/*
+          retention-days: 7
+
+      # Upload lightweight repo packages specifically for APT/YUM/APK/Arch repo generation
+      # to avoid downloading 7+ GB of offline closures / portable bundles in build-and-upload-repos.
+      - name: Upload Linux repository packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-repo-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.apk
+            dist/*.pkg.tar.zst
           retention-days: 7
 
       # Upload portable binaries as a separate artifact to keep them distinct
@@ -1286,6 +1299,26 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
+      - name: Free up disk space on Windows runner
+        shell: pwsh
+        run: |
+          Write-Host "Free disk space before cleanup:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name="FreeGB";Expression={[math]::round($_.Free/1GB,2)}}, @{Name="UsedGB";Expression={[math]::round($_.Used/1GB,2)}}
+          $pathsToRemove = @(
+            "C:\Program Files\Android",
+            "C:\Program Files\dotnet\sdk",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk"
+          )
+          foreach ($path in $pathsToRemove) {
+            if (Test-Path $path) {
+              Write-Host "Removing $path..."
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $path
+            }
+          }
+          Write-Host "Free disk space after cleanup:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name="FreeGB";Expression={[math]::round($_.Free/1GB,2)}}, @{Name="UsedGB";Expression={[math]::round($_.Used/1GB,2)}}
+
       - name: Cache Windows DIY toolchain
         uses: actions/cache@v4
         with:
@@ -1300,7 +1333,9 @@ jobs:
 
       - name: Bootstrap Windows DIY environment
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
+          $diyRoot = Join-Path $env:LOCALAPPDATA "agent-harbor\windows-diy"
+          $env:WINDOWS_DIY_INSTALL_ROOT = $diyRoot
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1 -InstallRoot $diyRoot
 
       - name: Install JS dependencies (DIY env)
         run: |
@@ -1457,7 +1492,7 @@ jobs:
       - name: Download Linux CLI packages
         uses: actions/download-artifact@v4
         with:
-          name: linux-packages
+          name: linux-repo-packages
           path: dist/packages/
 
       - name: Download Electron Linux x64 packages
@@ -1651,6 +1686,14 @@ jobs:
         run: |
           mkdir -p dist
           just generate-install-script dist
+          # Cloudflare Pages serves index.html at root (https://install.agent-harbor.com)
+          # while install.sh serves direct script downloads (https://install.agent-harbor.com/install.sh).
+          cp dist/install.sh dist/index.html
+          cat > dist/_headers << 'EOF'
+/*
+  Content-Type: text/plain; charset=utf-8
+  X-Content-Type-Options: nosniff
+EOF
 
       - name: Upload install script
         uses: actions/upload-artifact@v4
@@ -1658,6 +1701,26 @@ jobs:
           name: install-script
           path: dist/install.sh
           retention-days: 7
+
+      - name: Deploy install script to Cloudflare Pages (install.agent-harbor.com)
+        if: ${{ !inputs.dry_run }}
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist --project-name=install-agent-harbor-com --branch=main --commit-hash=${{ github.sha }}
+
+      - name: Purge Cloudflare cache for install.agent-harbor.com
+        if: ${{ !inputs.dry_run && vars.CLOUDFLARE_ZONE_ID != '' && secrets.CLOUDFLARE_API_TOKEN != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+        run: |
+          echo "Purging Cloudflare cache for install.agent-harbor.com..."
+          curl -s -X POST "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/purge_cache" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data '{"hosts":["install.agent-harbor.com"]}' || true
 
   # --------------------------------------------------------------------------
   # Publish GitHub Release
@@ -1813,14 +1876,14 @@ jobs:
       # the same tag and artifacts. Guarded by ENABLE_PUBLIC_RELEASE variable.
       - name: Generate cross-repo token
         id: app-token
-        if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+        if: ${{ vars.ENABLE_PUBLIC_RELEASE != 'false' }}
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
       - name: Upload release to public repository
-        if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+        if: ${{ vars.ENABLE_PUBLIC_RELEASE != 'false' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
@@ -1903,7 +1966,7 @@ jobs:
           echo "## Dry-Run Release Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Tag:** \`${GITHUB_REF_NAME}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Public release enabled:** ${ENABLE_PUBLIC:-false}" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Public release enabled:** ${ENABLE_PUBLIC:-true}" >> "$GITHUB_STEP_SUMMARY"
           echo "**Public repo:** \`${PUBLIC_REPO}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
 
