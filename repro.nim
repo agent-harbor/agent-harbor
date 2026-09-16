@@ -87,6 +87,16 @@ import repro_dsl_stdlib/packages/prek
 import repro_dsl_stdlib/packages/shfmt
 import repro_dsl_stdlib/packages/addlicense
 import repro_dsl_stdlib/packages/jq
+import repro_dsl_stdlib/packages/clang
+import repro_dsl_stdlib/packages/go
+import repro_dsl_stdlib/packages/ninja
+import repro_dsl_stdlib/packages/mingw_gcc
+import repro_dsl_stdlib/packages/neovim
+import repro_dsl_stdlib/packages/windows_terminal
+import repro_dsl_stdlib/packages/mailpit
+import repro_dsl_stdlib/packages/ergo
+import repro_dsl_stdlib/packages/postgresql
+import repro_dsl_stdlib/packages/piper
 
 package agentHarbor:
   ## Pinned, content-addressed realizations out of the Reprobuild store.
@@ -144,6 +154,29 @@ package agentHarbor:
     "shfmt >=3.12"
     "addlicense >=1.2"
     "jq >=1.7"
+
+    ## The native toolchain beside MSVC. ``clang`` brings the whole LLVM
+    ## bin dir, which several build scripts reach into for ``llvm-ar`` and
+    ## friends; ``mingw-gcc`` is the GNU ABI some sources need and goes
+    ## FIRST on PATH, as it does under env.ps1.
+    "clang >=21"
+    "mingw-gcc"
+    "ninja >=1.13"
+    "go >=1.25"
+
+    ## Servers the suites run against rather than mock. Each one exists
+    ## here because its absence turns a test into a silent skip:
+    ## ``postgresql`` for the platform workspace's forced-RLS cases,
+    ## ``mailpit`` for the email channel, ``ergo`` for the IRC channel.
+    "postgresql >=16"
+    "mailpit >=1.30"
+    "ergo >=2.18"
+
+    ## The terminal, editor and speech engine the TUI, PTY and voice
+    ## suites drive.
+    "neovim >=0.11"
+    "windows-terminal"
+    "piper"
 
   devEnv:
     ## ``AH_DEV_MODE`` selects the worktree-isolated daemon paths. The nix
