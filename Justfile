@@ -3501,7 +3501,21 @@ test-devops-modules-ci-contract:
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
 
+# Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
+# workspace source without admitting the whole packaging tree.
+test-macos-server-plist-fileset-contract:
+    @"{{root-dir}}/tests/macos-server-plist-fileset-contract-test"
+
 # Validate the shared crates.io CDN policy without evaluating the private root flake.
+test-cargo-registry-failure-artifact-contract:
+    @"{{root-dir}}/tests/cargo-registry-failure-artifact-contract-test"
+
+# The full Cargo registry gate remains mandatory after its fast CI diagnostic
+# source oracle; this test includes the real fixed-output/offline verification.
+test-cargo-registry-fod-contract:
+    @"{{root-dir}}/tests/cargo-registry-fod-contract-test"
+
+# The real policy gate also runs the fast cold/warm oracle before Nix evaluation.
 test-cargo-registry-contract:
     @"{{root-dir}}/tests/cargo-registry-contract-test"
 

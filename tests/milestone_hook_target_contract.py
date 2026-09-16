@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Executable contract for milestone hook Cargo target resolution."""
+"""Executable contract for freshly built milestone hooks and Cargo targets."""
 
 from __future__ import annotations
 
@@ -21,7 +21,8 @@ CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
 
 HOOK_IDS = ("milestone-lint", "milestone-status-gate")
 TARGET_EXPRESSION = "${CARGO_TARGET_DIR:-target}/debug/ah"
-BUILD_COMMAND = "cargo build -p ah-cli --bin ah >/dev/null"
+BUILD_COMMAND = "cargo build --locked -p ah-cli --bin ah >/dev/null"
+UNLOCKED_BUILD_COMMAND = "cargo build -p ah-cli --bin ah >/dev/null"
 LINT_EXEC = 'exec "$AH_BIN" lint "$@"'
 STATUS_PATH = "specs/Public/Durable-Execution-State-and-HA.milestones.org"
 STATUS_EXEC = f'exec "$AH_BIN" lint --status-gate {STATUS_PATH}'
@@ -107,13 +108,28 @@ def validate_source_contract(config: str, justfile: str, workflow: str) -> None:
     scripts = {hook_id: parse_hook_script(config, hook_id) for hook_id in HOOK_IDS}
 
     for hook_id, script in scripts.items():
+        # Comments may explain the stale-binary hazard, but the executable
+        # policy is intentionally narrow: resolve, build once, then exec.
+        active_commands = tuple(
+            line.strip()
+            for line in script.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+        expected_exec = LINT_EXEC if hook_id == "milestone-lint" else STATUS_EXEC
+        require(
+            active_commands
+            == (
+                "set -euo pipefail",
+                f'AH_BIN="{TARGET_EXPRESSION}"',
+                BUILD_COMMAND,
+                expected_exec,
+            ),
+            f"{hook_id} must resolve the Cargo target, build exactly once "
+            "unconditionally, then exec the fresh ah with exact argv/status",
+        )
         require(
             script.count(f'AH_BIN="{TARGET_EXPRESSION}"') == 1,
             f"{hook_id} must derive ah exactly once from CARGO_TARGET_DIR with target fallback",
-        )
-        require(
-            script.count('if [ ! -x "$AH_BIN" ]; then') == 1,
-            f"{hook_id} must build only when its resolved ah binary is absent",
         )
         require(
             script.count(BUILD_COMMAND) == 1,
@@ -123,7 +139,7 @@ def validate_source_contract(config: str, justfile: str, workflow: str) -> None:
             script.count("set -euo pipefail") == 1,
             f"{hook_id} must retain fail-closed shell settings",
         )
-        lowered = script.lower()
+        lowered = "\n".join(active_commands).lower()
         for forbidden in (
             "sleep",
             "retry",
@@ -131,6 +147,7 @@ def validate_source_contract(config: str, justfile: str, workflow: str) -> None:
             "exit 0",
             "skip",
             "if false",
+            "if [",
         ):
             require(
                 forbidden not in lowered,
@@ -176,6 +193,112 @@ def assert_hostile_mutations_are_rejected(
 
     config_mutations = (
         (
+            "remove unconditional build from milestone-lint",
+            config.replace(BUILD_COMMAND, "", 1),
+        ),
+        (
+            "remove unconditional build from milestone-status-gate",
+            config.replace(f"{BUILD_COMMAND}\n          {STATUS_EXEC}", STATUS_EXEC, 1),
+        ),
+        (
+            "execute milestone-lint before its build",
+            config.replace(
+                f"{BUILD_COMMAND}\n          {LINT_EXEC}",
+                f"{LINT_EXEC}\n          {BUILD_COMMAND}",
+                1,
+            ),
+        ),
+        (
+            "execute milestone-status-gate before its build",
+            config.replace(
+                f"{BUILD_COMMAND}\n          {STATUS_EXEC}",
+                f"{STATUS_EXEC}\n          {BUILD_COMMAND}",
+                1,
+            ),
+        ),
+        (
+            "move Cargo build ahead of target resolution",
+            config.replace(
+                f'AH_BIN="{TARGET_EXPRESSION}"\n          {BUILD_COMMAND}',
+                f'{BUILD_COMMAND}\n          AH_BIN="{TARGET_EXPRESSION}"',
+                1,
+            ),
+        ),
+        (
+            "reuse a preexisting executable instead of always building",
+            config.replace(
+                BUILD_COMMAND,
+                f'[ -x "$AH_BIN" ] || {BUILD_COMMAND}',
+                1,
+            ),
+        ),
+        (
+            "conditionally build only when ah is absent",
+            config.replace(
+                BUILD_COMMAND,
+                f'if [ ! -x "$AH_BIN" ]; then\n          {BUILD_COMMAND}\n          fi',
+                1,
+            ),
+        ),
+        (
+            "mask Cargo build failure",
+            config.replace(BUILD_COMMAND, f"{BUILD_COMMAND} || true", 1),
+        ),
+        (
+            "remove Cargo.lock enforcement from milestone-lint",
+            config.replace(BUILD_COMMAND, UNLOCKED_BUILD_COMMAND, 1),
+        ),
+        (
+            "remove Cargo.lock enforcement from milestone-status-gate",
+            config.replace(
+                f"{BUILD_COMMAND}\n          {STATUS_EXEC}",
+                f"{UNLOCKED_BUILD_COMMAND}\n          {STATUS_EXEC}",
+                1,
+            ),
+        ),
+        (
+            "reorder Cargo.lock enforcement in milestone-lint",
+            config.replace(
+                BUILD_COMMAND,
+                "cargo build -p ah-cli --locked --bin ah >/dev/null",
+                1,
+            ),
+        ),
+        (
+            "reorder Cargo.lock enforcement in milestone-status-gate",
+            config.replace(
+                f"{BUILD_COMMAND}\n          {STATUS_EXEC}",
+                "cargo build -p ah-cli --locked --bin ah >/dev/null\n"
+                f"          {STATUS_EXEC}",
+                1,
+            ),
+        ),
+        (
+            "fall back to an unlocked milestone-lint build after locked failure",
+            config.replace(
+                BUILD_COMMAND,
+                f"{BUILD_COMMAND} || {UNLOCKED_BUILD_COMMAND}",
+                1,
+            ),
+        ),
+        (
+            "fall back to an unlocked milestone-status-gate build after locked failure",
+            config.replace(
+                f"{BUILD_COMMAND}\n          {STATUS_EXEC}",
+                f"{BUILD_COMMAND} || {UNLOCKED_BUILD_COMMAND}\n"
+                f"          {STATUS_EXEC}",
+                1,
+            ),
+        ),
+        (
+            "build the wrong binary",
+            config.replace(
+                BUILD_COMMAND,
+                "cargo build --locked -p ah-cli --bin ah-rest >/dev/null",
+                1,
+            ),
+        ),
+        (
             "restore hard-coded target in milestone-lint",
             config.replace(
                 f'AH_BIN="{TARGET_EXPRESSION}"', 'AH_BIN="target/debug/ah"', 1
@@ -194,6 +317,10 @@ def assert_hostile_mutations_are_rejected(
         (
             "remove milestone lint argv",
             config.replace(LINT_EXEC, 'exec "$AH_BIN" lint'),
+        ),
+        (
+            "discard the executable exit status",
+            config.replace(LINT_EXEC, '"$AH_BIN" lint "$@"; exit 0'),
         ),
         (
             "remove status-gate flag",
@@ -312,11 +439,13 @@ def run_hook(
     *,
     existing_binary: bool,
     exit_code: int,
+    cargo_exit_code: int = 0,
 ) -> subprocess.CompletedProcess[str]:
     fake_bin = workspace / "fake-bin"
     args_log = workspace / "ah-args.log"
     cargo_log = workspace / "cargo-args.log"
     hostile_log = workspace / "hostile-default-target.log"
+    stale_log = workspace / "hostile-stale-binary.log"
     fixture_ah = workspace / "fixture-ah"
     default_ah = workspace / "target/debug/ah"
     resolved_ah = (
@@ -335,8 +464,9 @@ def run_hook(
         fake_bin / "cargo",
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        ': >"$CARGO_ARGS_LOG"\n'
+        'printf "invocation\\n" >>"$CARGO_ARGS_LOG"\n'
         'for arg in "$@"; do printf "%s\\n" "$arg" >>"$CARGO_ARGS_LOG"; done\n'
+        'if [ "$CARGO_EXIT_CODE" -ne 0 ]; then exit "$CARGO_EXIT_CODE"; fi\n'
         'target_root="${CARGO_TARGET_DIR:-target}"\n'
         'mkdir -p "$target_root/debug"\n'
         'cp "$AH_FIXTURE_BIN" "$target_root/debug/ah"\n',
@@ -349,7 +479,12 @@ def run_hook(
             "exit 88\n",
         )
     if existing_binary:
-        write_executable(resolved_ah, fixture_ah.read_text(encoding="utf-8"))
+        write_executable(
+            resolved_ah,
+            "#!/usr/bin/env bash\n"
+            f"printf reached >{shlex.quote(str(stale_log))}\n"
+            "exit 91\n",
+        )
 
     env = os.environ.copy()
     env.update(
@@ -359,6 +494,7 @@ def run_hook(
             "AH_EXIT_CODE": str(exit_code),
             "AH_FIXTURE_BIN": str(fixture_ah),
             "CARGO_ARGS_LOG": str(cargo_log),
+            "CARGO_EXIT_CODE": str(cargo_exit_code),
         }
     )
     if target_dir is None:
@@ -375,16 +511,32 @@ def run_hook(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    expected_status = cargo_exit_code if cargo_exit_code else exit_code
     require(
-        result.returncode == exit_code,
-        f"{case.hook_id} returned {result.returncode}, expected exact ah status {exit_code}: {result.stderr}",
+        result.returncode == expected_status,
+        f"{case.hook_id} returned {result.returncode}, expected exact "
+        f"Cargo/ah status {expected_status}: {result.stderr}",
     )
-    require(args_log.exists(), f"{case.hook_id} did not execute the resolved ah")
-    require(
-        tuple(args_log.read_text(encoding="utf-8").splitlines()) == case.forwarded,
-        f"{case.hook_id} changed its exact ah argv",
+    if cargo_exit_code:
+        require(
+            not args_log.exists(),
+            f"{case.hook_id} executed ah after Cargo build failed",
+        )
+    else:
+        require(args_log.exists(), f"{case.hook_id} did not execute the fresh ah")
+        require(
+            tuple(args_log.read_text(encoding="utf-8").splitlines()) == case.forwarded,
+            f"{case.hook_id} changed its exact ah argv",
+        )
+    expected_cargo = (
+        "invocation",
+        "build",
+        "--locked",
+        "-p",
+        "ah-cli",
+        "--bin",
+        "ah",
     )
-    expected_cargo = () if existing_binary else ("build", "-p", "ah-cli", "--bin", "ah")
     actual_cargo = (
         tuple(cargo_log.read_text(encoding="utf-8").splitlines())
         if cargo_log.exists()
@@ -398,6 +550,10 @@ def run_hook(
         not hostile_log.exists(),
         f"{case.hook_id} fell back to the in-tree target while CARGO_TARGET_DIR was set",
     )
+    require(
+        not stale_log.exists(),
+        f"{case.hook_id} executed a stale preexisting ah instead of rebuilding",
+    )
     return result
 
 
@@ -407,18 +563,19 @@ def validate_runtime_contract(config: str) -> int:
     with tempfile.TemporaryDirectory(prefix="ah-milestone-hook-target-") as tmp_dir:
         base = Path(tmp_dir)
         for case in CASES:
-            for label, target_dir, existing_binary, exit_code in (
-                ("relocated-existing", base / case.hook_id / "cargo-target", True, 0),
-                ("relocated-build", base / case.hook_id / "cargo-target", False, 0),
-                ("relocated-nonzero", base / case.hook_id / "cargo-target", True, 37),
-                ("default-existing", None, True, 0),
-                ("default-build", None, False, 0),
+            for label, relocated, existing_binary, exit_code, cargo_exit_code in (
+                ("relocated-existing", True, True, 0, 0),
+                ("relocated-build", True, False, 0, 0),
+                ("relocated-nonzero", True, True, 37, 0),
+                ("relocated-cargo-failure", True, True, 0, 73),
+                ("default-existing", False, True, 0, 0),
+                ("default-build", False, False, 0, 0),
+                ("default-nonzero", False, True, 37, 0),
+                ("default-cargo-failure", False, True, 0, 73),
             ):
                 workspace = base / case.hook_id / label
                 workspace.mkdir(parents=True)
-                scenario_target = (
-                    workspace / "relocated-target" if target_dir is not None else None
-                )
+                scenario_target = workspace / "relocated-target" if relocated else None
                 run_hook(
                     scripts[case.hook_id],
                     case,
@@ -426,6 +583,7 @@ def validate_runtime_contract(config: str) -> int:
                     scenario_target,
                     existing_binary=existing_binary,
                     exit_code=exit_code,
+                    cargo_exit_code=cargo_exit_code,
                 )
                 scenario_count += 1
     return scenario_count

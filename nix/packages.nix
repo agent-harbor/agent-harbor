@@ -138,6 +138,9 @@
         ../specs
         ../vendor/agent-client-protocol-schema
         ../ide-plugins/vscode/package.json
+        # ah-cli's server installer embeds this launchd unit at compile time.
+        # Select the file, not the entire packaging tree.
+        ../packaging/macos/com.agent-harbor.server.plist
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),

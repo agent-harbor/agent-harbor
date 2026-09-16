@@ -28,9 +28,9 @@ OT8_MILESTONE = ROOT / "specs" / "Public" / "Org-Team.milestones.org"
 PLATFORM = ROOT / "platform"
 
 INSTALLABLE = ".#packages.x86_64-linux.ah-migrate"
-PLATFORM_REV = "c8047b227676ffea298a701820c44a46f47fbd02"
-PLATFORM_NAR = "sha256-H5l7uXEbUAwzUxk+Fi/cAkQkY/CoFZ/ztO/cyoEE93k="
-PLATFORM_LAST_MODIFIED = 1789207732
+PLATFORM_REV = "2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8"
+PLATFORM_NAR = "sha256-9BQtmnG1PZOUPq+VQ0yZdIoiWEZUHwqppHUsHE+O1LM="
+PLATFORM_LAST_MODIFIED = 1789531230
 LEGACY_PLATFORM_REV = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3"
 LEGACY_PLATFORM_NAR = "sha256-cMs5n0svhlkUqsGtDAm3tE7HjgKtTetQ7bjVQ7UQK6s="
 LEGACY_PLATFORM_LAST_MODIFIED = 1784621798
@@ -515,9 +515,15 @@ def validate_release_source_identity(
     )
     require_count(
         ot8_milestone,
-        f"reviewed platform merge ={PLATFORM_REV}=.",
+        f"reviewed platform commit ={PLATFORM_REV}=.",
         1,
         "source identity: OT8 reviewed platform identity",
+    )
+    require_count(
+        ot8_milestone,
+        f"reviewed platform lock NAR ={PLATFORM_NAR}= with lastModified ={PLATFORM_LAST_MODIFIED}=.",
+        1,
+        "source identity: OT8 reviewed immutable platform metadata",
     )
 
     # AHPR-M01's already accepted bridge is a separate rollback artifact. A
@@ -636,6 +642,27 @@ def validate_source_identity_mutations() -> int:
         )
 
     stale_rev = "a3d408e487fafab6c25f17fa5dd0fe309d277408"
+    previous_rev = "78b084a7a85c651dc0c85d5496bab895e844c7c1"
+    previous_lock = json.loads(lock_text)
+    previous_lock["nodes"]["platform"]["locked"] = {
+        "lastModified": 1789412384,
+        "narHash": "sha256-IxpHrfDxXQMGXyY3HjilfTwqEJQvWaqiH9xtv5/A6R8=",
+        "owner": "agent-harbor",
+        "repo": "platform",
+        "rev": previous_rev,
+        "type": "github",
+    }
+    # This is the concrete CI-vs-deployment drift that existed on the new
+    # superproject base, not merely a synthetic hash corruption.
+    try:
+        validate(json.dumps(previous_lock), checkout_rev=previous_rev)
+    except ContractError:
+        pass
+    else:
+        raise ContractError(
+            "mutation 'previous-lock-and-checkout' was incorrectly accepted"
+        )
+
     stale_lock = json.loads(lock_text)
     stale_lock["nodes"]["platform"]["locked"] = {
         "lastModified": 1789081955,
@@ -672,12 +699,42 @@ def validate_source_identity_mutations() -> int:
             ),
         ),
         (
+            "wrong-current-platform-last-modified",
+            lambda: validate(
+                replace_once(
+                    lock_text,
+                    f'"lastModified": {PLATFORM_LAST_MODIFIED}',
+                    f'"lastModified": {LEGACY_PLATFORM_LAST_MODIFIED}',
+                )
+            ),
+        ),
+        (
             "moved-ot8-reviewed-platform",
             lambda: validate(
                 hostile_milestone=replace_once(
                     ot8_milestone,
-                    f"reviewed platform merge ={PLATFORM_REV}=.",
-                    f"reviewed platform merge ={stale_rev}=.",
+                    f"reviewed platform commit ={PLATFORM_REV}=.",
+                    f"reviewed platform commit ={stale_rev}=.",
+                )
+            ),
+        ),
+        (
+            "moved-ot8-reviewed-platform-nar",
+            lambda: validate(
+                hostile_milestone=replace_once(
+                    ot8_milestone,
+                    f"reviewed platform lock NAR ={PLATFORM_NAR}= with lastModified ={PLATFORM_LAST_MODIFIED}=.",
+                    f"reviewed platform lock NAR ={LEGACY_PLATFORM_NAR}= with lastModified ={PLATFORM_LAST_MODIFIED}=.",
+                )
+            ),
+        ),
+        (
+            "moved-ot8-reviewed-platform-last-modified",
+            lambda: validate(
+                hostile_milestone=replace_once(
+                    ot8_milestone,
+                    f"reviewed platform lock NAR ={PLATFORM_NAR}= with lastModified ={PLATFORM_LAST_MODIFIED}=.",
+                    f"reviewed platform lock NAR ={PLATFORM_NAR}= with lastModified ={LEGACY_PLATFORM_LAST_MODIFIED}=.",
                 )
             ),
         ),
@@ -715,7 +772,7 @@ def validate_source_identity_mutations() -> int:
             continue
         raise ContractError(f"mutation {name!r} was incorrectly accepted")
 
-    return 1 + len(mutations)
+    return 2 + len(mutations)
 
 
 def validate_mutations(script: str, workflow: str, justfile: str) -> int:

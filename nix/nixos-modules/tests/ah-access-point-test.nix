@@ -48,7 +48,9 @@ let
   # objects remain owned by the uncontrolled bootstrap identity, the stable
   # crypto executor receives only its two exact privileges, and the migration
   # principal can administer the four per-deployment roles without becoming a
-  # member of the crypto executor.
+  # member of the crypto executor. The product delivery login is deliberately
+  # absent: production creates it later through the restricted application
+  # CREATEROLE identity, not through this PostgreSQL administrator.
   testPostgresBootstrap = pkgs.writeText "test-postgres-bootstrap.sql" ''
     \set ON_ERROR_STOP on
 
@@ -70,10 +72,6 @@ let
         CREATE ROLE ah_worker
           LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
       END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ah_session_delivery_worker') THEN
-        CREATE ROLE ah_session_delivery_worker
-          LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
-      END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ah_maintenance') THEN
         CREATE ROLE ah_maintenance
           NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
@@ -88,7 +86,6 @@ let
     ALTER ROLE "agent-harbor" PASSWORD '${testMigrationPassword}';
     ALTER ROLE ah_request PASSWORD '${testRequestPassword}';
     ALTER ROLE ah_worker PASSWORD '${testWorkerPassword}';
-    ALTER ROLE ah_session_delivery_worker PASSWORD '${testWorkerPassword}';
     ALTER ROLE ah_maintenance_login PASSWORD '${testMaintenancePassword}';
 
     GRANT ah_schema_owner TO "agent-harbor"
@@ -109,7 +106,7 @@ let
       WITH ADMIN FALSE, SET TRUE, INHERIT TRUE;
 
     GRANT CONNECT, TEMPORARY ON DATABASE "agent-harbor"
-      TO ah_request, ah_worker, ah_session_delivery_worker, ah_maintenance_login;
+      TO ah_request, ah_worker, ah_maintenance_login;
 
     CREATE SCHEMA IF NOT EXISTS ah_crypto;
     CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA ah_crypto;
@@ -119,6 +116,30 @@ let
     REVOKE ALL ON FUNCTION ah_crypto.hmac(BYTEA, BYTEA, TEXT) FROM PUBLIC;
     GRANT EXECUTE ON FUNCTION ah_crypto.hmac(BYTEA, BYTEA, TEXT)
       TO ah_crypto_executor;
+  '';
+
+  # The production database operator connects with the restricted application
+  # login after the administrator-owned crypto/platform foundation is ready.
+  # PostgreSQL 16 grants that role one implicit, non-inheritable administrator
+  # edge over the new LOGIN; the product migrator needs precisely that edge to
+  # converge the role without superuser privileges. Fail closed if an earlier
+  # administrator (or another fixture step) created the delivery role instead.
+  testProductWorkerBootstrap = pkgs.writeText "test-product-worker-bootstrap.sql" ''
+    \set ON_ERROR_STOP on
+
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'ah_session_delivery_worker') THEN
+        RAISE EXCEPTION 'delivery worker must be created by the restricted application principal';
+      END IF;
+    END
+    $$;
+
+    CREATE ROLE ah_session_delivery_worker
+      LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+    ALTER ROLE ah_session_delivery_worker PASSWORD '${testWorkerPassword}';
+    GRANT CONNECT, TEMPORARY ON DATABASE "agent-harbor"
+      TO ah_session_delivery_worker;
   '';
 
   testMigrationSecrets = pkgs.writeText "test-migration.env" ''
@@ -226,6 +247,9 @@ makeTest {
         # Enable PostgreSQL
         services.postgresql = {
           enable = true;
+          # Keep the VM's implicit creator-edge semantics aligned with the
+          # production PostgreSQL major version and the catalog assertion.
+          package = pkgs.postgresql_16;
           ensureDatabases = [ "agent-harbor" ];
           ensureUsers = [
             {
@@ -271,14 +295,34 @@ makeTest {
           };
         };
 
-        systemd.services.agent-harbor-migrate = {
+        systemd.services.agent-harbor-test-product-worker-bootstrap = {
+          description = "Create the delivery login as the restricted application principal";
           requires = [ "agent-harbor-test-postgres-bootstrap.service" ];
           after = [ "agent-harbor-test-postgres-bootstrap.service" ];
+          before = [
+            "agent-harbor-migrate.service"
+            "agent-harbor-access-point.service"
+          ];
+          # Fixed committed VM-test data, never a production credential. This
+          # environment belongs only to the disposable one-shot bootstrap.
+          environment.PGPASSWORD = testMigrationPassword;
+          serviceConfig = {
+            Type = "oneshot";
+            User = "agent-harbor";
+            Group = "agent-harbor";
+            ExecStart = "${config.services.postgresql.package}/bin/psql --host=127.0.0.1 --username=agent-harbor --dbname=agent-harbor --file=${testProductWorkerBootstrap}";
+            RemainAfterExit = true;
+          };
+        };
+
+        systemd.services.agent-harbor-migrate = {
+          requires = [ "agent-harbor-test-product-worker-bootstrap.service" ];
+          after = [ "agent-harbor-test-product-worker-bootstrap.service" ];
         };
 
         systemd.services.agent-harbor-access-point = {
-          requires = [ "agent-harbor-test-postgres-bootstrap.service" ];
-          after = [ "agent-harbor-test-postgres-bootstrap.service" ];
+          requires = [ "agent-harbor-test-product-worker-bootstrap.service" ];
+          after = [ "agent-harbor-test-product-worker-bootstrap.service" ];
         };
 
         services.agent-harbor.access-point = {
@@ -376,6 +420,7 @@ makeTest {
     # Test 4: real-hosted PostgreSQL backend
     withPostgres.wait_for_unit("postgresql.service")
     withPostgres.wait_for_unit("agent-harbor-test-postgres-bootstrap.service")
+    withPostgres.wait_for_unit("agent-harbor-test-product-worker-bootstrap.service")
     withPostgres.wait_for_unit("agent-harbor-access-point-preflight.service")
     withPostgres.wait_for_unit("agent-harbor-migrate.service")
     withPostgres.wait_for_unit("agent-harbor-access-point.service")
@@ -468,6 +513,40 @@ makeTest {
     )
     assert migration_role_bits.strip() == "false:false:false:true", (
         f"migration login must be constrained to CREATEROLE: {migration_role_bits}"
+    )
+
+    # This is not merely a role-exists check. An administrator-created
+    # delivery login has no restricted-creator edge and must fail; any extra
+    # membership or option drift must fail even if serving startup succeeds.
+    delivery_role_authority = withPostgres.succeed(
+        "sudo -u postgres psql -XAtqc \""
+        "SELECT concat_ws('|', "
+        "CASE WHEN role.rolcanlogin AND role.rolinherit "
+        "AND NOT role.rolsuper AND NOT role.rolbypassrls "
+        "AND NOT role.rolcreatedb AND NOT role.rolcreaterole "
+        "AND NOT role.rolreplication THEN 'safe' ELSE 'unsafe' END, "
+        "(SELECT count(*) FROM pg_auth_members membership "
+        "JOIN pg_roles member ON member.oid = membership.member "
+        "JOIN pg_roles grantor ON grantor.oid = membership.grantor "
+        "WHERE membership.roleid = role.oid "
+        "AND member.rolname = 'agent-harbor' AND grantor.rolsuper "
+        "AND membership.admin_option "
+        "AND NOT membership.inherit_option AND NOT membership.set_option), "
+        "(SELECT count(*) FROM pg_auth_members membership "
+        "JOIN pg_roles parent ON parent.oid = membership.roleid "
+        "JOIN pg_roles grantor ON grantor.oid = membership.grantor "
+        "WHERE membership.member = role.oid "
+        "AND parent.rolname = 'ah_worker' "
+        "AND grantor.rolname = 'agent-harbor' "
+        "AND NOT membership.admin_option "
+        "AND membership.inherit_option AND membership.set_option), "
+        "(SELECT count(*) FROM pg_auth_members membership "
+        "WHERE membership.roleid = role.oid OR membership.member = role.oid)) "
+        "FROM pg_roles role WHERE role.rolname = 'ah_session_delivery_worker'\" agent-harbor"
+    )
+    assert delivery_role_authority.strip() == "safe|1|1|2", (
+        f"delivery login must have exactly one inert restricted-creator edge "
+        f"and one worker-parent edge, with no other memberships: {delivery_role_authority}"
     )
 
     request_identity = withPostgres.succeed(

@@ -47,7 +47,27 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v5
+      # The release-source gate evaluates a private platform input. Keep the
+      # installation credential short-lived and scoped to source reads only.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
@@ -55,6 +75,20 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+        # The shared action evaluates print-dev-env before Just's local-source
+        # shim can run. This temporary step environment authenticates that
+        # private locked fetch without writing an access token into nix.conf.
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+
+      # direnv export gha must not publish the setup step's temporary token to
+      # subsequent steps. A cold-run violation stops before any source gate.
+      - name: Verify ephemeral Nix fetch token confinement
+        run: |
+          if [[ -n "${NIX_CONFIG:-}" ]]; then
+            echo "Private-source Nix token escaped setup" >&2
+            exit 1
+          fi
 
       - name: Verify Attic workflow contract
         run: just test-attic-workflow-contract
@@ -62,11 +96,57 @@ jobs:
       - name: Verify shared CI source and benchmark workflow
         run: just test-devops-modules-ci-contract
 
+      - name: Verify macOS server plist fileset
+        run: just test-macos-server-plist-fileset-contract
+
       - name: Verify executable Nix flake outputs
+        id: flake_output_contract
+        env:
+          AH_PLATFORM_DIR: ${{ github.workspace }}/platform
+          AH_TEST_LOG_DIR: ${{ runner.temp }}/nix-flake-output-contract-${{ github.run_id }}-${{ github.run_attempt }}
         run: just test-nix-flake-output-contract
 
+      # A persistent workspace can retain older matching logs. The required
+      # gate writes to this run-attempt-only runner temp directory; publish
+      # only that same directory's unique log if this gate fails. Shared Nix
+      # setup can leave a loader path for Bash steps, so keep host Node clean.
+      - name: Upload failed Nix flake-output contract log
+        if: ${{ failure() && steps.flake_output_contract.conclusion == 'failure' }}
+        uses: actions/upload-artifact@v4
+        env:
+          LD_LIBRARY_PATH: ''
+        with:
+          name: nix-flake-output-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nix-flake-output-contract-${{ github.run_id }}-${{ github.run_attempt }}/nix-flake-output-contract.*.log
+          if-no-files-found: error
+
+      # The cold/warm source oracle is separately mandatory: removing the
+      # in-process call from the real policy cannot silently drop this check.
+      - name: Verify Cargo registry FOD cold-start protocol
+        run: just test-cargo-registry-fod-contract
+
+      - name: Verify Cargo registry failure artifact contract
+        run: just test-cargo-registry-failure-artifact-contract
+
       - name: Verify Cargo registry policy
+        id: cargo_registry_contract
+        env:
+          AH_TEST_LOG_DIR: ${{ runner.temp }}/cargo-registry-contract-${{ github.run_id }}-${{ github.run_attempt }}
         run: just test-cargo-registry-contract
+
+      # The policy gate stays mandatory. If it fails, publish only this
+      # run-attempt's complete unique log; never include persistent workspace
+      # or prior-attempt logs. Setup Nix may leave a loader path for Bash steps,
+      # so clear it for the host Node artifact action.
+      - name: Upload failed Cargo registry contract log
+        if: ${{ failure() && steps.cargo_registry_contract.conclusion == 'failure' }}
+        uses: actions/upload-artifact@v4
+        env:
+          LD_LIBRARY_PATH: ''
+        with:
+          name: cargo-registry-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-registry-contract-${{ github.run_id }}-${{ github.run_attempt }}/cargo-registry-contract.*.log
+          if-no-files-found: error
 
       - name: Verify milestone hook Cargo target policy
         run: just test-milestone-hook-target-contract
@@ -162,6 +242,43 @@ jobs:
       # The clean ephemeral checkout needs the internal platform and public
       # workspaces. Mint the same short-lived, read-only installation token
       # used by the other cross-repository submodule workflows.
+      # macOS self-hosted workspaces persist generated read-only Nix output;
+      # remove only that path after validating the checkout root. Linux is
+      # untouched, and checkout still performs its own clean afterward.
+      - name: Clean stale macOS Nix outputs before checkout
+        if: runner.os == 'macOS'
+        shell: /bin/bash -e {0}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GITHUB_WORKSPACE:-}" || "$GITHUB_WORKSPACE" != /* || ! -d "$GITHUB_WORKSPACE" || -L "$GITHUB_WORKSPACE" ]]; then
+            echo "::error::Invalid macOS checkout workspace" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            */../*|*/..|*/./*|*/.|*//*)
+              echo "::error::macOS checkout workspace contains path traversal" >&2
+              exit 1
+              ;;
+          esac
+          workspace="$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+          if [[ "$workspace" == / ]]; then
+            echo "::error::macOS checkout workspace resolves to root" >&2
+            exit 1
+          fi
+          output="$workspace/nix-out"
+          if [[ -L "$output" ]]; then
+            echo "::error::Generated Nix output path is a symlink" >&2
+            exit 1
+          fi
+          if [[ -e "$output" ]]; then
+            if [[ ! -d "$output" ]]; then
+              echo "::error::Generated Nix output path is not a directory" >&2
+              exit 1
+            fi
+            /usr/bin/find -P "$output" -type d -exec /bin/chmod u+w {} +
+            /bin/rm -r "$output"
+          fi
+
       - name: Generate token for internal submodules
         id: submodule-token
         uses: actions/create-github-app-token@v3
@@ -178,6 +295,7 @@ jobs:
       - name: Checkout code with internal submodules
         uses: actions/checkout@v5
         with:
+          clean: true
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
           persist-credentials: false
