@@ -66,8 +66,6 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         crypto: Default::default(),
         selection_strategy: SelectionStrategy::Default,
         proxy_auto_switch: false,
-        failover_mode: Default::default(),
-        failover_overrides: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -82,8 +80,6 @@ fn config_with_strategy(home: &TempDir, strategy: SelectionStrategy) -> Credenti
         crypto: Default::default(),
         selection_strategy: strategy,
         proxy_auto_switch: false,
-        failover_mode: Default::default(),
-        failover_overrides: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }

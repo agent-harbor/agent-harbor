@@ -300,23 +300,10 @@ async fn select_highest_limit(
     agent: &AgentSoftware,
     accounts: &[Account],
 ) -> Result<SelectedCredential> {
-    let candidate_accounts: Vec<&Account> =
-        accounts.iter().filter(|account| !is_rate_limited_now(account)).collect();
-    let candidates = if candidate_accounts.is_empty() {
-        accounts.iter().collect()
-    } else {
-        candidate_accounts
-    };
-
     // Collect accounts with their remaining quota
-    let mut accounts_with_limits: Vec<(&Account, Option<u64>)> = candidates
+    let mut accounts_with_limits: Vec<(&Account, Option<u64>)> = accounts
         .iter()
-        .map(|account| {
-            (
-                *account,
-                compute_remaining_quota(&account.telemetry.rate_limits),
-            )
-        })
+        .map(|a| (a, compute_remaining_quota(&a.telemetry.rate_limits)))
         .collect();
 
     // Check if any account has limit data
@@ -329,11 +316,11 @@ async fn select_highest_limit(
             "No limit data available for any account, falling back to round-robin. \
              Run 'ah credentials verify' to populate usage data."
         );
-        let count = candidates.len();
+        let count = accounts.len();
         let index = advance_and_save(config, agent, count)
             .await
             .context("Failed to advance rotation state")?;
-        let account = candidates[index].clone();
+        let account = accounts[index].clone();
 
         return Ok(SelectedCredential {
             account,
@@ -391,18 +378,6 @@ async fn select_highest_limit(
 /// Returns `requests_remaining` if available.
 fn compute_remaining_quota(rate_limits: &Option<RateLimitInfo>) -> Option<u64> {
     rate_limits.as_ref().and_then(|rl| rl.requests_remaining)
-}
-
-fn is_rate_limited_now(account: &Account) -> bool {
-    let Some(rate_limits) = &account.telemetry.rate_limits else {
-        return false;
-    };
-
-    if rate_limits.reset_at.is_some_and(|reset_at| reset_at <= Utc::now()) {
-        return false;
-    }
-
-    rate_limits.requests_remaining == Some(0) || rate_limits.usage_percent == Some(100)
 }
 
 /// Mark an account as used after selection.
@@ -671,39 +646,6 @@ mod tests {
 
         // Should prefer account with limit data even if remaining is low
         assert_eq!(selection.account.name, "has-data");
-    }
-
-    /// Test: Cached exhausted telemetry is avoided for startup selection.
-    #[tokio::test]
-    async fn codex_startup_selection_uses_cached_rate_limit_telemetry() {
-        let temp_dir = TempDir::new().unwrap();
-        setup_storage(&temp_dir).await;
-        let mut config = make_test_config(&temp_dir);
-        config.selection_strategy = SelectionStrategy::HighestLimit;
-
-        let mut exhausted_remaining = make_account_with_limit("exhausted", AgentSoftware::Codex, 0);
-        exhausted_remaining.telemetry.rate_limits.as_mut().unwrap().reset_at =
-            Some(Utc::now() + chrono::Duration::hours(1));
-
-        let mut exhausted_usage = make_account("usage-100", AgentSoftware::Codex);
-        exhausted_usage.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_limit: Some(1000),
-            requests_remaining: None,
-            reset_at: Some(Utc::now() + chrono::Duration::hours(1)),
-            usage_percent: Some(100),
-            observed_at: Utc::now(),
-            ..Default::default()
-        });
-
-        let mut reset_account = make_account_with_limit("reset", AgentSoftware::Codex, 0);
-        reset_account.telemetry.rate_limits.as_mut().unwrap().reset_at =
-            Some(Utc::now() - chrono::Duration::minutes(1));
-
-        let accounts = vec![exhausted_remaining, exhausted_usage, reset_account];
-
-        let selection = select_credential(&config, &AgentSoftware::Codex, &accounts).await.unwrap();
-
-        assert_eq!(selection.account.name, "reset");
     }
 
     // =========================================================================

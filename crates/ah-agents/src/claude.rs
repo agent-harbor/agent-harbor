@@ -694,62 +694,6 @@ pub async fn prepare_session_claude_home(
     Ok(())
 }
 
-async fn prepare_claude_native_install_path(
-    session_home: &Path,
-    binary_path: &str,
-) -> AgentResult<PathBuf> {
-    let local_bin = session_home.join(".local").join("bin");
-    fs::create_dir_all(&local_bin).await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to create Claude native bin directory {:?}: {}",
-            local_bin, e
-        ))
-    })?;
-
-    let shim_path = local_bin.join("claude");
-    if !shim_path.exists() {
-        let source = PathBuf::from(binary_path);
-        if source.is_absolute() && source.exists() {
-            create_claude_binary_link_or_copy(&source, &shim_path).await?;
-        }
-    }
-
-    Ok(local_bin)
-}
-
-#[cfg(unix)]
-async fn create_claude_binary_link_or_copy(source: &Path, shim_path: &Path) -> AgentResult<()> {
-    std::os::unix::fs::symlink(source, shim_path).or_else(|symlink_error| {
-        std::fs::copy(source, shim_path).map(|_| ()).map_err(|copy_error| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to link Claude binary {:?} to {:?}: {}; copy fallback failed: {}",
-                source, shim_path, symlink_error, copy_error
-            ))
-        })
-    })
-}
-
-#[cfg(not(unix))]
-async fn create_claude_binary_link_or_copy(source: &Path, shim_path: &Path) -> AgentResult<()> {
-    std::fs::copy(source, shim_path).map(|_| ()).map_err(|copy_error| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to copy Claude binary {:?} to {:?}: {}",
-            source, shim_path, copy_error
-        ))
-    })
-}
-
-fn prepend_path_dir(
-    path_dir: &Path,
-    existing_path: Option<std::ffi::OsString>,
-) -> std::ffi::OsString {
-    let mut paths = vec![path_dir.to_path_buf()];
-    if let Some(existing_path) = existing_path {
-        paths.extend(std::env::split_paths(&existing_path));
-    }
-    std::env::join_paths(paths).unwrap_or_else(|_| path_dir.as_os_str().to_os_string())
-}
-
 /// Claude Code agent executor
 pub struct ClaudeAgent {
     binary_path: String,
@@ -1453,10 +1397,6 @@ impl AgentExecutor for ClaudeAgent {
             cmd.env("HOME", &config.home_dir);
             cmd.env("USERPROFILE", &config.home_dir);
             cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
-            let native_bin =
-                prepare_claude_native_install_path(&config.home_dir, &self.binary_path).await?;
-            let path = prepend_path_dir(&native_bin, std::env::var_os("PATH"));
-            cmd.env("PATH", path);
         }
 
         // Set current directory — as the OS cwd AND as `$PWD`, because Claude
@@ -3014,71 +2954,6 @@ mod tests {
 
         // Should return ANTHROPIC_API_KEY_FILE as second priority
         assert_eq!(auth_method, "ANTHROPIC_API_KEY_FILE");
-    }
-
-    /// Verifies isolated Claude homes expose a native-install compatible bin path.
-    #[tokio::test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn test_prepare_launch_prepends_isolated_local_bin_to_path() {
-        use tempfile::TempDir;
-
-        let temp_home = TempDir::new().unwrap();
-        let temp_work = TempDir::new().unwrap();
-        let real_bin_dir = TempDir::new().unwrap();
-        let real_claude = real_bin_dir.path().join("claude");
-        std::fs::write(&real_claude, "#!/bin/sh\nexit 0\n").unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = std::fs::metadata(&real_claude).unwrap().permissions();
-            permissions.set_mode(0o700);
-            std::fs::set_permissions(&real_claude, permissions).unwrap();
-        }
-
-        let agent = ClaudeAgent {
-            binary_path: real_claude.to_string_lossy().to_string(),
-        };
-        let config = AgentLaunchConfig {
-            home_dir: temp_home.path().to_path_buf(),
-            working_dir: temp_work.path().to_path_buf(),
-            prompt: Some("test".to_string()),
-            api_key: Some("test-key".to_string()),
-            api_server: None,
-            model: None,
-            interactive: false,
-            unrestricted: false,
-            web_search: false,
-            copy_credentials: false,
-            env_vars: vec![],
-            snapshot_cmd: None,
-            mcp_servers: vec![],
-            acp_binary: None,
-            acp_stdio_command: None,
-            output_config: ah_domain_types::AgentOutputConfig::default(),
-            task_manager_socket: None,
-            skill_files: vec![],
-        };
-
-        let cmd = agent.prepare_launch(config).await.unwrap();
-        let std_cmd = cmd.as_std();
-        let path = std_cmd
-            .get_envs()
-            .find_map(|(key, value)| {
-                (key == "PATH").then(|| value.map(|value| value.to_os_string()))
-            })
-            .flatten()
-            .expect("PATH should be set for isolated Claude home");
-        let mut path_dirs = std::env::split_paths(&path);
-
-        assert_eq!(
-            path_dirs.next().as_deref(),
-            Some(temp_home.path().join(".local/bin").as_path())
-        );
-        assert!(
-            temp_home.path().join(".local/bin/claude").exists(),
-            "isolated Claude home should contain a claude shim"
-        );
     }
 
     /// Verifies Claude OAuth credentials detected as auth method.

@@ -208,11 +208,19 @@ pub fn remove_service_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn test_credentials_config(temp_dir: &tempfile::TempDir) -> CredentialsConfig {
         CredentialsConfig {
             storage_path: Some(temp_dir.path().to_path_buf()),
-            ..Default::default()
+            default_accounts: HashMap::new(),
+            auto_verify: Default::default(),
+            usage_refresh: Default::default(),
+            crypto: Default::default(),
+            selection_strategy: Default::default(),
+            proxy_auto_switch: false,
+            base_config_dir: None,
+            ah_home_override: None,
         }
     }
 

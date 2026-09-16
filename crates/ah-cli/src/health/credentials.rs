@@ -9,9 +9,7 @@
 //! - Usage/limits if available
 //! - Recommendations (e.g., "2 accounts expired, run `ah credentials reauth`")
 
-use ah_credentials::{
-    AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig, RateLimitInfo,
-};
+use ah_credentials::{AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tracing::debug;
@@ -33,12 +31,6 @@ pub struct AccountHealthStatus {
     pub aliases: Vec<String>,
     /// Whether this is the default account for its agent type
     pub is_default: bool,
-    /// Provider-reported or observed plan/tier, when available
-    pub plan_tier: Option<String>,
-    /// Credential expiry timestamp, when available
-    pub expires_at: Option<String>,
-    /// Cached rate-limit telemetry, when available
-    pub rate_limits: Option<RateLimitInfo>,
 }
 
 /// Summary of credential accounts for a specific agent type
@@ -217,9 +209,6 @@ pub async fn collect_credential_health() -> CredentialHealthReport {
             last_used: account.last_used.to_rfc3339(),
             aliases: account.aliases.clone(),
             is_default,
-            plan_tier: account.telemetry.plan_tier.clone(),
-            expires_at: account.telemetry.expires_at.map(|value| value.to_rfc3339()),
-            rate_limits: account.telemetry.rate_limits.clone(),
         });
     }
 
@@ -372,23 +361,6 @@ pub fn format_credential_health_human(report: &CredentialHealthReport) -> String
                 "    - {}/{}: [{}]{}{}\n",
                 account.agent, account.name, status_color, default_marker, encrypted_marker
             ));
-            if let Some(plan_tier) = &account.plan_tier {
-                output.push_str(&format!("      Plan: {}\n", plan_tier));
-            }
-            if let Some(expires_at) = &account.expires_at {
-                output.push_str(&format!("      Token expires: {}\n", expires_at));
-            }
-            if let Some(rate_limits) = &account.rate_limits {
-                let usage = rate_limits
-                    .usage_percent
-                    .map(|value| format!("{}%", value))
-                    .unwrap_or_else(|| "unknown".to_string());
-                let reset = rate_limits
-                    .reset_at
-                    .map(|value| value.to_rfc3339())
-                    .unwrap_or_else(|| "unknown".to_string());
-                output.push_str(&format!("      Usage: {usage}, resets: {reset}\n"));
-            }
         }
     }
 

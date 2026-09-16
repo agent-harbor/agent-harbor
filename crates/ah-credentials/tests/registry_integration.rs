@@ -20,8 +20,6 @@ fn test_config(temp_dir: &tempfile::TempDir) -> CredentialsConfig {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
-        failover_mode: Default::default(),
-        failover_overrides: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -239,8 +237,6 @@ async fn test_default_account_for_agent() {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
-        failover_mode: Default::default(),
-        failover_overrides: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     };

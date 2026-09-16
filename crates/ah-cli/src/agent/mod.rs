@@ -20,7 +20,10 @@ pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
 pub mod models;
-pub mod native_supervisor;
+// `network` and `request_domain` wire the (currently Unix-only) egress-broker
+// stack into agent launch. The broker itself depends on Unix-domain sockets,
+// `SO_PEERCRED`/`getpeereid`, and inherited FD control channels — the Windows
+// analog is a follow-up milestone, so gate the CLI-side bindings to unix too.
 #[cfg(unix)]
 pub mod network;
 pub mod operations_worker;
@@ -30,7 +33,6 @@ pub mod reconciler;
 #[cfg(unix)]
 pub mod request_domain;
 pub mod request_sudo;
-pub mod resume;
 pub mod session_isolation;
 pub mod session_restart;
 pub mod start;
