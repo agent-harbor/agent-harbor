@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2025 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  Bundle metadata for the macOS AppKit computer-use fixture.
+
+  CFBundleName is what LaunchServices reports as the application's display
+  name, and therefore what the accessibility tree exposes as the name of the
+  root "application" node.  It MUST stay equal to `.tree.name` in
+  golden-contract.json ("Agent Harbor Test Fixture"); the fixtures smoke test
+  asserts the two match.
+
+  This file has to live inside a real `Fixture.app/Contents/Info.plist` bundle
+  layout to take effect.  Embedding it in the executable with
+  `-sectcreate __TEXT __info_plist` is NOT sufficient: CFBundle does read the
+  embedded section (NSBundle.mainBundle picks up CFBundleIdentifier and
+  CFBundleName from it), but LaunchServices ignores it for a bundle-less
+  Mach-O and keeps naming the app after the executable file.  Measured on
+  macOS 15 / arm64, a bare executable built with -sectcreate still reports
+  `fixture` from NSRunningApplication.localizedName, from
+  CGWindowListCopyWindowInfo's kCGWindowOwnerName, and from
+  `lsappinfo info -only name`.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Agent Harbor Test Fixture</string>
+  <key>CFBundleDisplayName</key>
+  <string>Agent Harbor Test Fixture</string>
+  <key>CFBundleExecutable</key>
+  <string>fixture</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.agentharbor.computer-use.fixture.appkit</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSPrincipalClass</key>
+  <string>NSApplication</string>
+</dict>
+</plist>
