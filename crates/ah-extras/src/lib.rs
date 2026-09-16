@@ -31,6 +31,7 @@
 #![deny(missing_docs)]
 
 pub mod audit;
+pub mod capability;
 pub mod enablement;
 pub mod entitlement;
 pub mod floor;
@@ -45,6 +46,7 @@ pub mod revocation;
 pub mod role;
 pub mod schema;
 pub mod store;
+pub mod update_policy;
 
 pub use enablement::{
     DisabledExclusion, EntitlementRefusal, ExtraFacts, ResolvedEnablement, resolve_enablement,

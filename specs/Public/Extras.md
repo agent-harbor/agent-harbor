@@ -230,6 +230,226 @@ a Plugin-Framework plugin directory (`ah-plugin.json`) is now referenced
 _from_ an Extra via a `[[ui_plugins]]` entry rather than wrapped by a
 separate manifest.
 
+### Type-aware plugin management
+
+The Extras service is the single management plane for every plugin part. The
+part table in `extra.toml` is a closed type discriminator: agent-native
+`[[plugins]]`, `[[ui_plugins]]`, and `[[active_proxy_plugins]]` have distinct
+validators, compatibility rules, grant presentations, installation handlers,
+and runtime handlers. An unknown code-bearing part type fails installation. The
+Marketplace never guesses a runtime from a filename or executable extension.
+
+For example, a response-correction Extra identifies its part explicitly:
+
+```toml
+name = "environment-corrections"
+version = "1.0.0"
+description = "Correct environment-sensitive tool calls."
+
+[[active_proxy_plugins]]
+id = "direnv-enforcer"
+manifest = "active-proxy/direnv/active-proxy-plugin.toml"
+```
+
+Publishing and installation sign and content-address the entire Extra, including
+every referenced part manifest and executable. Validation is atomic: no UI or
+agent part becomes visible when an Active Proxy part is invalid, incompatible,
+or escapes the package root. Install-time inspection never executes a plugin or
+an author-defined install hook. `ah extras info`, Marketplace cards, and the
+install confirmation group grants by part type so response inspection/mutation
+cannot be mistaken for a UI contribution.
+
+Runtime ownership is deliberately local. The Extras/plugin manager resolves
+installation, enablement, grants, versions, and immutable launch plans, but it
+is not a process multiplexer on any plugin data path. The unified daemon embeds
+one Rust `ah-plugin-host` instance for its UI/service plugins, while each
+foreground LLM proxy embeds a separate instance for that proxy's selected
+Active Proxy plugins. `ah-plugin-host` launches each plugin as its own child OS
+process with a private bounded channel, deadline, resource budget, restart
+budget, and circuit state. There is no separately deployed Plugin Host service,
+global request queue, or shared child process between the daemon and a proxy.
+
+Catalog reload, enablement, update, removal, revocation, and authorization
+remain manager-owned. The owner process consumes the immutable plan, supervises
+its own plugin children, and reports health/audit transitions back through the
+shared control plane. Provider response bytes travel only between the owning
+proxy and the relevant child, so a slow UI plugin, manager reconciliation, or a
+different Active Proxy plugin cannot occupy that response channel. The current
+`raw-tls-mitm-launch` topology creates one foreground proxy per agent session;
+therefore its embedded host and children are session-scoped today. A future
+pooled proxy would be a separate architecture change, not an implicit property
+of the plugin system.
+
+Enablement has two gates for an Active Proxy part. The Extra must be installed,
+entitled, trusted, enabled, and present in the effective session Extra set; the
+session must then separately opt into `observe`, `correct`, or `enforce` and
+select the plugin/rule IDs. Ordinary Extra enablement alone never changes an LLM
+response. The resolved plugin versions and order are frozen for the session.
+Updates apply to new sessions, and an emergency revocation terminates or demotes
+the affected active lease without hot-swapping a process during an item.
+
+### Capability-bearing parts and grants
+
+`privileged` is retained in catalog and API projections for compatibility, but
+has one narrow meaning: **the Extra requests at least one security-sensitive
+capability**. In the current schema that is true for credentials, MCP servers,
+and agent-native plugins; Active Proxy and other code-bearing plugin part types
+also derive it. A skills-only Extra remains repo-appropriate. Unknown part types
+or capabilities fail closed and are treated as capability-bearing until a
+trusted host understands them.
+
+This classification answers whether lower-trust configuration may enable the
+Extra by itself. It does **not** grant process execution, network, secrets,
+filesystem access, provider-content access, response mutation, or any other
+authority. Those decisions use a normalized **capability envelope**:
+
+```text
+CapabilityRequest {
+  name,                       # versioned registry name
+  scope,                      # canonical structured scope, never display text
+  required,                   # false means the part can operate without it
+  reason
+}
+
+CapabilityGrant {
+  extra, part_type, part_id,
+  publisher_identity,
+  capability_name, scope,
+  approved_by, approved_at
+}
+```
+
+Each typed part adapter derives or validates its requests. Examples include
+named secret use, network egress to a canonical host set, one executable or
+brokered formatter digest, project-filesystem read/write subtrees, UI data
+views, tool-call argument read/write fields, provider text inspection, and
+provider-response mutation. A broad capability does not imply its narrower
+siblings: `response.read.tool_arguments` does not grant
+`response.write.tool_arguments`, and neither grants arbitrary response text or
+provider credentials.
+
+The effective envelope is the intersection of the signed manifest request, the
+installer/owner grant, any organization ceiling or deny pin, and capabilities
+the selected runtime can actually confine. Repository content may select an
+already installed part but cannot create or widen a grant. Revocation narrows
+the effective envelope immediately. A part missing a required capability is
+installed but has state `grant-blocked`; it is never loaded and its missing
+grant and remediation are visible. Optional denied capabilities are omitted
+from the runtime handle. This lets a user approve only the access they intend
+without turning `privileged` into an indivisible trust decision.
+
+Install confirmation groups requests by `(part_type, part_id)`, shows required
+versus optional requests and their scopes, and records the approver. A user can
+approve, narrow, or deny optional requests. An administrator-managed install
+uses administrator-authored grants; a repository can never answer the prompt.
+Every launch plan contains the exact effective grant fingerprint, and every
+brokered use is checked against it and audit-logged.
+
+Capability names and scopes have a versioned registry with canonical comparison
+rules. Equality and update decisions compare the normalized semantic envelope,
+not JSON/TOML spelling, array order, labels, or localized descriptions. A
+publisher identity/key change is never equivalent to an existing grant.
+
+The initial library registry uses `schema_version = 1`, closed capability names,
+and typed scope atoms: portable project-relative subtrees, exact DNS host/port
+pairs, named secrets/views, executable digests, exact tool-field JSON pointers,
+and provider text. Unknown names, versions, fields, or incompatible scopes fail
+closed. Project paths use case-sensitive `/` components; absolute paths, dot
+components, backslashes, device names, globs, and ambiguous platform spellings
+are rejected, not silently broadened. Parent filesystem subtrees cover children;
+tool-field pointers grant only the exact field, not descendant fields. Brokers
+must still bind these logical scopes to confined filesystem/network operations.
+Canonical equality ignores reasons, ordering, duplicate atoms, and redundant
+covered subtrees, but retains the independent required-access set.
+
+`ah-extras::capability` is a pure comparison/resolution foundation. Its validated
+identity includes Extra name, part type/ID, publisher account, and signing key.
+Constructing an authority does not authenticate an approver or verify a signed
+manifest. Typed part adapters, trusted configuration writes, persisted approval
+provenance, launch projection, and broker enforcement remain EX18 integration
+work; the compatibility `privileged` flag is not an input to this resolver.
+
+### Per-plugin update authorization
+
+Update automation is a durable delegation, distinct from install, enablement,
+and capability grants. The initial install defaults to
+`only-manual-update`. The user selects a package default and may override it for
+each `(part_type, part_id)` plugin:
+
+| Policy                                        | Automatic-update rule                                                                                                                                                                                                                                          |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `only-manual-update`                          | Never update automatically. Every newer candidate remains pending until an authorized user approves that exact candidate.                                                                                                                                      |
+| `auto-update-only-with-the-same-capabilities` | Update automatically only when the candidate has the same publisher identity and exactly the same normalized requested capability envelope for that plugin. Added, removed, widened, or narrowed capabilities require review.                                  |
+| `auto-update-always`                          | For a candidate signed by the same publisher, update automatically and extend the plugin's grants to newly requested capabilities within the administrator's hard ceiling. Selecting this policy is explicit advance consent and receives a high-risk warning. |
+
+`auto-update-always` does not bypass signature/content verification, immutable
+version rules, publisher continuity, revocation, entitlement, an organization
+deny/pin, unsupported protocol/platform requirements, or a capability the host
+cannot safely confine. These are hard blockers, not update-policy choices.
+Changing publisher identity always requires manual approval. Downgrades are
+manual unless an administrator invokes a separately audited rollback.
+
+An Extra version remains one signed, content-addressed, atomic artifact; Agent
+Harbor never mixes plugin files from different versions. Therefore **all**
+affected policy subjects must permit the candidate before an automatic update
+can install. A package-level `extras.<name>.update-policy` governs non-plugin
+payload and is the default for plugins without an override;
+`extras.<name>.plugins.<part-type>.<part-id>.update-policy` supplies the requested
+per-plugin policy. If any changed part says manual, any same-capabilities check
+fails, or any hard blocker applies, the whole candidate stays pending. Unchanged
+parts do not create a barrier.
+
+A release changing only version/signature bookkeeping still consults the package
+default. Having no changed payload or plugin parts never authorizes unattended
+installation by itself.
+
+Update policy and grants are security-critical keys in the `extras`
+configuration fragment and participate in normal precedence and pins. Installed
+versions retain their exact grant fingerprint for provenance. An update affects
+new plugin processes and new agent sessions; runtimes that freeze versions for a
+session, including Active Proxy, never hot-swap a candidate into an in-flight
+transaction.
+
+`ah-extras::update_policy` evaluates a complete supplied snapshot and returns
+global and per-changed-subject blockers. Each hard check must be explicitly
+passed; absent or unchecked evidence blocks automation. The caller must verify
+the signed whole-artifact snapshot, supply release ordering and authenticated
+delegation from configuration, and revalidate before an atomic install. This
+pure decision API performs no installation or grant persistence and does not
+claim that `auto-update-always` consent has been collected by constructing an
+enum value.
+
+### Pending-update reconciliation and suppression
+
+The Marketplace reconciler compares each installed Extra with the highest
+eligible signed candidate after catalog reload and periodically thereafter. A
+candidate that cannot auto-update is a **standing condition**, not a one-shot
+toast. The reconciler publishes one level-triggered
+`ExtraUpdateAvailable` notification per installed instance, with a stable
+correlation identity derived from tenant/install identity, Extra, and publisher.
+The candidate version plus immutable artifact digest is the notification's
+generation key. Its payload includes the policy decision, every affected plugin,
+the normalized capability diff, hard blockers, release provenance, and the
+actions the caller is authorized to take.
+
+The notification remains active across restarts and catalog refreshes while the
+candidate is still pending. Reading or acknowledging it does not clear the
+condition. Installing, removing, revoking, or making the candidate ineligible
+retracts it. When a newer candidate supersedes it, the old generation retracts
+and a new correlation generation is published, even if the older one was
+suppressed.
+
+An eligible user may **suppress this exact update**. Suppression is scoped to
+the viewing principal and installed instance and keyed by candidate version plus
+immutable artifact digest. It removes that generation from the active Updates
+tab and its badge, persists across devices/restarts, and remains inspectable in
+a Suppressed filter/audit view; it does not approve, install, or hide the update
+from other eligible administrators. The same generation does not re-alert.
+Any newer version creates a new generation and surfaces immediately. Marketplace
+versions are immutable, so observing different bytes for the same
+publisher/name/version is a trust failure rather than a way to evade
+suppression.
+
 ## Credential Integration
 
 An Extra's `[[credentials]]` reuse the existing vault with **no new
@@ -301,14 +521,19 @@ server at `https://mcp.figma.com/mcp`, which reads+writes; the legacy
 
 ## Layering, Defaults & Per-Task Overrides
 
-Extras enablement and options are ordinary configuration, resolved through the
-layered system in [Configuration](./Configuration.md). Extras owns one named
+Extras enablement, options, capability grants, and update policies are ordinary
+configuration, resolved through the layered system in
+[Configuration](./Configuration.md). Extras owns one named
 **config fragment** — the `extras` fragment — at each configuration scope, and
-its enablement + options are expressed as **per-extra keys** rather than a single
-array:
+its state is expressed as **per-extra keys** rather than a single array:
 
 - **Enablement:** `extras.<name>.enabled = true | false`.
 - **Options:** `extras.<name>.options.<key> = <value>`.
+- **Capability grants:**
+  `extras.<name>.plugins.<part-type>.<part-id>.grants = […]` (trusted scopes
+  only).
+- **Update policy:** `extras.<name>.update-policy` with optional per-plugin
+  overrides under `extras.<name>.plugins.<part-type>.<part-id>.update-policy`.
 
 ```toml
 # .agents/config.toml (repo scope) — applies to every workspace including this repo
@@ -340,10 +565,10 @@ bespoke merge logic.
   admin can override a committed `extras.<name>.enabled` without a commit, and a
   database-repo-vs-in-tree conflict resolves database-wins with a warning surfaced
   in `ah config <key> --explain`.
-- **Grants are enforced by pins, not a bespoke floor.** Extra grants carry code
-  execution, network egress, and secret access, so they remain
-  **security-critical**; a org/team admin who must mandate or forbid an Extra
-  pins `extras.<name>.enabled` in the fragment's `enforced` array (see
+- **Security decisions are enforced by pins, not a bespoke floor.** Enablement,
+  capability grants, and update delegations are security-critical. An org/team
+  admin can mandate or forbid an Extra and cap its grant/update keys through the
+  fragment's `enforced` array (see
   [Grants via Pins](#grants-via-pins-security-critical-enablement)).
 - **Per-task overrides** are launch flags on `ah <agent>` /
   `ah agent start` (NOT a session command): `--with <extra>` /
@@ -363,33 +588,40 @@ bespoke merge logic.
   endpoints under `/api/v1/extras` — list/info, add/remove on a scope's
   default set, install (fetch + verify + add-from-file), and publish
   (gated by `publication.approve`). Specified in EX5/EX6.
+- **Grant and update management** adds per-part grant inspection/change,
+  per-package/per-plugin update policy, pending-candidate list/approve/suppress,
+  and capability-diff endpoints. These are specified in the EX18–EX20 plan.
 - The management endpoints carry per-extra **options** and a **scope**
   (org/workspace/repo); the `with` selector accepts a structured
   `{name, version?, options?}` (see Options & Schema-Driven Dialogs).
 
 ## Relationship to the Configuration-System Reform
 
-Extras enablement and options are governed by the general
+Extras enablement, options, capability grants, and update policy are governed by
+the general
 [Configuration-System Reform](./Configuration-System-Reform.milestones.org)
 mechanism rather than a bespoke DB-config subsystem of their own:
 
 - **CFG1** (unified layer model + universal pins) supplies the precedence lattice
-  the `extras.<name>.enabled` / `extras.<name>.options.<key>` keys merge through,
-  and the pins that enforce grants.
+  the `extras.<name>.enabled` / `extras.<name>.options.<key>` / grant / update
+  policy keys merge through, and the pins that enforce their ceilings.
 - **CFG3** (`config_fragments` table, store, fragments, injection) supplies the
   `extras` named fragment and its storage/injection at the `org` | `team` |
   `workspace` | `repo` scopes.
 - **CFG7** (file references + virtual files) supplies the `ah-lib://` / `ah-db://`
   file-reference schemes that Extras' file-valued fields use.
 
-Extras therefore owns exactly ONE named fragment (`extras`) and **no bespoke
-tables at all**; everything — enablement, options, and disabled/remediation
-state — rides the general engine.
+Extras therefore owns exactly ONE named fragment (`extras`) and no bespoke
+configuration tables; enablement, options, grants, update policy, and
+disabled/remediation state ride the general engine. Pending-update delivery and
+per-user suppression reuse Notification Routing's generic notification and
+suppression records rather than an Extras-only inbox table.
 
 ## Configuration-Backed Enablement
 
 Extras owns a named **`extras` config fragment**. Enablement, per-extra options,
-**and** the admin disabled/remediation state live in the reform's
+capability grants, update policy, **and** the admin disabled/remediation state
+live in the reform's
 `config_fragments` table as the `extras` fragment at each scope
 (`org` | `team` | `workspace` | `repo`), keyed by
 `(org_id, scope, scope_key, fragment_name = "extras")` — NOT in bespoke
@@ -397,6 +629,10 @@ tables. The stored `document` holds the per-extra keys:
 
 - **Enablement:** `extras.<name>.enabled = true | false`.
 - **Options:** `extras.<name>.options.<key> = <value>`.
+- **Capability grants:**
+  `extras.<name>.plugins.<part-type>.<part-id>.grants = [<canonical grant>…]`.
+- **Update policy:** `extras.<name>.update-policy = <policy>` plus optional
+  `extras.<name>.plugins.<part-type>.<part-id>.update-policy = <policy>`.
 - **Disabled state:** `extras.<name>.disabled = true` with
   `extras.<name>.disabled-reason` and the remediation keys
   `extras.<name>.remediation` (an inline message string) /
@@ -407,7 +643,8 @@ tables. The stored `document` holds the per-extra keys:
   server's in-memory state and thus the end-user surface, and modeling it as
   fragment keys gives it pins and `--explain` visibility for free.
 
-The fragment's `enforced` pins array governs the security-critical grant
+The fragment's `enforced` pins array governs every security-critical enablement,
+grant, and update-policy
 dimension (see [Grants via Pins](#grants-via-pins-security-critical-enablement)).
 Because the keys are **per-extra** and namespace-disjoint, the effective default
 set is the UNION of every scope's enabled Extras **by construction** under the
@@ -420,7 +657,8 @@ the general merge engine and the reform's conflict warning subsume both.
 
 ### Grants via Pins (security-critical enablement)
 
-Extra grants carry code execution, network egress, and secret access, so they
+Capability-bearing Extras may carry code execution, network egress, secret
+access, or response mutation, so enablement, grants, and advance update consent
 remain **security-critical**. What was formerly a bespoke monotonic floor for
 privileged Extras is now the reform's generalized **pins**
 ([Configuration → Non-overridable pins](./Configuration.md#non-overridable-pins-generalized)):
@@ -432,9 +670,15 @@ privileged Extras is now the reform's generalized **pins**
   higher-precedence layer.
 - A developer pin can constrain their own agents (a developer-scope pin the
   agents cannot override), exactly as any other pinned key.
+- The same mechanism pins a maximum grant envelope and an update-policy ceiling.
+  A lower-trust layer may narrow a grant or choose a more conservative update
+  policy, but cannot add authority or move from manual/same-capabilities to
+  `auto-update-always`. Repository configuration cannot write grant approval
+  records at all.
 
-Extra grants stay security-critical; the pins section is now the single
-enforcement mechanism.
+These security decisions remain explicit and auditable; the pins section is the
+single configuration enforcement mechanism, while the runtime still checks the
+effective capability envelope on every brokered access.
 
 ### The plugin enablement file becomes a derived projection
 

@@ -1,0 +1,346 @@
+#+TITLE: Active Proxy Campaign Continuation Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: Publish the reviewed EX18a candidate through a feature PR to protected dev; required candidate CI/review and outstanding baseline gate qualification precede landing. Continue EX18 integration and fetch at resume/milestone boundaries.
+  :last_updated: 2026-09-16
+  :current_milestone: EX18a
+  :executive_summary: EX18 core reviewed; package 81/81 and 11 runtime mutation kills. Native hooks, both-workspace Clippy and fresh CLI Org lint qualified at 2daa2e4b1, excluding the disclosed rustfmt fallback. Upstream formatting/spec failures, full EX18 and required PR CI remain open.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Deliver opt-in programmable Active Proxy with per-plugin processes, capability grants, update approvals, level-triggered Inbox health/update notifications, one daemon-owned tray, and production-MITM real-agent integration coverage.
+  :related_specs: [[file:Extras.md][Extras]], [[file:Extras.milestones.org][EX18–EX20]]
+  :END:
+
+  Development moved to the upstream-synced =active-proxy-campaign-20260916=
+  branch/worktree initially at =89dccd20dfcadddcdaafcc0d2d98e473fb33dc45=.
+  At the author/reviewer boundary it fast-forwarded to
+  =5e5361099837531b66e3821834f096a338de5c70= (upstream Claude OAuth validation,
+  no overlap with this slice). Author Rust gates below ran at the preceding
+  =89dccd20= base; the independent reviewer reran the complete package and strict
+  package Clippy against =5e5361099= as recorded below, without relabeling the
+  earlier results as post-sync validation. The old
+  =D:/ah/repro-support/agent-harbor= checkout and its unfinished local work are
+  preserved, not reset, bulk-copied, or used as the new baseline. Another agent
+  owns general test-suite stabilization; consume that work through regular fetch
+  and reviewed integration. Do not resume the old SQLx/M0 repair queue as an
+  implicit feature prerequisite. A further non-overlapping fast-forward integrated
+  upstream =6e5b08aeb2b4f3661ea67bc10ddcd4b3ef9228bd= and checked out its exact
+  clean platform gitlink =4066437029f3b920fd587a3b0d6f2b42f2ed30f2=. The complete
+  package and scoped Clippy were rerun at that new base, not inferred from the
+  previous verdict. No feature changes have been pushed yet.
+
+  The user now authorizes frequent upstream synchronization and landing accepted
+  campaign work to development mainline. The protected =dev= branch requires a
+  feature-branch pull request, its required checks and review; do not use an
+  administrator bypass, force-push, or the stable/release branch. Parent acceptance
+  precedes the scoped signed commit and publication. Fetch on resume, milestone
+  boundaries and before publication; integrate unrelated upstream changes between
+  stable test epochs and revalidate affected gates. This permission does not turn
+  a package-only pass into full-suite evidence or close unimplemented milestones.
+
+  The original campaign remains in scope: EX18, Notification Routing A.8, EX19,
+  Plugin Framework X10 (=ah-plugin-host=), A.9, EX20, the single Tier-1 daemon
+  tray (M12j/GUI M9), and Active Proxy M1–M14. EX18–EX20 are ported here; the
+  other original normative plans remain preserved in the old checkout until
+  their scoped integration onto upstream. This pointer does not supersede or
+  weaken their deliverables, including all real-agent production-MITM scenario
+  cells, both direnv and formatter pilots, ordered plugin composition, opt-in
+  session freezing, process isolation, crash supervision, update suppression,
+  and aggregate Inbox/tray counts.
+
+* Milestones
+
+** EX18a: Canonical Capability and Atomic Update Decision Library
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Implement a strict version-1 capability registry and publisher/part-bound
+      canonical request and authority types in the existing ah-extras library.
+    - [x] Implement pure four-way grant intersection and whole-Extra update policy
+      decisions with explicit missing checks blocked and no blanket privileged grant.
+    - [x] Pass full ah-extras package tests, strict package Clippy and Rustfmt;
+      scoped Markdown and static Org checks pass. Full lint-specs was executed
+      but fails on three unchanged vendor README diagnostics, as recorded below.
+    - [x] Independent reviewer mutation-tests real assertions and verifies the
+      restored full-package result and status without claiming full-suite acceptance.
+    - [x] Qualify final native hooks and current-CLI Org lint, explicitly excluding
+      the legacy rustfmt fallback and retaining real upstream-only gate failures.
+    - [ ] Obtain required PR regression checks and review before accepting and
+      landing the scoped signed candidate; full EX18 integration remains open.
+
+*** Verification
+    - test_name: capability_envelopes_are_canonical_and_fail_closed
+      file: crates/ah-extras/tests/capability_grants.rs
+      description: Tests the real public canonical parser and comparison core, not an installer.
+      status: passing
+    - test_name: update_policy_matrix_is_atomic_across_plugin_types
+      file: crates/ah-extras/tests/update_policy.rs
+      description: Tests all three policies and changed/add/remove/narrow/widen part decisions.
+      status: passing
+    - test_name: update_metadata_only_release_requires_package_consent
+      file: crates/ah-extras/tests/update_policy.rs
+      description: A normal upgrade changing only release bookkeeping still obeys each package policy, with or without unchanged plugin parts.
+      status: passing
+    - test_name: update_identical_part_names_keep_independent_typed_policies
+      file: crates/ah-extras/tests/update_policy.rs
+      description: Each pair of plugin types can share a textual part ID while retaining independent overrides and atomic approval.
+      status: passing
+    - test_name: update_snapshot_rejects_publisher_account_and_key_mismatch_independently
+      file: crates/ah-extras/tests/update_policy.rs
+      description: Complete-snapshot construction rejects part identity drift in either publisher account or signing key independently.
+      status: passing
+    - test_name: just test-rust-package-focused ah-extras --locked --retries 0 --build-jobs 1
+      file: Justfile
+      description: Complete ah-extras package rerun on upstream 6e5b08aeb after the exact-source mutation restoration, not a root/platform suite claim.
+      status: passing
+    - test_name: just lint-specs
+      file: Justfile
+      description: Unchanged complete spec gate executed natively; initial Markdown hook fails on three unchanged vendored README diagnostics.
+      status: failing
+    - test_name: just fmt-rust-check
+      file: Justfile
+      description: Complete unchanged native batch check fails on two formatting deltas in the new upstream platform pin; the ah-extras scoped check passes and no platform source was changed.
+      status: failing
+    - test_name: just test-rust
+      file: Justfile
+      description: Current root and separate platform workspace regression qualification, coordinated with the independent stabilization owner.
+      status: pending
+
+*** Implementation Details
+    Native Windows uses the real Just recipe and already initialized native
+    toolchain with explicit Git Bash shell/root address, without provisioning the
+    new worktree or invoking WSL. The private target is
+    =D:/ah/repro-support/active-proxy-campaign-target-20260916=. The initial
+    invocation found inherited old-worktree Cargo shims; no tests ran. Its owned
+    process group was stopped, PostgreSQL cleaned up, and only the child PATH
+    was corrected to remove inherited dev-bin entries before retrying.
+
+    Author verification (2026-09-16): full =ah-extras= package passed 78/78,
+    zero skipped, including all 15 new tests. An initial 77/78 run exposed a real
+    strict-parser bug; the unchanged rejecting assertion now passes with a
+    strict empty-struct response-text scope. Final package log:
+    =D:/ah/repro-support/ex18-package-final-author-20260916-030aaadf55af4b8faa6c8c378675b53d.log=.
+    Rustfmt check and diff whitespace check passed. Markdown lint passed 444
+    configured specs with zero errors after 17 unchanged Git symlink blobs were
+    materialized as native links (no source content changed). Org lint passed
+    with the existing 2026-09-15 CLI helper, not a new CLI build. At author handoff,
+    full =lint-specs= was unrun because nested Just commands would provision the
+    new checkout; no silent skip or installer workaround was used. Reviewer
+    execution and its actual failure are recorded below. Final author scoped Clippy passed
+    with =--locked -p ah-extras --all-targets -- -D warnings=; log:
+    =D:/ah/repro-support/ex18-clippy-final-author-20260916-4bcf58766ddc4cd981f68a5b9d163074.log=.
+    The final package rerun followed the Clippy-driven test failure-report writer
+    correction; no tests were disabled and no lint suppression was introduced.
+
+    User-authorized, package-scoped =cargo clean= removed 4394 reproducible
+    retired =ah-rest-server= build artifacts (49.0 GiB) from the old private
+    target after verbose dry-run confinement and no-live-reference checks. The
+    old CLI helper, source, retained logs/runtime fixtures, current target, and
+    foreign targets were preserved. Removed build outputs can be regenerated.
+
+*** Key Source Files
+    - crates/ah-extras/src/capability.rs - Validated capability identity, canonical envelopes and four-way resolution.
+    - crates/ah-extras/src/update_policy.rs - Whole-Extra pure policy decisions and hard blockers.
+    - crates/ah-extras/src/lib.rs - Public library module exports.
+    - crates/ah-extras/tests/capability_grants.rs - Public capability validation and resolution tests.
+    - crates/ah-extras/tests/update_policy.rs - Public update-policy matrix and reviewer probes.
+    - crates/ah-extras/tests/support/mod.rs - Unique retained diagnostics for each new test.
+
+*** Supplementary verification: Independent review, 2026-09-16
+    Review was against root =5e5361099837531b66e3821834f096a338de5c70=.
+    The initial complete package run passed 78/78, zero skipped; after three
+    added public-API probes and three exact-scope negative table rows, both the
+    pre-mutation and restored-source package runs passed 81/81, zero skipped.
+    The package contains 63 prior tests and 18 new library tests. Review found no
+    production defect in this slice; these additions strengthen regression
+    coverage, not a substitute installer/runtime path. Final package evidence:
+    =D:/ah/repro-support/ex18-review-restored-c89b7bb3e40b45b69e5b32fe3a4b99f6.log=.
+
+    Eleven selected production mutations were each applied and inversely restored
+    with =apply_patch=. Each compiled and failed an ordinary runtime assertion;
+    compiler/setup failures, timeouts, ignored tests, and no-test selections were
+    not counted as kills. This is a bounded trust-boundary experiment, not an
+    exhaustive mutation score or proof of whole-workspace regression freedom.
+    M01–M05 changed =crates/ah-extras/src/capability.rs=; M06–M11 changed
+    =crates/ah-extras/src/update_policy.rs=. Each row names one observed killing
+    test (some mutants had additional assertion failures). Full logs are under
+    =D:/ah/repro-support/=; each failing test also reported its unique retained
+    log path and byte size under the private target's =test-logs/extras-capabilities=.
+
+    | ID | Exact one-at-a-time source replacement | Observed killing test | Exit | Full run log |
+    |----+---------------------------------------+-----------------------+------+--------------|
+    | M01 | =for authority in [approved, admin_ceiling, runtime_supported] {= → =for authority in [admin_ceiling, runtime_supported] {= | =capability_resolution_intersects_every_term_and_omits_denied_optional_access= | 100 | =ex18-review-M01-20260916.log= |
+    | M02 | =let mut effective = requested.requested.clone();= → =let mut effective = approved.access.clone();= | =capability_resolution_intersects_every_term_and_omits_denied_optional_access= | 100 | =ex18-review-M02-20260916.log= |
+    | M03 | =if authority.subject != requested.subject {= → =if authority.subject.extra != requested.subject.extra {= | =capability_authority_is_bound_to_package_publisher_key_and_typed_part= | 100 | =ex18-review-M03-20260916.log= |
+    | M04 | =\vert{}\vert{} child.strip_prefix(parent).is_some_and(\vert{}tail\vert{} tail.starts_with('/'))= → =\vert{}\vert{} child.starts_with(parent)= | =capability_subtree_intersection_narrows_without_prefix_or_case_expansion= | 100 | =ex18-review-M04-20260916.log= |
+    | M05 | =.filter(\vert{}required\vert{} !effective.iter().any(\vert{}access\vert{} access.covers(required)))= → =.filter(\vert{}required\vert{} false && !effective.iter().any(\vert{}access\vert{} access.covers(required)))= | =capability_resolution_intersects_every_term_and_omits_denied_optional_access= | 100 | =ex18-review-M05-20260916.log= |
+    | M06 | =for check in HardCheck::ALL {= → =for check in HardCheck::ALL.into_iter().filter(\vert{}check\vert{} *check != HardCheck::RuntimeConfinement) {= | =update_hard_blockers_and_unchecked_inputs_block_every_policy= | 100 | =ex18-review-M06-20260916.log= |
+    | M07 | =matches!((before, after), (Some(a), Some(b)) if a.requests == b.requests);= → =matches!((before, after), (Some(a), Some(b)) if a.requests.requested().is_superset(b.requests.requested()));= | =update_policy_matrix_is_atomic_across_plugin_types= | 100 | =ex18-review-M07-20260916.log= |
+    | M08 | =&& self.subjects.iter().all(\vert{}subject\vert{} subject.blockers.is_empty())= → =&& self.subjects.iter().any(\vert{}subject\vert{} subject.blockers.is_empty())= | =update_identical_part_names_keep_independent_typed_policies= | 100 | =ex18-review-M08-20260916.log= |
+    | M09 | =if decision.subjects.is_empty() && !decision.already_installed {= → =if false && decision.subjects.is_empty() && !decision.already_installed {= | =update_metadata_only_release_requires_package_consent= | 100 | =ex18-review-M09-20260916.log= |
+    | M10 | =\vert{}\vert{} subject.publisher_key() != identity.publisher_key()= → =\vert{}\vert{} false= | =update_snapshot_rejects_publisher_account_and_key_mismatch_independently= | 100 | =ex18-review-M10-20260916.log= |
+    | M11 | =\vert{}\vert{} subject.publisher() != identity.publisher()= → =\vert{}\vert{} false= | =update_snapshot_rejects_publisher_account_and_key_mismatch_independently= | 100 | =ex18-review-M11-20260916.log= |
+
+    Reproduction uses the existing =test-rust-package-focused ah-extras= recipe,
+    adding =--test capability_grants= for M01–M05 or =--test update_policy= for
+    M06–M11, with =--locked --retries 0 --build-jobs 1=. It keeps the normal
+    resource guard, native ephemeral PostgreSQL, and binary environment wrapper.
+    The direct native Just command pins this worktree's =Justfile=,
+    =--working-directory= and =root-dir=, uses Git Bash with =--clear-shell-args
+    --shell-arg -c=, removes inherited old =dev-bin= entries from only the child
+    PATH, and uses the private target named above. No recipe/filter/assertion or
+    test timeout was weakened. After the final inverse patch, SHA-256 assertions
+    confirmed exact production restoration:
+    - =capability.rs=: =A688C660B3DBB438CDC0338E6026099999C2C7F0C1777AECD270E78BECD59324=
+    - =update_policy.rs=: =A1E28AAA3F6A37106F471465EEB55A2285CED67AB8C71E14AC9F708E51C4F150=
+
+    The full unchanged =lint-specs= script was genuinely run with a process-local
+    exported Bash =just()= forwarding function carrying the same native
+    shell/root address into its nested Just calls; no provisioning, persistent
+    shim, or gate configuration change was made. Two further unchanged mode-120000
+    checkout stubs (=CLAUDE.md= and =.github/copilot-instructions.md=) were
+    materialized only after blob equality and in-worktree existing-target checks.
+    The final full gate still fails solely in =third_party/winfsp-sys/README.md=:
+    MD009 at 6:64 and 9:108 (one trailing space), and MD047 at 18:3 (missing final
+    newline). Its raw Git blob equals HEAD =2df653ce9abb393a8f3b99563597bc66335d6f41=.
+    Link, spell, Vale, and Mermaid phases were not reached, not passed.
+    Full gate log:
+    =D:/ah/repro-support/ex18-review-lint-specs-final-2a196f715d1e4590b19045daa0e7ffd6.log=.
+    Strict package Clippy passed with =--locked -p ah-extras --all-targets --
+    -D warnings=; Cargo separately printed its existing =sqlx-postgres 0.8.0=
+    future-incompatibility advisory. Log:
+    =D:/ah/repro-support/ex18-review-clippy-23ef8b12766c4df4892947aa6e6e69c8.log=.
+    Rustfmt check and =git diff --check= passed. Scoped Markdown passed the one
+    changed =Extras.md= file (zero errors), through Git Bash for the installed
+    command shim; the initial direct native executable lookup found no program
+    and was not a linter verdict. Markdown log:
+    =D:/ah/repro-support/ex18-review-markdown-final-e207455f04d04642b12695e11535da2e.log=.
+    Static Org structure checks passed both tracking files with the older CLI
+    helper. An additional =--check-tests= diagnostic on the new plan exposed that
+    helper's treatment of a command pointer with arguments as a literal Just
+    target: it looked for =test-rust-package-focused ah-extras --locked --retries
+    0 --build-jobs 1= instead of the existing =test-rust-package-focused= target.
+    The real command and requirement are retained; this diagnostic is not a pass
+    or a claim of a newly built current CLI validation. Log:
+    =D:/ah/repro-support/ex18-review-org-test-pointers-8e85dc02a7ff43ef985866bbe6d8e95e.log=.
+    Broader root/platform results still require actual current evidence. EX18's
+    installation, authenticated approval, and runtime acceptance criteria remain
+    open. At this review boundary, no production source fix, commit, or push had
+    been made by this reviewer.
+
+*** Supplementary verification: Upstream sync and landing preparation
+    At root =6e5b08aeb2b4f3661ea67bc10ddcd4b3ef9228bd= and platform
+    =4066437029f3b920fd587a3b0d6f2b42f2ed30f2=, the complete =ah-extras= package
+    passed 81/81, zero skipped; strict package Clippy also passed. The original
+    production hashes above still match, so the 11 mutation experiments were
+    not repeated against identical source. Fresh logs:
+    - =D:/ah/repro-support/ex18-review-postsync-package-ee5e7ffdcda7424aa8da0b9e3dbeb5c1.log=
+    - =D:/ah/repro-support/ex18-review-postsync-clippy-eb40fec2f7a54f208c1e80fc326be45a.log=
+
+    The complete =lint-specs= gate was also rerun at this base and still reports
+    only the same three unchanged vendored README diagnostics; its later phases
+    were not reached. Log:
+    =D:/ah/repro-support/ex18-review-postsync-lint-specs-8dde2cdf114a4023bbf9f946ad7f27d2.log=.
+    The actual Windows Prettier hook initially failed because this fresh
+    worktree had no Yarn install state. A supported root-workspace focus of
+    =@agent-harbor/monorepo=, with immutable-install enforcement, installed its
+    real pinned tooling without the sibling Electron/WebUI workspace trees.
+    Before/after SHA-256 checks found no change in any of 262 tracked manifests
+    and lockfiles; no unrelated tracked file drift occurred. Setup log:
+    =D:/ah/repro-support/ex18-review-yarn-focus-fb1a8e272e324965bd49386397947280.log=.
+
+    The first actual staged Windows hook run completed both-workspace Clippy,
+    scoped Markdown lint and spell checks. Prettier formatted only the reviewed
+    =Extras.md= policy table, an expected first-run failure requiring restaging.
+    The fresh CLI milestone-lint phase was deliberately interrupted at the
+    parent's direction before the large final build, so that the approved final
+    source comments and new upstream pin could be applied before compiling the
+    final candidate. Its milestone lint and later hooks did not pass. Only the
+    verified owned native hook process tree was stopped; both Cargo build locks
+    were confirmed released and foreign runtime/WinFsp processes were untouched.
+    First-run log:
+    =D:/ah/repro-support/ex18-review-native-hooks-7493da4c4d26412294e884894b36bee0.log=.
+
+    The native hook's =cargo fmt --all= hits Windows argument limit error 206
+    and has an existing success fallback. That summary is not format evidence.
+    The supported, unchanged =just fmt-rust-check= instead passed both root and
+    platform workspaces using its package batches; before/after source status
+    and Cargo/Yarn lock hashes were unchanged. Actual check log:
+    =D:/ah/repro-support/ex18-review-batched-format-f754516def73459888bcb1150e317b6c.log=.
+    The argv-limit diagnostic is retained separately:
+    =D:/ah/repro-support/ex18-review-workspace-format-check-22c9cc3ec87c4a5fbce9c190ee61f94e.log=.
+    The configured commitlint command also validated the exact candidate message
+    with zero problems and warnings; no installed commit-msg script was assumed:
+    =D:/ah/repro-support/ex18-review-commitlint-final-47c1090d5f984afdbf182a73884d2827.log=.
+
+    After that stable boundary, a fresh fetch and fast-forward consumed root
+    =2daa2e4b17443b0aa2aa90a898c31e8165cd385f= and its exact clean platform pin
+    =7b31264a1053dfd744429965d8ff4e2e61737e49=. The sole root change was that
+    gitlink; its platform changes are TPWI invariant review fixes and milestone
+    evidence. Root source, hook configuration and locks did not change. The two
+    new module documentation URLs were then corrected from nonexistent =main=
+    to =dev=; their behavior remains identical to the mutation-tested source.
+    Historical restoration hashes above describe the pre-comment-edit epoch,
+    not the final file bytes. No mutation experiment was needlessly repeated.
+    Comment-corrected SHA-256 values are:
+    - =capability.rs=: =E4BFD95BBFD99B5568E9B6059ED908FD592A018E46DA83B55010F9D941A975F7=
+    - =update_policy.rs=: =2A11DEF730277B848120CDE6F9B5989AE2CE22FE635643E68F9602D2AAF0FED2=
+
+    Re-running the real =just fmt-rust-check= at this new pin fails, unlike the
+    earlier epoch: upstream platform =7b31264= introduced two formatting defects
+    in =crates/ah-platform-api/src/third_party/contract/invariants.rs=. Rustfmt
+    removes the empty line at 432 and expands the one-line
+    =ComparisonNotConstantTime { artifact: ArtifactId::Correlator }= at 746.
+    Its working-tree and HEAD Git blobs both equal
+    =95883caaf91b82fe94df3cff2f0756ff14d9a2f6=; platform stays clean and all root,
+    platform and Yarn locks remain byte-identical. These diagnostics appear twice
+    because both batch traversals visit that package. This is a failing current
+    gate, not a relabeled earlier pass or a local repair. Log:
+    =D:/ah/repro-support/ex18-review-postpin-format-20260916.log=.
+    The parent reported these exact downstream failures to the platform owner:
+    [[https://github.com/agent-harbor/platform/pull/32#issuecomment-5696213590][upstream PR32 coordination]].
+    The final comment-corrected =ah-extras= scoped format check passes:
+    =D:/ah/repro-support/ex18-review-final-scope-format-20260916.log=.
+
+    The complete unchanged staged Windows hooks then finished with exit 0 in
+    verbose mode. Actual Markdownlint checked 444 configured specs and the one
+    staged Markdown file with zero errors; Prettier and CSpell passed without
+    changes. Root and separate platform Clippy passed (2m51s and 8.45s), with only
+    the existing SQLx future-incompatibility advisory. The freshly built current
+    CLI checked both Org files with no issues; its hook took 786.18s including
+    the first full CLI build. Real SPDX/addlicense passed without changes. Log:
+    =D:/ah/repro-support/ex18-review-final-native-hooks-20260916.log=.
+    The same verbose log exposes the rustfmt error-206 fallback; that summary
+    is not counted as a formatting pass. Unmatched-file hook skips are not
+    claimed as executed tests. No hook was disabled or weakened.
+
+    Parent authorization permits a signed, unmerged candidate commit following
+    these genuine native checks while explicitly retaining both the proven
+    upstream format failure and full lint-specs failure. This is not acceptance
+    or permission to land with failed required gates. Normal commit hooks still
+    execute, and protected-dev PR checks and review must pass before landing;
+    immutable candidate CI, not the local package run, supplies the remaining
+    full root/platform regression evidence. Full EX18 remains in progress.
+
+*** Outstanding Tasks
+    - [x] Reviewer added/verified metadata-only update fallback, identical part
+      IDs under different plugin types, and snapshot publisher account/key mismatch
+      cases, plus genuine mutation kills and restored full-package regression checks.
+    - [ ] Complete protected-dev PR acceptance and current root/platform gates;
+      full lint-specs and the new platform formatting check have unchanged-upstream
+      failures. User-authorized landing never bypasses required checks or review.
+      Native =prek-changed= is absent; the real Windows hooks were qualified above.
+    - [ ] EX18 integration remains open: typed manifest adapters, trusted layered
+      config approvals/provenance, CLI/REST, actual atomic installation, runtime
+      projections, broker checks, revocation, and end-to-end grant tests.
+    - [ ] Broader root/platform regression status must be sourced from current
+      upstream suite work or explicitly run; ah-extras passing alone is not a
+      full-suite pass. Do not weaken, ignore, or relabel failures as successes.
+    - [ ] Continue one author followed by a distinct reviewer, never parallel
+      worktree editors; mutation compiler/setup failures are not assertion kills.
