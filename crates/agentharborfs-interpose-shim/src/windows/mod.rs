@@ -117,6 +117,32 @@ pub(crate) const ENV_INTERPOSE_BLACKLIST: &str = "AGENTHARBORFS_INTERPOSE_BLACKL
 pub(crate) const ENV_INTERPOSE_CARVEOUT: &str = "AGENTHARBORFS_INTERPOSE_CARVEOUT";
 pub(crate) const ENV_INTERPOSE_OVERLAY: &str = "AGENTHARBORFS_INTERPOSE_OVERLAY";
 
+/// Spec §5.2 row 3 (`ReadOnlyPassthrough`): permission, granted by the sandbox
+/// launcher, to respell a pass-through path so the kernel resolves it WITHOUT
+/// consulting the caller's per-process DOS device map.  See
+/// [`nt_passthrough_respelling`] for the mechanism and
+/// `crates/ah-cli/src/sandbox.rs` for the (interpose-only) producer.
+///
+/// `1` / anything not in the off-set enables it; `0`, `false`, `off`, `no` or
+/// `disabled` disables it.  **Absent means OFF**, for two independent reasons:
+///
+///  * The shim is injected into WinFsp-transport sessions too
+///    (`crates/ah-cli/src/sandbox.rs`, where `agentharborfs_windows_mode`
+///    covers both modes), and there the device map *is* the data path
+///    (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196
+///    — "here the device map **is** the isolation mechanism"), so bypassing it
+///    must never happen by default.  Only the interpose transport, whose
+///    isolation is the hook coverage
+///    (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`:303), may opt
+///    in at all.
+///  * Even there it is opt-in rather than default, because the effect measured
+///    on a real build is inside the run-to-run spread — see §5.10's "Where the
+///    cost actually is" table.  The mechanism is kept because it is the correct
+///    treatment of the class and because it is the thing to switch on once the
+///    dominant, currently-unhookable cost is addressed.
+pub(crate) const ENV_INTERPOSE_PASSTHROUGH_RESPELL: &str =
+    "AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL";
+
 /// PID for which daemon initialization has been attempted.
 ///
 /// This is PID-scoped, not boolean, because fork-emulated MSYS2 children
@@ -277,6 +303,24 @@ pub fn init() {
         let workdir =
             std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR").unwrap_or_else(|_| "<unset>".into());
         log::log_line(&format!("init pid={pid} pipe={pipe} workdir={workdir}"));
+        // Spec §5.10: without this line a session in which the pass-through
+        // respelling never engages is indistinguishable from one in which it
+        // engaged and did not help — the per-hook `req=passthrough` traces look
+        // identical either way.  Report the permission AND the identity table
+        // it depends on, because either being absent disables the mechanism.
+        let respell = passthrough_respell_enabled();
+        let drives: Vec<String> = redirected_drive_identities()
+            .iter()
+            .map(|i| format!("{}:={}", i.drive_letter, i.guid_form))
+            .collect();
+        log::log_line(&format!(
+            "init pid={pid} passthrough-respell enabled={respell} redirected-drives={}",
+            if drives.is_empty() {
+                "<none>".to_string()
+            } else {
+                drives.join(",")
+            }
+        ));
     }
 
     // Milestone M3 (spec §5.2 row 5, `Blacklisted`): populate the
@@ -963,10 +1007,122 @@ fn query_dos_device(drive: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..first_nul]))
 }
 
+/// The pre-redirect volume identity of every drive letter the sandbox
+/// launcher re-pointed, decoded once from
+/// [`ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES`].
+///
+/// The launcher is the only party that can know these: redirecting a drive
+/// letter makes that letter stop naming a volume root, so
+/// `GetVolumeNameForVolumeMountPointW("D:\")` fails *inside* the sandbox
+/// because it resolves through the caller's own device map — the very thing
+/// that was replaced.  The launcher runs before and outside the redirect and
+/// publishes the answer (see `ah_win_device_map`'s docs on the variable, and
+/// `crates/ah-sandbox-windows/src/lib.rs` for the producer).
+///
+/// Un-redirected drives are absent from the variable, so an empty result
+/// means "nothing on this machine is redirected" and every consumer below
+/// degrades to the pre-existing behaviour.
+static REDIRECTED_DRIVE_IDENTITIES: OnceCell<Vec<ah_win_device_map::DriveVolumeIdentity>> =
+    OnceCell::new();
+
+/// Decode the variable without caching.  Used by the cold-path consumer in
+/// `handle_hooks` (whose own `VOLUME_CACHE` already memoises per drive letter,
+/// and whose unit tests set the variable per case), and by
+/// [`redirected_drive_identities`] to fill its process-wide latch.
+pub(crate) fn parse_redirected_drive_identities() -> Vec<ah_win_device_map::DriveVolumeIdentity> {
+    match std::env::var(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES) {
+        Ok(value) => ah_win_device_map::parse_drive_volume_identities(&value),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Latched view of [`parse_redirected_drive_identities`], for the consumers
+/// that sit on a hot path ([`nt_passthrough_respelling`], one call per
+/// out-of-workspace open) or in a `OnceCell` initialiser
+/// ([`interpose_dos_device_mappings`]).  The set of redirected drives is a
+/// launch-time property of the session and cannot change while it runs.
+pub(crate) fn redirected_drive_identities() -> &'static [ah_win_device_map::DriveVolumeIdentity] {
+    REDIRECTED_DRIVE_IDENTITIES
+        .get_or_init(parse_redirected_drive_identities)
+        .as_slice()
+}
+
+/// Strip the `\??\` (NT DosDevices) or `\\?\` (Win32 long-path) namespace
+/// prefix from a volume name so it can be compared against, and substituted
+/// into, paths in either namespace.
+///
+/// `\??\X` and `\\?\X` name the same object — the Win32 form is rewritten to
+/// the NT form by `RtlDosPathNameToNtPathName_U` before any `Nt*` call sees
+/// it.  See
+/// <https://learn.microsoft.com/windows/win32/fileio/naming-a-file#win32-device-namespaces>.
+fn strip_volume_namespace_prefix(name: &str) -> &str {
+    strip_windows_namespace_prefix(name)
+}
+
+/// Turn the launcher-published drive identities into [`DosDeviceMapping`]
+/// rows, so a path that names a redirected drive through its **volume GUID**
+/// or **NT device** spelling still classifies as that drive letter.
+///
+/// # Why this is a security fix, not a convenience
+///
+/// `\??\Volume{…}\…` and `\Device\HarddiskVolumeN\…` reach a volume without
+/// going through the drive-letter symlink the sandbox replaced, so the
+/// per-process device map does not cover them.  Before this mapping existed
+/// they were also invisible to the *classifier*:
+/// [`nt_device_path_to_dos_path`] returned `None` for them, so
+/// `nt_hooks::nt_should_skip_path` fell through to the skip-list, whose
+/// `\device\` / `\??\volume{` prefixes match
+/// (`crates/agentharborfs-interpose-shim/src/windows/skiplist.rs`) — an
+/// unconditional pass-through to the real syscall.  A sandboxed process could
+/// therefore read *and write* any workspace file by naming it
+/// `\??\Volume{<workspace-volume>}\<workspace-relative-path>`, bypassing both
+/// the daemon mediation and the M4 write-deny.
+///
+/// Registering the identities closes that: the hooks now translate such a
+/// path back to `D:\…` and run the ordinary §5.2 classification on it
+/// (workspace → daemon; outside → read-only passthrough with the write-deny
+/// intact).  It is also the precondition that makes
+/// [`nt_passthrough_respelling`] safe to hand these spellings to the kernel.
+///
+/// Both spellings are registered **prefix-free** so
+/// [`map_nt_device_path_with_mappings`] — which strips `\??\` / `\\?\` from
+/// its *input* before matching — sees the same shape on both sides.
+fn drive_identity_dos_device_mappings(
+    identities: &[ah_win_device_map::DriveVolumeIdentity],
+) -> Vec<DosDeviceMapping> {
+    let mut mappings = Vec::with_capacity(identities.len() * 2);
+    for identity in identities {
+        let drive_prefix = format!("{}:", identity.drive_letter.to_ascii_uppercase());
+        for form in [
+            strip_volume_namespace_prefix(&identity.guid_form),
+            strip_volume_namespace_prefix(&identity.nt_form),
+        ] {
+            // A blank or separator-only form would register a prefix that
+            // matches (nearly) every path and silently re-label the whole
+            // machine as the workspace drive.  The encoder already refuses to
+            // emit such records (`ah_win_device_map::format_drive_volume_identities`)
+            // and the decoder already drops them; this is the third gate.
+            let form = form.trim().trim_end_matches(['\\', '/']);
+            if form.is_empty() {
+                continue;
+            }
+            mappings.push(DosDeviceMapping {
+                device_prefix: form.to_string(),
+                drive_prefix: drive_prefix.clone(),
+            });
+        }
+    }
+    mappings
+}
+
 fn interpose_dos_device_mappings() -> &'static [DosDeviceMapping] {
     DOS_DEVICE_MAPPINGS
         .get_or_init(|| {
-            let mut mappings = Vec::new();
+            // The launcher-published identities come FIRST: they describe the
+            // volume a redirected letter named *before* the redirect, which is
+            // the only answer `QueryDosDeviceW` can no longer give us from
+            // inside the sandbox (it now returns the redirect target).
+            let mut mappings = drive_identity_dos_device_mappings(redirected_drive_identities());
             for root in [
                 std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR").ok(),
                 std::env::var(ENV_INTERPOSE_BACKSTORE).ok(),
@@ -1035,6 +1191,194 @@ fn map_nt_device_path_with_mappings(path: &str, mappings: &[DosDeviceMapping]) -
 /// preserving pass-through for unrelated NT devices.
 pub(crate) fn nt_device_path_to_dos_path(path: &str) -> Option<String> {
     map_nt_device_path_with_mappings(path, interpose_dos_device_mappings())
+}
+
+// ─── Device-map-independent respelling of read-only passthrough ────────────
+//
+// Spec §5.2 row 3 (`ReadOnlyPassthrough`, "Read-only host access"):
+// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`:203-214.
+//
+// ## The problem
+//
+// A DOS device map redirects a whole **drive letter**, never a subtree.  An
+// `agentharborfs-interpose` session points the workspace's letter at the
+// AgentHarborFS branch root (decision record of 2026-07-30 in
+// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`),
+// and the shim re-binds that map in every descendant so the safety net
+// actually covers the process tree
+// (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196).
+//
+// The consequence is that *every* path on that drive resolves through the
+// branch — including the ones the shim has just classified as
+// `ReadOnlyPassthrough` and handed back to the real syscall.  The kernel then
+// walks them into WinFsp, `agentharborfs-winfsp-host` serves them as
+// `BranchPassthrough` by re-opening the real host file, and what should have
+// been one NTFS open becomes a user-mode filesystem round-trip.  A native
+// build is dominated by exactly this traffic: ~1000 compiler/assembler/linker
+// processes, each loading its image, its DLLs and its headers from a toolchain
+// directory that happens to live on the workspace's drive.
+//
+// ## The fix
+//
+// The traffic being taxed is traffic the sandbox has already decided not to
+// mediate.  Respelling it through the drive's **pre-redirect volume GUID
+// name** makes the kernel resolve it straight to NTFS: `\??\Volume{…}` misses
+// the private device-map directory and the object manager falls back to
+// `\GLOBAL??`, where the volume-GUID symlinks live (the same fallback that
+// keeps `C:` working inside the sandbox — see
+// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`:313, "the object
+// manager already falls back to `\GLOBAL??` when a name misses a process
+// device map").  MSDN on the spelling itself:
+// <https://learn.microsoft.com/windows/win32/fileio/naming-a-volume>.
+//
+// ## Why this does not weaken the write-deny
+//
+// Three independent reasons, in order of strength:
+//
+// 1. **Position.** Every call site invokes this from its pass-through branch
+//    only — i.e. strictly *after* the skip-list, the M3 blacklist deny, the
+//    workspace check, the overlay-cache reroute and the M4 write-deny have all
+//    run on the original path.  Nothing that reaches the respelling can be a
+//    denied write; classification is already complete and cannot be revisited
+//    by substituting a name into the syscall it is about to make.
+// 2. **Re-entry is classified, not skipped.** Should a respelled spelling ever
+//    come back through a hook, `drive_identity_dos_device_mappings` makes
+//    `nt_device_path_to_dos_path` translate it back to `D:\…`, which
+//    `nt_should_skip_path` honours by *refusing* to skip
+//    (`nt_hooks.rs`'s `nt_device_path_to_dos_path(raw).is_some()` guard) and
+//    the ordinary §5.2 classification then applies.
+// 3. **Belt and braces here.** This function itself refuses to respell a path
+//    that is inside the workspace or blacklisted, so a future caller placed
+//    *before* the classifier still cannot hand out a host-reaching spelling
+//    for a mediated path.
+//
+// The one remaining route — a *directory* handle on a respelled path serving
+// as an `NtCreateFile` `RootDirectory` anchor for a workspace-bound relative
+// open — is closed at the call sites, which respell only opens that cannot
+// produce a directory handle.  See
+// `nt_hooks::open_cannot_yield_directory_handle`.
+
+/// Is respelling permitted for this session?  See
+/// [`ENV_INTERPOSE_PASSTHROUGH_RESPELL`] — absent means **off**.
+///
+/// Latched once: the value is a launch-time property of the session, and the
+/// hot path (every out-of-workspace open) must not pay an environment lookup.
+fn passthrough_respell_enabled() -> bool {
+    static ENABLED: OnceCell<bool> = OnceCell::new();
+    *ENABLED.get_or_init(|| match std::env::var(ENV_INTERPOSE_PASSTHROUGH_RESPELL) {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off" | "no" | "disabled"
+        ),
+        Err(_) => false,
+    })
+}
+
+/// Does `input`, compared **lexically only**, name the interposed workspace
+/// root or something under it?
+///
+/// This is the syscall-free counterpart of [`workspace_absolute`], for the
+/// defence-in-depth guard in [`nt_passthrough_respelling_checked`].  It is
+/// deliberately NOT a substitute: it does not resolve `.`/`..` (the NT paths
+/// the hooks see are already collapsed by `RtlDosPathNameToNtPathName_U`), it
+/// does not expand 8.3 short names, and it does not consult the backstore
+/// mapping.  Anything it misses is caught by the caller having already run the
+/// authoritative check.
+fn is_lexically_inside_workspace(input: &str) -> bool {
+    let Some(root) = WORKDIR_ROOT.get() else {
+        return false;
+    };
+    let normalized = strip_windows_namespace_prefix(input).replace('\\', "/").to_lowercase();
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    // `WORKDIR_ROOT` is stored lowercased, forward-slashed and with a trailing
+    // `/` (see `init`), so appending one to the candidate makes the prefix
+    // compare component-safe: `d:/ws/` matches `d:/ws/src` but not `d:/wsx`.
+    format!("{trimmed}/").starts_with(root.as_str()) || trimmed == root.trim_end_matches('/')
+}
+
+/// Respell `input` — an absolute NT or Win32 path the caller has already
+/// classified as pass-through — into the NT volume-GUID spelling of the same
+/// file, so the kernel resolves it without consulting the per-process DOS
+/// device map.
+///
+/// Returns `None` (meaning "hand the original path to the real syscall, as
+/// before") whenever anything at all is unusual: the session did not opt in,
+/// the drive is not one the launcher redirected, the published identity is not
+/// a volume-GUID name, the path is not in drive-letter form, or the path is
+/// one the shim mediates.  Every `None` is the pre-existing behaviour, so the
+/// mechanism can only ever be a no-op, never a different wrong answer.
+///
+/// The output is always in the **NT** namespace (`\??\Volume{…}\…`) because
+/// the only callers are the `Nt*` hooks, whose `OBJECT_ATTRIBUTES` must carry
+/// an NT object path; `\\?\` is a Win32 spelling that
+/// `RtlDosPathNameToNtPathName_U` has already translated away by then.
+pub(crate) fn nt_passthrough_respelling(input: &str) -> Option<String> {
+    if !passthrough_respell_enabled() {
+        return None;
+    }
+    nt_passthrough_respelling_checked(input, redirected_drive_identities())
+}
+
+/// Body of [`nt_passthrough_respelling`] with the identity table injected, so
+/// the guards can be unit-tested without the process-global `OnceCell`s.
+fn nt_passthrough_respelling_checked(
+    input: &str,
+    identities: &[ah_win_device_map::DriveVolumeIdentity],
+) -> Option<String> {
+    if identities.is_empty() {
+        return None;
+    }
+
+    // ── Defence in depth (reason 3 in the block comment above) ──────────
+    // A mediated path must never be respelled: the whole point of the
+    // workspace class is that its I/O goes through the daemon, and of the
+    // blacklist class that it is denied outright.
+    //
+    // Both checks here are deliberately **lexical**, not authoritative.  The
+    // authoritative gate is the call site's position — it has already run
+    // `workspace_absolute`, which canonicalizes through `GetLongPathNameW`,
+    // and only reaches this function on a `None`.  Re-running that here would
+    // add a second kernel round-trip to the very code path this mechanism
+    // exists to make cheaper, and would make the win self-cancelling.  What
+    // remains is a syscall-free second opinion that still catches the mistake
+    // this guard is for: a future caller wired in *before* the classifier.
+    if is_lexically_inside_workspace(input) || is_blacklisted(input) {
+        return None;
+    }
+
+    // Only the drive-letter forms are respellable.  `\??\Volume{…}`,
+    // `\Device\…`, UNC and relative inputs are either already
+    // device-map-independent or have no drive letter to substitute.
+    let remainder = strip_windows_namespace_prefix(input);
+    let bytes = remainder.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    // `X:` (the volume itself) and `X:\…` are respellable; `X:rel` — a
+    // drive-relative path — is NOT: it resolves against the caller's
+    // per-drive current directory, which the respelled name does not carry.
+    let tail = &remainder[2..];
+    if !(tail.is_empty() || tail.starts_with('\\') || tail.starts_with('/')) {
+        return None;
+    }
+
+    let letter = (bytes[0] as char).to_ascii_uppercase();
+    let identity = identities.iter().find(|i| i.drive_letter.to_ascii_uppercase() == letter)?;
+
+    // The substituted name must actually be a volume-GUID name.  The decoder
+    // deliberately drops malformed records rather than guessing
+    // (`ah_win_device_map::parse_drive_volume_identities`); this check adds the
+    // matching refusal for a record that parsed but does not name a volume,
+    // because we are about to splice it into a path we hand to the kernel.
+    let guid = strip_volume_namespace_prefix(&identity.guid_form).trim_end_matches('\\');
+    if !guid.to_ascii_lowercase().starts_with("volume{") || !guid.ends_with('}') {
+        return None;
+    }
+
+    Some(format!(r"\??\{guid}{}", tail.replace('/', "\\")))
 }
 
 pub(crate) fn backstore_to_workspace_path(path: &str) -> Option<String> {
@@ -2680,5 +3024,218 @@ mod tests {
                  refused to create, hiding the denial from the caller"
             );
         }
+    }
+
+    // ── Device-map-independent pass-through respelling ───────────────────
+    //
+    // Regression coverage for the 2.7x build slowdown the per-process device
+    // map introduced once `9d5735213` made it reach every descendant.  See
+    // the block comment above `nt_passthrough_respelling`.
+    //
+    // These tests exercise `nt_passthrough_respelling_checked`, the body with
+    // the identity table injected, so they do not depend on the process-wide
+    // `REDIRECTED_DRIVE_IDENTITIES` latch or on a real sandbox launch.  They
+    // DO depend on `WORKDIR_ROOT`, which is a process-wide `OnceCell` — under
+    // nextest each test runs in its own process, so each may set its own root.
+
+    /// The volume the tests pretend `D:` named before the sandbox redirected
+    /// it.  A fabricated GUID, so no real volume on the host can satisfy an
+    /// assertion by accident.
+    const TEST_VOLUME_GUID: &str = r"\\?\Volume{0f9a1c33-1111-2222-3333-444455556666}";
+
+    fn test_identities() -> Vec<ah_win_device_map::DriveVolumeIdentity> {
+        vec![ah_win_device_map::DriveVolumeIdentity {
+            drive_letter: 'D',
+            guid_form: TEST_VOLUME_GUID.to_string(),
+            nt_form: r"\Device\HarddiskVolume77".to_string(),
+        }]
+    }
+
+    #[test]
+    fn a_read_only_passthrough_path_is_respelled_but_a_workspace_path_is_not() {
+        // Workspace on the redirected drive — the production shape.
+        ensure_workdir_root_set(r"D:\ah-temp\run-1\ws");
+        let identities = test_identities();
+
+        // (a) Out-of-workspace path on the redirected drive: this is the
+        // traffic the device map taxes through WinFsp for no isolation
+        // benefit (spec §5.2 row 3 `ReadOnlyPassthrough`).  It must come back
+        // spelled through the volume GUID, which misses the private device-map
+        // directory and resolves via `\GLOBAL??` straight to NTFS.
+        assert_eq!(
+            nt_passthrough_respelling_checked(
+                r"\??\D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe",
+                &identities
+            )
+            .as_deref(),
+            Some(
+                r"\??\Volume{0f9a1c33-1111-2222-3333-444455556666}\blocksense-dev-deps\mingw-gcc\bin\gcc.exe"
+            ),
+            "an out-of-workspace path on the redirected drive must be respelled; \
+             leaving it as `D:\\…` is what routes every toolchain read through \
+             the session's WinFsp branch"
+        );
+
+        // (b) A WORKSPACE path on the same drive must NEVER be respelled: the
+        // workspace is the thing the shim mediates, and a volume-GUID spelling
+        // of it reaches the host workspace directly.  The call sites already
+        // guarantee this by position (they only call from the pass-through
+        // branch), so this pins the defence-in-depth guard inside the function
+        // itself — the thing that protects a future caller placed earlier.
+        for mediated in [
+            r"\??\D:\ah-temp\run-1\ws\src\main.rs",
+            r"\??\D:\ah-temp\run-1\ws",
+            r"D:\ah-temp\run-1\ws\bin\nim",
+        ] {
+            assert_eq!(
+                nt_passthrough_respelling_checked(mediated, &identities),
+                None,
+                "`{mediated}` is inside the interposed workspace: respelling it \
+                 would hand the caller a spelling that bypasses both the daemon \
+                 mediation and the M4 write-deny"
+            );
+        }
+    }
+
+    #[test]
+    fn respelling_is_refused_for_everything_the_launcher_did_not_redirect() {
+        ensure_workdir_root_set(r"D:\ah-temp\run-1\ws");
+        let identities = test_identities();
+
+        for untouched in [
+            // A drive the launcher never redirected resolves correctly
+            // already: there is nothing to gain and a respelling would be
+            // pure added risk.  `C:` is the important case — §5.9 requires the
+            // OS image directories to reach the real syscall unchanged.
+            r"\??\C:\Windows\System32\kernel32.dll",
+            r"C:\Users\someone\AppData\Local\Temp\x",
+            // Already device-map-independent.
+            r"\??\Volume{0f9a1c33-1111-2222-3333-444455556666}\x",
+            r"\Device\HarddiskVolume77\x",
+            // No drive letter to substitute.
+            r"\\server\share\file",
+            r"\??\MountPointManager",
+            r"\\.\pipe\agentharborfs-interpose-test",
+            "",
+            // Drive-RELATIVE (`X:rel`): resolves against the caller's
+            // per-drive current directory, which a volume-GUID name does not
+            // carry, so respelling it would silently change the target.
+            r"D:relative\path",
+        ] {
+            assert_eq!(
+                nt_passthrough_respelling_checked(untouched, &identities),
+                None,
+                "`{untouched}` must be handed to the real syscall unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn respelling_is_refused_when_the_published_identity_is_not_a_volume_name() {
+        ensure_workdir_root_set(r"D:\ah-temp\run-1\ws");
+        // A record that parses but does not name a volume.  We are about to
+        // splice this straight into a path we hand the kernel, so "parsed" is
+        // not a high enough bar — a non-volume name would resolve to something
+        // the caller never asked for.
+        for bogus in [
+            r"\\?\GLOBALROOT\Device\HarddiskVolume77",
+            r"\\?\C:",
+            r"\\?\Volume{unterminated",
+        ] {
+            let identities = vec![ah_win_device_map::DriveVolumeIdentity {
+                drive_letter: 'D',
+                guid_form: bogus.to_string(),
+                nt_form: r"\Device\HarddiskVolume77".to_string(),
+            }];
+            assert_eq!(
+                nt_passthrough_respelling_checked(r"\??\D:\outside\file", &identities),
+                None,
+                "a published identity of `{bogus}` is not a volume-GUID name and \
+                 must not be substituted into a kernel-bound path"
+            );
+        }
+        // And with no identities at all (no drive was redirected) nothing is
+        // respelled — the mechanism is inert outside a sandbox.
+        assert_eq!(
+            nt_passthrough_respelling_checked(r"\??\D:\outside\file", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn respelled_spellings_classify_back_to_their_drive_letter() {
+        // The security precondition for the respelling: if one of these
+        // spellings ever re-enters a hook it must be CLASSIFIED, not skipped.
+        // Before the launcher-published identities were registered as DOS
+        // device mappings, `nt_device_path_to_dos_path` returned `None` for
+        // them, `nt_should_skip_path` fell through to the skip-list's
+        // `\device\` / `\??\volume{` prefixes, and the open went straight to
+        // the real syscall — i.e. a sandboxed process could read and write any
+        // workspace file by naming it through the volume-GUID namespace.
+        let mappings = drive_identity_dos_device_mappings(&test_identities());
+        for (spelling, expected) in [
+            (
+                r"\??\Volume{0f9a1c33-1111-2222-3333-444455556666}\ah-temp\run-1\ws\secret",
+                r"D:\ah-temp\run-1\ws\secret",
+            ),
+            (
+                r"\\?\Volume{0F9A1C33-1111-2222-3333-444455556666}\ah-temp\run-1\ws\secret",
+                r"D:\ah-temp\run-1\ws\secret",
+            ),
+            (
+                r"\Device\HarddiskVolume77\ah-temp\run-1\ws\secret",
+                r"D:\ah-temp\run-1\ws\secret",
+            ),
+            (
+                r"\??\Device\HarddiskVolume77\ah-temp\run-1\ws\secret",
+                r"D:\ah-temp\run-1\ws\secret",
+            ),
+            // The volume root itself.
+            (r"\??\Volume{0f9a1c33-1111-2222-3333-444455556666}", "D:"),
+        ] {
+            assert_eq!(
+                map_nt_device_path_with_mappings(spelling, &mappings).as_deref(),
+                Some(expected),
+                "`{spelling}` names the redirected drive and must classify as \
+                 `{expected}`, otherwise the shim skips it and the workspace is \
+                 reachable through the volume-GUID namespace"
+            );
+        }
+
+        // An unrelated volume must NOT be captured by the mapping: that would
+        // relabel arbitrary host paths as workspace-drive paths.
+        assert_eq!(
+            map_nt_device_path_with_mappings(
+                r"\Device\HarddiskVolume78\ah-temp\run-1\ws\secret",
+                &mappings
+            ),
+            None
+        );
+        assert_eq!(
+            map_nt_device_path_with_mappings(
+                r"\??\Volume{ffffffff-1111-2222-3333-444455556666}\x",
+                &mappings
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_blank_published_identity_never_registers_a_matching_prefix() {
+        // A blank or separator-only form would normalise to a prefix that
+        // matches (nearly) every path and relabel the whole machine as the
+        // workspace drive.  The encoder refuses to emit such records and the
+        // decoder drops them; this pins the third gate.
+        let mappings =
+            drive_identity_dos_device_mappings(&[ah_win_device_map::DriveVolumeIdentity {
+                drive_letter: 'D',
+                guid_form: "   ".to_string(),
+                nt_form: r"\".to_string(),
+            }]);
+        assert!(
+            mappings.is_empty(),
+            "blank identity forms registered {mappings:?}; a prefix derived from a \
+             blank value matches every path"
+        );
     }
 }

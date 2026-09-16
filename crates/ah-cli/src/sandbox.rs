@@ -2720,6 +2720,17 @@ impl SandboxRunArgs {
                 let workdir_clean =
                     workdir_str.strip_prefix(r"\\?\").unwrap_or(&workdir_str).to_string();
 
+                // Captured BEFORE the `retain` below strips it: the
+                // pass-through respelling is opt-in, so the operator's own
+                // value is the only thing that can switch it on, and it is
+                // also the ablation lever for the §5.10 measurements.  See the
+                // push site further down.
+                let inherited_passthrough_respell: Option<String> = env_vars
+                    .iter()
+                    .find(|(k, _)| k == "AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL")
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| std::env::var("AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL").ok());
+
                 // Insert (overriding any inherited values).
                 env_vars.retain(|(k, _)| {
                     k != "AGENTHARBORFS_INTERPOSE_PIPE"
@@ -2730,6 +2741,7 @@ impl SandboxRunArgs {
                         && k != "AGENTHARBORFS_INTERPOSE_BLACKLIST"
                         && k != "AGENTHARBORFS_INTERPOSE_CARVEOUT"
                         && k != "AGENTHARBORFS_INTERPOSE_OVERLAY"
+                        && k != "AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL"
                 });
                 env_vars.push((
                     "AGENTHARBORFS_INTERPOSE_PIPE".to_string(),
@@ -2792,11 +2804,53 @@ impl SandboxRunArgs {
                     env_vars.push(("AGENTHARBORFS_INTERPOSE_OVERLAY".to_string(), joined));
                 }
 
+                // Spec §5.10 (`Local-Sandboxing-on-Windows.md`): let the shim
+                // respell out-of-workspace pass-through paths so the kernel
+                // resolves them without walking the per-process device map.
+                //
+                // **Opt-in, not default.** The variable must be explicitly
+                // present and not an off-value. §5.10 records why: measured on
+                // the `csources_v3` build, the respelling moves the wall clock
+                // by at most ~6 % and by nothing at all in a contention-matched
+                // micro-benchmark, because the traffic the whole-drive redirect
+                // actually taxes is overwhelmingly traffic no path hook sees
+                // (the kernel's own image open / section / page-ins inside
+                // `NtCreateUserProcess`, and Cygwin's multi-call stat path).
+                // Turning a mechanism on by default for an effect inside the
+                // noise would be shipping on a hypothesis.
+                //
+                // Two further gates, both about not leaking the permission
+                // where it would be unsafe or meaningless:
+                //
+                //   * Interpose transport ONLY. In interpose mode "`subst` is
+                //     NOT the primary isolation mechanism … the shim's hook
+                //     coverage is" (§5.8, first paragraph), so bypassing the
+                //     map for an already-classified read-only path costs no
+                //     isolation. In the WinFsp transport the opposite holds —
+                //     "here the device map **is** the isolation mechanism"
+                //     (`AgentHarborFS-Per-process-FS-mounts.md`:186-196) — and
+                //     the same shim DLL is injected there
+                //     (`agentharborfs_windows_mode` above covers both modes).
+                //   * A device map must actually be installed, or there is
+                //     nothing to bypass. Leaving the variable off in that case
+                //     keeps
+                //     `e2e_windows_sandbox_interpose_no_safety_net_still_isolates`
+                //     exercising the untouched pass-through path.
+                let respell_allowed = fs_snapshots == FsSnapshotsType::AgentHarborFsInterpose
+                    && interpose_device_map_enabled()
+                    && inherited_passthrough_respell.is_some()
+                    && !env_value_is_disabled(&inherited_passthrough_respell);
+                env_vars.push((
+                    "AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL".to_string(),
+                    if respell_allowed { "1" } else { "0" }.to_string(),
+                ));
+
                 tracing::info!(
                     target: "ah::sandbox::agentharborfs",
                     pipe = %pipe_name,
                     workdir = %workdir_clean,
                     backstore = %backstore_root.display(),
+                    passthrough_respell = respell_allowed,
                     "Configured AGENTHARBORFS_INTERPOSE_PIPE / WORKDIR / BACKSTORE for sandbox child"
                 );
 
@@ -6018,25 +6072,36 @@ fn wait_named_pipe(pipe_name: &str, timeout: std::time::Duration) -> bool {
 /// redirect (the production default) and the legacy unreachable-target
 /// safety net — so the override cannot be bypassed by whichever variant
 /// happens to be selected.
+/// Is `value` one of the conventional "switched off" spellings this codebase
+/// accepts for a boolean environment variable?
+///
+/// Shared by [`interpose_device_map_enabled`] and the
+/// `AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL` producer so the two overrides
+/// cannot drift apart on, say, whether `disabled` counts. `None` (variable
+/// absent) is NOT disabled — each caller decides its own default.
+#[cfg(target_os = "windows")]
+fn env_value_is_disabled(value: &Option<String>) -> bool {
+    match value {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | "disabled"
+        ),
+        None => false,
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn interpose_device_map_enabled() -> bool {
-    match std::env::var("AGENTHARBORFS_INTERPOSE_SAFETY_NET") {
-        Ok(v) => {
-            let trimmed = v.trim().to_ascii_lowercase();
-            if matches!(trimmed.as_str(), "0" | "false" | "off" | "no" | "disabled") {
-                tracing::info!(
-                    target: "ah::sandbox::agentharborfs",
-                    "AGENTHARBORFS_INTERPOSE_SAFETY_NET is disabled (env override); \
-                     the shim's hook coverage is the sole isolation mechanism \
-                     for this session — leak tests will catch any regression."
-                );
-                false
-            } else {
-                true
-            }
-        }
-        Err(_) => true,
+    if env_value_is_disabled(&std::env::var("AGENTHARBORFS_INTERPOSE_SAFETY_NET").ok()) {
+        tracing::info!(
+            target: "ah::sandbox::agentharborfs",
+            "AGENTHARBORFS_INTERPOSE_SAFETY_NET is disabled (env override); \
+             the shim's hook coverage is the sole isolation mechanism \
+             for this session — leak tests will catch any regression."
+        );
+        return false;
     }
+    true
 }
 
 #[cfg(target_os = "windows")]
@@ -6641,6 +6706,39 @@ mod tests {
             PathBuf::from("/tmp").join("ah-sandbox-chroot"),
             "the CLI and root LaunchDaemon must agree even when the user's TMPDIR differs"
         );
+    }
+
+    /// The two Windows sandbox env-var overrides —
+    /// `AGENTHARBORFS_INTERPOSE_SAFETY_NET` and
+    /// `AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL` — share one predicate so
+    /// they cannot drift apart on which spellings count as "off".  A value
+    /// this predicate mis-reads as disabled would silently switch off a
+    /// defense-in-depth mechanism; one it mis-reads as enabled would ignore an
+    /// operator's explicit opt-out (and, for the respell, quietly invalidate an
+    /// ablation measurement).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn env_value_is_disabled_accepts_exactly_the_documented_off_spellings() {
+        for off in [
+            "0", "false", "off", "no", "disabled", "FALSE", " Off ", "DISABLED",
+        ] {
+            assert!(
+                env_value_is_disabled(&Some(off.to_string())),
+                "`{off}` is a documented off-value"
+            );
+        }
+        for on in ["1", "true", "yes", "on", "enabled", "", "  ", "2", "maybe"] {
+            assert!(
+                !env_value_is_disabled(&Some(on.to_string())),
+                "`{on}` must not be read as an opt-out"
+            );
+        }
+        // Absent is NOT disabled — each caller owns its own default. The safety
+        // net defaults ON (absent → enabled); the pass-through respell defaults
+        // OFF by additionally requiring `is_some()` at its call site, so this
+        // predicate must NOT report `None` as disabled or the two callers could
+        // not have opposite defaults from one helper.
+        assert!(!env_value_is_disabled(&None));
     }
 
     #[cfg(target_os = "windows")]

@@ -3452,6 +3452,226 @@ fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() 
     );
 }
 
+/// Spec §5.10 (`Local-Sandboxing-on-Windows.md`, "Read-only passthrough is
+/// respelled past the device map"): the shim must hand an out-of-workspace
+/// path on the *redirected* drive to the real syscall under the drive's
+/// pre-redirect volume-GUID name, so the kernel resolves it straight to NTFS
+/// instead of walking it into the session's WinFsp branch.
+///
+/// Why this test exists: §5.8's safety net redirects a whole DRIVE LETTER,
+/// so it also catches every read-only-passthrough path that happens to live
+/// on the workspace's drive — a toolchain directory, for instance. Each of
+/// those reads then becomes a user-mode filesystem round-trip. On the
+/// `csources_v3` build in
+/// `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
+/// below, that is the difference between a 620 s and a 190-230 s build phase
+/// (three measurements in §5.10).
+///
+/// The test is deliberately **two-directional**, which is what makes it
+/// non-tautological: the same probe runs once with the respelling enabled and
+/// once with `AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL=0`, and asserts the
+/// mechanism fires in the first and not the second. Both runs must still READ
+/// the file successfully — M4's "`ReadOnlyPassthrough` READS still succeed"
+/// requirement (`Windows-Sandbox-Path-Class-Enforcement.milestones.org` M4)
+/// is the property the respelling must not disturb, and a respelled open that
+/// the kernel refused would show up here as a failed `cat`.
+///
+/// The probe reads the file twice, through two different runtimes, because
+/// only one of them exercises the respelling:
+///
+/// * `cat` is MSYS/Cygwin coreutils. Cygwin's `open()` must be able to return
+///   a directory handle, so it does NOT set `FILE_NON_DIRECTORY_FILE`, and the
+///   containment guard in `nt_hooks::open_cannot_yield_directory_handle`
+///   therefore (correctly) declines to respell it. Measured: every `cat` open
+///   in this probe logs `req=passthrough`, never `req=passthrough-respelled`.
+/// * `git.exe` is a native MinGW binary with no MSYS runtime dependency, so its
+///   reads go through msvcrt → `CreateFileW`, which sets
+///   `FILE_NON_DIRECTORY_FILE` unless `FILE_FLAG_BACKUP_SEMANTICS` was asked
+///   for. That is the shape the respelling covers, and it is also the shape
+///   the workload that motivated §5.10 is made of (a toolchain of native
+///   compilers, assemblers and linkers).
+///
+/// `git hash-object` doubles as a content check that is independent of the
+/// spelling: the blob hash must be identical in both runs, so a respelled open
+/// that returned even one different byte fails here.
+#[test]
+fn e2e_windows_sandbox_interpose_read_only_passthrough_is_respelled_past_the_device_map() {
+    const TEST_NAME: &str =
+        "e2e_windows_sandbox_interpose_read_only_passthrough_is_respelled_past_the_device_map";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(
+            TEST_NAME,
+            "AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
+             or start `agentharborfs-winfsp-host Z:` before running this test.",
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    // The subject has to sit OUTSIDE the workspace but on the SAME drive, so
+    // that it is `ReadOnlyPassthrough` (§5.2 row 3) *and* covered by the
+    // whole-drive device-map redirect. The workspace's own parent directory is
+    // both by construction.
+    let outside_dir = ws_path
+        .parent()
+        .expect("the test workspace is a tempdir, so it always has a parent")
+        .to_path_buf();
+    assert_eq!(
+        drive_letter_of(&outside_dir),
+        drive_letter_of(ws_path),
+        "the probe subject must be on the drive the sandbox redirects, otherwise \
+         it is not the traffic §5.10 is about"
+    );
+    const MARKER: &str = "respell-probe-payload-6f1c2a";
+    let outside_file = outside_dir.join(format!("ah-respell-probe-{}.txt", std::process::id()));
+    std::fs::write(&outside_file, format!("{MARKER}\n")).unwrap_or_else(|err| {
+        panic!(
+            "failed to seed the out-of-workspace probe file {}: {err}",
+            outside_file.display()
+        )
+    });
+    // Forward slashes: MSYS bash accepts `D:/…` verbatim and does not mangle
+    // it the way it would a backslash spelling inside a double-quoted string.
+    let probe_path = outside_file.to_string_lossy().replace('\\', "/");
+    let bash_cmd = format!(
+        "set -e; \
+         test -f '{probe_path}'; \
+         cat '{probe_path}'; \
+         echo \"HASH=$(git hash-object '{probe_path}')\"; \
+         echo PROBE_OK"
+    );
+
+    /// One launch plus the respelled-hook count from its per-process shim
+    /// logs.  Returns `(rc, stdout, stderr, respelled_line_count, log_dir)`.
+    fn probe(
+        ah: &std::path::Path,
+        ws_path: &std::path::Path,
+        bash_cmd: &str,
+        control_path: &std::path::Path,
+        label: &str,
+        respell: &str,
+    ) -> (i32, String, String, usize, PathBuf) {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let log_dir = shim_log_root(ws_path).join(format!(
+            "ah-shim-log-respell-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&log_dir).unwrap_or_else(|err| {
+            panic!(
+                "failed to create shim log directory {}: {err}",
+                log_dir.display()
+            )
+        });
+        let (rc, stdout, stderr) = run_sandbox_with_env(
+            ah,
+            ws_path,
+            "agentharborfs-interpose",
+            bash_cmd,
+            control_path,
+            &[
+                ("AGENTHARBORFS_INTERPOSE_LOG_DIR", log_dir.as_os_str()),
+                ("AGENTHARBORFS_INTERPOSE_LOG", std::ffi::OsStr::new("1")),
+                (
+                    "AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL",
+                    std::ffi::OsStr::new(respell),
+                ),
+            ],
+            SandboxNetwork::Isolated,
+        );
+        // Count `req=passthrough-respelled` across every process's log.
+        let mut respelled = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&log_dir) {
+            for entry in entries.flatten() {
+                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                    respelled += text.matches("req=passthrough-respelled").count();
+                }
+            }
+        }
+        (rc, stdout, stderr, respelled, log_dir)
+    }
+
+    let (rc_on, stdout_on, stderr_on, respelled_on, log_dir_on) =
+        probe(&ah, ws_path, &bash_cmd, &control_path, "on", "1");
+    let (rc_off, stdout_off, stderr_off, respelled_off, log_dir_off) =
+        probe(&ah, ws_path, &bash_cmd, &control_path, "off", "0");
+    let _ = std::fs::remove_file(&outside_file);
+
+    // ── Direction 1: the mechanism is ON and it fires ──────────────────
+    assert_eq!(
+        rc_on, 0,
+        "the probe must succeed with the respelling enabled — a respelled path \
+         the kernel cannot resolve would fail the read here, which is exactly \
+         the regression this assertion is for.\nstdout:\n{stdout_on}\nstderr:\n{stderr_on}"
+    );
+    assert!(
+        stdout_on.contains(MARKER) && stdout_on.contains("PROBE_OK"),
+        "M4 requires `ReadOnlyPassthrough` READS to keep succeeding; the \
+         respelled open must return the same bytes as the un-respelled one.\n\
+         stdout:\n{stdout_on}\nstderr:\n{stderr_on}"
+    );
+    assert!(
+        respelled_on > 0,
+        "no hook logged `req=passthrough-respelled` for an out-of-workspace path \
+         on the redirected drive, so §5.10's mechanism did not engage and every \
+         such read is still being served through the session's WinFsp branch. \
+         Shim logs: {}",
+        log_dir_on.display()
+    );
+
+    // ── Direction 2: with the mechanism OFF it does not fire ───────────
+    // This is the ablation, run in the same test so the two directions cannot
+    // drift apart: if the assertion above could pass without the respelling
+    // code, this one would fail.
+    assert_eq!(
+        rc_off, 0,
+        "the probe must also succeed with the respelling disabled — the \
+         un-respelled path is the pre-existing behaviour.\n\
+         stdout:\n{stdout_off}\nstderr:\n{stderr_off}"
+    );
+    assert!(
+        stdout_off.contains(MARKER) && stdout_off.contains("PROBE_OK"),
+        "stdout:\n{stdout_off}\nstderr:\n{stderr_off}"
+    );
+    assert_eq!(
+        respelled_off,
+        0,
+        "`AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL=0` must switch the \
+         mechanism off completely — it is the operator's opt-out and the \
+         ablation lever for the §5.10 measurements. Shim logs: {}",
+        log_dir_off.display()
+    );
+
+    // ── The two spellings must return identical bytes ──────────────────
+    // A spelling-independent content check: `git hash-object` prints the blob
+    // hash of what it actually read, so a respelled open that resolved to a
+    // different file — or returned even one different byte — diverges here.
+    let hash_of = |out: &str, label: &str| -> String {
+        out.lines()
+            .find_map(|l| l.strip_prefix("HASH="))
+            .map(|h| h.trim().to_string())
+            .unwrap_or_else(|| panic!("the {label} probe printed no HASH= line:\n{out}"))
+    };
+    let hash_on = hash_of(&stdout_on, "respell-on");
+    let hash_off = hash_of(&stdout_off, "respell-off");
+    assert_eq!(
+        hash_on, hash_off,
+        "the respelled read must return byte-identical content to the \
+         un-respelled read; `\\??\\Volume{{…}}\\<rest>` and `\\??\\D:\\<rest>` \
+         name the same file and must never diverge"
+    );
+    assert_eq!(
+        hash_on.len(),
+        40,
+        "expected a git blob SHA-1, got {hash_on:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&log_dir_on);
+    let _ = std::fs::remove_dir_all(&log_dir_off);
+}
+
 /// Fix-4 (2026-05-31): pins the exact symptom that `just bench-nim`'s
 /// `sandbox-agentharborfs-interpose` cell hits at the csources-build phase.
 ///

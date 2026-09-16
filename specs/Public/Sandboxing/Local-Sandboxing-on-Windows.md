@@ -302,7 +302,9 @@ The same regression-detection shape exists on Linux (`crates/ah-cli/tests/sandbo
 
 **`subst` is NOT the primary isolation mechanism in `agentharborfs-interpose` mode — the shim's hook coverage is.** Every path-level Win32/NT call in the sandboxed child is intercepted and forwarded to the AgentHarborFS daemon (see `AgentHarborFS.md`:127-134 and `Windows-FS-Hooks.md`). If `subst` were the primary mechanism, we would be in **WinFsp mode** (`--fs-snapshots agentharborfs` on Windows), where the WinFsp adapter is the kernel-enforced mount and the substituted drive letter is the actual data path.
 
-In interpose mode, a per-process device map is additionally installed at sandbox start as a **belt-and-suspenders safety net**. It redirects the workspace's DOS drive letter to an unreachable NT target (`\Device\AgentHarborFsSafetyNet_<session-id>`). The target itself is a non-existent child of the real `\Device\` NT object directory, so every resolution through the substituted drive returns `STATUS_OBJECT_NAME_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`. If any future hook-coverage regression lets an unhooked syscall through, that syscall resolves to nothing instead of touching the host workspace.
+In interpose mode, a per-process device map is additionally installed at sandbox start as a **belt-and-suspenders safety net**. It redirects the workspace's DOS drive letter to the session's **AgentHarborFS branch root** in device-absolute NT form, the same target the WinFsp transport uses. If any future hook-coverage regression lets an unhooked syscall through, that syscall lands in the session's own overlay instead of on the host workspace.
+
+The target used to be an unreachable NT device (`\Device\AgentHarborFsSafetyNet_<session-id>`), chosen so an unhooked resolution would fail outright. That is incompatible with a whole-drive redirect: the workspace's drive also carries every other path the child legitimately needs, so once the map became live (`4746bd2ce` fixed its handle lifetime) the unreachable target took `bash.exe`, its MSYS runtime DLLs and the injected shim DLL down with it and every session died at image load with `STATUS_DLL_NOT_FOUND`. It also contradicted M4's "`ReadOnlyPassthrough` READS still succeed" and M5's "must not break `rustc.exe` self-exec or `link.exe` system-lib access". The branch root satisfies both because it presents the drive-shaped layout (`AgentHarborFS-Per-process-FS-mounts.md` § "Drive-Shaped Branch Layout"), so non-workspace paths on that drive pass through to the host volume while the workspace subtree stays CoW-isolated. See the decision record of 2026-07-30 in `Windows-Sandbox-Path-Class-Enforcement.milestones.org`. The unreachable-target mechanism is retained and still pinned by `e2e_windows_sandbox_interpose_safety_net_catches_hook_gap` against an unused drive letter, where a whole-drive redirect has no legitimate paths to sever.
 
 - **Default:** ON for every `agentharborfs-interpose` session (`InterposeConfig::safety_net_subst = true` in `crates/agentharborfs-core/src/config.rs`).
 - **Override:** `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` (or `false`, `off`, `no`, `disabled`) in the environment disables the safety net for that one invocation. The override exists so the test infrastructure can exercise the shim's hook coverage in isolation — see the verification tests in §5.7 below.
@@ -369,6 +371,159 @@ Regression coverage:
   assertion in that file vacuous.
 - Unit tests in `crates/ah-sandbox-interpose-shim/src/path_rewrite.rs` pin both
   directions — the OS image directories pass through, and nothing else does.
+
+### 5.10 Read-only passthrough is respelled past the device map
+
+A DOS device map redirects a whole **drive letter**, never a subtree. §5.8's
+safety net therefore re-points every path on the workspace's drive, including
+the ones the shim has just classified as §5.2 **read-only passthrough** and
+handed back to the real syscall. The kernel resolves those through the redirect
+into the AgentHarborFS branch, `agentharborfs-winfsp-host` serves them as
+`BranchPassthrough` by re-opening the real host file, and one NTFS open becomes
+a user-mode filesystem round-trip.
+
+None of that is the price of isolation. Read-only passthrough is by definition
+traffic the sandbox has decided **not** to mediate, and in interpose mode the
+safety net is defense in depth, not the mechanism (§5.8, first paragraph). And
+the total cost is large: a Nim `csources_v3` build spawns on the order of a
+thousand compiler / assembler / linker processes, each loading its image, its
+DLLs and its headers from a toolchain directory that happens to live on the
+workspace's drive. Measured on Windows 11 26200 with `just bench-nim`, same
+workload, same binaries, warm caches, one variable each:
+
+| configuration                                                    | build phase |
+| ---------------------------------------------------------------- | ----------- |
+| device map ON, toolchain on the redirected drive                 | 620 s       |
+| `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` (no map), toolchain there | 230 s       |
+| device map ON, toolchain moved to a **non**-redirected drive     | 190 s       |
+
+The third row is the decisive one: full speed with the map still installed.
+
+#### Where the cost actually is (measured 2026-09-16)
+
+The natural hypothesis — that the taxed traffic is the read-only-passthrough
+class, which the shim already classifies and hands back — is **wrong**, and the
+numbers below are what refute it. All were taken with
+`e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
+(a real `csources_v3` fetch plus MinGW build inside the sandbox) and with an
+in-sandbox micro-benchmark, on one host, back to back, with no other Cargo
+consumer running.
+
+| whole-build configuration                               | wall  |
+| ------------------------------------------------------- | ----- |
+| device map ON, pass-through respelling ON               | 522 s |
+| device map ON, respelling OFF (ablation)                | 555 s |
+| device map OFF (`AGENTHARBORFS_INTERPOSE_SAFETY_NET=0`) | 185 s |
+
+So the whole-drive redirect costs ~370 s (3.0x) and the respelling recovers
+~33 s of it — 9 % of the tax, and inside the run-to-run spread (the same
+configuration measured 496 s and 584 s on other runs the same morning).
+
+The micro-benchmark narrows it down. Same workspace, same binaries, one variable:
+
+| operation (in-sandbox)                              | map OFF          | map ON, respell OFF | map ON, respell ON |
+| --------------------------------------------------- | ---------------- | ------------------- | ------------------ |
+| 50 × `gcc --version` (process spawn)                | 3359 ms (67 ms)  | 15254 ms (305 ms)   | 14950 ms (299 ms)  |
+| 2000 × bash `test -f <out-of-workspace file on D:>` | 809 ms (0.40 ms) | 35643 ms (17.8 ms)  | 36905 ms (18.5 ms) |
+
+With the map installed a metadata probe costs ~45x more and a process spawn
+~4.5x more — and the respelling moves neither. The shim's own hook log explains
+why: one `gcc.exe` process issues 26 path-hook calls in total, of which 11 are
+respelled (every `NtQueryAttributesFile` on the toolchain directory — the
+mechanism engages exactly where designed), while the ~200 WinFsp operations that
+process actually costs happen in paths no path hook sees:
+
+- the image open, section creation and page-ins the kernel performs inside
+  `NtCreateUserProcess`, which is not a path API the shim can hook, and whose
+  child image therefore cannot be respelled without changing what the child
+  reports as its own image path;
+- Cygwin's stat path, which issues many NT calls per `test -f` and does not set
+  `FILE_NON_DIRECTORY_FILE`, so the containment guard below correctly declines
+  to respell it.
+
+A second experiment bounds the WinFsp adapter's share: setting
+`file_info_timeout(1000)` and `flush_and_purge_on_cleanup(false)` in
+`agentharborfs-winfsp-host` (both deliberately disabled today, as a documented
+workaround for a Cygwin fork / VM-layout collision) recovers 22-33 %
+(stats 36905 → 24748 ms, spawns 14950 → 11727 ms) and still leaves the
+redirected path ~30x slower than the un-redirected one. That change was
+**measured and reverted**, not shipped: it guards a correctness failure.
+
+The conclusion for anyone picking this up: the 3x is not paid by the class the
+shim mediates or the class it classifies and releases. It is paid by routing an
+entire drive letter through a user-mode filesystem, and the majority of the
+resulting operations are ones no path hook can see. Recovering it requires changing the
+redirect's **scope or target** — a DOS device map cannot express a subtree, so
+defense-in-depth for the workspace subtree currently costs a 3x tax on the whole
+drive — or making the branch's `BranchPassthrough` per-operation cost an order
+of magnitude cheaper. Respelling the subset the shim can rewrite is correct, but
+it is not that fix.
+
+For the share it _can_ reach, the shim **respells** a pass-through path into
+the pre-redirect volume-GUID name of its drive — `\??\Volume{…}\<rest>` —
+before handing it to the real syscall. `\??\Volume{…}` misses the session's private device-map
+directory, so the object manager falls back to `\GLOBAL??` (the same fallback
+§5.8 relies on to keep `C:` resolving), and the open reaches NTFS directly.
+The launcher publishes each redirected drive's pre-redirect identity in
+`AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES`, because it is the only party that can
+still read it: a redirected letter no longer names a volume root.
+
+Requirements:
+
+- The respelling is **opt-in**, not on by default:
+  `AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL` must be explicitly set to a
+  non-off value in the launching environment. The measurements above are the
+  reason — the effect on a real build is inside the run-to-run spread, so
+  enabling it by default would be shipping on a hypothesis. The mechanism is
+  retained, gated and tested because it is the semantically correct treatment of
+  the class, because its classification half (next bullet but one) is a security
+  fix that is _not_ optional, and because it becomes worth switching on once the
+  dominant cost above is addressed.
+- It applies **only** to the `agentharborfs-interpose` transport. The same shim
+  DLL is injected into WinFsp-transport sessions, where the device map _is_ the
+  data path
+  (`AgentHarborFS-Per-process-FS-mounts.md` § "The device map must be bound per
+  process, not per sandbox"), so the permission is carried by the explicit
+  launcher-published variable and the shim treats an absent variable as **off**.
+- It must be applied strictly **after** the classification of the original
+  path — skip-list, blacklist deny, workspace check, overlay-cache reroute and
+  the §5.2 read-only-passthrough write-deny — so it can never turn a denied
+  write into an allowed one.
+- A respelled spelling that re-enters a hook must be **classified, not
+  skipped**: `\??\Volume{…}\…` and `\Device\HarddiskVolumeN\…` naming a
+  redirected drive must translate back to that drive letter and take the
+  ordinary §5.2 path. (Before this was required, the shim's skip-list passed
+  the whole NT volume namespace through unconditionally, so a sandboxed process
+  could read _and write_ any workspace file by naming it
+  `\??\Volume{<workspace volume>}\<workspace-relative path>`.) This requirement
+  is **unconditional** — it is not gated on the respelling being enabled,
+  because the hole it closes predates the respelling and is open whenever a
+  drive is redirected at all.
+- A respelled handle must never be able to anchor a `RootDirectory`-relative
+  open, because the anchor fallback deliberately refuses an out-of-workspace
+  anchor and would pass the relative open through to the host. Only directory
+  handles can anchor one, so only opens that provably cannot return a directory
+  handle (`FILE_NON_DIRECTORY_FILE` set, `FILE_DIRECTORY_FILE` clear) may be
+  respelled. Directory opens keep the un-respelled, device-map-resolved path.
+- The mechanism must be inert rather than wrong whenever anything is unusual —
+  an un-redirected drive, a missing or non-volume published identity, a
+  drive-relative `X:rel` path, a handle-relative `OBJECT_ATTRIBUTES`. Every
+  such case hands the real syscall the original path, which is the behaviour
+  that predates the mechanism.
+
+It also strengthens §5.9. An OS image directory on a drive that a policy path
+happened to put under the device map (every drive named by `--mount-rw`,
+`--overlay` or `--blacklist` is redirected) is served out of the branch today;
+respelled, it reaches the real host volume, which is what §5.9 requires.
+
+Regression coverage: unit tests in
+`crates/agentharborfs-interpose-shim/src/windows/mod.rs` and
+`.../nt_hooks.rs` pin all five requirements above; the end-to-end cost is
+pinned by
+`e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises` in
+`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, which runs a
+real `csources_v3` fetch and MinGW build inside the sandbox against a fixed
+budget in `.config/nextest.toml`.
 
 ---
 

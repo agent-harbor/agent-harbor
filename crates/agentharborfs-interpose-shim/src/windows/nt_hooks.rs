@@ -551,6 +551,146 @@ fn nt_should_skip_path(raw: &str) -> bool {
     is_path_skipped_normalized(&raw_normalised)
 }
 
+// ─── Device-map-independent pass-through respelling ────────────────────────
+//
+// See the block comment above `super::nt_passthrough_respelling` for the
+// mechanism, the measurements and the security argument.  The two items below
+// are the call-site half of that argument.
+
+/// Can this open ever produce a HANDLE that an `NtCreateFile` /
+/// `NtOpenFile` caller could use as a `RootDirectory` anchor?
+///
+/// This is the one containment condition the respelling needs.  A respelled
+/// handle names its file through the volume-GUID namespace, so
+/// [`query_handle_nt_name`] reports it as `\Device\HarddiskVolumeN\…`.  If
+/// such a handle could anchor a *relative* open, a sandboxed process could
+/// open a read-only ancestor of the workspace (`D:\ah\dev` — outside the
+/// workspace, so pass-through) and then create `agent-harbor\file` relative to
+/// it, reaching the host workspace directly.  Today that attempt is contained
+/// because the un-respelled handle lives inside the AgentHarborFS branch, so
+/// the relative open lands in the session overlay — which is precisely the
+/// defense-in-depth property §5.8 describes.
+///
+/// Only **directory** handles can anchor a relative NT open: the object
+/// manager fails `RootDirectory`-relative parsing against a file object.  So
+/// respelling an open that is guaranteed non-directory cannot create the
+/// anchor in the first place, and the containment is preserved without
+/// relaxing any of the existing checks.
+///
+/// The predicate is deliberately positive rather than negative — it requires
+/// `FILE_NON_DIRECTORY_FILE` to be *set*, not merely
+/// `FILE_DIRECTORY_FILE` to be clear.  With neither flag the kernel is free to
+/// return a directory handle, and "the caller did not say" must not be read as
+/// "the caller promised".  Both of the hot producers do set it: `kernel32`'s
+/// `CreateFileW` adds `FILE_NON_DIRECTORY_FILE` unless
+/// `FILE_FLAG_BACKUP_SEMANTICS` was requested, and the NT image loader opens
+/// module files with it (`FILE_SYNCHRONOUS_IO_NONALERT |
+/// FILE_NON_DIRECTORY_FILE`).
+fn open_cannot_yield_directory_handle(create_options: u32) -> bool {
+    (create_options & FILE_DIRECTORY_FILE) == 0 && (create_options & FILE_NON_DIRECTORY_FILE) != 0
+}
+
+/// A substituted `OBJECT_ATTRIBUTES` plus the storage its `ObjectName` points
+/// at, so both outlive the `call_next!` that consumes them.
+///
+/// The `Vec<u16>` and the `Box<UNICODE_STRING>` own heap allocations whose
+/// addresses do not change when this struct is moved, so the interior pointers
+/// stay valid for the lifetime of the value.
+struct RespelledObjectAttributes {
+    /// Backing store for `_unicode.Buffer`.  Held, never read: dropping it
+    /// early would leave the `UNICODE_STRING` pointing at freed memory.
+    #[allow(dead_code)]
+    _name: Vec<u16>,
+    /// Backing store for `object_attributes.ObjectName`.  Held for the same
+    /// reason as `_name`.
+    #[allow(dead_code)]
+    _unicode: Box<UNICODE_STRING>,
+    /// The copy to hand to the real syscall.
+    object_attributes: OBJECT_ATTRIBUTES,
+}
+
+/// Build a copy of `oa` whose `ObjectName` is `respelled`.
+///
+/// Returns `None` — meaning "use the original, unchanged" — when the caller's
+/// `OBJECT_ATTRIBUTES` is not of the shape this substitution is valid for:
+///
+/// * a NULL `oa` (there is nothing to copy), or
+/// * a non-NULL `RootDirectory`.  A relative name anchored on a handle cannot
+///   be replaced by an absolute one without also reasoning about what that
+///   handle names, and the pass-through branch never legitimately sees that
+///   combination: `object_attributes_path` only resolves a handle-relative
+///   name when the anchor lands inside the workspace, which routes to the
+///   daemon instead.
+///
+/// `Length` is carried over verbatim rather than recomputed: the caller's
+/// value has already passed the kernel's `sizeof(OBJECT_ATTRIBUTES)`
+/// validation, and copying it keeps the substitution invisible to that check.
+///
+/// # Safety
+///
+/// `oa`, if non-NULL, must point at a valid `OBJECT_ATTRIBUTES` for the
+/// duration of the call.
+unsafe fn respell_object_attributes(
+    oa: *const OBJECT_ATTRIBUTES,
+    respelled: &str,
+) -> Option<RespelledObjectAttributes> {
+    if oa.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees `oa` is a valid, live pointer.
+    let source = unsafe { &*oa };
+    if !source.RootDirectory.is_null() {
+        return None;
+    }
+
+    let name: Vec<u16> = respelled.encode_utf16().collect();
+    // `UNICODE_STRING::Length` counts BYTES in a u16, so a name that cannot be
+    // described by the struct must not be truncated into a different path.
+    let byte_len = name.len().checked_mul(2)?;
+    if byte_len == 0 || byte_len > u16::MAX as usize {
+        return None;
+    }
+    let unicode = Box::new(UNICODE_STRING {
+        Length: byte_len as u16,
+        MaximumLength: byte_len as u16,
+        Buffer: name.as_ptr(),
+    });
+    let object_attributes = OBJECT_ATTRIBUTES {
+        Length: source.Length,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &*unicode as *const UNICODE_STRING,
+        Attributes: source.Attributes,
+        SecurityDescriptor: source.SecurityDescriptor,
+        SecurityQualityOfService: source.SecurityQualityOfService,
+    };
+    Some(RespelledObjectAttributes {
+        _name: name,
+        _unicode: unicode,
+        object_attributes,
+    })
+}
+
+/// Combine [`super::nt_passthrough_respelling`] with the containment guard and
+/// the `OBJECT_ATTRIBUTES` substitution, for the two open hooks.
+///
+/// # Safety
+///
+/// Same contract as [`respell_object_attributes`].
+unsafe fn respelled_passthrough_for_open(
+    oa: *const OBJECT_ATTRIBUTES,
+    raw_path: &str,
+    create_options: u32,
+) -> Option<RespelledObjectAttributes> {
+    // Cheapest check first: two bitwise ANDs reject the majority of callers
+    // before any string work happens.
+    if !open_cannot_yield_directory_handle(create_options) {
+        return None;
+    }
+    let respelled = super::nt_passthrough_respelling(raw_path)?;
+    // SAFETY: forwarded from this function's own contract.
+    unsafe { respell_object_attributes(oa, &respelled) }
+}
+
 /// Convert NT DesiredAccess + CreateDisposition + CreateOptions to the
 /// POSIX flags the daemon's `FdOpen` handler understands.
 pub(crate) fn nt_to_posix_flags(
@@ -958,6 +1098,26 @@ stackable_hooks::hook! {
 
                 // Out-of-scope path (and not an M4 write-deny). Pass
                 // through — the shim only mediates the workspace.
+                //
+                // Spec §5.2 row 3 (`ReadOnlyPassthrough`): hand the real
+                // syscall a spelling that does NOT resolve through this
+                // process's DOS device map, so a read the sandbox has
+                // decided not to mediate costs one NTFS open instead of a
+                // WinFsp round-trip through the session branch.  See
+                // `super::nt_passthrough_respelling` for the mechanism and
+                // for why this cannot weaken the write-deny that just ran.
+                if let Some(respelled) = unsafe {
+                    respelled_passthrough_for_open(ObjectAttributes, &raw_path, CreateOptions)
+                } {
+                    log_hook_str("NtCreateFile", Some(&raw_path), None, "passthrough-respelled", Outcome::Ok);
+                    return stackable_hooks::call_next!(
+                        FileHandle, DesiredAccess,
+                        &respelled.object_attributes as *const OBJECT_ATTRIBUTES,
+                        IoStatusBlock,
+                        AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+                        CreateOptions, EaBuffer, EaLength
+                    );
+                }
                 log_hook_str("NtCreateFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
@@ -1067,6 +1227,21 @@ stackable_hooks::hook! {
                     return STATUS_ACCESS_DENIED;
                 }
 
+                // Spec §5.2 row 3 (`ReadOnlyPassthrough`): see the identical
+                // branch in `NtCreateFile` above.  `NtOpenFile`'s
+                // `OpenOptions` carries the same `FILE_{NON_,}DIRECTORY_FILE`
+                // bits `CreateOptions` does, so the containment guard is the
+                // same predicate.
+                if let Some(respelled) = unsafe {
+                    respelled_passthrough_for_open(ObjectAttributes, &raw_path, OpenOptions)
+                } {
+                    log_hook_str("NtOpenFile", Some(&raw_path), None, "passthrough-respelled", Outcome::Ok);
+                    return stackable_hooks::call_next!(
+                        FileHandle, DesiredAccess,
+                        &respelled.object_attributes as *const OBJECT_ATTRIBUTES,
+                        IoStatusBlock, ShareAccess, OpenOptions
+                    );
+                }
                 log_hook_str("NtOpenFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     FileHandle, DesiredAccess, ObjectAttributes,
@@ -1174,6 +1349,22 @@ stackable_hooks::hook! {
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
             None => {
+                // Spec §5.2 row 3 (`ReadOnlyPassthrough`): respell so the
+                // metadata probe reaches NTFS directly.  No containment guard
+                // is needed here — an attribute query returns no HANDLE at
+                // all, so it cannot produce a `RootDirectory` anchor.  This
+                // hook is a large share of a build's syscall count: every
+                // `stat`, every `-I` include-path probe and every `access()`
+                // lands here.
+                if let Some(respelled) = super::nt_passthrough_respelling(&raw_path)
+                    .and_then(|s| unsafe { respell_object_attributes(ObjectAttributes, &s) })
+                {
+                    log_hook_str("NtQueryAttributesFile", Some(&raw_path), None, "passthrough-respelled", Outcome::Ok);
+                    return stackable_hooks::call_next!(
+                        &respelled.object_attributes as *const OBJECT_ATTRIBUTES,
+                        FileInformation
+                    );
+                }
                 log_hook_str("NtQueryAttributesFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(ObjectAttributes, FileInformation);
             }
@@ -1212,6 +1403,20 @@ stackable_hooks::hook! {
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
             None => {
+                // Spec §5.2 row 3 (`ReadOnlyPassthrough`): as in
+                // `NtQueryAttributesFile` above — no HANDLE is produced, so no
+                // containment guard applies.  `GetFileAttributesW` lowers to
+                // this entry point, which makes it the busiest metadata hook
+                // in the shim.
+                if let Some(respelled) = super::nt_passthrough_respelling(&raw_path)
+                    .and_then(|s| unsafe { respell_object_attributes(ObjectAttributes, &s) })
+                {
+                    log_hook_str("NtQueryFullAttributesFile", Some(&raw_path), None, "passthrough-respelled", Outcome::Ok);
+                    return stackable_hooks::call_next!(
+                        &respelled.object_attributes as *const OBJECT_ATTRIBUTES,
+                        FileInformation
+                    );
+                }
                 log_hook_str("NtQueryFullAttributesFile", Some(&raw_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(ObjectAttributes, FileInformation);
             }
@@ -4228,6 +4433,118 @@ mod tests {
                  NtQueryObject fallback — passing it through is what keeps \
                  out-of-scope opens out of the daemon and out of the M4 deny"
             )
+        );
+    }
+
+    // ── Pass-through respelling: containment + substitution ───────────────
+
+    /// The containment condition that makes respelling safe. A respelled
+    /// DIRECTORY handle would name itself `\Device\HarddiskVolumeN\…`, and the
+    /// `NtQueryObject` anchor fallback above deliberately refuses an
+    /// out-of-workspace anchor — so a relative open under such a handle would
+    /// pass through and reach the HOST workspace, where today it lands in the
+    /// session's overlay branch instead. Only directory handles can anchor a
+    /// relative NT open, so the guard is "this open provably cannot return
+    /// one".
+    #[test]
+    fn only_provably_non_directory_opens_may_be_respelled() {
+        assert!(
+            open_cannot_yield_directory_handle(FILE_NON_DIRECTORY_FILE),
+            "a FILE_NON_DIRECTORY_FILE open cannot return a directory handle, \
+             so it cannot become a RootDirectory anchor"
+        );
+        assert!(open_cannot_yield_directory_handle(
+            FILE_NON_DIRECTORY_FILE | 0x0000_0020 /* FILE_SYNCHRONOUS_IO_NONALERT */
+        ));
+
+        assert!(
+            !open_cannot_yield_directory_handle(FILE_DIRECTORY_FILE),
+            "an explicit directory open must never be respelled"
+        );
+        assert!(
+            !open_cannot_yield_directory_handle(0),
+            "with neither flag the kernel may return a directory handle; \
+             'the caller did not say' must not be read as 'the caller promised'"
+        );
+        assert!(
+            !open_cannot_yield_directory_handle(FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE),
+            "a contradictory request must take the conservative branch"
+        );
+    }
+
+    #[test]
+    fn respelled_object_attributes_substitute_only_the_name() {
+        let (us, _buf) = make_unicode_string(r"\??\D:\outside\gcc.exe");
+        let sqos = 0x4321usize as *const core::ffi::c_void;
+        let oa = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: std::ptr::null_mut(),
+            ObjectName: &us as *const UNICODE_STRING,
+            // OBJ_CASE_INSENSITIVE: carrying the caller's attributes over
+            // verbatim matters — dropping it would make the open
+            // case-SENSITIVE and break every Windows path lookup.
+            Attributes: 0x0000_0040,
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: sqos,
+        };
+        let respelled = r"\??\Volume{0f9a1c33-1111-2222-3333-444455556666}\outside\gcc.exe";
+        let built =
+            unsafe { respell_object_attributes(&oa as *const OBJECT_ATTRIBUTES, respelled) }
+                .expect("a NULL-RootDirectory OA must be substitutable");
+
+        assert_eq!(
+            unicode_string_to_string(built.object_attributes.ObjectName).as_deref(),
+            Some(respelled)
+        );
+        assert_eq!(built.object_attributes.Attributes, 0x0000_0040);
+        assert_eq!(built.object_attributes.SecurityQualityOfService, sqos);
+        assert_eq!(
+            built.object_attributes.Length,
+            std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            "Length is carried over verbatim; the caller's value already \
+             satisfied the kernel's sizeof() validation"
+        );
+        assert!(built.object_attributes.RootDirectory.is_null());
+    }
+
+    #[test]
+    fn respelling_refuses_a_handle_relative_object_attributes() {
+        let (us, _buf) = make_unicode_string("gcc.exe");
+        let oa = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: 0x1234 as HANDLE,
+            ObjectName: &us as *const UNICODE_STRING,
+            Attributes: 0,
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        assert!(
+            unsafe {
+                respell_object_attributes(&oa as *const OBJECT_ATTRIBUTES, r"\??\Volume{x}\y")
+            }
+            .is_none(),
+            "a relative name anchored on a handle must not be replaced by an \
+             absolute one — the anchor's identity is what decides the class"
+        );
+        assert!(
+            unsafe { respell_object_attributes(std::ptr::null(), r"\??\Volume{x}\y") }.is_none(),
+            "a NULL OBJECT_ATTRIBUTES has nothing to substitute into"
+        );
+
+        // Same check on an otherwise-substitutable OA, so the refusal is
+        // attributable to the empty name rather than to the RootDirectory.
+        let absolute = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: std::ptr::null_mut(),
+            ObjectName: &us as *const UNICODE_STRING,
+            Attributes: 0,
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        assert!(
+            unsafe { respell_object_attributes(&absolute as *const OBJECT_ATTRIBUTES, "") }
+                .is_none(),
+            "an empty replacement name would open a different object"
         );
     }
 }

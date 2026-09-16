@@ -720,8 +720,7 @@ fn lookup_volume_info(_drive_letter: char) -> Option<std::sync::Arc<VolumeInfo>>
 /// the kernel queries, so nothing about `C:` changes.
 #[cfg(windows)]
 fn published_volume_info(drive_letter: char) -> Option<VolumeInfo> {
-    let value = std::env::var(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES).ok()?;
-    ah_win_device_map::parse_drive_volume_identities(&value)
+    super::parse_redirected_drive_identities()
         .into_iter()
         .find(|identity| identity.drive_letter == drive_letter.to_ascii_uppercase())
         .map(|identity| VolumeInfo {
