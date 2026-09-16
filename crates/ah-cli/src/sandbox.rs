@@ -47,6 +47,39 @@ fn default_allow_kvm() -> bool {
     cfg!(target_os = "linux") && Path::new("/dev/kvm").exists()
 }
 
+/// Render an error into a `tracing` field together with EVERY underlying cause.
+///
+/// `tracing`'s `%` sigil formats the value with its plain [`std::fmt::Display`].
+/// For an [`anyhow::Error`] that renders ONLY the outermost `.context()` layer
+/// and silently discards every cause beneath it, so the single line that
+/// explains a failure never reaches the log: an AgentHarborFS interpose
+/// provider failure logged nothing but
+/// `spawning <path>\agentharborfs-winfsp-host.exe` — no OS error, nothing to
+/// diagnose. Wrapping the value forwards to the ALTERNATE `Display` (`{:#}`),
+/// which `anyhow` renders as `outermost: … : root cause`. See
+/// <https://docs.rs/anyhow/latest/anyhow/struct.Error.html#display-representations>.
+///
+/// Use it at every `error = %…` site, not only the `anyhow` ones:
+///
+///   * it is a no-op for leaf errors (`std::io::Error`, the `thiserror` enums in
+///     `ah-fs-snapshots-traits`), whose `Display` impls ignore the `#` flag, so
+///     there is no rendering change to review at those sites; and
+///   * it means a call whose error type LATER grows a cause chain cannot start
+///     losing it silently, which is exactly how this class of defect keeps
+///     coming back.
+///
+/// Borrowing (rather than taking by value) keeps this allocation-free and
+/// usable on an error the caller still owns and re-raises afterwards.
+/// `specs/Public/Logging-Guidelines.md:94` mandates `Display` formatting for the
+/// `error` field; this is that, with the causes the plain form drops.
+struct ErrorChain<'a, E: ?Sized>(&'a E);
+
+impl<E: std::fmt::Display + ?Sized> std::fmt::Display for ErrorChain<'_, E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.0)
+    }
+}
+
 struct SandboxPreparedWorkspace {
     workspace: PreparedWorkspace,
     cleanup_provider: Option<Box<dyn FsSnapshotProvider>>,
@@ -1621,7 +1654,7 @@ impl SandboxRunArgs {
             let cgroup_cleanup = sandbox.stop().context("mandatory sandbox cgroup cleanup failed");
 
             if let Err(err) = sandbox.cleanup().await {
-                tracing::warn!(error = %err, "Sandbox filesystem cleanup encountered an error");
+                tracing::warn!(error = %ErrorChain(&err), "Sandbox filesystem cleanup encountered an error");
             }
 
             let outcome = combine_sandbox_execution_and_cgroup_cleanup(
@@ -1703,7 +1736,7 @@ impl SandboxRunArgs {
             if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_dir) {
                 tracing::warn!(
                     path = %sandbox_tmp_dir.display(),
-                    error = %err,
+                    error = %ErrorChain(&err),
                     "failed to create macOS sandbox temp directory"
                 );
             } else {
@@ -1780,7 +1813,7 @@ impl SandboxRunArgs {
                                 tracing::warn!(
                                     src = %bin.display(),
                                     dst = %branch_bin.display(),
-                                    error = %err,
+                                    error = %ErrorChain(&err),
                                     "Failed to copy sandbox-tools bin into chroot"
                                 );
                             }
@@ -1795,14 +1828,14 @@ impl SandboxRunArgs {
                         // 2) mirror the absolute working path inside the chroot so absolute host paths resolve.
                         if let Ok(abs_workdir) = process_workdir.canonicalize() {
                             if let Err(err) = mirror_absolute_path(&staging_root, &abs_workdir) {
-                                tracing::warn!(error = %err, "Failed to mirror absolute workdir path inside chroot");
+                                tracing::warn!(error = %ErrorChain(&err), "Failed to mirror absolute workdir path inside chroot");
                             }
                         }
 
                         // 3) mirror the original candidate_root (workspace) inside staging
                         if let Ok(abs_workspace) = candidate_root.canonicalize() {
                             if let Err(err) = mirror_absolute_path(&staging_root, &abs_workspace) {
-                                tracing::warn!(error = %err, "Failed to mirror workspace path inside chroot staging");
+                                tracing::warn!(error = %ErrorChain(&err), "Failed to mirror workspace path inside chroot staging");
                             }
                         }
 
@@ -1817,7 +1850,7 @@ impl SandboxRunArgs {
                                 {
                                     tracing::warn!(
                                         socket = %canonical_socket.display(),
-                                        error = %err,
+                                        error = %ErrorChain(&err),
                                         "Failed to mirror interpose socket path inside chroot"
                                     );
                                 } else {
@@ -2174,9 +2207,14 @@ impl SandboxRunArgs {
                     request.and_then(|req| {
                         let (tx, rx) = mpsc::channel();
                         std::thread::spawn(move || {
-                            let res = launch_via_daemon(req, session_server).map_err(|err| {
-                                anyhow::anyhow!(format!("daemon launch failed: {err}"))
-                            });
+                            // `.context(…)` rather than `anyhow!("… {err}")`:
+                            // rebuilding the error from its own `Display`
+                            // discards `err` as a source AND flattens whatever
+                            // chain `launch_via_daemon` had already attached,
+                            // so the fallback warning below could only ever
+                            // report the outermost layer. See [`ErrorChain`].
+                            let res = launch_via_daemon(req, session_server)
+                                .context("daemon launch failed");
                             let _ = tx.send(res);
                         });
 
@@ -2188,7 +2226,7 @@ impl SandboxRunArgs {
                 match daemon_result {
                     Ok(()) => Ok(()),
                     Err(err) => {
-                        tracing::warn!(error = %err, "Daemon launch unavailable; falling back to local launcher");
+                        tracing::warn!(error = %ErrorChain(&err), "Daemon launch unavailable; falling back to local launcher");
                         launch_in_sandbox(fallback_launcher_config)
                     }
                 }
@@ -2802,7 +2840,7 @@ impl SandboxRunArgs {
                     Err(err) => {
                         tracing::warn!(
                             path = %scoped_tmp.display(),
-                            error = %err,
+                            error = %ErrorChain(&err),
                             "failed to create workspace-scoped temp directory; \
                              leaving TMPDIR/TEMP/TMP inherited from parent \
                              (may trigger M4 outside-workspace write-deny for \
@@ -2900,7 +2938,7 @@ impl SandboxRunArgs {
                     Err(err) => tracing::warn!(
                         target: "ah::sandbox::agentharborfs",
                         path = %scoped_tmp.display(),
-                        error = %err,
+                        error = %ErrorChain(&err),
                         "failed to remove workspace-scoped temp directory; it \
                          will show up as an untracked entry in the host workspace"
                     ),
@@ -3102,7 +3140,7 @@ async fn prepare_workspace_with_fallback_owned(
                 let hinted_runtime = workspace_path.join(".agentharborfs-runtime");
                 if let Err(err) = fs::create_dir_all(&hinted_runtime) {
                     tracing::warn!(
-                        error = %err,
+                        error = %ErrorChain(&err),
                         path = %hinted_runtime.display(),
                         "Failed to create AgentHarborFS runtime directory"
                     );
@@ -3195,7 +3233,7 @@ async fn prepare_workspace_with_fallback_owned(
                         tracing::warn!(
                             target: "ah::sandbox::agentharborfs",
                             socket = %socket_path.display(),
-                            error = %e,
+                            error = %ErrorChain(&e),
                             "Failed to prepare AgentHarborFS workspace with existing daemon"
                         );
                     }
@@ -3374,7 +3412,7 @@ async fn prepare_workspace_with_fallback_owned(
                     Err(err) => {
                         tracing::error!(
                             target: "ah::sandbox::agentharborfs",
-                            error = %err,
+                            error = %ErrorChain(&err),
                             "AgentHarborFS {} mode failed", transport_label
                         );
                     }
@@ -3448,17 +3486,16 @@ async fn prepare_workspace_with_fallback_owned(
                             ));
                         }
                         Err(err) => {
-                            // `{:#}` (anyhow's alternate Display) renders the
-                            // whole context chain. Plain `%err` prints only
-                            // the OUTERMOST context, which silently discarded
-                            // every underlying cause: a bench cell reported
+                            // This is the site the whole [`ErrorChain`] sweep
+                            // came from: plain `%err` printed only the
+                            // OUTERMOST context, so a bench cell reported
                             // `spawning <path>\agentharborfs-winfsp-host.exe`
-                            // with no OS error at all, so there was nothing to
-                            // diagnose from. See the same class of defect in
-                            // the AgentHarborFS errno mapping.
+                            // with no OS error at all and there was nothing to
+                            // diagnose from. See [`ErrorChain`] for why every
+                            // `error = %…` site in this module now wraps.
                             tracing::error!(
                                 target: "ah::sandbox::agentharborfs",
-                                error = %format!("{err:#}"),
+                                error = %ErrorChain(&err),
                                 "AgentHarborFS interpose mode failed"
                             );
                             interpose_failure = Some(err.into());
@@ -3525,7 +3562,7 @@ async fn prepare_workspace_with_fallback_owned(
                         Err(err) => {
                             tracing::error!(
                                 target: "ah::sandbox::agentharborfs",
-                                error = %err,
+                                error = %ErrorChain(&err),
                                 "AgentHarborFS FSKit mode failed"
                             );
                         }
@@ -3733,7 +3770,7 @@ async fn prepare_workspace_with_fallback_owned(
                         Err(err) => {
                             tracing::debug!(
                                 target: "ah::sandbox::agentharborfs",
-                                error = %err,
+                                error = %ErrorChain(&err),
                                 "AgentHarborFS provider failed (auto-detect will try next provider)"
                             );
                         }
@@ -4854,7 +4891,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             Err(err) => {
                 tracing::warn!(
                     target: "ah_cli::sandbox",
-                    error = %err,
+                    error = %ErrorChain(&err),
                     "Failed to create PTY pair; falling back to stdin forwarding"
                 );
                 None
@@ -4977,7 +5014,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                             Err(e) => {
                                 tracing::error!(
                                     target: "ah_cli::sandbox",
-                                    error = %e,
+                                    error = %ErrorChain(&e),
                                     "PassthroughRecorder run error"
                                 );
                             }
@@ -4986,7 +5023,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                     Err(e) => {
                         tracing::error!(
                             target: "ah_cli::sandbox",
-                            error = %e,
+                            error = %ErrorChain(&e),
                             "Failed to create PassthroughRecorder"
                         );
                     }
@@ -5054,7 +5091,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                 Err(e) => {
                     tracing::error!(
                         target: "ah_cli::sandbox",
-                        error = %e,
+                        error = %ErrorChain(&e),
                         "Failed to connect to session socket for stdin"
                     );
                 }
@@ -5169,6 +5206,12 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                                 }
                             }
                             Err(e) => {
+                                // Deliberately `?` (Debug), not [`ErrorChain`]:
+                                // `ssz::DecodeError` is a leaf enum with no
+                                // `source()` and no `Display`, so its Debug —
+                                // which names the variant and its byte
+                                // lengths — is the complete diagnostic. There
+                                // is no cause chain here to lose.
                                 tracing::warn!(
                                     target: "ah_cli::sandbox",
                                     error = ?e,
@@ -5187,7 +5230,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                 Err(e) => {
                     tracing::error!(
                         target: "ah_cli::sandbox",
-                        error = %e,
+                        error = %ErrorChain(&e),
                         "Failed to connect to session socket"
                     );
                 }
@@ -5396,7 +5439,7 @@ fn copy_dir_to_chroot(src: &Path, dst: &Path) -> std::io::Result<()> {
             Err(e) => {
                 tracing::warn!(
                     path = %src_path.display(),
-                    error = %e,
+                    error = %ErrorChain(&e),
                     "Failed to canonicalize path, skipping"
                 );
                 continue;
@@ -5408,7 +5451,7 @@ fn copy_dir_to_chroot(src: &Path, dst: &Path) -> std::io::Result<()> {
             Err(e) => {
                 tracing::warn!(
                     path = %real_src.display(),
-                    error = %e,
+                    error = %ErrorChain(&e),
                     "Failed to read metadata, skipping"
                 );
                 continue;
@@ -6333,14 +6376,14 @@ fn cleanup_prepared_workspace(
             if let Err(err) = provider.cleanup(cleanup_token) {
                 tracing::warn!(
                     cleanup_token = cleanup_token,
-                    error = %err,
+                    error = %ErrorChain(&err),
                     "Failed to cleanup sandbox workspace"
                 );
             }
         }
         Err(err) => {
             tracing::warn!(
-                error = %err,
+                error = %ErrorChain(&err),
                 "Unable to clean up sandbox workspace (provider lookup failed)"
             );
         }
@@ -6850,6 +6893,85 @@ mod tests {
             self.events.lock().unwrap().push("cleanup");
             Ok(())
         }
+    }
+
+    /// `error = %err` on an [`anyhow::Error`] renders ONLY the outermost
+    /// `.context()` layer, so the root cause never reaches the log. That is the
+    /// defect [`ErrorChain`] exists to close, and this pins BOTH directions:
+    /// the plain form must still be missing the cause (otherwise this test
+    /// would pass for the wrong reason and prove nothing), and the wrapped form
+    /// must contain every layer, innermost included.
+    ///
+    /// Ablation: change `ErrorChain`'s `write!(f, "{:#}", …)` back to `"{}"` and
+    /// the `wrapped.contains(...)` assertions below fail immediately.
+    #[test]
+    fn error_chain_renders_every_cause_that_plain_display_drops() {
+        let log = std::env::temp_dir().join(format!(
+            "ah-sandbox-error-chain-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _failure_log = FailureLog(log.clone());
+
+        // A faithful stand-in for the real failure: an OS error at the bottom,
+        // two `.context()` layers above it, exactly like the WinFsp host-spawn
+        // path that logged `spawning <exe>` and nothing else.
+        let root = std::io::Error::new(std::io::ErrorKind::NotFound, "The system cannot find X");
+        let chained = anyhow::Error::new(root)
+            .context("spawning agentharborfs-winfsp-host.exe")
+            .context("preparing AgentHarborFS interpose workspace");
+
+        let plain = format!("{chained}");
+        let wrapped = format!("{}", ErrorChain(&chained));
+        std::fs::write(
+            &log,
+            format!("ErrorChain cause-chain fidelity\nplain={plain}\nwrapped={wrapped}\n"),
+        )
+        .expect("create sandbox test log");
+
+        // The defect, pinned: plain Display shows the outermost layer only.
+        assert_eq!(
+            plain,
+            "preparing AgentHarborFS interpose workspace",
+            "plain Display must still be the outermost context only, or this \
+             test is not exercising the defect; log={}",
+            log.display()
+        );
+        assert!(
+            !plain.contains("The system cannot find X"),
+            "plain Display must NOT contain the root cause, or this test is \
+             not exercising the defect; log={}",
+            log.display()
+        );
+
+        // The fix: every layer, root cause included, on one line.
+        for expected in [
+            "preparing AgentHarborFS interpose workspace",
+            "spawning agentharborfs-winfsp-host.exe",
+            "The system cannot find X",
+        ] {
+            assert!(
+                wrapped.contains(expected),
+                "ErrorChain must render `{expected}`; got {wrapped:?}; log={}",
+                log.display()
+            );
+        }
+        assert!(
+            !wrapped.contains('\n'),
+            "the `error` field must stay single-line for structured logs; got \
+             {wrapped:?}; log={}",
+            log.display()
+        );
+
+        // A leaf error must render identically through the wrapper, so applying
+        // it uniformly cannot change any non-`anyhow` site's output.
+        let leaf = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied");
+        assert_eq!(
+            format!("{}", ErrorChain(&leaf)),
+            format!("{leaf}"),
+            "wrapping a leaf error must be a no-op; log={}",
+            log.display()
+        );
     }
 
     #[tokio::test]

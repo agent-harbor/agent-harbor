@@ -95,6 +95,7 @@ use ah_platform_api::schema::{
     OPTIONAL_WORKER_DIRECT_TABLES, PgNames,
 };
 use ah_platform_api::test_support;
+use ah_platform_api::test_support::HostedFixture;
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
 use ah_rest_server::config::PlatformConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -117,10 +118,16 @@ struct TestLog {
     file: File,
 }
 
+/// This suite's log directory. Shared by [`TestLog`] and by the hosted-fixture
+/// release guard ([`test_support::HostedFixture`]) so one suite keeps one log
+/// location.
+fn test_log_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/rest")
+}
+
 impl TestLog {
     fn new(name: &str) -> Self {
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/rest");
+        let directory = test_log_dir();
         std::fs::create_dir_all(&directory).expect("create hosted boot test log directory");
         let path = directory.join(format!("hosted-boot-{name}-{}.log", uuid::Uuid::new_v4()));
         let file = File::create(&path).expect("create hosted boot test log");
@@ -787,60 +794,6 @@ async fn create_test_database(admin_url: &str, dbname: &str) -> String {
     url_with_database(admin_url, dbname)
 }
 
-/// Drop a test database (terminating any lingering backends first).
-///
-/// The failure is RETURNED, not discarded: a surviving database keeps the
-/// fixture's `pg_shdepend` privilege entries alive, which makes the subsequent
-/// `DROP ROLE` fail and leaks the fixture's membership in the cluster-global
-/// `ah_crypto_executor` into every later test.
-async fn drop_test_database(admin_url: &str, dbname: &str) -> Result<(), String> {
-    let admin = admin_pool(admin_url).await;
-    // Terminating stragglers is best-effort: `WITH (FORCE)` below does the same
-    // thing, and a backend that exits between the two statements is not an
-    // error. See https://www.postgresql.org/docs/current/sql-dropdatabase.html
-    let _ = sqlx::raw_sql(
-        format!(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-             WHERE datname = '{dbname}' AND pid <> pg_backend_pid()"
-        )
-        .as_str(),
-    )
-    .execute(&admin)
-    .await;
-    let outcome = sqlx::raw_sql(format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)").as_str())
-        .execute(&admin)
-        .await
-        .map(|_| ())
-        .map_err(|error| format!("DROP DATABASE {dbname} failed: {error}"));
-    admin.close().await;
-    outcome
-}
-
-/// Release the cluster-global role footprint of one hosted fixture.
-///
-/// The platform owns the `GRANT @CRYPTO_EXECUTOR@ TO @OWNER@` this reverses
-/// (`platform/crates/ah-platform-api/src/schema/rls.sql:160`), so it also owns
-/// the symmetric revoke + `REASSIGN OWNED` / `DROP OWNED` / `DROP ROLE`
-/// sequence; see `test_support::release_isolated_pg_roles`. This wrapper only
-/// adapts it to an admin URL and RETURNS the failure instead of discarding it.
-///
-/// The historical version of this function wrapped every `DROP ROLE IF EXISTS`
-/// in `let _ = …`. PostgreSQL genuinely refuses `DROP ROLE` while the role still
-/// holds privileges on any relation (proved by the `privileges for table
-/// session_delivery_operations` detail the product policy convergence's grants
-/// produce), so the discard silently left a `m0b_owner_*` role — and its
-/// membership in the cluster-global `ah_crypto_executor` — alive for the next
-/// test, whose posture audit then failed with an unrelated-looking
-/// `PlatformMigration`.
-async fn release_fixture_roles(admin_url: &str, names: &PgNames) -> Result<(), String> {
-    let admin = admin_pool(admin_url).await;
-    let outcome = test_support::release_isolated_pg_roles(&admin, names)
-        .await
-        .map_err(|error| format!("release isolated PostgreSQL fixture roles: {error}"));
-    admin.close().await;
-    outcome
-}
-
 /// Drop the fixture's platform schemas. Roles are released separately by
 /// [`HostedFixture`], which is the only teardown path that also runs when a test
 /// aborts.
@@ -860,210 +813,34 @@ async fn teardown(admin: &AnyPool, names: &PgNames) {
     .unwrap_or_else(|error| panic!("drop hosted fixture schemas: {error}"));
 }
 
-/// RAII owner of everything one hosted fixture adds to the shared PostgreSQL
-/// cluster: an optional private database plus the six cluster-global roles.
-///
-/// Why RAII rather than a trailing call: the `ah_crypto_executor` role is
-/// deliberately cluster-global and its posture audit admits exactly one member
-/// (`platform/crates/ah-platform-api/src/security.rs:1724-1794`), so a fixture
-/// that never reaches its teardown — any panic, assertion failure, or
-/// `slow-timeout` kill — leaves its owner enrolled and makes EVERY later hosted
-/// test in the same cluster fail with the same misleading
-/// `MigrationError::PlatformMigration`. `Drop` is the only teardown that still
-/// runs on those paths.
-///
-/// Failures are never swallowed. They are appended to a unique per-fixture log
-/// whose path is printed to stderr, and they fail the test unless the thread is
-/// already unwinding (panicking twice aborts the process and would destroy the
-/// original diagnostic).
-struct HostedFixture {
-    admin_url: String,
-    dbname: Option<String>,
-    names: PgNames,
-    log: TestLog,
-    released: bool,
-}
-
-impl HostedFixture {
-    /// Guard a fixture that isolates itself by SCHEMA inside the shared
-    /// `DATABASE_URL` database.
-    fn in_shared_database(admin_url: &str, names: &PgNames) -> Self {
-        Self::new(admin_url, None, names)
-    }
-
-    /// Guard a fixture that isolates itself by DATABASE. The database is dropped
-    /// before the roles, because `REASSIGN OWNED` / `DROP OWNED` only reach the
-    /// current database and dropping the database removes its `pg_shdepend`
-    /// privilege entries wholesale.
-    fn with_database(admin_url: &str, dbname: &str, names: &PgNames) -> Self {
-        Self::new(admin_url, Some(dbname.to_string()), names)
-    }
-
-    fn new(admin_url: &str, dbname: Option<String>, names: &PgNames) -> Self {
-        let log = TestLog::new(&format!("fixture-release-{}", names.owner));
-        Self {
-            admin_url: admin_url.to_string(),
-            dbname,
-            names: names.clone(),
-            log,
-            released: false,
-        }
-    }
-
-    /// Release the fixture now, on the caller's runtime, so a happy-path failure
-    /// surfaces as an ordinary test failure with a full log.
-    async fn release(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        if let Err(error) =
-            release_hosted_fixture(&self.admin_url, self.dbname.as_deref(), &self.names).await
-        {
-            self.log.record(&error);
-            panic!(
-                "hosted fixture release failed: {error}; log={}",
-                self.log.path.display()
-            );
-        }
-        self.log.record("released");
-    }
-}
-
-impl Drop for HostedFixture {
-    fn drop(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        let admin_url = self.admin_url.clone();
-        let dbname = self.dbname.clone();
-        let names = self.names.clone();
-        // `Drop` runs on a Tokio worker thread (and possibly mid-unwind), where
-        // building or blocking on a runtime is forbidden. Give the cleanup its
-        // own OS thread with its own current-thread runtime instead.
-        // https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.block_on
-        let outcome = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| format!("build hosted fixture release runtime: {error}"))?
-                .block_on(release_hosted_fixture(
-                    &admin_url,
-                    dbname.as_deref(),
-                    &names,
-                ))
-        })
-        .join();
-        let failure = match outcome {
-            Ok(Ok(())) => {
-                self.log.record("released on drop");
-                return;
-            }
-            Ok(Err(error)) => error,
-            Err(_) => "hosted fixture release thread panicked".to_string(),
-        };
-        self.log.record(&failure);
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "hosted fixture release FAILED: {failure}; log={}",
-            self.log.path.display()
-        );
-        // Panicking while already unwinding aborts the process and throws away
-        // the original failure, so only escalate on the clean path.
-        assert!(
-            std::thread::panicking(),
-            "hosted fixture release failed on drop: {failure}; log={}",
-            self.log.path.display()
-        );
-    }
-}
-
-/// Drop the fixture's private database (if it owns one) and then release its
-/// cluster-global roles. Shared by the explicit and the `Drop` teardown paths.
-///
-/// The two isolation styles need different platform helpers:
-///
-///   * by DATABASE (`shared_public_names`, `schema == "public"`) — dropping the
-///     database removes its schemas and every `pg_shdepend` privilege entry, so
-///     only the cluster-global roles remain to release.
-///   * by SCHEMA inside the shared `DATABASE_URL` database — the suffixed
-///     schema pair is part of the fixture's footprint, so use the platform's
-///     full schema+role cleanup.
-async fn release_hosted_fixture(
-    admin_url: &str,
-    dbname: Option<&str>,
-    names: &PgNames,
-) -> Result<(), String> {
-    if let Some(dbname) = dbname {
-        drop_test_database(admin_url, dbname).await?;
-        return release_fixture_roles(admin_url, names).await;
-    }
-    let admin = admin_pool(admin_url).await;
-    let outcome = test_support::cleanup_isolated_pg_names(&admin, names)
-        .await
-        .map_err(|error| format!("clean isolated PostgreSQL fixture: {error}"));
-    admin.close().await;
-    outcome
-}
-
 // ============================================================================
 // Regression: an ABORTED hosted fixture must not poison the shared cluster.
 // ============================================================================
 
 /// Read the current member list of the cluster-global shared crypto executor.
 ///
-/// This is the exact set the platform's posture audit bounds to one member
-/// (`platform/crates/ah-platform-api/src/security.rs:1724-1794`), so it is the
-/// authoritative observable for "did the previous fixture leak?".
+/// Thin `.expect()` adapter over [`test_support::shared_crypto_executor_members`],
+/// which is owned next to the grant it observes so both this binary and
+/// `hosted_rls_boot.rs` assert on the SAME set.
 async fn shared_crypto_executor_members(admin: &AnyPool, names: &PgNames) -> Vec<String> {
-    sqlx::query(
-        "SELECT member.rolname::text AS member \
-         FROM pg_auth_members membership \
-         JOIN pg_roles granted ON granted.oid = membership.roleid \
-         JOIN pg_roles member ON member.oid = membership.member \
-         WHERE granted.rolname = $1 ORDER BY 1",
-    )
-    .bind(&names.crypto_executor)
-    .fetch_all(admin)
-    .await
-    .expect("read shared crypto executor membership")
-    .into_iter()
-    .map(|row| row.get::<String, _>("member"))
-    .collect()
+    test_support::shared_crypto_executor_members(admin, names)
+        .await
+        .expect("read shared crypto executor membership")
 }
 
 /// Every cluster-global role name one hosted fixture creates, for leak checks.
+///
+/// Derived from the platform's own destroy list rather than re-spelled here, so
+/// a role added to the fixture footprint cannot silently escape the leak check.
 fn fixture_role_names(names: &PgNames) -> Vec<String> {
-    vec![
-        names.owner.clone(),
-        names.request.clone(),
-        names.worker.clone(),
-        names.maintenance.clone(),
-        test_support::maintenance_login_name(names),
-        ah_local_db::hosted_session_delivery_worker_role(&names.worker)
-            .expect("derive product delivery worker role"),
-    ]
+    test_support::hosted_fixture_role_names(names).expect("derive hosted fixture role names")
 }
 
 /// Return which of `roles` still exist in the cluster.
-///
-/// `sqlx`'s dialect-erased `AnyPool` cannot bind a Rust slice as a PostgreSQL
-/// `text[]`, so this probes each of the six names individually rather than
-/// interpolating a list into DDL-adjacent SQL.
 async fn surviving_roles(admin: &AnyPool, roles: &[String]) -> Vec<String> {
-    let mut found = Vec::new();
-    for role in roles {
-        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_roles WHERE rolname = $1")
-            .bind(role)
-            .fetch_one(admin)
-            .await
-            .expect("probe fixture role survival");
-        if exists != 0 {
-            found.push(role.clone());
-        }
-    }
-    found
+    test_support::surviving_fixture_roles(admin, roles)
+        .await
+        .expect("probe fixture role survival")
 }
 
 /// Prepare one complete hosted fixture — the real one-shot migration plus the
@@ -1138,7 +915,8 @@ async fn aborted_hosted_fixture_does_not_poison_the_shared_crypto_executor() {
             .build()
             .expect("build the doomed fixture's runtime")
             .block_on(async move {
-                let _fixture = HostedFixture::in_shared_database(&abort_url, &abort_names);
+                let _fixture =
+                    HostedFixture::in_shared_database(&test_log_dir(), &abort_url, &abort_names);
                 prepare_shared_database_fixture(&abort_url, &abort_names).await;
                 let observer = admin_pool(&abort_url).await;
                 let members = shared_crypto_executor_members(&observer, &abort_names).await;
@@ -1222,7 +1000,7 @@ async fn aborted_hosted_fixture_does_not_poison_the_shared_crypto_executor() {
     // failed inside the platform migration's posture audit with the opaque
     // `MigrationError::PlatformMigration`.
     let next = PgNames::with_suffix(&uniq());
-    let mut next_fixture = HostedFixture::in_shared_database(&url, &next);
+    let mut next_fixture = HostedFixture::in_shared_database(&test_log_dir(), &url, &next);
     prepare_shared_database_fixture(&url, &next).await;
     let members_after_next = shared_crypto_executor_members(&admin, &next).await;
     log.record(format!(
@@ -1838,7 +1616,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     let names = shared_public_names();
     // Guard the cluster-global footprint from here on: an abort after this
     // point must still release it (see `HostedFixture`).
-    let mut fixture = HostedFixture::with_database(&admin_url, &dbname, &names);
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
     pre_rename_migrator()
         .run(&admin)
@@ -2404,7 +2182,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     let names = shared_public_names();
     // Guard the cluster-global footprint from here on: an abort after this
     // point must still release it (see `HostedFixture`).
-    let mut fixture = HostedFixture::with_database(&admin_url, &dbname, &names);
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
     pre_rename_migrator()
         .run(&admin)
@@ -2897,7 +2675,7 @@ async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
     let names = shared_public_names();
     // Guard the cluster-global footprint from here on: an abort after this
     // point must still release it (see `HostedFixture`).
-    let mut fixture = HostedFixture::with_database(&admin_url, &dbname, &names);
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
     pre_rename_migrator()
         .run(&admin)
@@ -2957,7 +2735,7 @@ async fn rest_server_forced_rls_bites_through_served_platform_router() {
     let names = PgNames::with_suffix(&uniq());
     // Guard the cluster-global footprint from here on: an abort after this
     // point must still release it (see `HostedFixture`).
-    let mut fixture = HostedFixture::in_shared_database(&url, &names);
+    let mut fixture = HostedFixture::in_shared_database(&test_log_dir(), &url, &names);
     sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {}", names.schema))
         .execute(&admin)
         .await
@@ -3078,7 +2856,7 @@ async fn rest_server_front_door_enforces_worker_contract() {
     let names = PgNames::with_suffix(&uniq());
     // Guard the cluster-global footprint from here on: an abort after this
     // point must still release it (see `HostedFixture`).
-    let mut fixture = HostedFixture::in_shared_database(&url, &names);
+    let mut fixture = HostedFixture::in_shared_database(&test_log_dir(), &url, &names);
     sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {}", names.schema))
         .execute(&admin)
         .await
@@ -3213,7 +2991,7 @@ async fn real_hosted_project_repository_requests_use_signed_restricted_transacti
     let names = shared_public_names();
     // Guard the cluster-global footprint from here on: an abort after this
     // point must still release it (see `HostedFixture`).
-    let mut fixture = HostedFixture::with_database(&admin_url, &dbname, &names);
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
     pre_rename_migrator()
         .run(&admin)
@@ -4163,7 +3941,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     let names = shared_public_names();
     // Guard the cluster-global footprint from here on: an abort after this
     // point must still release it (see `HostedFixture`).
-    let mut fixture = HostedFixture::with_database(&admin_url, &dbname, &names);
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
     // Reproduce the real mixed-version rollout boundary: the exact pre-rename
     // embedded product manifest exists first, then the one-shot performs only
     // additive schema expansion plus platform preparation. The current server

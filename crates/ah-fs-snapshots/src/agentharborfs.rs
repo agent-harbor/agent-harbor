@@ -105,6 +105,120 @@ const AGENTHARBORFS_INTERPOSE_CLEANUP_PREFIX: &str = "agentharborfs:interpose:";
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const AGENTHARBORFS_FUSE_CLEANUP_PREFIX: &str = "agentharborfs:fuse:";
 
+/// Convert a failed operation into [`Error::provider`] while PRESERVING the
+/// error's full cause chain, and while naming the operation that failed.
+///
+/// Two separate defects motivate this helper, and both have cost real
+/// debugging time:
+///
+///  1. **The chain was flattened.** `ah_fs_snapshots_traits::Error::Provider`
+///     carries a `String`, so a cause has to be rendered eagerly. `{error:#}` is
+///     `anyhow`'s *alternate* `Display`, which joins every `.context()` layer as
+///     `outermost: … : root cause`. Plain `{error}` / `error.to_string()`
+///     renders ONLY the outermost layer and silently discards the one line that
+///     explains the failure — that is how a WinFsp host-spawn failure surfaced
+///     as an undiagnosable `spawning <path>\agentharborfs-winfsp-host.exe` with
+///     no OS error attached at all (fixed in place at the
+///     `starting agentharborfs-winfsp-host` site below). Every call in this
+///     module that crosses a *chain-bearing* error (everything reached through
+///     `mod runtime` and `agentharborfs_client`, which are `anyhow`-based) into
+///     `Error::Provider` goes through here. See
+///     <https://docs.rs/anyhow/latest/anyhow/struct.Error.html#display-representations>.
+///  2. **The operation was dropped.** The historical shape was
+///     `.map_err(|e| Error::provider(e.to_string()))`, which said nothing about
+///     *what* was attempted; several distinct control-plane round trips produced
+///     byte-identical messages. `operation` is mandatory for that reason.
+///
+/// Leaf error types whose `Display` is already complete — `std::io::Error`,
+/// `serde_json::Error`, `crate::mount_probe::MountProbeTimeout` and
+/// `ah_fs_snapshots_traits::Error` itself — have no cause to lose, so a site
+/// that only ever sees one of those AND already names its operation was left
+/// alone. The three that did NOT name their operation (the two bounded
+/// `mount_probe` calls and the bounded endpoint inspection) were routed through
+/// here for defect (2), and that is safe: the `#` flag is inert for a `Display`
+/// impl that ignores it, so their rendering is unchanged today while a type that
+/// LATER grows a `#[source]` cannot start losing its cause behind our back.
+fn provider_error(operation: &str, error: impl std::fmt::Display) -> Error {
+    Error::provider(format!("{operation}: {error:#}"))
+}
+
+#[cfg(test)]
+mod provider_error_tests {
+    use super::provider_error;
+
+    /// Pins BOTH directions of the chain-flattening defect: the historical
+    /// `Error::provider(e.to_string())` shape must still be missing the root
+    /// cause (otherwise this test would pass for the wrong reason), and
+    /// [`provider_error`] must carry every layer plus the operation name.
+    ///
+    /// Ablation: change `provider_error`'s `{error:#}` back to `{error}` and the
+    /// `converted.contains("Access is denied")` assertion fails.
+    #[test]
+    fn provider_error_preserves_the_whole_anyhow_cause_chain() {
+        // Unique per process AND per invocation, per the repo's test-log rule.
+        // `uuid` is not a direct dependency of this crate, so use the clock.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let log = std::env::temp_dir().join(format!(
+            "ah-fs-snapshots-provider-error-{}-{nanos}.log",
+            std::process::id(),
+        ));
+
+        // The real shape of these failures: an OS error under two `.context()`
+        // layers added inside `mod runtime` / `agentharborfs_client`.
+        let root = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Access is denied (os error 5)",
+        );
+        let chained = anyhow::Error::new(root)
+            .context("open the AgentHarborFS control socket")
+            .context("AgentHarborFsClient::connect");
+
+        let historical = format!("{chained}");
+        let converted = provider_error(
+            "connect to the AgentHarborFS daemon control socket",
+            &chained,
+        )
+        .to_string();
+        std::fs::write(
+            &log,
+            format!("historical={historical}\nconverted={converted}\n"),
+        )
+        .expect("create provider_error test log");
+
+        assert!(
+            !historical.contains("Access is denied"),
+            "`e.to_string()` must still drop the root cause, or this test is \
+             not exercising the defect; got {historical:?}; log={}",
+            log.display()
+        );
+        for expected in [
+            "connect to the AgentHarborFS daemon control socket",
+            "AgentHarborFsClient::connect",
+            "open the AgentHarborFS control socket",
+            "Access is denied (os error 5)",
+        ] {
+            assert!(
+                converted.contains(expected),
+                "provider_error must render `{expected}`; got {converted:?}; log={}",
+                log.display()
+            );
+        }
+
+        // A leaf error must render identically, so routing the bounded
+        // `mount_probe` sites through here cannot change their output.
+        let leaf = std::io::Error::new(std::io::ErrorKind::NotFound, "nothing here");
+        assert_eq!(
+            provider_error("probe", &leaf).to_string(),
+            format!("Provider error: probe: {leaf}"),
+            "wrapping a leaf error must only add the operation name; log={}",
+            log.display()
+        );
+    }
+}
+
 /// Resolve a persisted AgentHarborFS endpoint without following its final component.
 ///
 /// Parent aliases are supported because macOS exposes standard locations such
@@ -182,7 +296,12 @@ fn inspect_exact_persisted_path_bounded(
         crate::mount_probe::path_probe_timeout(),
         move || inspect_exact_persisted_path(&owned_path, label),
     )
-    .map_err(|error| Error::provider(error.to_string()))?
+    .map_err(|error| {
+        provider_error(
+            "bounded inspection of a persisted AgentHarborFS endpoint",
+            error,
+        )
+    })?
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -230,9 +349,8 @@ fn cleanup_interpose_branch_from_env(daemon_token: &str) -> Result<()> {
             )
         })?;
 
-    runtime::close_interpose_session_at_socket(&socket, daemon_token).map_err(|err| {
-        Error::provider(format!("AgentHarborFS interpose cleanup via daemon: {err}"))
-    })
+    runtime::close_interpose_session_at_socket(&socket, daemon_token)
+        .map_err(|err| provider_error("AgentHarborFS interpose cleanup via daemon", err))
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -338,11 +456,13 @@ fn try_snapshot_via_interpose_env(
         exec_path,
         runtime_dir.as_deref(),
     )
-    .map_err(|e| Error::provider(format!("connect to interpose daemon: {}", e)))?;
-    let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+    .map_err(|e| provider_error("connect to the active AgentHarborFS interpose daemon", e))?;
+    let mut client = harness
+        .connect()
+        .map_err(|e| provider_error("connect to the AgentHarborFS daemon control socket", e))?;
     let snapshot = client
         .snapshot_create(label.map(|s| s.to_string()), None)
-        .map_err(|e| Error::provider(e.to_string()))?;
+        .map_err(|e| provider_error("AgentHarborFS snapshot_create via the interpose daemon", e))?;
 
     let mut meta = HashMap::new();
     if let Some(b) = branch_id.as_deref() {
@@ -1297,7 +1417,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                 None => {
                     tracing::info!("No existing AgentHarborFS daemon found, spawning new daemon");
                     runtime::AgentHarborFsHarness::start(repo)
-                        .map_err(|e| Error::provider(e.to_string()))?
+                        .map_err(|e| provider_error("start a new AgentHarborFS daemon", e))?
                 }
             };
 
@@ -1437,11 +1557,12 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     let branch_id = interpose_session.branch_id.clone();
                     drop(state_guard);
 
-                    let mut client =
-                        harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                    let mut client = harness.connect().map_err(|e| {
+                        provider_error("connect to the AgentHarborFS daemon control socket", e)
+                    })?;
                     let snapshot = client
                         .snapshot_create(label.map(|s| s.to_string()), None)
-                        .map_err(|e| Error::provider(e.to_string()))?;
+                        .map_err(|e| provider_error("AgentHarborFS snapshot_create", e))?;
 
                     // Update session's latest snapshot.
                     if let Some(MacOsSession::Interpose(state_session)) = self
@@ -1690,10 +1811,13 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                 )));
             }
             let snapshot_ids = runtime::snapshot_ids_at_socket(&socket_path).map_err(|error| {
-                Error::provider(format!(
-                    "AgentHarborFS snapshot_list failed via persisted socket '{}': {error}",
-                    socket_path.display()
-                ))
+                provider_error(
+                    &format!(
+                        "AgentHarborFS snapshot_list via persisted socket '{}'",
+                        socket_path.display()
+                    ),
+                    error,
+                )
             })?;
             return Ok(if snapshot_ids.iter().any(|id| id == &snap.id) {
                 SnapshotPresence::Present
@@ -1766,11 +1890,12 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     let export_scope = snap.meta.get(META_EXPORT_SCOPE).map(|s| s.as_str());
 
                     let export = {
-                        let mut client =
-                            harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                        let mut client = harness.connect().map_err(|e| {
+                            provider_error("connect to the AgentHarborFS daemon control socket", e)
+                        })?;
                         client
                             .snapshot_export(&snapshot_id, export_scope)
-                            .map_err(|e| Error::provider(e.to_string()))?
+                            .map_err(|e| provider_error("AgentHarborFS snapshot_export", e))?
                     };
 
                     let readonly_path = export.path.clone();
@@ -1792,11 +1917,12 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     }
 
                     if missing_session {
-                        let mut client =
-                            harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-                        client
-                            .snapshot_export_release(&cleanup_token)
-                            .map_err(|e| Error::provider(e.to_string()))?;
+                        let mut client = harness.connect().map_err(|e| {
+                            provider_error("connect to the AgentHarborFS daemon control socket", e)
+                        })?;
+                        client.snapshot_export_release(&cleanup_token).map_err(|e| {
+                            provider_error("AgentHarborFS snapshot_export_release", e)
+                        })?;
                         return Err(Error::provider(format!(
                             "AgentHarborFS session referenced by snapshot not found: {}",
                             session_token
@@ -1910,10 +2036,13 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                 match session {
                     MacOsSession::Interpose(interpose_session) => {
                         let harness = interpose_session.harness.clone();
-                        let workspace_path = interpose_session
-                            .harness
-                            .workspace_path()
-                            .map_err(|e| Error::provider(e.to_string()))?;
+                        let workspace_path =
+                            interpose_session.harness.workspace_path().map_err(|e| {
+                                provider_error(
+                                    "resolve the AgentHarborFS interpose workspace path",
+                                    e,
+                                )
+                            })?;
                         let source_repo = interpose_session.source_repo.clone();
                         let session_mode = interpose_session.mode;
                         drop(state_guard);
@@ -1925,15 +2054,16 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                             )));
                         }
 
-                        let mut client =
-                            harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                        let mut client = harness.connect().map_err(|e| {
+                            provider_error("connect to the AgentHarborFS daemon control socket", e)
+                        })?;
                         let branch_name = format!("branch-{}", generate_unique_id());
                         let branch = client
                             .branch_create(&snapshot_id, Some(branch_name))
-                            .map_err(|e| Error::provider(e.to_string()))?;
+                            .map_err(|e| provider_error("AgentHarborFS branch_create", e))?;
                         client
                             .branch_bind(&branch.id, Some(std::process::id()))
-                            .map_err(|e| Error::provider(e.to_string()))?;
+                            .map_err(|e| provider_error("AgentHarborFS branch_bind", e))?;
 
                         // Mirror `prepare_agentharborfs_workspace`: expose the HostFs
                         // backstore upper-layer root as `exec_path` so the sandbox's
@@ -1947,9 +2077,13 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                             harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
 
                         let cleanup_token = generate_unique_id();
-                        let supervisor_session = harness
-                            .claim_supervisor_session_ownership()
-                            .map_err(|e| Error::provider(e.to_string()))?;
+                        let supervisor_session =
+                            harness.claim_supervisor_session_ownership().map_err(|e| {
+                                provider_error(
+                                    "claim AgentHarborFS supervisor session ownership",
+                                    e,
+                                )
+                            })?;
                         let session = AgentHarborFsSession {
                             harness: harness.clone(),
                             supervisor_session,
@@ -2207,10 +2341,12 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     let branch_id = interpose_session.branch_id.clone();
                     drop(state_guard);
 
-                    let mut client =
-                        harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-                    let snapshots =
-                        client.snapshot_list().map_err(|e| Error::provider(e.to_string()))?;
+                    let mut client = harness.connect().map_err(|e| {
+                        provider_error("connect to the AgentHarborFS daemon control socket", e)
+                    })?;
+                    let snapshots = client
+                        .snapshot_list()
+                        .map_err(|e| provider_error("AgentHarborFS snapshot_list", e))?;
 
                     let results = snapshots
                         .into_iter()
@@ -2850,10 +2986,13 @@ impl AgentHarborFsProvider {
         repo: &Path,
         requested_mode: WorkingCopyMode,
     ) -> Result<PreparedWorkspace> {
-        let workspace_path =
-            harness.workspace_path().map_err(|e| Error::provider(e.to_string()))?;
+        let workspace_path = harness
+            .workspace_path()
+            .map_err(|e| provider_error("resolve the AgentHarborFS interpose workspace path", e))?;
         let exec_path = harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
-        let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+        let mut client = harness
+            .connect()
+            .map_err(|e| provider_error("connect to the AgentHarborFS daemon control socket", e))?;
 
         // Create a blank branch (empty upper-VFS root, reads fall through
         // to lower_root). This is the right primitive for interpose-mode
@@ -2882,7 +3021,7 @@ impl AgentHarborFsProvider {
                 Some(branch_name.clone()),
                 branch_path_policy_json,
             )
-            .map_err(|e| Error::provider(e.to_string()))?;
+            .map_err(|e| provider_error("AgentHarborFS branch_create_blank_with_policy_json", e))?;
 
         // Note: Process binding should happen when the actual process is spawned,
         // not during workspace preparation. The interposition mechanism will
@@ -2894,7 +3033,7 @@ impl AgentHarborFsProvider {
         let cleanup_token = interpose_cleanup_token_for_daemon_token(&daemon_cleanup_token);
         let supervisor_session = harness
             .claim_supervisor_session_ownership()
-            .map_err(|e| Error::provider(e.to_string()))?;
+            .map_err(|e| provider_error("claim AgentHarborFS supervisor session ownership", e))?;
         let session = AgentHarborFsSession {
             harness: harness.clone(),
             supervisor_session,
@@ -3312,8 +3451,7 @@ impl AgentHarborFsProvider {
                         let setup_result = fskit_mode.setup(&config).await;
                         (fskit_mode, setup_result)
                     })?;
-                let setup_result = setup_result
-                    .map_err(|e| Error::provider(format!("FSKit setup failed: {e}")))?;
+                let setup_result = setup_result.map_err(|e| provider_error("FSKit setup", e))?;
 
                 (setup_result.working_dir, Some(fskit_mode), true)
             };
@@ -3488,7 +3626,12 @@ impl AgentHarborFsProvider {
             };
 
             let harness = runtime::AgentHarborFsHarness::connect_to_socket(socket_path, repo, None)
-                .map_err(|e| Error::provider(e.to_string()))?;
+                .map_err(|e| {
+                    provider_error(
+                        "connect to the AgentHarborFS daemon at the requested socket",
+                        e,
+                    )
+                })?;
 
             let workspace = self.prepare_agentharborfs_workspace(harness, repo, requested_mode)?;
 
@@ -3710,12 +3853,20 @@ impl AgentHarborFsSession {
             return Ok(());
         }
 
-        let mut client = self.harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+        let mut client = self.harness.connect().map_err(|e| {
+            provider_error(
+                "connect to the AgentHarborFS daemon control socket to release readonly exports",
+                e,
+            )
+        })?;
         let mut errors = Vec::new();
 
         for export in &self.readonly_exports {
             if let Err(err) = client.snapshot_export_release(&export.cleanup_token) {
-                errors.push(format!("{}: {err}", export.cleanup_token));
+                // `{err:#}` — the client is `anyhow`-based, so plain `{err}`
+                // would report only the outermost context and drop the reason
+                // the release actually failed. See [`provider_error`].
+                errors.push(format!("{}: {err:#}", export.cleanup_token));
             }
         }
 
@@ -3736,7 +3887,9 @@ impl AgentHarborFsSession {
             .as_mut()
             .map(runtime::SupervisorSessionOwnership::finish_cleanup)
             .unwrap_or(Ok(()))
-            .map_err(|err| Error::provider(err.to_string()));
+            .map_err(|err| {
+                provider_error("release AgentHarborFS supervisor session ownership", err)
+            });
 
         match (export_cleanup, supervisor_cleanup) {
             (Ok(()), Ok(())) => Ok(()),
@@ -4253,7 +4406,7 @@ mod fuse {
             // is a synchronous round-trip into the filesystem driver and hangs
             // forever when the host stops answering (see `crate::mount_probe`).
             let present = crate::mount_probe::path_exists_bounded(&control_path)
-                .map_err(|e| Error::provider(e.to_string()))?;
+                .map_err(|e| provider_error("probe the AgentHarborFS control file", e))?;
             if !present {
                 return Err(Error::provider(format!(
                     "AgentHarborFS control file missing at {}",
@@ -4298,7 +4451,7 @@ mod fuse {
                 crate::mount_probe::control_rpc_timeout(),
                 move || control_ioctl_exchange(&control_path, frame),
             )
-            .map_err(|e| Error::provider(e.to_string()))??;
+            .map_err(|e| provider_error("AgentHarborFS control RPC", e))??;
 
             if frame.len() < 4 {
                 return Err(Error::provider(

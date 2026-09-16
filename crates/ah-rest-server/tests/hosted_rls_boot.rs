@@ -31,8 +31,14 @@
 //! The four fixture roles are unique too, but the narrow
 //! `ah_crypto_executor` role is deliberately cluster-global and its exact
 //! posture permits only the current fixture owner as a member. Nextest therefore
-//! serializes this binary, and every teardown revokes that membership and drops
-//! the four unique roles after dropping the test database.
+//! serializes this binary, and teardown revokes that membership and drops the
+//! six cluster-global roles after dropping the test database.
+//!
+//! Teardown is RAII, not a trailing call: see [`guard_hosted_fixture`] for why
+//! (an aborted fixture would otherwise poison every later hosted test in the
+//! cluster) and
+//! [`aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor`]
+//! for the regression that proves the abort path is covered.
 //!
 //! PostgreSQL is mandatory. Absence of `DATABASE_URL` panics; the canonical
 //! `just test-hosted-serving-split-pg` target always provisions an ephemeral
@@ -42,6 +48,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
+use ah_platform_api::test_support::HostedFixture;
 use ah_platform_api::{hosted_boot::quote_ident, schema::PgNames, test_support};
 use ah_rest_server::{DeploymentMode, Server, ServerConfig, config::PlatformConfig};
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
@@ -53,11 +60,18 @@ struct FailureLog {
     file: std::fs::File,
 }
 
+/// This suite's log directory. Shared by [`FailureLog`] and by the
+/// hosted-fixture release guard ([`HostedFixture`]) so one suite keeps one log
+/// location.
+fn test_log_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from("target/test-logs/ah-rest-server/hosted-rls")
+}
+
 impl FailureLog {
     fn new(name: &str) -> Self {
         use std::io::Write as _;
 
-        let directory = std::path::PathBuf::from("target/test-logs/ah-rest-server/hosted-rls");
+        let directory = test_log_dir();
         std::fs::create_dir_all(&directory).expect("create hosted RLS test log directory");
         let path = directory.join(format!("{name}-{}-{}.log", std::process::id(), uniq()));
         let mut file = std::fs::File::create(&path).expect("create unique hosted RLS test log");
@@ -187,32 +201,28 @@ async fn create_test_database(admin_url: &str, dbname: &str) -> String {
     url_with_database(admin_url, dbname)
 }
 
-/// Drop a test database and its cluster-global isolated-role fixture.
-async fn drop_test_database(admin_url: &str, dbname: &str, names: &PgNames) {
-    let admin = admin_pool(admin_url).await;
-    let _ = sqlx::raw_sql(
-        format!(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-             WHERE datname = '{dbname}' AND pid <> pg_backend_pid()"
-        )
-        .as_str(),
-    )
-    .execute(&admin)
-    .await;
-    sqlx::raw_sql(format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)").as_str())
-        .execute(&admin)
-        .await
-        .unwrap_or_else(|error| panic!("DROP DATABASE {dbname} failed: {error}"));
-    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
-        .expect("derive product delivery worker role");
-    sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {delivery_worker}"))
-        .execute(&admin)
-        .await
-        .expect("drop product delivery worker role");
-    test_support::cleanup_isolated_pg_names(&admin, names)
-        .await
-        .unwrap_or_else(|error| panic!("clean isolated PostgreSQL fixture failed: {error}"));
-    admin.close().await;
+/// Guard one of this suite's fixtures: a private test database plus the six
+/// cluster-global roles [`prepare_hosted_database`] leaves in the cluster.
+///
+/// Teardown used to be a TRAILING CALL (`drop_test_database(..).await` at the
+/// end of each test). That path is skipped by every abort — a panic, a failed
+/// assertion, or a nextest `slow-timeout` kill — and an aborted fixture leaves
+/// its owner enrolled in the cluster-global `ah_crypto_executor`, whose posture
+/// audit admits exactly one member. Every later hosted test in the same cluster
+/// then fails with the same misleading `OrgContextPosture` / `PlatformMigration`
+/// error: one bug presenting as many. `Drop` is the only teardown that still
+/// runs on those paths, so the guard — not a trailing call — owns the footprint.
+/// See [`HostedFixture`] for the full rationale, and
+/// [`aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor`] for
+/// the regression that proves it.
+///
+/// The old trailing call additionally issued a bare
+/// `DROP ROLE IF EXISTS <delivery worker>`; that role is already part of the
+/// platform's own destroy list (`test_support::hosted_fixture_role_names`), and
+/// the guard's release ASSERTS every one of those six roles is gone, so the
+/// extra statement is redundant rather than load-bearing.
+fn guard_hosted_fixture(admin_url: &str, dbname: &str, names: &PgNames) -> HostedFixture {
+    HostedFixture::with_database(&test_log_dir(), admin_url, dbname, names)
 }
 
 /// Prepare the product + platform catalogs in the one-shot migrator, then
@@ -375,6 +385,9 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
     let dbname = format!("rlsboot_safe_{}", uniq());
     let db_url = create_test_database(&admin_url, &dbname).await;
     let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
     let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
 
     // Drive the REAL production hosted boot path. `Server::new` connects product
@@ -391,7 +404,9 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
         Ok(s) => s,
         Err(e) => {
             log.record(format!("server_boot_error={e:?}"));
-            drop_test_database(&admin_url, &dbname, &names).await;
+            // No explicit release: the panic below unwinds through
+            // `fixture`, whose `Drop` performs the same teardown. That is
+            // exactly the path a trailing call used to miss.
             panic!("hosted server must boot against a clean forced-RLS PostgreSQL, got: {e}");
         }
     };
@@ -424,7 +439,7 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
 
     handle.abort();
     log.record(format!("served_healthz={served}"));
-    drop_test_database(&admin_url, &dbname, &names).await;
+    fixture.release().await;
 
     assert!(
         served,
@@ -459,6 +474,9 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
     let dbname = format!("rlsboot_coexist_{}", uniq());
     let db_url = create_test_database(&admin_url, &dbname).await;
     let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
     let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
 
     // Drive the REAL production hosted boot path after the one-shot prepared the
@@ -475,7 +493,9 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
         Ok(s) => s,
         Err(e) => {
             log.record(format!("server_boot_error={e:?}"));
-            drop_test_database(&admin_url, &dbname, &names).await;
+            // No explicit release: the panic below unwinds through
+            // `fixture`, whose `Drop` performs the same teardown. That is
+            // exactly the path a trailing call used to miss.
             panic!(
                 "hosted server must boot with both ah-local-db task sessions and platform \
                  auth_sessions co-applied to one database, got: {e}"
@@ -541,7 +561,7 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
     probe.close().await;
     drop(server);
 
-    drop_test_database(&admin_url, &dbname, &names).await;
+    fixture.release().await;
 
     assert_eq!(
         task_sessions_task_id, 1,
@@ -577,6 +597,9 @@ async fn hosted_server_refuses_unsafe_postgres() {
     let db_url = create_test_database(&admin_url, &dbname).await;
 
     let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
     let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
 
     // Seed an UNSAFE state after migration: a tenant table (`org_members`) owned
@@ -615,7 +638,7 @@ async fn hosted_server_refuses_unsafe_postgres() {
     // can be removed.
     drop(result);
 
-    drop_test_database(&admin_url, &dbname, &names).await;
+    fixture.release().await;
 
     assert!(
         refused,
@@ -640,6 +663,9 @@ async fn hosted_server_refuses_durable_delivery_table_without_tenant_policy() {
     let dbname = format!("rlsboot_delivery_unsafe_{}", uniq());
     let db_url = create_test_database(&admin_url, &dbname).await;
     let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
     let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
 
     let admin = admin_pool(&db_url).await;
@@ -659,11 +685,218 @@ async fn hosted_server_refuses_durable_delivery_table_without_tenant_policy() {
     let error = result.as_ref().err().map(ToString::to_string);
     log.record(format!("boot_result={error:?}"));
     drop(result);
-    drop_test_database(&admin_url, &dbname, &names).await;
+    fixture.release().await;
 
     let error = error.expect("unsafe durable-delivery table must refuse hosted startup");
     assert!(
         error.contains("durable session-delivery posture is unsafe"),
         "refusal must identify the product-owned durable inbox posture: {error}"
     );
+}
+
+// ============================================================================
+// Regression: an ABORTED fixture in THIS binary must not poison the cluster.
+// ============================================================================
+
+/// Prepare one complete fixture of this suite's shape — a private database,
+/// the real one-shot migration, and the restricted logins — and return the
+/// database URL.
+///
+/// This is the minimum that reproduces the cascade: the migration is what
+/// issues `GRANT @CRYPTO_EXECUTOR@ TO @OWNER@`
+/// (`platform/crates/ah-platform-api/src/schema/rls.sql:160`), and the login
+/// preparation plus product policy convergence are what create the other five
+/// cluster-global roles.
+async fn prepare_private_database_fixture(admin_url: &str, dbname: &str, names: &PgNames) {
+    let db_url = create_test_database(admin_url, dbname).await;
+    let _ = prepare_hosted_database(&db_url, names).await;
+}
+
+/// `ah_crypto_executor` is deliberately cluster-global, and its posture audit
+/// admits exactly ONE member: the owner currently under audit
+/// (`platform/crates/ah-platform-api/src/security.rs:1724-1794`, violation
+/// `OrgContextPosture("shared crypto executor role privileges or membership
+/// drifted")`). That makes teardown part of the security contract, not
+/// housekeeping: a fixture that aborts before tearing down leaves its own owner
+/// enrolled, and then EVERY later hosted test in the same cluster fails with
+/// the same misleading error — one real bug presenting as many.
+///
+/// This binary used to tear down with a TRAILING CALL, so it had exactly that
+/// exposure. This drives the cascade end to end for THIS binary's fixture
+/// shape (isolation by private DATABASE, not by schema, so the database itself
+/// is part of the leaked footprint). Fixture A runs the genuine one-shot
+/// migration, proves the poison is really present, then PANICS instead of
+/// tearing down — so only [`HostedFixture`]'s `Drop` can clean up. Fixture B
+/// must then migrate cleanly and see itself as the sole member.
+///
+/// Ablation: with the guard reduced to a trailing call (or its `Drop` body
+/// emptied), fixture A's six roles survive, its owner stays in the shared
+/// executor, its database survives, and fixture B's migration fails inside the
+/// posture audit — i.e. every assertion below fails, in that order.
+#[tokio::test(flavor = "multi_thread")]
+async fn aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor() {
+    use std::sync::{Arc, Mutex};
+
+    let mut log = FailureLog::new("aborted-fixture-does-not-poison");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let admin = admin_pool(&admin_url).await;
+
+    let aborted = PgNames::with_suffix(&uniq());
+    let aborted_db = format!("rlsboot_aborted_{}", uniq());
+    let aborted_roles =
+        test_support::hosted_fixture_role_names(&aborted).expect("derive fixture role names");
+
+    // Evidence the doomed fixture really established the shared-role state
+    // before aborting. Without it, the post-abort absence assertions below
+    // could pass vacuously against a fixture that never got set up.
+    let evidence: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let abort_names = aborted.clone();
+    let abort_url = admin_url.clone();
+    let abort_db = aborted_db.clone();
+    let abort_evidence = Arc::clone(&evidence);
+    // Run the doomed fixture on its own OS thread with its own runtime. That
+    // models a genuinely aborting test most faithfully — the panic unwinds the
+    // whole fixture body, dropping the guard on the way out — and it keeps the
+    // panic catchable here instead of failing THIS test.
+    let aborting = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build the doomed fixture's runtime")
+            .block_on(async move {
+                let _fixture = guard_hosted_fixture(&abort_url, &abort_db, &abort_names);
+                prepare_private_database_fixture(&abort_url, &abort_db, &abort_names).await;
+                let observer = admin_pool(&abort_url).await;
+                let members = test_support::shared_crypto_executor_members(&observer, &abort_names)
+                    .await
+                    .expect("read shared crypto executor membership");
+                let roles = test_support::surviving_fixture_roles(
+                    &observer,
+                    &test_support::hosted_fixture_role_names(&abort_names)
+                        .expect("derive fixture role names"),
+                )
+                .await
+                .expect("probe fixture role survival");
+                let database = test_support::fixture_database_exists(&observer, &abort_db)
+                    .await
+                    .expect("probe fixture database survival");
+                observer.close().await;
+                {
+                    let mut evidence = abort_evidence.lock().expect("record abort evidence");
+                    evidence.push(format!("pre_abort_crypto_members={members:?}"));
+                    evidence.push(format!("pre_abort_roles={roles:?}"));
+                    evidence.push(format!("pre_abort_database={database}"));
+                }
+                panic!("deliberate hosted RLS fixture abort");
+            })
+    });
+    let payload = aborting.join().expect_err("the deliberate fixture abort must unwind");
+    let abort_message = payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    assert!(
+        abort_message.contains("deliberate hosted RLS fixture abort"),
+        "the fixture must abort on its deliberate panic, not on something else: \
+         {abort_message:?}; log={}",
+        log.path.display()
+    );
+
+    let recorded = evidence.lock().expect("read abort evidence").clone();
+    for line in &recorded {
+        log.record(line);
+    }
+    assert!(
+        recorded
+            .iter()
+            .any(|line| line.starts_with("pre_abort_crypto_members=")
+                && line.contains(&aborted.owner)),
+        "the doomed fixture must really have enrolled its owner in the shared \
+         crypto executor, otherwise this test proves nothing; evidence={recorded:?}; log={}",
+        log.path.display()
+    );
+    assert!(
+        recorded.iter().any(|line| line.starts_with("pre_abort_roles=")
+            && aborted_roles.iter().all(|role| line.contains(role))),
+        "the doomed fixture must really have created all six cluster-global roles; \
+         evidence={recorded:?}; log={}",
+        log.path.display()
+    );
+    assert!(
+        recorded.contains(&"pre_abort_database=true".to_string()),
+        "the doomed fixture must really have created its private database; \
+         evidence={recorded:?}; log={}",
+        log.path.display()
+    );
+
+    // The guard's `Drop` is the only teardown that ran. It must have left the
+    // cluster exactly as it found it.
+    let leaked_roles = test_support::surviving_fixture_roles(&admin, &aborted_roles)
+        .await
+        .expect("probe fixture role survival");
+    log.record(format!("post_abort_leaked_roles={leaked_roles:?}"));
+    assert!(
+        leaked_roles.is_empty(),
+        "an aborted fixture must not leak cluster-global roles: {leaked_roles:?}; log={}",
+        log.path.display()
+    );
+    let members_after_abort = test_support::shared_crypto_executor_members(&admin, &aborted)
+        .await
+        .expect("read shared crypto executor membership");
+    log.record(format!("post_abort_crypto_members={members_after_abort:?}"));
+    assert!(
+        !members_after_abort.contains(&aborted.owner),
+        "an aborted fixture must not leave its owner in the cluster-global {executor}: \
+         {members_after_abort:?}; log={}",
+        log.path.display(),
+        executor = aborted.crypto_executor,
+    );
+    let leaked_database = test_support::fixture_database_exists(&admin, &aborted_db)
+        .await
+        .expect("probe fixture database survival");
+    log.record(format!("post_abort_database={leaked_database}"));
+    assert!(
+        !leaked_database,
+        "an aborted fixture must not leak its private database `{aborted_db}`; log={}",
+        log.path.display()
+    );
+
+    // The real consequence: the NEXT fixture of this shape boots. Before the
+    // guard this failed inside the platform migration's posture audit with the
+    // opaque `MigrationError::PlatformMigration`.
+    let next = PgNames::with_suffix(&uniq());
+    let next_db = format!("rlsboot_after_abort_{}", uniq());
+    let mut next_fixture = guard_hosted_fixture(&admin_url, &next_db, &next);
+    prepare_private_database_fixture(&admin_url, &next_db, &next).await;
+    let members_after_next = test_support::shared_crypto_executor_members(&admin, &next)
+        .await
+        .expect("read shared crypto executor membership");
+    log.record(format!(
+        "next_fixture_crypto_members={members_after_next:?}"
+    ));
+    assert_eq!(
+        members_after_next,
+        vec![next.owner.clone()],
+        "the shared crypto executor must admit exactly the current fixture owner; log={}",
+        log.path.display()
+    );
+
+    next_fixture.release().await;
+    let released = test_support::surviving_fixture_roles(
+        &admin,
+        &test_support::hosted_fixture_role_names(&next).expect("derive fixture role names"),
+    )
+    .await
+    .expect("probe fixture role survival");
+    assert!(
+        released.is_empty(),
+        "the explicit release path must drop every fixture role: {released:?}; log={}",
+        log.path.display()
+    );
+    admin.close().await;
 }

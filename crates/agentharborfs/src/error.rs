@@ -37,6 +37,15 @@ pub enum AgentHarborFsError {
     Io(#[from] std::io::Error),
 
     /// Generic error with context.
-    #[error("{0}")]
+    ///
+    /// `{0:#}` — NOT `{0}`. `anyhow::Error`'s plain `Display` renders only the
+    /// OUTERMOST `.context()` layer; the alternate form joins the whole chain
+    /// as `outermost: … : root cause`. With `{0}` this variant silently
+    /// discarded every underlying cause of an `anyhow` error the moment it was
+    /// converted here, which defeats the caller-side chain preservation in
+    /// `ah_fs_snapshots::agentharborfs::provider_error` (the FSKit setup path
+    /// converts through exactly this variant). See
+    /// <https://docs.rs/anyhow/latest/anyhow/struct.Error.html#display-representations>.
+    #[error("{0:#}")]
     Other(#[from] anyhow::Error),
 }

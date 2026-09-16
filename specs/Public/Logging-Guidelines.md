@@ -91,7 +91,9 @@ Use consistent field names across the codebase:
 - `user_id`: User identifier (redact if sensitive)
 - `task_id`: Task/session identifier
 - `agent_type`: Agent backend (e.g., `"claude"`, `"codex"`)
-- `error`: Error message (use Display formatting)
+- `error`: Error message (use Display formatting — but see
+  [Error Logging](#error-logging): for an `anyhow::Error` the plain `Display`
+  drops every cause, so the ALTERNATE Display is required)
 - `error_details`: Additional error context
 - `duration_ms`: Operation duration in milliseconds
 - `file_path`: File system paths (redact sensitive paths)
@@ -612,6 +614,50 @@ match operation().await {
     Err(e) => error!(error = %e, "Operation failed"),
 }
 ```
+
+#### The `error` field MUST carry the whole cause chain
+
+`tracing`'s `%` sigil formats with the plain [`std::fmt::Display`] impl. That is
+correct only for a LEAF error (`std::io::Error`, a `thiserror` variant whose
+message interpolates its payload). For an [`anyhow::Error`] — the dominant error
+type in this codebase — plain `Display` renders **only the outermost
+`.context()` layer** and silently discards every cause beneath it. The alternate
+Display (`{:#}`) is what renders `outermost: … : root cause`; see
+<https://docs.rs/anyhow/latest/anyhow/struct.Error.html#display-representations>.
+
+This is not cosmetic. It has produced two undiagnosable failures in this
+repository: a WinFsp filesystem-host spawn failure that logged only
+`spawning <path>\agentharborfs-winfsp-host.exe` with no OS error attached, and a
+provider boundary that reported `Function not implemented` for what was actually
+handle-table exhaustion. **Never rebuild an error from its own `Display`**
+(`anyhow!("… {err}")`) either — that discards `err` as a source as well as
+flattening whatever chain it already had; use `.context("…")` instead.
+
+Prefer a single wrapper over per-call-site `format!`, so the rule has one
+spelling and a leaf error type that later grows a `#[source]` cannot start
+losing it silently. `crates/ah-cli/src/sandbox.rs`'s `ErrorChain` is the
+reference implementation:
+
+```rust
+struct ErrorChain<'a, E: ?Sized>(&'a E);
+
+impl<E: std::fmt::Display + ?Sized> std::fmt::Display for ErrorChain<'_, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+// error = %ErrorChain(&err)   — full chain, allocation-free, safe for any error
+```
+
+The same rule applies when an error must be flattened into a `String`-carrying
+error variant (`Error::provider(format!("{op}: {e:#}"))`), because that
+conversion is the last point at which the cause still exists.
+
+Redaction still wins where it applies: if an error can carry a credential, DSN,
+or connection string, do not widen it — and prefer **omitting** the field to
+redacting it, since `ah_logging::redact` returns the constant `"[REDACTED]"` and
+therefore conveys nothing a missing field would not.
 
 ### Async Operation Logging
 
