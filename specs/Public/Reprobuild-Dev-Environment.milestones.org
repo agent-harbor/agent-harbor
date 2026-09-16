@@ -1,0 +1,431 @@
+#+TITLE: Reprobuild Dev Environment Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Execute M0 — add reprobuild-packages to the reprobuild project set, create the reprobuild-llm-agent-packages catalog, and land a minimal agent-harbor repro.nim whose devEnv activates without env.ps1.
+  :last_updated: 2026-09-16
+  :current_milestone: M0
+  :executive_summary: Planning. Agent Harbor is the last workspace project on env.ps1; this campaign replaces it with Reprobuild packages published to the shared cache.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Replace env.ps1 (Windows) and the nix flake dev shell (Unix) with a Reprobuild dev environment that provisions every toolchain as a real Reprobuild package, so every Agent Harbor suite runs on a machine that has only `repro` installed, and so the resulting realizations are substituted from the shared binary cache rather than rebuilt.
+  :related_specs: ../../reprobuild-specs/Provisioning-Contributions.md, ../../reprobuild-specs/Reprobuild-LLM-Agent-Packages.milestones.org, ../../reprobuild-specs/Reprobuild-Dev-Environments.milestones.org, ../../reprobuild-specs/From-Source-DSL-Realignment.milestones.org, ../../reprobuild/docs/user-guide/three-modes.md, ../../reprobuild/docs/user-guide/idiomatic-reprobuild.md
+  :END:
+
+  Agent Harbor is the last unmigrated project in the Metacraft workspace. Its
+  development environment is carried by two parallel, hand-maintained systems
+  that encode the same bill of materials twice:
+
+  - =env.ps1= (917 lines) plus =scripts/windows-devenv/= on Windows, driving a
+    "Windows DIY" install root out of =toolchain-versions.env= — 58 pinned
+    tools and several hundred pinned SHA-256 digests, a large fraction of them
+    for the AI coding agents Agent Harbor drives.
+  - =flake.nix= plus =scripts/nix-env.sh= on Linux and macOS, where every
+    =just= recipe re-enters =nix develop=.
+
+  Neither is reusable by any other project in the workspace, and the Windows
+  half in particular has become a rolling digest ledger: every Claude Code,
+  Codex, OpenCode, and Goose release adds two more lines to a file that no
+  other repository can consume.
+
+** The target model
+
+   Reprobuild's =Provisioning-Contributions.md= already specifies the shape
+   this campaign implements. Ownership of a package's *interface* is separate
+   from ownership of the *ways to realize it*:
+
+   - =reprobuild-packages= owns canonical package interfaces
+     (=packages/interfaces/<name>/repro.nim=) and their *from-source*
+     realizations (=packages/source/<selector>/repro.nim=). The from-source
+     recipe is the package's primary realization.
+   - =reprobuild-scoop-packages= and =reprobuild-nix-packages= publish
+     *alternative* realizations with =provisioningFor "<name>"=, each pinned
+     to the canonical =interfaceFingerprint=. They never redefine a package,
+     and a stale interface makes the contribution fail rather than drift.
+   - =reprobuild-llm-agent-packages= (new — the first deliverable of
+     =Reprobuild-LLM-Agent-Packages= M0) owns the coding-agent interfaces and
+     their realizations: from source where upstream licensing and build
+     systems permit, from pinned vendor binaries where they do not.
+   - Agent Harbor's =repro.nim= names packages in =uses:= and shapes the shell
+     in =devEnv:=. It declares no URLs, no digests, and no install roots.
+
+   Selection is never by import order. When more than one eligible
+   contribution remains and no lock or policy selects one, resolution fails
+   with an ambiguity diagnostic listing contributor ids. That property is what
+   lets one =repro.nim= serve a Windows workstation, a nix-darwin laptop, and
+   a Linux CI runner.
+
+** What "not path provisioning" means here
+
+   =--tool-provisioning=path= resolves each =uses:= selector against the
+   caller's =$PATH=, which makes the build a function of whatever the
+   developer happened to install. Every milestone below is done only when the
+   tool it provisions resolves out of the Reprobuild store on a machine whose
+   =PATH= does not carry it.
+
+** Landing policy
+
+   Each milestone is independently committable and independently useful. A
+   milestone that provisions a tool is done when the package resolves from the
+   store, the suite that needs it passes under the activated dev env, and the
+   realization is present in the shared binary cache. Partial coverage is
+   recorded as =partially_completed= with the residue named, never as
+   completion.
+
+* Milestones
+
+** M0: Catalog plumbing and a dev env that activates
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   Nothing downstream can be built until the catalog repositories form a
+   closed set and Agent Harbor has a project file the engine will load.
+
+*** Deliverables
+    - [ ] Add =reprobuild-packages= to the =reprobuild= project's member set.
+          Both =reprobuild-scoop-packages/config.nims= and
+          =reprobuild-nix-packages/config.nims= already resolve
+          =../reprobuild-packages=, so the two published catalogs do not
+          typecheck in a workspace that enables =reprobuild= alone.
+    - [ ] Create =reprobuild-llm-agent-packages= through the workspace
+          manifest tooling, with mainline =dev= and a public repository
+          description.
+    - [ ] Add =agent-harbor= to the workspace project definition so the repo
+          and its =platform= submodule are declared rather than cloned by
+          hand.
+    - [ ] Land a minimal =agent-harbor/repro.nim= declaring the =agent-harbor=
+          package with a =devEnv:= block that activates, and its =repro.lock=.
+    - [ ] Confirm this workstation reads from
+          =repro-cache.metacraft-labs.com= and can publish to it with the
+          workstation publisher certificate.
+
+*** Verification
+    - test_name: verify_agent_harbor_dev_env_activates
+      description: `repro shell --print-env=powershell` in a shell that has never sourced env.ps1 emits an activation manifest for the agent-harbor package.
+      status: pending
+
+    - test_name: verify_shared_binary_cache_round_trip
+      description: A realization published from this workstation is substituted by locked identity on a second machine with no local build.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M1: Rust toolchain floor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: large
+   :requires: os.windows
+   :END:
+
+   The Rust workspace is the load-bearing suite — =just test-rust= is the
+   documented first diagnostic, and everything else in the repo is downstream
+   of a working =cargo=. Reprobuild's stdlib already carries =rustc=,
+   =cargo=, =rustup=, and =rustfmt= pinned at 1.92.0 for
+   =x86_64-pc-windows-msvc=, the same version =toolchain-versions.env= pins,
+   so the open work is the link half and the test runner.
+
+*** Deliverables
+    - [ ] Canonical interfaces for =clippy= and =cargo-nextest= in
+          =reprobuild-packages=, each with a from-source realization.
+    - [ ] A =msvc-toolchain= interface covering the VC tools and Windows SDK
+          versions =toolchain-versions.env= pins (=WINDOWS_VCTOOLS_VERSION=,
+          =WINDOWS_SDK_VERSION=), realized as a located-and-verified system
+          component rather than an ambient =vcvarsall= call. This is the one
+          non-redistributable floor in the Windows graph; it carries an
+          explicit fetch-on-user-behalf note and never enters the shared
+          cache.
+    - [ ] =uses:= entries in =agent-harbor/repro.nim= for the Rust floor, and
+          =devEnv:= contributions for =CARGO_TARGET_DIR=, the workspace
+          =RUSTC_WORKSPACE_WRAPPER=, and the nextest profile.
+    - [ ] A cargo build of the workspace succeeds in a shell whose =PATH=
+          carries no Rust toolchain.
+
+*** Verification
+    - test_name: e2e_agent_harbor_cargo_build_from_store
+      description: A cargo build of the Agent Harbor workspace completes with every Rust tool resolved from the Reprobuild store.
+      status: pending
+
+    - test_name: test_rust_floor_contributions_pin_interface_fingerprints
+      description: Every alternative realization of the Rust floor pins the canonical interface fingerprint and is rejected when that interface changes.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M2: The cargo-built and go-built tool tier, from source
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+   The largest single group of Agent Harbor's pinned tools is small Rust and
+   Go CLIs that =toolchain-versions.env= fetches as release binaries. Each has
+   a buildable upstream tree and a lockfile, which makes them the catalog's
+   first genuine =packages/source/= entries outside the Linux desktop corpus:
+   =cargo-nextest=, =taplo-cli=, =cargo-sort=, =prek=, =just=, =jq=,
+   =shfmt=, =addlicense=.
+
+*** Deliverables
+    - [ ] A =from-source-cargo= recipe shape in =reprobuild-packages= that
+          builds a pinned crate from its upstream source archive and locked
+          dependency closure, with no network access after the fetch step.
+    - [ ] A =from-source-go= recipe shape covering =shfmt= and =addlicense=.
+    - [ ] Canonical interfaces plus from-source realizations for the eight
+          tools named above.
+    - [ ] Scoop realizations for the same interfaces in
+          =reprobuild-scoop-packages=, so a developer can select the fast path
+          without editing =repro.nim=.
+    - [ ] Record which =toolchain-versions.env= pins each landed package
+          supersedes.
+
+*** Verification
+    - test_name: e2e_cargo_built_tool_tier_from_source
+      description: Each tool in the tier builds from its pinned source in a network-controlled worker and reports the pinned version.
+      status: pending
+
+    - test_name: test_source_and_scoop_realizations_are_interchangeable
+      description: Selecting either realization of one interface yields the same declared executables and leaves the consuming repro.nim unchanged.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M3: Node, yarn PnP, WebUI, and Electron
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Bring the stdlib =node= interface's Windows realization up to the
+          version =DIY_NODE_VERSION= pins, and add a canonical =yarn=
+          interface with a Windows realization — =yarn= is nix-only today.
+    - [ ] Provision the Playwright browser set through the catalog instead of
+          the flake, so the Windows and Unix legs agree on one pin.
+    - [ ] A =wix3= realization wired to the =electron-builder= MSI target,
+          replacing the =DIY_WIX_VERSION= ad-hoc download with the same
+          byte-identical toolset electron-builder expects.
+    - [ ] The WebUI CSR build and the Electron packaging recipes run under the
+          activated dev env.
+
+*** Verification
+    - test_name: e2e_agent_harbor_webui_and_electron_under_repro
+      description: The WebUI CSR build and the Electron MSI target complete with Node, yarn, and WiX resolved from the store.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M4: Python, uv, and the lint / prek gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Canonical interfaces and realizations for =prek=, =cspell=,
+          =markdownlint-cli2=, =prettier=, and =nixpkgs-fmt=.
+    - [ ] A =uv= realization at the pinned =UV_VERSION= — the stdlib pin
+          trails it — and the bench and script Python closure provisioned
+          through =uv= rather than through the flake.
+    - [ ] Converge =scripts/windows-devenv/pre-commit-config.yaml= and the
+          root =.pre-commit-config.yaml= onto one configuration whose hook
+          tools all come from the catalog.
+    - [ ] The Rust lint target and the pre-commit gate pass under the
+          activated dev env.
+
+*** Verification
+    - test_name: e2e_agent_harbor_lint_gate_under_repro
+      description: The lint and pre-commit gates run with every hook tool resolved from the store, on Windows and on Linux.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M5: The platform submodule leg and its ephemeral Postgres
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+   =just test-platform= runs a second Cargo workspace against an ephemeral
+   PostgreSQL so the forced-RLS =*_pg= suites execute instead of skipping.
+   =scripts/with-ephemeral-postgres.sh= finds Postgres on =PATH= today, which
+   is exactly the dependency this campaign removes.
+
+*** Deliverables
+    - [ ] A canonical =postgresql= interface with a Windows realization at the
+          pinned =DIY_POSTGRESQL_VERSION=.
+    - [ ] Express the ephemeral instance as a =servicePlaceholder= in
+          =devEnv:= so the dev session owns its lifecycle, reducing
+          =with-ephemeral-postgres.sh= to a compatibility shim.
+    - [ ] Model =mailpit= and the identity-stack services in
+          =process-compose.identity.yaml= the same way.
+    - [ ] The platform suite passes under the activated dev env.
+
+*** Verification
+    - test_name: e2e_platform_workspace_with_repro_managed_postgres
+      description: The platform suite runs its forced-RLS cases against a Postgres the dev env provisioned and tore down.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M6: Coding-agent packages
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: large
+   :external_prereqs: Reprobuild-LLM-Agent-Packages
+   :END:
+
+   This milestone advances =Reprobuild-LLM-Agent-Packages= M0, M1, M2, and M3
+   against a concrete consumer. Agent Harbor drives ten agent CLIs, and
+   =toolchain-versions.env= carries several hundred pinned digests for them —
+   precisely the maintenance burden that campaign exists to move into a
+   federated catalog.
+
+*** Deliverables
+    - [ ] Define the coding-agent CLI interface taxonomy: executable, config
+          directory, credential file, model-provider capability, and ACP/MCP
+          protocol members.
+    - [ ] From-source realizations where upstream permits — Codex CLI, Gemini
+          CLI, Qwen Code, Goose, OpenCode — built from canonical upstream
+          source and a locked dependency graph rather than repacked release
+          binaries.
+    - [ ] Pinned vendor-binary realizations for the binary-only agents, Claude
+          Code first, with self-update disabled so upgrades happen through a
+          catalog lock refresh.
+    - [ ] Keep non-redistributable payloads fetch-on-user-behalf and out of
+          the shared cache, enforced by policy rather than by documentation.
+    - [ ] Retire the =CLAUDE_CODE_SHA256_*=, =CODEX_SHA256_*=,
+          =OPENCODE_SHA256_*=, and =GOOSE_SHA256_*= blocks from
+          =toolchain-versions.env= as each agent lands.
+
+*** Verification
+    - test_name: e2e_agent_harbor_agent_clis_from_catalog
+      description: Each provisioned agent CLI reports its pinned version and completes a credential-free local smoke command.
+      status: pending
+
+    - test_name: test_nonredistributable_agent_is_not_published_to_cache
+      description: License policy keeps restricted vendor payloads out of the shared cache while preserving reproducible metadata and local fetch-on-user-behalf.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M7: Windows filesystem and sandbox dependencies
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :requires: os.windows
+   :END:
+
+*** Deliverables
+    - [ ] A =winfsp= package whose realization installs the pinned MSI's
+          payload without a machine-wide installer step where that is
+          possible, and declares the kernel driver requirement explicitly
+          where it is not.
+    - [ ] =tmux= on the MSYS2 runtime modelled as a package with its libevent
+          and ncurses closure, replacing the three =DIY_TMUX_*= pins.
+    - [ ] The AgentHarborFS and Windows sandbox e2e suites pass under the
+          activated dev env.
+
+*** Verification
+    - test_name: e2e_agentharborfs_winfsp_suite_under_repro
+      description: The WinFSP transport cases execute rather than skip, with WinFsp provisioned by the dev env.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M8: Cache publication and clean-machine substitution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M3 M4 M5 M6 M7
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Publish every redistributable realization this campaign defines to
+          the shared cache, from CI and from a developer workstation.
+    - [ ] A coverage report that distinguishes "upstream does not support this
+          platform" from "no Reprobuild realization yet".
+    - [ ] A clean-machine rehearsal: a host with only =repro= installed
+          reaches a working Agent Harbor dev env by substitution alone.
+
+*** Verification
+    - test_name: e2e_clean_machine_agent_harbor_dev_env
+      description: A machine with no toolchains installed activates the dev env and runs the Rust suite using only cache substitution.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M9: Retire env.ps1 and the flake dev shell
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =set windows-shell= in the Justfile stops pointing at =env.ps1=;
+          both shells route through the activated dev env.
+    - [ ] =scripts/nix-env.sh= becomes a compatibility shim for developers who
+          still prefer the flake, and =flake.nix= stops being the authority on
+          the bill of materials.
+    - [ ] =scripts/windows-devenv/toolchain-versions.env= is deleted, or
+          reduced to the residue that genuinely cannot be packaged, with each
+          survivor justified in place.
+    - [ ] CI runs the suites through the dev env on Linux, macOS, and Windows.
+
+*** Verification
+    - test_name: e2e_agent_harbor_suites_without_env_ps1
+      description: Every suite in scope runs on all three platforms with env.ps1 absent from the tree.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
