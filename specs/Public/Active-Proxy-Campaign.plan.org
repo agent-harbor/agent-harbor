@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish the bounded upstream synchronization, then diagnose and fix the reproduced macOS publisher-registration ENOENT before typed Active Proxy Extra packaging and signed request projection. EX18c and SYNC3 are published in PR546, not landed. Authenticated persisted grants, atomic installation, runtime integration and current Unix/full-suite/CI acceptance remain open.
+  :next_steps: Obtain parent acceptance and publish the independently reviewed registration diagnostics, then implement EX18e typed Active Proxy Extra packaging while obtaining operation-level macOS CI evidence and qualifying the actual correction. SYNC4 is signed and published in PR546, not landed. Authenticated persisted grants, atomic installation, runtime integration and current Unix/full-suite/CI acceptance remain open.
   :last_updated: 2026-09-17
-  :current_milestone: SYNC4
-  :executive_summary: EX18c review: 112 Extras, 14 crypto, five consumers and nine mutant kills; full-suite/Unix/CI and grant integration remain open.
+  :current_milestone: EX18d
+  :executive_summary: EX18d native review: 113 Extras, four mutant kills and normal hooks pass; macOS cause and full acceptance remain open.
   :END:
 
 * Introduction
@@ -63,6 +63,167 @@
 
 * Milestones
 
+** EX18d: Diagnose the macOS Publisher Registration Failure
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Preserve the original concurrent signed-publication assertions and
+      add operation-level context at previously unlabelled publication I/O boundaries.
+    - [x] Add a real-filesystem lock-open negative control with a genuinely
+      signed next-generation positive control and failed-generation isolation.
+    - [ ] Establish the actual macOS failing operation and filesystem cause,
+      implement the smallest correction and qualify it on macOS.
+
+*** Verification
+    - test_name: test_publisher_lock_failure_reports_stage_and_keeps_generation_hidden
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: A directory obstructs the actual lock-file open; diagnostics preserve the I/O cause, the failed reservation stays hidden and immutable, and a later signed generation verifies.
+      status: passing native Windows; macOS execution pending
+    - test_name: concurrent_cross_generation_registration_never_rekeys_or_loses_publishers
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: Exactly one competing key for one account and every distinct account survive real concurrent signed publication; no unexpected I/O errors are accepted.
+      status: failing on preceding published macOS CI; operation-level rerun pending
+
+*** Implementation Details
+    This diagnostic-only slice starts at signed, published
+    =7d4bc4bdb8ad4edcdad6e07d83983a67ad349a6e= with clean platform
+    =85c20fd7248045480fc9f40b9ac4efe7a321459a=. The observed raw ENOENT in
+    job =105004822452= does not identify a root cause. In particular it does
+    not match the separate hard-link rejection diagnostic. No link policy,
+    no-follow policy, registration ordering, signed bytes or assertion-condition
+    changes are made; there are no retries or sleeps.
+
+    Further current-head macOS evidence at =7d4bc4bdb=, job =105008361264=,
+    runs 113 cases with 112 passes, one failure and zero skips. The distinct-account
+    branch fails earlier at the success-count assertion: six successes instead
+    of the required eight. Its per-case 1590-byte log was not uploaded; the
+    complete job log is
+    =D:/ah/repro-support/pr546-sync4-macos-job-api-105008361264-20260917.log=
+    (535695 bytes). The test now writes every full error before that assertion
+    and attaches at most eight 512-character error excerpts, with version labels,
+    to its panic message. Expected success counts and the separate different-key
+    rejection condition are unchanged. This diagnoses either failure path without
+    accepting arbitrary I/O errors or exposing publisher keys/payload contents.
+
+    Inspection of pinned =cap-primitives 4.0.3= confirms macOS uses manual
+    component-wise resolution and passes =O_CREAT= and =O_NOFOLLOW= directly
+    to =openat= for the lock, with no user-space existence pre-check. Pinned
+    =fs2 0.4.3= calls =flock= directly. Apple's
+    [[https://github.com/apple/darwin-xnu/blob/main/bsd/man/man2/open.2][open manual]]
+    and [[https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_vnops.c][XNU open implementation]]
+    do not establish which application operation produced this failure.
+    This is source analysis, not an executed macOS syscall trace.
+
+    Added context distinguishes lock open, held-handle metadata and exclusive
+    acquisition; registry/name creation; staged trust-anchor creation/write/sync;
+    and payload creation/write/permission/sync boundaries. Existing payload-read
+    diagnostics already identify their paths and are unchanged. Context retains
+    the original I/O error chain so NotFound handling remains available; it
+    does not log file contents, key material or credentials. The new test uses
+    an actual directory at =.publishers.lock=, not a mocked successful registry.
+    Before the final count-assertion diagnostic, native package execution passes
+    113/113 tests with zero skips,
+    including the unchanged concurrency assertion and the new negative control.
+    The direct native Just recipe is =test-rust-package-focused ah-extras
+    --locked --retries 0= with the existing resource/timeout wrappers. Evidence:
+    =D:/ah/repro-support/ex18d-author-diagnostic-extras-final-20260917.log=
+    (29055 bytes); its ephemeral PostgreSQL shuts down normally. The preceding
+    diagnostic run also passes 113/113 in
+    =ex18d-author-diagnostic-extras-20260917.log= (30211 bytes), but precedes
+    the final raw-source-capture context. That context wraps only raw I/O
+    errors, preserving existing typed payload/policy messages.
+
+    The new case's unique full-output log is
+    =C:/ah-build/active-proxy-20260916/build/test-logs/extras-capabilities/ah-extras-publisher_lock_failure_stage-5xGn5a.log=
+    (371 bytes). Actual package Rustfmt passes in
+    =ex18d-author-format-final-20260917.log= (zero bytes). Full =just lint-specs=
+    is attempted again and fails only at the same three unchanged vendor README
+    MD009/MD047 diagnostics in =ex18d-author-specs-20260917.log= (42791 bytes);
+    later phases are not claimed. Strict =cargo clippy --locked -p ah-extras
+    --all-targets -- -D warnings= passes in =ex18d-author-clippy-20260917.log=
+    (3531 bytes); only the existing sqlx-postgres future-version advisory remains.
+    All eight applicable unchanged native hooks pass, including actual root and
+    separate-platform Clippy and the freshly built CLI structural Org check, in
+    =ex18d-author-hooks-20260917.log= (1539 bytes); eleven hooks have no matching
+    files. This precedes the final assertion-message-only test delta and this
+    ledger update. The hook's global formatter fallback is not formatting proof;
+    the real package Rustfmt gate above is separate. The reviewer will rerun final
+    normal hooks after mutations; no duplicate author broad build is claimed.
+    Independent review remained pending at author handoff. No race repair,
+    macOS success or original milestone completion is claimed.
+
+    After the final count-assertion diagnostic, the complete native Extras
+    package passes again: 113/113, zero skipped, normal ephemeral PostgreSQL
+    shutdown. Final-source evidence is
+    =D:/ah/repro-support/ex18d-author-count-diagnostic-extras-20260917.log=
+    (29054 bytes). Actual final package formatting passes in
+    =ex18d-author-count-diagnostic-format-20260917.log= (zero bytes). The latest
+    negative-control case log is =ah-extras-publisher_lock_failure_stage-xBjlTB.log=
+    (371 bytes) under the same persistent test-log directory above. Production
+    modules are unchanged since the passing strict Clippy/hooks; only the test's
+    error logging/assertion message and this ledger differ. No final-delta Clippy,
+    hooks or macOS execution is inferred from the earlier checks.
+
+    Independent review strengthens the negative control by comparing the returned
+    I/O kind and raw OS code against a separate real no-follow lock-file open
+    at the same directory obstruction. Native control observes
+    =PermissionDenied= and =Some(5)=; no platform-specific code is hard-coded in
+    the assertion. The complete package passes before mutation (113/113, zero
+    skips) in =ex18d-review-strengthened-extras-20260917.log= (29054 bytes).
+    Four independently compiled source mutants are killed by the intended
+    runtime assertions: removing the operation label; stringifying away the
+    I/O source; changing the source kind to =Other=; and preserving its kind but
+    dropping the raw OS code. Each selects and actually fails one test, with
+    25 unrelated cases filtered out, and exits 100 after normal PostgreSQL
+    shutdown. No setup, compilation, empty-selection or timeout failure counts
+    as a kill. Full suite logs under =D:/ah/repro-support/= are
+    =ex18d-review-mutant-missing-label-20260917.log= (5237 bytes),
+    =ex18d-review-mutant-string-source-20260917.log= (5153 bytes),
+    =ex18d-review-mutant-wrong-kind-20260917.log= (5175 bytes), and
+    =ex18d-review-mutant-lost-raw-code-20260917.log= (5164 bytes). Their matching
+    =-junit-= extraction logs and unique persistent case logs retain the exact
+    assertion failures. The tests are not weakened or ignored for any mutant.
+
+    Production source is restored exactly after every mutant. Final restored
+    native Extras passes 113/113 with zero skips in 8.218 seconds and normal
+    PostgreSQL shutdown: =ex18d-review-restored-extras-20260917.log= (29054 bytes).
+    The final negative-control case log is
+    =ah-extras-publisher_lock_failure_stage-b821UL.log= (435 bytes) in the
+    persistent test-log directory above. Actual package Rustfmt passes in
+    =ex18d-review-restored-format-20260917.log= (zero bytes). Strict final-delta
+    =cargo clippy --locked -p ah-extras --all-targets -- -D warnings= passes in
+    =ex18d-review-restored-clippy-20260917.log= (416 bytes); only the existing
+    sqlx-postgres future-version advisory remains. Final normal Windows hooks
+    pass all eight applicable checks (eleven have no matching files), including
+    both-workspace Clippy and fresh-CLI structural Org checks, in
+    =ex18d-review-final-hooks-20260917.log= (1539 bytes). Full spec lint still
+    fails on the same three unchanged vendor README errors in
+    =ex18d-review-specs-20260917.log= (42791 bytes); later phases are not claimed.
+    Fresh-CLI test/path checking passes this campaign plan but reports 38
+    unchanged reference errors in the broader Extras milestone file
+    (=ex18d-review-ledger-pointers-20260917.log=, 2744 bytes). No macOS fix or
+    current full root/platform/Unix/required-CI acceptance is inferred.
+
+*** Key Source Files
+    - crates/ah-extras/src/market.rs - Registry publication I/O diagnostics.
+    - crates/ah-extras/src/payload.rs - Held-handle and materialization diagnostics.
+    - crates/ah-extras/tests/verified_payload.rs - Real filesystem negative and signed positive controls.
+
+*** Outstanding Tasks
+    - [x] Finish scoped native author tests, actual formatting and the accurately
+      scoped earlier-delta strict Clippy/normal hook evidence recorded above.
+    - [x] Complete independent review, four semantic mutation kills, restored
+      package tests and final normal Windows hooks without weakening assertions.
+    - [ ] Obtain parent acceptance and publish the diagnostic candidate for macOS
+      CI, then proceed with EX18e typed Active Proxy Extra packaging.
+    - [ ] Use the operation-level macOS failure to establish and fix the cause;
+      retain the strict concurrency oracle and qualify the correction on macOS.
+    - [ ] Current full root/platform, Unix/CI, protected-dev landing and original
+      EX18 authenticated install/grant/runtime acceptance remain open.
+
 ** SYNC4: Bounded non-Rust upstream follow-up
    :PROPERTIES:
    :status: in_progress
@@ -74,7 +235,7 @@
       without conflicts, retaining the exact =85c20fd= platform checkout.
     - [x] Independently review the twelve upstream paths and retained campaign
       changes and qualify the applicable bounded native gates.
-    - [ ] Publish the accepted signed merge; required CI and landing remain open.
+    - [x] Publish the accepted signed merge; required CI and landing remain open.
 
 *** Implementation Details
     The upstream delta updates guarded test recipes, native development tools,
@@ -181,7 +342,10 @@
       status: passing author and independent reviewer, six actual cases
 
 *** Outstanding Tasks
-    - [ ] Independent review and signed publication; required CI remains open.
+    - [ ] Required CI and protected-dev landing remain open. Parent acceptance,
+      normal signed commit hooks and publication completed as
+      =7d4bc4bdb8ad4edcdad6e07d83983a67ad349a6e= in PR546. The preceding pending
+      publication notes describe the earlier review boundary, not current status.
 
 ** SYNC3: Upstream integration after EX18c
    :PROPERTIES:

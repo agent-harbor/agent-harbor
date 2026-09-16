@@ -435,9 +435,16 @@ impl Registry {
             toml::to_string_pretty(registry).context("failed to serialize publishers.toml")?;
         // Registration holds the registry lock. Atomic replacement ensures a
         // crash cannot expose a truncated trust anchor to concurrent readers.
-        let mut staged = tempfile::NamedTempFile::new_in(&self.root)?;
-        staged.write_all(text.as_bytes())?;
-        staged.as_file().sync_all()?;
+        let mut staged = tempfile::NamedTempFile::new_in(&self.root).with_context(|| {
+            format!(
+                "create staged publisher trust anchor in {}",
+                self.root.display()
+            )
+        })?;
+        staged
+            .write_all(text.as_bytes())
+            .context("write staged publisher trust anchor")?;
+        staged.as_file().sync_all().context("sync staged publisher trust anchor")?;
         staged
             .persist(self.publishers_path())
             .map_err(|error| error.error)
@@ -471,7 +478,18 @@ impl Registry {
     ) -> Result<PublishedArtifact> {
         // A public Extra has mutable typed fields. Neither that object nor a
         // previously loaded path is authority to sign a different byte tree.
-        let snapshot = PayloadSnapshot::capture(src_dir)?;
+        let snapshot = PayloadSnapshot::capture(src_dir).map_err(|error| {
+            // Keep typed payload/policy diagnostics intact while distinguishing
+            // raw directory-enumeration errors from later publication I/O.
+            if error.is::<std::io::Error>() {
+                error.context(format!(
+                    "capture Extra publish source {}",
+                    src_dir.display()
+                ))
+            } else {
+                error
+            }
+        })?;
         let captured = snapshot.extra();
         if captured.version_identity() != extra.version_identity()
             || captured.raw_manifest() != extra.raw_manifest()
@@ -483,12 +501,16 @@ impl Registry {
         validate_registry_component(&identity.name)?;
         validate_registry_component(&identity.version)?;
         self.load_publishers()?.validate_designation(&publisher.designation())?;
-        std::fs::create_dir_all(&self.root)?;
+        std::fs::create_dir_all(&self.root)
+            .with_context(|| format!("create Extra registry root {}", self.root.display()))?;
         let root = open_root(&self.root)?;
         match root.create_dir(&identity.name) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("create Extra name directory {}", identity.name));
+            }
         }
         let name_dir = child_dir(&root, &identity.name)?;
         // mkdir is the atomic no-clobber reservation, NOT an exists check.

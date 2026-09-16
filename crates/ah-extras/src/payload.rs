@@ -124,7 +124,10 @@ fn check_metadata(metadata: &cap_std::fs::Metadata, directory: bool) -> Result<(
 pub(crate) fn open_root(path: &Path) -> Result<Dir> {
     let root = Dir::open_ambient_dir(path, cap_std::ambient_authority())
         .with_context(|| format!("open Extra root {}", path.display()))?;
-    check_metadata(&root.dir_metadata()?, true)?;
+    check_metadata(
+        &root.dir_metadata().context("inspect Extra root handle")?,
+        true,
+    )?;
     Ok(root)
 }
 
@@ -133,13 +136,18 @@ pub(crate) fn child_dir(parent: &Dir, name: &str) -> Result<Dir> {
     let child = parent
         .open_dir_nofollow(name)
         .with_context(|| format!("open no-follow payload directory {name}"))?;
-    check_metadata(&child.dir_metadata()?, true)?;
+    check_metadata(
+        &child
+            .dir_metadata()
+            .with_context(|| format!("inspect payload directory {name}"))?,
+        true,
+    )?;
     Ok(child)
 }
 
 fn parent_dir(root: &Dir, path: &str, create: bool) -> Result<(Dir, String)> {
     let mut components = path.split('/').peekable();
-    let mut parent = root.try_clone()?;
+    let mut parent = root.try_clone().context("clone payload parent handle")?;
     while let Some(component) = components.next() {
         validate_component(component)?;
         if components.peek().is_none() {
@@ -149,7 +157,10 @@ fn parent_dir(root: &Dir, path: &str, create: bool) -> Result<(Dir, String)> {
             match parent.create_dir(component) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("create payload parent directory {component}"));
+                }
             }
         }
         parent = child_dir(&parent, component)?;
@@ -226,10 +237,18 @@ pub(crate) fn write_new(root: &Dir, path: &str, bytes: &[u8]) -> Result<()> {
 pub(crate) fn publisher_lock(root: &Dir) -> Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).follow(FollowSymlinks::No);
-    let file = root.open_with(".publishers.lock", &options)?;
-    check_metadata(&file.metadata()?, false)?;
+    let file = root
+        .open_with(".publishers.lock", &options)
+        .context("open publisher registration lock .publishers.lock")?;
+    check_metadata(
+        &file
+            .metadata()
+            .context("inspect publisher registration lock .publishers.lock")?,
+        false,
+    )?;
     let file = file.into_std();
-    fs2::FileExt::lock_exclusive(&file)?;
+    fs2::FileExt::lock_exclusive(&file)
+        .context("acquire exclusive publisher registration lock .publishers.lock")?;
     Ok(file)
 }
 
@@ -237,8 +256,11 @@ fn write_new_mode(root: &Dir, path: &str, bytes: &[u8], executable: bool) -> Res
     let (parent, name) = parent_dir(root, path, true)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true).follow(FollowSymlinks::No);
-    let mut file = parent.open_with(name, &options)?;
-    file.write_all(bytes)?;
+    let mut file = parent
+        .open_with(name, &options)
+        .with_context(|| format!("create new payload file {path}"))?;
+    file.write_all(bytes)
+        .with_context(|| format!("write new payload file {path}"))?;
     #[cfg(unix)]
     {
         use cap_std::fs::PermissionsExt;
@@ -248,11 +270,12 @@ fn write_new_mode(root: &Dir, path: &str, bytes: &[u8], executable: bool) -> Res
             0o755
         } else {
             0o644
-        }))?;
+        }))
+        .with_context(|| format!("set new payload file permissions {path}"))?;
     }
     #[cfg(not(unix))]
     let _ = executable;
-    file.sync_all()?;
+    file.sync_all().with_context(|| format!("sync new payload file {path}"))?;
     Ok(())
 }
 
@@ -471,7 +494,7 @@ impl PayloadSnapshot {
 
     pub(crate) fn materialize(&self, root: &Dir) -> Result<()> {
         ensure!(
-            root.entries()?.next().is_none(),
+            root.entries().context("enumerate payload destination")?.next().is_none(),
             "payload destination must be empty"
         );
         for directory in &self.directories {
@@ -481,7 +504,9 @@ impl PayloadSnapshot {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     child_dir(&parent, &name)?;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(e).with_context(|| format!("create payload directory {directory}"));
+                }
             }
         }
         for (path, bytes) in &self.files {

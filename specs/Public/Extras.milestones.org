@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Publish the reviewed EX18c candidate, diagnose the macOS registration failure and qualify current root/platform/Unix/CI after upstream sync; then implement authenticated persisted grants, typed adapters, CLI/REST and runtime projections. EX18–EX20 remain open.
+  :next_steps: Obtain parent acceptance and publish independently reviewed registration diagnostics, then implement EX18e typed Active Proxy Extra packaging while obtaining the actual macOS failing operation and qualifying a correction. SYNC4 is signed and published, not landed. Continue authenticated persisted grants, CLI/REST and runtime projections without waiving current root/platform/Unix/CI gates. EX18–EX20 remain open.
   :last_updated: 2026-09-17
   :current_milestone: EX18
-  :executive_summary: EX18c review: 112 Extras, 14 crypto, five consumers and nine mutant kills. Full-suite/Unix/CI and EX18 install/runtime remain open.
+  :executive_summary: EX18d native review: 113 Extras, four mutant kills and normal hooks pass; macOS cause and EX18 install/runtime remain open.
   :END:
 
 * Introduction
@@ -3137,6 +3137,33 @@
     native hooks pass. Eight hooks have no matching files. No hook edits source;
     the full spec gate still reports its three unchanged vendor diagnostics.
     Candidate commit authorization does not waive any original acceptance gate.
+
+    EX18d (2026-09-17) adds diagnostic context only for the unresolved macOS
+    concurrent-registration ENOENT. The pinned no-follow/open implementation
+    and Apple sources do not establish its cause. A real lock-path obstruction
+    tests the operation label, original I/O source and failed-generation
+    isolation, with a genuinely signed next-generation positive control.
+    Concurrency assertion conditions, no-follow/hard-link policy and signed bytes
+    are unchanged; no retries or speculative race correction are introduced.
+    The count assertion now reports bounded errors as well, after current-head
+    macOS CI failed with six successes instead of eight before individual errors
+    were visible. Final native Extras and formatting pass (113/113, zero skips);
+    strict Clippy and normal hooks passed before that assertion-message-only
+    delta. Exact author/reviewer gate provenance and the pending operation-level
+    macOS rerun are tracked in the campaign ledger. SYNC4's signed
+    =7d4bc4bdb8ad4edcdad6e07d83983a67ad349a6e= is published in PR546, not landed.
+
+    Independent EX18d review strengthens the lock-open negative control with a
+    separate real filesystem error, comparing both its kind and raw OS code.
+    Four real source mutants fail at the intended label, source-preservation,
+    error-kind and raw-code assertions; production is restored after each.
+    Restored native Extras passes 113/113 with zero skips and actual package
+    Rustfmt, strict all-target crate Clippy and final normal Windows hooks pass.
+    Full spec lint and this file's stronger test/path-reference checks retain
+    their existing errors; exact scope is recorded in the campaign ledger.
+    Operation-level macOS evidence remains pending. Diagnostic publication is followed by
+    EX18e typed Active Proxy Extra packaging while that macOS evidence is obtained;
+    the cause, actual correction and original full acceptance gates remain open.
 
 *** Key Source Files
     - crates/ah-extras/src/capability.rs - Strict typed envelope and four-way resolver.

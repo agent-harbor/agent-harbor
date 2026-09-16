@@ -704,6 +704,81 @@ fn concurrent_publishers_reserve_one_generation_without_clobber() {
 }
 
 #[test]
+fn test_publisher_lock_failure_reports_stage_and_keeps_generation_hidden() {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+
+    support::logged("publisher_lock_failure_stage", |log| {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("source");
+        fixture(&source)?;
+        let market = temporary.path().join("market");
+        let lock = market.join(".publishers.lock");
+        // A real directory forces the lock-file open to fail on every host.
+        // It neither mocks successful registration nor depends on a race.
+        fs::create_dir_all(&lock)?;
+        // Measure the host's actual error with the same no-follow filesystem
+        // operation, rather than hard-coding a Unix or Windows error code.
+        let control_error = {
+            let root = cap_std::fs::Dir::open_ambient_dir(&market, cap_std::ambient_authority())?;
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true).write(true).create(true).follow(FollowSymlinks::No);
+            root.open_with(".publishers.lock", &options).unwrap_err()
+        };
+        writeln!(
+            log,
+            "control lock error: kind={:?}; raw_os_error={:?}",
+            control_error.kind(),
+            control_error.raw_os_error()
+        )?;
+        let registry = Registry::new(&market);
+        let publisher = PublisherIdentity::from_seed("publisher", [17; 32]);
+        let error = registry.publish(&load_extra(&source)?, &source, &publisher).unwrap_err();
+        writeln!(log, "lock open failure: {error:#}")?;
+        assert_eq!(
+            error.to_string(),
+            "open publisher registration lock .publishers.lock"
+        );
+        let source_error = error
+            .downcast_ref::<std::io::Error>()
+            .expect("lock-open diagnostic must preserve the original I/O source");
+        assert_eq!(source_error.kind(), control_error.kind());
+        assert_eq!(source_error.raw_os_error(), control_error.raw_os_error());
+        assert!(market.join("mixed/1.0.0").is_dir());
+        assert!(!market.join("publishers.toml").exists());
+        assert!(!market.join("mixed/1.0.0/extra.sig").exists());
+        assert!(registry.versions("mixed").is_empty());
+        assert!(registry.list_published()?.is_empty());
+        assert!(registry.resolve_version("mixed", Some("1.0.0")).is_err());
+        assert!(registry.verify("mixed", "1.0.0").is_err());
+
+        // Removing only the deliberate obstruction allows a new generation;
+        // the failed generation remains reserved and cannot be overwritten.
+        fs::remove_dir(&lock)?;
+        let error = registry.publish(&load_extra(&source)?, &source, &publisher).unwrap_err();
+        writeln!(log, "failed generation remains reserved: {error:#}")?;
+        assert!(error.to_string().contains("immutable Extra version"));
+        fs::write(
+            source.join("extra.toml"),
+            MANIFEST.replace("1.0.0", "1.0.1"),
+        )?;
+        let published = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+        let verified = registry.verify("mixed", "1.0.1")?;
+        assert_eq!(verified.identity(), &published.identity);
+        assert_eq!(
+            verified.publisher_key(),
+            publisher.designation().ed25519_public
+        );
+        assert_eq!(verified.authenticated_publisher_id(), Some("publisher"));
+        assert_eq!(registry.versions("mixed"), vec!["1.0.1"]);
+        writeln!(
+            log,
+            "new signed generation verifies; failed generation remains hidden"
+        )?;
+        Ok(())
+    });
+}
+
+#[test]
 fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
     support::logged("concurrent_publisher_registration", |log| {
         for same_account in [true, false] {
@@ -744,7 +819,20 @@ fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
             let registry = Registry::new(&market);
             let successes = outcomes.iter().filter(|(_, _, result)| result.is_ok()).count();
             writeln!(log, "same_account={same_account}; successes={successes}")?;
-            assert_eq!(successes, if same_account { 1 } else { 8 });
+            // The count can fail before the per-outcome assertions. Retain all
+            // full errors first and expose bounded diagnostics in CI's panic.
+            let mut failures = Vec::new();
+            for (version, _, result) in &outcomes {
+                if let Err(error) = result {
+                    writeln!(log, "refused {version}: {error}")?;
+                    failures.push(format!("version={version}; error={error:.512}"));
+                }
+            }
+            assert_eq!(
+                successes,
+                if same_account { 1 } else { 8 },
+                "same_account={same_account}; failed publications: {failures:?}"
+            );
             for (version, designation, result) in outcomes {
                 match result {
                     Ok(published) => {
@@ -754,7 +842,6 @@ fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
                         assert_eq!(verified.publisher_id(), designation.publisher_id);
                     }
                     Err(error) => {
-                        writeln!(log, "refused {version}: {error}")?;
                         assert!(
                             same_account && error.contains("different key"),
                             "same_account={same_account}; version={version}; unexpected publish error: {error:.512}"
