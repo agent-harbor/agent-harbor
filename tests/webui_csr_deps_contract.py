@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "nix/webui-csr.nix"
-EXPECTED_FINGERPRINT = "76842d42564df03856ad27ecd0360fd9d84bfe0ebd193da7ee3556506440280f"
+EXPECTED_FINGERPRINT = "e7eb196ae5ecfad16bfe5ddd9633b526bcaa53a38288d0496bec6502f4b53c32"
 EXPECTED_CACHE_HASH = "sha256-SRBkPgXTrskTEs1HW6lTDUOIx2zazUg11DN716zi+OM="
 
 
@@ -105,6 +105,7 @@ def validate(source: str) -> None:
         "printf '\\n%s\\n' ${lib.escapeShellArg dependencyArchitecturesRc} >> \"$out/.yarnrc.yml\"",
         "${copyMemberManifests}",
         'cp ${inputs.platform}/package.json "$out/platform/package.json"',
+        'cp -a ${../.yarn} "$out/.yarn"',
     ):
         require_once(deps_source, fragment)
     ordered = (
@@ -220,6 +221,7 @@ def hostile_mutations(source: str) -> int:
         ('export YARN_ENABLE_NETWORK=false', 'export YARN_ENABLE_NETWORK=true'),
         ('cp -r ${webui-csr-deps} ./.yarn-cache', ': # skip cache'),
         ('src = webuiDepsSrc;', 'src = webuiBuildSrc;'),
+        ('cp -a ${../.yarn} "$out/.yarn"', ': # skip vendored yarn'),
     )
     rejected = 0
     for needle, replacement in mutants:
