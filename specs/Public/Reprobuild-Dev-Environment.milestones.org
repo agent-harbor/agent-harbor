@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish M1 — reduce scripts/run-test-suite.sh's PATH assumptions, then widen from one crate to the full `just test-rust` selector. M0's remaining deliverable is creating the reprobuild-llm-agent-packages repository, which needs an owner's go-ahead. M8 has gained a structural deliverable: tool realizations are fetched from upstream by URL+digest and never consult the shared binary cache, so nothing this campaign provisions is currently cache-substitutable.
+  :next_steps: Finish M1 — widen from one crate to the full `just test-rust` selector. Then M6: the agent catalog exists and holds one worked vendor realization, so the next step there is the from-source tier for the five source-available agents. M8 has gained a structural deliverable that gates the campaign's cache goal: tool realizations are fetched from upstream by URL+digest and never consult the shared binary cache.
   :last_updated: 2026-09-16
   :current_milestone: M1
-  :executive_summary: M1 proves out: 702 ah-core tests pass and ah-cli builds under the dev env with env.ps1 never sourced. Cache substitution for provisioned tools is an open engine gap.
+  :executive_summary: M0 done; M1 proves out — 702 ah-core tests pass and ah-cli builds under the dev env with env.ps1 never sourced. Cache substitution for provisioned tools is an open engine gap.
   :END:
 
 * Introduction
@@ -78,7 +78,7 @@
 
 ** M0: Catalog plumbing and a dev env that activates
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -92,11 +92,14 @@
           =reprobuild-nix-packages/config.nims= already resolve
           =../reprobuild-packages=, so the two published catalogs do not
           typecheck in a workspace that enables =reprobuild= alone.
-    - [ ] Create =reprobuild-llm-agent-packages= through the workspace
+    - [X] Create =reprobuild-llm-agent-packages= through the workspace
           manifest tooling, with mainline =dev= and a public repository
-          description. NOT DONE — creating a repository in the
-          =metacraft-labs= organisation is an irreversible, outward-facing
-          act and is waiting on an owner's go-ahead.
+          description. Seeded with six coding-agent interfaces, the catalog
+          contract in its =AGENTS.md=, one worked vendor-binary realization
+          (claude-code across six platform slices), a machine-readable
+          upstream inventory, and passing conformance tests. Declared in
+          the =reprobuild= and =agent-harbor= projects via
+          =repro ws repos add=.
     - [X] Add =agent-harbor= to the workspace project definition so the repo
           and its =platform= submodule are declared rather than cloned by
           hand. The project manifest already existed; it is now enabled in
@@ -151,8 +154,6 @@
     - ../reprobuild/libs/repro_dev_env_engine/src/repro_dev_env_engine.nim — interface path and provisioning-mode resolution
 
 *** Outstanding Tasks
-    - [ ] Create the `reprobuild-llm-agent-packages` repository (needs an
-          owner's go-ahead).
     - [ ] Decide whether `repro dev-env export` should apply tool ops, and
           what that means for the deactivation tamper seal.
     - [ ] Write `repro.lock` once the bill of materials is complete.
@@ -375,7 +376,7 @@
 
 ** M6: Coding-agent packages
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M0
    :complexity: large
    :external_prereqs: Reprobuild-LLM-Agent-Packages
@@ -388,18 +389,24 @@
    federated catalog.
 
 *** Deliverables
+    - [X] Create the catalog repository and its contract (shared with M0).
     - [ ] Define the coding-agent CLI interface taxonomy: executable, config
           directory, credential file, model-provider capability, and ACP/MCP
-          protocol members.
+          protocol members. The executable member is declared for six agents;
+          the config, credential, capability and protocol members are not.
     - [ ] From-source realizations where upstream permits — Codex CLI, Gemini
           CLI, Qwen Code, Goose, OpenCode — built from canonical upstream
           source and a locked dependency graph rather than repacked release
           binaries.
     - [ ] Pinned vendor-binary realizations for the binary-only agents, Claude
           Code first, with self-update disabled so upgrades happen through a
-          catalog lock refresh.
+          catalog lock refresh. Claude Code is pinned across six platform
+          slices at 2.1.170; disabling its self-update path is NOT done, and
+          the catalog's own contract requires it.
     - [ ] Keep non-redistributable payloads fetch-on-user-behalf and out of
           the shared cache, enforced by policy rather than by documentation.
+          The policy is written into the catalog's AGENTS.md and the
+          claude-code recipe; nothing enforces it mechanically yet.
     - [ ] Retire the =CLAUDE_CODE_SHA256_*=, =CODEX_SHA256_*=,
           =OPENCODE_SHA256_*=, and =GOOSE_SHA256_*= blocks from
           =toolchain-versions.env= as each agent lands.
