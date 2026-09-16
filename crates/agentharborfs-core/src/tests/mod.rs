@@ -9,6 +9,12 @@ mod unix;
 
 mod case_sensitivity;
 
+/// Windows copy-up ladder (clone → bounded copy →
+/// `FORWARDING_UNAVAILABLE`) and reflink-aware backstore placement.
+/// Compiled everywhere so the placement assertions that are not
+/// Windows-specific still run; the clone witnesses are `cfg(windows)`.
+mod windows_reflink_copy_up;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,
