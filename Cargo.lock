@@ -1138,6 +1138,7 @@ dependencies = [
  "ah-credentials-tests",
  "ah-daemon",
  "ah-devcontainer",
+ "ah-device-id",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-enroll-config",
@@ -1742,6 +1743,21 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "ah-device-id"
+version = "0.5.0"
+dependencies = [
+ "blake3",
+ "gethostname 0.5.0",
+ "hex",
+ "libc",
+ "rand_core 0.6.4",
+ "serde",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]

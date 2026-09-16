@@ -87,6 +87,11 @@ members = [
   # Workspace template materialization for delegated agents (Phase F.3)
   "crates/ah-delegated-agent-workspace",
   "crates/ah-devcontainer",
+  # Fleet Connect M0: stable per-host device identity (Executor-Enrollment.md §2.4.3).
+  # Deliberately its own crate rather than a module of ah-domain-types: that crate
+  # is a dependency of ~75 others, and the platform probing + blake3/rand deps here
+  # have no business invalidating all of them.
+  "crates/ah-device-id",
   "crates/ah-domain-types",
   # Egress broker — agent-requests-a-domain ask→approve→grant (Egress-Broker spec)
   "crates/ah-egress-broker",
@@ -391,6 +396,7 @@ ah-daemon = { path = "./crates/ah-daemon" }
 ah-delegated-agent-session = { path = "./crates/ah-delegated-agent-session" }
 ah-delegated-agent-workspace = { path = "./crates/ah-delegated-agent-workspace" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
+ah-device-id = { path = "./crates/ah-device-id" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-egress-broker = { path = "./crates/ah-egress-broker" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }

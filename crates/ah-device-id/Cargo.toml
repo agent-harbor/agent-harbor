@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-device-id"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Stable per-host, per-user device identity for Agent Harbor fleet membership (Executor-Enrollment.md §2.4.3)"
+
+[dependencies]
+# The derivation is `blake3(host_machine_id ‖ os_user_id ‖
+# "agent-harbor/device/v1")` truncated to 128 bits and hex-rendered.
+blake3 = { workspace = true }
+# The human-facing device name defaults to this host's name.
+gethostname = { workspace = true }
+hex = { workspace = true }
+# `OsRng` backs the persisted random fallback used on hosts with no readable
+# platform machine id.
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# The tests inject temp state directories and machine-id fixtures instead of
+# touching real system locations.
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

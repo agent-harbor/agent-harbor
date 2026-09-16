@@ -60,6 +60,57 @@ pub enum EnrollmentState {
     Paused,
 }
 
+/// Who created an enrollment row (Executor-Enrollment.md §2.4.4).
+///
+/// The distinction is load-bearing in exactly three places:
+///
+/// * **Reconciliation** — the daemon may add, disconnect and wipe [`Auto`]
+///   rows on its own authority, but MUST never touch an [`Operator`] row: a
+///   human asserted that host is part of the fleet.
+/// * **Presence semantics** — an [`Auto`] executor going `Lost` is the
+///   expected outcome of closing a laptop and MUST NOT raise the operator
+///   alert an [`Operator`] executor's disappearance raises.
+/// * **Display** — `ah enroll list` tags the row so it is obvious which
+///   enrollments the user manages and which the daemon manages for them.
+///
+/// [`Operator`]: EnrollmentSource::Operator
+/// [`Auto`]: EnrollmentSource::Auto
+///
+/// `Operator` is the default so an `enrollments.toml` written before this
+/// field existed loads unchanged — every such row was, by construction,
+/// written by `ah enroll install`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EnrollmentSource {
+    /// Written by a human through `ah enroll install` (§2.3).
+    #[default]
+    Operator,
+    /// Written by the per-user daemon on the signed-in user's behalf (§2.4).
+    Auto,
+}
+
+impl EnrollmentSource {
+    /// Lowercase wire/display spelling, matching the TOML representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EnrollmentSource::Operator => "operator",
+            EnrollmentSource::Auto => "auto",
+        }
+    }
+
+    /// True when the row is daemon-owned and therefore fair game for
+    /// reconciliation (§2.4.4).
+    pub fn is_daemon_owned(&self) -> bool {
+        matches!(self, EnrollmentSource::Auto)
+    }
+}
+
+impl std::fmt::Display for EnrollmentSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A single enrollment row inside [`EnrollmentRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentEntry {
@@ -177,12 +228,24 @@ pub struct EnrollmentEntry {
 
     #[serde(default)]
     pub state: EnrollmentState,
+
+    /// Provenance of this row (Executor-Enrollment.md §2.4.4). Absent in
+    /// files written before Fleet Connect M0, which
+    /// [`EnrollmentSource::default`] reads back as
+    /// [`EnrollmentSource::Operator`] — the only thing those files could have
+    /// contained.
+    #[serde(default)]
+    pub source: EnrollmentSource,
 }
 
 impl EnrollmentEntry {
-    /// New active enrollment with defaults (SPIFFE provider, no extra
-    /// paths). Callers add the rest of the fields via the setter
+    /// New active operator enrollment with defaults (SPIFFE provider, no
+    /// extra paths). Callers add the rest of the fields via the setter
     /// methods or by direct mutation.
+    ///
+    /// The row is [`EnrollmentSource::Operator`] because this is the shape
+    /// `ah enroll install` writes; the daemon's rows go through
+    /// [`Self::with_source`].
     pub fn new(name: impl Into<String>, remote_server: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -199,7 +262,19 @@ impl EnrollmentEntry {
             identity_exec_command: None,
             bootstrap_source: None,
             state: EnrollmentState::Active,
+            source: EnrollmentSource::Operator,
         }
+    }
+
+    /// Builder form of [`Self::source`], for the daemon's `auto` rows.
+    pub fn with_source(mut self, source: EnrollmentSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// True when the daemon owns this row and may reconcile it (§2.4.4).
+    pub fn is_daemon_owned(&self) -> bool {
+        self.source.is_daemon_owned()
     }
 }
 
@@ -420,8 +495,52 @@ impl EnrollmentRegistry {
 
 #[cfg(test)]
 mod tests {
+    // `use super::*` already brings the module's `std::io::Write` into scope,
+    // which is what the `writeln!`s in `TestLog` need.
     use super::*;
     use tempfile::tempdir;
+
+    /// Per-test log file (CLAUDE.md test-output convention): the narrative
+    /// goes to disk, the console stays quiet on success, and a failure prints
+    /// the log's path and size.
+    struct TestLog {
+        path: PathBuf,
+        file: fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos();
+            let dir = PathBuf::from("target/test-logs/ah-enroll-config");
+            fs::create_dir_all(&dir).expect("create enroll-config test log dir");
+            let path = dir.join(format!("{name}-{}-{stamp}.log", std::process::id()));
+            let mut file = fs::File::create(&path).expect("create enroll-config test log");
+            writeln!(file, "test={name}").expect("write enroll-config test log header");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write enroll-config test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = self.file.flush();
+                let size = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
 
     #[test]
     fn round_trip_empty_registry() {
@@ -472,6 +591,122 @@ mod tests {
         let mut registry = EnrollmentRegistry::default();
         let err = registry.set_default("ghost").unwrap_err();
         assert!(matches!(err, RegistryError::NotFound(_)));
+    }
+
+    /// Fleet Connect M0 verification: "A registry containing both operator and
+    /// auto rows round-trips through load/upsert/save with sources preserved
+    /// and legacy rows defaulting to operator."
+    ///
+    /// @tag fleet-connect
+    /// @spec specs/Public/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
+    #[test]
+    fn test_enrollment_registry_roundtrips_source_field() {
+        let mut log = TestLog::new("test_enrollment_registry_roundtrips_source_field");
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("enrollments.toml");
+
+        // A pre-M0 file: no `source` key anywhere. Every such row was written
+        // by `ah enroll install`, so it must load as `operator`.
+        let legacy = r#"
+version = 1
+default = "legacy"
+
+[[enrollment]]
+name = "legacy"
+remote-server = "https://legacy.example"
+"#;
+        fs::write(&path, legacy).expect("seed legacy registry");
+        let mut registry = EnrollmentRegistry::load_or_default(&path).expect("load legacy");
+        log.record(format!("legacy loaded: {registry:?}"));
+        assert_eq!(
+            registry.get("legacy").unwrap().source,
+            EnrollmentSource::Operator,
+            "a row written before the field existed must default to operator"
+        );
+        assert!(!registry.get("legacy").unwrap().is_daemon_owned());
+
+        // The daemon adds one of its own rows through the same upsert path.
+        registry.upsert(
+            EnrollmentEntry::new("auto-row", "https://fleet.example")
+                .with_source(EnrollmentSource::Auto),
+        );
+        // ...and an operator adds a second explicit one.
+        registry.upsert(EnrollmentEntry::new("operator-row", "https://ops.example"));
+        registry.save_atomic(&path).expect("save mixed registry");
+
+        let serialized = fs::read_to_string(&path).expect("read back");
+        log.record(format!("serialized:\n{serialized}"));
+        assert!(
+            serialized.contains(r#"source = "auto""#),
+            "the auto row's provenance must be written out, got:\n{serialized}"
+        );
+        assert_eq!(
+            serialized.matches(r#"source = "operator""#).count(),
+            2,
+            "both operator rows must carry an explicit provenance, got:\n{serialized}"
+        );
+
+        let reloaded = EnrollmentRegistry::load_or_default(&path).expect("reload");
+        log.record(format!("reloaded: {reloaded:?}"));
+        assert_eq!(reloaded, registry, "the registry must round-trip unchanged");
+        assert_eq!(
+            reloaded.get("auto-row").unwrap().source,
+            EnrollmentSource::Auto
+        );
+        assert!(reloaded.get("auto-row").unwrap().is_daemon_owned());
+
+        // Operator rows must be untouched by the daemon's write.
+        for name in ["legacy", "operator-row"] {
+            let entry = reloaded.get(name).unwrap();
+            assert_eq!(
+                entry.source,
+                EnrollmentSource::Operator,
+                "the daemon's upsert disturbed operator row '{name}'"
+            );
+            assert!(!entry.is_daemon_owned());
+        }
+        assert_eq!(
+            reloaded.get("legacy").unwrap().remote_server,
+            "https://legacy.example",
+            "the pre-existing operator row must survive verbatim"
+        );
+        assert_eq!(reloaded.default.as_deref(), Some("legacy"));
+
+        // Re-upserting the auto row (a daemon restart re-writing its own row)
+        // keeps its provenance and still leaves the operator rows alone.
+        let mut reloaded = reloaded;
+        reloaded.upsert(
+            EnrollmentEntry::new("auto-row", "https://fleet-2.example")
+                .with_source(EnrollmentSource::Auto),
+        );
+        reloaded.save_atomic(&path).expect("save after re-upsert");
+        let again = EnrollmentRegistry::load_or_default(&path).expect("reload after re-upsert");
+        log.record(format!("after re-upsert: {again:?}"));
+        assert_eq!(
+            again.get("auto-row").unwrap().source,
+            EnrollmentSource::Auto
+        );
+        assert_eq!(
+            again.get("auto-row").unwrap().remote_server,
+            "https://fleet-2.example"
+        );
+        assert_eq!(again.enrollments.len(), 3);
+        for name in ["legacy", "operator-row"] {
+            assert_eq!(again.get(name).unwrap().source, EnrollmentSource::Operator);
+        }
+
+        // §2.4.4's escape hatch: `ah enroll install` over an auto row promotes
+        // it to operator in place, and the promotion sticks across a save.
+        let mut again = again;
+        again.upsert(EnrollmentEntry::new("auto-row", "https://fleet-2.example"));
+        again.save_atomic(&path).expect("save after promotion");
+        let promoted = EnrollmentRegistry::load_or_default(&path).expect("reload after promotion");
+        log.record(format!("after promotion: {promoted:?}"));
+        assert_eq!(
+            promoted.get("auto-row").unwrap().source,
+            EnrollmentSource::Operator,
+            "`ah enroll install` over an auto row must promote it to operator"
+        );
     }
 
     #[cfg(unix)]

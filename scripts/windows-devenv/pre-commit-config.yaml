@@ -22,13 +22,12 @@ repos:
 
       - id: check-added-large-files
         name: check added large files (>1MB)
-        entry: >-
-          bash -lc 'set -e; limit=1048576; rc=0; for f in "$@"; do [ -f "$f" ] ||
-          continue; sz=$(wc -c < "$f" | tr -d " "); if [ "$sz" -gt "$limit" ];
-          then echo "File too large: $f ($sz bytes)"; rc=1; fi; done; exit $rc' --
+        # Share the content-bound vendored artifact policy with POSIX hooks.
+        entry: python3 scripts/hooks/check-added-large-files.py
         language: system
         pass_filenames: true
-        exclude: '^third_party/detours-rs/Detours/'
+        # Match the POSIX exemption for the root lockfile, not nested namesakes.
+        exclude: '(^third_party/detours-rs/Detours/|^yarn\.lock$)'
 
       - id: markdownlint-fix
         name: markdownlint-cli2 (fix)

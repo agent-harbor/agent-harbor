@@ -3527,6 +3527,10 @@ test-milestone-hook-target-contract:
 test-extras-ci-coverage-contract:
     @bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"
 
+# Exercise the real shared hook, including exact vendored-byte approval.
+test-large-file-hook:
+    @python3 "{{root-dir}}/tests/large_file_hook_tests.py"
+
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
 # and drive it with Chromium using a real DB-backed cookie session.

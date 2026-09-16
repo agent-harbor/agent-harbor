@@ -420,6 +420,10 @@ fn entry(name: &str, remote: &str) -> EnrollmentEntry {
         identity_exec_command: None,
         bootstrap_source: None,
         state: EnrollmentState::Active,
+        // These fixtures stand in for rows a human enrolled (§2.3); the
+        // daemon-owned `auto` provenance (§2.4.4) is exercised in
+        // `ah-enroll-config`'s registry round-trip test.
+        source: ah_enroll_config::EnrollmentSource::Operator,
     }
 }
 

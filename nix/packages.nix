@@ -1862,6 +1862,10 @@
           name = "ghcr.io/agent-harbor/agent-harbor";
           tag = "latest";
 
+          extraCommands = ''
+            mkdir -m 1777 -p tmp
+          '';
+
           copyToRoot = pkgs.buildEnv {
             name = "image-root";
             paths = [
@@ -1911,6 +1915,10 @@
       docker-image-admin-api = pkgs.dockerTools.buildImage {
         name = "ghcr.io/agent-harbor/ah-admin-api";
         tag = "latest";
+
+        extraCommands = ''
+          mkdir -m 1777 -p tmp
+        '';
 
         copyToRoot = pkgs.buildEnv {
           name = "admin-api-image-root";

@@ -154,6 +154,9 @@ jobs:
       - name: Verify complete Extras CI coverage
         run: just test-extras-ci-coverage-contract
 
+      - name: Verify content-bound large-file hook policy
+        run: just test-large-file-hook
+
       # Fail the merge on a lock file that does not satisfy `--locked`. This
       # is first because it is seconds long and because while it is broken
       # NOTHING in the workspace builds `--locked` — every later step in every

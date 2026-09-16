@@ -460,7 +460,7 @@ enrolled on terms they control rather than the daemon's.
 
 #### 2.4.5 Authorization: self-enrolling your own machine is not an admin action
 
-The operator flow gates `POST /api/v1/executors/enrollment-tokens` on
+The operator flow gates `POST /api/v1/executors/bootstrap-token` on
 `executor.admin` / `ManageExecutors` — correct, because it adds a machine to a
 **shared** fleet that other members' work may be scheduled onto.
 Self-enrollment is a different act with a different blast radius: the caller is

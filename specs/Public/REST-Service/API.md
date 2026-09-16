@@ -2579,7 +2579,7 @@ Endpoints for querying registered executor hosts and fleet availability.
   ```
 
   Response `200 OK` — the same shape the operator-facing
-  `POST /api/v1/executors/enrollment-tokens` returns:
+  `POST /api/v1/executors/bootstrap-token` returns:
 
   ```json
   {

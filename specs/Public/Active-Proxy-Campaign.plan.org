@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Publish the reviewed EX18c candidate and land only after required CI; diagnose the existing macOS registration failure, sync upstream and qualify the current root/platform epoch. Then implement authenticated persisted grants and install/runtime integration. Unix/full-suite gates remain open.
+  :next_steps: Review the upstream synchronization, diagnose the existing macOS registration failure and qualify the current root/platform epoch. EX18c is published in PR546, not landed. Then implement authenticated persisted grants and install/runtime integration. Unix/full-suite gates remain open.
   :last_updated: 2026-09-17
   :current_milestone: EX18c
   :executive_summary: EX18c review: 112 Extras, 14 crypto, five consumers and nine mutant kills; full-suite/Unix/CI and grant integration remain open.
@@ -62,6 +62,189 @@
   and aggregate Inbox/tray counts.
 
 * Milestones
+
+** SYNC3: Upstream integration after EX18c
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Publish independently reviewed, signed EX18c commit
+      =2bef8f39e524242a9f4283c5dade6e3a8c6d690b= to PR546.
+    - [x] Integrate fetched development mainline
+      =3fe65780ae78bf29760558827ae93c204737693b= and its exact clean platform
+      gitlink =85c20fd7248045480fc9f40b9ac4efe7a321459a=.
+    - [ ] Independently review merge resolutions and current-pin regression gates.
+    - [ ] Publish the accepted signed merge; required CI and mainline landing remain open.
+
+*** Implementation Details
+    This integration includes upstream device identity/enrollment, platform
+    TPWI M2, native development tools and vendored Yarn. The two merge conflicts
+    preserve the reviewed shared platform identity constants in the Nix oracle
+    and the distinction between historical and current-pin evidence in the
+    Org-Team plan. The constants advance together with the gitlink/lock; legacy
+    source identity and all rejecting assertions remain unchanged. Historical
+    logs are not proof of this new pin. No campaign production source was
+    modified by the merge resolution. Current-pin review is pending; neither
+    the known macOS registration failure nor historical broad root failures
+    are relabeled as fixed. No original campaign milestone is closed here.
+
+    Independent native review exposed an integration blocker: the existing
+    Windows large-file hook rejects upstream's 3004059-byte vendored Yarn
+    release. The parent-authored correction routes Windows through the existing
+    shared Python helper and permits only the exact reviewed repository-relative
+    filename, size and SHA256, not all Yarn files or a raised global size limit.
+    The new =just test-large-file-hook= gate executes both registered entries
+    against isolated real filesystem fixtures and is wired into required lint
+    CI. Five cases cover original bytes, changed bytes, wrong versions/paths,
+    an external-root copy, ordinary size boundaries and mixed argument lists;
+    every case retains its own full subprocess log. Initial author execution
+    passed in =D:/ah/repro-support/sync3-hook-author-gate-20260917.log=.
+    Earlier probes with WindowsApps Bash were invalid coverage, not
+    evidence that the original native hook accepted the oversized artifact.
+
+    Independent review killed four real helper mutants through the unchanged
+    fixture tests: omitting digest equality accepted changed bytes; ignoring
+    the reviewed filename accepted another Yarn version; raising the ordinary
+    limit accepted an unrelated oversized file; returning success immediately
+    for the approved artifact hid later oversized arguments. Every failure
+    reached a subprocess result assertion, not a setup error or timeout.
+    Unique logs are =D:/ah/repro-support/sync3-review-hook-mut-= with suffixes
+    =digest-20260917.log=, =path-20260917.log=, =size-20260917.log= and
+    =early-20260917.log=; they point to each retained full fixture log.
+    The exact helper SHA256 was restored to
+    =7D7BD7ED60A6A7E5B6037D12FF15CBA3065C96133BD0D7CA4205B83C785C9F57=.
+    Baseline and restored direct Just executions each pass all five cases,
+    exercising 22 subprocess calls across both registered commands. Evidence:
+    =sync3-review-hook-baseline-20260917.log= and
+    =sync3-review-hook-restored-20260917.log=, 69 bytes each.
+    The actual configured native size hook now passes on the real vendored
+    file (=sync3-review-yarn-size-restored-20260917.log=, 136 bytes); the old
+    native hook really failed with the 3004059-byte diagnostic
+    (=sync3-review-yarn-size-native-20260917.log=, 220 bytes). Full normal hooks
+    and signed publication still require their own acceptance.
+
+    The complete native hook run also rejected upstream's root =yarn.lock=;
+    the existing POSIX configuration already exempts that exact lockfile. The
+    Windows configuration now matches that root-only exemption without widening
+    the ordinary limit or exempting nested namesakes. A sixth regression case
+    invokes actual =prek= with both complete registered configurations in an
+    isolated Git fixture: oversized root =yarn.lock= is excluded, while
+    =nested/yarn.lock= and =yarn.lock.backup= must fail with the real size
+    diagnostic. Author execution passes in =sync3-hook-lock-author-20260917.log=.
+    Review found that this real Git fixture also needed the existing shared
+    =scrubbed_git_env= safety boundary. Every subprocess now uses it. A poisoned
+    environment points only at a second disposable repository; successful
+    =git rev-parse= must still select the intended fixture, its own index must
+    exist, and the decoy index/config must remain untouched. No host Git
+    configuration or index is used as a mutation target.
+
+    Independent six-case baseline and restored runs pass in
+    =sync3-review-hook-six-baseline-20260917.log= and
+    =sync3-review-hook-six-restored-20260917.log= (69 bytes each). Three real
+    exclusion mutations fail semantically: removing the exemption rejects the
+    root lock, omitting the start anchor skips the nested lock, and omitting
+    the end anchor skips the backup name. Bypassing the fixture's scrub also
+    fails semantically: Git succeeds but returns the wrong disposable
+    repository, which the identity assertion rejects. These four additional
+    mutants plus the four helper mutants above are eight distinct kills.
+    Logs share =sync3-review-hook-mut-= and =-20260917.log=, with stems
+    =root-exclusion=, =nested-exclusion-exact=, =backup-exclusion= and
+    =git-scrub=. An earlier mistargeted =nested-exclusion= run simply repeated
+    the removal failure and is not counted as another mutation. No mutation
+    remains in source, and the helper's restored SHA256 is unchanged.
+
+    The first complete native hook chain finished with only the earlier root
+    lockfile rejection described above. All other applicable hooks passed,
+    including actual root/platform Clippy, the newly compiled CLI's Org lint,
+    SPDX and Cargo ordering. Its retained failed evidence is
+    =sync3-review-native-hooks-20260917.log= (1638 bytes); hooks with no matching
+    files are not test coverage. The corrected tree still requires the normal
+    installed hooks during its signed provisional merge, followed by the
+    actual committed-HEAD identity gate before publication.
+
+    Current merged-tree native package gates pass with normal resource and
+    ephemeral PostgreSQL guards, unchanged timeouts and =--locked --retries 0=:
+    Extras 112/112, crypto 14/14, device identity 9/9 and enrollment config 6/6,
+    all with zero nextest skips. Logs under =D:/ah/repro-support/= are
+    =sync3-review-extras-20260917.log= (28719 bytes),
+    =sync3-review-crypto-20260917.log= (6602 bytes),
+    =sync3-review-device-20260917.log= (5436 bytes) and
+    =sync3-review-enroll-20260917.log= (4878 bytes).
+    The CLI =--lib enroll::tests::= selection passes 27 actual cases,
+    filtering 1973 others; those filtered cases are not executed coverage.
+    Its 14136-byte =sync3-review-cli-enroll-20260917.log= and preserved
+    =sync3-review-cli-enroll-junit-20260917.xml= cover the three top-level
+    enrollment cases and 24 agent enrollment cases. Changed Unix-only CLI
+    integration targets are explicitly unqualified on this native host.
+
+    Actual six-package Rustfmt, platform API package Rustfmt and the exact
+    corrected platform contract file pass; whole-platform =cargo fmt --all=
+    fails with Windows error206 before
+    giving a format verdict. The full =just lint-specs= still fails at the same
+    three unchanged vendor README MD009/MD047 errors; its 42791-byte evidence
+    is =sync3-review-full-specs-20260917.log=. No later lint phase is qualified.
+    The real HEAD-bound identity gate correctly refuses the uncommitted merge
+    because =HEAD:platform= remains =7b31264= while the staged pin is =85c20fd=;
+    this is a setup mismatch, not a mutation kill or a passing identity gate.
+    It must run again on the signed provisional merge before publication.
+    The native private-URL fake-Nix composite refuses its path fixture as
+    non-adjacent (=sync3-review-private-url-precommit-20260917.log=), leaving
+    that runtime composite and actual Nix realization unqualified here.
+
+    The changed catalog's effective PostgreSQL selector regression ran under
+    its unchanged 600-second budget and timed out while a nested nextest
+    group-resolution command rebuilt the red-team consumer's dependency
+    variant. This is zero passes, one timeout and 38 filtered cases, not a
+    source assertion failure, successful runtime qualification or mutation
+    kill. Evidence: =sync3-review-catalog-20260917.log= (7848 bytes) and
+    =sync3-review-catalog-junit-20260917.xml=. Nextest terminated the owned
+    nested process tree; its ephemeral PostgreSQL shut down normally. No
+    retry, timeout increase, ignored test or alternate selector was applied.
+
+    The merged platform's actual =tpwi_m2_security_scoped_tables= target passes
+    all five cases with zero skips through =just test-platform -p ah-platform-api
+    --test tpwi_m2_security_scoped_tables --locked --retries 0=. The normal
+    ephemeral PostgreSQL really starts, supplies =DATABASE_URL= and executes
+    forced-RLS rejection/control queries, then shuts down cleanly. Compilation
+    took 2m11s and the tests 4.526s. Evidence is
+    =sync3-review-platform-tpwi-20260917.log= (8699 bytes) and
+    =sync3-review-platform-tpwi-junit-20260917.xml= (2107 bytes, six cases
+    including setup), SHA256
+    =93840EFF0FE20497800B425CAA9B2478C12A7E0EB5D1DDE9005C7E3050A3FF06=.
+    This is focused M2 integration coverage, not an unfiltered platform or root
+    workspace pass. The catalog timeout remains separately open.
+
+*** Verification
+    - test_name: just test-rust-package-focused ah-extras --locked --retries 0
+      file: Justfile
+      description: Complete Extras package on the merged root and platform epoch.
+      status: passing native 112/112, zero skipped
+    - test_name: just test-devops-modules-ci-contract
+      file: Justfile
+      description: Bind the merged gitlink, lock, checkout and executable platform oracles.
+      status: pending
+    - test_name: just test-large-file-hook
+      file: Justfile
+      description: Both registered hooks accept only reviewed oversized Yarn bytes and reject altered or misplaced copies and unrelated oversized files.
+      status: passing independent restored six cases, including actual prek exclusion selection and safe Git fixtures; eight distinct semantic mutation kills
+    - test_name: e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group
+      file: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs
+      description: Execute actual nextest group resolution for the merged root/platform PostgreSQL selector set.
+      status: failing native 600-second timeout during nested consumer compilation; runtime qualification remains open
+    - test_name: just test-platform -p ah-platform-api --test tpwi_m2_security_scoped_tables --locked --retries 0
+      file: Justfile
+      description: Run all five new security-scoped table integration cases against actual ephemeral PostgreSQL.
+      status: passing 5/5, zero skipped; not a full platform-workspace verdict
+    - test_name: just test-rust
+      file: Justfile
+      description: Fresh root and real-PostgreSQL platform qualification remains required.
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Finish independent merge review, evidence update and signed publication.
+    - [ ] Complete current required CI and full-suite acceptance before landing.
 
 ** EX18a: Canonical Capability and Atomic Update Decision Library
    :PROPERTIES:

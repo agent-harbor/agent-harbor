@@ -32,7 +32,7 @@ pub mod provision;
 use crate::agent;
 use crate::enroll::{control_protocol, paths::EnrollmentPaths};
 use ah_enroll_config::{
-    EnrollmentEntry, EnrollmentRegistry, EnrollmentState, IdentityProviderKind,
+    EnrollmentEntry, EnrollmentRegistry, EnrollmentSource, EnrollmentState, IdentityProviderKind,
 };
 use clap::{Args, Subcommand};
 
@@ -129,6 +129,10 @@ async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Resul
         identity_exec_command: args.exec_command.clone(),
         bootstrap_source: None,
         state: EnrollmentState::Active,
+        // Executor-Enrollment.md §2.4.4: `ah executor enroll` is an explicit
+        // human act, so the row it writes is operator-owned and the daemon's
+        // reconciliation must never touch it.
+        source: EnrollmentSource::Operator,
     });
     registry.save_atomic(&paths.registry_path())?;
 
