@@ -10,6 +10,13 @@ use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 
+/// Per-callback operation counters.
+///
+/// Compiled on every platform so its unit tests run everywhere, but only
+/// *called* from the Windows adapter — the crate has no filesystem
+/// implementation elsewhere (`main` bails immediately off Windows).
+mod op_counters;
+
 #[cfg(target_os = "windows")]
 use {
     agentharborfs_core::{
@@ -1828,6 +1835,27 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     ) -> WinFspResult<FileSecurity> {
         let path = Self::to_virtual_path(file_name);
         let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        // Counted before the blacklist check so a denied probe still shows
+        // up as adapter traffic: the cost of serving it was already paid,
+        // and hiding denials would understate the mount's load.
+        let _t = op_counters::timed(op_counters::Op::GetSecurityByName);
+        op_counters::record_classified(
+            op_counters::Op::GetSecurityByName,
+            op_counters::Op::GetSecurityByNamePassthrough,
+            op_counters::Op::GetSecurityByNameOverlay,
+            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(
+                if matches!(resolved, ResolvedPath::BranchPassthrough(_, _)) {
+                    op_counters::Op::GetSecurityByNamePassthrough
+                } else {
+                    op_counters::Op::GetSecurityByNameOverlay
+                },
+            );
+        }
         // M3: Blacklisted read-time enforcement (spec §5.2 row 5).  Deny
         // before we hand any attributes back — otherwise a probing agent
         // could enumerate the presence + type of a blacklisted target from
@@ -1924,6 +1952,25 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // same call for every case-insensitive open.
         Self::set_normalized_open_name(file_info, file_name);
         let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        let _t = op_counters::timed(op_counters::Op::Open);
+        op_counters::record_classified(
+            op_counters::Op::Open,
+            op_counters::Op::OpenPassthrough,
+            op_counters::Op::OpenOverlay,
+            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(
+                if matches!(resolved, ResolvedPath::BranchPassthrough(_, _)) {
+                    op_counters::Op::OpenPassthrough
+                } else {
+                    op_counters::Op::OpenOverlay
+                },
+            );
+        }
+        op_counters::record_watched(op_counters::Op::OpenWatched, &path.to_string_lossy());
         // M3: Blacklisted read-time enforcement.  We deny unconditionally
         // (regardless of read/write intent — see M3 brief) so no handle to
         // a blacklisted target ever escapes, whether the caller asked for
@@ -2119,6 +2166,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         _extra_buffer_is_reparse_point: bool,
         file_info: &mut OpenFileInfo,
     ) -> WinFspResult<Self::FileContext> {
+        let _t = op_counters::timed(op_counters::Op::Create);
+        op_counters::record(op_counters::Op::Create);
         let path = Self::to_virtual_path(file_name);
         let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
         let is_dir_create = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -2250,6 +2299,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+        let _t = op_counters::timed(op_counters::Op::Cleanup);
+        op_counters::record(op_counters::Op::Cleanup);
         if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
             if let Ok(mut pending) = context.pending_delete.lock() {
                 *pending = true;
@@ -2258,6 +2309,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     }
 
     fn close(&self, context: Self::FileContext) {
+        let _t = op_counters::timed(op_counters::Op::Close);
+        op_counters::record(op_counters::Op::Close);
         if let Some(handle_id) = context.handle_id {
             let pid = self.get_client_pid();
             if let Err(err) = self.core.close(&pid, handle_id) {
@@ -2329,6 +2382,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         context: Option<&Self::FileContext>,
         file_info: &mut FileInfo,
     ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::Flush);
+        op_counters::record(op_counters::Op::Flush);
         if let Some(ctx) = context {
             // Row-4 carve-out: the bytes live in a real host file, so a
             // flush must reach the disk the same way it would outside the
@@ -2358,6 +2413,23 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         context: &Self::FileContext,
         file_info: &mut FileInfo,
     ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::GetFileInfo);
+        op_counters::record_classified(
+            op_counters::Op::GetFileInfo,
+            op_counters::Op::GetFileInfoPassthrough,
+            op_counters::Op::GetFileInfoOverlay,
+            context.passthrough.is_some(),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(if context.passthrough.is_some() {
+                op_counters::Op::GetFileInfoPassthrough
+            } else {
+                op_counters::Op::GetFileInfoOverlay
+            });
+        }
+        op_counters::record_watched(op_counters::Op::GetFileInfoWatched, &context.path);
         let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
             context.path.clone()
         } else {
@@ -2428,6 +2500,28 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         buffer: &mut [u8],
         offset: u64,
     ) -> WinFspResult<u32> {
+        // T4 ("Interpose zero-overhead",
+        // `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15)
+        // asserts this counter stays at zero for a shimmed process's file
+        // I/O, because the kernel is supposed to be serving a forwarded
+        // handle instead.  See `op_counters`.
+        let _t = op_counters::timed(op_counters::Op::Read);
+        op_counters::record_classified(
+            op_counters::Op::Read,
+            op_counters::Op::ReadPassthrough,
+            op_counters::Op::ReadOverlay,
+            context.passthrough.is_some(),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(if context.passthrough.is_some() {
+                op_counters::Op::ReadPassthrough
+            } else {
+                op_counters::Op::ReadOverlay
+            });
+        }
+        op_counters::record_watched(op_counters::Op::ReadWatched, &context.path);
         // Read-only host passthrough (spec section 5.2 row 3): serve
         // straight from the real file this handle was opened on.
         if let Some(ref pt) = context.passthrough {
@@ -2474,6 +2568,24 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         _constrained_io: bool,
         file_info: &mut FileInfo,
     ) -> WinFspResult<u32> {
+        // Counted for the same reason as `read` above — T4 forbids both.
+        let _t = op_counters::timed(op_counters::Op::Write);
+        op_counters::record_classified(
+            op_counters::Op::Write,
+            op_counters::Op::WritePassthrough,
+            op_counters::Op::WriteOverlay,
+            context.passthrough.is_some(),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(if context.passthrough.is_some() {
+                op_counters::Op::WritePassthrough
+            } else {
+                op_counters::Op::WriteOverlay
+            });
+        }
+        op_counters::record_watched(op_counters::Op::WriteWatched, &context.path);
         // M4: handle-based write path.  The `create` / `open` guards
         // above should have already denied any write handle to a
         // ROPassthrough target, but we re-check defensively — the
@@ -2518,6 +2630,22 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
+        let _t = op_counters::timed(op_counters::Op::ReadDirectory);
+        op_counters::record_classified(
+            op_counters::Op::ReadDirectory,
+            op_counters::Op::ReadDirectoryPassthrough,
+            op_counters::Op::ReadDirectoryOverlay,
+            context.passthrough.is_some(),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(if context.passthrough.is_some() {
+                op_counters::Op::ReadDirectoryPassthrough
+            } else {
+                op_counters::Op::ReadDirectoryOverlay
+            });
+        }
         let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
             context.path.clone()
         } else {
@@ -2575,6 +2703,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         _file_name: &U16CStr,
         delete_file: bool,
     ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetDelete);
+        op_counters::record(op_counters::Op::SetDelete);
         // M4: deletion is a WRITE — reject on ReadOnlyPassthrough /
         // Blacklisted.  We only run the check when the caller is
         // ACTUALLY marking the handle delete-on-close (`delete_file`
@@ -2599,6 +2729,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         _set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetFileSize);
+        op_counters::record(op_counters::Op::SetFileSize);
         // M4: `set_file_size` truncates / extends the file — a WRITE.
         self.deny_if_readonly_write_by_context_path(&context.path)?;
         // Row-4 carve-out: resize the host file directly (see `write`).
@@ -2650,6 +2782,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         last_change_time: u64,
         file_info: &mut FileInfo,
     ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetBasicInfo);
+        op_counters::record(op_counters::Op::SetBasicInfo);
         let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
             context.path.clone()
         } else {
@@ -2752,6 +2886,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         new_file_name: &U16CStr,
         _replace_if_exists: bool,
     ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::Rename);
+        op_counters::record(op_counters::Op::Rename);
         let old_path = Self::to_virtual_path(file_name);
         let new_path = Self::to_virtual_path(new_file_name);
 
@@ -2809,6 +2945,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         file_name: &U16CStr,
         out_dir_info: &mut DirInfo,
     ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::GetDirInfoByName);
+        op_counters::record(op_counters::Op::GetDirInfoByName);
         let path = Self::to_virtual_path(file_name);
         let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
         // M3: Blacklisted read-time enforcement.  Deny before populating
@@ -2859,6 +2997,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::GetVolumeInfo);
+        op_counters::record(op_counters::Op::GetVolumeInfo);
         let stats = self.core.stats();
         out_volume_info.total_size = 1024 * 1024 * 1024;
         out_volume_info.free_size = out_volume_info
@@ -2879,6 +3019,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         volume_label: &U16CStr,
         volume_info: &mut VolumeInfo,
     ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetVolumeLabel);
+        op_counters::record(op_counters::Op::SetVolumeLabel);
         let label = volume_label.to_string_lossy();
         if let Ok(mut existing) = self.volume_label.lock() {
             *existing = label.clone();
@@ -2894,6 +3036,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         input: &[u8],
         output: &mut [u8],
     ) -> WinFspResult<u32> {
+        let _t = op_counters::timed(op_counters::Op::Control);
+        op_counters::record(op_counters::Op::Control);
         // Route control requests by handle identity instead of path text.
         // For the control pseudo-file we always create a non-directory context
         // with no backing core handle.
@@ -2963,6 +3107,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         context: &Self::FileContext,
         security_descriptor: Option<&mut [c_void]>,
     ) -> WinFspResult<u64> {
+        let _t = op_counters::timed(op_counters::Op::GetSecurity);
+        op_counters::record(op_counters::Op::GetSecurity);
         let Some(ref pt) = context.passthrough else {
             return Ok(0);
         };
@@ -2978,7 +3124,90 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         _security_information: u32,
         _modification_descriptor: winfsp::filesystem::ModificationDescriptor,
     ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetSecurity);
+        op_counters::record(op_counters::Op::SetSecurity);
         Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED))
+    }
+}
+
+/// Environment override for `VolumeParams::file_info_timeout`, in
+/// milliseconds.
+///
+/// Exists so the experiment in
+/// `specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md`
+/// § "Correction (2026-09-16)" is repeatable without editing and
+/// rebuilding the host, and **without changing the shipped default**.
+///
+/// The default of `0` disables the kernel's metadata cache. It is held in
+/// place as an empirical guard against a Cygwin `fork()` failure whose
+/// documented explanation has been shown to be impossible but whose
+/// observation has not been disproven — see the long comment at the
+/// `VolumeParams` construction site. `1000` is the value measured in
+/// `docs/AgentHarborFS-Overhead-Research-Log.md` O4 to recover 22–33 % of
+/// the metadata overhead.
+///
+/// An unparseable value is a configuration error and is reported rather
+/// than silently ignored: a typo'd override that appeared to work would
+/// invalidate whatever measurement it was set for.
+#[cfg(target_os = "windows")]
+fn cygwin_guard_file_info_timeout_ms() -> u32 {
+    const ENV: &str = "AGENTHARBORFS_WINFSP_FILE_INFO_TIMEOUT_MS";
+    const DEFAULT: u32 = 0;
+    match std::env::var(ENV) {
+        Err(_) => DEFAULT,
+        Ok(raw) => match raw.trim().parse::<u32>() {
+            Ok(v) => {
+                eprintln!(
+                    "agentharborfs-winfsp-host: {ENV}={v} overrides the default \
+                     file_info_timeout({DEFAULT}) — diagnostic use only, see \
+                     Cygwin-Binary-Rebasing.md"
+                );
+                v
+            }
+            Err(err) => {
+                eprintln!(
+                    "agentharborfs-winfsp-host: ignoring {ENV}={raw:?}: {err}; \
+                     using default {DEFAULT}"
+                );
+                DEFAULT
+            }
+        },
+    }
+}
+
+/// Environment override for `VolumeParams::flush_and_purge_on_cleanup`.
+///
+/// Same rationale and same caveats as
+/// [`cygwin_guard_file_info_timeout_ms`]. Accepts the codebase's
+/// conventional boolean spellings; the default is `true`.
+#[cfg(target_os = "windows")]
+fn cygwin_guard_flush_and_purge_on_cleanup() -> bool {
+    const ENV: &str = "AGENTHARBORFS_WINFSP_FLUSH_AND_PURGE_ON_CLEANUP";
+    const DEFAULT: bool = true;
+    let Ok(raw) = std::env::var(ENV) else {
+        return DEFAULT;
+    };
+    let value = match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "enabled" => Some(true),
+        "0" | "false" | "off" | "no" | "disabled" => Some(false),
+        _ => None,
+    };
+    match value {
+        Some(v) => {
+            eprintln!(
+                "agentharborfs-winfsp-host: {ENV}={v} overrides the default \
+                 flush_and_purge_on_cleanup({DEFAULT}) — diagnostic use only, see \
+                 Cygwin-Binary-Rebasing.md"
+            );
+            v
+        }
+        None => {
+            eprintln!(
+                "agentharborfs-winfsp-host: ignoring unrecognized {ENV}={raw:?}; \
+                 using default {DEFAULT}"
+            );
+            DEFAULT
+        }
     }
 }
 
@@ -3459,6 +3688,24 @@ fn main() -> Result<()> {
             anyhow::bail!("mount point {} is unusable: {problem}", args.mount_point);
         }
 
+        // Start counting BEFORE the filesystem is mounted, so that no
+        // callback can run against an un-enabled counter set and silently
+        // under-report.  Reported on stderr because the host's stderr is
+        // redirected into its log file and is the only artifact an
+        // operator gets (see the startup banner comment above).
+        match op_counters::init(&args.mount_point) {
+            Some(path) => eprintln!(
+                "agentharborfs-winfsp-host: publishing per-callback operation counts and \
+                 latencies to {} (every 100 ms; see the `op_counters` module docs)",
+                path.display()
+            ),
+            None => eprintln!(
+                "agentharborfs-winfsp-host: operation counters disabled (set {} to a file path \
+                 to enable)",
+                op_counters::COUNTERS_PATH_ENV
+            ),
+        }
+
         let core = Arc::new(
             FsCore::new(config).map_err(|err| anyhow::anyhow!("FsCore::new failed: {err:?}"))?,
         );
@@ -3477,14 +3724,43 @@ fn main() -> Result<()> {
         // <https://winfsp.dev/doc/SSHFS-Port-Case-Study/> and
         // <https://chromium.googlesource.com/chromium/src/+/master/docs/cygwin_dll_remapping_failure.md>.
         //
-        // When cwd is on a WinFsp mount, the kernel driver's I/O
-        // manager + cache manager keep section objects backed by
-        // user-mode VM in our address space.  Any of those that are
-        // still alive when fork-replay runs can sit at the VA the
-        // child wants for `msys-2.0.dll`, and we get the cascade.
-        // The settings below collectively drop those references at
-        // the earliest opportunity and stop the kernel from caching
-        // anything in our address space:
+        // ⚠ THE RATIONALE BELOW IS WRONG, AND THE SETTINGS ARE KEPT
+        // ANYWAY.  Read this paragraph before changing anything here.
+        //
+        // The original reasoning was: "when cwd is on a WinFsp mount,
+        // the kernel driver's I/O manager + cache manager keep section
+        // objects backed by user-mode VM in our address space, and any
+        // still alive when fork-replay runs can sit at the VA the child
+        // wants for `msys-2.0.dll`".  That cannot happen:
+        //
+        //   * THIS process is not the forking process.  A virtual
+        //     address is per-process; allocations in
+        //     `agentharborfs-winfsp-host.exe` cannot displace
+        //     `msys-2.0.dll` inside `bash.exe`.
+        //   * `file_info_timeout` and `flush_and_purge_on_cleanup` do
+        //     not touch any client's user-mode VM.  Per WinFsp's own
+        //     `FSP_FSCTL_VOLUME_PARAMS` in
+        //     `winfsp-sys/winfsp/inc/winfsp/fsctl.h`, `FileInfoTimeout`
+        //     (:204) is a "FileInfo/Security/VolumeInfo timeout
+        //     (millis)" and `FlushAndPurgeOnCleanup` (:221) "keeps file
+        //     off \"standby\" list" — a metadata cache lifetime and a
+        //     system standby-list control, both declared under the
+        //     header's `/* kernel-mode flags */` block (:216).
+        //
+        // They are NOT relaxed here regardless, because the *empirical*
+        // claim — that these settings reduce the observed Cygwin fork
+        // failure rate — has not been disproven, only its explanation.
+        // Flipping a correctness-affecting default on the strength of an
+        // argument would be exactly the mistake that produced this
+        // comment.  Instead both are overridable at runtime (see the
+        // env vars below) so the experiment can be run;
+        // `specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md`
+        // § "Correction (2026-09-16)" states it, and
+        // `docs/AgentHarborFS-Overhead-Research-Log.md` O4/O5 record
+        // that these two settings cost 22–33 % of the metadata overhead
+        // on the **shipping** Windows transport.
+        //
+        // The original per-setting notes follow, with the same caveat:
         //
         //   * `case_sensitive_search(false)` — Cygwin case-folds
         //     internally and ships with the Windows-default
@@ -3532,8 +3808,8 @@ fn main() -> Result<()> {
             .named_streams(true)
             .device_control(true)
             .read_only_volume(false)
-            .file_info_timeout(0)
-            .flush_and_purge_on_cleanup(true)
+            .file_info_timeout(cygwin_guard_file_info_timeout_ms())
+            .flush_and_purge_on_cleanup(cygwin_guard_flush_and_purge_on_cleanup())
             .max_component_length(255)
             .sector_size(4096)
             .sectors_per_allocation_unit(1)
