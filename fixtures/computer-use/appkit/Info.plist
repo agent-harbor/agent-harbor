@@ -17,7 +17,8 @@
   embedded section (NSBundle.mainBundle picks up CFBundleIdentifier and
   CFBundleName from it), but LaunchServices ignores it for a bundle-less
   Mach-O and keeps naming the app after the executable file.  Measured on
-  macOS 15 / arm64, a bare executable built with -sectcreate still reports
+  macOS 26.5 / arm64 (against the Nix-pinned macOS 15.5 SDK), a bare
+  executable built with -sectcreate still reports
   `fixture` from NSRunningApplication.localizedName, from
   CGWindowListCopyWindowInfo's kCGWindowOwnerName, and from
   `lsappinfo info -only name`.

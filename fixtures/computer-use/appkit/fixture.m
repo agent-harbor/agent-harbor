@@ -156,9 +156,10 @@ int main(int argc, const char *argv[]) {
     // comment at the top of this file).
     //
     // The Regular activation policy is what gives the process a menu bar and a
-    // foreground accessibility application element.  Measured on macOS 15 /
-    // arm64, the bundle already launches Regular without this call, but it is
-    // kept explicit so the fixture does not silently depend on that default.
+    // foreground accessibility application element.  Measured on macOS 26.5 /
+    // arm64 (against the Nix-pinned macOS 15.5 SDK), the bundle already
+    // launches Regular without this call, but it is kept explicit so the
+    // fixture does not silently depend on that default.
     NSApplication *app = NSApplication.sharedApplication;
     [app setActivationPolicy:NSApplicationActivationPolicyRegular];
 

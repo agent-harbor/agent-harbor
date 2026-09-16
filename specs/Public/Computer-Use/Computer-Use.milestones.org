@@ -130,7 +130,7 @@
     =role: "application", name: "Agent Harbor Test Fixture"=, and on macOS that
     name is supplied by LaunchServices, not by the process. Neither of the two
     bundle-less options works, and both were measured rather than assumed on
-    macOS 15.5 / arm64:
+    macOS 26.5 / arm64, built against the Nix-pinned macOS 15.5 SDK:
     - =[[NSProcessInfo processInfo] setProcessName:]= changes
       =NSProcessInfo.processName= only. The window server and LaunchServices
       keep naming the app after the executable file.
