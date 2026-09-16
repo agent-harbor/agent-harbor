@@ -20,6 +20,11 @@ Top-level `ah` subcommands relevant to agent-driven work:
 
 # Testing your changes
 
+**On native Windows, invoke `just` directly.** Recipes already use `env.ps1`
+to enter the Windows development environment; do not wrap `just` with it
+manually. Do not route ordinary Windows builds or tests through WSL. Use WSL
+only for explicitly Linux/WSL behavior or a Nix-only operation.
+
 > [!CAUTION]
 > **Do not run `just test-all` as a reflex on the host.** It chains broad
 > Rust, WebUI, Electron, and benchmark work and is rarely the right first

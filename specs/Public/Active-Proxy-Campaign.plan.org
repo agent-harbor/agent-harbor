@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Publish the reviewed source-pin repair and dev synchronization to PR546, qualify required CI without bypasses, and continue EX18 integration with serial implementation/review and frequent mainline landings.
+  :next_steps: Publish the independently reviewed complete Extras CI coverage fix, qualify PR546 required CI without bypasses, and continue EX18 integration with serial implementation/review and frequent mainline landings.
   :last_updated: 2026-09-16
   :current_milestone: EX18a
   :executive_summary: EX18 core published in PR546; 81 tests and 11 mutation kills. Human approval gate removed by user direction; CI failures and full campaign implementation remain open.
@@ -79,6 +79,8 @@
       restored full-package result and status without claiming full-suite acceptance.
     - [x] Qualify final native hooks and current-CLI Org lint, explicitly excluding
       the legacy rustfmt fallback and retaining real upstream-only gate failures.
+    - [x] Add complete ah-extras package execution to the required Unix CI matrix
+      and a lint-invoked wiring regression; independent review verifies eight mutation kills.
     - [ ] Obtain required PR regression checks after independent agent review before accepting and
       landing the scoped signed candidate; full EX18 integration remains open.
 
@@ -414,6 +416,58 @@
     =ah-extras= passed 81/81 with zero skipped in
     =D:/ah/repro-support/platform-pin-review-22d9-merge-extras-20260916.log=.
     Full required CI/root/platform qualification is not inferred from those runs.
+
+    Parent published the final signed synchronization as
+    =34bec3b8dd81ac0be1967dda61f91b51c51cb9be= and confirmed PR546's automatic
+    REBASE merge request at =2026-09-16T13:47:02Z=. The PR remains open with
+    required CI pending; a queued merge is not a mainline landing.
+
+    A bounded coverage repair adds unconditional
+    =just test-rust-package-focused ah-extras --locked --retries 0= before the
+    broader library shards in the existing required Linux/macOS test job. The
+    matrix and Windows workspace job are unchanged. The new lint-invoked
+    =just test-extras-ci-coverage-contract= parses Actions YAML and Just's recipe
+    AST, requires complete unfiltered package dispatch, executes the real matrix
+    generator, and verifies seven real aggregate success/failure/cancel/skip
+    outcomes. Its author native run passed in
+    =.result/test-logs/extras-ci-coverage-contract.ETvXO2.log= (588 bytes).
+    Native complete package validation passed 81/81, zero skipped, using the
+    same focused Just target with =--build-jobs 1= in addition to the CI arguments;
+    evidence is
+    =D:/ah/repro-support/extras-ci-author-package-b5c32f9c9113449a84f01f6552d80a1f.log=
+    (21203 bytes). No existing Rust test or assertion was changed. The concise
+    AGENTS.md Windows note restores the user-requested direct-Just guidance;
+    ordinary native commands do not use WSL or a manual env.ps1 wrapper.
+    Author =just lint-specs= again failed only the same three unchanged vendored
+    =third_party/winfsp-sys/README.md= diagnostics; no later lint phase is claimed.
+    Log:
+    =D:/ah/repro-support/extras-ci-author-lint-specs-0ec174edeed5420ebe01f68a8fb58502.log=
+    (42791 bytes). =git diff --check= passed.
+    Independent review killed eight real workflow/Just mutations with the
+    intended assertion failures, not parsing, compiler, timeout, or setup errors:
+    deleting the package step (=extras-ci-coverage-contract.Lk7qbD.log=), adding
+    =--lib= in Actions (=9ENv7j.log=), step =continue-on-error= (=BtuJgr.log=),
+    conditional skipping (=APrMya.log=), matrix =allowedToFail=true= (=qnFGCw.log=),
+    aggregate false success (=PbYYTJ.log=), and focused-recipe =--lib=
+    (=voeh6b.log=). These unique logs are under =.result/test-logs/= and share
+    the =extras-ci-coverage-contract.= prefix. The eighth mutation replaced the
+    checker's Just recipe with =@true=; invoking the Python checker independently
+    rejected this bypass in
+    =D:/ah/repro-support/extras-ci-review-mut-recipe-noop-06f17f89d30041cba07db76b75f822cc.log=.
+    Every mutated byte was restored: workflow SHA256
+    =E50A715A515428B56B3AB8FA8B18A384974F0F53435F35327A6D1BA94A211326= and Justfile
+    =F616B07F2C28F98E634E1817979B8BC8C92E92E4699A47CD6431D16CE263183D=.
+    The restored native contract passes in
+    =.result/test-logs/extras-ci-coverage-contract.QJ3ZvZ.log= (588 bytes), and
+    the independent complete package run passed 81/81, zero skipped, in
+    =D:/ah/repro-support/extras-ci-review-package-ccdbb2ee00fb41438e26901a4699b1d7.log=
+    (21203 bytes). Existing Rust tests, assertions, platform matrix and Windows
+    coverage are unchanged. Reviewer =just lint-specs= reproduced only the same
+    three vendored README errors in
+    =D:/ah/repro-support/extras-ci-review-lint-specs-1b8174e01b8e431c838a6f31ec7ae8c7.log=;
+    no later lint phase is claimed. Remote required checks remain outstanding on PR546;
+    this repair does not qualify the full root/platform suite or implement
+    EX18's remaining authenticated install/runtime boundary.
 
 *** Outstanding Tasks
     - [x] Reviewer added/verified metadata-only update fallback, identical part

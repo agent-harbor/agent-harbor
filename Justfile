@@ -3523,6 +3523,10 @@ test-cargo-registry-contract:
 test-milestone-hook-target-contract:
     @"{{root-dir}}/tests/milestone-hook-target-contract-test"
 
+# Keep public-library Extras integration tests inside required Unix CI.
+test-extras-ci-coverage-contract:
+    @bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"
+
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
 # and drive it with Chromium using a real DB-backed cookie session.

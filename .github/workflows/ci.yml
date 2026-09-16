@@ -151,6 +151,9 @@ jobs:
       - name: Verify milestone hook Cargo target policy
         run: just test-milestone-hook-target-contract
 
+      - name: Verify complete Extras CI coverage
+        run: just test-extras-ci-coverage-contract
+
       # Fail the merge on a lock file that does not satisfy `--locked`. This
       # is first because it is seconds long and because while it is broken
       # NOTHING in the workspace builds `--locked` — every later step in every
@@ -311,6 +314,12 @@ jobs:
       # which capabilities are available. Exit code 2 means some tests will skip.
       - name: Check test environment
         run: just check-test-environment || true
+
+      # Capability/update contracts are public-library integration tests, not
+      # --lib tests. Run the complete hermetic package on both required Unix
+      # platforms before broader workspace failures can prevent its execution.
+      - name: Run complete Extras package tests
+        run: just test-rust-package-focused ah-extras --locked --retries 0
 
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
