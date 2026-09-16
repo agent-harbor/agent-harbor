@@ -224,7 +224,13 @@ impl VmOrchestrator for WslOrchestrator {
     fn list_images(&self) -> Result<Vec<String>, VmError> {
         // The only "image" WSL knows about (in this backend's worldview)
         // is the configured rootfs tarball.
-        Ok(vec![self.rootfs_tarball()])
+        let rootfs = self.rootfs_tarball();
+        match std::fs::metadata(&rootfs) {
+            Ok(metadata) if metadata.is_file() => Ok(vec![rootfs]),
+            Ok(_) => Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(VmError::Io(error)),
+        }
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
@@ -599,6 +605,53 @@ pub fn host_path_to_wsl_path(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_image_inventory_and_probe_propagate_path_errors() {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().expect("create WSL inventory fixture");
+        let invalid_parent = temp.path().join("not-a-directory");
+        std::fs::write(&invalid_parent, b"file").expect("create invalid WSL path parent");
+        let invalid_rootfs = invalid_parent.join("rootfs.tar.gz");
+        let orch = WslOrchestrator::new();
+        orch.set_rootfs_tarball_path(&invalid_rootfs.to_string_lossy());
+
+        let inventory_error = orch
+            .list_images()
+            .expect_err("failed WSL inventory must not become an empty list");
+        let probe_error = orch
+            .image_exists(invalid_rootfs.to_string_lossy().as_ref())
+            .expect_err("failed WSL probe must not become authoritative absence");
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-vm-wsl");
+        std::fs::create_dir_all(&log_dir).expect("create WSL test log directory");
+        let log_path = log_dir.join(format!(
+            "wsl-image-inventory-fails-closed-{}-{}.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before epoch")
+                .as_nanos()
+        ));
+        let mut log = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&log_path)
+            .expect("create unique WSL test log");
+        writeln!(
+            log,
+            "inventory_error={inventory_error:#}\nprobe_error={probe_error:#}"
+        )
+        .expect("write WSL test log");
+        let log_size = log.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        assert!(
+            matches!(inventory_error, VmError::Io(_)) && matches!(probe_error, VmError::Io(_)),
+            "WSL inventory uncertainty must remain an I/O error; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+    }
 
     #[test]
     fn test_parse_wsl_list_quiet_strips_nulls() {

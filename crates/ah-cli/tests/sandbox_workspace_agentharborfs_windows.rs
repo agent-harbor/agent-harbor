@@ -4469,7 +4469,7 @@ fn windows_sandbox_agentharborfs_interpose_passthrough_is_reachable_and_read_onl
 
 /// Number of concurrent shell chains the concurrency probe runs.  Chosen
 /// to exceed a typical core count so the chains genuinely overlap rather
-/// than being serialised by the scheduler.
+/// than being serialized by the scheduler.
 const CONCURRENCY_CHAINS: usize = 16;
 
 /// File operations per chain.  Each iteration spawns four short-lived
@@ -4649,4 +4649,476 @@ fn concurrency_marker_is_not_spelled_literally_in_the_probe() {
     // makes the shim's echoed command line free of it.
     assert!(!head.contains(CONCURRENCY_FAILURE_MARKER));
     assert!(!tail.contains(CONCURRENCY_FAILURE_MARKER));
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// T4 — "Interpose zero-overhead"
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Size of the T4 payload.
+///
+/// T4 says "large file".  The property that makes the size matter is that
+/// the mapped view in leg 4 must span many pages, so that a mapping served
+/// by the WinFsp adapter produces a large, unmistakable number of `Read`
+/// callbacks instead of possibly zero.  32 MiB is 8192 pages — far past
+/// that threshold — while staying bounded enough that even a
+/// catastrophically slow (fully adapter-served) run finishes inside
+/// nextest's per-test budget for this binary and reports the real
+/// assertion rather than a timeout.
+const T4_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// One parsed snapshot of the WinFsp host's operation counters.
+///
+/// `seq` is the publisher's monotonic snapshot number; it is what lets
+/// [`read_op_counters_quiesced`] distinguish "nothing happened" from "we
+/// read the same stale file twice".
+struct OpCounterSnapshot {
+    seq: u64,
+    counters: std::collections::BTreeMap<String, u64>,
+    raw: String,
+}
+
+impl OpCounterSnapshot {
+    fn get(&self, key: &str) -> u64 {
+        // A missing key is a harness bug (the producer emits every
+        // counter unconditionally), and returning 0 would silently turn a
+        // renamed counter into a passing assertion.
+        *self.counters.get(key).unwrap_or_else(|| {
+            panic!(
+                "WinFsp op-counter `{key}` absent from the snapshot — did \
+                 `crates/agentharborfs-winfsp-host/src/op_counters.rs` rename it? \
+                 Snapshot was:\n{}",
+                self.raw
+            )
+        })
+    }
+}
+
+/// Parse a counters file produced by
+/// `crates/agentharborfs-winfsp-host/src/op_counters.rs`.
+///
+/// Returns `None` while the file is absent — the host writes its first
+/// snapshot during startup, but the caller may look before the write
+/// lands.
+fn read_op_counters(path: &std::path::Path) -> Option<OpCounterSnapshot> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut seq = None;
+    let mut counters = std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key {
+            "seq" => seq = value.parse::<u64>().ok(),
+            // Non-numeric metadata rows; kept out of `counters` so a
+            // typo'd counter name cannot be satisfied by one of them.
+            "pid" | "mount" | "watch" => {}
+            _ => {
+                if let Ok(n) = value.parse::<u64>() {
+                    counters.insert(key.to_string(), n);
+                }
+            }
+        }
+    }
+    Some(OpCounterSnapshot {
+        seq: seq?,
+        counters,
+        raw,
+    })
+}
+
+/// Read counters once the mount has gone quiet.
+///
+/// The publisher rewrites the file every 100 ms, so "quiet" is provable
+/// rather than guessed: two snapshots with *different* `seq` values and
+/// *identical* counters mean no callback ran in the interval between
+/// them.  That removes the sleep-and-hope pattern that would otherwise
+/// make this assertion flaky in both directions.
+///
+/// Panics on timeout: a mount that never stops serving operations after
+/// the sandbox child has exited is itself a finding, not a reason to
+/// proceed with an unreliable number.
+fn read_op_counters_quiesced(path: &std::path::Path, test_name: &str) -> OpCounterSnapshot {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut previous: Option<OpCounterSnapshot> = None;
+    loop {
+        if let Some(current) = read_op_counters(path) {
+            if let Some(prev) = &previous {
+                if current.seq != prev.seq && current.counters == prev.counters {
+                    return current;
+                }
+            }
+            previous = Some(current);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{test_name}: WinFsp operation counters at {} never quiesced within 30 s \
+             after the sandbox child exited.  Either the counters file is not being \
+             written (check the host's stderr log) or the mount is still serving \
+             operations with no client left.",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Count occurrences of `needle` across every per-process shim log file
+/// in `log_dir`.
+///
+/// Mirrors the marker-counting shape already used by the § 5.10
+/// pass-through-respelling probe: the shim writes one file per process
+/// (`crates/agentharborfs-interpose-shim/src/windows/log.rs`, "Sinks"), so
+/// a whole process tree's behaviour is the sum over the directory.
+fn count_shim_log_marker(log_dir: &std::path::Path, needle: &str) -> usize {
+    let mut total = 0usize;
+    if let Ok(entries) = std::fs::read_dir(log_dir) {
+        for entry in entries.flatten() {
+            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                total += text.matches(needle).count();
+            }
+        }
+    }
+    total
+}
+
+/// **T4. Interpose zero-overhead** —
+/// `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15:
+///
+/// > Under shim, open→write→read→mmap large file; assert **no adapter
+/// > read/write callbacks**; contents correct.
+///
+/// ## What this protects, and why it matters even though WinFsp ships
+///
+/// The WinFsp transport (`--fs-snapshots agentharborfs`) is the Windows
+/// path intended for end users, and interpose mode is not a competing
+/// product path.  Interpose mode's value is as a **measurement
+/// instrument**: `AgentHarborFS-Core.md`:51-53 has `fd_open` return a
+/// *transferable upper handle* "duplicated via `DuplicateHandle` to shim
+/// process", after which the kernel — not any user-mode filesystem —
+/// serves the I/O.  That splits the cost of `FsCore` (which both
+/// transports share) from the cost of the *transport*.  It is the only
+/// tool available for attributing AgentHarborFS's overhead to one or the
+/// other, and therefore for knowing whether making WinFsp fast is an
+/// adapter problem or a core problem.
+///
+/// An instrument only works if it is clean.  If a shimmed process's file
+/// data is served by adapter callbacks, then interpose mode is measuring
+/// the WinFsp path and the split it exists to provide is unavailable.
+/// **That is what this test checks**: not a product regression, but
+/// whether the instrument still isolates what it claims to isolate.  See
+/// `docs/AgentHarborFS-Overhead-Research-Log.md`.
+///
+/// ## Why the assertion is per-file
+///
+/// It would be wrong to assert that the adapter served *no* reads at all.
+/// A Windows interpose session installs a per-process device map that
+/// redirects the workspace's **whole drive letter** at the AgentHarborFS
+/// branch root (§ 5.8, and the 2026-07-30 decision record in
+/// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`),
+/// and a DOS device map redirects a drive letter, never a subtree (§ 5.10).
+/// So the adapter also serves the sandboxed process tree's own image loads
+/// and DLL page-ins from that drive — reads that have nothing to do with
+/// the file T4 is about.
+///
+/// The counters therefore carry a `*_watched` split keyed on a path
+/// substring (`AGENTHARBORFS_WINFSP_OP_COUNTERS_WATCH`), and the assertion
+/// is exact: **zero** adapter read/write callbacks *for the T4 file*.  It
+/// is not a threshold and must not be turned into one.
+///
+/// ## Why it cannot pass vacuously
+///
+/// Three independent guards:
+///
+///  1. the probe exits non-zero unless every leg ran and the bytes
+///     round-tripped, and the test asserts each `T4_*` marker — so
+///     "contents correct" is checked, not assumed;
+///  2. the shim's own hook log must contain at least one
+///     `req=FdOpen` line naming the T4 file, proving the open really was
+///     forwarded to the daemon rather than never happening;
+///  3. the adapter must have served *some* traffic overall (`open` grew),
+///     proving the counters plumbing is live and a zero `read_watched` is
+///     a measurement rather than a dead pipe.
+///
+/// ## Diagnostics
+///
+/// The full counter snapshot is printed unconditionally, including the
+/// per-callback `*_ns` latency totals.  Two things in it are the primary
+/// evidence for `docs/AgentHarborFS-Overhead-Research-Log.md`:
+///
+///  * the **passthrough/overlay split** — how much of the mount's traffic
+///    is § 5.2 row-3 read-only passthrough dragged in by the whole-drive
+///    redirect (traffic the sandbox decided not to mediate at all) versus
+///    workspace-overlay traffic;
+///  * the **count ÷ time quotient** — the per-operation cost of the WinFsp
+///    path, which is the number the product has to drive down.  A
+///    workload-level figure like O2's ~18 ms per `test -f` cannot say
+///    whether that is one expensive adapter call or forty cheap ones;
+///    these counters can.
+#[test]
+fn e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks() {
+    const TEST: &str = "t4_zero_overhead_no_adapter_data_callbacks";
+
+    // Environment gate, identical in shape to every other WinFsp-dependent
+    // test in this file: if WinFsp itself is unavailable there is no
+    // adapter to observe.  Anything that fails AFTER this point is a real
+    // defect and is asserted, not skipped.
+    let Some(_shared_control_path) = resolve_agentharborfs_control_path() else {
+        tracing::warn!(
+            "[skip] AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
+             or start `agentharborfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let probe_path = PathBuf::from(env!("CARGO_BIN_EXE_t4_zero_overhead_probe"));
+    assert!(
+        probe_path.exists(),
+        "t4_zero_overhead_probe binary not found at {} — did Cargo build it? \
+         See the [[bin]] declaration in crates/ah-cli/Cargo.toml.",
+        probe_path.display(),
+    );
+
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    // A name unique per run, used verbatim as the counters' watch
+    // substring.  It must not collide with any other path the adapter
+    // serves, or unrelated traffic would be attributed to the T4 file and
+    // the assertion would fail for the wrong reason.
+    let unique = rand_u64();
+    let target_name = format!("t4-zero-overhead-{unique}.bin");
+
+    // The counters file must live on a drive the sandbox does NOT redirect
+    // — `shim_log_root` already encodes and enforces that rule for the
+    // shim's log directory, and it applies identically here: a file on the
+    // workspace's drive is exposed read-only through the branch and could
+    // not be written by the host nor read back reliably by this test.
+    let diag_root = shim_log_root(ws_path).join(format!("ah-t4-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&diag_root)
+        .unwrap_or_else(|err| panic!("create T4 diagnostics dir {}: {err}", diag_root.display()));
+    let counters_path = diag_root.join("winfsp-op-counters.txt");
+
+    // A DEDICATED host on its own drive letter, rather than the shared
+    // per-user mount: the counters are enabled by an environment variable
+    // read at host startup, and the shared host may already have been
+    // running (started by another test, or by a previous run) without it.
+    // A private host is also the only way to be sure the counted traffic
+    // belongs to this test.
+    let Some(mount_letter) = find_unused_drive_letter() else {
+        skip(
+            TEST,
+            "no unused DOS drive letter available for a dedicated WinFsp mount",
+        );
+        return;
+    };
+    // `"Z:"` — no trailing separator — is the canonical WinFsp
+    // mount-point argument.  Two traps were hit here and both are fixed
+    // in `ah-fs-snapshots`, but they are worth knowing about because the
+    // symptoms pointed nowhere near the cause:
+    //
+    //  * A bare `"Z:"` is a *drive-relative* path root, so
+    //    `Path::new("Z:").join("branches")` yields `Z:branches`, not
+    //    `Z:\branches`.  That used to propagate through `control_path()`
+    //    → `mount_root` → `exec_path` → the branch root the sandbox walks
+    //    up to → `nt_device_target_for_win32_path`, which emitted a
+    //    malformed device target (`\Device\Volume{…}branches\<id>`, no
+    //    separator) and killed the sandboxed child at image load with
+    //    `STATUS_DLL_NOT_FOUND` (0xC0000135).  Now normalized centrally
+    //    in `winfsp_host::control_path_for_mount`.
+    //  * Spelling it `"Z:\\"` to dodge the first trap hit a second one:
+    //    the host's command line was built as `"` + arg + `"`, and a
+    //    trailing backslash escapes the closing quote per
+    //    `CommandLineToArgvW`, so the host received one argument spelled
+    //    `Z:" --workspace-root D:\…`.  Now fixed by
+    //    `winfsp_host::quote_cmdline_arg`.
+    let mount_point = format!("{mount_letter}:");
+
+    let host = {
+        // Set before the spawn: `spawn_host_isolated` builds the child's
+        // environment block from `std::env::vars_os()`, so the host
+        // inherits whatever is set here.  The guards restore the prior
+        // values on drop; this test binary's nextest group is serialized
+        // (`agentharborfs-interpose-singleton`), so the process-global
+        // mutation cannot race a sibling test.
+        let _counters_env = EnvGuard::set(
+            "AGENTHARBORFS_WINFSP_OP_COUNTERS",
+            &counters_path.to_string_lossy(),
+        );
+        let _watch_env = EnvGuard::set("AGENTHARBORFS_WINFSP_OP_COUNTERS_WATCH", &target_name);
+        // `--workspace-root` pins the host's overlay lower root to this
+        // workspace.  Without it the host re-derives a root from its own
+        // CWD, which for a temp-dir workspace is wrong and makes every
+        // in-branch read miss — see `WinFspHost::start_at_default_for_workspace`.
+        let extra_args = vec![
+            std::ffi::OsString::from("--workspace-root"),
+            ws_path.as_os_str().to_os_string(),
+        ];
+        ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
+            std::path::Path::new(&mount_point),
+            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
+            &extra_args,
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "{TEST}: failed to start a dedicated agentharborfs-winfsp-host at {mount_point} \
+                 even though the shared mount resolved, so WinFsp itself is working: {err:#}"
+            )
+        })
+    };
+    let control_path = host.control_path();
+
+    // Baseline AFTER the host is up.  `op_counters::init` publishes a
+    // zeroed snapshot during startup, so this must succeed; a missing file
+    // means the host did not pick the variable up.
+    let baseline = read_op_counters(&counters_path).unwrap_or_else(|| {
+        panic!(
+            "{TEST}: the dedicated WinFsp host did not publish an operation-counter \
+             snapshot to {}.  Either AGENTHARBORFS_WINFSP_OP_COUNTERS did not reach \
+             the child, or the host could not write there.  Check the host's stderr \
+             log next to agentharborfs-winfsp-host.exe.",
+            counters_path.display()
+        )
+    });
+    assert_eq!(
+        baseline.get("read_watched"),
+        0,
+        "{TEST}: baseline snapshot already attributes reads to the T4 file, which \
+         cannot have been touched yet — the watch substring `{target_name}` is \
+         matching unrelated paths.\n{}",
+        baseline.raw,
+    );
+
+    // The workload: open → write → read → mmap the large file, inside the
+    // sandbox, through the shim.
+    let bash_cmd = format!(
+        "{} {} {T4_PAYLOAD_BYTES}",
+        bash_single_quote(&path_for_bash(&probe_path)),
+        bash_single_quote(&target_name),
+    );
+    let (rc, stdout, stderr, log_dir) = run_sandbox_with_shim_log_files(
+        &ah,
+        ws_path,
+        "agentharborfs-interpose",
+        &bash_cmd,
+        &control_path,
+        TEST,
+    );
+
+    let log_path = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    assert_eq!(
+        rc,
+        0,
+        "{TEST}: the T4 probe exited {rc}.  Full capture: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+    );
+
+    // "contents correct": every leg must have run and verified its bytes.
+    let expected_markers = [
+        "T4_TARGET=".to_string(),
+        format!("T4_BYTES={T4_PAYLOAD_BYTES}"),
+        format!("T4_WROTE={T4_PAYLOAD_BYTES}"),
+        format!("T4_READ_OK={T4_PAYLOAD_BYTES}"),
+        format!("T4_MMAP_OK={T4_PAYLOAD_BYTES}"),
+        "T4_DONE".to_string(),
+    ];
+    for marker in &expected_markers {
+        assert!(
+            stdout.contains(marker),
+            "{TEST}: probe stdout is missing `{marker}` — the open→write→read→mmap \
+             chain did not complete, so a zero adapter-callback count would be \
+             vacuous.  Full capture: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            log_path.display(),
+        );
+    }
+
+    // Non-vacuity guard 2: the open really was forwarded to the daemon.
+    // `req=FdOpen` is emitted only on the daemon-forward path
+    // (`crates/agentharborfs-interpose-shim/src/windows/hooks.rs`); a
+    // handed-back open logs `req=passthrough` instead.
+    let mut forwarded_opens_of_target = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&log_dir) {
+        for entry in entries.flatten() {
+            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                forwarded_opens_of_target += text
+                    .lines()
+                    .filter(|l| l.contains("req=FdOpen") && l.contains(&target_name))
+                    .count();
+            }
+        }
+    }
+    let total_forwarded = count_shim_log_marker(&log_dir, "req=FdOpen");
+    let total_passthrough = count_shim_log_marker(&log_dir, "req=passthrough");
+
+    let final_counters = read_op_counters_quiesced(&counters_path, TEST);
+
+    // Print the evidence before asserting, so a failing run carries the
+    // whole picture and a passing run still records the H1 numbers.
+    diag(&format!(
+        "[{TEST}] shim hook log: req=FdOpen total={total_forwarded}, \
+         req=FdOpen for `{target_name}`={forwarded_opens_of_target}, \
+         req=passthrough total={total_passthrough}"
+    ));
+    diag(&format!(
+        "[{TEST}] WinFsp adapter counters (final snapshot):\n{}",
+        final_counters.raw
+    ));
+
+    assert!(
+        forwarded_opens_of_target > 0,
+        "{TEST}: the shim's hook log contains no `req=FdOpen` line naming \
+         `{target_name}`, so the T4 file was never opened through FD forwarding. \
+         A zero adapter read/write count would then prove nothing.  Shim logs are \
+         in {}.  Full capture: {}",
+        log_dir.display(),
+        log_path.display(),
+    );
+
+    // Non-vacuity guard 3: the counters pipeline is live.
+    assert!(
+        final_counters.get("open") > baseline.get("open"),
+        "{TEST}: the WinFsp adapter recorded no additional `open` callbacks for the \
+         whole session, so the counters are not being updated and `read_watched == 0` \
+         would be a dead pipe rather than a measurement.\n{}",
+        final_counters.raw,
+    );
+
+    // ── The T4 assertion itself ────────────────────────────────────────
+    //
+    // Exact zero, per `AgentHarborFS-Core-Testing.md`:15.  Do not relax
+    // this into a threshold: any non-zero value means the kernel was NOT
+    // serving a forwarded handle for this file's data, which is the
+    // architectural property T4 exists to pin.
+    let read_watched = final_counters.get("read_watched") - baseline.get("read_watched");
+    let write_watched = final_counters.get("write_watched") - baseline.get("write_watched");
+    assert_eq!(
+        (read_watched, write_watched),
+        (0, 0),
+        "T4 VIOLATED ({TEST}): the AgentHarborFS WinFsp adapter served \
+         {read_watched} read and {write_watched} write callbacks for `{target_name}`, \
+         but `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 requires \
+         NONE — under the shim, `fd_open` returns a transferable upper handle \
+         (`AgentHarborFS-Core.md`:51-53) and the KERNEL is supposed to serve all data \
+         I/O on it.\n\
+         The shim DID forward {forwarded_opens_of_target} open(s) of this file \
+         (req=FdOpen), so the data path diverged from the handle the open returned.\n\
+         Consequence: interpose mode is no longer a clean measurement instrument — \
+         any overhead number taken under it is measuring the WinFsp transport too, \
+         so the FsCore-versus-transport split the campaign depends on cannot be \
+         obtained until this is fixed.\n\
+         Adapter counters:\n{}\n\
+         Shim logs: {}\nFull capture: {}",
+        final_counters.raw,
+        log_dir.display(),
+        log_path.display(),
+    );
+
+    // Tear the dedicated mount down before removing the directory its
+    // counters file lives in, so the publisher thread cannot recreate it.
+    drop(host);
+    let _ = std::fs::remove_dir_all(&diag_root);
+    let _ = std::fs::remove_dir_all(&log_dir);
 }

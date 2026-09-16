@@ -117,6 +117,12 @@ windows-sys = { version = "0.60", features = [
   "Win32_System_RemoteDesktop",
   "Win32_System_Threading",
   "Win32_UI_Shell",
+  # T4 ("Interpose zero-overhead",
+  # `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15) requires
+  # the probe to exercise the *mmap* leg of open→write→read→mmap.  On
+  # Windows that is `CreateFileMappingW` + `MapViewOfFile`, which live in
+  # `Win32_System_Memory`.  See `src/bin/t4_zero_overhead_probe.rs`.
+  "Win32_System_Memory",
 ] }
 
 # Windows-only test helper used by
@@ -130,6 +136,17 @@ windows-sys = { version = "0.60", features = [
 [[bin]]
 name = "cross_proc_dup_probe"
 path = "src/bin/cross_proc_dup_probe.rs"
+
+# Windows-only test helper implementing the T4 "Interpose zero-overhead"
+# acceptance workload from
+# `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 —
+# "Under shim, open→write→read→mmap large file; assert no adapter
+# read/write callbacks; contents correct."  Run inside an
+# `ah agent sandbox --fs-snapshots agentharborfs-interpose` child by
+# `e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks`.
+[[bin]]
+name = "t4_zero_overhead_probe"
+path = "src/bin/t4_zero_overhead_probe.rs"
 
 # Rename test target so the produced .exe filename does not contain
 # `installed` — Windows' loader applies an installer-detection UAC

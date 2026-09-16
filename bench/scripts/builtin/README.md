@@ -12,11 +12,11 @@ compilation workload (rather than the agent-driven scenarios under
 `bench/scenarios/`). They are driven by `python3 bench/ah_bench.py
 --run-script` over a 3-way matrix:
 
-| Axis               | Values                                                                                                     |
-| ------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `--sandbox`        | `no` (vanilla worktree) · `yes` (AH sandbox)                                                               |
-| `--fs`             | `disable` (sandbox, no FS overlay) · `agentharborfs` (CoW overlay; WinFSP on Windows, FUSE on Linux/macOS) |
-| `--snapshot-modes` | `none` (no per-phase `ah agent fs snapshot`) · `taken` (snapshot after each phase)                         |
+| Axis               | Values                                                                                                                                                                                                                                                                                                    |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--sandbox`        | `no` (vanilla worktree) · `yes` (AH sandbox)                                                                                                                                                                                                                                                              |
+| `--fs`             | `disable` (sandbox, no FS overlay) · `agentharborfs-winfsp` (CoW overlay via the WinFsp kernel mount — **the Windows transport that ships**; spelled `agentharborfs` / FUSE on Linux/macOS) · `agentharborfs-interpose` (Detours shim + FD forwarding — a **measurement instrument**, not a product path) |
+| `--snapshot-modes` | `none` (no per-phase `ah agent fs snapshot`) · `taken` (snapshot after each phase)                                                                                                                                                                                                                        |
 
 The full matrix runs each cell of `{sandbox} × {fs} × {snapshot-modes}` —
 with `snapshot-modes=taken` skipped for any cell that can't snapshot

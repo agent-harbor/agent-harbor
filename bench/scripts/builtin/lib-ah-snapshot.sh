@@ -235,7 +235,8 @@ ah_snapshot() {
     # The line format is:
     #   snapshot-usage:id=<id> used=<bytes|-> referenced=<bytes|-> captures_content=<0|1>
     # The harness parses it into per-phase snap_bytes maps. Captures-
-    # content=0 marks metadata-only snapshots (interpose AgentHarborFS) where
+    # content=0 marks metadata-only snapshots (the AgentHarborFS interpose
+    # *transport*, not the kernel-mount/WinFsp one) where
     # any positive byte count would be misleading. We rewrite the leading
     # token to AH_BENCH_PHASE_SNAP_USAGE=<phase> so the harness can scope
     # the figure to the phase that just ended without needing to track

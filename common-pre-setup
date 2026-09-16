@@ -2,7 +2,7 @@
 
 AH_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-# Install any requested extras (nix, direnv, cachix, etc.)
+# Install any requested extras (nix, direnv, etc.)
 if [ -n "${EXTRAS:-}" ] || [ "${NIX:-}" = "1" ]; then
   echo "Installing extras..."
 

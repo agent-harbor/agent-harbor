@@ -6,8 +6,22 @@
 #
 # Recreates the upstream sequence from `build_all.sh` / `build_all.bat` so
 # the bench measures the cost of each bootstrap phase under the test matrix
-# (vanilla worktree, AH sandbox without snapshots, AH sandbox + WinFSP-backed
-# AgentHarborFS snapshots).
+# (vanilla worktree, AH sandbox without snapshots, AH sandbox + AgentHarborFS
+# snapshots).
+#
+# TERMINOLOGY (this header used to say "WinFSP-backed", which was wrong for
+# half the matrix): the AgentHarborFS cells run under TWO different filesystem
+# transports and this one script serves both --
+#   * `agentharborfs-winfsp`    : the WinFsp kernel mount. The Windows
+#                                 transport intended for end users, and the
+#                                 one whose cost matters commercially.
+#   * `agentharborfs-interpose` : Detours shim + FD forwarding. A measurement
+#                                 instrument (it prices FsCore with no
+#                                 transport in the data path), not a product
+#                                 path.
+# Do not use "WinFSP" as shorthand for "the AgentHarborFS sandbox" -- that
+# habit is the documented origin of a wrong architectural conclusion. See
+# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
 #
 # Phases:
 #   1. csources-clone   git clone -b master --depth 1 nim-lang/csources_v3

@@ -72,7 +72,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--non-interactive`: Fail instead of prompting when user input is required.
   - `--quiet`: Reduce output
   - `--log-level <debug|info|warn|error>`: Defaults to `info` in release builds and `debug` in debug builds.
-  - `--fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentharborfs` value auto-selects the best AgentHarborFS transport for the platform — **FSKit on macOS 15.4+, WinFSP on Windows, FUSE on Linux**. `agentharborfs-fuse` forces FUSE (Linux and macOS-via-macFUSE); `agentharborfs-winfsp` forces the Windows File System Proxy backend (Windows only); `agentharborfs-interpose` forces library injection (macOS and Linux); `agentharborfs-fskit` forces Apple FSKit (macOS 15.4+). On Windows, `agentharborfs-fuse` is accepted as a deprecated alias for `agentharborfs-winfsp` since the two share the AgentHarborFS overlay code path. With `--fs-snapshots auto` on Windows, AgentHarborFS/WinFSP is preferred over Git because the bench-nim measurements show it running at parity with vanilla wall-clock (vs. Git's worktree-copy cost).
+  - `--fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentharborfs` value auto-selects the best AgentHarborFS transport for the platform — **FSKit on macOS 15.4+, WinFSP on Windows, FUSE on Linux**. `agentharborfs-fuse` forces FUSE (Linux and macOS-via-macFUSE); `agentharborfs-winfsp` forces the Windows File System Proxy backend (Windows only); `agentharborfs-interpose` forces library injection (macOS and Linux; also implemented on Windows via Detours DLL injection, but **not recommended there** — it has materially higher per-syscall cost than WinFSP and exists primarily as a measurement instrument and parity vehicle, see [Local-Sandboxing-on-Windows.md](Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1); `agentharborfs-fskit` forces Apple FSKit (macOS 15.4+). On Windows, `agentharborfs-fuse` is accepted as a deprecated alias for `agentharborfs-winfsp` since the two share the AgentHarborFS overlay code path. With `--fs-snapshots auto` on Windows, AgentHarborFS/WinFSP is preferred over Git because the bench-nim measurements show it running at parity with vanilla wall-clock (vs. Git's worktree-copy cost).
   - `--experimental-features <gemini|copilot|cursor-cli|goose|managed-sandbox>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent), `managed-sandbox` (gates the provisional `ah agent inject-into-parent` and `ah managed-sandbox …` commands; see [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md)).
   - `--static-syscall-interception-method <supervisor|hybrid>`: Mechanism used to intercept tool-command `execve`s from a static (LD_PRELOAD-immune) agent under remote command routing. `supervisor` (default) is the persistent ptrace exec-supervisor (robust, linkage-agnostic); `hybrid` injects a shim + body-patches the agent's execve sites + arms a seccomp backstop, then detaches (near-zero steady-state overhead, x86_64-linux only; falls back to supervisor if arming fails). Precedence-participating (declared as `Option<T>` with no clap default; default applied after config merge). ENV: `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`; TOML: top-level `static-syscall-interception-method`. See [Configuration.md](Configuration.md#static-syscall-interception).
   - `--ah-lib <PATH>`: Replace the built-in ah-lib runtime asset directory.
@@ -4748,7 +4748,7 @@ OPTIONS
   --blacklist <PATH>...             Always denied: reads and writes both fail with access-denied
   --env <KEY=VALUE>...              Inject environment variables (policy filtered)
   --timeout <DURATION>              Auto-terminate sandbox after wall-clock timeout
-  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-interpose|agentharborfs-fskit|git|disable>
+  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>
                                     Filesystem snapshot provider (default: auto)
   --overlay-materialization <lazy|eager>
                                     When to copy files from base layer to AgentHarborFS overlay (default: lazy)
@@ -4946,7 +4946,7 @@ OPTIONS
   --repo <PATH>                 Repository path (auto-detected if omitted)
   --working-copy <auto|cow-overlay|worktree|in-place>
                                  Working copy mode for isolation (default: auto)
-  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-interpose|agentharborfs-fskit|git|disable>
+  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>
                                  Filesystem snapshot provider (default: auto)
   --sandbox <local|devcontainer|vm|disabled>
                                  Sandbox profile to use (default: local)

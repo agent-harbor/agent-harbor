@@ -744,7 +744,10 @@ pub trait VmOrchestrator: Send + Sync {
     ///
     /// The meaning of "image" is backend-specific: it may be an alias, a local
     /// file path, or a registry entry. The returned strings can be passed as
-    /// the `image` field of [`VmCreateOptions`].
+    /// the `image` field of [`VmCreateOptions`]. Implementations must return an
+    /// error when provider inventory cannot be inspected completely; callers
+    /// use a successful result as authoritative absence during garbage
+    /// collection.
     fn list_images(&self) -> Result<Vec<String>, VmError>;
 
     /// Import a backend-native disk/image artifact under a local image alias.
@@ -1172,6 +1175,18 @@ pub trait VmOrchestrator: Send + Sync {
                 .map(|images| images.iter().any(|candidate| candidate == image)),
             Err(error) => Err(error),
         }
+    }
+
+    /// Return whether two usable provider-native references identify the same
+    /// image-store entry.
+    ///
+    /// The default is deliberately exact. Backends that expose both aliases
+    /// and canonical paths may override this method using the same resolver
+    /// they use for launch and deletion. Callers must not approximate backend
+    /// identity with basename or suffix comparisons: doing so can delete
+    /// metadata for an unrelated registry repository or image-store path.
+    fn image_references_equivalent(&self, left: &str, right: &str) -> Result<bool, VmError> {
+        Ok(left == right)
     }
 
     /// SC22 C1a: repoint a rolling alias to an existing image.

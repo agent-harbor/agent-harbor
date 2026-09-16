@@ -617,16 +617,16 @@ thread of their own — they live for the duration of the host process.
 Source-of-truth inventory:
 `find crates -name "Cargo.toml" -exec grep -lE '"cdylib"|"dylib"' {} +`.
 
-| Crate                            | Output                                                  | Crate-type                  | Loaded into                                                                                                        |
-| -------------------------------- | ------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `ah-command-trace-shim`          | `libah_command_trace_shim.{so,dylib}` / `.dll`          | `cdylib`                    | Every recorded agent process (and its descendants).                                                                |
-| `agentharborfs-interpose-shim`   | `libagentharborfs_interpose_shim.dylib` (macOS-only)    | `cdylib`                    | Every process that opts into AgentHarborFS interpose mode (the macOS zero-overhead branch).                        |
-| `ah-sandbox-interpose-shim`      | `ah_sandbox_interpose_shim.dll` (Windows-only)          | `cdylib`                    | Sandboxed processes on Windows; intercepts filesystem, network, and process-creation calls.                        |
-| `agentharborfs-ffi`              | `libagentharborfs_ffi.{a,dylib,dll}`                    | `cdylib`+`staticlib`+`rlib` | Linked into the FSKit extension bundle (statically) and into language bindings (dynamically).                      |
-| `agentharborfs-fskit-sys`        | `libagentharborfs_fskit_sys.{a,dylib}`                  | `staticlib`+`cdylib`+`rlib` | The C ABI surface the macOS FSKit extension consumes from Swift.                                                   |
-| `agentharborfs-fskit-unified`    | `libagentharborfs_fskit_unified.a`                      | `staticlib`                 | Linked into the macOS FSKit extension bundle (Xcode target).                                                       |
-| `agentharborfs-fskit-bridge`     | `libagentharborfs_fskit_bridge.dylib`                   | `cdylib`                    | Swift-callable bridge; loaded by the FSKit extension at runtime.                                                   |
-| `libah-expected-events-notifier` | `liblibah_expected_events_notifier.{so,dylib}` + `rlib` | `cdylib`+`rlib`             | C-compatible shared library that lets external processes push "expected event" notifications into `llm-api-proxy`. |
+| Crate                            | Output                                                                                              | Crate-type                  | Loaded into                                                                                                                                                                                                                                                                                                                                                                                                              |
+| -------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah-command-trace-shim`          | `libah_command_trace_shim.{so,dylib}` / `.dll`                                                      | `cdylib`                    | Every recorded agent process (and its descendants).                                                                                                                                                                                                                                                                                                                                                                      |
+| `agentharborfs-interpose-shim`   | `libagentharborfs_interpose_shim.dylib` (macOS/Linux), `agentharborfs_interpose_shim.dll` (Windows) | `cdylib`                    | Every process that opts into the AgentHarborFS **interpose filesystem transport** (`--fs-snapshots agentharborfs-interpose`). Not macOS-only: the Windows build is the subject of `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`. Distinct from `ah-sandbox-interpose-shim` on the row below, which is the _sandbox-isolation_ shim — see `Local-Sandboxing-on-Windows.md` § 1.1 for the two axes. |
+| `ah-sandbox-interpose-shim`      | `ah_sandbox_interpose_shim.dll` (Windows-only)                                                      | `cdylib`                    | Sandboxed processes on Windows; intercepts filesystem, network, and process-creation calls.                                                                                                                                                                                                                                                                                                                              |
+| `agentharborfs-ffi`              | `libagentharborfs_ffi.{a,dylib,dll}`                                                                | `cdylib`+`staticlib`+`rlib` | Linked into the FSKit extension bundle (statically) and into language bindings (dynamically).                                                                                                                                                                                                                                                                                                                            |
+| `agentharborfs-fskit-sys`        | `libagentharborfs_fskit_sys.{a,dylib}`                                                              | `staticlib`+`cdylib`+`rlib` | The C ABI surface the macOS FSKit extension consumes from Swift.                                                                                                                                                                                                                                                                                                                                                         |
+| `agentharborfs-fskit-unified`    | `libagentharborfs_fskit_unified.a`                                                                  | `staticlib`                 | Linked into the macOS FSKit extension bundle (Xcode target).                                                                                                                                                                                                                                                                                                                                                             |
+| `agentharborfs-fskit-bridge`     | `libagentharborfs_fskit_bridge.dylib`                                                               | `cdylib`                    | Swift-callable bridge; loaded by the FSKit extension at runtime.                                                                                                                                                                                                                                                                                                                                                         |
+| `libah-expected-events-notifier` | `liblibah_expected_events_notifier.{so,dylib}` + `rlib`                                             | `cdylib`+`rlib`             | C-compatible shared library that lets external processes push "expected event" notifications into `llm-api-proxy`.                                                                                                                                                                                                                                                                                                       |
 
 ## 2.1 `ah-command-trace-shim` (SC17 trace shim)
 
@@ -646,13 +646,26 @@ over a per-session control socket. The handler list lives in
 **Status.** Shipped (SC17). End-to-end shim → AgentHarborFS snapshot
 triggering shipped in SC31 (see §3.3, §6.3).
 
-## 2.2 `agentharborfs-interpose-shim` (macOS interpose mode)
+## 2.2 `agentharborfs-interpose-shim` (AgentHarborFS interpose _transport_)
 
-`crates/agentharborfs-interpose-shim` is the macOS-only AgentHarborFS data-plane
-bypass. When `AgentHarborFsMode::Interpose` is active for a session, this
-shim is injected into the agent process and hooks the POSIX file API
-so reads/writes go through a SCM_RIGHTS-passed file descriptor
-straight into the AgentHarborFS overlay, bypassing FUSE entirely. The
+> **Two similarly-named shims, one per axis.** This crate implements the
+> AgentHarborFS **filesystem transport** selected by
+> `--fs-snapshots agentharborfs-interpose`. § 2.3's
+> `ah-sandbox-interpose-shim` implements the **sandbox isolation mode**
+> selected by `--sandbox-mode interpose`. They are orthogonal and both can
+> be loaded at once; see `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+> § 1.1. On Windows the shipping filesystem transport is WinFsp, so this
+> crate is a measurement instrument and parity vehicle there, not the
+> product path.
+
+`crates/agentharborfs-interpose-shim` is the AgentHarborFS data-plane
+bypass. It builds for macOS, Linux **and Windows** (the Windows build is a
+Detours-injected DLL; see `src/windows/`). When `AgentHarborFsMode::Interpose` is active for a session, this
+shim is injected into the agent process and hooks the file API
+(POSIX on Unix, Win32 + NT on Windows) so reads/writes go through a
+handle passed by `SCM_RIGHTS` (Unix) or `DuplicateHandle` (Windows)
+straight into the AgentHarborFS overlay, bypassing the FUSE/WinFsp
+adapter entirely for bulk data I/O. The
 control plane still talks to `agentharborfs-daemon` via CFMessagePort.
 
 Used in the macOS Tart dev image and in the `Agent Harbor.app`

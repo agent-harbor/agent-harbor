@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: DEVELOPMENT IS NOW ON A macOS HOST. Read *Working agreements* in the Introduction before launching any sub-agent — it records what was learned by getting it wrong, and a fresh session cannot re-derive it cheaply; it now carries a macOS section alongside the Windows-only one. THE HOST-MOVE RE-MEASUREMENT IS DONE: of the items blocked on "a Linux host", the `antigravity` tests, the `has_pty` Unix arm and its CI bullet all CLOSED on macOS, and `curated-backlog.test.ts` is green; only M23's flake soak remains, unchanged in character. That pass was not free bookkeeping — it exposed a real `AhPane` defect on Darwin (fixed in `f1f8f5b4a`) and two pre-existing macOS `ah-tui` failures now recorded under M24 *Deferred work*. Then: (1) M36 IS DONE except for ONE box — the retiring Rust engine is deleted (`run_rigid_round_with_query`, the six `#[cfg(test)]` bodies, and a 17-symbol orphan cascade including `apply_consolidation_to_docs`), every property re-homed or re-pointed, `spec::` down from 86 tests to 66, clippy clean. What remains open is its LAST verification box, and it is open because the two end-to-end suites DO NOT PASS — not because they went unobserved. Do NOT re-do the migration; go straight to the failures. Both suites were run to completion twice, once against the working tree and once against `c3b9bb614` in a separate `git worktree`: `just test-loop-modes` gives 113 tests / 4 stable failures / exit 100, and `cargo nextest run -p unified-e2e --test spec_writing_from_scratch_e2e` gives 2 run / 0 passed / exit 100. **Every one of those six failures reproduces identically at `c3b9bb614`, at the same assertion with the same message**, so none of them is M36's and none should be attributed to it. Four of the six share ONE cause and it is the thing to chase: the real `claude` apply session no longer edits the document, so the round records `:checkpoint_commit: none` and no accepted finding (`loop_modes.rs:555`, `spec_writing_from_scratch_e2e.rs:745`). The other two are the DESIGN loop (`ah-lib/dist/loops/rigid/design.js`), unrelated to spec refinement. Expect flakiness on top: a fifth loop-modes case failed once with "event stream ended before the session completed" and passed on re-run. M36's Implementation Notes carry the findings worth keeping, above all: to decide whether a property is already covered, MUTATE the shipped source and watch the suite go red — never read a test and judge it equivalent, which failed every time it was tried. (2) Then `specs/Public/orgq.milestones.org`, prepared and waiting. (3) Then the remaining open boxes under M24 *Deferred work*, grouped by blocker — including the two new macOS `ah-tui` items. M7's markdown-lint gate is the next likeliest to evaporate on re-measurement, since its 17 findings were all Windows symlink materialisation.
-:last_updated: 2026-08-27
+:next_steps: DEVELOPMENT IS ON A macOS HOST AND EVERYTHING RECENT WAS MEASURED ONLY THERE. Read *Working agreements* in the Introduction before launching any sub-agent -- it records what was learned by getting it wrong, and it now carries a macOS section alongside the Windows-only one. (1) M36's migration is DONE and its LAST Verification box is still `[ ]`, deliberately and after checking. The four `*_amp` TIMEOUT cases that hold it open have been ADDRESSED but NOT re-measured: `b4da9eee0` ("key executor turn state on clientId so a turn survives amp's re-handshake", 2026-09-11) is an ancestor of HEAD and is NOT an ancestor of `1eb07609a`, the commit M36 measured at (`git merge-base --is-ancestor` both ways, exit 0 and exit 1), and `.config/nextest.toml:515-560` records that the 480 s cap was sized while amp's sessions "were NOT completing at all" -- no `tool_lease` was ever served -- that the turn is now actually driven, and that the budget was consequently RAISED to 900 s scoped to `test(/_amp$/)`. That is strong evidence and it is not a measurement: nobody has run `just test-loop-modes` at HEAD. DO NOT TICK THAT BOX ON IT. The first substantive action available on this host is to run `just test-loop-modes` (~1330 s) and `cargo nextest run -p unified-e2e --test spec_writing_from_scratch_e2e` (~515 s) at HEAD, capture both exit codes DIRECTLY and never through a pipe, and then either tick M36's box or record what is still red. (2) SEVEN NEW MILESTONES, M37-M43, carry the outstanding work of the 2026-09-16 stabilization campaign (`89dccd20d..6e5b08aeb`, nine commits, all macOS). M37 is the blocking one and the largest: six commands must run on Windows (4) and Linux (2), because NOTHING has gated this campaign on another platform. `dev`'s TEN required status checks are bypassed by standing policy -- `enforce_admins: false` on its branch protection, measured via `gh api` -- the reason is self-hosted runner capacity, it is NOT to be changed, and the consequence is that local `prek` is this repository's only gate and it runs on whatever host the developer happens to have. M37 needs no code, only two hosts; M39 and M42 `:depends_on:` it. (3) M38 is the one that cannot be scheduled: the intermittent `files were modified by this hook`, root cause UNDETERMINED after prek 0.3.11's source was read and five candidate causes were falsified by experiment. Its operational rule is the thing to carry into the next session -- on the next occurrence, CAPTURE `git status --short` and the full `git diff` BEFORE re-running, because a clean re-run destroys the only evidence there is. Ask "was the tree frozen?" first: five agents in this campaign manufactured a spurious instance by editing tracked files while prek ran. `just prek-watched` is the instrument and it already exists. (4) M40 (a `bump-version.sh` root guard that is a workspace check, not an identity check -- demonstrated by exploit, not argued), M41 (34 stale `blocksense-network/agent-harbor` URLs across TWO repositories: 26 in this one, 8 in the `agent-harbor-public` submodule) and M43 (26 worktrees on one 163 GB `CARGO_TARGET_DIR`, with two orphaned `ah_proc_contain` test processes alive for nearly two days AT THIS MOMENT) are all runnable on this host today. M41 is the cheapest; M43's orphan processes are also M38's leading live hypothesis, so whoever takes either should read the other's evidence first. (5) `specs/Public/orgq.milestones.org` is still prepared and waiting, but it is NO LONGER what follows M36. M37 is -- starting a new campaign while the last one has never been observed on two of its three platforms is the exact mistake M37 exists to name. (6) Then the remaining open boxes under M24 *Deferred work*, grouped by blocker, including the two macOS `ah-tui` items. The two rules that govern all of it, both earned: never restate an unobserved green, and to decide whether a property is already covered, MUTATE the shipped source and watch the suite go red -- reading a test and judging it equivalent failed every time it was tried.
+:last_updated: 2026-09-16
 :current_milestone: M24
 :executive_summary: M1-M7 delivered the phase-oriented commands (research, spec, plan, implement) — but read their boxes, not their status: the M24 audit found eleven of their deliverables unimplemented, including `ah implement` being unable to parse a large plan file at all. M8-M11 moved their loop bodies out of Rust into overridable ah-lib TypeScript: generation routes through the workflow engine and asks providers via POST /api/v1/ask, `ah exec` runs as a task holding that endpoint's task-scoped SDK token (M8), every `ah spec refine` loop mode plus consolidate and status run the ah-lib loop (M9), `ah implement` runs all four documented loop modes on the engine (M10), and the loop-mode matrix carries no ignored tests (M11). M14 then corrected how that matrix tests: only the LLM PROVIDER is mocked, never the agent, so all five agent CLIs run for real against `llm-api-proxy test-server` and each case proves which agent actually spoke. M12 installs Agent Harbor as an OS service — SCM, systemd and launchd, previously TODO stubs on every platform. M13 makes a service-hosted daemon spawn sessions as the requesting user rather than LocalSystem, resolving identity by configuration, then the local requester, then an inference from the workspace that is logged as a guess and fails closed.
 :END:
@@ -7213,3 +7213,792 @@ in that same invocation, 4.6-5.4 s.
   - **RESOLVED after M36**: with the TypeScript pointer form in place all 24
     were fixed, and =ah lint --check-tests specs/Public/Spec-Writing.milestones.org=
     now exits 0.
+
+** M37: nothing in the stabilization campaign has been observed on Windows or Linux
+:PROPERTIES:
+:status: planned
+:END:
+
+The nine commits dated 2026-09-16 on this branch (=89dccd20d..6e5b08aeb=, one of
+them a merge) were written, run and reviewed on ONE macOS workstation, and two of
+them change code whose only reachable paths are on another OS. =b1a64a85d= says so
+in its own message: "None of them could be executed on its target OS from this
+workstation, so each is a correct-by-construction fix backed by a macOS-side
+simulation."
+
+Nothing else gated them, and that is policy rather than oversight. =dev='s branch
+protection lists TEN required status checks — measured here with
+=gh api repos/agent-harbor/agent-harbor/branches/dev/protection=, not recalled:
+
+: lint
+: webui
+: Rust tests
+: Build devshell | x86_64-linux (NixOS, self-hosted)
+: Build package | x86_64-linux (NixOS, self-hosted)
+: Build devshell | aarch64-darwin (macOS, self-hosted)
+: Build package | aarch64-darwin (macOS, self-hosted)
+: Deploy Docs site / deploy-site
+: Deploy WebUI / deploy-site
+: Deploy Website / deploy-site
+
+=enforce_admins= on that same protection is =false=, which is the mechanism: an
+admin push reports =Bypassed rule violations= and none of the ten runs. The
+repository carries exactly ONE ruleset (=gh api .../rulesets= returns a single
+entry, =main-and-master-are-retired-see-branching-policy=, targeting =main= and
+=master=), so nothing re-imposes the checks by another route.
+
+**The bypass is deliberate — the constraint is self-hosted runner capacity — and
+this milestone does not propose changing it.** Only one thing follows from it:
+local =prek= is this repository's sole gate, and local =prek= runs on the host
+the developer happens to have. Two of those ten checks are Linux and two are
+macOS; zero are Windows, so even an un-bypassed CI would not have covered the
+Windows work.
+
+Six commands therefore have to run on a host that is not this one. None of them
+is a code change. Every box below closes on an observation, and the milestone's
+contract is to MEASURE — a defect found here gets its own milestone rather than a
+fix landed from the same single-platform position that produced it.
+
+*** Implementation Details
+
+**** Windows, command 1: the defect that would otherwise block every commit there
+=python -m unittest scripts.test_refresh_cargo_locks.RefreshCargoLocksTests.test_the_version_bump_script_refreshes_both_lockfiles=
+
+The fixture used to spawn =bash <mkdtemp absolute path>/scripts/bump-version.sh=.
+Under the native CPython that =scripts/windows-devenv/= installs, that path is
+=C:\...=, and POSIX =dirname= understands only =/= — so
+=dirname 'C:\a\b\scripts\bump-version.sh'= returns =.= **at exit 0**.
+=scripts/bump-version.sh:39-40= then resolves =SCRIPT_DIR= to the current
+directory and =PROJECT_ROOT= to the cwd's PARENT, and every path in the script
+rewrites whatever lives there. Silent, exit 0, wrong target.
+
+=b1a64a85d= fixed both sides: the fixture now spells the script relative to the
+=cwd= it already passes (=scripts/test_refresh_cargo_locks.py:97=,
+=BUMP_SCRIPT = "scripts/bump-version.sh"=), and the script refuses a
+=PROJECT_ROOT= whose =Cargo.toml= is missing or carries no =[workspace.package]=
+(=scripts/bump-version.sh:79-90=). **Neither side has been executed on Windows.**
+
+What the run settles, beyond a green: whether the relative spelling resolves
+under the =bash= that =scripts/windows-devenv/= ships, and whether the guard's
+=grep -q '^\[workspace\.package\]'= matches on a CRLF checkout. The second is a
+plausible independent failure and has not been tested in either direction.
+
+**** Windows, command 2: which =cargo= Python resolves
+=python -c "import shutil; print(shutil.which('cargo'))"=
+
+Both bootstraps put =dev-bin= ahead of the real toolchain: =env.ps1:815=
+(=$devBinDir = Join-Path $repoRoot "dev-bin"=, first element of =$pathDirs=) and
+=scripts/windows-devenv/env.sh:477= (=local dev_bin_dir="$repo_root/dev-bin"=,
+first element of =path_entries=). =dev-bin= holds =cargo= and =cargo.cmd=,
+intercept shims whose stated purpose is to force a direct =cargo test= through
+=scripts/run-test-suite.sh=.
+
+=shutil.which= consults =PATHEXT=, so on Windows it may return =dev-bin\cargo.cmd=
+rather than a =cargo.exe=. That shim re-enters =cmd.exe=, and this repository
+already carries the scar: =.pre-commit-config.yaml:302-305= and =:333-336= both
+say "bypass the =.cmd= shim (which re-enters cmd.exe and dies on =(= in paths
+like =routes/(app)/...=)", which is why =markdownlint-cli2= and =prettier= are
+wrapped in =scripts/hooks/run-node-tool.py=. The lockfile fixtures build under
+=%TEMP%=, whose path components this repository does not choose.
+
+There is no expected value. The box closes on the printed path plus a stated
+judgement about whether a shim in that position survives a =%TEMP%= containing
+=(=.
+
+**** Windows, command 3: whether =python3= exists at all
+=python3 --version=
+
+=grep -n python3 scripts/windows-devenv/env.sh env.ps1= returns **zero hits**
+(exit 1, run here). Those bootstraps install =python.exe=. Yet =python3= is the
+literal entry of THREE hooks in =scripts/windows-devenv/pre-commit-config.yaml=:
+
+| line | hook | entry |
+|------+------+-------|
+| =:56= | =cargo-lock-is-locked= | =python3 scripts/hooks/check-cargo-lock.py= |
+| =:63= | =verify-cargo-lock-guard= | =python3 -m unittest scripts.test_check_cargo_lock= |
+| =:76= | =verify-cargo-lock-refresher= | =python3 -m unittest scripts.test_refresh_cargo_locks= |
+
+The third is this campaign's addition. The two outcomes are not close together:
+either the Windows shell resolves =python3= by a mechanism no config file names —
+a =python3.exe= alias, a Store shim, a =dev-bin= entry — or all three hooks have
+been failing (or being skipped) for as long as they have existed, and the
+lockfile guard has never gated anything on Windows. A non-zero exit here is a
+finding, not a failure of the box.
+
+**** Windows, command 4: whether the Windows hook config runs at all
+=prek -c scripts/windows-devenv/pre-commit-config.yaml run --all-files=
+
+That file was edited by five commits in this campaign and has never been
+executed. Its result is a prerequisite for M39, which proposes changing it.
+
+**** Linux, command 5: the =ps= spelling the drift watcher depends on
+=ps -eo pid,ppid,etime,args; echo $?=
+
+=scripts/watch-tracked-file-drift.py:175-176= holds two spellings in order —
+=("ps", "-eo", "pid,ppid,etime,args")= then
+=("ps", "-axo", "pid,ppid,etime,command")= — because procps-ng "parses =-axo= in
+UNIX mode, where =x= is not a valid option letter" (the script's own comment,
+=:168=). Both spellings exit 0 on macOS — BSD =ps= accepts =-eo=, so the FIRST
+entry is the one the watcher actually uses here, and =b1a64a85d= compared the two
+outputs on this host ("every row is identical except the two pipelines' own
+transient processes"). What has never happened is EITHER spelling meeting
+procps-ng, which is the only =ps= the ordering exists for.
+
+The =echo $?= carries as much weight as the output. =:226= records that the
+failure this fallback exists for "left =stdout= empty" rather than raising, so a
+watcher that silently reports no processes is indistinguishable from one that
+found none. An empty stdout at exit 0 is a FAILURE of this box. M38's live
+hypothesis is read through this instrument, so a silently-blind watcher on Linux
+would make M38 unfalsifiable there.
+
+**** Linux, command 6: confirming the one Linux-gated import
+=cargo clippy --locked -p ah-vm-recipe --tests --all-features -- -D warnings=
+
+=crates/ah-vm-recipe/tests/agent_harbor_recipe.rs:51= is
+=use std::os::unix::fs::FileTypeExt;= under a =#[cfg(target_os = "linux")]= at
+=:50=. It was validated on macOS by proxy: rewrite every
+=cfg(target_os = "linux")= site in the file to =cfg(unix)= and compile.
+
+The proxy's soundness rests on four checks, all re-measured at =6e5b08aeb=:
+
+- The file has **29** =#[cfg(target_os = "linux")]= ATTRIBUTES. (=grep -c= on the
+  string gives 30; the extra match at =:45= is inside a comment. The attribute
+  figure is the one the proxy rewrites, and it is 29.)
+- =grep -n 'not(target_os\|cfg(any('= over the file returns nothing, exit 1. No
+  arm exists that =cfg(unix)= newly selects on macOS and =cfg(target_os = "linux")=
+  would not.
+- =crates/ah-vm-recipe/Cargo.toml= has =[dependencies]= at =:21= and
+  =[dev-dependencies]= at =:43= and no =[target.'cfg(...)'.dependencies]= section
+  anywhere, so no dependency edge appears or disappears with the target.
+- The Linux-gated regions reach Linux through SUBPROCESSES — =bwrap=, =unshare=,
+  =mount --bind= — not through =libc::=, =/proc=, systemd, or a Linux-only crate.
+  Nothing inside them type-checks differently by target.
+
+**This box is confirmation, not discovery, and must be written that way.** The
+=clippy= hook at =.pre-commit-config.yaml:205-229= runs
+=cargo clippy --locked --workspace $EXCLUDES --tests --all-targets $FEATURES --no-deps -- -D warnings=,
+so the file IS type-checked on Linux by any Linux developer who runs =prek=. It
+simply has not been OBSERVED being so. The narrow command exists to make the
+observation cheap and attributable, not because the wide one is missing.
+
+What the file is NOT is executed anywhere — see M42, which is a separate
+milestone for a separate reason.
+
+*** Deliverables
+- [ ] All four Windows commands run from a =scripts/windows-devenv/= shell at the repository root, with each exit code captured DIRECTLY and never through a =head=/=tail= pipe (see *Rules that produce false results if broken*), and the host identified: =ver=, plus the version of the =python.exe= the bootstrap installed
+- [ ] Both Linux commands run, with the =ps= implementation named (=ps --version=) and the distribution identified. The procps-ng-versus-BSD split is the only thing command 5 is about, so an unnamed =ps= closes nothing
+- [ ] Every one of the six results recorded in this milestone's Implementation Notes as an observation with its exit code — INCLUDING the ones that pass. A green that is not written down is a green the next session re-runs
+- [ ] Every command that fails gets its defect recorded here and a fix milestone opened, rather than fixed inside this milestone. A fix landed here would be landed from the same single-platform position that produced the defects being measured
+
+*** Verification
+- [ ] =python -m unittest scripts.test_refresh_cargo_locks.RefreshCargoLocksTests.test_the_version_bump_script_refreshes_both_lockfiles= exits 0 on Windows
+- [ ] =python -c "import shutil; print(shutil.which('cargo'))"= run on Windows and the printed value recorded verbatim, together with a stated judgement on whether a =.cmd= shim in that position survives a =%TEMP%= path containing =(=
+- [ ] =python3 --version= run on Windows with its exit code recorded. A non-zero exit confirms the three hooks at =scripts/windows-devenv/pre-commit-config.yaml:56=, =:63= and =:76= are non-functional; that outcome CLOSES this box with a finding rather than failing it
+- [ ] =prek -c scripts/windows-devenv/pre-commit-config.yaml run --all-files= exits 0 on Windows, or every failing hook is enumerated by =id=
+- [ ] =ps -eo pid,ppid,etime,args= on Linux prints at least one process row AND exits 0. Empty stdout at exit 0 fails this box, per =scripts/watch-tracked-file-drift.py:226=
+- [ ] =cargo clippy --locked -p ah-vm-recipe --tests --all-features -- -D warnings= exits 0 on Linux
+- [ ] The =#[cfg(target_os = "linux")]= attribute count in =crates/ah-vm-recipe/tests/agent_harbor_recipe.rs= is re-measured at the time of the Linux run and stated. It is 29 at =6e5b08aeb=; the proxy argument is worth exactly as much as that number still being current
+
+*** Implementation Notes — what is known before the work starts
+
+**** What this milestone deliberately does not do
+It does not propose re-enabling the required status checks on =dev=. The reason
+for the bypass is runner capacity, it is a standing decision, and a milestone
+that quietly reversed it would be changing a policy under cover of a
+verification task. If the six results argue that the bypass costs more than it
+saves, that argument belongs in its own milestone with its own numbers.
+
+**** The attribution trap this population is prone to
+Five of the six commands can fail for a reason that has nothing to do with the
+change being checked: a =%TEMP%= with a =(= in it, a distribution whose =ps= is
+neither procps-ng nor BSD, a missing =bash=. Record the environment BEFORE the
+result in each case. A failure attributed to the campaign's code when it was the
+host's is the most expensive outcome available here, because it would send the
+next session to rewrite something that works.
+
+** M38: the =prek= drift failure has no root cause, and the evidence is destroyed by re-running
+:PROPERTIES:
+:status: planned
+:END:
+
+=prek run --all-files= intermittently fails ONE hook with
+=files were modified by this hook=. A re-run passes, the tree ends clean, and the
+file hashes are byte-identical to before. Observed twice: once on =clippy= with a
+cold cargo cache, once on =verify-cargo-lock-guard=.
+
+This is not an ordinary flake, and the reason is M37's first paragraph: with the
+ten required status checks bypassed on =dev=, local =prek= is the repository's
+only gate. A gate that fails ~random and passes on retry trains its users to
+retry, which is the same thing as not having it.
+
+Root cause is **undetermined**. What follows is what has been established, so
+that nobody re-derives it. Most of it was established by falsification, which is
+why the list of things that are NOT the cause is longer than the list of
+suspects.
+
+*** Implementation Details
+
+**** How =prek= 0.3.11 actually detects this
+Read from the tagged source, not inferred from behaviour:
+
+- =crates/prek/src/git.rs:345= is =pub(crate) async fn get_diff(path: &Path) -> Result<Vec<u8>, Error>=. It runs =git diff --no-ext-diff --no-textconv --ignore-submodules= and returns the RAW DIFF BYTES — not a hash, not a tree id.
+- =crates/prek/src/cli/run/run.rs:637= captures =let mut prev_diff = git::get_diff(project.path()).await?= once per project, before the first hook. =:651-654= re-captures after each PRIORITY GROUP and compares with =curr_diff != prev_diff=. Detection is a byte-for-byte comparison of two complete diffs.
+- The message string itself lives at =run.rs:878=, inside =render_priority_group=, and prints only when the group held exactly ONE hook. =run.rs:806= says why: "Hooks in a priority group run in parallel, so we can't attribute modifications to a single hook."
+
+Two consequences that shape every hypothesis below. First, =git diff= covers
+**tracked files only**, and =--ignore-submodules= means the =platform/= submodule
+is invisible to the detector entirely. Second, the comparison is of diffs, so a
+hook that writes a file and restores it byte-identically before the group ends
+produces an identical diff blob and is invisible.
+
+**** Why attribution is trustworthy here, and what would break it
+=crates/prek/src/hook.rs:383-386= is
+=let priority = self.hook_spec.priority.unwrap_or(u32::try_from(self.idx)...)=,
+where =idx= is a running project-wide index in config order. This repository sets
+no =priority:= on any hook, so every hook receives a DISTINCT priority, every
+priority group has size one, and the hooks run serially — which is why the
+single-hook attribution at =run.rs:878= is available at all.
+
+Confirmed by timing as well as by source: three hooks measured at 4 s, 4 s and
+1 s took 9.2 s wall-clock. Hook-level concurrency cannot be the explanation.
+
+=prek='s own comment (=crates/prek/src/config.rs:694-695=) is "Hooks with the same
+priority can run in parallel." The precise rule is that hooks must share the SAME
+=priority= value to be grouped; assigning each hook a unique =priority:= is just
+as serial as the default. **Anyone who adds a shared =priority:= to this
+repository's config loses per-hook attribution for this failure**, and =prek= will
+say so by switching to the group UI at =run.rs:806=.
+
+**** =--show-diff-on-failure= provably cannot diagnose this
+=run.rs:697= is =if !success && show_diff_on_failure && file_modified=, and it
+sits AFTER the =\'outer= project loop closes at =:686= and after
+=reporter.on_complete()= at =:688=. The =git diff= it spawns at =:720-730= runs
+over the workspace at END OF RUN, so a write-then-restore prints nothing.
+
+It is worse than that, in a useful way: the block is also gated on
+=file_modified=, which is set only from the per-group comparison at =:660-662=.
+A hook that writes and restores never sets =file_modified=, so the flag's =git
+diff= is never even reached. Confirmed empirically as well as by reading. Do not
+spend a run on it.
+
+**** The message is real content drift — five falsifications
+Each of these was run, not argued:
+
+| candidate explanation | result |
+|-----------------------+--------|
+| mtime alone | FALSIFIED — =touch= on a tracked file passes |
+| inode churn | FALSIFIED — identical-byte =cp && mv= passes |
+| untracked or gitignored output | FALSIFIED — passes; =git diff= does not see it |
+| write-then-restore inside ONE hook | FALSIFIED — passes; only net state at group boundaries counts |
+| off-by-one attribution | FALSIFIED — blame lands on the hook that wrote |
+
+=--all-files= does not stash, so a stash/unstash race is not available either.
+What remains is that some tracked file genuinely differs at the moment the group
+boundary is crossed.
+
+**** Ruled out with evidence, not by argument
+- **Cargo stragglers under =clippy=.** A 225 s cold run left ZERO surviving descendants afterwards.
+- **The routine hook suite as the writer.** An instrumented run polled at 5 Hz and did an =lstat= sweep of all tracked paths; zero drift observed. (The tracked-path count is 9,760 at =6e5b08aeb=; it was 9,744 when that sweep was taken, so the sweep is a sample of a slightly older tree.)
+- **=GIT_*=-inherited index corruption under =--all-files=.** Only =GIT_EDITOR=true= is passed through.
+- **A =prettier= / =build.rs= ping-pong over the config schema.**
+
+**** Still live, in the order worth chasing
+1. **An external process writing this checkout.** This is the strongest remaining candidate and it is measurable RIGHT NOW: at =6e5b08aeb=, =ps -eo pid,etime,command= shows two =ah_proc_contain= test processes (PIDs 87338 and 87339, both =--exact macos::tests::macos_container_fixture_process=) alive with an elapsed time of =01-22:58:04= — one day, twenty-three hours. They are binaries from =$CARGO_TARGET_DIR/debug/deps= in this tree, outliving their test run by days. The workspace shares ONE =CARGO_TARGET_DIR= across 26 worktrees (=git worktree list= gives 26), so a stray process from any of them holds and can write paths in any of them. M43 is the milestone for the capacity side of that fact; the drift side is this one.
+2. **A cold-start =config-core= build script.** Both observations were on cold caches. Not investigated.
+3. **A non-deterministic hook that did not fire in the one instrumented sample.** The instrumented run saw no drift, which bounds the frequency and does not exclude the mechanism.
+
+**** The instrument already exists
+=just prek-watched= (=Justfile:378=) runs
+=python3 scripts/watch-tracked-file-drift.py -- <prek> run --all-files=. It runs
+the command as a CHILD, interleaves timestamped output, and polls tracked-file
+state while the run is in flight.
+
+The subtlety that made it necessary: =git diff= refreshes and REWRITES the index
+as a side effect, so a naive poller manufactures the very failure it is meant to
+explain. =--no-optional-locks= reads like the cure and is not — the script's own
+measurement table at =scripts/watch-tracked-file-drift.py:114-115= records
+=git status= going 5/5 → 0/5 with the flag and =git diff= only 2/5 → 1/5. The flag
+is honoured for =status= and is a **no-op for =diff=**. The fix is =_IndexMirror=
+(=:293-299=, =:400=): point =GIT_INDEX_FILE= at a private copy so git rewrites
+that instead. The hook =verify-drift-watcher-is-passive=
+(=.pre-commit-config.yaml=) exists to keep that property true, and it is one of
+the NINE hooks absent from the Windows config — see M39.
+
+*** Deliverables
+- [ ] A recorded occurrence of the failure captured with the tree state INTACT: =git status --short= and the complete =git diff= taken at the moment of failure, before any re-run
+- [ ] A named root cause, or — if the occurrence's evidence is insufficient — a written statement of which of the three live candidates it eliminated and which it did not. "Could not reproduce" is an acceptable outcome ONLY if it says what was instrumented
+- [ ] If the cause is an external writer: a mechanism that makes it visible at the moment it happens, not a rule asking people to be careful. The orphan-process instance above is reproducible on demand
+- [ ] A note in *Working agreements for this campaign* recording the capture-first rule, so it survives this milestone's closure
+
+*** Verification
+- [ ] The capture-first rule is exercised on a real occurrence: the failing hook's =id=, =git status --short=, and the full =git diff= are all in the record BEFORE any re-run appears in it
+- [ ] =just prek-watched= is run for at least one full =--all-files= pass and its interleaved log retained, with the =prek= exit code passed through unchanged and captured directly
+- [ ] Whatever fix lands is shown to FAIL before it — a drift injected deliberately into a tracked file mid-run must be caught and attributed to the right hook. A fix that cannot be shown failing first proves nothing here, because the natural failure rate is already near zero
+- [ ] =prek run --all-files= exits 0 on a frozen tree, with the exit code captured directly and not through a pipe
+
+*** Implementation Notes
+
+**** The first question to ask, before any other
+**Was the tree frozen while =prek= ran?** Five agents in this campaign
+manufactured a spurious instance of exactly this failure by editing tracked files
+while a run was in flight. That is not the bug; it is the bug's most convincing
+impostor, and it is far commoner than the real thing. Establish that no editor,
+agent, formatter or build was touching the checkout before treating an occurrence
+as evidence of anything.
+
+**** Do not re-run first
+A clean re-run destroys the only evidence that exists. The whole difficulty of
+this milestone is that the failure's signature is "and then it passed", so the
+instinct that resolves every other red run is the one that has kept this one
+undiagnosed. Capture =git status= and the full =git diff= at the moment of
+failure, THEN re-run.
+
+** M39: the Windows hook config is nine hooks short, and the lockfile guard cannot see Windows paths
+:PROPERTIES:
+:status: planned
+:depends_on: M37
+:END:
+
+The Nix hook configuration has **29** hooks; =scripts/windows-devenv/pre-commit-config.yaml=
+has **20**. Counted at =6e5b08aeb= with =grep -cE '^\s+- id: '= on each.
+
+The brief this milestone was written from named four absent hooks. The measured
+answer is NINE, and the extra five matter as much as the four:
+
+| absent from the Windows config | what it guards |
+|--------------------------------+----------------|
+| =verify-rust-gates-locked= | every lock-writing =cargo= call in BOTH hook configs and the Justfile |
+| =verify-drift-watcher-is-passive= | that the M38 instrument does not write to the tree it observes |
+| =check-crlf= | line endings — the one gate whose subject matter IS Windows |
+| =verify-crlf-guard= | the tests behind =check-crlf= |
+| =milestone-status-gate= | milestone status vocabulary |
+| =verify-rustfmt-wrapper= | per-file =rustfmt= isolation |
+| =verify-test-result-aggregation= | that the test-result reader reports BOTH workspaces |
+| =nixfmt= | =.nix= formatting — legitimately absent, see below |
+| =spdx-addlicense-apache= | license headers |
+
+Nothing is present on the Windows side and absent on the Nix side: the Windows
+set is a strict subset (=comm -13= returns empty).
+
+*** Implementation Details
+
+**** The improvement that only ever runs from the side it was meant to protect
+=b3d2bdcff='s headline was that the lockfile guard scans BOTH hook
+configurations. It does: =verify-rust-gates-locked='s =files:= pattern in
+=.pre-commit-config.yaml= includes =scripts/windows-devenv/pre-commit-config\.yaml=,
+and its entry runs =python3 -m unittest scripts/test_check_rust_gates_locked.py &&
+exec python3 scripts/check_rust_gates_locked.py=.
+
+But =verify-rust-gates-locked= is one of the nine hooks that does not exist in
+the Windows config. So a Windows-only developer who edits the Windows config has
+NO local gate on that edit. The next Nix-side run catches it — after the commit,
+on someone else's machine. The guard is real; its coverage is one-directional,
+and the direction it misses is the one where the edits to the Windows config
+happen.
+
+=nixfmt= is the one absence that is correct and should stay: the Nix config's own
+comment (=.pre-commit-config.yaml:317-319=) records that "=nixfmt= isn't packaged
+for Windows" and =run-nixfmt.py= short-circuits there. Every other entry in the
+table needs a decision, not a default.
+
+**** The latent defect, deliberately not fixed
+=C:\tools\cargo.exe build= is **invisible** to =scripts/check_rust_gates_locked.py=.
+Confirmed empirically at =6e5b08aeb=:
+
+| input | =shlex.split= result |
+|-------+----------------------|
+| =C:\tools\cargo.exe build= | =['C:toolscargo.exe', 'build']= |
+| ="C:\tools\cargo.exe" build= | =['C:\\tools\\cargo.exe', 'build']= |
+| =C:/tools/cargo.exe build= | =['C:/tools/cargo.exe', 'build']= |
+
+The guard lexes with =shlex.shlex(text, posix=True, punctuation_chars=True)=
+(=scripts/check_rust_gates_locked.py:461=), and POSIX =shlex= treats =\= as an
+escape, so the backslashes are CONSUMED and the basename becomes =C:toolscargo.exe=
+— which is not =cargo=, so the call is never seen. The quoted and
+forward-slash spellings ARE caught.
+
+No Windows-style path appears in either config today:
+=grep -nE '[A-Za-z]:\\\\'= over both files returns nothing, exit 1. So this is
+latent, not active.
+
+It is left open on purpose. The guard's suite is 54 tests
+(=grep -c 'def test_' scripts/test_check_rust_gates_locked.py=), and a substantial
+block of them pin how MALFORMED input degrades — an unbalanced quote falls back
+to a conservative regex that fails CLOSED
+(=test_an_unbalanced_quote_does_not_crash_the_guard=), a line continuation must
+produce no token (=test_a_line_continuation_does_not_swallow_the_command=), a
+=.cmd= suffix must not turn a data word into a command
+(=test_an_extension_does_not_turn_a_data_word_into_a_command=), and the fallback
+must still honour =--locked= so it does not become a nuisance
+(=test_the_fallback_still_recognises_a_pinning_flag=). Making the lexer
+backslash-aware is a change to the escape rule those cases sit on top of. That is
+a considered fix with its own before/after, not a one-line widening.
+
+**** A bound on what any Windows hook result can mean
+=Justfile:20= sets
+=windows-shell := ["powershell.exe", ..., "-File", "./env.ps1"]=, which is how
+every recipe is supposed to enter the Windows environment. But **18 recipes carry
+a =#!/usr/bin/env bash= shebang** (=grep -c= on the Justfile), and =just= execs a
+shebang recipe DIRECTLY — bypassing =windows-shell=, and therefore bypassing the
+entire =env.ps1= bootstrap including the =dev-bin= PATH prepend at =env.ps1:815=.
+
+Two of the eighteen are load-bearing for this milestone: =check= (recipe at
+=Justfile:702=, shebang at =:703=) and =lint-rust= (recipe at =:1912=, shebang at
+=:1913=, the =cargo clippy --locked= one). This is PRE-EXISTING and was not
+introduced by the campaign. It is recorded here because it caps what any green
+Windows hook run proves: a hook that delegates to =just= may have run outside the
+environment the config assumes.
+
+*** Deliverables
+- [ ] Each of the nine absent hooks has a stated decision: ported to =scripts/windows-devenv/pre-commit-config.yaml=, or documented in that file as deliberately absent with the reason, on the model of the existing =nixfmt= comment. Silence is not one of the two options
+- [ ] =verify-rust-gates-locked= specifically is either present in the Windows config or the Windows config carries a comment naming what catches its edits instead and when
+- [ ] The =shlex= backslash blind spot is either fixed with a before/after over the existing malformed-input cases, or recorded in =scripts/check_rust_gates_locked.py='s header as a known and accepted limit with the three-row table above
+- [ ] The 18 shebang recipes are enumerated with, for each, whether it is reachable from a hook entry on Windows. Enumeration is the deliverable; changing them is not in scope
+
+*** Verification
+- [ ] =grep -cE '^\s+- id: '= on both configs, with the two numbers recorded and the difference accounted for hook by hook
+- [ ] =comm -23= over the two sorted =id= lists returns only entries that appear in this milestone's decision table
+- [ ] =prek -c scripts/windows-devenv/pre-commit-config.yaml run --all-files= exits 0 on Windows AFTER the ports land — this requires M37 command 4 to have established a baseline first, otherwise a failure cannot be attributed to the ports
+- [ ] If the lexer is changed: =python3 -m unittest scripts/test_check_rust_gates_locked.py= exits 0, the case count is still at least 54, and a NEW case asserts =C:\tools\cargo.exe build= is now seen. That new case is shown to fail against the current lexer before the change
+- [ ] =python3 scripts/check_rust_gates_locked.py= exits 0 on the working tree, captured directly
+
+** M40: =bump-version.sh='s root guard is a workspace check, not an identity check
+:PROPERTIES:
+:status: planned
+:END:
+
+=b1a64a85d= added a guard to =scripts/bump-version.sh= (=:79-90=) that refuses to
+run when =${PROJECT_ROOT}/Cargo.toml= is missing or carries no
+=[workspace.package]=. Its surrounding comment justifies it as preventing the
+script from editing an arbitrary parent directory.
+
+**It does not prevent that.** Demonstrated by exploit rather than argued: with a
+Cargo workspace present in the cwd's parent, the GUARDED script still rewrote
+that victim workspace's =Cargo.toml= and =package.json= from 9.9.9 to 9.10.0.
+Any =Cargo.toml= with a =[workspace.package]= section satisfies the probe, and
+there is nothing in it that distinguishes THIS workspace from any other.
+
+The commit's own message is honest about this — "It is a workspace-root check,
+not an identity check: a foreign Cargo workspace in the cwd's parent still
+satisfies it" — but the in-file comment at the guard is not, and the in-file
+comment is what the next reader sees.
+
+*** Implementation Details
+
+**** What the guard does fix, and it is worth keeping
+The realistic Windows failure is a =%TEMP%= directory with no =Cargo.toml= in its
+parent at all. Before the guard, that produced
+=grep: .../Cargo.toml: No such file or directory= followed by unpredictable
+downstream damage. After it, it produces a refusal that names =PROJECT_ROOT= and
+explains the =dirname= mechanism (=:84-89=). That is a real improvement and this
+milestone does not undo it.
+
+**** The recommended fix, and why this file
+Require =${PROJECT_ROOT}/scripts/refresh-cargo-locks.py= to exist as well.
+
+The reason to pick that file over any other marker: the script ALREADY invokes it
+unconditionally at =scripts/bump-version.sh:290=
+(=python3 "${PROJECT_ROOT}/scripts/refresh-cargo-locks.py"=). So the guard would
+be asserting a precondition the script genuinely has, rather than inventing a
+sentinel that can rot. A repository where that file is absent is one where the
+script cannot complete anyway; failing at the guard is strictly better than
+failing at line 290 with three manifests already rewritten.
+
+The same reasoning is what makes the EXISTING probe defensible on its own terms:
+=get_current_version= greps the same =^\[workspace\.package\]= anchor
+(=:155=), so the guard cannot refuse a root the script could otherwise have
+handled. A second required path keeps that property.
+
+**** The weaker claim to avoid
+Do not describe the result as "the script can only run against this repository".
+Two paths and a grep anchor are a heuristic, not an identity. A checkout of a
+FORK, or a second clone, satisfies both — and should, since the script is
+supposed to work there. The honest statement is that the guard rules out
+directories that are not an Agent Harbor checkout at all, which is the class the
+=dirname= collapse actually lands in.
+
+*** Deliverables
+- [ ] The guard additionally requires =${PROJECT_ROOT}/scripts/refresh-cargo-locks.py= to exist, with the refusal message naming which of the two conditions failed
+- [ ] The comment at =scripts/bump-version.sh:62-78= is corrected to state what the guard does and does not establish, replacing the claim that it prevents edits to an arbitrary parent directory
+- [ ] A regression test in =scripts/test_refresh_cargo_locks.py= builds a victim Cargo workspace in a temporary parent, runs the script with the degenerate =SCRIPT_DIR= that Windows produces, and asserts the victim's =Cargo.toml= and =package.json= are BYTE-UNCHANGED
+
+*** Verification
+- [ ] The new regression test is shown to FAIL against the current guard — the exploit above already establishes that it will, so a test that passes pre-fix means the test is wrong, not the guard
+- [ ] =python3 -m unittest scripts.test_refresh_cargo_locks= exits 0, captured directly
+- [ ] The pre-existing case =test_the_version_bump_script_refreshes_both_lockfiles= still exits 0, so the tightened guard has not refused a root the script previously handled
+- [ ] A real bump still works end to end from the repository root: the guard passes and both lockfiles are refreshed. The guard's whole risk is refusing too much, and only a real run shows that
+
+** M41: 34 stale =blocksense-network= URLs survive the org move
+:PROPERTIES:
+:status: planned
+:END:
+
+=89dccd20d= updated the =agent-harbor-product= git remote to
+=https://github.com/agent-harbor/agent-harbor.git= — confirmed here with
+=git remote -v=, which shows that single remote and no =origin=. The tracked
+FILES were not updated with it.
+
+GitHub currently redirects =blocksense-network/agent-harbor= to the new org, which
+is why nothing is broken today and why nothing will warn before it is. The
+redirect is a courtesy with no stated retirement date.
+
+*** Implementation Details
+
+**** The count, re-measured, and why the number the brief carried was right for a reason worth knowing
+The figure this milestone inherited was "34 occurrences across 22 tracked files".
+Re-measured at =6e5b08aeb=, that is correct — but ONLY as a union across two
+repositories, and =git grep= in the superproject alone does not produce it:
+
+| scope | occurrences | files |
+|-------+-------------+-------|
+| superproject tracked files | 26 | 17 |
+| =agent-harbor-public= submodule | 8 | 5 |
+| **union** | **34** | **22** |
+
+=git grep= does not descend into submodules without =--recurse-submodules=, and
+=.gitmodules= declares two: =platform= and =agent-harbor-public=. The
+=agent-harbor-public/docs/**= tree named in the original list is INSIDE the
+=agent-harbor-public= submodule, so it is a separate repository with its own
+commits. =apps/docs.agent-harbor.com/**= is NOT a submodule — its 8 occurrences
+are tracked directly here and are inside the 26. The =platform= submodule has
+zero.
+
+Anyone re-running this count and getting 26 has not made a mistake; they have
+counted one repository. **Two changes are required, in two repositories, and the
+submodule pointer must then be advanced.**
+
+**** Where they are, in the superproject
+| n | file |
+|---+------|
+| 4 | =tests/nix-install-test/install.nix= |
+| 3 | =ide-plugins/vscode/package.json= |
+| 2 | =webui/app/src/components/task-feed/draft/DraftTaskCardView.stories.tsx= |
+| 2 | =apps/docs.agent-harbor.com/lib/constants.ts= |
+| 2 | =apps/docs.agent-harbor.com/app/guides/troubleshooting/page.mdx= |
+| 2 | =apps/docs.agent-harbor.com/app/getting-started/installation/page.mdx= |
+| 1 | =apps/docs.agent-harbor.com/app/project/page.mdx= |
+| 1 | =apps/docs.agent-harbor.com/app/development/page.mdx= |
+| 1 | =scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh= |
+| 1 | =packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service= |
+| 1 | =packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service= |
+| 1 | =packaging/sc27-base-images/ubuntu/agentharborfs-daemon.service= |
+| 1 | =nix/nixos-modules/ah-enrollment-daemon.nix= |
+| 1 | =nix/nixos-modules/agentharborfs-daemon.nix= |
+| 1 | =nix/ah-linux-nixos-base.nix= |
+| 1 | =crates/ah-vm-recipe/tests/agent_harbor_recipe.rs= |
+| 1 | =crates/ah-cli/src/service/systemd.rs= |
+
+And in the =agent-harbor-public= submodule, a mirror of the =apps/docs...= set:
+=docs/lib/constants.ts= (2), =docs/app/guides/troubleshooting/page.mdx= (2),
+=docs/app/getting-started/installation/page.mdx= (2), =docs/app/project/page.mdx=
+(1), =docs/app/development/page.mdx= (1). Both =lib/constants.ts= files are in
+scope, as the original list said.
+
+Two literal spellings occur: 21 bare =blocksense-network/agent-harbor= and 5
+=blocksense-network/agent-harbor.git= in the superproject; 6 and 2 in the
+submodule. A rewrite that matches only the bare form leaves 7 behind.
+
+**** What must NOT be rewritten, and one case that needs a judgement
+=blocksense-network= is also the org of genuinely different repositories that
+this workspace depends on, and rewriting those would break resolution rather than
+future-proof it:
+
+| repo | occurrences | principal files |
+|------+-------------+-----------------|
+| =fuser= | 13 | =docs/working-with-forked-cargo-packages.md=, =Cargo.toml=, =Cargo.lock=, =.repo-manifest.xml= |
+| =tui-textarea= | 8 | =Cargo.toml=, =specs/Public/Cargo-Workspace-Guidelines.md=, =Cargo.lock= |
+| =ah-admin-api= | 6 | =scripts/push-docker-admin-api.sh=, =Justfile= |
+| =vt100-rust= | 5 | =Cargo.toml=, =Cargo.lock=, =.repo-manifest.xml= |
+| =detours-rs= | 5 | =Cargo.lock=, =Cargo.toml=, =crates/cargo-test-catalog/tests/cargo_lock_contract.rs= |
+| =acp-rust-sdk= | 5 | =Cargo.toml=, =Cargo.lock=, =specs/ACP.server.status.md= |
+| =sosumi-docs-downloader= | 3 | =flake.lock=, =flake.nix= |
+| =codex= | 3 | =nix/ai-coding-agents-musl.nix=, =.repo-manifest.xml= |
+| =tap=, =homebrew-tap= | 4 | =specs/Public/Packaging.plan.org=, =README.md= |
+| =goose=, =direnv-nix-flake-overrides= | 2 | =.repo-manifest.xml=, =.env.example= |
+
+A blanket =blocksense-network= → =agent-harbor= substitution breaks all of these.
+The match must be on =blocksense-network/agent-harbor= specifically, with the
+=.git= suffix handled.
+
+The judgement call: =webui/app/src/components/task-feed/draft/DraftTaskCardView.stories.tsx=
+holds its 2 =agent-harbor.git= occurrences among **7 other fictional
+=blocksense-network/*.git= demo URLs** (=secure-messaging=, =llm-api-proxy=,
+=infra-config=, =data-pipeline=, =api-gateway=, =ah-mux=, =ah-credentials=) that
+name no real repository. Those two are Storybook fixture data, not links anyone
+follows. Decide whether they are in scope and SAY which — rewriting two of nine
+fictional URLs and leaving seven makes the file less coherent than either
+extreme.
+
+*** Deliverables
+- [ ] All 26 superproject occurrences rewritten to =agent-harbor/agent-harbor=, or each exception listed with its reason
+- [ ] All 8 =agent-harbor-public= submodule occurrences rewritten in that repository, and the submodule pointer advanced here in the same change
+- [ ] The =DraftTaskCardView.stories.tsx= pair has a stated decision — rewritten, or left with a one-line comment saying the file's URLs are fixture data
+- [ ] No =blocksense-network/<other-repo>= reference is touched. The six forked-crate repos, =ah-admin-api=, =codex=, =goose=, the two tap repos and =direnv-nix-flake-overrides= all resolve today and must continue to
+- [ ] The two =.git=-suffixed spellings are covered as well as the bare one
+
+*** Verification
+- [ ] =git grep -c 'blocksense-network/agent-harbor'= in the superproject returns nothing (exit 1), or returns only the documented exceptions
+- [ ] =git -C agent-harbor-public grep -c 'blocksense-network/agent-harbor'= returns nothing (exit 1)
+- [ ] =git grep -oh -E 'blocksense-network/[A-Za-z0-9._-]+' | sort | uniq -c= is captured before and after, and every non-=agent-harbor= row is UNCHANGED between the two. This is the box that catches a blanket substitution
+- [ ] =git submodule status= shows =agent-harbor-public= advanced, and the superproject records the new pointer
+- [ ] =prek run --all-files= exits 0 afterwards. =Cargo.toml=, =Cargo.lock=, =flake.nix= and =flake.lock= are all in the untouched set, so an accidental edit to one of them surfaces as a lockfile-hook failure rather than silently
+
+** M42: =ah-vm-recipe='s Linux-gated tests are compiled everywhere and executed nowhere
+:PROPERTIES:
+:status: planned
+:depends_on: M37
+:END:
+
+=crates/ah-vm-recipe/tests/agent_harbor_recipe.rs= is 12,197 lines and carries 29
+=#[cfg(target_os = "linux")]= attributes. On macOS they compile to nothing. On
+Linux they compile — and then nothing selects them.
+
+Two gates, neither of which reaches an integration test:
+
+- =just check= is =cargo check --workspace= (=Justfile:702-707=), with **no** =--all-targets=. It does not build test targets at all.
+- =test-rust-unit-shard= passes =--lib= (=Justfile:1567=). It selects library unit tests, and this is an integration test in =tests/=.
+
+The =clippy= hook (=.pre-commit-config.yaml:205-229=) DOES pass
+=--tests --all-targets=, so on a Linux developer's machine the file is
+type-checked. Type-checked is not run.
+
+*** Implementation Details
+
+**** Correcting the figure this milestone is usually quoted with
+"29 Linux-gated tests" is wrong, and the right number changes what the work is.
+Measured at =6e5b08aeb= by classifying what follows each attribute:
+
+| what the attribute gates | count |
+|--------------------------+-------|
+| a =#[test]= function | 11 |
+| a helper =fn= or =const= | 15 |
+| a =use= statement | 1 |
+| an inline statement inside a function body | 2 |
+| **total attributes** | **29** |
+
+The eleven tests, by line: =:2786=, =:2885=, =:3332=, =:3353=, =:3467=, =:3538=,
+=:3795=, =:3847=, =:3965=, =:4118=, =:9925=. They are the dependency-first
+finalizer suite (tampered materialization markers, nested mounts, foreign-owned
+checkout markers, malformed fixed-tool output), the starting-point checkout-marker
+carrier pair, two stage-state cases, and
+=linux_vm_bootstrap_installs_a_missing_agentharborfs_service_idempotently=.
+
+That last one matters for scoping: the fifteen gated helpers include
+=run_bootstrap_in_guest_root=, =run_bootstrap_beneath_non_root_mount=,
+=run_stage_state_in_mount_namespace= and
+=configure_spoofed_boundary_functions= — these tests do not merely need Linux,
+they need mount namespaces and =bwrap=/=unshare=. "Run them in CI" is therefore a
+privileged-runner question, not a =--all-targets= flag.
+
+**** Why this is a separate milestone from M37 and not a note inside it
+Both were found by the same audit and both are blocked on the same missing host,
+which is the argument for merging them. The argument against is stronger and it
+is about what closes each one.
+
+M37's entire contract is observe-and-record: six commands, zero source edits,
+every box closed by a measurement someone takes on a Tuesday. This milestone
+requires changing WHAT THE GATES SELECT — a =Justfile= or =.config/nextest.toml=
+edit — plus somewhere privileged to run the result. Folding an edit-shaped
+deliverable into a measurement-shaped milestone would mean M37 could not be
+closed on the day its six commands are run, which is the one property that makes
+M37 worth having as a unit.
+
+They are linked by =:depends_on:= instead. M37 command 6 establishes that the
+file compiles on Linux; there is no point selecting tests that do not build.
+
+**** What is genuinely not known
+Whether these eleven have EVER passed. They were presumably green when written,
+but this file has no record of a run, and the two gates above mean no routine
+invocation in this repository selects them. Treat the first execution as
+discovery, not as a regression check — some of them may well be stale in the way
+M36's =features-complete.milestones.org= fixture was stale, and that is a normal
+outcome for a suite that has been compiled but not run.
+
+*** Deliverables
+- [ ] A stated decision on where the eleven run: an existing Linux CI job, a privileged self-hosted runner, =just test-in-vm=, or an explicit "not run, and here is why" recorded in the test file's header. The decision must name the mount-namespace and =bwrap=/=unshare= requirement, since that is what rules most options out
+- [ ] If they are to run: the selecting invocation exists and is reachable from a named =just= target, not only from a hand-written =cargo nextest= line. M36's =ah-lib/dist= finding is the precedent — a prerequisite that covers only the wide target leaves every narrowed invocation running the wrong thing
+- [ ] The result of the first execution recorded per test, including failures. Eleven names, eleven outcomes
+- [ ] The gap itself documented at the top of =crates/ah-vm-recipe/tests/agent_harbor_recipe.rs=, so the next reader learns from the file rather than from this milestone
+
+*** Verification
+- [ ] The eleven tests are enumerated by name and line from the current source at the time of the work, not copied from the table above — the line numbers will have moved
+- [ ] Each of the eleven is observed to run: PASS, FAIL or a recorded SKIP with its reason. A test that is selected but skipped counts as a skip, not a pass
+- [ ] =cargo check --workspace --all-targets= exits 0 on Linux, establishing that the =--all-targets= the routine =just check= omits would not have been red
+- [ ] If a selection change lands: a deliberately broken assertion in one of the eleven is shown to turn the new invocation red. Without that, the change proves only that something ran
+
+** M43: one cargo target directory, twenty-six worktrees, and nothing that reclaims
+:PROPERTIES:
+:status: planned
+:END:
+
+Mid-campaign, a test run exhausted the root volume: 122 MB free. 117 GB of it was
+in a single =debug/incremental= directory under one =CARGO_TARGET_DIR= hash, and
+deleting only that directory reclaimed 113 GB.
+
+Part of this is already addressed, and that part is verified present at
+=6e5b08aeb= rather than assumed:
+
+- =scripts/sweep-cargo-target.sh= exists (15,220 bytes, executable).
+- =scripts/sweep-cargo-deps.sh= exists (8,508 bytes, executable).
+- =scripts/run-test-suite.sh= carries a disk preflight: =_min_free_disk_gb="${AH_TEST_MIN_FREE_DISK_GB:-20}"= at =:613=, refusing with =exit 78= at =:689= and naming the override in the refusal text at =:682=. =:684-686= records why 78 — it is already this repository's "the host cannot supply a resource" code, matching =crates/ah-harness-vm/src/test_isolation.rs=. The value is validated as a whole number, =0= or =none=, with a deliberate rejection of leading zeros at =:701= so =AH_TEST_MIN_FREE_DISK_GB=0020= cannot silently mean 16 GiB.
+
+What is NOT addressed is the accumulation itself, and it is measurable now.
+
+*** Implementation Details
+
+**** The current state, measured
+| quantity | value at =6e5b08aeb= |
+|----------+----------------------|
+| worktrees sharing it (=git worktree list=) | 26 |
+| =CARGO_TARGET_DIR= | =~/.cache/ah/cargo-target/f29b3676d3d00311= |
+| distinct hash directories under =~/.cache/ah/cargo-target= | 2 |
+| =du -sh ~/.cache/ah/cargo-target= | 163 GB |
+| =du -sh $CARGO_TARGET_DIR/debug/incremental= | 13 GB |
+| =df -h /= | 1.9 T size, 65 G available, 97% used |
+
+Twenty-six worktrees share ONE target directory. That is the design — it is what
+makes a new worktree cheap — and it is also why a single =incremental= tree can
+reach 117 GB without any one worktree looking large.
+
+The preflight would PASS right now: 65 GB free against a 20 GB floor. The
+preflight refuses to start a run on a full disk; nothing prevents the disk
+becoming full, and nothing reclaims.
+
+**** The orphan processes, which are the same fact seen from the other side
+=ps -eo pid,etime,command= at =6e5b08aeb= shows two live processes:
+
+: 87338  01-22:58:04  .../f29b3676d3d00311/debug/deps/ah_proc_contain-e6c2cdac963023ca --exact macos::tests::macos_container_fixture_process --nocapture
+: 87339  01-22:58:04  (identical)
+
+One day, twenty-three hours elapsed. These are test binaries from this
+workspace's shared target directory, outliving their run by days. They pin the
+binaries they were launched from — so a sweep cannot reclaim those — and, because
+the target directory is shared across all 26 worktrees, a straggler from any
+worktree is a straggler in all of them.
+
+**This is also M38's leading live hypothesis.** A process from a test run that
+ended two days ago, still running, still holding this checkout's paths, is
+exactly the shape of "an external process writing this checkout". The two
+milestones are separate because the questions are different — M38 asks what wrote
+a tracked file, this one asks why the host runs out of space — but an
+investigation of either should look at the other's evidence first.
+
+**** Why this is worth a milestone rather than a note
+Three reasons, and the third is the deciding one:
+
+1. The addressed part (sweep scripts, preflight) and the unaddressed part (reaping, reclaim, a shared cache with no ceiling) are easy to confuse. A milestone that states which is which stops the next session concluding "there's a preflight, it's handled".
+2. The orphan-process fact needs a home that M38 can point at without duplicating it.
+3. It failed a run once already. A campaign-blocking failure that recurs on the same mechanism is exactly what a milestone is for, and the correct scope is small: this is not a proposal to re-architect the shared target directory.
+
+*** Deliverables
+- [ ] A reaper for orphaned test binaries: something that identifies processes whose executable path is under =$CARGO_TARGET_DIR= and whose elapsed time exceeds any plausible test duration, and reports or kills them. The two PIDs above are a live test case
+- [ ] A stated policy for =~/.cache/ah/cargo-target=: a ceiling, a retention rule for the per-hash directories, or an explicit decision that unbounded growth is accepted and swept by hand. Two hash directories exist today and nothing removes the stale one
+- [ ] =scripts/sweep-cargo-target.sh= documented at the point a developer meets the problem — the =exit 78= refusal text at =scripts/run-test-suite.sh:682= names only the =AH_TEST_MIN_FREE_DISK_GB= override, not the sweeper that would let the run proceed honestly
+- [ ] A decision on whether =debug/incremental= is worth keeping at all for this workspace. It was 117 GB of a 122-MB-free incident and reclaiming it cost nothing but a rebuild; =CARGO_INCREMENTAL=0= for the shared target directory is a one-line alternative that should be measured against rebuild time before being adopted or rejected
+
+*** Verification
+- [ ] The reaper is run against a deliberately orphaned test binary and observed to find it. An orphan is cheap to manufacture: start a long test, kill the runner, leave the child
+- [ ] =du -sh ~/.cache/ah/cargo-target= captured before and after a sweep, both numbers recorded. 163 GB is the before at =6e5b08aeb=
+- [ ] =scripts/run-test-suite.sh='s preflight is exercised in both directions: =AH_TEST_MIN_FREE_DISK_GB= set above available space exits 78, and =AH_TEST_MIN_FREE_DISK_GB=none= proceeds. Capture both exit codes directly
+- [ ] =ps -eo pid,etime,command= shows no process older than one hour running from under =$CARGO_TARGET_DIR= at the close of the work, and the command used to check it is recorded so it can be re-run
+- [ ] If =CARGO_INCREMENTAL=0= is adopted: a before/after on one full =just test-rust= wall-clock, so the trade is stated in seconds rather than assumed

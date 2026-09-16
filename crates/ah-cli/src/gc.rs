@@ -3248,12 +3248,15 @@ async fn claim_starting_point_for_gc(
     record: &StartingPointRecord,
     result: &mut GcResult,
 ) -> Result<Option<String>> {
-    let claim = store.claim_for_gc_if_not_in_use(&record.id).await.with_context(|| {
-        format!(
-            "Failed to atomically claim starting point '{}' for garbage collection",
-            record.id
-        )
-    })?;
+    let claim = store
+        .claim_for_gc_if_not_in_use(&record.id, record.artifact_identity.as_deref())
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to atomically claim starting point '{}' for garbage collection",
+                record.id
+            )
+        })?;
     if claim.is_none() {
         debug!(
             "Starting point {} became in use or unavailable before garbage-collection claim",
@@ -3296,12 +3299,18 @@ async fn delete_starting_point_for_gc(
         };
     }
 
-    store.delete(&record.id).await.with_context(|| {
+    let finalized = store.delete_gc_claim(&record.id, &claim).await.with_context(|| {
         format!(
-            "Provider artifact was deleted but claimed starting point '{}' could not be removed",
+            "Provider artifact was deleted but the exact GC claim for starting point '{}' could not be finalized",
             record.id
         )
     })?;
+    if !finalized {
+        bail!(
+            "Provider artifact was deleted but the exact GC claim for starting point '{}' changed before finalization",
+            record.id
+        );
+    }
     Ok(true)
 }
 

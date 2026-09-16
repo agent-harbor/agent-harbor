@@ -18,9 +18,26 @@
 
 - **Important cache design point:** to satisfy the global sandbox strategy, package-manager caches are **overlay-backed and discarded at session end by default**. Existing host cache contents are still readable under the same path, but new writes go to session-local upper storage unless the user explicitly opts into a persistent daemon-mediated carve-out.
 
+### 1.1 Two orthogonal axes: sandbox mode vs. filesystem transport
+
+**Read this before reading any other use of the word "interpose" in the Agent Harbor specs.** The word names two independent things, and conflating them has already produced one wrong architectural conclusion (recorded in `docs/AgentHarborFS-Overhead-Research-Log.md`).
+
+| Axis                                                                             | Flag             | Values                                                                                           | What it selects                                                                                                                |
+| -------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Sandbox isolation mode** — the subject of § 1's "Dual-mode architecture" below | `--sandbox-mode` | `interpose` (default) \| `appcontainer`                                                          | Where the **security boundary** sits: user-mode Detours hooks + Job Objects, or a kernel-enforced AppContainer on top of them. |
+| **AgentHarborFS filesystem transport**                                           | `--fs-snapshots` | `agentharborfs` / `agentharborfs-winfsp` (the Windows default) \| `agentharborfs-interpose` \| … | How **filesystem** calls are mediated: a WinFsp kernel mount, or user-mode hooks plus FD forwarding to a per-session daemon.   |
+
+The two combine freely. In particular **the default Windows session is `--sandbox-mode interpose` _with the WinFsp filesystem transport_** — so a statement that "interpose mode is the default" is true of the sandbox axis and says nothing about the filesystem axis.
+
+On the filesystem axis, for the avoidance of doubt:
+
+- **WinFsp is the Windows transport intended for end users.** It is scored highest for `--fs-snapshots auto` on Windows (`CLI-FS-Snapshot-Provider-Selection.md` § "Provider scoring"), it is the transport the installer requires (`Windows.Release.status.md`), and it is what `--fs-snapshots agentharborfs` resolves to on Windows. **It is therefore the transport whose per-operation cost matters commercially.**
+- **The interpose transport is not a second product path.** Its value is that the kernel serves file I/O on a forwarded handle, so it isolates `FsCore`'s cost from a transport's cost — which is the only way to know whether the WinFsp transport's overhead is an adapter problem or a core problem. It is also the parity/development vehicle tracked by `AgentHarborFS/Windows-Interpose-Parity.milestones.org`. It is _not_ recommended for production: the CLI's own help text says it "has materially higher per-syscall cost than WinFSP — prefer `agentharborfs-winfsp` on Windows" (`crates/ah-cli/src/tui.rs`).
+- **Neither is a fallback for the other.** Where these specs say the shim "falls back to the mounted volume (KBP)", that is a **per-file** decision _inside_ the interpose transport, for the single bounded case `AgentHarborFS-Core-Testing.md` T8 describes. It is not a transport-selection statement.
+
 ### Dual-mode architecture
 
-The Windows local sandbox supports two operational modes. Both share the same interpose shim, Job Object lifecycle, and AgentHarborFS overlay; they differ in where the **security boundary** sits.
+The Windows local sandbox supports two operational modes **of the sandbox-isolation axis defined in § 1.1** — every "interpose" in this subsection means `--sandbox-mode interpose`, never `--fs-snapshots agentharborfs-interpose`. Both share the same interpose shim, Job Object lifecycle, and AgentHarborFS overlay; they differ in where the **security boundary** sits.
 
 #### Mode A — Interpose mode (default)
 
@@ -42,7 +59,7 @@ This mode is recommended for **high-risk sessions**, CI runners, or environments
 - `--sandbox-mode appcontainer`: full AppContainer + interpose isolation
 - Configuration files can set the default per user, project, or organization
 
-Both modes are valid implementations of the cross-platform sandbox strategy. The project will ship interpose mode first and add AppContainer mode as a hardening layer.
+Both modes are valid implementations of the cross-platform sandbox strategy. The project will ship interpose **sandbox** mode first (i.e. `--sandbox-mode interpose`, per § 1.1 — this is not a statement about `--fs-snapshots`) and add AppContainer mode as a hardening layer.
 
 -- Windows mechanisms --
 
@@ -50,7 +67,7 @@ Both modes are valid implementations of the cross-platform sandbox strategy. The
 
 - **Security boundary (AppContainer mode):** per-session **AppContainer** for legacy/unpackaged apps, launched with `SECURITY_CAPABILITIES`; optional stricter mode when compatibility allows. The kernel enforces the boundary; hooks provide UX.
 
-- **Filesystem illusion and copy-on-write:** **AgentHarborFS** with the Windows hook set from `Windows-FS-Hooks.md`, plus hidden **WinFsp** mounts for KBP fallback when FD forwarding is unavailable.
+- **Filesystem illusion and copy-on-write:** **AgentHarborFS**. Which AgentHarborFS _transport_ a session uses is a separate axis from this document's sandbox mode — see [§ 1.1](#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport). On Windows the transport intended for end users is **WinFsp** (`--fs-snapshots agentharborfs` / `agentharborfs-winfsp`), where the kernel routes all filesystem calls through the AgentHarborFS adapter. The **interpose** transport (`--fs-snapshots agentharborfs-interpose`) uses the Windows hook set from `Windows-FS-Hooks.md` and FD forwarding; within _that_ transport, and only there, an individual open whose forwarding is declined falls back to a hidden WinFsp mount for that one file (see § 5.4 and `AgentHarborFS-Core-Testing.md` T8). That per-file fallback is not a ranking of the two transports.
 
 - **Process cohorting and teardown:** **Job objects** for lifetime management, limits, and whole-session termination.
 
@@ -196,7 +213,7 @@ Behavior:
 
 - **Persistent writable carve-outs** are allowed only as an explicit opt-in for safe daemon-mediated stores or other narrowly justified cases.
 
-- Hidden **WinFsp KBP fallback mounts** exist only for correctness when FD forwarding is declined. They must be ACL'd so that only the session AppContainer can reach them.
+- **Inside the interpose transport only**, a hidden **WinFsp KBP fallback mount** exists for correctness when FD forwarding is declined **for an individual file** — the bounded case `AgentHarborFS-Core-Testing.md` T8 names (file larger than `interpose-max-copy-bytes` with no reflink available). It must be ACL'd so that only the session AppContainer can reach it. **This says nothing about which transport a session uses:** when the session's transport _is_ WinFsp — the Windows default and the transport intended for end users — the mount is not a fallback at all, it is the data path. See [§ 1.1](#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport).
 
 - The sandbox must never expose the real backstore or hidden fallback mounts in user-visible path reporting.
 
@@ -242,7 +259,7 @@ The Windows local sandbox tightens the generic AgentHarborFS capabilities into f
 - **Approve:**
   - for workspace or overlay-backed cache paths, AgentHarborFS opens/materializes the correct upper object and duplicates the resulting handle into the sandbox process
   - for approved read-only passthrough paths, the broker duplicates a read handle rather than granting broad directory ACLs
-  - if FD forwarding is unavailable, the shim may fall back to a **hidden AgentHarborFS/WinFsp mount**, never to the real host syscall path
+  - if FD forwarding is declined **for that individual file** (the bounded `AgentHarborFS-Core-Testing.md` T8 case), the shim may fall back to a **hidden AgentHarborFS/WinFsp mount** for that file, never to the real host syscall path. Applies to the interpose transport only; see [§ 1.1](#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport)
 
 - **Deny:** return `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED`.
 
@@ -311,7 +328,10 @@ The target used to be an unreachable NT device (`\Device\AgentHarborFsSafetyNet_
 - **Lifecycle:** the device map is per-process. It's installed via `NtSetInformationProcess(ProcessDeviceMap)` on the suspended child handle before `ResumeThread`, and dies with the child — no explicit teardown is required.
 - **Process-tree coverage — this is the part that is easy to get wrong.** `NtSetInformationProcess(ProcessDeviceMap)` binds the map to **exactly one process and is not inherited by its children**: _"This is only used when the lookup is occurring within the same process, no other process on the system see the new DosDevices map"_ ([Project Zero, "Windows Drivers are True'ly Tricky"](https://projectzero.google/2015/10/windows-drivers-are-truely-tricky.html); reproduced on Windows 11 26200). A sandboxed workload is a process _tree_ — a shell that runs compilers, linkers and git — so binding only the launched child covers the shell and **nothing the shell runs**. Coverage is therefore obtained by having each process bind the map to itself: the launcher publishes the private directory's absolute NT object path in `AGENTHARBORFS_DEVICE_MAP_DIRECTORY`, and the interpose shim — which Detours propagates into every descendant — binds it from its DLL entry point, before any of the new process's own code runs. Re-binding from outside (e.g. on a job-object new-process notification) is not an option: by the time an external watcher learns a process exists, it has already resolved paths. The primitive lives in `crates/ah-win-device-map`, whose module docs carry the measurements; regression coverage is `per_process_device_map_does_not_reach_descendants_without_a_rebind`, `descendants_see_the_redirected_drive_after_rebinding` and `interpose_shim_binds_the_device_map_in_its_dll_entry_point` in `crates/ah-sandbox-windows/tests/device_map_lifetime.rs`.
 - **No shadow directory.** The private directory is created with plain `NtCreateDirectoryObject`. It needs no shadow: the object manager already falls back to `\GLOBAL??` when a name misses a process device map (XP and later), so a child whose map holds a single drive letter still resolves `C:` and launches images out of `C:\Windows\System32`. It also _cannot_ have one — a directory created by `NtCreateDirectoryObjectEx` with a shadow is rejected by `NtSetInformationProcess(ProcessDeviceMap)` with `STATUS_INVALID_PARAMETER`. That global fallback is what makes drive-symlink _deletion_ dangerous (an open of `<private dir>\D:` that misses returns the host's `\GLOBAL??\D:`), which is why the launcher creates before deleting and proves an object's own name with `NtQueryObject` before destroying it.
-- **Scope:** drive-letter level only. Paths the shim correctly intercepts go through the AgentHarborFS daemon and use a real NTFS handle on the backstore returned via `DuplicateHandle`, so the data path is unaffected. The safety net only triggers for path resolutions that bypass every hook.
+- **Scope:** drive-letter level only, and **that is wider than the hook gap it exists for.** An open the shim forwards goes through the AgentHarborFS daemon and uses a real NTFS handle on the backstore returned via `DuplicateHandle`, so the _data_ path for forwarded handles is unaffected — `read`/`write`/`mmap` on such a handle never reach the adapter, which is the property [AgentHarborFS-Core-Testing.md](../AgentHarborFS/AgentHarborFS-Core-Testing.md) **T4** pins. But a DOS device map redirects a drive letter and never a subtree, so the redirect is _not_ limited to resolutions that bypass every hook: it also catches (a) paths the shim deliberately hands back to the real syscall after classifying them § 5.2 row 3 read-only passthrough, and (b) the kernel's own image opens, section creations and page-ins inside `NtCreateUserProcess`, which are not path APIs any shim can hook. Both classes land on `agentharborfs-winfsp-host` as `BranchPassthrough`, and measurement shows they are the overwhelming majority of the mount's traffic — see § 5.10 and `docs/AgentHarborFS-Overhead-Research-Log.md`. Per-class counts **and per-callback latencies** are available via `AGENTHARBORFS_WINFSP_OP_COUNTERS` (`crates/agentharborfs-winfsp-host/src/op_counters.rs`), which is the § 21 "forwarded-handle vs hidden-mount fallback rates" metric.
+
+  There is a diagnostic consequence worth stating explicitly, because it is easy to get wrong when reading performance numbers taken in interpose mode. Interpose mode's purpose is not to be a second product transport; it is that the kernel serves file I/O on a forwarded handle, which separates `FsCore`'s cost from the transport's. With the device map installed, everything no hook sees transits `agentharborfs-winfsp-host` instead — so an interpose session in its **default** configuration measures the WinFsp path as well, and the separation is unavailable. `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` is the configuration that restores it, at the cost of the defense-in-depth this section describes; use it for measurement, never for a real session.
+
 - **Residual limit, stated plainly:** because the per-process bind is performed by the shim, safety-net coverage equals shim-_injection_ coverage, not shim-_hook_ coverage. That is still the property the safety net is for — it fails closed for a process whose DLL loaded but whose syscall was not hooked — but a process the shim never loads into is covered by neither mechanism. Windows offers no unelevated way to do better: the only device map that a whole process tree inherits is the per-logon-session DosDevices directory, which would require creating a new logon session (`SeTcbPrivilege` / credentials, unavailable per section 10) or mutating the operator's own session directory and thereby their machine's drive letters.
 
 The M4 verification tests live alongside the M3 leak tests:
@@ -668,7 +688,7 @@ Notes:
 - The sandboxed AppContainer must not be granted blanket access to the real host filesystem.
 
 - It may be granted access only to:
-  - hidden AgentHarborFS/WinFsp fallback mounts
+  - the interpose transport's per-file hidden AgentHarborFS/WinFsp fallback mount (see [§ 1.1](#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport))
   - session temp/state roots
   - explicit persistent carve-outs when configured
   - session control endpoints
@@ -771,7 +791,7 @@ Notes:
 
 - **CLI / launcher (Rust, user process):** parses config, creates session ID, prepares ConPTY or stdio plumbing, creates AppContainer profile, launches the sandboxed process, and talks to the supervisor.
 
-- **AgentHarborFS server and WinFsp adapter:** provide overlay semantics, hidden fallback mounts, branch management, handle brokering, and path-policy enforcement.
+- **AgentHarborFS server and WinFsp adapter:** provide overlay semantics, branch management, handle brokering, and path-policy enforcement — and, when the session's transport is WinFsp (the Windows default, see [§ 1.1](#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport)), the data path itself. The per-file hidden fallback mount is an interpose-transport-only concern.
 
 - **Windows interpose shim:** hooks filesystem, process, and optionally networking APIs in the sandboxed process tree.
 
@@ -783,7 +803,7 @@ Notes:
 
 1. CLI resolves config (defaults + user/project/org policy) and determines workspace roots, overlay-backed cache roots, and optional persistent carve-outs.
 
-2. CLI asks AgentHarborFS to create a session branch and prepare any hidden fallback mount roots needed for Windows KBP fallback.
+2. CLI asks AgentHarborFS to create a session branch, and — for an interpose-transport session — prepare the hidden mount root its per-file KBP fallback needs (interpose filesystem transport only — see [§ 1.1](#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport)).
 
 3. CLI creates a **unique AppContainer profile** for the session and derives the AppContainer SID.
 
@@ -816,7 +836,7 @@ Notes:
   - host read-only handles for approved passthrough reads
   - host read-write handles only for explicit persistent carve-outs
 
-- If forwarding is unavailable, the only acceptable fallback is a **hidden AgentHarborFS/WinFsp mount** ACL'd to the session AppContainer SID.
+- If forwarding is declined for a particular file, the only acceptable fallback is a **hidden AgentHarborFS/WinFsp mount** ACL'd to the session AppContainer SID. (Interpose transport only — see [§ 1.1](#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport).)
 
 - `GetFinalPathNameByHandleW` and related reporting APIs must map handles back to the **overlay path**, never the hidden mount or backstore path.
 
@@ -900,7 +920,7 @@ Timeouts default to deny.
 - Metrics:
   - approval latency and cache hit rate
   - job object CPU/memory/process counters
-  - forwarded-handle vs hidden-mount fallback rates
+  - forwarded-handle vs hidden-mount fallback rates (interpose transport). Implemented by `AGENTHARBORFS_WINFSP_OP_COUNTERS` in `crates/agentharborfs-winfsp-host/src/op_counters.rs`, which also reports per-callback latency so a workload figure can be decomposed into calls x cost
   - WFP decision counts
   - teardown cleanup success/failure counts
 
@@ -912,7 +932,7 @@ Timeouts default to deny.
 
 - **Bootstrap:** AppContainer profile lifecycle, restricted-token launch, Job-object kill-on-close, ConPTY plumbing.
 
-- **Filesystem:** hook coverage, no real-syscall fallback, hidden KBP fallback correctness, ADS/share/delete semantics, path-leak prevention.
+- **Filesystem:** hook coverage, no real-syscall fallback, per-file hidden KBP fallback correctness (the `AgentHarborFS-Core-Testing.md` T8 case, interpose transport only), interpose zero-overhead (T4), ADS/share/delete semantics, path-leak prevention.
 
 - **Dynamic policy:** block/unblock/deny, persistence precedence, prompt coalescing, non-interactive default-deny.
 

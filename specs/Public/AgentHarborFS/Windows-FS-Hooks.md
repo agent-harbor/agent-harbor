@@ -1,6 +1,6 @@
 # Windows Filesystem Hooks for Interpose Mode
 
-This document specifies the filesystem API hooks required for AgentHarborFS Interpose/FD-forwarding mode on Windows. These hooks enable zero-overhead data I/O while maintaining overlay and branch semantics.
+This document specifies the filesystem API hooks required for AgentHarborFS Interpose/FD-forwarding mode on Windows. These hooks enable zero-overhead data I/O while maintaining overlay and branch semantics. They belong to the **interpose filesystem transport** (`--fs-snapshots agentharborfs-interpose`), which is a measurement instrument and parity vehicle rather than the Windows product path; the transport intended for end users is WinFsp. See [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1.
 
 ## Strategy
 
@@ -8,7 +8,9 @@ Hook **Win32 wide-char** entry points in `kernel32/KernelBase` and **NT Native**
 
 **Full-filesystem overlay:** When interpose mode is used, the AgentHarborFS core **must be instantiated with the overlay root encompassing all relevant drive letters**. The interposed process sees a unified namespace where every path is governed by AgentHarborFS policy—no paths escape mediation. This matches the semantics of other AgentHarborFS adapters.
 
-**Performance:** Interpose mode achieves near-native data I/O throughput because read/write/mmap operations go directly to the kernel on the forwarded handle—the daemon is completely out of the data path. See [AgentHarborFS.md: I/O Mode Deep Dive](AgentHarborFS.md#io-mode-deep-dive) for detailed performance analysis.
+**Performance:** Interpose mode achieves near-native throughput **for bulk data I/O** because read/write/mmap operations go directly to the kernel on the forwarded handle—the daemon is completely out of the data path. That is the property [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) **T4** pins.
+
+It does **not** make interpose the faster Windows transport overall: every _path-level_ operation in the hook tables below is a daemon IPC round-trip, so metadata-heavy workloads are materially slower than under the WinFsp adapter (the CLI's own help text steers Windows users to `agentharborfs-winfsp` for exactly this reason). That asymmetry is what makes interpose valuable as a **measurement instrument** — it prices `FsCore` with no transport in the data path — and unsuitable as the Windows product path. See [AgentHarborFS.md: I/O Mode Deep Dive](AgentHarborFS.md#io-mode-deep-dive) and [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1.
 
 ## A. Open / Create / Directory-handle (**Must-hook**)
 

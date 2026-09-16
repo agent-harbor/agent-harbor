@@ -40,6 +40,16 @@ On first mutation (`create`, `write`, `setattr`, etc.), core:
 
 ### Interpose / FD forwarding control-plane
 
+> **Scope of this whole section.** Everything below describes the internals of
+> the **interpose filesystem transport** (`--fs-snapshots agentharborfs-interpose`).
+> None of it ranks that transport against the mounted-adapter (KBP) transport —
+> on Windows the mounted WinFsp transport is the one that ships to end users,
+> and interpose is a measurement instrument and parity vehicle. In particular
+> the "fallback to KBP" below is a **per-file** decision, not a transport
+> switch. See
+> [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md)
+> § 1.1.
+
 **Full-filesystem overlay requirement:** When interpose mode is used, the AgentHarborFS core **must be instantiated with the overlay root at the filesystem root** (`/` on Unix, or encompassing all relevant drive letters on Windows). This ensures every filesystem operation is mediated by AgentHarborFS with no paths escaping policy enforcement. This matches the semantics of the chroot-based FSKit implementation. See [AgentHarborFS.md: Interpose Mode Critical Requirements](AgentHarborFS.md#interpose-mode-critical-requirements).
 
 Core provides `fd_open(req)` which **always materializes an upper entry** for interposed processes:
@@ -51,8 +61,25 @@ Core provides `fd_open(req)` which **always materializes an upper entry** for in
 - Returns a **transferable upper handle** descriptor:
   - Unix: sent via `SCM_RIGHTS` to shim.
   - Windows: duplicated via `DuplicateHandle` to shim process.
-- **Fallback (KBP only, never real syscalls)**: When forwarding is unavailable, the shim falls back to the **mounted AgentHarborFS volume (KBP)** for that process/file—this still routes through AgentHarborFS and maintains sandbox semantics. **Critical:** The shim must **never** fall back to real (unhooked) syscalls, as this would break sandbox isolation. If the AgentHarborFS server is unreachable, the shim must fail the operation with an error (e.g., `EIO`), not bypass to the real filesystem. See [AgentHarborFS.md: Interpose Mode Critical Requirements](AgentHarborFS.md#interpose-mode-critical-requirements) for the full invariants.
+- **Per-file fallback (KBP only, never real syscalls)**: When forwarding is declined for **one particular file** — the bounded case above, and the only case — the shim falls back to the **mounted AgentHarborFS volume (KBP)** for that file (see [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) T8). This is a per-open decision _inside_ interpose mode; it is **not** a statement that the mounted-adapter transport is a fallback for the interpose transport, nor a ranking of the two. On Windows the mounted (WinFsp) transport is the one intended for end users — see [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1. Either way the file still routes through AgentHarborFS and maintains sandbox semantics. **Critical:** The shim must **never** fall back to real (unhooked) syscalls, as this would break sandbox isolation. If the AgentHarborFS server is unreachable, the shim must fail the operation with an error (e.g., `EIO`), not bypass to the real filesystem. See [AgentHarborFS.md: Interpose Mode Critical Requirements](AgentHarborFS.md#interpose-mode-critical-requirements) for the full invariants.
   Core maintains path ↔ handle bookkeeping for snapshots/branch isolation and validates path ops (`rename/unlink/chmod/...`) via control messages.
+
+> **Implementation status (2026-09-16): the Windows resolver does not implement
+> this ladder, and the spec above is the side that is right.**
+> `FsCore::fd_open_windows_resolve` (`crates/agentharborfs-core/src/vfs.rs`)
+> never consults reflink at all, and its single size gate returns
+> `FsError::Unsupported` → `EIO` instead of `FORWARDING_UNAVAILABLE`. There is
+> no `FORWARDING_UNAVAILABLE` on the Windows wire — the constant exists only in
+> the Unix shim. Consequences: a first interposed open of a lower-only
+> workspace file larger than `interpose-max-copy-bytes` (default 64 MiB) is a
+> hard error rather than a per-file KBP fallback, and
+> [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) **T8 is
+> therefore unimplementable on Windows as written**. Separately, the reflink
+> branch is unreachable in practice on Windows for a different reason: the
+> backstore root is always placed on the user-profile volume, and Windows block
+> cloning is intra-volume, so any workspace on another volume can never reflink
+> regardless of filesystem support. See
+> `docs/AgentHarborFS-Overhead-Research-Log.md` (2026-09-16 entry).
 
 **Why reads also require upperization in interpose mode**:
 

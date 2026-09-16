@@ -3,15 +3,33 @@ Copyright 2026 Schelling Point Labs Inc
 SPDX-License-Identifier: AGPL-3.0-only
 -->
 
-# Cygwin Binary Rebasing for the AgentHarborFS WinFsp Overlay
+# Cygwin Binary Rebasing for the AgentHarborFS Windows Sandbox
 
-**Status:** Provisional. This document describes a _workaround_ needed
-on Windows hosts that run benchmarks or production agents under Cygwin
-or MSYS2 bash inside the AgentHarborFS WinFsp overlay sandbox. A permanent
-fix is tracked in [[AgentHarborFS-WinFsp-Adapter]] under the per-process DOS
-device map work — once the sandbox stops forcing bash's children to
-run with the overlay as their CWD, this workaround should no longer
-be required for the common case.
+**Status:** Provisional, and **the causal mechanism below is wrong** —
+see [Correction (2026-09-16)](#correction-2026-09-16-the-mechanism-in-this-document-is-not-possible).
+This document describes a _workaround_ (`rebaseall`) needed on Windows
+hosts that run benchmarks or production agents under Cygwin or MSYS2
+bash inside an AgentHarborFS sandbox. The **observation** that it
+resolves the failure is treated as real; the explanation for _why_ is
+not, and the attribution of the failure to the WinFsp transport
+specifically has not been established.
+
+A permanent fix is tracked in [[AgentHarborFS-WinFsp-Adapter]] under the
+per-process DOS device map work — once the sandbox stops forcing bash's
+children to run with the overlay as their CWD, this workaround should no
+longer be required for the common case.
+
+> **Terminology.** This document has historically been written about the
+> **WinFsp filesystem transport** (`--fs-snapshots agentharborfs` /
+> `agentharborfs-winfsp`), which is the Windows transport intended for end
+> users — but see the Correction: that attribution is not established.
+> Separately, do **not** read "interpose" anywhere below as the
+> sandbox-isolation mode (`--sandbox-mode interpose`, the default). The two
+> axes are orthogonal — see
+> [Local-Sandboxing-on-Windows.md § 1.1](../Sandboxing/Local-Sandboxing-on-Windows.md#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport)
+> — and the Detours shim DLL is injected under **both** filesystem
+> transports, which is precisely why the reproductions to date cannot tell
+> the mount and the shim apart.
 
 ## Motivation
 
@@ -52,7 +70,14 @@ The relevant invariant:
 > be identical to the parent's address space at that page. DLL VAs
 > must match for every DLL Cygwin replays via its section snapshot.
 
-## How WinFsp breaks the invariant
+## How WinFsp breaks the invariant — SUPERSEDED, see the correction below
+
+> The following three paragraphs are the **original, incorrect**
+> explanation. They are retained verbatim because two other places in
+> the tree were written against them — `agentharborfs-winfsp-host`'s
+> `VolumeParams` comment and `docs/AgentHarborFS-Overhead-Research-Log.md`
+> O4 — and a reader tracing either one needs to find the text it was
+> reasoning from. **Do not build on it.**
 
 The WinFsp file-system driver is in-process: when a Win32 process
 opens a file on a WinFsp volume, the driver makes synchronous up-calls
@@ -68,6 +93,81 @@ inside the overlay (e.g. a sourced `lib-ah-snapshot.sh` issues
 `$(uname -s)`), the child's WinFsp-induced allocations push the
 loader to relocate `msys-2.0.dll`, the section-replay equality check
 fails, and we hit the deterministic crash above.
+
+## Correction (2026-09-16): the mechanism in this document is not possible
+
+`PROVED`. Three independent reasons, each sufficient on its own:
+
+1. **`agentharborfs-winfsp-host.exe` is a separate process.** It is
+   spawned with `CreateProcessW` (`crates/ah-fs-snapshots/src/winfsp_host.rs`,
+   `spawn_host_isolated`). Its request queue, per-IRP buffers and
+   ancillary allocations live in **its own** virtual address space. A
+   virtual address is per-process on Windows; allocations in the host
+   cannot occupy a VA in the forking `bash.exe`, so they cannot displace
+   `msys-2.0.dll` there.
+
+2. **The WinFsp driver is kernel-mode, not "in-process".** `winfsp.sys`
+   is the FSD; `winfsp-x64.dll` is the user-mode library that the _FSP
+   host_ loads in order to serve up-calls. A plain Win32 open on a WinFsp
+   volume does not map `winfsp-x64.dll` into the client at all. The
+   document conflates the kernel driver with the user-mode host.
+
+3. **Neither setting the code adopted can influence a client's
+   address-space layout.** From WinFsp's own
+   `FSP_FSCTL_VOLUME_PARAMS` (`winfsp-sys/winfsp/inc/winfsp/fsctl.h`):
+   - `:204` — `UINT32 FileInfoTimeout; /* FileInfo/Security/VolumeInfo timeout (millis) */`
+   - `:221` — `UINT32 FlushAndPurgeOnCleanup:1; /* keeps file off "standby" list */`
+
+   The first is a **metadata cache lifetime**; the second manipulates the
+   system **standby page list**. Both are declared under the header's
+   `/* kernel-mode flags */` block (`:216`) and act on the system cache.
+   Neither reserves, releases or relocates anything in any client
+   process's user-mode VM.
+
+The original text is also internally inconsistent: the host-side comment
+derived from it reasons about section objects "backed by user-mode VM in
+**our** address space" — the host's — and then claims those same pages
+"collide with the child's `msys-2.0.dll` remap" in `bash`. Both cannot be
+true.
+
+### What the real cause might be, and how to tell
+
+`INFERRED`. The thing that genuinely _is_ mapped into the client at a
+chosen base — and whose allocations run in the child _before_ Cygwin's
+`fork_copy` replays the parent's address space — is the **injected
+Detours shim DLL** (`agentharborfs_interpose_shim.dll`) and the Rust
+runtime initialization inside its `DllMain`.
+
+But note two things before assuming that:
+
+- The shim is injected under **both** filesystem transports
+  (`agentharborfs_windows_mode` in `crates/ah-cli/src/sandbox.rs` covers
+  the WinFsp spellings as well as `agentharborfs-interpose`), so "the
+  shim did it" does not by itself explain why the failure was attributed
+  to WinFsp. It does, however, predict that the failure is **independent
+  of the transport** — which is a testable discriminator.
+- The separately-documented Cygwin/interpose failure is a _different_
+  one: Cygwin's `fork_copy` overwrites the Detours entry-point stub so
+  the child's `DllMain` never runs, yielding **zero hook coverage** in
+  forked children (`crates/agentharborfs-interpose-shim/src/windows/resume_hook.rs`:15-43).
+  That is a coverage loss, not a `STATUS_DLL_INIT_FAILED`. Do not merge
+  the two.
+
+**The experiment that settles it** (all of it cheap, none of it run yet
+at the time of writing): mount a WinFsp branch, launch
+`bash -c '$(uname -s)'` with its CWD inside the branch **without the
+shim injected**, repeat enough times to beat the ~70 % rate quoted above,
+under each of (a) the current `file_info_timeout(0)` /
+`flush_and_purge_on_cleanup(true)`, and (b) relaxed `1000` / `false`.
+`agentharborfs-winfsp-host` exposes
+`AGENTHARBORFS_WINFSP_FILE_INFO_TIMEOUT_MS` and
+`AGENTHARBORFS_WINFSP_FLUSH_AND_PURGE_ON_CLEANUP` for exactly this,
+without changing the shipped defaults.
+
+Why it is worth doing: those two settings cost **22–33 % of the
+metadata overhead on the shipping transport**
+(`docs/AgentHarborFS-Overhead-Research-Log.md` O4), and they are being
+paid to prevent a mechanism that cannot occur as described.
 
 ## What `rebaseall` does
 
@@ -121,6 +221,23 @@ When `winfsp-rebase-check` reports "NOT rebased", the developer should
 close every bash window and run `just winfsp-rebaseall` from a fresh
 `cmd.exe`. After the rebase completes, re-launch bash and re-run the
 failing WinFsp bench.
+
+## Which transport this affects
+
+`INFERRED`, and explicitly **not** established: the failure has only ever
+been reproduced with a WinFsp mount present, but every such reproduction
+also had the Detours shim injected, so the two have never been varied
+independently. Until the experiment above is run, treat this as "a
+Cygwin-fork hazard in the Windows sandbox", not as "a WinFsp defect".
+
+For the avoidance of the confusion this document has already caused
+once: **WinFsp is the Windows filesystem transport intended for end
+users** (see [AgentHarborFS.md](AgentHarborFS.md) § "When to Use Each
+Mode" and
+[CLI-FS-Snapshot-Provider-Selection.md](../CLI-FS-Snapshot-Provider-Selection.md)).
+The interpose transport (`--fs-snapshots agentharborfs-interpose`) is a
+measurement instrument and parity vehicle, not a product path, and
+nothing in this document implies a ranking between them.
 
 ## Relationship to the broader AgentHarborFS spec
 

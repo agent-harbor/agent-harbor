@@ -325,12 +325,22 @@ pub fn init() {
 
     // Milestone M3 (spec §5.2 row 5, `Blacklisted`): populate the
     // blacklist BEFORE the pipe-var early return so enforcement works
-    // even in shims that were injected without daemon plumbing (e.g.
-    // when the WinFsp adapter, not the daemon, mediates the workspace,
-    // but blacklist paths sit OUTSIDE the mount and would otherwise
-    // reach real NTFS through the shim's passthrough branch).  A hook
+    // even in shims that were injected without daemon plumbing —
+    // blacklist paths sit OUTSIDE the workspace and would otherwise
+    // reach real NTFS through the shim's passthrough branch.  A hook
     // hitting a blacklisted target denies the call regardless of
     // whether `AGENTHARBORFS_INTERPOSE_PIPE` was ever set.
+    //
+    // NOTE: this guard is about the *general* no-pipe case, not about the
+    // WinFsp transport specifically.  An earlier wording here cited
+    // "when the WinFsp adapter, not the daemon, mediates the workspace"
+    // as the example; that premise is obsolete.  `ah-cli`'s
+    // `needs_interpose_plumbing` (`crates/ah-cli/src/sandbox.rs`) spawns a
+    // per-session `agentharborfs-daemon` and sets
+    // `AGENTHARBORFS_INTERPOSE_PIPE` for **both** Windows AgentHarborFS
+    // transports, so a WinFsp-mode shim does have daemon plumbing.  See
+    // `docs/AgentHarborFS-Overhead-Research-Log.md` (2026-09-16, H1
+    // assessment) for the two-worldview analysis this came out of.
     if let Ok(list) = std::env::var(ENV_INTERPOSE_BLACKLIST) {
         let normalized: Vec<String> = list
             .split(';')
@@ -1777,7 +1787,7 @@ pub fn device_map_bind_status() -> DeviceMapBindStatus {
 /// process, even under `AGENTHARBORFS_INTERPOSE_FAIL_FAST`. We are inside
 /// `DllMain`, holding the loader lock: calling `ExitProcess` (which
 /// `std::process::exit` does) from there deadlocks against the loader
-/// waiting on DLL-initialisation completion. The daemon-connection
+/// waiting on DLL-initialization completion. The daemon-connection
 /// fail-fast path can exit because it runs in the lazy-init phase, after
 /// the loader lock is released. Callers that need to assert coverage read
 /// [`device_map_bind_status`].
@@ -3222,7 +3232,7 @@ mod tests {
 
     #[test]
     fn a_blank_published_identity_never_registers_a_matching_prefix() {
-        // A blank or separator-only form would normalise to a prefix that
+        // A blank or separator-only form would normalize to a prefix that
         // matches (nearly) every path and relabel the whole machine as the
         // workspace drive.  The encoder refuses to emit such records and the
         // decoder drops them; this pins the third gate.
