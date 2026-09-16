@@ -562,9 +562,9 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8=.
+      reviewed platform commit =7b31264a1053dfd744429965d8ff4e2e61737e49=.
       The existing product =flake.lock= and committed superproject gitlink
-      record that exact revision; the reviewed platform lock NAR =sha256-9BQtmnG1PZOUPq+VQ0yZdIoiWEZUHwqppHUsHE+O1LM== with lastModified =1789531230=.
+      record that exact revision; the reviewed platform lock NAR =sha256-udbd+fbbR9WpQR9db+1rCt3Vii109V0bhn7quPHSLYU== with lastModified =1789552728=.
       These exact immutable metadata were independently evaluated through
       credential-free local =builtins.fetchTree= against the checked-out Git
       revision. The earlier six-commit first-party platform delta from the former
@@ -578,7 +578,17 @@
       PostgreSQL test-role cleanup, and the platform 0.5.0 workspace lock
       refresh. The newer =7acddb9= descendant lands TPWI M1's machine-checked
       API/protocol contract behind its default-off flag; =2c915bc= centralizes
-      the hosted-test fixture guard used by both product consumers. TPWI M2 and
+      the hosted-test fixture guard used by both product consumers. The
+      =7b31264= descendant lands the TPWI M1 invariant review corrections.
+      A gitlink-only advance in product =2daa2e4b1= left the prior current
+      Nix lock and reviewed-source oracles behind, so the strict source gate
+      correctly refused Nix builds. Current platform updates must change the
+      gitlink, authenticated NAR/time lock, all three executable source oracles,
+      and this reviewed identity together; the local Git override never waives
+      their agreement. The independently frozen =ahpr-legacy-platform= input
+      must not move with them. Prior =2c915bc= test results below remain
+      historical, not evidence of full-suite or publication acceptance for
+      =7b31264=. TPWI M2 and
       actual third-party endpoints remain open, as does the
       separate AgentHarborOS attested-TEE campaign. Neither future
       third-party subscription/embed nor TEE milestone is a
@@ -1030,9 +1040,9 @@
     - test_name: nix build --no-link .#webui-csr-deps
       description: Focused credential-free Linux Nix build realizes the dependency-only Yarn cache with explicit Linux/Darwin x64/arm64 glibc/musl optional-native package coverage and the reviewed manifest fingerprint. The real forced build with a temporary fake hash reports the hash to pin; no fake hash remains in source.
       status: passing locally on x86_64-linux (forced matrix fetch hash =sha256-SRBkPgXTrskTEs1HW6lTDUOIx2zazUg11DN716zi+OM==; final pinned =nix build --no-link .#webui-csr-deps= succeeded with the cached FOD on source subsequently signed as =96fc0cf13=). Fresh =0b44c9527= real Mac Nix jobs passed checkout and Setup Nix. Package job =104555954258= failed later in =ah-cli= source because filtered =ah-rust-workspace-src= lacked the server plist for =include_str!=; the narrow corrected fileset was independently reviewed and signed as =2748d30fc=; on newer signed =fea8fe021= Mac package job =104591025606= COMPILED =ah-cli= with that plist, then FAILED the mandatory Attic push on repeated HTTP 504, so the complete package job still did not pass. The =0b44c9527= Mac devshell job was CANCELLED by workflow supersession, so it has no closure/Attic verdict. No usable Darwin package closure/Attic publication is established; independent CSR-deps-only Darwin realization remains pending.
-    - test_name: nix build --no-link --override-input platform "git+file:$PWD/platform?rev=2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8&shallow=1" .#checks.x86_64-linux.ah-migrate-package .#checks.x86_64-linux.ah-platform-access-point-package .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge
+    - test_name: nix build --no-link --override-input platform "git+file:$PWD/platform?rev=7b31264a1053dfd744429965d8ff4e2e61737e49&shallow=1" .#checks.x86_64-linux.ah-migrate-package .#checks.x86_64-linux.ah-platform-access-point-package .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge
       description: A credential-free Linux Nix build overrides only the current private platform input with the authenticated exact local Git source at the locked revision, then realizes the current ah-migrate package check, current commercial access-point package check, and separately frozen exact-legacy bridge contract check together.
-      status: pending current-head Linux-runner realization for reviewed platform =2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8=; every prior realization is historical and does not evidence this pin
+      status: pending current-head Linux-runner realization for reviewed platform =7b31264a1053dfd744429965d8ff4e2e61737e49=; every prior realization is historical and does not evidence this pin
     - test_name: rollout_ledger_accepts_exact_authorized_production_topology_and_systemd_modes
       description: Unit coverage accepts the independently authorized exact two-access-point/two-executor-gateway production topology through each safe systemd/operator file mode.
       status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)

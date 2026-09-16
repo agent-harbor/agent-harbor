@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import os
@@ -25,14 +26,18 @@ FLAKE_LOCK = ROOT / "flake.lock"
 JUSTFILE = ROOT / "Justfile"
 BENCHMARK_RUNNER = ROOT / "scripts" / "run-ci-benchmarks.sh"
 CONTRACT_RUNNER = ROOT / "tests" / "devops-modules-ci-contract-test"
+PLATFORM_IDENTITY_ORACLES = (
+    ROOT / "tests" / "ah_migrate_reproducibility_contract.py",
+    ROOT / "tests" / "nix_flake_output_contract.py",
+)
 
 SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 EXPECTED_SETUP_CALLS = 50
-EXPECTED_PLATFORM_REV = "2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8"
+EXPECTED_PLATFORM_REV = "7b31264a1053dfd744429965d8ff4e2e61737e49"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1789531230,
-    "narHash": "sha256-9BQtmnG1PZOUPq+VQ0yZdIoiWEZUHwqppHUsHE+O1LM=",
+    "lastModified": 1789552728,
+    "narHash": "sha256-udbd+fbbR9WpQR9db+1rCt3Vii109V0bhn7quPHSLYU=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,
@@ -273,6 +278,28 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         effective_platform_revision() == EXPECTED_PLATFORM_REV,
         "platform submodule and Nix input must consume the exact landed dev revision",
     )
+    # A lock/gitlink-only bump previously stranded the executable Nix fixture
+    # oracle. Parse literal review constants, never execute or trust whatever
+    # identity a candidate lock or module computes for itself.
+    for oracle in PLATFORM_IDENTITY_ORACLES:
+        assignments = {}
+        for node in ast.parse(source_for(oracle, overrides)).body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name) and target.id in (
+                    "PLATFORM_REV", "PLATFORM_NAR", "PLATFORM_LAST_MODIFIED"
+                ):
+                    require(target.id not in assignments, "duplicate platform review constant")
+                    require(isinstance(node.value, ast.Constant), "platform review constant must be literal")
+                    assignments[target.id] = node.value.value
+        require(
+            assignments == {
+                "PLATFORM_REV": EXPECTED_PLATFORM_REV,
+                "PLATFORM_NAR": EXPECTED_PLATFORM_LOCKED_IDENTITY["narHash"],
+                "PLATFORM_LAST_MODIFIED": EXPECTED_PLATFORM_LOCKED_IDENTITY["lastModified"],
+            },
+            f"platform executable review identity drifted: {oracle.name}",
+        )
 
     bench_job = job_block(benchmark, "bench", "benchmarks.yml")
     token = step_block(
@@ -449,6 +476,13 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
     require("ARGS=" not in benchmark_runner, "benchmark runner must not flatten argv")
 
     lint_job = job_block(ci, "lint", "ci.yml")
+    # An explicit interpreter also avoids a leading quoted executable being
+    # misparsed by the native Windows Just -> Git Bash command-line boundary.
+    require(
+        recipe_body(justfile, "test-devops-modules-ci-contract")
+        == ['@bash "{{root-dir}}/tests/devops-modules-ci-contract-test"'],
+        "shared CI contract must retain its native-safe, fail-closed Just entry",
+    )
     gate = step_block(
         lint_job, "Verify shared CI source and benchmark workflow", "ci.yml/lint"
     )
@@ -749,6 +783,38 @@ def source_mutation_tests() -> int:
         "disable contract runner",
     )
     mutations += 1
+    for hostile, label in (
+        ('@"{{root-dir}}/tests/devops-modules-ci-contract-test"',
+         "restore native-unsafe leading quoted executable"),
+        ("@true", "bypass shared CI contract Just entry"),
+    ):
+        expect_rejected(
+            {
+                JUSTFILE: justfile.replace(
+                    '@bash "{{root-dir}}/tests/devops-modules-ci-contract-test"',
+                    hostile,
+                    1,
+                )
+            },
+            label,
+        )
+        mutations += 1
+    for oracle in PLATFORM_IDENTITY_ORACLES:
+        source = read(oracle)
+        for original, hostile in (
+            (f'PLATFORM_REV = "{EXPECTED_PLATFORM_REV}"',
+             'PLATFORM_REV = "2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8"'),
+            (f'PLATFORM_NAR = "{EXPECTED_PLATFORM_LOCKED_IDENTITY["narHash"]}"',
+             'PLATFORM_NAR = "sha256-INCOMPATIBLE"'),
+            (f'PLATFORM_LAST_MODIFIED = {EXPECTED_PLATFORM_LOCKED_IDENTITY["lastModified"]}',
+             'PLATFORM_LAST_MODIFIED = 1789531230'),
+        ):
+            require(source.count(original) == 1, "cross-oracle mutation requires one literal")
+            expect_rejected(
+                {oracle: source.replace(original, hostile, 1)},
+                f"stale executable review constant in {oracle.name}: {original}",
+            )
+            mutations += 1
     return mutations
 
 

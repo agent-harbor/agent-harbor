@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Publish the reviewed EX18a candidate through a feature PR to protected dev; required candidate CI/review and outstanding baseline gate qualification precede landing. Continue EX18 integration and fetch at resume/milestone boundaries.
+  :next_steps: Fix and independently verify PR546 CI failures, merge the reviewed EX18a candidate with required checks intact, then continue the entire campaign with serial implementation/review and frequent mainline landings.
   :last_updated: 2026-09-16
   :current_milestone: EX18a
-  :executive_summary: EX18 core reviewed; package 81/81 and 11 runtime mutation kills. Native hooks, both-workspace Clippy and fresh CLI Org lint qualified at 2daa2e4b1, excluding the disclosed rustfmt fallback. Upstream formatting/spec failures, full EX18 and required PR CI remain open.
+  :executive_summary: EX18 core published in PR546; 81 tests and 11 mutation kills. Human approval gate removed by user direction; CI failures and full campaign implementation remain open.
   :END:
 
 * Introduction
@@ -24,18 +24,26 @@
   earlier results as post-sync validation. The old
   =D:/ah/repro-support/agent-harbor= checkout and its unfinished local work are
   preserved, not reset, bulk-copied, or used as the new baseline. Another agent
-  owns general test-suite stabilization; consume that work through regular fetch
-  and reviewed integration. Do not resume the old SQLx/M0 repair queue as an
+  previously owned general test-suite stabilization; the user now reports being
+  the sole maintainer. Continue regular fetch and reviewed integration of upstream
+  fixes. Do not resume the old SQLx/M0 repair queue as an
   implicit feature prerequisite. A further non-overlapping fast-forward integrated
   upstream =6e5b08aeb2b4f3661ea67bc10ddcd4b3ef9228bd= and checked out its exact
   clean platform gitlink =4066437029f3b920fd587a3b0d6f2b42f2ed30f2=. The complete
   package and scoped Clippy were rerun at that new base, not inferred from the
-  previous verdict. No feature changes have been pushed yet.
+  previous verdict. The signed feature candidate was subsequently published as
+  =bb7ed4af6a3f5bc32d85831e727ffd9188eca91f= in
+  [[https://github.com/agent-harbor/agent-harbor/pull/546][PR546 against dev]].
 
   The user now authorizes frequent upstream synchronization and landing accepted
-  campaign work to development mainline. The protected =dev= branch requires a
-  feature-branch pull request, its required checks and review; do not use an
-  administrator bypass, force-push, or the stable/release branch. Parent acceptance
+  campaign work to development mainline. On 2026-09-16 the user explicitly asked
+  to remove the external maintainer approval requirement because they are the
+  sole maintainer. The parent changed only =required_approving_review_count=
+  from 1 to 0 using =gh= and verified every other protection field was unchanged.
+  The protected =dev= branch still requires its existing CI checks and strict
+  up-to-date policy. Do not bypass those checks, force-push, or use the
+  stable/release branch. Independent sub-agent review and mutation testing remain
+  mandatory; this removes only the GitHub human-approval dependency. Parent acceptance
   precedes the scoped signed commit and publication. Fetch on resume, milestone
   boundaries and before publication; integrate unrelated upstream changes between
   stable test epochs and revalidate affected gates. This permission does not turn
@@ -71,7 +79,7 @@
       restored full-package result and status without claiming full-suite acceptance.
     - [x] Qualify final native hooks and current-CLI Org lint, explicitly excluding
       the legacy rustfmt fallback and retaining real upstream-only gate failures.
-    - [ ] Obtain required PR regression checks and review before accepting and
+    - [ ] Obtain required PR regression checks after independent agent review before accepting and
       landing the scoped signed candidate; full EX18 integration remains open.
 
 *** Verification
@@ -109,8 +117,16 @@
       status: failing
     - test_name: just test-rust
       file: Justfile
-      description: Current root and separate platform workspace regression qualification, coordinated with the independent stabilization owner.
+      description: Current root and separate platform workspace regression qualification, incorporating upstream stabilization fixes without assuming another owner remains active.
       status: pending
+    - test_name: just test-devops-modules-ci-contract
+      file: Justfile
+      description: Bind the platform Git checkout, immutable lock and all three executable review oracles; reject stale identities and bypassed native Just entrypoints.
+      status: passing (native Windows; 50 setup callers, 51 source mutations, seven Git-binding and three argv cases)
+    - test_name: just test-ah-migrate-reproducibility-contract
+      file: Justfile
+      description: Run the unchanged complete source and real shallow-Nix contract, including rejection of the previous lock after a gitlink-only advance; the separate build/rebuild gate remains mandatory.
+      status: pending (real undeclared-shallow rejection passed; reviewer bounded the slower declared-shallow attempt, not accepted as a full pass)
 
 *** Implementation Details
     Native Windows uses the real Just recipe and already initialized native
@@ -324,9 +340,63 @@
     these genuine native checks while explicitly retaining both the proven
     upstream format failure and full lint-specs failure. This is not acceptance
     or permission to land with failed required gates. Normal commit hooks still
-    execute, and protected-dev PR checks and review must pass before landing;
+    execute, and protected-dev PR checks must pass before landing; independent
+    agent review remains mandatory after removal of the external approval gate;
     immutable candidate CI, not the local package run, supplies the remaining
     full root/platform regression evidence. Full EX18 remains in progress.
+
+    The bounded PR546 source-pin correction aligns the current =flake.lock=,
+    all three fixed reviewed-source oracles, and OT8 identity with the already landed
+    clean platform gitlink =7b31264a1053dfd744429965d8ff4e2e61737e49=.
+    Real Nix 2.28.5 =builtins.fetchTree= authenticated its local Git source as
+    =sha256-udbd+fbbR9WpQR9db+1rCt3Vii109V0bhn7quPHSLYU==,
+    lastModified =1789552728=; independent =nix hash path= agreed. The
+    =ahpr-legacy-platform= lock and bridge remain unchanged. Evidence:
+    =D:/ah/repro-support/platform-pin-nix-auth-06b83c981921431aa174b51115080247.log=.
+    Independent review found the previously omitted current-identity fixtures in
+    =tests/nix_flake_output_contract.py=. Its literal review tuple now agrees;
+    the shared CI gate checks both other executable oracles and rejects six
+    independent revision/NAR/time drift mutations. Native Just's leading quoted
+    executable failed before dispatch. Both focused recipes now use explicit
+    Bash with the exact existing wrappers, and two additional hostile recipe
+    probes reject reverting or bypassing that dispatch. Native Just passes
+    50 callers, 51 source mutations, seven Git-binding and three argv cases.
+    The new =just test-ah-migrate-reproducibility-contract= runs the exact full
+    existing source/shallow-Nix wrapper without building the migrator. The full
+    package gate still runs that wrapper before its unchanged build/rebuild.
+    A new regression requires the exact previous =2c915bc= lock to be rejected
+    with the reviewed-identity diagnostic when Git has advanced to =7b31264=.
+    The Nix-only scratch checkout =/tmp/ah-platform-pin-contract.U8CGBr= has
+    byte-identical copies of all five repair source files. Its full Just gate
+    passed source validation and that regression, then failed before the
+    expected shallow-policy rejection because Nix/libgit2 cannot resolve the
+    inherited Windows-format object alternates. The later 43 migrator mutations
+    did not execute. Logs: scratch =contract.crTUWi.log= and
+    =D:/ah/repro-support/platform-pin-shallow-blocker-e38e9867c7cd485b9b61c5b30b974e51.log=.
+    The reviewer therefore used a fresh depth-one network clone with its own Git
+    objects, not alternates, at
+    =D:/ah/repro-support/platform-pin-review-scratch-2dd28d54c1514b82807dc73ba8af3800=.
+    Its five executable/lock repair files were hash-checked against the candidate. Independent
+    supplemental probes passed 43 migrator source mutations, 42 URL probes,
+    22 sealed-shim mutations, 20 actual Bash/fake-Nix cases and eight guarded
+    versus mutated Bash cases; removing the exact identity guard triggers the
+    new regression's missing-rejection assertion. Evidence:
+    =D:/ah/repro-support/platform-pin-review-runtime-20260916.log=.
+    Actual stale-NAR lock and executable-oracle mutations also failed native
+    Just with the intended identity diagnostics, not setup failures; both files
+    were restored to their pre-mutation SHA256 values. Native =ah-extras= was
+    independently rerun, 81/81 with zero skipped, in
+    =D:/ah/repro-support/platform-pin-review-extras-20260916.log=.
+    Fresh =just lint-specs= still rejects only the unchanged vendored
+    =third_party/winfsp-sys/README.md= Markdown errors; no later phase passed.
+    In the fresh scratch clone the actual Nix undeclared-shallow policy rejection
+    passed. The reviewer stopped only its owned subsequent declared-shallow Nix
+    process after bounding the slow drvfs/9p metadata scan. This is incomplete
+    local Nix qualification, not an accepted full gate or a credential failure;
+    =contract.TZNnYd.log= retains the attempt. Required Linux CI must finish it.
+    No original Git metadata, platform Rust, credentials, or protection was
+    changed. Full shallow-Nix, Nix package builds, post-sync checks and required
+    CI remain open; no full-suite pass is claimed.
 
 *** Outstanding Tasks
     - [x] Reviewer added/verified metadata-only update fallback, identical part
@@ -334,7 +404,8 @@
       cases, plus genuine mutation kills and restored full-package regression checks.
     - [ ] Complete protected-dev PR acceptance and current root/platform gates;
       full lint-specs and the new platform formatting check have unchanged-upstream
-      failures. User-authorized landing never bypasses required checks or review.
+      failures. User-authorized landing never bypasses required CI checks or
+      independent agent review; an external maintainer approval is no longer required.
       Native =prek-changed= is absent; the real Windows hooks were qualified above.
     - [ ] EX18 integration remains open: typed manifest adapters, trusted layered
       config approvals/provenance, CLI/REST, actual atomic installation, runtime

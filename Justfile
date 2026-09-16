@@ -3495,7 +3495,7 @@ test-attic-workflow-contract:
 
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
-    @"{{root-dir}}/tests/devops-modules-ci-contract-test"
+    @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -5137,6 +5137,10 @@ test-ahpr-m01-bridge-phase-pg:
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         cargo nextest run -p ah-migrate --profile single
+
+# Run the complete source/shallow-Nix contract without building the migrator.
+test-ah-migrate-reproducibility-contract:
+    @bash "{{root-dir}}/tests/ah-migrate-reproducibility-contract-test"
 
 # Rebuild the exact Linux migrator derivation with Nix's independent
 # --rebuild comparison and require stable path/NAR metadata. The script keeps
