@@ -54,7 +54,7 @@
 ## once would make the provisioning change impossible to review. M0 provides
 ## the environment; the Justfile keeps driving the work inside it.
 
-import std/os
+import std/[os, strutils]
 import repro_project_dsl
 
 package agentHarbor:
@@ -76,13 +76,16 @@ package agentHarbor:
     ## distribution (``rust-1.92.0-x86_64-pc-windows-msvc.tar.xz``) split
     ## into three package interfaces, so naming all three costs one fetch.
     ##
-    ## ``clippy`` and ``cargo-nextest`` are deliberately ABSENT: the stdlib
-    ## carries no Windows realization for either, and naming a selector the
-    ## resolver cannot satisfy fails the whole activation rather than
-    ## degrading. They are M1's first deliverable.
+    ## ``clippy`` and ``cargo-nextest`` come from the same 1.92.0 archive
+    ## and the pinned nextest release respectively. Both gained a
+    ## direct-download realization as part of this campaign's M1: before
+    ## that they were Nix-only, so naming either here resolved on a Nix
+    ## host and nowhere else.
     "rustc >=1.92"
     "cargo >=1.92"
     "rustfmt >=1.92"
+    "clippy >=1.92"
+    "cargo-nextest >=0.9"
 
     ## ``scripts/parse-test-results.py`` and ``bench/ah_bench.py`` are
     ## invoked directly by Justfile recipes.
@@ -98,6 +101,140 @@ package agentHarbor:
     ## re-exports it for direnv caches that predate that hook; the dev env is
     ## the single place it belongs.
     setEnv "AH_DEV_MODE", "1"
+
+    ## ---------------------------------------------------------------
+    ## The MSVC link half.
+    ## ---------------------------------------------------------------
+    ##
+    ## Rust's ``x86_64-pc-windows-msvc`` target links with ``link.exe``, and
+    ## a dev env that provisions rustc without it produces a failure that
+    ## names the wrong thing. Git for Windows ships a POSIX ``link`` (the
+    ## coreutils hard-link utility) in its ``usr/bin``, so on a host whose
+    ## PATH carries msys ahead of Visual Studio, every crate's build script
+    ## dies with::
+    ##
+    ##   /usr/bin/link: extra operand '...rcgu.o'
+    ##
+    ## — a coreutils usage error, from a program that is not a linker, about
+    ## an object file. Putting the MSVC tools on PATH HERE, ahead of whatever
+    ## the host had, is what stops that; leaving it to the ambient PATH makes
+    ## the toolchain work or not depending on the order two unrelated
+    ## installers happened to write.
+    ##
+    ## **Why this is located rather than fetched.** Every other entry in this
+    ## file names a package and lets the catalog fetch it. The MSVC tools and
+    ## the Windows SDK cannot work that way: Microsoft's licence does not
+    ## permit redistribution, so there is no artifact to pin and nothing to
+    ## publish to a shared cache. The dev env's job for this one component is
+    ## therefore to LOCATE and VERIFY what the host was licensed to install,
+    ## and to say so precisely when it is absent. The campaign's M1 carries
+    ## this as an explicit exception rather than an omission.
+    ##
+    ## **Why the pins are read rather than copied.** The versions come from
+    ## ``scripts/windows-devenv/toolchain-versions.env`` — the file this
+    ## migration is retiring — through ``readDevEnvFile``, which registers
+    ## the read as an evaluation input so the dev env re-derives when the pin
+    ## changes. Copying the two numbers here would create a second place for
+    ## them to be wrong while the first place still exists. When M9 reduces
+    ## that file to its irreducible residue, these two pins are the residue.
+    when defined(windows):
+      const ToolchainPins = "scripts/windows-devenv/toolchain-versions.env"
+
+      proc pinnedVersion(pins, key: string): string =
+        ## The value of ``key`` in a ``KEY=VALUE`` pin file, or "" when the
+        ## key is absent. Comment and blank lines are skipped, matching the
+        ## reader in ``scripts/windows-devenv/msvc-env.ps1``.
+        for rawLine in pins.splitLines():
+          let line = rawLine.strip()
+          if line.len == 0 or line.startsWith("#"):
+            continue
+          let eq = line.find('=')
+          if eq <= 0:
+            continue
+          if line[0 ..< eq].strip() == key:
+            return line[eq + 1 .. ^1].strip()
+        ""
+
+      if not fileExists(ToolchainPins):
+        diagnostic(
+          "missing " & ToolchainPins & ", so the MSVC toolchain was not " &
+          "resolved and linking Rust code will fail.", dedsWarning)
+      else:
+        let pins = readDevEnvFile(ToolchainPins)
+        let vcToolsVersion = pinnedVersion(pins, "WINDOWS_VCTOOLS_VERSION")
+        let sdkVersion = pinnedVersion(pins, "WINDOWS_SDK_VERSION")
+
+        # The x64 host/target slice only. arm64 Windows is a real target for
+        # this repo, but a cross slice that is declared and never exercised
+        # is worse than one that is absent: it reports success on a host
+        # where nothing verified it. Campaign M1 adds it with a runner.
+        const TargetArch = "x64"
+
+        # Visual Studio's install root is not discoverable from a registry
+        # value that survives side-by-side installs, which is why Microsoft
+        # ships `vswhere.exe` — and why `msvc-env.ps1` shells out to it. A
+        # dev-env provider deliberately does NOT spawn a process to find out
+        # about its own environment: that is ambient execution, it is
+        # unmonitored, and it would make every activation pay for it. The
+        # default install layout is stable and the pinned toolset version
+        # discriminates it, so probing the documented locations answers the
+        # same question without running anything.
+        var vcRoot = ""
+        for programFiles in ["C:/Program Files", "C:/Program Files (x86)"]:
+          for edition in ["Enterprise", "Professional", "Community",
+                          "BuildTools", "Preview"]:
+            let candidate = programFiles / "Microsoft Visual Studio" /
+              "2022" / edition / "VC" / "Tools" / "MSVC" / vcToolsVersion
+            if dirExists(candidate / "bin" / ("Host" & TargetArch) /
+                TargetArch):
+              vcRoot = candidate
+              break
+          if vcRoot.len > 0:
+            break
+
+        let sdkRoot = "C:/Program Files (x86)" / "Windows Kits" / "10"
+        let sdkInclude = sdkRoot / "Include" / sdkVersion
+        let sdkLib = sdkRoot / "Lib" / sdkVersion
+
+        if vcRoot.len == 0:
+          diagnostic(
+            "no Visual Studio 2022 installation carries MSVC tools " &
+            vcToolsVersion & ", so `cargo build` will fail at the link " &
+            "step. Install the \"Desktop development with C++\" workload " &
+            "(or the standalone Build Tools) with that toolset version. " &
+            "This is the one component the dev env locates instead of " &
+            "fetching: Microsoft does not permit redistributing it.",
+            dedsWarning)
+        elif not dirExists(sdkInclude) or not dirExists(sdkLib):
+          diagnostic(
+            "Windows SDK " & sdkVersion & " is not installed under " &
+            sdkRoot & ", so `cargo build` will fail at the link step even " &
+            "though MSVC " & vcToolsVersion & " was found. Add the SDK " &
+            "component to the Visual Studio installation.", dedsWarning)
+        else:
+          # PATH: the host/target toolset bin dir carries cl.exe, link.exe
+          # and the toolset DLLs they load. Prepended, so it wins over the
+          # msys `link` described above.
+          prependPath "PATH", vcRoot / "bin" / ("Host" & TargetArch) /
+            TargetArch
+
+          # INCLUDE / LIB are how cl.exe and link.exe find the CRT and the
+          # SDK; `cc`-style `-I` / `-L` flags do not reach them, because the
+          # crates that need these are driven by rustc's own linker
+          # invocation rather than by a build system this file can flag.
+          setPathList "INCLUDE", [
+            vcRoot / "include",
+            sdkInclude / "ucrt",
+            sdkInclude / "um",
+            sdkInclude / "shared",
+            sdkInclude / "winrt",
+            sdkInclude / "cppwinrt"
+          ]
+          setPathList "LIB", [
+            vcRoot / "lib" / TargetArch,
+            sdkLib / "ucrt" / TargetArch,
+            sdkLib / "um" / TargetArch
+          ]
 
     ## The commercial platform workspace is a SEPARATE Cargo workspace inside
     ## the ``platform/`` submodule — invisible to ``--workspace``, so
