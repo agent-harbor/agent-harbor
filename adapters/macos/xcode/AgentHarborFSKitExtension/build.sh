@@ -103,13 +103,21 @@ cd "$SCRIPT_DIR"
 # CRITICAL: `xcode-select -p` ECHOES $DEVELOPER_DIR when that env var is set, and
 # the Nix devshell exports DEVELOPER_DIR=<nix apple-sdk>. So a plain
 # `xcode-select -p` returns the NIX path, not the real system selection — which is
-# exactly why earlier attempts kept linking the Nix SDK. Query it with
-# DEVELOPER_DIR (and SDKROOT) UNSET to get the persistent system toolchain, and
-# reject any /nix/store result as a belt-and-suspenders guard.
-SYSTEM_DEVELOPER_DIR="$(env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcode-select -p 2>/dev/null || true)"
-case "$SYSTEM_DEVELOPER_DIR" in
-"" | /nix/store/*) SYSTEM_DEVELOPER_DIR="/Library/Developer/CommandLineTools" ;;
-esac
+# exactly why earlier attempts kept linking the Nix SDK. That probe (query with
+# DEVELOPER_DIR and SDKROOT UNSET, reject any /nix/store answer) now lives in
+# scripts/lib/system-xcode.sh, shared with scripts/system-swift-build.sh and
+# dev-bin/xcodebuild, so the three cannot drift apart.
+#
+# Use `ah_system_developer_dir`, NOT `ah_xcode_developer_dir`: we drive
+# `swift build`, not `xcodebuild`, so the Command Line Tools are a perfectly good
+# answer and are in fact what this script has always resolved to. The stricter
+# `ah_xcode_developer_dir` insists on a full Xcode.app and would silently move
+# this build onto a different toolchain.
+# shellcheck source=../../../../scripts/lib/system-xcode.sh
+. "$PROJECT_ROOT/scripts/lib/system-xcode.sh"
+
+SYSTEM_DEVELOPER_DIR="$(ah_system_developer_dir || true)"
+[ -n "$SYSTEM_DEVELOPER_DIR" ] || SYSTEM_DEVELOPER_DIR="/Library/Developer/CommandLineTools"
 # Resolve the matching system SDK with the system xcrun, again with the Nix
 # DEVELOPER_DIR/SDKROOT dropped so xcrun cannot echo the Nix SDK back.
 SYSTEM_SDKROOT="$(env -u DEVELOPER_DIR -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"

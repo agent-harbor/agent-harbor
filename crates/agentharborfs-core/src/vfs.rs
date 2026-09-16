@@ -7699,6 +7699,120 @@ impl FsCore {
     /// (`CreateFileW` plus `DuplicateHandle`).  The Unix shim uses
     /// `fd_open` (above) which returns an actual fd because Unix can ship
     /// the fd to the client via `SCM_RIGHTS`.
+    /// Materialize `upper_path` from `lower_path` for an interpose-mode
+    /// `fd_open`, following the copy-up ladder specified in
+    /// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`
+    /// § "Interpose / FD forwarding control-plane":
+    ///
+    /// > On first interposed open of a path—even if `O_RDONLY`—AgentHarborFS
+    /// > creates an upper entry via:
+    /// > - **reflink/clone** (O(metadata) cost) when supported by the
+    /// >   backstore filesystem
+    /// > - **bounded copy** (up to `interpose-max-copy-bytes`) when reflink
+    /// >   unavailable but file size ≤ threshold
+    /// > - **decline forwarding** with `FORWARDING_UNAVAILABLE` when size
+    /// >   exceeds threshold and no reflink available
+    ///
+    /// Three properties of that ladder are load-bearing and easy to get
+    /// wrong, so they are spelled out here:
+    ///
+    /// 1. **Clone is tried first and is size-independent.** Its cost is
+    ///    O(metadata), so `max_copy_bytes` — a bound on how many *bytes*
+    ///    we are willing to copy — must not gate it. A 10 GiB file on a
+    ///    clone-capable backstore forwards fine.
+    /// 2. **A clone refusal is not an error.** `ReflinkError::Unsupported`
+    ///    (wrong filesystem) and `NotEligible` (right filesystem, wrong
+    ///    files — cross-volume, ref-count cap, integrity-stream mismatch)
+    ///    both mean "take the next rung". Only `ReflinkError::Io` is a
+    ///    real failure.
+    /// 3. **The decline is a distinct outcome**, not `Unsupported`. See
+    ///    [`FsError::ForwardingUnavailable`]: the shim is expected to
+    ///    fall back to the mounted volume for that one file (T8), which
+    ///    it cannot do if the decline arrives as `EIO`.
+    ///
+    /// `interpose.require_reflink` is honoured the same way the Unix
+    /// `fd_open` ladder honours it (see the `require_reflink` check in
+    /// `fd_open_inner`): when set, a backstore that cannot clone declines
+    /// rather than silently paying O(bytes) — the "Forwarding Declined
+    /// (Policy)" case.
+    /// Test accessor for the backstore's clone capability, so a test can
+    /// assert the precondition it thinks it set up rather than assume it.
+    /// The harness points `TMPDIR` at the workspace volume, which on a
+    /// ReFS Dev Drive silently makes a `tempdir()` backstore
+    /// clone-capable — an ablation that assumed otherwise would test the
+    /// wrong thing and still pass.
+    #[doc(hidden)]
+    pub fn backstore_supports_native_reflink_for_tests(&self) -> bool {
+        self.backstore.as_ref().map(|b| b.supports_native_reflink()).unwrap_or(false)
+    }
+
+    fn fd_open_copy_up(
+        &self,
+        lower_path: &Path,
+        upper_path: &Path,
+        lower_len: u64,
+    ) -> Result<(), FsError> {
+        let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+        // One cached probe per backstore root over the process lifetime;
+        // see `crate::reflink::supports_reflink_cached`.
+        let can_clone = backstore.supports_native_reflink();
+
+        if can_clone {
+            match crate::reflink::try_reflink(lower_path, upper_path) {
+                Ok(()) => {
+                    crate::copy_up_stats::record_reflink();
+                    debug!(
+                        lower = ?lower_path,
+                        upper = ?upper_path,
+                        len = lower_len,
+                        "fd_open copy-up: cloned (reflink)"
+                    );
+                    return Ok(());
+                }
+                Err(crate::reflink::ReflinkError::Io(e)) => return Err(FsError::Io(e)),
+                Err(e) => {
+                    // Rung 1 declined for this pair; fall through to the
+                    // bounded copy.  Logged because "the backstore says it
+                    // supports cloning but this file would not clone" is
+                    // the interesting diagnostic — a silent fall-through
+                    // here is how a whole-workload copy regression hides.
+                    debug!(
+                        lower = ?lower_path,
+                        upper = ?upper_path,
+                        reason = ?e,
+                        "fd_open copy-up: clone-capable backstore refused this pair; \
+                         falling back to bounded copy"
+                    );
+                }
+            }
+        } else if self.config.interpose.require_reflink {
+            // Forwarding Declined (Policy): the operator asked for
+            // O(metadata) copy-up only.
+            debug!(
+                lower = ?lower_path,
+                "fd_open copy-up: declining — require_reflink is set and the \
+                 backstore cannot clone"
+            );
+            return Err(FsError::ForwardingUnavailable);
+        }
+
+        if lower_len > self.config.interpose.max_copy_bytes {
+            debug!(
+                lower = ?lower_path,
+                len = lower_len,
+                max_copy_bytes = self.config.interpose.max_copy_bytes,
+                clone_capable = can_clone,
+                "fd_open copy-up: declining with FORWARDING_UNAVAILABLE — over \
+                 max_copy_bytes and no clone available"
+            );
+            return Err(FsError::ForwardingUnavailable);
+        }
+
+        std::fs::copy(lower_path, upper_path).map_err(FsError::Io)?;
+        crate::copy_up_stats::record_byte_copy();
+        Ok(())
+    }
+
     pub fn fd_open_windows_resolve(
         &self,
         pid: u32,
@@ -7932,9 +8046,6 @@ impl FsCore {
                                 );
                                 return Ok(upper_path);
                             }
-                            if attrs.len > self.config.interpose.max_copy_bytes {
-                                return Err(FsError::Unsupported);
-                            }
                             let lower_root = self
                                 .config
                                 .overlay
@@ -7944,7 +8055,11 @@ impl FsCore {
                             let lower_path =
                                 lower_root.join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
                             ensure_parent(&upper_path)?;
-                            std::fs::copy(&lower_path, &upper_path).map_err(FsError::Io)?;
+                            // The specified copy-up ladder — clone, then
+                            // bounded copy, then decline.  Replaces a bare
+                            // size gate that returned `Unsupported` (→ EIO)
+                            // and never consulted reflink at all.
+                            self.fd_open_copy_up(&lower_path, &upper_path, attrs.len)?;
                             // Register the new upper node so subsequent
                             // resolve_path() calls see it as an upper entry
                             // rather than re-copying from lower.  We do this

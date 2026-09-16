@@ -4672,6 +4672,7 @@ const T4_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// `seq` is the publisher's monotonic snapshot number; it is what lets
 /// [`read_op_counters_quiesced`] distinguish "nothing happened" from "we
 /// read the same stale file twice".
+#[derive(Clone)]
 struct OpCounterSnapshot {
     seq: u64,
     counters: std::collections::BTreeMap<String, u64>,
@@ -4782,6 +4783,607 @@ fn count_shim_log_marker(log_dir: &std::path::Path, needle: &str) -> usize {
         }
     }
     total
+}
+
+/// **Task 1 regression + measurement**: an interpose session whose § 5.8
+/// safety net is off must not transit the WinFsp adapter *at all* — and
+/// with the safety net on, it must, with pass-through dominating.
+///
+/// ## What was wrong
+///
+/// `crates/ah-fs-snapshots/src/agentharborfs.rs` gated its mode dispatch
+/// to `#[cfg(any(target_os = "macos", target_os = "linux"))]`, so the
+/// Windows block ran for **every** mode and never read `self.mode`. An
+/// interpose session therefore always mounted a WinFsp volume and always
+/// returned an `exec_path` inside a branch under it, whether or not
+/// anything was going to redirect traffic there. Measured with these same
+/// counters (see `docs/AgentHarborFS-Overhead-Research-Log.md`,
+/// 2026-09-16): of ~99.4 ms of adapter time in a single interpose
+/// session, **~76 % went to `BranchPassthrough`** — host objects
+/// *outside* the workspace, reached only because a DOS device map
+/// re-points a whole drive *letter* and never a *subtree*.
+///
+/// ## What this test pins, in both directions
+///
+/// Both arms run in **one test, back to back, against one dedicated
+/// host**, which makes the comparison contention-matched and makes the
+/// non-vacuity argument structural rather than asserted:
+///
+///  * **Safety net OFF** — zero adapter operations. Not "few": zero. With
+///    no device map there is nothing to route traffic to the mount, so an
+///    interpose session must not create or touch one. Before the fix this
+///    arm still spawned a host, created a branch, and left a second
+///    `FsCore` with a disjoint upper layer behind it.
+///  * **Safety net ON** (the default, and the posture-preserving one) —
+///    adapter operations *must* appear, and pass-through must dominate
+///    their time. That is what stops the first assertion from passing
+///    because the counters are dead, and it is the number
+///    `docs/AgentHarborFS-Overhead-Research-Log.md` tracks.
+///
+/// ## Isolation note, deliberately recorded next to the assertion
+///
+/// The OFF arm is **not** the default and must not become one. Without
+/// the redirect, a syscall that escapes the shim's hook coverage reaches
+/// the **host workspace** rather than the session's overlay.
+/// `Local-Sandboxing-on-Windows.md:303` does name the hooks as the
+/// primary mechanism in this mode, and
+/// `e2e_windows_sandbox_interpose_no_safety_net_still_isolates` pins that
+/// they hold — but the shim has a known, still-open coverage hole (Cygwin
+/// `fork()` overwrites Detours' entry-point stub; the fix in
+/// `windows/resume_hook.rs` is still dead code), so the net stays on by
+/// default and this arm is an explicit opt-in.
+#[test]
+fn e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely() {
+    const TEST: &str = "interpose_safety_net_off_bypasses_the_adapter_entirely";
+
+    let Some(_shared) = resolve_agentharborfs_control_path() else {
+        skip(
+            TEST,
+            "AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
+             or start `agentharborfs-winfsp-host Z:` before running this test.",
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let unique = rand_u64();
+
+    // Diagnostics must live off the workspace's drive: with the net ON
+    // that drive is redirected into the branch, so a counters file there
+    // would be served through the very adapter we are measuring.
+    let diag_root = shim_log_root(ws_path).join(format!("ah-t1-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&diag_root)
+        .unwrap_or_else(|err| panic!("create diagnostics dir {}: {err}", diag_root.display()));
+    let counters_path = diag_root.join("winfsp-op-counters.txt");
+
+    // A DEDICATED host on its own drive letter. Two reasons, both
+    // load-bearing: the counters are enabled by an environment variable
+    // read at host startup (the shared per-user host may be running
+    // without it), and — observed on this machine — the shared mount can
+    // be owned by an unrelated project's host pinned to an unrelated
+    // `--workspace-root`, in which case counted traffic would not belong
+    // to this test at all.
+    let Some(mount_letter) = find_unused_drive_letter() else {
+        skip(
+            TEST,
+            "no unused DOS drive letter available for a dedicated WinFsp mount",
+        );
+        return;
+    };
+    let mount_point = format!("{mount_letter}:");
+
+    let host = {
+        let _counters_env = EnvGuard::set(
+            "AGENTHARBORFS_WINFSP_OP_COUNTERS",
+            &counters_path.to_string_lossy(),
+        );
+        let extra_args = vec![
+            std::ffi::OsString::from("--workspace-root"),
+            ws_path.as_os_str().to_os_string(),
+        ];
+        ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
+            std::path::Path::new(&mount_point),
+            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
+            &extra_args,
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "{TEST}: failed to start a dedicated agentharborfs-winfsp-host at \
+                 {mount_point} even though the shared mount resolved: {err:#}"
+            )
+        })
+    };
+    let control_path = host.control_path();
+
+    // Sum of every unsuffixed callback counter: the adapter's total
+    // operation count. The `_passthrough` / `_overlay` / `_watched`
+    // siblings are subsets and would double-count.
+    const TOP_LEVEL_OPS: &[&str] = &[
+        "get_security_by_name",
+        "open",
+        "create",
+        "cleanup",
+        "close",
+        "flush",
+        "get_file_info",
+        "read",
+        "write",
+        "read_directory",
+        "set_delete",
+        "set_file_size",
+        "set_basic_info",
+        "rename",
+        "get_dir_info_by_name",
+        "get_volume_info",
+        "set_volume_label",
+        "control",
+        "get_security",
+        "set_security",
+    ];
+    fn total_ops(s: &OpCounterSnapshot) -> u64 {
+        TOP_LEVEL_OPS.iter().map(|k| s.get(k)).sum()
+    }
+
+    // A workload that unambiguously touches the workspace through the
+    // shim: create a file, read it back, and stat it. Small and fast —
+    // the property under test is *where the operations go*, not throughput.
+    let probe = format!("t1-probe-{unique}.txt");
+    let bash_cmd = format!(
+        "set -e; printf 'task1' > {p}; test -f {p}; cat {p}; ls -1 . >/dev/null; echo T1_DONE",
+        p = bash_single_quote(&probe)
+    );
+
+    assert!(
+        read_op_counters(&counters_path).is_some(),
+        "{TEST}: the dedicated WinFsp host published no counter snapshot to {}. \
+         Either AGENTHARBORFS_WINFSP_OP_COUNTERS did not reach the child or the \
+         host could not write there.",
+        counters_path.display()
+    );
+    // Take the baseline from a **quiesced** snapshot, not a bare read.
+    //
+    // The publisher rewrites the snapshot every 100 ms, so a plain read
+    // taken right after `WinFspHost::start_with_args` returns can still be
+    // describing a moment before the host's own readiness probe — which
+    // opens the mount's control file and therefore costs one `open`, two
+    // `get_file_info`, two `get_volume_info`, a `cleanup` and a `close`.
+    // Those 8 operations then get attributed to whichever arm runs first,
+    // and the OFF arm's "zero adapter operations" assertion fails by
+    // exactly the host's own startup cost. Measured: 8 operations, all
+    // `*_overlay`, none `*_passthrough`.
+    //
+    // This is the campaign's own measurement hazard in miniature — the
+    // number was real, the thing it measured was not what it was
+    // attributed to. Waiting for quiescence makes the baseline describe a
+    // settled host.
+    let baseline = read_op_counters_quiesced(&counters_path, TEST);
+
+    // ── Arm A: safety net OFF ──────────────────────────────────────────
+    let (rc_off, stdout_off, stderr_off) = {
+        let _net = EnvGuard::set("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0");
+        run_sandbox_with_env(
+            &ah,
+            ws_path,
+            "agentharborfs-interpose",
+            &bash_cmd,
+            &control_path,
+            &[],
+            SandboxNetwork::Isolated,
+        )
+    };
+    let log_off = write_sandbox_capture_log(&format!("{TEST}_net_off"), &stdout_off, &stderr_off);
+    assert_eq!(
+        rc_off,
+        0,
+        "{TEST}: the safety-net-OFF workload exited {rc_off}; a failed workload cannot \
+         support a zero-adapter-operations conclusion.  Capture: {}\nstdout:\n{stdout_off}\n\
+         stderr:\n{stderr_off}",
+        log_off.display()
+    );
+    assert!(
+        stdout_off.contains("T1_DONE") && stdout_off.contains("task1"),
+        "{TEST}: the safety-net-OFF workload did not complete (missing T1_DONE / payload), \
+         so zero adapter operations would be vacuous.  Capture: {}",
+        log_off.display()
+    );
+
+    let after_off = read_op_counters_quiesced(&counters_path, TEST);
+    let ops_off = total_ops(&after_off) - total_ops(&baseline);
+
+    // ── Arm B: safety net ON (the default) ─────────────────────────────
+    let before_on = after_off.clone();
+    let (rc_on, stdout_on, stderr_on) = {
+        let _net = EnvGuard::set("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "1");
+        run_sandbox_with_env(
+            &ah,
+            ws_path,
+            "agentharborfs-interpose",
+            &bash_cmd,
+            &control_path,
+            &[],
+            SandboxNetwork::Isolated,
+        )
+    };
+    let log_on = write_sandbox_capture_log(&format!("{TEST}_net_on"), &stdout_on, &stderr_on);
+    assert_eq!(
+        rc_on,
+        0,
+        "{TEST}: the safety-net-ON workload exited {rc_on}.  Capture: {}\nstdout:\n{stdout_on}\n\
+         stderr:\n{stderr_on}",
+        log_on.display()
+    );
+
+    let after_on = read_op_counters_quiesced(&counters_path, TEST);
+    let ops_on = total_ops(&after_on) - total_ops(&before_on);
+
+    // Pass-through share of adapter TIME, over the callbacks that carry a
+    // pass-through/overlay split. This is the number
+    // `docs/AgentHarborFS-Overhead-Research-Log.md` tracks: the fraction
+    // of the adapter's work spent on host objects outside the workspace,
+    // dragged in by the whole-drive redirect.
+    const SPLIT_OPS: &[&str] = &[
+        "get_security_by_name",
+        "open",
+        "get_file_info",
+        "read",
+        "write",
+        "read_directory",
+    ];
+    let split_total_ns: u64 = SPLIT_OPS
+        .iter()
+        .map(|k| after_on.get(&format!("{k}_ns")) - before_on.get(&format!("{k}_ns")))
+        .sum();
+    let passthrough_ns: u64 = SPLIT_OPS
+        .iter()
+        .map(|k| {
+            after_on.get(&format!("{k}_passthrough_ns"))
+                - before_on.get(&format!("{k}_passthrough_ns"))
+        })
+        .sum();
+    let passthrough_share = if split_total_ns == 0 {
+        0.0
+    } else {
+        (passthrough_ns as f64) * 100.0 / (split_total_ns as f64)
+    };
+
+    diag(&format!(
+        "[{TEST}] adapter operations for an identical workspace workload: \
+         safety net OFF = {ops_off}, safety net ON = {ops_on}.  \
+         With the net ON, pass-through accounted for {passthrough_ns} ns of \
+         {split_total_ns} ns ({passthrough_share:.1} %) of the split-capable \
+         callbacks' time."
+    ));
+
+    // ── Assertions ─────────────────────────────────────────────────────
+
+    // Non-vacuity first: the ON arm must have produced traffic, or the
+    // OFF arm's zero says nothing about where traffic went.
+    assert!(
+        ops_on > 0,
+        "{TEST}: the safety-net-ON arm produced {ops_on} adapter operations, so the \
+         counters pipeline is dead and the OFF arm's zero is not a measurement.\n\
+         ON snapshot:\n{}",
+        after_on.raw
+    );
+
+    assert_eq!(
+        ops_off,
+        0,
+        "{TEST}: an interpose session with AGENTHARBORFS_INTERPOSE_SAFETY_NET=0 drove \
+         {ops_off} WinFsp adapter operations.  With no device map installed there is \
+         nothing that should route any path through the mount, so the session must not \
+         create or touch one at all.\n\
+         This is the defect `ah-fs-snapshots`'s Windows mode dispatch fixed: the \
+         Windows arm used to ignore `self.mode` entirely and mount a WinFsp volume \
+         for every transport, so an interpose session paid for a host process, a \
+         second FsCore with a disjoint upper layer, and a branch nothing resolved \
+         through.\n\
+         Same workload with the net ON drove {ops_on} operations, so the counters are \
+         live.\nOFF snapshot:\n{}\nCapture: {}",
+        after_off.raw,
+        log_off.display()
+    );
+
+    // And pin the reason the net is expensive, so a regression that makes
+    // the ON arm suddenly cheap (or suddenly overlay-dominated) is visible
+    // rather than silently changing what the campaign is measuring.
+    assert!(
+        passthrough_share > 50.0,
+        "{TEST}: with the safety net ON, pass-through accounted for only \
+         {passthrough_share:.1} % of the split-capable callbacks' adapter time \
+         ({passthrough_ns} of {split_total_ns} ns).  The § 5.8 redirect points a whole \
+         DRIVE LETTER at the branch root, so out-of-workspace traffic on that drive is \
+         expected to dominate (76 % measured in the research log).  A large change \
+         here means the redirect's scope changed and the overhead attribution in \
+         `docs/AgentHarborFS-Overhead-Research-Log.md` needs revisiting.\n\
+         ON snapshot:\n{}",
+        after_on.raw
+    );
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&diag_root);
+}
+
+/// **T8. Large file, no reflink** —
+/// `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:19:
+///
+/// > Interpose open on big file where no reflink exists →
+/// > `FORWARDING_UNAVAILABLE`; same app can still open via mount and
+/// > read; later writer creates upper; subsequent interpose opens (on
+/// > same path) now succeed (size no longer matters).
+///
+/// ## Why this could not previously exist on Windows
+///
+/// `FsCore::fd_open_windows_resolve` had a single size gate that returned
+/// `FsError::Unsupported`, which `agentharborfs-daemon`'s `windows_fd_open`
+/// mapped to `EIO`. There was no `FORWARDING_UNAVAILABLE` on Windows at
+/// all — the string appears only in the Unix shim — so a first open of a
+/// file over `interpose.max_copy_bytes` was a hard application error with
+/// no route to the mount. The spec was right and the code was wrong; the
+/// code now implements the specified ladder (clone → bounded copy →
+/// decline) and the decline travels on its own errno.
+///
+/// ## How the mount is reached without a real syscall
+///
+/// The shim does **not** respell the path. With the § 5.8 device map
+/// installed, the original Win32 path resolves through `\??\<drive>` into
+/// the AgentHarborFS branch, so passing the declined open through to the
+/// unhooked API *is* an open "via the mount". The shim verifies the
+/// redirect is live in its own process before doing so and fails closed
+/// otherwise — see `agentharborfs-interpose-shim`'s
+/// `windows::kbp_fallback`. That verification is why this test runs with
+/// the safety net ON: the fallback is only legal when the map exists.
+///
+/// ## Three independent witnesses, so it cannot pass vacuously
+///
+///  1. the application reads the **correct bytes** — T8's own requirement;
+///  2. the shim log carries `req=KbpFallback` naming the file, proving the
+///     daemon really declined and the fallback route was taken rather
+///     than copy-up quietly succeeding;
+///  3. the adapter's `read_watched` counter for that file is **non-zero**,
+///     proving the bytes came through the mount. This is the exact
+///     inverse of T4's assertion on a *forwarded* file, and the pair is
+///     what pins that the two routes are distinguishable at all.
+#[test]
+fn e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount() {
+    const TEST: &str = "interpose_t8_declined_forwarding_falls_back_to_the_mount";
+    // Comfortably over the threshold below, and small enough to be read
+    // by a bash **builtin** — see the workload note below for why no
+    // subprocess may be involved.
+    const T8_PAYLOAD_BYTES: usize = 64 * 1024;
+    const T8_MAX_COPY_BYTES: usize = 1024;
+
+    let Some(_shared) = resolve_agentharborfs_control_path() else {
+        skip(
+            TEST,
+            "AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
+             or start `agentharborfs-winfsp-host Z:` before running this test.",
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let unique = rand_u64();
+
+    // The lower-layer file: written on the host BEFORE the session, so the
+    // sandboxed open is genuinely a *first interposed open* of a
+    // lower-only file, which is the case the ladder governs.
+    let target_name = format!("t8-big-{unique}.bin");
+    // Printable, newline-free ASCII: the workload reads the file into a
+    // bash variable, which cannot hold NUL bytes, and `read -N` must not
+    // be tripped up by line structure.
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let payload: Vec<u8> = (0..T8_PAYLOAD_BYTES).map(|i| ALPHABET[i % ALPHABET.len()]).collect();
+    std::fs::write(ws_path.join(&target_name), &payload)
+        .unwrap_or_else(|err| panic!("{TEST}: seed the lower-layer file: {err}"));
+    let expected_head = String::from_utf8(payload[..24].to_vec()).unwrap();
+    let expected_tail = String::from_utf8(payload[T8_PAYLOAD_BYTES - 24..].to_vec()).unwrap();
+
+    let diag_root = shim_log_root(ws_path).join(format!("ah-t8-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&diag_root)
+        .unwrap_or_else(|err| panic!("create diagnostics dir {}: {err}", diag_root.display()));
+    let counters_path = diag_root.join("winfsp-op-counters.txt");
+
+    let Some(mount_letter) = find_unused_drive_letter() else {
+        skip(
+            TEST,
+            "no unused DOS drive letter available for a dedicated WinFsp mount",
+        );
+        return;
+    };
+    let mount_point = format!("{mount_letter}:");
+
+    let host = {
+        let _counters_env = EnvGuard::set(
+            "AGENTHARBORFS_WINFSP_OP_COUNTERS",
+            &counters_path.to_string_lossy(),
+        );
+        let _watch_env = EnvGuard::set("AGENTHARBORFS_WINFSP_OP_COUNTERS_WATCH", &target_name);
+        let extra_args = vec![
+            std::ffi::OsString::from("--workspace-root"),
+            ws_path.as_os_str().to_os_string(),
+        ];
+        ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
+            std::path::Path::new(&mount_point),
+            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
+            &extra_args,
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "{TEST}: failed to start a dedicated agentharborfs-winfsp-host at \
+                 {mount_point}: {err:#}"
+            )
+        })
+    };
+    let control_path = host.control_path();
+
+    assert!(
+        read_op_counters(&counters_path).is_some(),
+        "{TEST}: the dedicated WinFsp host published no counter snapshot to {}",
+        counters_path.display()
+    );
+    // Quiesced, for the same reason as the sibling safety-net test: the
+    // publisher lags the host's own readiness probe by up to 100 ms.
+    let baseline = read_op_counters_quiesced(&counters_path, TEST);
+    assert_eq!(
+        baseline.get("read_watched"),
+        0,
+        "{TEST}: the baseline already attributes reads to `{target_name}`, so the watch \
+         substring is matching unrelated paths.\n{}",
+        baseline.raw
+    );
+
+    // **The workload must open and read the file from the top-level bash
+    // process itself — no subprocess, no command substitution.**
+    //
+    // Not a stylistic choice. The KBP fallback is gated on the §5.8
+    // device map being live in the *calling* process, and writing this
+    // test discovered (see `docs/AgentHarborFS-Overhead-Research-Log.md`)
+    // that a grandchild spawned through MSYS2 bash does **not** have it:
+    // `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` is absent from the shim's
+    // `PROPAGATED_ENV_VARS`, MSYS2 strips it, and the shim's DllMain
+    // self-bind then has no directory to bind. Such a process sees its
+    // workspace drive resolve to `\Device\HarddiskVolumeN` — the HOST
+    // volume — so the shim correctly **refuses** the fallback rather than
+    // escaping the sandbox. An `od`/`wc` pipeline therefore cannot
+    // satisfy T8 on this host, and a test written that way would be
+    // asserting against a separate, unfixed defect instead of against T8.
+    //
+    // `exec 3< file` applies the redirection to the current shell (no
+    // fork) and `read` is a builtin, so the open, the decline, the
+    // fallback and the read all happen in the one process the launcher
+    // installed the map on. Command substitution would fork a subshell
+    // and reintroduce the problem.
+    let bash_cmd = format!(
+        "set -e; \
+         exec 3< {p}; \
+         data=''; \
+         read -r -N {n} data <&3 || true; \
+         exec 3<&-; \
+         echo T8_LEN=${{#data}}; \
+         echo T8_HEAD=${{data:0:24}}; \
+         echo T8_TAIL=${{data: -24}}; \
+         echo T8_DONE",
+        p = bash_single_quote(&target_name),
+        n = T8_PAYLOAD_BYTES,
+    );
+
+    // Two knobs make the decline reachable on a host whose workspace
+    // volume supports block cloning (a ReFS Dev Drive), where the clone
+    // rung would otherwise always succeed and the last rung of the ladder
+    // would be unreachable end-to-end:
+    //   * no reflink anywhere in this session, and
+    //   * a bounded-copy budget the payload exceeds.
+    // Both reach the interpose daemon through its inherited environment.
+    // The safety net is left at its default (ON) because the KBP fallback
+    // is only permitted when the device map is verifiably live.
+    let (rc, stdout, stderr, log_dir) = {
+        let _no_reflink = EnvGuard::set("AGENTHARBORFS_DISABLE_REFLINK", "1");
+        let _budget = EnvGuard::set(
+            "AGENTHARBORFS_INTERPOSE_MAX_COPY_BYTES",
+            &T8_MAX_COPY_BYTES.to_string(),
+        );
+        run_sandbox_with_shim_log_files(
+            &ah,
+            ws_path,
+            "agentharborfs-interpose",
+            &bash_cmd,
+            &control_path,
+            TEST,
+        )
+    };
+
+    let log_path = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    let kbp_fallbacks = count_shim_log_marker(&log_dir, "req=KbpFallback");
+    let unavailable = count_shim_log_marker(&log_dir, "req=KbpFallbackUnavailable");
+    let final_counters = read_op_counters_quiesced(&counters_path, TEST);
+    let read_watched = final_counters.get("read_watched") - baseline.get("read_watched");
+
+    diag(&format!(
+        "[{TEST}] req=KbpFallback={kbp_fallbacks}, req=KbpFallbackUnavailable={unavailable}, \
+         adapter read_watched for `{target_name}`={read_watched}"
+    ));
+
+    assert_eq!(
+        rc,
+        0,
+        "{TEST}: the T8 workload exited {rc}.  Per \
+         `AgentHarborFS-Core-Testing.md`:19 a declined forward must NOT fail the \
+         application — the same app must still be able to open the file via the \
+         mount.  Before the ladder was implemented this was a hard EIO.  \
+         Capture: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display()
+    );
+
+    // Witness 1: correct bytes. Length plus both ends — enough to catch a
+    // truncated, offset-shifted or empty read, which is what a broken
+    // fallback would produce.
+    for marker in [
+        format!("T8_LEN={T8_PAYLOAD_BYTES}"),
+        format!("T8_HEAD={expected_head}"),
+        format!("T8_TAIL={expected_tail}"),
+        "T8_DONE".to_string(),
+    ] {
+        assert!(
+            stdout.contains(&marker),
+            "{TEST}: expected `{marker}` in the workload output — the bytes read \
+             through the mount must match the lower-layer file exactly.  \
+             Capture: {}\nstdout:\n{stdout}",
+            log_path.display()
+        );
+    }
+
+    // Witness 2: the decline really happened and took the fallback route.
+    assert!(
+        kbp_fallbacks > 0,
+        "{TEST}: no `req=KbpFallback` line in the shim log, so `fd_open` never \
+         declined — the open was satisfied by copy-up instead and this run did not \
+         exercise T8 at all.  Check that AGENTHARBORFS_DISABLE_REFLINK and \
+         AGENTHARBORFS_INTERPOSE_MAX_COPY_BYTES={T8_MAX_COPY_BYTES} reached the \
+         interpose daemon (it logs the latter on stderr when set).  \
+         Shim logs: {}\nCapture: {}",
+        log_dir.display(),
+        log_path.display()
+    );
+
+    // Witness 3: the bytes came through the adapter, i.e. through the
+    // mount — the exact inverse of T4's zero on a forwarded file.
+    assert!(
+        read_watched > 0,
+        "{TEST}: the adapter served {read_watched} read callbacks for `{target_name}`, \
+         but a declined forward must be satisfied BY THE MOUNT \
+         (`AgentHarborFS-Core.md:54`).  Zero here with a non-zero \
+         `req=KbpFallback` count would mean the fallback resolved somewhere other \
+         than the AgentHarborFS branch — which on a workspace drive means the HOST, \
+         i.e. a sandbox escape.\nCounters:\n{}\nCapture: {}",
+        final_counters.raw,
+        log_path.display()
+    );
+
+    // Tightness: with the workload confined to the one process the
+    // launcher installed the device map on, no open of this file may take
+    // the fail-closed branch. A non-zero count means either the launcher
+    // stopped handing over AGENTHARBORFS_INTERPOSE_KBP_DEVICE/_DRIVE, or
+    // the top-level child lost its device map — both of which turn a
+    // recoverable per-file fallback back into a hard application error.
+    assert_eq!(
+        unavailable,
+        0,
+        "{TEST}: {unavailable} opens took the fail-closed \
+         `req=KbpFallbackUnavailable` branch.  Grep the shim logs for \
+         `hook=kbp_fallback` — it records the gate's decision with the expected and \
+         actual `QueryDosDeviceW` targets.  Shim logs: {}\nCapture: {}",
+        log_dir.display(),
+        log_path.display()
+    );
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&diag_root);
+    let _ = std::fs::remove_dir_all(&log_dir);
 }
 
 /// **T4. Interpose zero-overhead** —

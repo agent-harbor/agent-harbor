@@ -828,6 +828,15 @@ unsafe fn write_iosb(iosb: *mut IO_STATUS_BLOCK, status: NTSTATUS, information: 
 /// (e.g. `"NtCreateFile"`, `"NtOpenFile"`).  `raw_path` is the path
 /// the application passed in the OBJECT_ATTRIBUTES (typically NT-form
 /// `\??\C:\…`); `abs_path` is the canonicalised workspace-absolute form.
+/// Returns `Some(status)` when the hook must report that NTSTATUS, or
+/// `None` when `fd_open` declined forwarding for this one file
+/// (`FORWARDING_UNAVAILABLE`) **and** the KBP mount is verifiably
+/// reachable — in which case the caller passes the original call through
+/// to the next hook / real ntdll, which resolves into the AgentHarborFS
+/// branch via the §5.8 device map rather than onto the host.  Specified
+/// by `AgentHarborFS-Core.md` § "Per-file fallback (KBP only, never real
+/// syscalls)"; asserted by `AgentHarborFS-Core-Testing.md` T8.  The
+/// fail-closed gate lives in `super::kbp_fallback`.
 unsafe fn nt_fd_open_via_daemon(
     api: &'static str,
     raw_path: &str,
@@ -837,7 +846,7 @@ unsafe fn nt_fd_open_via_daemon(
     desired_access: u32,
     create_disposition: u32,
     create_options: u32,
-) -> NTSTATUS {
+) -> Option<NTSTATUS> {
     if file_handle.is_null() {
         log_hook_str(
             api,
@@ -847,7 +856,7 @@ unsafe fn nt_fd_open_via_daemon(
             Outcome::Error(STATUS_INVALID_PARAMETER as u32),
         );
         write_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
-        return STATUS_INVALID_PARAMETER;
+        return Some(STATUS_INVALID_PARAMETER);
     }
 
     let posix_flags = nt_to_posix_flags(desired_access, create_disposition, create_options);
@@ -888,9 +897,36 @@ unsafe fn nt_fd_open_via_daemon(
             // (1) — most callers don't inspect this for path-based opens.
             write_iosb(iosb, STATUS_SUCCESS, 1);
             log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
-            STATUS_SUCCESS
+            Some(STATUS_SUCCESS)
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
+            // `FORWARDING_UNAVAILABLE`: the specified per-file fallback
+            // is to open this file through the mounted volume.  Only
+            // legal when the device map is verifiably live; otherwise
+            // fail closed with the (distinct, diagnosable)
+            // STATUS_NOT_SUPPORTED this errno maps to.
+            if super::kbp_fallback::is_forwarding_declined(resp) {
+                if super::kbp_fallback::kbp_fallback_available() {
+                    log_hook_str(
+                        api,
+                        Some(raw_path),
+                        Some(abs_path),
+                        "KbpFallback",
+                        Outcome::Ok,
+                    );
+                    return None;
+                }
+                let status = daemon_error_to_ntstatus(resp);
+                log_hook_str(
+                    api,
+                    Some(raw_path),
+                    Some(abs_path),
+                    "KbpFallbackUnavailable",
+                    Outcome::Error(status as u32),
+                );
+                write_iosb(iosb, status, 0);
+                return Some(status);
+            }
             let status = daemon_error_to_ntstatus(resp);
             log_hook_str(
                 api,
@@ -900,7 +936,7 @@ unsafe fn nt_fd_open_via_daemon(
                 Outcome::Error(status as u32),
             );
             write_iosb(iosb, status, 0);
-            status
+            Some(status)
         }
         Some(Ok(_)) => {
             log_hook_str(
@@ -911,7 +947,7 @@ unsafe fn nt_fd_open_via_daemon(
                 Outcome::Error(STATUS_UNSUCCESSFUL as u32),
             );
             write_iosb(iosb, STATUS_UNSUCCESSFUL, 0);
-            STATUS_UNSUCCESSFUL
+            Some(STATUS_UNSUCCESSFUL)
         }
         Some(Err(_)) | None => {
             // Daemon unreachable / transport failure. Per AgentHarborFS.md
@@ -925,7 +961,7 @@ unsafe fn nt_fd_open_via_daemon(
                 Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32),
             );
             write_iosb(iosb, STATUS_DAEMON_UNREACHABLE, 0);
-            STATUS_DAEMON_UNREACHABLE
+            Some(STATUS_DAEMON_UNREACHABLE)
         }
     }
 }
@@ -1008,11 +1044,18 @@ stackable_hooks::hook! {
                 // M2.
                 if super::is_overlay_cache(&raw_path) {
                     if let Some(abs) = super::canonicalize_for_daemon(&raw_path) {
-                        return nt_fd_open_via_daemon(
+                        return match nt_fd_open_via_daemon(
                             "NtCreateFile", &raw_path,
                             FileHandle, IoStatusBlock, &abs,
                             DesiredAccess, CreateDisposition, CreateOptions,
-                        );
+                        ) {
+                            Some(status) => status,
+                            None => stackable_hooks::call_next!(
+                    FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                    AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+                    CreateOptions, EaBuffer, EaLength
+                ),
+                        };
                     }
                 }
 
@@ -1129,11 +1172,18 @@ stackable_hooks::hook! {
 
         let _ = (AllocationSize, FileAttributes, ShareAccess, EaBuffer, EaLength);
 
-        nt_fd_open_via_daemon(
+        match nt_fd_open_via_daemon(
             "NtCreateFile", &raw_path,
             FileHandle, IoStatusBlock, &abs_path,
             DesiredAccess, CreateDisposition, CreateOptions,
-        )
+        ) {
+            Some(status) => status,
+            None => stackable_hooks::call_next!(
+                    FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                    AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+                    CreateOptions, EaBuffer, EaLength
+                ),
+        }
     }
 }
 
@@ -1188,11 +1238,17 @@ stackable_hooks::hook! {
                         // creation), so hand FILE_OPEN to the daemon
                         // path resolver — same convention the workspace
                         // branch below uses.
-                        return nt_fd_open_via_daemon(
+                        return match nt_fd_open_via_daemon(
                             "NtOpenFile", &raw_path,
                             FileHandle, IoStatusBlock, &abs,
                             DesiredAccess, FILE_OPEN, OpenOptions,
-                        );
+                        ) {
+                            Some(status) => status,
+                            None => stackable_hooks::call_next!(
+                    FileHandle, DesiredAccess, ObjectAttributes,
+                    IoStatusBlock, ShareAccess, OpenOptions
+                ),
+                        };
                     }
                 }
 
@@ -1254,11 +1310,17 @@ stackable_hooks::hook! {
 
         // NtOpenFile is by definition an open-existing (no FILE_CREATE
         // disposition), so map it to FILE_OPEN.
-        nt_fd_open_via_daemon(
+        match nt_fd_open_via_daemon(
             "NtOpenFile", &raw_path,
             FileHandle, IoStatusBlock, &abs_path,
             DesiredAccess, FILE_OPEN, OpenOptions,
-        )
+        ) {
+            Some(status) => status,
+            None => stackable_hooks::call_next!(
+                    FileHandle, DesiredAccess, ObjectAttributes,
+                    IoStatusBlock, ShareAccess, OpenOptions
+                ),
+        }
     }
 }
 

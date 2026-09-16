@@ -18,6 +18,33 @@
 **T7. Interpose RO first, then writer:** Open RO via interpose, then open RW via interpose and write. The RO reader must observe new data (reads/mmap) without reopening.
 **T8. Large file no-reflink:** Interpose open on big file where no reflink exists → `FORWARDING_UNAVAILABLE`; same app can still open via mount and read; later writer creates upper; subsequent interpose opens (on same path) now succeed (size no longer matters).
 
+> **Implementing T4 and T8 (Windows).** Both live in
+> `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs` as
+> `e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks`
+> and
+> `e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount`,
+> and they are deliberately complementary: T4 asserts the adapter served
+> **zero** read/write callbacks for a _forwarded_ file, T8 asserts it served
+> **more than zero** for a _declined_ one. Together they pin that the two
+> routes are distinguishable at all — either assertion alone can be satisfied
+> by a transport that never uses the other route.
+>
+> T4's assertion is per-file (keyed on
+> `AGENTHARBORFS_WINFSP_OP_COUNTERS_WATCH`), not global, because
+> `Local-Sandboxing-on-Windows.md` § 5.8's whole-drive device map means the
+> adapter legitimately serves the sandboxed tree's own image loads and DLL
+> page-ins. A global assertion would fail for a reason T4 is not about.
+>
+> Reaching T8's `FORWARDING_UNAVAILABLE` rung requires a session in which no
+> reflink exists. On a host whose workspace volume supports block cloning —
+> a ReFS Dev Drive, the configuration
+> `config::backstore_placement_for_workspace` exists to serve — the clone rung
+> always succeeds, so the last rung is otherwise unreachable end-to-end. Two
+> diagnostic knobs make it reachable without a multi-gigabyte fixture:
+> `AGENTHARBORFS_DISABLE_REFLINK=1` and
+> `AGENTHARBORFS_INTERPOSE_MAX_COPY_BYTES=<bytes>`. Both announce themselves,
+> so a run altered by the environment says so.
+
 ### Step-by-step test plans (normative)
 
 The following plans are the authoritative, step-by-step procedures. Sections below provide background and matrices.

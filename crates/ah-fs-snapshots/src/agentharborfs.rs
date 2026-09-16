@@ -104,6 +104,60 @@ const ENV_INTERPOSE_PRELOADED: &str = "AGENTHARBORFS_INTERPOSE_PRELOADED";
 const AGENTHARBORFS_INTERPOSE_CLEANUP_PREFIX: &str = "agentharborfs:interpose:";
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const AGENTHARBORFS_FUSE_CLEANUP_PREFIX: &str = "agentharborfs:fuse:";
+/// Cleanup-token prefix for a Windows interpose session that has **no**
+/// KBP mount and therefore no branch to delete (see
+/// `AgentHarborFsProvider::prepare_windows_interpose_workspace`).
+///
+/// Deliberately distinct from [`AGENTHARBORFS_FUSE_CLEANUP_PREFIX`]: a
+/// `fuse:`-shaped token would send `cleanup()` off to open a control
+/// endpoint under a mount root that was never created.
+#[cfg(target_os = "windows")]
+const AGENTHARBORFS_INTERPOSE_DIRECT_CLEANUP_PREFIX: &str = "agentharborfs:interpose-direct:";
+
+/// Environment variable that turns the Windows interpose **safety net**
+/// — the § 5.8 whole-drive device-map redirect, and with it the WinFsp
+/// mount that redirect targets — off.
+///
+/// Recognised values for "off" are handled by
+/// [`windows_interpose_safety_net_enabled`].
+#[cfg(target_os = "windows")]
+pub const ENV_INTERPOSE_SAFETY_NET: &str = "AGENTHARBORFS_INTERPOSE_SAFETY_NET";
+
+/// Whether a Windows interpose session should install the § 5.8 safety
+/// net: the per-process device map that points the workspace's drive
+/// letter at the AgentHarborFS branch root.
+///
+/// **This is the single source of truth for that decision**, consulted by
+/// both sides that must agree on it:
+///
+/// - the provider, which only mounts a WinFsp volume when the redirect
+///   will actually target it
+///   (`AgentHarborFsProvider::prepare_windows_interpose_workspace`), and
+/// - the launcher, whose `use_winfsp_overlay_redirect` installs the map
+///   (`ah-cli`'s `sandbox.rs`).
+///
+/// Before this was shared, the two could not disagree only because the
+/// provider unconditionally mounted — i.e. the invariant held by accident.
+/// A launcher that installed no redirect still paid for a host process, a
+/// second `FsCore` with a disjoint upper layer, and a branch nothing
+/// resolved through.
+///
+/// Default **on**. See
+/// `AgentHarborFsProvider::prepare_windows_interpose_workspace` for the
+/// isolation consequence of turning it off, stated plainly.
+#[cfg(target_os = "windows")]
+pub fn windows_interpose_safety_net_enabled() -> bool {
+    match std::env::var(ENV_INTERPOSE_SAFETY_NET) {
+        // Same "switched off" spellings `ah-cli`'s `env_value_is_disabled`
+        // accepts, so the two cannot drift apart on, say, whether
+        // `disabled` counts.
+        Ok(value) => {
+            let v = value.trim().to_ascii_lowercase();
+            !matches!(v.as_str(), "0" | "false" | "off" | "no" | "disabled")
+        }
+        Err(_) => true,
+    }
+}
 
 /// Convert a failed operation into [`Error::provider`] while PRESERVING the
 /// error's full cause chain, and while naming the operation that failed.
@@ -1426,87 +1480,47 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
 
         #[cfg(target_os = "windows")]
         {
-            // Windows instance of the cross-platform overlay +
-            // worldview-swap model documented in
-            // `specs/Public/AgentHarborFS/AgentHarborFS.md` § "Conceptual Model"
-            // and `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
-            // §1 + §5.1. On Windows the worldview-swap is `subst` /
-            // `DefineDosDevice`: the user's source stays at its usual
-            // drive letter (e.g. D:\code\repo) and the launcher
-            // substs at launch time so the process sees its drive
-            // backed by the AgentHarborFS branch overlay
-            // (Z:\branches\<id>\...).
+            // Windows has two AgentHarborFS transports, and until now this
+            // block ran for **both** without ever reading `self.mode`: the
+            // mode-dispatch above is gated to
+            // `#[cfg(any(target_os = "macos", target_os = "linux"))]`, so
+            // `--fs-snapshots agentharborfs-interpose` produced a
+            // `PreparedWorkspace` identical in shape to `--fs-snapshots
+            // agentharborfs`. That is the root defect behind "interpose mode
+            // is not a clean instrument" in
+            // `docs/AgentHarborFS-Overhead-Research-Log.md` (2026-09-16): an
+            // interpose session unconditionally mounted a WinFsp volume and
+            // pointed the workspace's whole drive letter at it, so 76 % of
+            // adapter time in an interpose session went to
+            // `BranchPassthrough` — host objects the sandbox had already
+            // decided not to mediate.
             //
-            // Concretely: the source repo is NOT inside the AgentHarborFS
-            // mount on Windows — that is a Linux/macOS-specific
-            // launch pattern. The control-plane probe should resolve
-            // the WinFsp control endpoint explicitly rather than
-            // walking up the source repo's parents looking for an
-            // `.agentharborfs/control` sentinel.
-            //
-            // Resolve the WinFsp control endpoint explicitly:
-            //   1. AGENTHARBORFS_CONTROL_PATH env var (used by tests + manual
-            //      benchmark runs to point at a specific mount's
-            //      `.agentharborfs\control`),
-            //   2. fall back to the canonical mount point from
-            //      `get_default_mount_point()` (which itself honors
-            //      `AGENTHARBORFS_FUSE_MOUNT_POINT`), joined with the
-            //      `.agentharborfs\control` suffix the WinFsp host always
-            //      exposes (see agentharborfs-winfsp-host/src/main.rs).
-            //
-            // Then delegate to `prepare_writable_workspace_with_socket`,
-            // which on Windows opens the control file via the explicit
-            // socket path rather than parent-walking the repo.
-            let control_path = std::env::var("AGENTHARBORFS_CONTROL_PATH")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| {
-                    ah_domain_types::get_default_mount_point()
-                        .join(".agentharborfs")
-                        .join("control")
-                });
+            // Windows now dispatches on the effective mode exactly as
+            // macOS/Linux do. `Auto` resolves to `Fuse` on Windows (see
+            // `effective_mode`), which is the WinFsp transport — the one
+            // that ships to end users, per
+            // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+            // § 1.1 and `crates/ah-cli/src/tui.rs:126-128`.
+            let effective_mode = self.effective_mode();
             tracing::info!(
-                control_path = %control_path.display(),
-                "AgentHarborFS Windows: using control endpoint (override via AGENTHARBORFS_CONTROL_PATH)"
+                requested_mode = ?self.mode,
+                mode = ?effective_mode,
+                platform = "windows",
+                "AgentHarborFS mode selected"
             );
-            // Join the shared per-user mount, lazily spawning an
-            // `agentharborfs-winfsp-host.exe` for the canonical default mount point
-            // if nobody has yet.  This is the Phase 1 plumbing per
-            // Auto-Daemonization.md; Phase 2 moves ownership into
-            // `ah daemon serve`'s Windows path so the host outlives a single
-            // CLI invocation.
-            //
-            // This call is UNCONDITIONAL — `ensure_process_winfsp_host` does
-            // its own (bounded) control-file probe and returns early when a
-            // host is already serving the mount.  It used to be guarded here
-            // by `!control_path.exists()`, which meant a process that *reused*
-            // an existing host never registered as a user of it: it skipped
-            // the whole function, never joined the shared kill-on-close job,
-            // and so the spawner's exit tore the mount down underneath it.
-            // That is the defect behind the `sandbox_workspace_agentharborfs_windows`
-            // timeouts; see `crate::winfsp_mount_lease`.
-            //
-            // When AGENTHARBORFS_CONTROL_PATH is set the override is honored as-is —
-            // tests and manual bench runs that point at a foreign mount must
-            // continue to work without spawning or joining anything.
-            if std::env::var_os("AGENTHARBORFS_CONTROL_PATH").is_none() {
-                ensure_process_winfsp_host(repo).map_err(|e| {
-                    // `{e:#}` — NOT `{e}`.  `ensure_process_winfsp_host` returns
-                    // an `anyhow::Error` whose interesting part is always the
-                    // *source* chain: the outermost layer is a bland
-                    // "spawning <exe>" / "preparing mount point <path>" context
-                    // added by `winfsp_host::spawn_host_and_wait`, and the
-                    // actual cause (`CreateFileW(...) failed: <os error>`,
-                    // `CreateProcessW failed: <os error>`) sits underneath it.
-                    // Crossing the provider boundary flattens the error into a
-                    // String, so using the default `Display` here discards
-                    // every cause permanently — which is how a bench-matrix
-                    // failure reported only
-                    //   "starting agentharborfs-winfsp-host: spawning D:\...\host.exe"
-                    // with the OS error that explained it nowhere to be found.
-                    Error::provider(format!("starting agentharborfs-winfsp-host: {e:#}"))
-                })?;
-            }
-            return self.prepare_writable_workspace_with_socket(repo, mode, &control_path);
+
+            return match effective_mode {
+                // The shipping transport. `Auto` lands here too.
+                AgentHarborFsMode::Auto | AgentHarborFsMode::Fuse => {
+                    self.prepare_windows_winfsp_workspace(repo, mode)
+                }
+                AgentHarborFsMode::Interpose => {
+                    self.prepare_windows_interpose_workspace(repo, mode)
+                }
+                AgentHarborFsMode::FSKit => Err(Error::provider(
+                    "AgentHarborFS FSKit mode is only supported on macOS 15.4+",
+                )),
+            };
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -3549,6 +3563,234 @@ impl AgentHarborFsProvider {
     }
 
     /// Prepare a writable workspace using an existing AgentHarborFS daemon socket
+    /// Prepare a Windows **WinFsp (KBP) transport** workspace — the
+    /// transport that ships to end users on this platform
+    /// (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1).
+    ///
+    /// Joins (or lazily spawns) the shared per-user
+    /// `agentharborfs-winfsp-host`, creates a branch carrying the
+    /// workspace's drive-relative prefix, and returns an `exec_path`
+    /// inside that branch. The sandbox launcher then installs a
+    /// per-process device map redirecting the workspace's drive letter at
+    /// the branch root, so the child sees its workspace at the path it
+    /// had outside the sandbox.
+    ///
+    /// The body is the pre-existing Windows behaviour, moved verbatim out
+    /// of `prepare_writable_workspace`'s unconditional Windows block. It
+    /// is now reached only when the effective mode is the WinFsp
+    /// transport, instead of for every mode.
+    #[cfg(target_os = "windows")]
+    fn prepare_windows_winfsp_workspace(
+        &self,
+        repo: &Path,
+        mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        // Windows instance of the cross-platform overlay +
+        // worldview-swap model documented in
+        // `specs/Public/AgentHarborFS/AgentHarborFS.md` § "Conceptual Model"
+        // and `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+        // §1 + §5.1. On Windows the worldview-swap is `subst` /
+        // `DefineDosDevice`: the user's source stays at its usual
+        // drive letter (e.g. D:\code\repo) and the launcher
+        // substs at launch time so the process sees its drive
+        // backed by the AgentHarborFS branch overlay
+        // (Z:\branches\<id>\...).
+        //
+        // Concretely: the source repo is NOT inside the AgentHarborFS
+        // mount on Windows — that is a Linux/macOS-specific
+        // launch pattern. The control-plane probe should resolve
+        // the WinFsp control endpoint explicitly rather than
+        // walking up the source repo's parents looking for an
+        // `.agentharborfs/control` sentinel.
+        //
+        // Resolve the WinFsp control endpoint explicitly:
+        //   1. AGENTHARBORFS_CONTROL_PATH env var (used by tests + manual
+        //      benchmark runs to point at a specific mount's
+        //      `.agentharborfs\control`),
+        //   2. fall back to the canonical mount point from
+        //      `get_default_mount_point()` (which itself honors
+        //      `AGENTHARBORFS_FUSE_MOUNT_POINT`), joined with the
+        //      `.agentharborfs\control` suffix the WinFsp host always
+        //      exposes (see agentharborfs-winfsp-host/src/main.rs).
+        //
+        // Then delegate to `prepare_writable_workspace_with_socket`,
+        // which on Windows opens the control file via the explicit
+        // socket path rather than parent-walking the repo.
+        let control_path = std::env::var("AGENTHARBORFS_CONTROL_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                ah_domain_types::get_default_mount_point()
+                    .join(".agentharborfs")
+                    .join("control")
+            });
+        tracing::info!(
+            control_path = %control_path.display(),
+            "AgentHarborFS Windows: using control endpoint (override via AGENTHARBORFS_CONTROL_PATH)"
+        );
+        // Join the shared per-user mount, lazily spawning an
+        // `agentharborfs-winfsp-host.exe` for the canonical default mount point
+        // if nobody has yet.  This is the Phase 1 plumbing per
+        // Auto-Daemonization.md; Phase 2 moves ownership into
+        // `ah daemon serve`'s Windows path so the host outlives a single
+        // CLI invocation.
+        //
+        // This call is UNCONDITIONAL — `ensure_process_winfsp_host` does
+        // its own (bounded) control-file probe and returns early when a
+        // host is already serving the mount.  It used to be guarded here
+        // by `!control_path.exists()`, which meant a process that *reused*
+        // an existing host never registered as a user of it: it skipped
+        // the whole function, never joined the shared kill-on-close job,
+        // and so the spawner's exit tore the mount down underneath it.
+        // That is the defect behind the `sandbox_workspace_agentharborfs_windows`
+        // timeouts; see `crate::winfsp_mount_lease`.
+        //
+        // When AGENTHARBORFS_CONTROL_PATH is set the override is honored as-is —
+        // tests and manual bench runs that point at a foreign mount must
+        // continue to work without spawning or joining anything.
+        if std::env::var_os("AGENTHARBORFS_CONTROL_PATH").is_none() {
+            ensure_process_winfsp_host(repo).map_err(|e| {
+                // `{e:#}` — NOT `{e}`.  `ensure_process_winfsp_host` returns
+                // an `anyhow::Error` whose interesting part is always the
+                // *source* chain: the outermost layer is a bland
+                // "spawning <exe>" / "preparing mount point <path>" context
+                // added by `winfsp_host::spawn_host_and_wait`, and the
+                // actual cause (`CreateFileW(...) failed: <os error>`,
+                // `CreateProcessW failed: <os error>`) sits underneath it.
+                // Crossing the provider boundary flattens the error into a
+                // String, so using the default `Display` here discards
+                // every cause permanently — which is how a bench-matrix
+                // failure reported only
+                //   "starting agentharborfs-winfsp-host: spawning D:\...\host.exe"
+                // with the OS error that explained it nowhere to be found.
+                Error::provider(format!("starting agentharborfs-winfsp-host: {e:#}"))
+            })?;
+        }
+        self.prepare_writable_workspace_with_socket(repo, mode, &control_path)
+    }
+
+    /// Prepare a Windows **interpose transport** workspace.
+    ///
+    /// Interpose mode is a measurement instrument and a parity vehicle,
+    /// not the shipping Windows transport — see
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1.
+    /// Its data path is FD forwarding: `fd_open` materializes an upper
+    /// entry and `DuplicateHandle`s a real NTFS handle into the shim,
+    /// after which **the kernel** serves open/write/read/mmap with the
+    /// adapter never involved (`AgentHarborFS-Core.md:41-56`; asserted by
+    /// `AgentHarborFS-Core-Testing.md` T4, implemented as
+    /// `e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks`).
+    ///
+    /// ## The one decision this function makes
+    ///
+    /// Whether the session also needs a **KBP (WinFsp) mount**. It needs
+    /// one for exactly two purposes, and both are predicated on the same
+    /// thing:
+    ///
+    ///  1. The § 5.8 safety-net device map needs a *resolvable* target
+    ///     for the workspace's drive letter. Pointing it at the mount's
+    ///     branch root is what makes an **unhooked** syscall aimed at the
+    ///     workspace land in the session's own overlay instead of on the
+    ///     host workspace — defence-in-depth behind the shim's hooks.
+    ///  2. The T8 per-file fallback: when `fd_open` declines forwarding
+    ///     with `FORWARDING_UNAVAILABLE`, the shim must still be able to
+    ///     open *that file* through the mounted volume
+    ///     (`AgentHarborFS-Core.md:54`). On Windows it reaches the mount
+    ///     *through the same device map* — see
+    ///     `agentharborfs-interpose-shim`'s `windows::kbp_fallback`.
+    ///
+    /// So the mount is installed **iff** the device map will be, which is
+    /// what [`windows_interpose_safety_net_enabled`] answers — and that
+    /// same function is what `ah-cli`'s `use_winfsp_overlay_redirect`
+    /// consults, so the provider and the launcher cannot disagree about
+    /// whether a mount exists. They previously could not disagree only by
+    /// accident: the provider always mounted.
+    ///
+    /// ## What changes when the safety net is off
+    ///
+    /// Stated plainly, because it is a **reduction in defence-in-depth**
+    /// and has to be a documented mode property rather than an accident:
+    /// with `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` the workspace's drive
+    /// letter is **not** redirected, so a syscall that escapes the shim's
+    /// hook coverage reaches the **host workspace** directly instead of
+    /// landing in the session's overlay. Isolation then rests entirely on
+    /// the shim's hook coverage — which
+    /// `Local-Sandboxing-on-Windows.md:303` names as the primary
+    /// mechanism in this mode ("subst is NOT the primary isolation
+    /// mechanism in `agentharborfs-interpose` mode — the shim's hook
+    /// coverage is"), and which
+    /// `e2e_windows_sandbox_interpose_no_safety_net_still_isolates` pins
+    /// — but with no second line of defence. That is why this is **not**
+    /// the default: the shim has a known, still-open coverage hole
+    /// (Cygwin `fork()` overwrites Detours' entry-point stub, so forked
+    /// children can run unhooked — `windows/resume_hook.rs:15-43`, whose
+    /// fix is still dead code).
+    ///
+    /// What *is* new is that this configuration no longer pays for a
+    /// mount it cannot use. Previously an interpose session spawned an
+    /// `agentharborfs-winfsp-host`, created a branch, and returned an
+    /// `exec_path` inside that branch **even with the device map off** —
+    /// a host process, a second `FsCore` with a disjoint upper layer, and
+    /// a branch that nothing ever resolved through. Now the session runs
+    /// with no mount at all, which is both cheaper and the clean
+    /// instrument the `FsCore`-versus-transport split needs: with no
+    /// mount there is no adapter, so adapter operations are not merely
+    /// idle, they are absent.
+    #[cfg(target_os = "windows")]
+    fn prepare_windows_interpose_workspace(
+        &self,
+        repo: &Path,
+        mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        let requested_mode = match mode {
+            WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
+            other => return Self::unsupported_mode(other),
+        };
+
+        if windows_interpose_safety_net_enabled() {
+            tracing::info!(
+                workspace = %repo.display(),
+                safety_net = true,
+                "AgentHarborFS Windows interpose: mounting a KBP volume as the \
+                 §5.8 device-map target and the T8 per-file fallback target"
+            );
+            return self.prepare_windows_winfsp_workspace(repo, mode);
+        }
+
+        tracing::warn!(
+            workspace = %repo.display(),
+            safety_net = false,
+            "AgentHarborFS Windows interpose: safety net DISABLED — no WinFsp \
+             mount and no drive-letter redirect will be installed. Isolation \
+             rests entirely on the interpose shim's hook coverage; an unhooked \
+             syscall naming a workspace path reaches the HOST workspace. This \
+             also disables the T8 per-file KBP fallback, so a declined \
+             fd_open fails closed instead of opening via the mount."
+        );
+
+        // No branch, no mount, nothing to tear down. The cleanup token is
+        // deliberately a distinct, self-describing shape: it must NOT
+        // parse as a `fuse_cleanup_token`, or `cleanup()` would try to
+        // open a control endpoint for a mount that was never created.
+        // Token shapes `cleanup()` does not recognise are a no-op there,
+        // which is the correct behaviour for a session with no
+        // provider-side resources.
+        let cleanup_token = format!(
+            "{AGENTHARBORFS_INTERPOSE_DIRECT_CLEANUP_PREFIX}{}",
+            repo.display()
+        );
+
+        Ok(PreparedWorkspace {
+            // The child runs at its real workspace path. Every write it
+            // makes through a hooked call is routed to the interpose
+            // daemon's backstore; see `ah-cli`'s
+            // `spawn_windows_interpose_daemon`.
+            exec_path: repo.to_path_buf(),
+            working_copy: requested_mode,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            cleanup_token,
+        })
+    }
+
     pub fn prepare_writable_workspace_with_socket(
         &self,
         repo: &Path,
@@ -6378,5 +6620,168 @@ mod tests {
             .expect("owned future should run inside a current-thread Tokio runtime");
 
         assert_eq!(value, 42);
+    }
+}
+
+/// Windows mode-dispatch regressions.
+///
+/// Until `8735467c6` the Windows arm of
+/// `AgentHarborFsProvider::prepare_writable_workspace` **never read
+/// `self.mode`** — the mode dispatch was gated to
+/// `#[cfg(any(target_os = "macos", target_os = "linux"))]`. So
+/// `--fs-snapshots agentharborfs-interpose` and `--fs-snapshots
+/// agentharborfs` produced the same `PreparedWorkspace`: both mounted a
+/// WinFsp volume and returned an `exec_path` inside a branch under it.
+/// That is the root defect behind the 76 %-of-adapter-time-on-passthrough
+/// measurement in `docs/AgentHarborFS-Overhead-Research-Log.md`.
+#[cfg(all(test, target_os = "windows"))]
+mod windows_mode_dispatch_tests {
+    use super::*;
+    use ah_fs_snapshots_traits::FsSnapshotProvider;
+
+    /// RAII env guard. Tests in this module mutate a process-global and
+    /// must restore it; nextest runs each test in its own process, so the
+    /// mutation cannot race a sibling.
+    struct EnvGuard {
+        key: &'static str,
+        prior: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = std::env::var_os(key);
+            // SAFETY: see the module note above.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, prior }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: see the module note above.
+            unsafe {
+                match self.prior.take() {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    /// The safety-net decision must accept exactly the same "switched
+    /// off" spellings the launcher's own `env_value_is_disabled` does.
+    ///
+    /// They are two functions that must agree, and they used to be two
+    /// independent reads of the environment: the provider did not consult
+    /// the variable at all and mounted unconditionally, while the launcher
+    /// did. Drift here reintroduces "mounted a volume nothing redirects
+    /// to" silently.
+    #[test]
+    fn safety_net_recognises_every_off_spelling_and_defaults_on() {
+        for off in ["0", "false", "off", "no", "disabled", "  OFF  ", "False"] {
+            let _g = EnvGuard::set(ENV_INTERPOSE_SAFETY_NET, off);
+            assert!(
+                !windows_interpose_safety_net_enabled(),
+                "`{off}` must switch the interpose safety net OFF"
+            );
+        }
+        for on in ["1", "true", "on", "yes", ""] {
+            let _g = EnvGuard::set(ENV_INTERPOSE_SAFETY_NET, on);
+            assert!(
+                windows_interpose_safety_net_enabled(),
+                "`{on}` must leave the interpose safety net ON                  (default-on is the posture-preserving choice)"
+            );
+        }
+        {
+            let prior = std::env::var_os(ENV_INTERPOSE_SAFETY_NET);
+            // SAFETY: see the module note above.
+            unsafe { std::env::remove_var(ENV_INTERPOSE_SAFETY_NET) };
+            let enabled = windows_interpose_safety_net_enabled();
+            unsafe {
+                match prior {
+                    Some(v) => std::env::set_var(ENV_INTERPOSE_SAFETY_NET, v),
+                    None => std::env::remove_var(ENV_INTERPOSE_SAFETY_NET),
+                }
+            }
+            assert!(enabled, "absent variable must mean the safety net is ON");
+        }
+    }
+
+    /// With the safety net off, an interpose session must run at its
+    /// **real workspace path** and must not mount anything.
+    ///
+    /// Two independent assertions, because each catches a different half
+    /// of the old behaviour:
+    ///
+    ///  * `exec_path == repo` — previously it was
+    ///    `<mount>ranches\<id>\<drive-relative-workspace>`, i.e. a path
+    ///    inside a WinFsp volume;
+    ///  * the cleanup token is the interpose-direct shape, which proves we
+    ///    did not go through `prepare_writable_workspace_with_policy` (the
+    ///    only producer of `agentharborfs:fuse:` tokens, and the function
+    ///    that creates the branch).
+    ///
+    /// Hermetic: no WinFsp, no daemon, no control endpoint. That is the
+    /// point — before the fix this call could not even be made without a
+    /// live mount, because the provider always tried to join one.
+    #[test]
+    fn interpose_without_the_safety_net_runs_at_the_real_workspace_and_mounts_nothing() {
+        let _g = EnvGuard::set(ENV_INTERPOSE_SAFETY_NET, "0");
+        // Deliberately point the control endpoint at a path that does not
+        // exist. If the provider still tried to join a mount, it would
+        // fail here rather than silently succeeding against the
+        // developer's real shared host.
+        let _control = EnvGuard::set(
+            "AGENTHARBORFS_CONTROL_PATH",
+            r"D:	his-path-must-not-existgentharborfs\control",
+        );
+
+        let repo = tempfile::tempdir().expect("temp workspace");
+        let provider = AgentHarborFsProvider::with_mode(AgentHarborFsMode::Interpose);
+
+        let prepared = provider
+            .prepare_writable_workspace(repo.path(), WorkingCopyMode::CowOverlay)
+            .expect(
+                "interpose mode with the safety net off must prepare a workspace without                  mounting anything",
+            );
+
+        assert_eq!(
+            prepared.exec_path,
+            repo.path(),
+            "an interpose session with no device map must run at the real workspace              path; an exec_path under a mount means a WinFsp volume was created and              the whole-drive redirect was expected to point at it"
+        );
+        assert!(
+            prepared
+                .cleanup_token
+                .starts_with(AGENTHARBORFS_INTERPOSE_DIRECT_CLEANUP_PREFIX),
+            "expected an interpose-direct cleanup token (no branch to delete); got `{}`.              A `{AGENTHARBORFS_FUSE_CLEANUP_PREFIX}`-shaped token means the branch-creating              WinFsp path ran.",
+            prepared.cleanup_token
+        );
+        assert_eq!(prepared.provider, SnapshotProviderKind::AgentHarborFs);
+
+        // Cleanup must be a no-op, not an attempt to reach a control
+        // endpoint that never existed.
+        provider
+            .cleanup(&prepared.cleanup_token)
+            .expect("cleanup of a mount-less interpose session must succeed as a no-op");
+    }
+
+    /// FSKit is a macOS transport; asking for it on Windows must be an
+    /// explicit error rather than silently landing on WinFsp.
+    ///
+    /// Before the dispatch existed this was exactly what happened: every
+    /// mode, FSKit included, ran the WinFsp block.
+    #[test]
+    fn fskit_mode_is_rejected_on_windows() {
+        let repo = tempfile::tempdir().expect("temp workspace");
+        let provider = AgentHarborFsProvider::with_mode(AgentHarborFsMode::FSKit);
+        let err = provider
+            .prepare_writable_workspace(repo.path(), WorkingCopyMode::CowOverlay)
+            .expect_err("FSKit must not be silently satisfied by the WinFsp transport");
+        let text = err.to_string();
+        assert!(
+            text.contains("FSKit"),
+            "the error must name FSKit so the operator knows what was rejected; got `{text}`"
+        );
     }
 }

@@ -41,12 +41,32 @@
 //!   ext4 returns `EOPNOTSUPP`.
 //! - **macOS**: `clonefile(2)` on APFS.  HFS+ returns `ENOTSUP`.
 //! - **Windows**: `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on ReFS (Server
-//!   2016+ / Win10 1709+ / Win11 Dev Drive).  NTFS returns
-//!   `ERROR_INVALID_FUNCTION`.  Per-call limits: source/destination
-//!   regions must be cluster-aligned, ≤ 4 GiB per call, ≤ 8175
-//!   references per region (see
-//!   https://learn.microsoft.com/en-us/windows-server/storage/refs/block-cloning).
+//!   2016+ / Win10 1709+ / Win11 Dev Drive, which is ReFS-formatted).
+//!   NTFS returns `ERROR_INVALID_FUNCTION`.  The documented
+//!   constraints, all of which `try_reflink_windows` below honours, are:
+//!   source and destination must be **on the same volume**; the source
+//!   and target ranges and the byte count must be **cluster-aligned**;
+//!   and the **destination must already be sized** to cover the target
+//!   range. Per-call limits are ≤ 4 GiB per call and ≤ 8175 references
+//!   per region.  See
+//!   <https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_duplicate_extents_to_file>
+//!   (control code + constraints),
+//!   <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-duplicate_extents_data>
+//!   (input buffer layout) and
+//!   <https://learn.microsoft.com/windows-server/storage/refs/block-cloning>
+//!   (ReFS feature overview).
 //!   We chunk large files into 4 GiB-minus-one-cluster pieces.
+//!
+//! ## Two capability questions, two functions
+//!
+//! - [`supports_reflink_cached`] answers "does reflink work **in this
+//!   existing directory**?" by actually cloning two temp files there.
+//!   Used at copy-up time, when the backstore already exists.
+//! - [`volume_supports_block_clone`] answers "would reflink work on the
+//!   volume that **would** contain this path?" without requiring the
+//!   path to exist.  Used by backstore *placement*
+//!   (`crate::config::backstore_placement_for_workspace`), which by
+//!   definition runs before the directory is created.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -110,6 +130,36 @@ pub fn try_reflink(src: &Path, dst: &Path) -> ReflinkResult<()> {
     }
 }
 
+/// Environment kill-switch that makes every capability query answer "no
+/// reflink here".
+///
+/// Two uses, both of which the alternative — editing code — would make
+/// impossible from outside the process:
+///
+///  * **Measurement.** The clone rung's whole claim is that copy-up
+///    becomes O(metadata). Turning it off for one run is the only way to
+///    price it on a real workload rather than in a microbenchmark.
+///  * **Reaching the `FORWARDING_UNAVAILABLE` rung deliberately.**
+///    `AgentHarborFS-Core-Testing.md` T8 ("Interpose open on big file
+///    where no reflink exists") needs a session in which no reflink
+///    exists. On a host whose workspace is a ReFS Dev Drive — the
+///    configuration the backstore-placement fix exists to serve — clone
+///    always succeeds, so the last rung of the ladder is otherwise
+///    unreachable end-to-end.
+///
+/// Read on every capability query rather than cached, so a test can flip
+/// it between phases; the queries themselves are cached, and the miss
+/// path is one `var_os`.
+fn reflink_disabled_by_env() -> bool {
+    match std::env::var("AGENTHARBORFS_DISABLE_REFLINK") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off" | "no" | "disabled"
+        ),
+        Err(_) => false,
+    }
+}
+
 // ─── capability cache ───────────────────────────────────────────────────
 
 static REFLINK_CAPABILITY_CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, bool>>> =
@@ -129,6 +179,10 @@ fn capability_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, bool>
 /// only reliable detection is the probe — there is no
 /// kernel-supported "does this FS support FICLONE/clonefile?" query.
 pub fn supports_reflink_cached(path: &Path) -> bool {
+    if reflink_disabled_by_env() {
+        return false;
+    }
+
     // Canonicalize so different spellings of the same backstore root
     // share a cache entry.  Fall back to the raw path if canonicalize
     // fails (e.g. path doesn't exist yet) — the cache still works,
@@ -164,12 +218,140 @@ pub fn supports_reflink_cached(path: &Path) -> bool {
     supported
 }
 
+/// Test helper: pin the cached reflink capability for `dir`.
+///
+/// Exists so a test can express "**this** backstore cannot clone" as a
+/// fact rather than approximate it geographically. Approximating it is
+/// unreliable in this repo's own harness: `scripts/rust-test-binary-env.sh`
+/// points `TMPDIR`/`TEMP` at a directory on the workspace volume, so a
+/// `tempfile::tempdir()` backstore inherits whatever that volume supports
+/// — which on a ReFS Dev Drive is cloning, silently inverting the
+/// condition an ablation was trying to set up.
+///
+/// Not for production use.
+#[doc(hidden)]
+pub fn set_capability_for_tests(dir: &Path, supported: bool) {
+    let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    capability_cache().lock().unwrap().insert(key, supported);
+}
+
 /// Test helper: clear the capability cache so each test gets a fresh
 /// probe.  Not for production use.
 #[doc(hidden)]
 pub fn clear_cache_for_tests() {
     if let Some(cache) = REFLINK_CAPABILITY_CACHE.get() {
         cache.lock().unwrap().clear();
+    }
+    if let Some(cache) = VOLUME_CLONE_CACHE.get() {
+        cache.lock().unwrap().clear();
+    }
+}
+
+// ─── per-volume capability (no probe files, path need not exist) ────────
+
+static VOLUME_CLONE_CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, bool>>> =
+    OnceLock::new();
+
+fn volume_clone_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, bool>> {
+    VOLUME_CLONE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Return `true` when the **volume** that would contain `path` supports
+/// block cloning / reflink.
+///
+/// This differs from [`supports_reflink_cached`] in one crucial way:
+/// **`path` does not have to exist.**  `supports_reflink_cached` probes
+/// by creating two temp files inside the directory it is handed, so it
+/// can only answer for a directory that has already been created.  The
+/// backstore *placement* decision has to be made **before** any
+/// directory exists — that is the whole point (we are choosing where to
+/// create it) — so it needs a capability answer keyed on the volume, not
+/// on a live directory.
+///
+/// Placement was the defect this exists to fix: `backstore_base_dir()`
+/// unconditionally chose the user-profile volume, so on a host whose
+/// workspace lives on a ReFS Dev Drive and whose `%LOCALAPPDATA%` lives
+/// on NTFS, copy-up could never take the clone path — wrong filesystem
+/// *and* cross-volume, since `FSCTL_DUPLICATE_EXTENTS_TO_FILE` is
+/// strictly intra-volume (see `try_reflink_windows`, and
+/// <https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_duplicate_extents_to_file>).
+///
+/// Platform behaviour:
+///
+/// - **Windows**: one `GetVolumeInformationW` against the volume root.
+///   Block cloning is a ReFS feature (Server 2016+ / Win10 1709+ /
+///   Win11 **Dev Drive**, which is ReFS-formatted); NTFS rejects the
+///   FSCTL with `ERROR_INVALID_FUNCTION`.  Cheap, no I/O, no temp files.
+/// - **Linux / macOS**: there is no "does this FS support
+///   FICLONE/clonefile?" query, so the only reliable detection is the
+///   probe.  We therefore answer for the nearest **existing** ancestor
+///   directory of `path` via [`supports_reflink_cached`].
+///
+/// Cached per volume root (Windows) / per probed ancestor (Unix) for the
+/// process lifetime; filesystem capabilities do not change at runtime.
+pub fn volume_supports_block_clone(path: &Path) -> bool {
+    if reflink_disabled_by_env() {
+        return false;
+    }
+
+    let key = volume_cache_key(path);
+
+    {
+        let cache = volume_clone_cache().lock().unwrap();
+        if let Some(&hit) = cache.get(&key) {
+            return hit;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    let supported = windows_volume_is_refs(&key);
+
+    // Unix: fall back to the probe against the nearest existing ancestor.
+    // `supports_reflink_cached` maintains its own cache, so the extra
+    // layer here only avoids re-walking the ancestor chain.
+    #[cfg(not(target_os = "windows"))]
+    let supported = supports_reflink_cached(&key);
+
+    let mut cache = volume_clone_cache().lock().unwrap();
+    cache.insert(key, supported);
+    supported
+}
+
+/// Cache key for [`volume_supports_block_clone`]: the volume root on
+/// Windows, the nearest existing ancestor directory elsewhere.
+fn volume_cache_key(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        volume_root_for_path(path).unwrap_or_else(|| path.to_path_buf())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut candidate = path;
+        loop {
+            if candidate.is_dir() {
+                return candidate.to_path_buf();
+            }
+            match candidate.parent() {
+                Some(parent) if parent != candidate => candidate = parent,
+                _ => return path.to_path_buf(),
+            }
+        }
+    }
+}
+
+/// Return the volume root for `path` (e.g. `D:\`) on Windows, or `None`
+/// when `path` has no drive-letter prefix (UNC, or a non-Windows
+/// platform).  Exposed so backstore placement can name the volume it
+/// chose in diagnostics.
+pub fn volume_root(path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        volume_root_for_path(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -310,6 +492,12 @@ fn try_reflink_windows(src: &Path, dst: &Path) -> ReflinkResult<()> {
     //   = (9 << 16) | (2 << 14) | (209 << 2) | 0
     //   = 0x00098344
     const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x00098344;
+    // FSCTL_SET_SPARSE =
+    //   CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, function=49,
+    //            METHOD_BUFFERED=0, FILE_SPECIAL_ACCESS=0)
+    //   = (9 << 16) | (0 << 14) | (49 << 2) | 0 = 0x000900C4
+    // <https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_set_sparse>
+    const FSCTL_SET_SPARSE: u32 = 0x000900C4;
     const ERROR_INVALID_FUNCTION: i32 = 1;
     const ERROR_NOT_SAME_DEVICE: i32 = 17;
     const ERROR_BLOCK_TOO_MANY_REFERENCES: i32 = 347;
@@ -435,6 +623,56 @@ fn try_reflink_windows(src: &Path, dst: &Path) -> ReflinkResult<()> {
     }
     let _dst_guard = HandleGuard(h_dst);
 
+    // Mark the destination SPARSE before sizing it.
+    //
+    // This is not an optimisation — without it the clone allocates the
+    // whole file and block cloning saves nothing. `FSCTL_DUPLICATE_
+    // EXTENTS_TO_FILE` requires the destination to already be sized to
+    // cover the target range, but on ReFS extending a *non-sparse* file
+    // with `SetEndOfFile` **physically allocates** that range, and the
+    // subsequent FSCTL replaces the extents without returning the
+    // allocation. Measured on a Windows 11 ReFS Dev Drive, 64 MiB source:
+    //
+    //   free at entry            116_159_234_048
+    //   after SetEndOfFile       116_092_125_184   (−67_108_864 = the whole file)
+    //   after the FSCTL          116_092_092_416   (−32_768 more)
+    //
+    // i.e. the FSCTL itself cost ~8 clusters (a real clone) while the
+    // pre-size cost a full copy's worth of space. The symptom was a
+    // clone that succeeded, produced correct bytes, and consumed exactly
+    // as much disk as a copy — invisible to any test that only checks
+    // contents, which is why `windows_block_clone_consumes_no_additional_allocation`
+    // asserts on volume free space.
+    //
+    // Setting the sparse attribute first makes the extension a hole (no
+    // allocation); the FSCTL then maps shared extents over it. Failure is
+    // non-fatal: on a filesystem that rejects the ioctl we simply pay the
+    // pre-allocation as before rather than failing the clone.
+    {
+        let mut set_sparse: u8 = 1; // FILE_SET_SPARSE_BUFFER { BOOLEAN SetSparse }
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                h_dst,
+                FSCTL_SET_SPARSE,
+                &mut set_sparse as *mut u8 as *const core::ffi::c_void,
+                std::mem::size_of::<u8>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            tracing::debug!(
+                target: "agentharborfs::reflink",
+                last_error = unsafe { GetLastError() },
+                "FSCTL_SET_SPARSE failed; the clone will pre-allocate the \
+                 destination and consume a full copy's worth of allocation"
+            );
+        }
+    }
+
     // ReFS requires the destination file size to be at least as
     // large as the cloned region (rounded UP to a cluster boundary
     // because the byteCount in the FSCTL must be a cluster multiple
@@ -511,6 +749,39 @@ fn try_reflink_windows(src: &Path, dst: &Path) -> ReflinkResult<()> {
             };
         }
         offset += chunk;
+    }
+
+    // Drop the sparse attribute again now that every extent is mapped.
+    //
+    // It was only ever set to stop `SetEndOfFile` from allocating (see
+    // above). Leaving it would make copy-up produce files carrying
+    // `FILE_ATTRIBUTE_SPARSE_FILE`, which an interposed application sees
+    // directly on the forwarded handle — a visible, gratuitous difference
+    // from the lower-layer file it was cloned from. Best-effort: if the
+    // filesystem refuses, the only consequence is that attribute.
+    {
+        let mut set_sparse: u8 = 0;
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                h_dst,
+                FSCTL_SET_SPARSE,
+                &mut set_sparse as *mut u8 as *const core::ffi::c_void,
+                std::mem::size_of::<u8>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            tracing::debug!(
+                target: "agentharborfs::reflink",
+                last_error = unsafe { GetLastError() },
+                "clearing FSCTL_SET_SPARSE failed; the clone keeps \
+                 FILE_ATTRIBUTE_SPARSE_FILE"
+            );
+        }
     }
 
     // Trim destination file back to the source's actual size (since
@@ -688,6 +959,110 @@ mod tests {
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&dst);
+    }
+
+    /// A successful `try_reflink` on a block-cloning volume must consume
+    /// **no additional volume allocation** — that is the entire point of
+    /// block cloning, and "the destination has the right bytes" cannot
+    /// distinguish a clone from a copy.
+    ///
+    /// Runs on any host whose repo (or `AGENTHARBORFS_REFLINK_TEST_DIR`)
+    /// is on a clone-capable volume; asserts nothing and returns
+    /// otherwise.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_block_clone_consumes_no_additional_allocation() {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lpDirectoryName: *const u16,
+                lpFreeBytesAvailableToCaller: *mut u64,
+                lpTotalNumberOfBytes: *mut u64,
+                lpTotalNumberOfFreeBytes: *mut u64,
+            ) -> i32;
+        }
+        fn free_bytes(p: &Path) -> u64 {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let (mut a, mut t, mut f) = (0u64, 0u64, 0u64);
+            let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut a, &mut t, &mut f) };
+            assert!(
+                ok != 0,
+                "GetDiskFreeSpaceExW: {}",
+                std::io::Error::last_os_error()
+            );
+            f
+        }
+        /// Poll until free space stops moving: ReFS accounts a large
+        /// write lazily, so an immediate reading can still describe the
+        /// pre-write volume.
+        fn settled(p: &Path) -> u64 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut prev = free_bytes(p);
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let cur = free_bytes(p);
+                if prev.abs_diff(cur) <= (1 << 20) {
+                    return cur;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "free space never settled"
+                );
+                prev = cur;
+            }
+        }
+
+        let candidates = [
+            std::env::var_os("AGENTHARBORFS_REFLINK_TEST_DIR").map(PathBuf::from),
+            std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
+        ];
+        let Some(dir) = candidates.into_iter().flatten().find_map(|c| {
+            if !volume_supports_block_clone(&c) {
+                return None;
+            }
+            let root = volume_root(&c)?;
+            let dir = root.join("ah-temp").join("agentharborfs-clone-alloc-probe");
+            std::fs::create_dir_all(&dir).ok().map(|()| dir)
+        }) else {
+            return;
+        };
+
+        const N: u64 = 64 * 1024 * 1024;
+        let src = dir.join(format!("src-{}.bin", std::process::id()));
+        let dst = dir.join(format!("dst-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&src).unwrap();
+            let block: Vec<u8> = (0..(1u32 << 20)).map(|i| (i ^ (i >> 7)) as u8).collect();
+            let mut w = 0u64;
+            while w < N {
+                let n = ((N - w) as usize).min(block.len());
+                f.write_all(&block[..n]).unwrap();
+                w += n as u64;
+            }
+            f.sync_all().unwrap();
+        }
+
+        let before = settled(&dir);
+        try_reflink(&src, &dst).expect("try_reflink on a clone-capable volume");
+        let after = settled(&dir);
+        let consumed = before.saturating_sub(after);
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+
+        assert!(
+            consumed < N / 8,
+            "FSCTL_DUPLICATE_EXTENTS_TO_FILE reported success but consumed \
+             {consumed} bytes of volume allocation for a {N}-byte file. A block \
+             clone shares extents and must consume only metadata. \
+             before={before} after={after}"
+        );
     }
 
     #[test]

@@ -47,4 +47,48 @@ staged="$("$coreutils/mktemp" "$manifest_dir/.extensions.yaml.XXXXXX")"
 "$coreutils/mv" -f "$staged" "$manifest_dir/extensions.yaml"
 
 export APPIUM_HOME
+
+# macOS: hand Appium a DEVELOPER_DIR that holds a real toolchain.
+#
+# The Mac2 driver drives macOS through the WebDriverAgentMac XCTest bundle,
+# which it builds and runs with `xcodebuild`.  The Nix dev shell exports
+# DEVELOPER_DIR=<nix apple-sdk_15> because that variable also selects the
+# sysroot for every cargo build (see scripts/lib/system-xcode.sh), and that
+# derivation is SDK-only: no xcodebuild, no XCTest.  A PATH shim is not enough
+# here — appium-xcode's getPath() reads process.env.DEVELOPER_DIR directly and,
+# when it is set, never consults xcode-select, so `appium driver doctor mac2`
+# fails its Xcode check in-process before any tool is spawned.
+#
+# So fix it up for the Appium process (and everything it spawns) only.  SDKROOT
+# is unset with it: a leaked Nix SDK would pair an Xcode-versioned compiler with
+# a differently versioned SDK.  When no Xcode is installed the environment is
+# left exactly as inherited, so non-macOS hosts and Xcode-less machines behave
+# as before.  AH_XCODE_DEVELOPER_DIR is the dev shell's cached answer; the
+# fallback keeps this working when Appium is run straight out of the store.
+# (`$coreutils/uname` rather than /usr/bin/uname: NixOS has no /usr/bin, and
+# this launcher runs on Linux too.)
+if [ "$("$coreutils/uname" -s)" = "Darwin" ]; then
+  developer_dir="${AH_XCODE_DEVELOPER_DIR:-}"
+  if [ -z "$developer_dir" ] || [ ! -x "$developer_dir/usr/bin/xcodebuild" ]; then
+    developer_dir=""
+    # `xcode-select -p` echoes $DEVELOPER_DIR, so ask it with the Nix value out
+    # of the way, and refuse a /nix/store answer outright.
+    selected="$(/usr/bin/env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcode-select -p 2>/dev/null || true)"
+    case "$selected" in
+    /nix/store/*) selected="" ;;
+    esac
+    for candidate in "$selected" /Applications/Xcode.app/Contents/Developer \
+      /Applications/Xcode*.app/Contents/Developer; do
+      if [ -n "$candidate" ] && [ -x "$candidate/usr/bin/xcodebuild" ]; then
+        developer_dir="$candidate"
+        break
+      fi
+    done
+  fi
+  if [ -n "$developer_dir" ]; then
+    export DEVELOPER_DIR="$developer_dir"
+    unset SDKROOT
+  fi
+fi
+
 exec "$appium_root/lib/appium/node_modules/appium/index.js" "$@"

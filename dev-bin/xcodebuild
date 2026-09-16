@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Run the system Xcode's `xcodebuild` from inside the Nix dev shell.
+#
+# The dev shell exports DEVELOPER_DIR=<nix apple-sdk_15> because that is the
+# variable the Nix cc-wrapper reads to pick the sysroot for every cargo/cc
+# build (see scripts/lib/system-xcode.sh and the SC23 B4 comment in
+# nix/devshell.nix). `apple-sdk_15` is SDK-only, so with it selected
+# /usr/bin/xcodebuild — itself only a `xcode-select` shim — reports
+#
+#   error: tool 'xcodebuild' not found
+#
+# and every Xcode-driven recipe, plus Appium's Mac2 driver (which builds and
+# runs the WebDriverAgentMac XCTest bundle through `xcodebuild`), is dead.
+#
+# dev-bin is first on PATH, so this shim intercepts `xcodebuild` and gives that
+# one process — and nothing else — the real Xcode toolchain:
+#
+#   * DEVELOPER_DIR is repointed at the system Xcode, so `xcodebuild` exists.
+#   * SDKROOT is UNSET, so Xcode selects its own matching SDK. Leaving the Nix
+#     SDK in place would pair an Xcode-versioned compiler with a differently
+#     versioned SDK; Objective-C tolerates that, Swift does not (it fails with
+#     `no such module 'SwiftShims'`), and the repo's Xcode projects are Swift.
+#
+# The ambient DEVELOPER_DIR/SDKROOT are untouched, so cargo keeps linking the
+# Nix-pinned SDK. tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh
+# asserts both halves of that.
+#
+# Override the Xcode selection with AH_XCODE_DEVELOPER_DIR=<...>/Contents/Developer.
+
+set -euo pipefail
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "xcodebuild: macOS only (host is $(uname -s))" >&2
+  exit 1
+fi
+
+_self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=../scripts/lib/system-xcode.sh
+. "$_self_dir/../scripts/lib/system-xcode.sh"
+
+developer_dir="$(ah_xcode_developer_dir || true)"
+if [ -z "$developer_dir" ]; then
+  {
+    echo "xcodebuild: no Xcode toolchain found."
+    echo
+    if [ -n "${AH_XCODE_DEVELOPER_DIR:-}" ]; then
+      echo "  AH_XCODE_DEVELOPER_DIR=$AH_XCODE_DEVELOPER_DIR has no usr/bin/xcodebuild."
+    else
+      echo "  The Command Line Tools ship no xcodebuild, and no /Applications/Xcode*.app"
+      echo "  provides one. Install Xcode, or point AH_XCODE_DEVELOPER_DIR at it:"
+      echo
+      echo "    export AH_XCODE_DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer"
+    fi
+  } >&2
+  exit 127
+fi
+
+exec /usr/bin/env -u SDKROOT DEVELOPER_DIR="$developer_dir" \
+  "$developer_dir/usr/bin/xcodebuild" "$@"

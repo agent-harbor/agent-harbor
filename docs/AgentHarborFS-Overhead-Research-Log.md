@@ -403,6 +403,14 @@ Learned the hard way; ignore these and you will measure noise.
 7. **Instrument the enable/disable state.** "Never engaged" and "engaged and
    didn't help" are indistinguishable without a log line; add one before
    measuring.
+8. …through **13**: see the "New measurement hazards" sections in the
+   2026-09-16 and 2026-09-17 log entries below. They cover the
+   `test-rust-package-focused`-versus-`cargo build` fingerprint thrash (now
+   fixed in the `Justfile`), workspace-wide `--all-targets` clippy filling the
+   disk, `fsutil` being unable to prove a block clone on ReFS, this repo's own
+   harness putting `TMPDIR` on the workspace volume, ReFS accounting large
+   writes lazily, the op-counters publisher's 100 ms lag, and `std::fs::copy`
+   silently block-cloning on a Dev Drive.
 
 ---
 
@@ -1192,3 +1200,586 @@ Stated so the next reader can check rather than inherit:
   unestablished. I have argued _against_ accepting it without the experiment,
   because the shim is injected under both transports and the documented
   interpose-side Cygwin failure is a different one.
+
+---
+
+### 2026-09-17 — Interpose mode becomes a mode; the Windows copy-up ladder becomes real
+
+**Machine state for everything below.** Windows 11 Pro 26200. Workspace on
+`D:` — **ReFS, and `fsutil devdrv query D:` reports "This is a trusted
+developer volume"**, i.e. a Windows 11 **Dev Drive** (2.0 TB; 103–124 GB free
+through the session). `%TEMP%` / `%LOCALAPPDATA%` on `C:` (**NTFS**). Note the
+harness itself redirects `TMPDIR`/`TEMP` to `D:/ah-temp/…`
+(`scripts/rust-test-binary-env.sh`), i.e. onto the **workspace** volume — see
+new hazard 8, it silently inverted an ablation's premise.
+
+Foreign load was present and **not** matched across configurations. Two
+separate other projects ran throughout:
+`D:\ah-codex-targets\baseline-acceptance-round10-install-root` (its own
+`cargo` / `rustc` / `cargo-nextest`, confirmed by command line), and
+`D:\ah\repro-support\active-proxy-campaign-20260916`, which **owned a live
+`agentharborfs-winfsp-host.exe` on the shared per-user mount point**
+(`C:\Users\zahary\AppData\Local\AgentHarbor\agentharborfs`) pinned to its own
+`--workspace-root`. `Win32_Processor` load sampled at 74–100 %.
+
+**No absolute wall-clock figure is reported in this entry, deliberately.**
+Every headline number is an **operation count** or a **same-run ratio** — both
+immune to CPU contention. The one place bytes-of-free-space appear, the reading
+is settle-polled and paired against its own control.
+
+---
+
+#### Task 1 — interpose mode now _is_ a mode on Windows
+
+##### The defect, restated because the fix is shaped by it
+
+`PROVED`. `crates/ah-fs-snapshots/src/agentharborfs.rs` gated its
+mode-dispatch block to `#[cfg(any(target_os = "macos", target_os = "linux"))]`.
+The Windows block therefore ran for **every** mode and **never read
+`self.mode`**: it called `ensure_process_winfsp_host` unconditionally and
+returned an `exec_path` inside `<mount>\branches\<id>\…`. `--fs-snapshots
+agentharborfs-interpose` produced a `PreparedWorkspace` identical in shape to
+`--fs-snapshots agentharborfs`.
+
+Meanwhile `ah-cli`'s `sandbox.rs` **did** read the environment
+(`interpose_device_map_enabled()`), so the two halves of one decision lived in
+two files and could only agree by accident — and they did not: with
+`AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` the launcher installed no redirect while
+the provider still spawned a host, created a branch, and left a second `FsCore`
+with an upper layer disjoint from the one serving the forwarded handles.
+
+##### The design chosen, and the tension resolved explicitly
+
+The tension is real and no Windows primitive dissolves it: **a DOS device map
+redirects a whole drive _letter_, never a _subtree_**, so the § 5.8 safety net
+necessarily taxes all out-of-workspace traffic on the workspace's drive. R3
+already refuted the user-space respelling answer and O3 explains why.
+
+What I did **not** do, and why:
+
+- **Not** flip the default posture. Turning the net off by default would make
+  `windows_sandbox_agentharborfs_interpose_does_not_leak_writes` and
+  `e2e_windows_sandbox_interpose_no_safety_net_still_isolates` the _same test_
+  — i.e. narrow existing coverage — and would remove the only line of defence
+  behind a shim whose Cygwin-`fork()` hole is still open
+  (`windows/resume_hook.rs`'s fix is `#![allow(dead_code)]`, by its own
+  admission, "because we discovered empirically that MSYS2 bash spawns its
+  children WITHOUT a CREATE_SUSPENDED + ResumeThread sync round-trip").
+- **Not** attempt either kernel-level scoping idea I considered: making `\??\D:`
+  an object _directory_ whose entries are per-top-level-name symlinks (the
+  object manager would then resolve out-of-workspace names straight to the host
+  volume), or emitting reparse points from the adapter for those names. Both
+  genuinely scope the redirect to a subtree. Both also change behaviour for the
+  **shipping** transport, and the second removes adapter mediation — and
+  therefore blacklist enforcement — for whole out-of-workspace subtrees.
+  Recorded as proposals, not attempted.
+
+What I did: **"install them only when something actually needs them," applied
+precisely.**
+
+1. Windows dispatches on `self.effective_mode()` exactly as macOS/Linux do.
+   `Auto`/`Fuse` → `prepare_windows_winfsp_workspace` (today's behaviour, moved
+   verbatim). `Interpose` → `prepare_windows_interpose_workspace`. `FSKit` → an
+   explicit error instead of silently landing on WinFsp.
+2. An interpose session mounts a WinFsp volume **iff** it installs the device
+   map, because the mount has exactly two jobs in interpose mode and both are
+   predicated on the map: it is the redirect's target, and it is where the T8
+   per-file fallback opens a declined file. The decision now lives in one
+   function, `ah_fs_snapshots::windows_interpose_safety_net_enabled`, consulted
+   by **both** the provider and the launcher.
+3. With the net off, `exec_path` is the **real workspace path**, no branch is
+   created, no host is spawned, and the cleanup token is a distinct
+   `agentharborfs:interpose-direct:` shape that `cleanup()` correctly treats as
+   having nothing to tear down.
+4. The posture is announced: the provider emits a `tracing::warn!` naming the
+   consequence in plain words whenever the override is honoured.
+
+**Isolation consequence, in plain words.** The default (net ON) posture is
+**unchanged**. In the opt-in net-OFF posture there is no second line of
+defence: a syscall that escapes the shim's hook coverage reaches the **host
+workspace** directly instead of landing in the session's overlay. That is a
+reduction in defence-in-depth, and it is now a documented **mode property** —
+`Local-Sandboxing-on-Windows.md` § 5.8 states it,
+`AgentHarborFsProvider::prepare_windows_interpose_workspace`'s doc comment
+states it, and the session logs it. Spec basis for that posture being
+permissible at all: `Local-Sandboxing-on-Windows.md:303` ("subst is NOT the
+primary isolation mechanism in `agentharborfs-interpose` mode — the shim's hook
+coverage is"), with `e2e_windows_sandbox_interpose_no_safety_net_still_isolates`
+as standing evidence that the hooks hold for the leak-test workload.
+
+##### The measurement
+
+`PROVED`. Both arms in **one run against one dedicated host**, so the
+comparison is contention-matched by construction
+(`e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely`).
+Identical in-workspace shell workload (create → `test -f` → `cat` → `ls`), two
+runs:
+
+| interpose session                      | adapter operations      | pass-through share of split-capable callbacks' **time** |
+| -------------------------------------- | ----------------------- | ------------------------------------------------------- |
+| safety net **ON** (production default) | **33 145** / **33 066** | **90.2 %** / **88.3 %**                                 |
+| safety net **OFF** (clean instrument)  | **0** / **0**           | n/a — there is no adapter                               |
+
+So the pass-through share of adapter time in an interpose session moves
+**≈ 90 % → not-applicable**, because the adapter is now _absent_ rather than
+idle. The 2026-09-16 entry's 76 % was measured on the T4 probe workload; a
+shell workload concentrates even harder on pass-through, which is the same
+conclusion with a bigger number.
+
+`33 145 → 0` is the honest way to state Task 1's effect: the default posture's
+cost is **unchanged by design**, and the configuration that was already
+available as an env flag now costs nothing at all instead of costing a host
+process, a branch, and a second `FsCore`.
+
+##### A regression I introduced, and what it teaches
+
+`PROVED`, caught by the existing suite, fixed, and worth recording because the
+proxy it exposed is the kind that holds by accident for years.
+
+`sandbox.rs` computed `needs_interpose_plumbing = agentharborfs_windows_mode
+&& workspace_path != prepared_workspace.exec_path`, using "the workspace is not
+where the child will run" as a proxy for "the shim has to redirect". That held
+only because the Windows provider _always_ returned an `exec_path` inside the
+mount. The moment interpose mode stopped mounting a volume it did not need, the
+inequality went false, the daemon was never spawned, the shim came up with
+`pipe=<unset> workdir=<unset>`, every hook fell through to NTFS, and
+`e2e_windows_sandbox_interpose_no_safety_net_still_isolates` reported a write
+leaking to the host workspace within 0.24 s.
+
+The real invariant does not mention paths: on Windows the injected shim **is**
+the redirection mechanism for every AgentHarborFS transport, so every such
+session needs the daemon and the `AGENTHARBORFS_INTERPOSE_*` environment.
+`needs_interpose_plumbing` is now just `agentharborfs_windows_mode`.
+
+##### Where the "0" came from, and one measurement bug
+
+The first run of that test reported **8** operations, not 0 — all `*_overlay`,
+none `*_passthrough`: one `open`, two `get_file_info`, two `get_volume_info`, a
+`cleanup` and a `close`. That is the **host's own readiness probe** of
+`<mount>\.agentharborfs\control`, attributed to Arm A because the counters
+publisher rewrites its snapshot only every 100 ms, so a baseline taken
+immediately after `WinFspHost::start_with_args` returns can still describe a
+moment before the probe. Fixed by taking the baseline from
+`read_op_counters_quiesced`. Recorded because it is this campaign's own hazard
+in miniature: **the number was real; the thing it measured was not what it was
+attributed to.**
+
+---
+
+#### Task 2 — the ladder, the backstore's volume, and a clone that wasn't
+
+Three defects, each of which hid the next.
+
+##### 2a. The specified ladder was not implemented (spec right, code wrong)
+
+`PROVED`. `FsCore::fd_open_windows_resolve` had one size gate returning
+`FsError::Unsupported` → `EIO`, and never consulted reflink.
+`AgentHarborFS-Core.md` § "Interpose / FD forwarding control-plane" specifies
+**clone → bounded copy → decline with `FORWARDING_UNAVAILABLE`**.
+
+Implemented as `FsCore::fd_open_copy_up`, with three properties spelled out at
+the call site because each is easy to get wrong:
+
+1. **Clone is tried first and is size-independent.** Its cost is O(metadata),
+   so `interpose.max_copy_bytes` — a budget on copied _bytes_ — must not gate
+   it. The old single size gate did exactly that.
+2. **A clone refusal is not an error.** `ReflinkError::Unsupported` (wrong
+   filesystem) and `NotEligible` (right filesystem, wrong files: cross-volume,
+   ref-count cap, integrity-stream mismatch) both mean "next rung". Only `Io` is
+   a failure.
+3. **The decline is a distinct outcome.** New `FsError::ForwardingUnavailable`,
+   carried on its own wire errno.
+
+`interpose.require_reflink` is now honoured on Windows too ("Forwarding
+Declined (Policy)"), reaching parity with the Unix ladder, which has checked it
+since it was written.
+
+**Errno choice, and a collision caught by a test rather than in production.**
+The obvious value is `ENOTSUP`/`EOPNOTSUPP` (95) — but
+`agentharborfs-daemon`'s `fs_error_to_errno` already maps
+`FsError::Unsupported` to 95, and sharing it would let an unrelated failure be
+read as "forwarding declined for this file" and be silently routed to the
+mount. The constant is therefore `EREMOTE` (66) — "object is remote", which
+reads correctly for _this file is reachable, but through the mounted volume
+rather than through a forwarded handle_. It lives in `agentharborfs-proto`
+because it is a contract between two processes, and
+`forwarding_unavailable_errno_is_unique` pins the uniqueness so a future
+`FsError` variant cannot quietly collide with it.
+
+##### 2b. The backstore was placed where reflink could never fire
+
+`PROVED` in source and by measurement. `backstore_base_dir()` always resolved
+to the **user-profile volume**; every clone primitive is intra-volume
+(`FSCTL_DUPLICATE_EXTENTS_TO_FILE` → `ERROR_NOT_SAME_DEVICE`, per
+<https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_duplicate_extents_to_file>;
+`FICLONE` → `EXDEV`; `clonefile` → `EXDEV`). On this host that is _two_
+independent reasons at once: wrong volume **and** wrong filesystem (workspace on
+ReFS `D:`, backstores on NTFS `C:`). The interpose daemon's own backstore was
+worse still — a bare `tempfile::tempdir()`, i.e. `%TEMP%`.
+
+`agentharborfs_core::config::backstore_placement_for_workspace` now returns
+`BackstorePlacement { base, clone_capable, reason }`:
+
+1. `AH_AGENTHARBORFS_BACKSTORE_BASE` still wins — but `clone_capable` reports
+   the **truth** about that location rather than assuming it.
+2. Otherwise, if the **workspace's volume** supports block cloning, the base is
+   `<volume-root>\AgentHarbor\agentharborfs-backstores`.
+3. Otherwise the per-user cache directory, with the reason recorded.
+
+The choice is `tracing::info!`-announced once per workspace, because a backstore
+that silently cannot clone is a 100× copy-up regression that looks like nothing
+at all. Detection is a new `reflink::volume_supports_block_clone(path)` — one
+`GetVolumeInformationW` against the volume root, which unlike
+`supports_reflink_cached` does **not** require the directory to exist, because
+placement by definition runs before it is created. Windows-only by design: on
+Linux/macOS the workspace and the per-user cache commonly share one filesystem
+already, there is no cheap per-filesystem capability query, and moving the tree
+would change teardown/GC assumptions for no measured gain. Nothing outside
+`config.rs` hardcodes the base path (grep-verified), so teardown/GC is
+unaffected; the interpose session's backstore is still a `TempDir`, now created
+_inside_ the chosen base.
+
+##### 2c. `try_reflink_windows` reported success while consuming a full copy
+
+`PROVED`, and this is the defect that made the other two look fixed when they
+were not. With 2a and 2b in place, `copy_up_stats::reflink_count()` said the
+clone rung had fired — and the volume's free space had dropped by exactly the
+file size.
+
+Three-point measurement inside the FSCTL path, 64 MiB source, ReFS Dev Drive:
+
+```
+free at entry             116_159_234_048
+after SetEndOfFile        116_092_125_184    (−67_108_864 — the whole file)
+after the FSCTL           116_092_092_416    (−32_768 more)
+```
+
+The FSCTL itself cost ~8 clusters — a real clone — while **pre-sizing the
+destination cost a full copy's worth of allocation**. MSDN requires the
+destination to be sized before the FSCTL, and on ReFS extending a _non-sparse_
+file physically allocates the range; the FSCTL then maps shared extents over it
+without returning what was allocated. Fixed by issuing
+[`FSCTL_SET_SPARSE`](https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_set_sparse)
+on the destination before sizing it, and clearing it afterwards (verified not to
+re-allocate) so copy-up does not hand interposed applications files carrying
+`FILE_ATTRIBUTE_SPARSE_FILE`.
+
+**Controls establishing that the measurement is sound**, same volume, same
+64 MiB payload:
+
+| operation                                                     | volume free-space delta |
+| ------------------------------------------------------------- | ----------------------- |
+| fresh write                                                   | **128.0 MB** (≈ 2×)     |
+| genuine byte copy (`ReadAllBytes` + `WriteAllBytes`)          | **128.0 MB**            |
+| `Copy-Item` (CopyFileEx — ReFS accelerated copy, i.e. clones) | **0.1 MB**              |
+| `try_reflink` **before** the sparse fix                       | **64.0 MB**             |
+| `try_reflink` **after** the sparse fix                        | **< 8 MB** (assertion)  |
+
+The 2× on a fresh write is a property of this volume, which is why the
+assertion uses a ratio rather than an absolute.
+
+Two notes for anyone repeating this:
+
+- **`fsutil` cannot prove a block clone on ReFS.** `fsutil file layout` refuses
+  ("A local NTFS volume is required for this operation"); `fsutil file
+queryExtents` returns `LCN: 0xffffffffffffffff` for every extent — ReFS does
+  not expose logical cluster numbers, so comparing LCNs between source and
+  clone, the obvious proof, is unavailable. Volume free space is the witness
+  that works.
+- **`std::fs::copy` is `CopyFileExW`, which on a ReFS Dev Drive block-clones by
+  itself.** On such a host even the _bounded copy_ rung is already O(metadata),
+  so "the clone rung fired" cannot be inferred from a fast copy-up.
+  `copy_up_stats`' two counters are what distinguish them.
+
+##### 2d. Proof that a clone, not a copy, occurred
+
+`fd_open_clones_an_over_threshold_file_and_the_clone_shares_blocks` opens a
+64 MiB lower-only file whose size is **64× `max_copy_bytes`** and asserts three
+independent things:
+
+1. the open **succeeds** (under the shipped code this was
+   `FsError::Unsupported` → `EIO`, because the only gate was the size check);
+2. `copy_up_stats::reflink_count() == 1` **and** `byte_copy_count() == 0` — our
+   code took rung 1;
+3. the volume's **free space did not move** (ceiling: one eighth of the
+   payload) — the filesystem really shared the extents.
+
+Without (3), (2) proves only that we _called_ the clone helper — which is
+exactly the trap 2c was. A second, lower-level test
+(`reflink::tests::windows_block_clone_consumes_no_additional_allocation`)
+asserts the same free-space property directly on `try_reflink`, pinning the
+primitive independently of the ladder.
+
+##### 2e. T8 is implemented on Windows, for the first time
+
+T8 needs the shim to open a _declined_ file through the mount. On Windows it
+does so **without respelling the path**: with the § 5.8 device map installed,
+passing the original call through to the unhooked API resolves it through
+`\??\<drive>` into the AgentHarborFS branch. The call is unhooked; the namespace
+is AgentHarborFS's, not the host's — which is what makes it legal under the
+"never fall back to real syscalls" invariant.
+
+That equivalence holds **only while the map is installed**, so the gate is the
+security property, and it fails closed on evidence rather than on a promise:
+the launcher hands over the drive it redirected and the NT target it redirected
+it to, **only** when it actually installed the map, and before its first
+fallback the shim calls `QueryDosDeviceW` — which resolves against the
+_calling_ process's device map — and requires an **exact** match (a prefix
+match would accept a different session's branch, or the volume root where the
+workspace subtree is not CoW-isolated at all). Implementation:
+`agentharborfs-interpose-shim/src/windows/kbp_fallback.rs`.
+
+`e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount`
+passes with three witnesses: correct bytes (length plus both ends),
+`req=KbpFallback=3` in the shim log, and `read_watched=17` on the adapter — the
+exact inverse of T4's zero on a _forwarded_ file. The pair is what pins that the
+two routes are distinguishable at all.
+
+Two knobs were needed to reach the rung on a Dev Drive host, where the clone
+rung otherwise always succeeds: `AGENTHARBORFS_DISABLE_REFLINK=1` and
+`AGENTHARBORFS_INTERPOSE_MAX_COPY_BYTES=<bytes>`. The second arrived with a DRY
+fix: four copies of the same `InterposeConfig` literal in
+`agentharborfs-daemon` (which agreed by luck) became one
+`InterposeConfig::for_interpose_session()`, which is also where both knobs are
+read and announced.
+
+---
+
+#### A `PROVED` § 5.8 coverage hole, found by the fail-closed gate refusing
+
+The session's most consequential incidental finding, and the gate found it by
+saying no.
+
+`PROVED`. A grandchild spawned through MSYS2 bash **does not have the § 5.8
+per-process device map**. From the shim's own gate log, one T8 run, two
+processes:
+
+```
+pid=20508 (bash)   D: → \Device\Volume{b803c5f8-…}\branches\ac01f66500000000   gate:device-map-live
+pid=1164  (od.exe) D: → \Device\HarddiskVolume7                                gate:device-map-mismatch
+```
+
+`\Device\HarddiskVolume7` is the **host** volume. Mechanism: § 5.8's
+process-tree coverage relies on each process binding the map to itself from the
+shim's DLL entry point, using the directory named by
+`AGENTHARBORFS_DEVICE_MAP_DIRECTORY` — but that variable is **absent from
+`agentharborfs-interpose-shim/src/windows/process_hooks.rs`'s
+`PROPAGATED_ENV_VARS`**, and that list exists precisely because "MSYS2 /
+Cygwin processes construct their own environment blocks when spawning children
+and may strip Win32 vars that aren't on their allowlist". MSYS2 strips it and
+the self-bind has no directory to bind.
+
+Consequence: for any MSYS2-spawned grandchild — which is every `gcc`, `ld`,
+`sh`, `sed` in the bench-nim workload — the § 5.8 safety net is **not in
+effect**. The shim's hooks still mediate those processes; the defence-in-depth
+does not exist. This is a sharper, **fixable** version of the residual limit
+§ 5.8 already states ("safety-net coverage equals shim-_injection_ coverage"):
+the cause is a missing allow-list entry, not a Windows limitation.
+
+**Not fixed here, deliberately.** Adding `ENV_DEVICE_MAP_DIRECTORY` to that
+list is a one-line change that _increases_ the security posture, but it also
+(a) puts every grandchild's out-of-workspace traffic on that drive through the
+adapter, so it has a real and unmeasured cost on exactly the workload this
+campaign benchmarks, and (b) changes path resolution across the whole bench
+matrix. It deserves its own decision, its own measurement and its own review —
+not a ride-along in a change about something else.
+
+What _was_ done: the two KBP-permission variables were added to
+`PROPAGATED_ENV_VARS`, which is safe precisely because the permission is not
+trusted on its own — a grandchild without the map still fails the
+`QueryDosDeviceW` check and refuses. And T8's workload was rewritten to stay
+inside the one process that _does_ have the map (`exec 3< file` applies the
+redirection to the current shell; `read` is a builtin; command substitution
+would fork a subshell and reintroduce the problem), because a test written over
+an `od`/`wc` pipeline would be asserting against this unfixed defect instead of
+against T8.
+
+`INFERRED`, and cheap to check: `AGENTHARBORFS_INTERPOSE_OVERLAY` and
+`AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL` are also absent from that list,
+while `AGENTHARBORFS_INTERPOSE_BLACKLIST` and `…_CARVEOUT` were explicitly
+added to it for exactly this reason. If MSYS2 strips them too, the M2
+overlay-cache classification is lost in grandchildren the same way the
+blacklist was before it was fixed.
+
+---
+
+#### Regression coverage, with ablation results in both directions
+
+Every fix ships with a test, and every test was re-run with its fix disabled
+(rebuilt each time).
+
+| test                                                                     | with fix | fix disabled (ablation)                                           |
+| ------------------------------------------------------------------------ | -------- | ----------------------------------------------------------------- |
+| `windows_mode_dispatch_tests::interpose_without_the_safety_net_…`        | pass     | **fail** — `exec_path` came back as `C:\…\branches\abec69da…`     |
+| `windows_mode_dispatch_tests::fskit_mode_is_rejected_on_windows`         | pass     | **fail** — FSKit silently satisfied by the WinFsp transport       |
+| `windows_mode_dispatch_tests::safety_net_recognises_every_off_spelling…` | pass     | pure predicate; no ablation applies                               |
+| `e2e_…_safety_net_off_bypasses_the_adapter_entirely`                     | pass     | **fail** — 33 145 vs 0 adapter operations _is_ the assertion      |
+| `e2e_…_no_safety_net_still_isolates` (pre-existing)                      | pass     | **failed for real** mid-session — see the regression note above   |
+| `fd_open_clones_an_over_threshold_file_and_the_clone_shares_blocks`      | pass     | **fail** — declined `Unsupported`, then copied 67 MB              |
+| `fd_open_declines_over_threshold_when_the_backstore_cannot_clone`        | pass     | **fail** — `Unsupported`, not `ForwardingUnavailable`             |
+| `fd_open_byte_copies_under_threshold_when_the_backstore_cannot_clone`    | pass     | **fail** — copy-up counters not recorded                          |
+| `fd_open_declines_under_threshold_when_require_reflink_is_set`           | pass     | **fail** — `require_reflink` ignored on Windows                   |
+| `backstore_placement_clone_capability_matches_reality`                   | pass     | **fail** — base on the user-profile volume, `clone_capable=false` |
+| `reflink::tests::windows_block_clone_consumes_no_additional_allocation`  | pass     | **fail** — 67 141 632 bytes consumed for a 67 108 864-byte file   |
+| `e2e_…_t8_declined_forwarding_falls_back_to_the_mount`                   | pass     | **fail** — workload exited 1; `KbpFallback=0`, `read_watched=0`   |
+
+Ablations applied: the ladder reverted to the bare size gate; placement forced
+to the user-profile base; `FSCTL_SET_SPARSE` replaced with an invalid control
+code; the Windows mode dispatch replaced with the unconditional WinFsp call;
+and `kbp_fallback::is_forwarding_declined` forced to `false`.
+
+One ablation failure is itself informative rather than merely red: the
+mode-dispatch ablation reached the developer's **real shared mount** and created
+two branches (`…\AgentHarbor\agentharborfs\branches\abec69cb00000023`, `…24`)
+that were not cleaned up because the test panicked first. They were left in
+place — the mount is owned by another project's live host and seven similarly
+orphaned branches from earlier sessions were already there, so reaping them is
+its own cleanup task, not something to do underneath a running foreign host.
+
+#### T4 still passes
+
+`PROVED`, unchanged assertion, unchanged tolerance (there is none — it is exact
+zero):
+
+```
+read_watched=0  write_watched=0  open_watched=0
+req=FdOpen for `t4-zero-overhead-<n>.bin` = 4      (forwarding really ran)
+open=342                                           (the adapter was live)
+```
+
+#### Regression check on the whole Windows sandbox suite
+
+`PROVED`. `just test-rust-package-focused ah-cli --test sandbox_workspace_agentharborfs_windows`
+(the § 5.7 canonical isolation detector lives in this binary, so it is the
+right gate for anything touching the provider, the launcher or the shim):
+
+```
+Summary [ 893.377s] 38 tests run: 37 passed, 1 timed out, 0 skipped
+TIMEOUT [ 720.034s] e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises
+```
+
+38 tests where the 2026-09-16 baseline had 36 — the two additions are
+`e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely`
+and `e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount`.
+
+The single timeout is **the same test, at the same budget, as the 2026-09-16
+baseline run**, where it passed alone in 512.7 s. **The budget was not raised**,
+and the cause was chased rather than assumed:
+
+1. **It is not the backstore-placement change.** Run alone, back to back, one
+   variable: default placement (workspace volume) **720.063 s TIMEOUT**;
+   `AH_AGENTHARBORFS_BACKSTORE_BASE` pointed at the pre-fix `%TEMP%` location on
+   `C:` **720.061 s TIMEOUT**. A matched pair, 2 ms apart. `PROVED` that
+   placement is not the cause.
+2. **`PROVED` environmental cause.** For the whole of this session the
+   **shared per-user mount was owned by another project's host**:
+
+   ```
+   pid 34184, started 20:32:39
+   "C:/ah-build/active-proxy-20260916\debug\agentharborfs-winfsp-host.exe"
+     "C:\Users\zahary\AppData\Local\AgentHarbor\agentharborfs"
+     "--workspace-root" "\\?\D:\ah\repro-support\active-proxy-campaign-20260916"
+   ```
+
+   Every test that calls `resolve_agentharborfs_control_path()` joins **that**
+   mount, whose overlay lower root is a **different project's tree** — so
+   in-branch reads of this test's own workspace miss. That is the condition
+   `WinFspHost::start_at_default_for_workspace`'s doc comment describes
+   ("without it ... every in-branch read miss[es]"), and this test is the only
+   one heavy enough (network `git fetch` plus a full MinGW build) for the
+   penalty to exceed its budget. Corroboration from the same runs: the two tests
+   added by this entry pass reliably in ~1-7 s precisely because they start
+   **dedicated** hosts with the correct `--workspace-root`.
+
+**No timing for this test is reported, because I do not believe one is
+obtainable on this host in this state.** The shared mount was deliberately not
+disturbed - tearing down another project's live host to get a cleaner number
+would be worse than not having the number.
+
+An earlier full-suite run in this session reported `36 passed, 1 failed,
+1 timed out` — the failure was the `needs_interpose_plumbing` regression
+described above, introduced by this work and caught by the pre-existing leak
+test. It is fixed, and the four tests that bear on it
+(`no_safety_net_still_isolates`, `safety_net_off_bypasses…`, `t8_declined…`,
+`t4_zero_overhead…`) pass together in 7.2 s.
+
+#### New measurement hazards (fold into the list)
+
+8. **`fsutil` cannot prove a block clone on ReFS.** `fsutil file layout` rejects
+   the volume; `fsutil file queryExtents` returns `LCN: 0xffff…ffff` for every
+   extent. Use volume free space, settle-polled, with a paired copy control in
+   the same run.
+9. **This repo's own harness puts `TMPDIR`/`TEMP` on the workspace volume**
+   (`scripts/rust-test-binary-env.sh` → `D:/ah-temp/<id>/run-<pid>`). A
+   `tempfile::tempdir()` backstore therefore inherits whatever the _workspace_
+   volume supports — on a ReFS Dev Drive, cloning. An ablation that used a
+   tempdir to mean "a backstore that cannot clone" silently tested the
+   opposite. Declare such conditions (`reflink::set_capability_for_tests`)
+   rather than approximating them geographically.
+10. **ReFS accounts large writes lazily.** A free-space reading taken right
+    after a big write can still describe the pre-write volume, which made a
+    genuine clone look like a copy by absorbing the payload's own delayed
+    accounting. Settle-poll (two readings 250 ms apart agreeing within 1 MiB)
+    and `sync_all` the fixture first.
+11. **The op-counters publisher lags by up to 100 ms**, so a baseline taken
+    immediately after the host reports ready can miss the host's own readiness
+    probe (8 operations: 1 `open`, 2 `get_file_info`, 2 `get_volume_info`,
+    `cleanup`, `close`). Use `read_op_counters_quiesced` for baselines too, not
+    only for final reads.
+12. **`std::fs::copy` clones on a ReFS Dev Drive** (it is `CopyFileExW`, and
+    ReFS accelerated copy block-clones). A fast copy-up is therefore not
+    evidence that the reflink rung fired.
+13. **The 2026-09-16 entry's hazard 1 is now fixed.** `build-interpose-test-binaries` now runs under
+    `{{CARGO_DEBUG_ENV}}` like the other build recipes, so alternating it with
+    `test-rust-package-focused` no longer invalidates the whole dependency
+    graph each way. That was hazard 1 in the 2026-09-16 entry's own
+    sub-list; it is now a fixed recipe rather than a note telling readers to
+    work around it.
+
+#### Pre-existing breakage noticed in passing
+
+Not caused by this work, not fixed here, recorded so the next person does not
+re-diagnose it: **`prek run clippy` fails on this tree for reasons unrelated to
+it.** The hook runs `cargo clippy --locked --workspace --tests --all-targets
+--all-features --no-deps -- -D warnings`, and under `--all-features` two
+pre-existing dead-code warnings in `crates/ah-cli/src/vm/recipe.rs` become
+errors: `PersistentVmGcArtifactRegistry::new` is never used (line 2104 binds
+`let registry: Option<PersistentVmGcArtifactRegistry> = None;`), and
+`run_vm_gc_with_format_and_stale_after` is never used. That file is untouched by
+this work (last changed in `c9d31572b`). Scoped to `ah-cli` with the same flags,
+those two are the **only** warnings; everything this entry changed
+(`agentharborfs-core`, `agentharborfs-proto`, `agentharborfs-daemon`,
+`agentharborfs-interpose-shim`, `ah-fs-snapshots`, `ah-cli`) is clippy-clean.
+The 2026-09-16 entry recorded the same situation for two lints in the
+`platform/` submodule.
+
+#### Not done, and why
+
+- **No wall-clock benchmark.** Two other projects' `cargo`/`rustc` ran
+  throughout, unmatched across configurations, and a foreign
+  `agentharborfs-winfsp-host` owned the shared mount. Quoting a 522 s-style
+  figure from this session would not be a number I believe. Everything above is
+  a count or a same-run ratio.
+- **The § 5.8 grandchild device-map hole is diagnosed but not fixed** — two
+  reasons above.
+- **The device map is still whole-drive in the default posture.** The two
+  kernel-level scoping ideas are recorded as proposals; both change the
+  **shipping** transport and the second removes adapter mediation, and
+  therefore blacklist enforcement, for whole out-of-workspace subtrees.
+- **The O4/O5 shim-injected experiment** remains the highest-value open item
+  and was not attempted here.
+
+#### Where I may be wrong
+
+- The ≈ 90 % pass-through figure is one workload on one host. The _direction_ is
+  robust (it agrees with the 2026-09-16 entry's 76 % on a different workload)
+  but the second digit is not meaningful.
+- The free-space witness assumes nothing else on `D:` allocated a comparable
+  amount inside the measured window. It is settle-polled and the signal is 8×
+  the assertion ceiling, but on a volume this busy a pathological burst could in
+  principle mask a regression. A future tightening would take the copy control
+  in the same test rather than in a sibling.
+- `FORWARDING_UNAVAILABLE_ERRNO = 66` (`EREMOTE`) is unique **today**, pinned by
+  a test that enumerates `FsError` by hand. That test must be updated when a
+  variant is added; it will fail loudly rather than silently, which is the best
+  available guarantee without making `FsError` enumerable.

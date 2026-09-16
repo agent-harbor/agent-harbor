@@ -239,22 +239,21 @@ impl Default for FsConfig {
     }
 }
 
-/// Per-user base directory that holds every workspace's default
-/// backstore.  Mirrors the platform conventions `ah_domain_types::
-/// DaemonPaths::for_current_platform` uses for the AgentHarborFS mount point
-/// and daemon socket, without taking a dependency on that crate (the
-/// core must stay usable standalone).
+/// The historical, workspace-independent backstore base: a per-user
+/// cache directory on the **user-profile volume**.  Mirrors the platform
+/// conventions `ah_domain_types::DaemonPaths::for_current_platform` uses
+/// for the AgentHarborFS mount point and daemon socket, without taking a
+/// dependency on that crate (the core must stay usable standalone).
 ///
-/// Overridable with `AH_AGENTHARBORFS_BACKSTORE_BASE` so tests — and users on
-/// machines where `%LOCALAPPDATA%` / `$HOME` live on a small volume —
-/// can relocate the whole tree with one variable.
-fn backstore_base_dir() -> PathBuf {
-    if let Ok(base) = std::env::var("AH_AGENTHARBORFS_BACKSTORE_BASE") {
-        if !base.is_empty() {
-            return PathBuf::from(base);
-        }
-    }
-
+/// This is now the **fallback**, used whenever the workspace's own volume
+/// cannot host a clone-capable backstore — see
+/// [`backstore_placement_for_workspace`] for why the workspace's volume
+/// is preferred (clone primitives are intra-volume on every platform).
+///
+/// `AH_AGENTHARBORFS_BACKSTORE_BASE` overrides the whole decision, so
+/// tests — and users whose `%LOCALAPPDATA%` / `$HOME` lives on a small
+/// volume — can relocate the tree with one variable.
+fn user_profile_backstore_base_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -297,6 +296,222 @@ fn backstore_base_dir() -> PathBuf {
     std::env::temp_dir().join("agent-harbor").join("agentharborfs-backstores")
 }
 
+/// Why [`backstore_placement_for_workspace`] chose the base directory it
+/// chose.  Recorded (and logged) so a silent fallback to a volume that
+/// cannot clone is impossible to miss — a silent fallback is exactly how
+/// the "reflink can never fire on Windows" defect survived unnoticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackstorePlacementReason {
+    /// `AH_AGENTHARBORFS_BACKSTORE_BASE` was set; the operator's choice
+    /// wins unconditionally and is not second-guessed.
+    EnvOverride,
+    /// The workspace's own volume supports block cloning, so the
+    /// backstore was placed there and copy-up can reflink.
+    WorkspaceVolumeSupportsCloning,
+    /// The workspace's volume does **not** support block cloning (e.g.
+    /// an NTFS workspace on Windows), so the per-user cache directory on
+    /// the user-profile volume is used instead.  Copy-up will byte-copy.
+    WorkspaceVolumeCannotClone,
+    /// The workspace's volume supports cloning but the per-volume
+    /// directory could not be created (permissions, read-only volume,
+    /// or it would have landed inside the workspace).  Falls back to the
+    /// per-user cache directory; copy-up will byte-copy.
+    WorkspaceVolumeUnusable,
+    /// The workspace path has no volume we can reason about (UNC share,
+    /// or a platform where per-volume placement is not implemented).
+    NoVolumeIdentified,
+}
+
+impl BackstorePlacementReason {
+    /// Short, stable token for logs and test assertions.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvOverride => "env-override",
+            Self::WorkspaceVolumeSupportsCloning => "workspace-volume-supports-cloning",
+            Self::WorkspaceVolumeCannotClone => "workspace-volume-cannot-clone",
+            Self::WorkspaceVolumeUnusable => "workspace-volume-unusable",
+            Self::NoVolumeIdentified => "no-volume-identified",
+        }
+    }
+}
+
+/// Where a workspace's backstore tree was placed, and whether copy-up
+/// can take the O(metadata) clone path from there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackstorePlacement {
+    /// Base directory holding one subdirectory per workspace.
+    pub base: PathBuf,
+    /// `true` when `base`'s volume supports block cloning **and** is the
+    /// same volume as the workspace, i.e. when
+    /// `crate::reflink::try_reflink` can actually succeed for copy-up.
+    pub clone_capable: bool,
+    pub reason: BackstorePlacementReason,
+}
+
+/// Per-process memo of the placement decision, keyed on the workspace
+/// root.  The decision involves a `GetVolumeInformationW` call and a
+/// `create_dir_all`; both are cheap but neither belongs on a hot path,
+/// and re-logging the announcement on every call would be noise.
+static PLACEMENT_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, BackstorePlacement>>,
+> = std::sync::OnceLock::new();
+
+/// Decide where `workspace_root`'s backstore tree should live, preferring
+/// a volume on which copy-up can **clone** rather than copy.
+///
+/// ## Why this is not simply "a per-user cache directory"
+///
+/// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` § "Interpose / FD
+/// forwarding control-plane" specifies copy-up as a ladder whose first
+/// rung is "**reflink/clone** (O(metadata) cost) when supported by the
+/// backstore filesystem".  Clone primitives are **intra-volume** on
+/// every platform AgentHarborFS targets:
+///
+/// - Windows `FSCTL_DUPLICATE_EXTENTS_TO_FILE` fails with
+///   `ERROR_NOT_SAME_DEVICE` across volumes —
+///   <https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_duplicate_extents_to_file>
+/// - Linux `FICLONE` fails with `EXDEV`
+/// - macOS `clonefile(2)` fails with `EXDEV`
+///
+/// So placing the backstore on a *different* volume from the workspace
+/// makes the first rung of the specified ladder **unreachable by
+/// construction**, regardless of filesystem support.  That was the
+/// shipped behaviour: [`user_profile_backstore_base_dir`] always
+/// resolves to the user-profile volume, and on a typical Windows
+/// developer box the workspace is on a second (often ReFS **Dev
+/// Drive**) volume while `%LOCALAPPDATA%` is on the NTFS system volume.
+/// Two independent reasons for reflink to be impossible, and
+/// `FsConfig::for_workspace`'s doc comment claimed the opposite.
+///
+/// ## Placement rules
+///
+/// 1. `AH_AGENTHARBORFS_BACKSTORE_BASE` always wins (operators need an
+///    escape hatch for small/full volumes). `clone_capable` still
+///    reports the truth for that location so the choice is observable.
+/// 2. Otherwise, if the **workspace's volume** supports block cloning,
+///    use `<volume-root>/AgentHarbor/agentharborfs-backstores`.
+/// 3. Otherwise (or if that directory cannot be created) fall back to
+///    the per-user cache directory, and say so.
+///
+/// The per-volume directory sits at the volume root rather than beside
+/// the workspace so it satisfies the invariant documented on
+/// [`default_backstore_root`]: **the backstore must never live inside
+/// the workspace it overlays.** Rule 3 also catches the pathological
+/// case where it would (a workspace at `D:\` or `D:\AgentHarbor`).
+pub fn backstore_placement_for_workspace(workspace_root: &Path) -> BackstorePlacement {
+    let memo =
+        PLACEMENT_MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = workspace_root.to_path_buf();
+    if let Some(hit) = memo.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return hit;
+    }
+
+    let placement = compute_backstore_placement(workspace_root);
+
+    // Announce once per workspace.  A backstore that silently cannot
+    // clone is a 100x copy-up regression that looks like nothing at all,
+    // so this is deliberately `info!`, not `debug!`.
+    tracing::info!(
+        target: "agentharborfs::backstore",
+        workspace = %workspace_root.display(),
+        base = %placement.base.display(),
+        clone_capable = placement.clone_capable,
+        reason = placement.reason.as_str(),
+        "AgentHarborFS backstore placement selected"
+    );
+
+    if let Ok(mut m) = memo.lock() {
+        m.insert(key, placement.clone());
+    }
+    placement
+}
+
+fn compute_backstore_placement(workspace_root: &Path) -> BackstorePlacement {
+    if let Ok(base) = std::env::var("AH_AGENTHARBORFS_BACKSTORE_BASE") {
+        if !base.is_empty() {
+            let base = PathBuf::from(base);
+            // Report the truth about the operator's choice rather than
+            // assuming it: an override onto a non-cloning volume is a
+            // legitimate decision, but it must not look like a cloning one.
+            let clone_capable = same_volume(&base, workspace_root)
+                && crate::reflink::volume_supports_block_clone(&base);
+            return BackstorePlacement {
+                base,
+                clone_capable,
+                reason: BackstorePlacementReason::EnvOverride,
+            };
+        }
+    }
+
+    let fallback = |reason| BackstorePlacement {
+        base: user_profile_backstore_base_dir(),
+        clone_capable: false,
+        reason,
+    };
+
+    // Per-volume placement is implemented for Windows only.  On Linux and
+    // macOS the workspace and the per-user cache commonly share one
+    // filesystem already (`$HOME` and the checkout both on the root fs),
+    // there is no cheap per-filesystem capability query (only a probe,
+    // which needs a directory that exists), and moving the backstore off
+    // `$XDG_CACHE_HOME` would change teardown/GC assumptions on those
+    // platforms for no measured gain.  Revisit with a measurement, not
+    // by symmetry.
+    if !cfg!(target_os = "windows") {
+        return fallback(BackstorePlacementReason::NoVolumeIdentified);
+    }
+
+    let Some(volume_root) = crate::reflink::volume_root(workspace_root) else {
+        return fallback(BackstorePlacementReason::NoVolumeIdentified);
+    };
+
+    if !crate::reflink::volume_supports_block_clone(&volume_root) {
+        return fallback(BackstorePlacementReason::WorkspaceVolumeCannotClone);
+    }
+
+    let candidate = volume_root.join("AgentHarbor").join("agentharborfs-backstores");
+
+    // Never let the upper layer land inside the lower layer — see
+    // `default_backstore_root`'s doc comment for the three contracts that
+    // breaks.  Only possible for a workspace at or above
+    // `<volume>\AgentHarbor`, but that is exactly the kind of edge a
+    // silent placement rule must not get wrong.
+    if candidate.starts_with(workspace_root) {
+        return fallback(BackstorePlacementReason::WorkspaceVolumeUnusable);
+    }
+
+    if let Err(e) = std::fs::create_dir_all(&candidate) {
+        tracing::warn!(
+            target: "agentharborfs::backstore",
+            candidate = %candidate.display(),
+            error = %e,
+            "Workspace volume supports block cloning but its backstore \
+             directory could not be created; falling back to the per-user \
+             cache directory (copy-up will byte-copy, not clone)"
+        );
+        return fallback(BackstorePlacementReason::WorkspaceVolumeUnusable);
+    }
+
+    BackstorePlacement {
+        base: candidate,
+        clone_capable: true,
+        reason: BackstorePlacementReason::WorkspaceVolumeSupportsCloning,
+    }
+}
+
+/// `true` when both paths resolve to the same volume, so an intra-volume
+/// clone primitive could apply.  Conservative: an unidentifiable volume
+/// (UNC, non-Windows) answers `false`.
+fn same_volume(a: &Path, b: &Path) -> bool {
+    match (
+        crate::reflink::volume_root(a),
+        crate::reflink::volume_root(b),
+    ) {
+        (Some(x), Some(y)) => x.as_os_str().eq_ignore_ascii_case(y.as_os_str()),
+        _ => false,
+    }
+}
+
 /// The default HostFs backstore root for `workspace_root`.
 ///
 /// **The backstore must never live inside the workspace it overlays.**
@@ -324,7 +539,23 @@ fn backstore_base_dir() -> PathBuf {
 /// short BLAKE3 digest of the absolute workspace path.  The name keeps the
 /// directory greppable for humans; the hash keeps two same-named
 /// workspaces (`~/a/project` and `~/b/project`) from colliding.
+///
+/// `<base>` is chosen by [`backstore_placement_for_workspace`], which
+/// prefers the workspace's own volume when that volume supports block
+/// cloning so the specified reflink rung of copy-up is actually
+/// reachable.  Call that function directly when you need to know
+/// *whether* cloning is possible, not just where the tree lives.
 pub fn default_backstore_root(workspace_root: &Path) -> PathBuf {
+    backstore_placement_for_workspace(workspace_root)
+        .base
+        .join(backstore_leaf_for_workspace(workspace_root))
+}
+
+/// The per-workspace leaf directory name used under a backstore base.
+/// Split out so the session-private interpose backstore
+/// (`ah-cli`'s `spawn_windows_interpose_daemon`) can reuse the same
+/// naming scheme under the same base.
+pub fn backstore_leaf_for_workspace(workspace_root: &Path) -> String {
     let key = workspace_root.to_string_lossy();
     // Windows paths are case-insensitive and mix separators; fold both so
     // `D:\ws` and `d:/ws` share one backstore instead of silently forking
@@ -355,7 +586,7 @@ pub fn default_backstore_root(workspace_root: &Path) -> PathBuf {
         .take(48)
         .collect();
 
-    backstore_base_dir().join(format!("{leaf}-{hash}"))
+    format!("{leaf}-{hash}")
 }
 
 impl FsConfig {
@@ -377,8 +608,16 @@ impl FsConfig {
     /// - **HostFs backstore** at [`default_backstore_root`] — a per-user,
     ///   per-workspace directory OUTSIDE the workspace
     ///   (`prefer_native_snapshots = true`), so upper-layer writes land on a
-    ///   real filesystem and the reflink/clonefile/block-clone optimization
-    ///   in `crate::reflink` can actually fire.
+    ///   real filesystem.  [`backstore_placement_for_workspace`] puts that
+    ///   directory on the **workspace's own volume** when that volume
+    ///   supports block cloning, which is what makes the
+    ///   reflink/clonefile/block-clone optimization in `crate::reflink`
+    ///   reachable at all: every clone primitive is intra-volume, so a
+    ///   backstore on a different volume from the workspace can never
+    ///   clone no matter what filesystem it sits on.  When the workspace
+    ///   volume cannot clone, placement falls back to the per-user cache
+    ///   directory and says so in its
+    ///   [`BackstorePlacement::reason`] — copy-up then byte-copies.
     /// - **Overlay enabled** with `lower_root = <workspace_root>`, so the
     ///   user's source tree is visible read-through and per-branch
     ///   divergence is materialized into the backstore.
@@ -764,11 +1003,88 @@ impl Default for InterposeConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            max_copy_bytes: 64 * 1024 * 1024, // 64MB
+            max_copy_bytes: DEFAULT_INTERPOSE_MAX_COPY_BYTES,
             require_reflink: false,
             allow_windows_reparse: false,
             safety_net_subst: true,
         }
+    }
+}
+
+/// `interpose-max-copy-bytes` default: the byte budget for the
+/// **bounded copy** rung of the copy-up ladder in
+/// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`
+/// § "Interpose / FD forwarding control-plane". Files larger than this
+/// are only forwardable via the clone rung; beyond that, forwarding is
+/// declined with `FORWARDING_UNAVAILABLE`.
+pub const DEFAULT_INTERPOSE_MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+impl InterposeConfig {
+    /// The configuration an interpose-serving daemon should use.
+    ///
+    /// Exists because four `InterposeConfig` literals had been copied
+    /// across `agentharborfs-daemon`'s `FsConfig` constructors; they
+    /// agreed by luck, and a fifth would have to be found by grep. It
+    /// also gives the two knobs below a single place to be honoured.
+    ///
+    /// ## Knobs
+    ///
+    /// - `AGENTHARBORFS_INTERPOSE_MAX_COPY_BYTES` — the bounded-copy
+    ///   budget in bytes. Lowering it is how a test reaches the
+    ///   `FORWARDING_UNAVAILABLE` rung
+    ///   (`AgentHarborFS-Core-Testing.md` T8) without producing a
+    ///   multi-gigabyte fixture; raising it trades memory-bandwidth for
+    ///   forwarding coverage on a backstore that cannot clone.
+    /// - `AGENTHARBORFS_INTERPOSE_REQUIRE_REFLINK` — refuse to pay
+    ///   O(bytes) for copy-up at all ("Forwarding Declined (Policy)").
+    ///
+    /// Both announce themselves on stderr when set, so a run whose
+    /// behaviour was altered by the environment says so rather than
+    /// looking like a code change.
+    pub fn for_interpose_session() -> Self {
+        let mut cfg = Self {
+            enabled: true,
+            ..Self::default()
+        };
+
+        if let Ok(raw) = std::env::var("AGENTHARBORFS_INTERPOSE_MAX_COPY_BYTES") {
+            match raw.trim().parse::<u64>() {
+                Ok(bytes) => {
+                    tracing::info!(
+                        target: "agentharborfs::interpose",
+                        max_copy_bytes = bytes,
+                        default = DEFAULT_INTERPOSE_MAX_COPY_BYTES,
+                        "AGENTHARBORFS_INTERPOSE_MAX_COPY_BYTES override in effect"
+                    );
+                    cfg.max_copy_bytes = bytes;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "agentharborfs::interpose",
+                        value = %raw,
+                        error = %e,
+                        "ignoring unparseable AGENTHARBORFS_INTERPOSE_MAX_COPY_BYTES"
+                    );
+                }
+            }
+        }
+
+        if let Ok(raw) = std::env::var("AGENTHARBORFS_INTERPOSE_REQUIRE_REFLINK") {
+            let on = !matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "off" | "no" | "disabled"
+            );
+            if on {
+                tracing::info!(
+                    target: "agentharborfs::interpose",
+                    "AGENTHARBORFS_INTERPOSE_REQUIRE_REFLINK is set — copy-up will \
+                     decline rather than byte-copy"
+                );
+            }
+            cfg.require_reflink = on;
+        }
+
+        cfg
     }
 }
 

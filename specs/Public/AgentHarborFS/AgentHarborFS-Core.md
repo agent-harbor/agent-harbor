@@ -64,22 +64,38 @@ Core provides `fd_open(req)` which **always materializes an upper entry** for in
 - **Per-file fallback (KBP only, never real syscalls)**: When forwarding is declined for **one particular file** — the bounded case above, and the only case — the shim falls back to the **mounted AgentHarborFS volume (KBP)** for that file (see [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) T8). This is a per-open decision _inside_ interpose mode; it is **not** a statement that the mounted-adapter transport is a fallback for the interpose transport, nor a ranking of the two. On Windows the mounted (WinFsp) transport is the one intended for end users — see [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1. Either way the file still routes through AgentHarborFS and maintains sandbox semantics. **Critical:** The shim must **never** fall back to real (unhooked) syscalls, as this would break sandbox isolation. If the AgentHarborFS server is unreachable, the shim must fail the operation with an error (e.g., `EIO`), not bypass to the real filesystem. See [AgentHarborFS.md: Interpose Mode Critical Requirements](AgentHarborFS.md#interpose-mode-critical-requirements) for the full invariants.
   Core maintains path ↔ handle bookkeeping for snapshots/branch isolation and validates path ops (`rename/unlink/chmod/...`) via control messages.
 
-> **Implementation status (2026-09-16): the Windows resolver does not implement
-> this ladder, and the spec above is the side that is right.**
+> **Implementation status (2026-09-17): the Windows ladder is implemented.**
 > `FsCore::fd_open_windows_resolve` (`crates/agentharborfs-core/src/vfs.rs`)
-> never consults reflink at all, and its single size gate returns
-> `FsError::Unsupported` → `EIO` instead of `FORWARDING_UNAVAILABLE`. There is
-> no `FORWARDING_UNAVAILABLE` on the Windows wire — the constant exists only in
-> the Unix shim. Consequences: a first interposed open of a lower-only
-> workspace file larger than `interpose-max-copy-bytes` (default 64 MiB) is a
-> hard error rather than a per-file KBP fallback, and
-> [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) **T8 is
-> therefore unimplementable on Windows as written**. Separately, the reflink
-> branch is unreachable in practice on Windows for a different reason: the
-> backstore root is always placed on the user-profile volume, and Windows block
-> cloning is intra-volume, so any workspace on another volume can never reflink
-> regardless of filesystem support. See
-> `docs/AgentHarborFS-Overhead-Research-Log.md` (2026-09-16 entry).
+> now runs the full ladder via `FsCore::fd_open_copy_up`: clone first and
+> **size-independently** (its cost is O(metadata), so `interpose-max-copy-bytes`
+> — a budget on copied _bytes_ — must not gate it), then bounded copy, then
+> decline. The decline is `FsError::ForwardingUnavailable`, distinct from
+> `FsError::Unsupported`, and travels on its own wire errno
+> (`agentharborfs_proto::FORWARDING_UNAVAILABLE_ERRNO`) so the shim can tell
+> "open this one file through the mount" from "fail the call". On Windows the
+> shim reaches the mount by letting the _original_ path through to the unhooked
+> API: with the §5.8 device map installed that path resolves through `\??\<drive>`
+> into the AgentHarborFS branch, so the call is unhooked but the namespace is
+> AgentHarborFS's, never the host's. That fallback is gated on a positive,
+> in-child `QueryDosDeviceW` check that the redirect is live and **fails closed**
+> otherwise — see `agentharborfs-interpose-shim`'s `windows::kbp_fallback`.
+> [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) **T8 is now
+> implemented** as
+> `e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount`.
+>
+> The reflink rung was also unreachable on Windows for an independent reason
+> that is now fixed: the backstore root was always placed on the user-profile
+> volume while Windows block cloning is intra-volume, so any workspace on
+> another volume could never clone regardless of filesystem support.
+> `agentharborfs_core::config::backstore_placement_for_workspace` now prefers
+> the **workspace's own volume** when that volume supports block cloning
+> (ReFS, including a Windows 11 Dev Drive) and reports which it chose, so a
+> fallback to a non-cloning volume is observable rather than silent. A third,
+> subtler defect was found while proving the clone: `try_reflink_windows`
+> reported success while consuming a full copy's worth of allocation, because
+> on ReFS `SetEndOfFile` physically allocates the pre-sized destination and the
+> FSCTL never returns it. The destination is now marked sparse before sizing.
+> See `docs/AgentHarborFS-Overhead-Research-Log.md` (2026-09-17 entry).
 
 **Why reads also require upperization in interpose mode**:
 
