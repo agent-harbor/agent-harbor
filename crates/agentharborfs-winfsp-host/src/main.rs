@@ -15,6 +15,14 @@ use std::path::PathBuf;
 /// Compiled on every platform so its unit tests run everywhere, but only
 /// *called* from the Windows adapter — the crate has no filesystem
 /// implementation elsewhere (`main` bails immediately off Windows).
+///
+/// That deliberate split is exactly what `dead_code` reports off Windows:
+/// the counters, the `OpClass` variants, and `OpTimer` have no caller on a
+/// non-Windows build and cannot have one, because the only call sites live
+/// behind `#[cfg(target_os = "windows")]` below. The allow is scoped to the
+/// platforms where that is true rather than blanket-applied, so a genuinely
+/// dead item on Windows — the platform that ships — is still reported.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod op_counters;
 
 #[cfg(target_os = "windows")]
