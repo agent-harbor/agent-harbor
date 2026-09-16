@@ -15,6 +15,11 @@ pub mod merge;
 pub mod paths;
 pub mod provenance;
 pub mod schema;
+// Shared with `build.rs` via `#[path = "src/schema_gate.rs"]`: the build script
+// generates `specs/config.schema.expected.json` and this module decides whether
+// the checked-in copy still matches. It lives in `src/` so it can be unit-tested
+// (a build script cannot be).
+pub mod schema_gate;
 
 pub use provenance::{Scope, Scope::*};
 pub use schema::SchemaRoot;

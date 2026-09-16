@@ -168,7 +168,12 @@ repos:
 
       - id: milestone-lint
         name: Lint milestone/status org files
-        entry: cargo run -q -p ah-cli --bin ah -- lint
+        # `--locked` keeps this gate from resolving the graph into Cargo.lock.
+        # The lock is cross-platform and Windows is the host most likely to
+        # normalize target-only edges, so the flag matters most here. Keep it in
+        # lockstep with the Nix config's milestone-lint hook; both are enforced
+        # by `scripts/check_rust_gates_locked.py`.
+        entry: cargo run --locked -q -p ah-cli --bin ah -- lint
         language: system
         pass_filenames: true
         files: '\.(milestones|plan|status)\.org$'

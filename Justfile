@@ -349,6 +349,36 @@ ci-all:
     just ci-pjdfstest
     just ci-backstore-macos
 
+# Diagnostic, on demand only: run the hooks under a tracked-file drift watcher.
+#
+# Use this when `prek run --all-files` reports
+#
+#     files were modified by this hook
+#
+# but names no file, and a re-run passes. prek's own `--show-diff-on-failure`
+# cannot diagnose that: it runs `git diff` once, AFTER the whole run, so a
+# write-then-restore prints nothing. The watcher polls prek's exact diff command
+# while the run happens and lstat-sweeps the tracked set every second, so a
+# transient write is caught in the act with a filename, a timestamp, and the
+# processes that were alive at that instant.
+#
+# Output goes to `target/prek-watch/<timestamp>/` (gitignored): `watch.log`
+# interleaves the hook output with DIFF/STAT records, and each drift transition
+# also lands as a `drift-NNN.patch`. See the script's module docstring for how to
+# read it -- the short version is "scroll up from a DIFF line to the nearest OUT
+# line to learn which hook was running".
+#
+# Costs ~15% of one core and passes prek's exit code through unchanged. It is
+# NOT part of `just ci-lint`; run it only when chasing this failure.
+#
+# Start from a clean tree: a dirty one still works (drift is a transition) but
+# the watcher will say so, and prek's own detection is less trustworthy there.
+
+# Run the prek hooks under the tracked-file drift watcher (diagnostic)
+prek-watched *args:
+    python3 scripts/watch-tracked-file-drift.py -- \
+        {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files {{args}}
+
 # Match the lint job in .github/workflows/ci.yml
 ci-lint:
     yarn install
@@ -1990,6 +2020,27 @@ legacy-publish-gem:
 # Validate all JSON Schemas with ajv (meta-schema compile)
 conf-schema-validate:
     scripts/conf-schema-validate.sh
+
+# `specs/config.schema.expected.json` is a GENERATED artifact that is checked in
+# on purpose: it is the reviewable record of the `ah` configuration surface, and
+# a schema change should show up as a diff in a pull request.
+#
+# `crates/config-core/build.rs` renders it from the `SchemaRoot` mirror it
+# carries and VERIFIES the checked-in copy on every build. A mismatch fails the
+# build and names this recipe; the build script deliberately does NOT rewrite the
+# file on its own, because a build script that edits a tracked file turns every
+# cargo-invoking pre-commit hook into a source of "files were modified by this
+# hook" — a worktree mutation the developer never asked for and cannot attribute.
+#
+# Run this after changing the configuration surface, then review and commit the
+# resulting diff. Equivalent to `AH_UPDATE_GENERATED=1 cargo build -p config-core`;
+# `AH_UPDATE_GENERATED` is the same opt-in `ah-domain-types` uses for its
+# generated TypeScript view.
+
+# Regenerate the checked-in config JSON Schema (specs/config.schema.expected.json)
+regen-config-schema:
+    AH_UPDATE_GENERATED=1 cargo build --locked -p config-core
+    @git --no-pager diff --stat -- specs/config.schema.expected.json
 
 # Check TOML files with Taplo (uses schema mapping if configured)
 conf-schema-taplo-check:

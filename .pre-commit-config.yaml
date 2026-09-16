@@ -154,11 +154,32 @@ repos:
 
       - id: verify-rust-gates-locked
         name: verify Rust gates preserve Cargo.lock
+        # The guard covers every lock-writing cargo subcommand in every hook of
+        # BOTH hook configurations, plus the `just` recipes those hooks delegate
+        # to — so the Windows config and the Justfile belong in this list. It
+        # was previously clippy-only, which is how `cargo build -p ah-cli` in the
+        # two milestone hooks stayed unlocked: an unlocked resolve rewrites the
+        # cross-platform Cargo.lock mid-run, and prek reports that as "files were
+        # modified by this hook".
         entry: >-
           bash -c 'python3 -m unittest scripts/test_check_rust_gates_locked.py &&
           exec python3 scripts/check_rust_gates_locked.py'
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        pass_filenames: false
+
+      - id: verify-drift-watcher-is-passive
+        name: verify the drift watcher does not write to the repository
+        # `just prek-watched` polls `git diff` at 5 Hz while prek is running.
+        # `git diff` refreshes and REWRITES the index as a side effect, and
+        # `--no-optional-locks` — which the script used to rely on — is honoured
+        # by `git status` but is not implemented for `git diff`. An observer that
+        # writes to the tree it is diagnosing manufactures the very "files were
+        # modified by this hook" failure it exists to explain, so the reads go
+        # through a private `GIT_INDEX_FILE` copy and that stays tested.
+        entry: python3 -m unittest scripts/test_watch_tracked_file_drift.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/watch-tracked-file-drift\.py|scripts/test_watch_tracked_file_drift\.py)$
         pass_filenames: false
 
       - id: verify-rustfmt-wrapper
@@ -490,8 +511,15 @@ repos:
           #      binary accepts.
           # A no-op incremental build costs ~2s, which is the right price for a
           # gate that is otherwise not gating.
+          #
+          # `--locked` for the same reason the clippy hook carries it: the
+          # committed lock is cross-platform, and a hook that resolves the graph
+          # without it is free to normalize target-only edges into Cargo.lock
+          # mid-run. prek compares the worktree against the pre-run index after
+          # every hook, so such a write is reported as "files were modified by
+          # this hook" on a checkout the developer never touched.
           AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
-          cargo build -p ah-cli --bin ah >/dev/null
+          cargo build --locked -p ah-cli --bin ah >/dev/null
           exec "$AH_BIN" lint "$@"
           ' --
         language: system
@@ -521,8 +549,10 @@ repos:
           # Same resolution as the milestone-lint hook above, and for the same
           # reason: a stale ./target/debug/ah shadowed the real binary under
           # $CARGO_TARGET_DIR, so this gate ran code that predated its own rules.
+          # `--locked` for the same reason too: no gate may rewrite the
+          # cross-platform Cargo.lock as a side effect of resolving the graph.
           AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
-          cargo build -p ah-cli --bin ah >/dev/null
+          cargo build --locked -p ah-cli --bin ah >/dev/null
           exec "$AH_BIN" lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
           ' --
         language: system
