@@ -921,16 +921,48 @@ consent, or activation authority. Advisory installed provenance sidecars are not
 fresh cryptographic evidence; EX18 installation/activation must revalidate its
 current hard checks and persist authenticated grants separately.
 
-The current `AH/extra/publish/v1` signature binds the version tuple, **not the
-publisher account string**. Existing CLI and REST callers can share one persisted
-signing seed across distinct account designations. Thus the returned account is
-the registry-selected designation whose key verified, not an independently
-account-signed claim. Duplicate publisher IDs in the trust anchor fail closed,
-including duplicates with identical keys; distinct IDs may still share a key.
-Before issuing account-bound capability grants, EX18 must add explicitly
-account-authenticated evidence and keep legacy tuple-only verification ineligible
-for that stronger authority. Legacy byte verification and staging remain useful
-without silently promoting their evidence level.
+New publications use the account-authenticated signature domain
+`AH/extra/publish/v2`. The signed message is that ASCII domain followed by the
+four fields `(publisher_account, name, version, content_hash)`, in that order.
+Each field is its UTF-8 byte length as an unsigned 64-bit big-endian integer,
+followed by the exact UTF-8 bytes. The signing scheme is independent of the
+payload hash's v1/v2 framing: even a skill-only bundle with a legacy content
+address receives a new account-authenticated signature when published today.
+
+`publisher.toml` declares `signature_scheme = "AH/extra/publish/v2"`. Verification
+uses exactly that scheme, never tries several domains, and rejects unknown
+schemes, unknown fields, duplicate fields, and malformed selectors. Removing a
+v2 selector or changing it to v1 cannot make the v2 signature verify. V2's
+advisory `name`, `version`, and `content_hash` must agree with the recomputed
+captured identity; they never replace it as the byte authority. The account
+selects its public key from the trusted registry and is itself in the signed
+message. Relabeling account A as account B fails even when both accounts
+legitimately share one key. Duplicate publisher IDs in the trust anchor still
+fail closed, including duplicates with identical keys; distinct IDs may share
+a key, as existing CLI and REST callers support.
+
+The legacy public signing/verification APIs retain the
+`AH/extra/publish/v1` domain and the length-framed three-field tuple
+`(name, version, content_hash)`. A missing scheme selector means this historical
+format only; an explicit `AH/extra/publish/v1` selector also selects it. Genuine
+legacy signatures still verify and stage the captured bytes, and their sidecar
+identity fields retain the old advisory-only lookup behavior. They authenticate
+the key and tuple, **not the account label**. `VerifiedArtifact::publisher_id()`
+therefore remains a registry-selected label. The separate
+`authenticated_publisher_id()` accessor returns an account only for verified v2
+evidence, and returns `None` for v1 even when its key is also used by v2
+publishers. Legacy evidence cannot be promoted to account-bound capability
+consent. Historical UI artifacts with incomplete payload coverage remain
+rejected regardless of the signature scheme.
+
+Both Extra schemes use strict Ed25519 verification, deliberately rejecting
+weak-key and non-canonical forgeries rather than preserving permissive legacy
+acceptance. Valid legacy signature bytes remain compatible. This follows
+[the pinned verifier's strict-verification contract](https://docs.rs/ed25519-dalek/2.2.0/ed25519_dalek/struct.VerifyingKey.html#method.verify_strict);
+unrelated vault credential-provenance signing and verification are unchanged.
+Account authentication alone does not authenticate a REST approver, persist a
+grant, validate current activation, or make installation transactional; those
+remain separate EX18 integration requirements.
 
 Registry and installed-store revocation readers share the bounded no-follow
 file boundary. The caller supplies the trusted parent directory; the final

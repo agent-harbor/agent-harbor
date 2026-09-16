@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Obtain parent acceptance and publish the independently reviewed CI-purpose documentation lint repair with the accepted payload and upstream-sync commits, then implement account-authenticated evidence before persisted grants and install/runtime integration; retain Unix and full-suite/CI qualification as open gates.
-  :last_updated: 2026-09-16
-  :current_milestone: EX18b
-  :executive_summary: EX18b passes 106 native tests and 24 semantic mutation probes; the actual broad run has 375 root failures/timeouts and 579 platform passes. Unix/full-suite-green/CI qualification remains open. EX18 and Active Proxy M0–M14 are not complete.
+  :next_steps: Publish the reviewed EX18c candidate and land only after required CI; diagnose the existing macOS registration failure, sync upstream and qualify the current root/platform epoch. Then implement authenticated persisted grants and install/runtime integration. Unix/full-suite gates remain open.
+  :last_updated: 2026-09-17
+  :current_milestone: EX18c
+  :executive_summary: EX18c review: 112 Extras, 14 crypto, five consumers and nine mutant kills; full-suite/Unix/CI and grant integration remain open.
   :END:
 
 * Introduction
@@ -823,3 +823,286 @@
     - [ ] Finish authenticated grants/policies, typed part adapters, CLI/REST,
       atomic installation and runtime/broker projection. EX18 remains open;
       this prerequisite slice does not close any original campaign milestone.
+
+** EX18c: Account-Authenticated Extra Signatures and Strict Verification
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: EX18b
+   :END:
+
+*** Deliverables
+    - [x] Preserve valid legacy public signing bytes and APIs, adding explicitly
+      named account-bound methods with a distinct v2 domain and byte framing.
+    - [x] Publish v2; verify only the declared strict sidecar scheme, requiring
+      v2 advisory identity agreement with captured bytes and rejecting relabeling.
+    - [x] Distinguish legacy unsigned account labels from v2 authenticated
+      accounts in private immutable verification evidence without granting authority.
+    - [x] Use strict Ed25519 verification for both Extra schemes without changing
+      unrelated vault credential-provenance semantics or crypto dependencies.
+    - [x] Complete author package, consumer, lint and normal native-hook checks,
+      explicitly retaining the unchanged full-spec and optional path-check failures.
+    - [x] Complete separate semantic mutation review with nine compiled runtime
+      kills, exact production restoration and complete restored package tests.
+    - [ ] Complete current root/platform, supported Unix and required
+      protected-dev CI qualification before milestone acceptance.
+
+*** Verification
+    - test_name: test_extra_signature_independent_v1_v2_and_utf8_vectors
+      file: crates/ah-vault-crypto/tests/extra_signatures.rs
+      description: Fixed independently generated Node/OpenSSL vectors verify legacy bytes, v2 account binding and UTF-8 byte-length framing without needing Node at runtime.
+      status: passing (author native Windows)
+    - test_name: test_extra_weak_key_control_is_permissive_but_both_production_schemes_reject
+      file: crates/ah-vault-crypto/tests/extra_signatures.rs
+      description: A real identity-point forgery passes pinned dalek ordinary verification for both domains but fails both production Extra verification APIs; genuine signatures still pass.
+      status: passing (author native Windows)
+    - test_name: test_account_signature_rejects_same_key_relabel_and_accepts_both_real_publishers
+      file: crates/ah-extras/tests/account_signatures.rs
+      description: The real registry accepts two legitimate same-key publishers but refuses relabeled account evidence before staging.
+      status: passing (author native Windows)
+    - test_name: test_account_signature_selector_rejects_unknown_duplicate_missing_and_downgrade
+      file: crates/ah-extras/tests/account_signatures.rs
+      description: Strict sidecar selection refuses ambiguous or unsupported schemes and cross-domain/downgrade signatures without a try-both fallback.
+      status: passing (author native Windows)
+    - test_name: test_account_signature_registry_rejects_weak_key_forgery_in_legacy_and_v2
+      file: crates/ah-extras/tests/account_signatures.rs
+      description: Both real filesystem registry paths reject weak-key forgeries before staging and retain genuine positive controls.
+      status: passing (author native Windows)
+    - test_name: just test-rust-package-focused ah-extras --locked --retries 0
+      file: Justfile
+      description: Complete current ah-extras package, not the previous EX18b verdict.
+      status: passing (author native Windows; 112 passed, zero skipped)
+    - test_name: just test-rust-package-focused ah-vault-crypto --locked --retries 0
+      file: Justfile
+      description: Complete crypto package with ordinary credential tests and all four new retained-log Extra signature tests.
+      status: passing (author native Windows; 14 passed, zero skipped)
+    - test_name: just test-rust-package-focused ah-vault-sync-client --test shared_object_sync --locked --retries 0
+      file: Justfile
+      description: Real shared-object provenance push/pull and tamper-rejection consumer against a hermetic mock platform; one test selected and executed.
+      status: passing (author native Windows; one passed, zero skipped)
+    - test_name: just test-rust-package-focused ah-rest-server --test extras_rest_lifecycle --test extras_marketplace_browse --locked --retries 0
+      file: Justfile
+      description: Real HTTP Extras publish/verify/install lifecycle and browse consumers; this is not a full server-package claim.
+      status: passing (author native Windows; four passed, zero skipped)
+    - test_name: just test-rust
+      file: Justfile
+      description: Current-source root and separate platform qualification; previous-source evidence remains historical, not a current pass.
+      status: pending
+
+*** Implementation Details
+    The author starts at signed, reviewed and published PR546 head
+    =5714b127bc1cbb72560621b70c606bfef26119cd=. Required CI remains open; no
+    protected-mainline merge is claimed. This slice builds on EX18b's reviewed
+    code without closing its remaining full-suite/Unix gates.
+
+    New =sign_extra_for_account= / =verify_extra_for_account= and publisher
+    wrapper methods sign =AH/extra/publish/v2= plus four u64-big-endian-length
+    framed UTF-8 fields: account, name, version and captured content hash. The
+    legacy public v1 methods retain their three-field framing and valid wire
+    bytes. Strict verification rejects weak-key forgeries for both Extra
+    schemes; unrelated vault credential verification remains unchanged.
+    Missing selector means genuine v1 only, explicit unknown schemes and
+    duplicate/unknown sidecar fields reject, and there is no scheme fallback.
+    Only v2 evidence yields =authenticated_publisher_id()=; v1 labels remain
+    useful for display but cannot become account-bound grant authority.
+
+    Author evidence is retained under =D:/ah/repro-support/=. Complete crypto
+    package: =ex18c-author-crypto-initial-20260916.log=, 7898 bytes, 14/14 pass
+    with zero skips. Fixed v1/v2/UTF-8 vectors come from an independent native
+    Node/OpenSSL signer, not this implementation. The weak-key control really
+    executes pinned dalek ordinary verification and passes, then asserts strict
+    production rejection. Every new test retains a unique full diagnostic log
+    under the Cargo target. This is not independent mutation-review evidence.
+
+    Native verification uses the unified Cargo target/build directory
+    =C:/ah-build/active-proxy-20260916/build=, its =debug= helper directory on
+    PATH, and =AH_TEST_TMPDIR_BASE=D:/ah-ap-native-20260916=. The exact author
+    process-local reproduction helper is =ex18c-author-native-20260916.ps1=.
+    Test recipes, guards, retries and timeouts are unchanged. No source changes
+    are made to platform or unrelated workspaces. Earlier broad reports remain
+    preserved; a package-only pass is not a new full-suite-green verdict.
+
+    Complete current =ah-extras= passes 112/112, zero skipped, including all six
+    new registry tests: =ex18c-author-extras-initial-20260916.log=, 29246 bytes.
+    Its preserved JUnit is =ex18c-author-extras-initial-junit-20260916.xml=,
+    24381 bytes, SHA256
+    =061F4D1F2442D049A42BD49F468DD115943BF750198BA9EED815CCF17BB0D6F7=
+    (113 cases including one setup case). The real
+    =ah-vault-sync-client --test shared_object_sync= consumer passes its one
+    selected case, zero skipped: =ex18c-author-vault-consumer-20260916.log=,
+    5884 bytes. Strict =cargo clippy --locked -p ah-extras -p ah-vault-crypto
+    --all-targets -- -D warnings= passes in
+    =ex18c-author-clippy-initial-20260916.log=, 3843 bytes; the unchanged
+    sqlx-postgres 0.8 future-compatibility advisory remains informational.
+    Scoped Prettier, uncached CSpell and Markdown checks pass in
+    =ex18c-author-scoped-specs-20260916.log=, 247 bytes. Full =just lint-specs=
+    exits 1 at exactly the same three unchanged vendor README MD009/MD047
+    diagnostics: =ex18c-author-full-specs-20260916.log=, 42791 bytes. Later
+    phases of that failed full-spec gate do not execute.
+
+    The two selected REST targets, =extras_rest_lifecycle= and
+    =extras_marketplace_browse=, pass four actual cases across two binaries,
+    zero skipped: =ex18c-author-rest-consumers-20260916.log=, 12223 bytes. The
+    lifecycle traverses real HTTP publishing, signed registry verification and
+    installation, while the three browse cases cover populated, filtered and
+    empty registries. These are focused consumer results, not a full REST-server
+    package verdict. Actual package Rustfmt check passes with exit 0 and no
+    diagnostic output: =ex18c-author-format-check-20260916.log=, zero bytes.
+    Cargo manifests and both lockfiles are unchanged.
+
+    A freshly built source CLI with =ah lint --check-tests --check-paths=
+    passes the campaign plan but fails =Extras.milestones.org= with 38 existing
+    path diagnostics: 31 older quoted/wrapped source references and seven
+    future, still-unimplemented test paths. All 38 diagnostic source lines
+    were checked to exist verbatim in the =5714b127bc= HEAD version; no new
+    EX18c pointer failed. Full optional-check evidence is
+    =ex18c-author-org-detailed-20260916.log=, 2744 bytes. The separate detailed
+    campaign-only invocation passes in =ex18c-author-org-campaign-20260916.log=,
+    91 bytes. These optional path-check failures remain explicit rather than
+    weakening future requirements or calling the combined check successful.
+
+    All applicable unchanged native Windows hooks pass against exactly the
+    eight staged EX18c paths, including actual root and platform Clippy, fresh
+    CLI structural Org checking, and SPDX: =ex18c-author-native-hooks-20260916.log=,
+    1539 bytes. Eight hooks have no applicable files; no applicable check was
+    disabled. Hooks made no file edits. As in the preceding epoch, the native
+    cargo-fmt error-206 fallback is not global-format evidence; the actual
+    two-package Rustfmt check above is the package formatting proof. Pre-hook
+    source/index evidence is retained in
+    =ex18c-author-pre-hook-final-input-20260916.patch= and
+    =ex18c-author-pre-hook-final-input-hashes-20260916.log=.
+    Final ledger-only validation is recorded separately in
+    =ex18c-author-final-ledger-20260916.log=. The author does not commit or claim
+    independent mutation review, current broad-suite qualification, or milestone
+    closure. The exact base and platform pin remain =5714b127bc= and =7b31264=;
+    a later refs-only fetch is not integrated into these results.
+
+    While this author worked, required macOS CI on the preceding published
+    =5714b127bc= head actually ran 107 Extras tests: 106 passed, one failed,
+    zero skipped. The failure is
+    =concurrent_cross_generation_registration_never_rekeys_or_loses_publishers=
+    at its unchanged expected-different-key assertion. This is a real test
+    failure, not the earlier disk preflight failure. The full masked job log is
+    =D:/ah/repro-support/pr546-current-macos-extras-104956973004-20260916.log=;
+    its separate 1040-byte diagnostic remains runner-side. The cause remains
+    unknown. The parent's initial zero-link old-inode race hypothesis is
+    insufficient to explain this particular assertion: its earlier success
+    count fixes the failing branch to same-account publication with one success,
+    not a demonstrated replacement of an existing publisher file. A separate
+    bounded diagnostic must surface the actual unexpected error before any
+    production repair. This author does not weaken that assertion, alter payload
+    link checks, or mix its repair into account-signature work. The native EX18c
+    package pass does not clear that macOS qualification failure.
+
+    Independent review (2026-09-16/17) found no production defect in the
+    account-signature slice and killed nine distinct compiled production
+    mutants with real runtime failures. All runs use unchanged native Just
+    recipes, normal resource/PostgreSQL guards, =--locked --retries 0=, and
+    explicitly selected tests. Compiler/setup failures, timeouts, empty
+    selections and ignored tests are not counted. Detailed reproduction and
+    per-test failure boundaries are retained at
+    =D:/ah/repro-support/ex18c-review-mutation-evidence-20260916.md=.
+    Mutant logs share prefix =D:/ah/repro-support/ex18c-review-mut-= and
+    suffix =-20260916.log=:
+
+    | Mutant log stem | Runtime failure demonstrating the boundary |
+    |-----------------+--------------------------------------------------------------|
+    | account-registry | Real fetch incorrectly accepted and staged a relabeled account. |
+    | utf8 | Independent non-ASCII golden signature mismatch after ASCII controls. |
+    | legacy-strict | Real fetch accepted a weak-key forgery as LegacyV1. |
+    | v2-strict | Real fetch accepted a weak-key forgery as AccountV2. |
+    | fallback | A legacy signature in a v2 envelope returned AccountV2 evidence. |
+    | legacy-evidence | Genuine v1 returned Some(account) instead of None. |
+    | advisory | Fetch accepted/staged a mismatched advisory identity. |
+    | unknown-field | An unknown sidecar field was wrongly accepted. |
+    | legacy-default | Genuine missing-selector v1 failed its positive verification control. |
+
+    The account-omission mutation also failed the wrapper and independent
+    golden-vector runs (logs =account= and =account-golden=); these are three
+    runs of one distinct mutant, not three mutations. Review reordered the
+    existing wrapper assertions after the real registry attack, retaining all
+    assertions and positive restoration controls. Each narrow registry run
+    selects one case and filters five others; crypto vector runs filter three.
+    Those normal selection exclusions are not runtime skips or suite passes.
+
+    Both production files were restored exactly before final verification:
+    =crates/ah-extras/src/market.rs= SHA256
+    =29D50D9B51139A03002C1098264EB6C560E6E2A5B21F266F7180B94023F0A4B8=;
+    =crates/ah-vault-crypto/src/sign.rs= SHA256
+    =ECE26B07F6F22565C2FA2D250998685B20825E4DD57F03FA8156DCF68AA8F50F=.
+    No implementation changes survive the review mutations.
+
+    Review baseline Extras passed 112/112, then the fully restored package
+    passed 112/112 with zero nextest/runtime skips:
+    =ex18c-review-extras-restored-20260916.log=, 28821 bytes. Its preserved
+    =ex18c-review-extras-restored-junit-20260916.xml= contains 113 cases
+    including setup, 24381 bytes, SHA256
+    =AC4801B0F44F72BEFCE6CD8AF1D9985F4693FA5FC3DCCDBA43E0210C40C4970F=.
+    Restored crypto passed 14/14, zero skips, in
+    =ex18c-review-crypto-restored-20260916.log=, 6710 bytes. Its preserved
+    =ex18c-review-crypto-restored-junit-20260916.xml= contains 15 cases
+    including setup, 3980 bytes, SHA256
+    =6EFF28519A7D794ED78C26073A15840AD7852EC96DD40E4E12C08CC3D28E1F85=.
+    The review run directly executes ordinary dalek acceptance of both forged
+    message domains, then the production strict rejection and genuine controls.
+    Actual two-package Rustfmt check passes in
+    =ex18c-review-format-20260916.log= (zero bytes). The selected vault consumer
+    passes 1/1, zero nextest/runtime skips:
+    =ex18c-review-vault-consumer-20260916.log=, 4015 bytes.
+
+    The only other review test edit adds fixture context and a bounded
+    512-character unexpected-error excerpt to the macOS concurrency assertion;
+    its exact =same_account && error.contains("different key")= condition and
+    success counts are unchanged. The full unexpected error remains in the
+    unique log. This is diagnostic instrumentation, not a production repair or
+    evidence that the known macOS failure is resolved. Current full-suite,
+    supported Unix and required CI acceptance remain open.
+
+    The review HTTP consumers also execute and pass all four selected cases
+    with zero nextest/runtime skips after the restored native dependency build:
+    =ex18c-review-rest-consumers-20260916.log=, 9404 bytes. This traverses the
+    real HTTP publish/verify/install lifecycle and three browse cases; it is
+    not a full REST-server, authenticated-approver or grant-integration claim.
+    Vault and REST JUnit snapshots are retained as
+    =ex18c-review-vault-consumer-junit-20260916.xml= and
+    =ex18c-review-rest-consumers-junit-20260916.xml=. All review test recipes
+    finished normally and their ephemeral PostgreSQL processes shut down.
+
+    Final review gates pass: strict two-package all-target Clippy
+    (=ex18c-review-clippy-20260916.log=, 842 bytes), scoped Prettier / uncached
+    CSpell / Markdown (=ex18c-review-scoped-specs-20260916.log=, 247 bytes),
+    and a freshly built CLI's detailed campaign test/path validation
+    (=ex18c-review-org-campaign-20260916.log=, 91 bytes). The actual full
+    =just lint-specs= still fails at the three unchanged vendor README
+    MD009/MD047 diagnostics (=ex18c-review-specs-20260916.log=, 42791 bytes);
+    later phases of that failed gate are not qualified. The earlier optional
+    detailed Extras-plan path failures are not silently relabeled either.
+
+    All eleven applicable unchanged normal Windows hooks pass on exactly the
+    eight staged paths; eight hooks have no matching files, not ignored tests.
+    This includes the configured root and separate-platform Clippy invocations,
+    fresh CLI structural Org checks and SPDX. Evidence:
+    =ex18c-review-native-hooks-20260916.log=, 1539 bytes. The hook run made no
+    tracked source changes; index and working tree remained equal and platform
+    remained clean. Its cargo-fmt label is not global-format proof: the actual
+    two-package Rustfmt gate above provides the scoped formatting evidence.
+    Final ledger-only validation is retained in
+    =ex18c-review-final-ledger-20260916.log=. Parent authorization is limited
+    to one normally hooked signed candidate commit, not a protected-dev merge,
+    CI bypass, current full-suite pass or original milestone completion.
+
+*** Key Source Files
+    - crates/ah-vault-crypto/src/sign.rs - Legacy and account-bound signature framing and strict Extra verification.
+    - crates/ah-vault-crypto/tests/extra_signatures.rs - Independent vectors, field/domain rejection, and weak-key controls.
+    - crates/ah-extras/src/market.rs - Strict scheme selection and immutable account-authentication evidence.
+    - crates/ah-extras/tests/account_signatures.rs - Real registry authentication, legacy and staging regressions.
+    - crates/ah-extras/tests/verified_payload.rs - Historical incomplete-payload fixture retains genuine v1 envelope.
+
+*** Outstanding Tasks
+    - [x] Perform independent review and semantic mutation testing on the
+      author-validated source; nine distinct runtime kills and restored gates
+      are recorded above. The author does not commit.
+    - [ ] Qualify current full root/platform and supported Unix/CI gates without
+      reclassifying historical failures, skipped behavior or missing runners.
+    - [ ] Implement authenticated approvers, persisted grants/policies, adapters,
+      atomic installation and runtime/broker checks. Account authentication alone
+      does not implement these or close original EX18 or Active Proxy milestones.

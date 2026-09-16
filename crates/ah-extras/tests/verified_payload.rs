@@ -755,7 +755,10 @@ fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
                     }
                     Err(error) => {
                         writeln!(log, "refused {version}: {error}")?;
-                        assert!(same_account && error.contains("different key"));
+                        assert!(
+                            same_account && error.contains("different key"),
+                            "same_account={same_account}; version={version}; unexpected publish error: {error:.512}"
+                        );
                         assert!(registry.resolve_version("mixed", Some(&version)).is_err());
                     }
                 }
@@ -1012,6 +1015,16 @@ fn legacy_skill_only_hash_is_stable_but_incompletely_signed_ui_is_rejected() {
         fs::write(
             published.artifact_dir.join("extra.sig"),
             hex::encode(publisher.sign(&legacy)),
+        )?;
+        // This is an actual historical tuple-only envelope, not a v1 signature
+        // mislabeled with the new account-bound selector. Its failure must be
+        // incomplete payload coverage, not merely a cross-domain mismatch.
+        fs::write(
+            published.artifact_dir.join("publisher.toml"),
+            format!(
+                "publisher_id='p'\nname='mixed'\nversion='1.0.0'\ncontent_hash='{}'\n",
+                legacy.content_hash,
+            ),
         )?;
         let error = registry.verify("mixed", "1.0.0").unwrap_err();
         writeln!(log, "legacy unsigned-code boundary: {error:#}")?;

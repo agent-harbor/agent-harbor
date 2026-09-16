@@ -15,13 +15,15 @@
 //!     ├── extra.toml                  # the manifest (copied verbatim)
 //!     ├── <payload…>                  # complete declared bytes (copied verbatim)
 //!     ├── payload-metadata.toml       # v2 portable executable markers
-//!     ├── publisher.toml              # { publisher_id, name, version, content_hash }
-//!     └── extra.sig                   # hex ed25519 sig over (name, version, content_hash)
+//!     ├── publisher.toml              # scheme + publisher id + version identity
+//!     └── extra.sig                   # hex ed25519 signature in the declared domain
 //! ```
 //!
-//! **Signing.** The publisher signs the Extra's [`VersionIdentity`] tuple
-//! `(name, version, content_hash)` with their Ed25519 key under the
-//! `AH/extra/publish/v1` domain (see [`ah_vault_crypto::sign`]). The content
+//! **Signing.** New publications sign `(publisher_id, name, version,
+//! content_hash)` under `AH/extra/publish/v2` (see [`ah_vault_crypto::sign`]).
+//! Genuine legacy v1 signatures remain readable, but authenticate only the
+//! version tuple, not the selected account label. Both use strict Ed25519
+//! verification; no selector causes a try-both fallback. The content
 //! hash is the blake3 address [`crate::load_extra`] already computes over the
 //! manifest + payload, so the signature binds to the exact bytes an installer
 //! will materialize.
@@ -129,10 +131,22 @@ impl PublisherIdentity {
         }
     }
 
-    /// Sign an Extra version identity `(name, version, content_hash)`.
+    /// Sign a legacy Extra version tuple, without authenticating the account.
+    /// Retained for wire/API compatibility; new publications use
+    /// [`Self::sign_for_account`].
     pub fn sign(&self, identity: &VersionIdentity) -> [u8; 64] {
         self.signer
             .sign_extra(&identity.name, &identity.version, &identity.content_hash)
+    }
+
+    /// Sign an Extra version identity together with this publisher's account.
+    pub fn sign_for_account(&self, identity: &VersionIdentity) -> [u8; 64] {
+        self.signer.sign_extra_for_account(
+            &self.publisher_id,
+            &identity.name,
+            &identity.version,
+            &identity.content_hash,
+        )
     }
 }
 
@@ -163,7 +177,9 @@ impl PublisherDesignation {
             .map_err(|e| anyhow::anyhow!("publisher '{}' key invalid: {e}", self.publisher_id))
     }
 
-    /// Verify a signature over `identity` against this designation's key.
+    /// Strictly verify a legacy signature against this designation's key.
+    /// The account label itself is NOT signed; use [`Self::verify_for_account`]
+    /// when account-authenticated evidence is required.
     pub fn verify(&self, identity: &VersionIdentity, signature: &[u8; 64]) -> Result<()> {
         self.verifier()?
             .verify_extra(
@@ -176,6 +192,31 @@ impl PublisherDesignation {
                 anyhow::anyhow!(
                     "signature verification failed for '{}' against publisher '{}' \
                      (tampered artifact or wrong key)",
+                    identity,
+                    self.publisher_id
+                )
+            })
+    }
+
+    /// Strictly verify a v2 signature covering this designation's account and
+    /// the captured version tuple. A different account sharing the key fails.
+    pub fn verify_for_account(
+        &self,
+        identity: &VersionIdentity,
+        signature: &[u8; 64],
+    ) -> Result<()> {
+        self.verifier()?
+            .verify_extra_for_account(
+                &self.publisher_id,
+                &identity.name,
+                &identity.version,
+                &identity.content_hash,
+                signature,
+            )
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "signature verification failed for '{}' against publisher '{}' \
+                     (tampered artifact, account or wrong key)",
                     identity,
                     self.publisher_id
                 )
@@ -210,11 +251,25 @@ impl PublisherRegistry {
     }
 }
 
-/// The per-artifact publisher metadata sidecar. `content_hash` is advisory (for
-/// display/audit); verification always **recomputes** the hash from the fetched
-/// bytes rather than trusting this field.
+/// An absent selector means only the historical v1 format, not autodetection.
+/// Exact closed names prevent unsupported schemes from silently downgrading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum ArtifactSignatureScheme {
+    #[default]
+    #[serde(rename = "AH/extra/publish/v1")]
+    LegacyV1,
+    #[serde(rename = "AH/extra/publish/v2")]
+    AccountV2,
+}
+
+/// Sidecar identity fields are advisory, never the captured-byte authority.
+/// In v2 they must agree with that identity; v1 retains its historical lookup
+/// behavior. TOML rejects duplicate fields; unknown fields fail closed too.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ArtifactSidecar {
+    #[serde(default)]
+    signature_scheme: ArtifactSignatureScheme,
     publisher_id: String,
     name: String,
     version: String,
@@ -226,14 +281,15 @@ struct ArtifactSidecar {
 /// It cannot be constructed or deserialized by callers. This is NOT capability
 /// approval, nor evidence of *current* authorization after trust-anchor changes.
 /// Installation/activation must revalidate current hard checks separately.
-/// The legacy signature authenticates the version tuple, not the publisher
-/// account itself. A shared key can appear under distinct account designations;
-/// this evidence must not be promoted to account-bound capability consent.
+/// Only [`Self::authenticated_publisher_id`] distinguishes account-signed v2
+/// evidence from a legacy registry-selected label. A shared key can legitimately
+/// appear under distinct accounts; v1 must not become account-bound consent.
 #[derive(Debug, Clone)]
 pub struct VerifiedArtifact {
     snapshot: PayloadSnapshot,
     identity: VersionIdentity,
     publisher: PublisherDesignation,
+    signature_scheme: ArtifactSignatureScheme,
 }
 
 impl VerifiedArtifact {
@@ -248,10 +304,20 @@ impl VerifiedArtifact {
     }
 
     /// Account selected through the trust-anchor designation that verified.
-    /// This is not an independently account-signed claim: legacy signatures
-    /// cover the version tuple, and supported callers can share a signing key.
+    /// This accessor alone is NOT evidence that the account was signed. Use
+    /// [`Self::authenticated_publisher_id`] for that stronger requirement.
     pub fn publisher_id(&self) -> &str {
         &self.publisher.publisher_id
+    }
+
+    /// Account authenticated by the v2 signature, or `None` for legacy v1.
+    /// This point-in-time cryptographic fact is not an authenticated approver,
+    /// a capability grant, or evidence that current activation is authorized.
+    pub fn authenticated_publisher_id(&self) -> Option<&str> {
+        match self.signature_scheme {
+            ArtifactSignatureScheme::LegacyV1 => None,
+            ArtifactSignatureScheme::AccountV2 => Some(&self.publisher.publisher_id),
+        }
     }
 
     /// Exact Ed25519 public key (hex) used to verify, retained without rereading
@@ -436,6 +502,7 @@ impl Registry {
         let artifact_dir = self.artifact_dir(&identity.name, &identity.version);
         snapshot.materialize(&destination)?;
         let sidecar = ArtifactSidecar {
+            signature_scheme: ArtifactSignatureScheme::AccountV2,
             publisher_id: publisher.publisher_id().to_string(),
             name: identity.name.clone(),
             version: identity.version.clone(),
@@ -451,7 +518,7 @@ impl Registry {
         write_new(
             &destination,
             SIGNATURE_FILE,
-            hex::encode(publisher.sign(&identity)).as_bytes(),
+            hex::encode(publisher.sign_for_account(&identity)).as_bytes(),
         )?;
 
         Ok(PublishedArtifact {
@@ -574,7 +641,7 @@ impl Registry {
     /// Fetch `name@version` into `dst_dir` **after** verifying its Ed25519
     /// signature against the registry's trust anchor. Recomputes the content
     /// address from the artifact bytes (via [`crate::load_extra`]) and verifies the
-    /// signature over `(name, version, recomputed_hash)`, so a tampered payload
+    /// signature in its declared scheme, so a tampered payload
     /// or manifest, or a signature from a non-authorized key, fails. On success
     /// the manifest + payload are copied to `dst_dir` (a ready add-from-file
     /// source); the sidecar/signature metadata are not copied.
@@ -642,7 +709,18 @@ impl Registry {
                 self.publishers_path().display()
             )
         })?;
-        designation.verify(&identity, &signature)?;
+        match sidecar.signature_scheme {
+            ArtifactSignatureScheme::LegacyV1 => designation.verify(&identity, &signature)?,
+            ArtifactSignatureScheme::AccountV2 => {
+                designation.verify_for_account(&identity, &signature)?;
+                ensure!(
+                    sidecar.name == identity.name
+                        && sidecar.version == identity.version
+                        && sidecar.content_hash == identity.content_hash,
+                    "account-signed artifact sidecar disagrees with captured identity"
+                );
+            }
+        }
 
         // Refuse a revoked artifact even when its signature verifies: a
         // compromised/withdrawn version must not install. Fail closed.
@@ -657,6 +735,7 @@ impl Registry {
             snapshot,
             identity,
             publisher: designation.clone(),
+            signature_scheme: sidecar.signature_scheme,
         })
     }
 
@@ -766,7 +845,7 @@ mod tests {
         // the on-disk signature, but the trust anchor still maps "acme" → the
         // authorized key, so verification fails.
         let attacker = PublisherIdentity::generate("acme");
-        let forged = attacker.sign(&extra.version_identity());
+        let forged = attacker.sign_for_account(&extra.version_identity());
         std::fs::write(
             registry.artifact_dir("demo", "1.0.0").join(SIGNATURE_FILE),
             hex::encode(forged),

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Qualify and publish the independently reviewed EX18b candidate, integrate upstream at the stable boundary, then add account-authenticated evidence before persisted grants, typed adapters, CLI/REST and runtime projections. EX18–EX20 remain open.
-  :last_updated: 2026-09-16
+  :next_steps: Publish the reviewed EX18c candidate, diagnose the macOS registration failure and qualify current root/platform/Unix/CI after upstream sync; then implement authenticated persisted grants, typed adapters, CLI/REST and runtime projections. EX18–EX20 remain open.
+  :last_updated: 2026-09-17
   :current_milestone: EX18
-  :executive_summary: EX18b has 106 native passes and 24 compiled mutation kills; the broad native attempt records 375 root failures/timeouts and 579 platform passes. Full-suite-green/Unix/CI qualification and account-authenticated install/runtime integration remain open.
+  :executive_summary: EX18c review: 112 Extras, 14 crypto, five consumers and nine mutant kills. Full-suite/Unix/CI and EX18 install/runtime remain open.
   :END:
 
 * Introduction
@@ -3096,6 +3096,48 @@
     string; account-selected designations cannot become account-bound grants
     until explicit account-authenticated evidence is implemented.
 
+    EX18c (2026-09-16) implements that explicit distinction: new publications
+    sign the account plus captured tuple in =AH/extra/publish/v2=; strict sidecar
+    selection never tries another scheme. Immutable verified evidence exposes
+    a signed account only for v2. Genuine v1 remains readable without becoming
+    account-bound approval, and both Extra schemes now use strict Ed25519
+    verification. The credential-provenance API is unchanged. Independent
+    fixed wire vectors, real shared-key relabel rejection, strict sidecar and
+    immutable staging tests are recorded in the EX18c continuation ledger.
+    Independent review, mutation results and current regression qualification
+    are not inferred from EX18b; authenticated approval/install/runtime work
+    remains open.
+    Author native results are 112/112 Extras, 14/14 crypto, one vault-provenance
+    consumer and four HTTP lifecycle/browse consumers, all with zero skips.
+    Strict all-target package Clippy, actual package formatting, scoped specs,
+    detailed campaign Org lint and normal native hooks pass. Full spec lint
+    still fails at the unchanged vendor README; optional detailed checking of
+    this older Extras plan reports 38 existing path references. A real macOS
+    concurrency failure on the preceding published head also remains open with
+    an unknown cause. Exact evidence and limitations are in the continuation
+    ledger; none is waived by these focused author passes.
+
+    Independent review (2026-09-16/17) found no production defect in EX18c and
+    killed nine distinct compiled mutants at real runtime boundaries: account
+    omission, UTF-8 framing, permissive legacy/v2 weak-key verification,
+    scheme fallback, legacy evidence promotion, advisory disagreement,
+    unknown fields and the missing-selector compatibility default. Exact
+    authored production hashes were restored. Complete restored packages pass
+    112/112 Extras and 14/14 crypto; the real vault and HTTP consumers pass
+    1/1 and 4/4 respectively, all with zero nextest/runtime skips. The existing
+    same-key test retains all assertions but now attacks the real registry
+    before checking its lower-level wrappers. The macOS concurrency assertion
+    retains its exact condition and success counts, adding only bounded
+    diagnostic context; its underlying failure is NOT declared fixed. Review
+    mutation reproduction, retained logs and JUnit hashes are in the campaign
+    ledger. Original EX18, current full-suite/Unix and protected-dev acceptance
+    remain open; no approval/grant/runtime integration is inferred.
+    Review strict package Clippy, actual package formatting, scoped specs,
+    fresh detailed campaign validation and all eleven applicable unchanged
+    native hooks pass. Eight hooks have no matching files. No hook edits source;
+    the full spec gate still reports its three unchanged vendor diagnostics.
+    Candidate commit authorization does not waive any original acceptance gate.
+
 *** Key Source Files
     - crates/ah-extras/src/capability.rs - Strict typed envelope and four-way resolver.
     - crates/ah-extras/src/update_policy.rs - Whole-artifact update-policy decision core.
@@ -3103,6 +3145,9 @@
     - crates/ah-extras/src/market.rs - Signed verification evidence and immutable publication.
     - crates/ah-extras/src/revocation.rs - Shared bounded fail-closed install/launch policy reads.
     - crates/ah-extras/tests/verified_payload.rs - Real signed artifact and filesystem regressions.
+    - crates/ah-extras/tests/account_signatures.rs - Account-bound registry verification and legacy evidence separation.
+    - crates/ah-vault-crypto/src/sign.rs - Distinct legacy and account-bound Extra domains with strict verification.
+    - crates/ah-vault-crypto/tests/extra_signatures.rs - Independent wire vectors and real weak-key verification controls.
     - crates/ah-extras/tests/capability_grants.rs - Canonicalization, isolation, and intersection tests.
     - crates/ah-extras/tests/update_policy.rs - Policy matrix and independent hard-block oracle.
     - crates/ah-extras/tests/support/mod.rs - Unique retained test output and panic/error logging.
