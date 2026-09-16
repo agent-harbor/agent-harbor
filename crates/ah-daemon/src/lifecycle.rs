@@ -83,6 +83,10 @@ fn ensure_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
     if ah_ipc::is_named_pipe_path(path) {
         return Ok(());
     }
+    #[cfg(unix)]
+    if path.starts_with("/dev/null") {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
