@@ -114,9 +114,15 @@
           # Generate Appium's extension manifest while the store path is still
           # writable.  Appium auto-discovers extensions from APPIUM_HOME the
           # first time it runs without one, so pointing it at the freshly
-          # installed tree registers the vendored driver with no network access
-          # — this build runs in the Nix sandbox, so a download would fail here
-          # rather than silently succeed.
+          # installed tree registers the vendored driver with no network access.
+          # On a sandboxing builder (the Linux default, and CI) a driver that
+          # needed a download would fail the build here rather than silently
+          # succeed.  That is a useful backstop but not the guarantee itself:
+          # `sandbox` is off by default on Darwin, so the offline property is
+          # asserted at run time instead, by
+          # tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh,
+          # which denies outbound network with `sandbox-exec` and first proves
+          # that profile really blocks the npm registry.
           export HOME="$TMPDIR"
           APPIUM_HOME="$out/lib/appium" \
             "$out/lib/appium/node_modules/appium/index.js" \

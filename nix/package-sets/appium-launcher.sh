@@ -5,11 +5,13 @@
 # Launcher for the Nix-pinned Appium runtime.
 #
 # Appium finds its drivers through the extension manifest stored under
-# APPIUM_HOME, and every Appium subcommand except `server --no-perms-check`
-# refuses to start unless APPIUM_HOME is writable (see `requireDir` in
-# appium/build/lib/config.js).  The pinned manifest that registers the vendored
-# Mac2 driver is generated during the Nix build, so it lives in a read-only
-# store path and cannot be APPIUM_HOME itself.
+# APPIUM_HOME, and it requires that directory to be writable: every subcommand
+# except `server --no-perms-check` calls `requireDir(appiumHome, true)` in
+# appium/build/lib/config.js, and in practice a read-only APPIUM_HOME fails even
+# earlier, when Appium writes `package.hash` beside the manifest (observed as
+# EACCES).  Same root cause either way.  The pinned manifest that registers the
+# vendored Mac2 driver is generated during the Nix build, so it lives in a
+# read-only store path and cannot be APPIUM_HOME itself.
 #
 # This launcher therefore projects that manifest into a per-user directory
 # keyed by the Appium store path.  The directory holds nothing but a copy of

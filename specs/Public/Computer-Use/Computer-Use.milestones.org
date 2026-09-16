@@ -917,9 +917,12 @@
      package on disk is not enough. The build therefore runs the freshly
      installed Appium once with APPIUM_HOME set to its own output directory,
      which makes Appium auto-discover the vendored driver and write the manifest
-     into the store path while it is still writable. Because this happens inside
-     the Nix sandbox, a driver that needed a download would fail the build rather
-     than quietly succeed later. The build then asserts that the manifest really
+     into the store path while it is still writable. On a sandboxing builder
+     (the Linux default, and CI) a driver that needed a download would fail the
+     build rather than quietly succeed later; =sandbox= is off by default on
+     Darwin, so that is a backstop rather than the guarantee, and the offline
+     property is asserted at run time by the smoke test instead. The build then
+     asserts that the manifest really
      registers =mac2= at the version =nix/package-sets/computer-use.nix= declares,
      so the Nix pin and the lockfile cannot drift apart silently.
 
