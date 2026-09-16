@@ -43,6 +43,7 @@ windsurf = []
 rust-proxy-tests = []
 
 [dependencies]
+ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-extras = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }

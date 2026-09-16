@@ -20,6 +20,7 @@ use ah_credentials::{
     types::{Account, AccountRegistry, AccountStatus, AgentSoftware, VerifyResult},
 };
 use assert_cmd::prelude::*;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,6 +53,22 @@ fn report_log_on_failure(log_path: &PathBuf) {
             size_bytes = metadata.len(),
             "Test log available"
         );
+    }
+}
+
+struct FailureLog(PathBuf);
+
+impl Drop for FailureLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size =
+                std::fs::metadata(&self.0).map(|metadata| metadata.len()).unwrap_or_default();
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.0.display()
+            );
+        }
     }
 }
 
@@ -1255,7 +1272,10 @@ fn verify_accepts_modern_claude_oauth_credentials() -> Result<(), Box<dyn std::e
 
     let payload: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(payload["status"].as_str(), Some("active"), "{payload}");
-    assert_eq!(payload["api_verified"].as_bool(), Some(true), "{payload}");
+    assert!(
+        payload["api_verified"].is_null(),
+        "a local-only OAuth check must not claim provider API verification: {payload}"
+    );
     assert!(payload["error"].is_null(), "{payload}");
     let rendered_stdout = String::from_utf8_lossy(&output.stdout);
     let rendered_stderr = String::from_utf8_lossy(&output.stderr);
@@ -1286,6 +1306,100 @@ fn verify_accepts_modern_claude_oauth_credentials() -> Result<(), Box<dyn std::e
                 "persisted verification telemetry must not expose OAuth secrets"
             );
         }
+    });
+
+    Ok(())
+}
+
+#[test]
+fn verify_rejects_expired_unrefreshable_claude_oauth_with_truthful_json()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let cfg = config_for(&home);
+    let mut registry = AccountRegistry::new();
+    let account = Account::new(
+        "expired-unrefreshable-claude".to_string(),
+        AgentSoftware::Claude,
+    );
+    let previous_last_used = account.last_used;
+    registry.add_account(account.clone());
+    let access_token = "cli-expired-access-super-secret";
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        save_registry(&cfg, &registry).await.unwrap();
+        write_account_credentials(
+            &cfg,
+            &account,
+            &serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": access_token,
+                    "expiresAt": 1_000_000_u64
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    });
+
+    let runtime_log_path = log_path_for("verify_expired_claude_runtime");
+    let mut cmd = ah_bin();
+    cmd.env("AH_HOME", home.path()).arg("--log-file").arg(&runtime_log_path).args([
+        "credentials",
+        "--json",
+        "verify",
+        "expired-unrefreshable-claude",
+    ]);
+    let output = cmd.output()?;
+    let mut combined = output.stdout.clone();
+    combined.extend_from_slice(&output.stderr);
+    let log_path = write_test_log("verify_expired_unrefreshable_claude", &combined);
+    let _failure_log = FailureLog(log_path.clone());
+    if output.status.success() {
+        report_log_on_failure(&log_path);
+        panic!("expired unrefreshable Claude OAuth must make verify fail");
+    }
+
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(payload["status"].as_str(), Some("expired"), "{payload}");
+    assert!(payload["api_verified"].is_null(), "{payload}");
+    assert!(
+        payload["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("expired or near expiry")),
+        "{payload}"
+    );
+
+    let rendered_stdout = String::from_utf8_lossy(&output.stdout);
+    let rendered_stderr = String::from_utf8_lossy(&output.stderr);
+    let rendered_runtime_log = std::fs::read_to_string(&runtime_log_path)?;
+    assert!(!rendered_stdout.contains(access_token));
+    assert!(!rendered_stderr.contains(access_token));
+    assert!(!rendered_runtime_log.contains(access_token));
+
+    rt.block_on(async {
+        let stored = load_registry(&cfg).await.expect("load failed verification registry");
+        let stored_account = stored
+            .find_account("expired-unrefreshable-claude")
+            .expect("failed account should remain registered");
+        assert_eq!(stored_account.status, AccountStatus::Expired);
+        assert_eq!(stored_account.last_used, previous_last_used);
+        assert_eq!(
+            stored_account.telemetry.last_verify_result,
+            Some(VerifyResult::Expired)
+        );
+        assert_eq!(stored_account.telemetry.consecutive_failures, 1);
+        assert!(stored_account.telemetry.next_verify_after.is_some());
+        assert!(
+            !stored_account
+                .telemetry
+                .verify_notes
+                .as_deref()
+                .unwrap_or_default()
+                .contains(access_token)
+        );
     });
 
     Ok(())
@@ -1336,7 +1450,10 @@ fn verify_rejects_structurally_invalid_codex_credentials() -> Result<(), Box<dyn
 
     let payload: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(payload["status"].as_str(), Some("error"), "{payload}");
-    assert_eq!(payload["api_verified"].as_bool(), Some(false), "{payload}");
+    assert!(
+        payload["api_verified"].is_null(),
+        "a local structural rejection did not perform an API probe: {payload}"
+    );
     assert!(
         payload["error"]
             .as_str()

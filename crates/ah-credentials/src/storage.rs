@@ -11,13 +11,18 @@ use crate::{
     types::AccountRegistry,
     validation::{cleanup_stale_metadata, validate_account_name, validate_agent_type},
 };
+use fs2::FileExt as _;
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tokio::fs as async_fs;
 use tokio::io::AsyncWriteExt;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+
+const CREDENTIAL_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const CREDENTIAL_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Ensure the credentials directory structure exists with proper permissions
 pub async fn ensure_credentials_dirs(config: &CredentialsConfig) -> Result<()> {
@@ -243,15 +248,99 @@ pub async fn write_account_credentials(
     passphrase: Option<&str>,
     kdf_params: Option<KdfParams>,
 ) -> Result<std::path::PathBuf> {
+    let _lock = lock_account_credentials(config, account).await?;
+    write_account_credentials_while_locked(config, account, data, passphrase, kdf_params).await
+}
+
+pub(crate) async fn write_account_credentials_while_locked(
+    config: &CredentialsConfig,
+    account: &Account,
+    data: &serde_json::Value,
+    passphrase: Option<&str>,
+    kdf_params: Option<KdfParams>,
+) -> Result<std::path::PathBuf> {
     if account.encrypted {
         let pass = passphrase
             .ok_or_else(|| Error::Encryption("Passphrase required for encrypted account".into()))?;
         let ciphertext = encrypt_credential_data(data, pass, kdf_params)?;
-        write_credential_file(config, &account.name, &account.agent, true, &ciphertext).await
+        write_credential_file_while_locked(config, &account.name, &account.agent, true, &ciphertext)
+            .await
     } else {
         let bytes = serde_json::to_vec(data)?;
-        write_credential_file(config, &account.name, &account.agent, false, &bytes).await
+        write_credential_file_while_locked(config, &account.name, &account.agent, false, &bytes)
+            .await
     }
+}
+
+pub(crate) struct CredentialFileLock(std::fs::File);
+
+impl Drop for CredentialFileLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+pub(crate) async fn lock_account_credentials(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Result<CredentialFileLock> {
+    ensure_credentials_dirs(config).await?;
+    let credential_path =
+        credential_file_path(config, &account.name, &account.agent, account.encrypted)?;
+    let parent = credential_path
+        .parent()
+        .ok_or_else(|| Error::PermissionDenied(credential_path.clone()))?;
+    create_dir_with_permissions(parent, 0o700).await?;
+    lock_credential_file(&credential_path).await
+}
+
+pub(crate) async fn lock_credential_file(path: &Path) -> Result<CredentialFileLock> {
+    let credential_path = path.to_path_buf();
+    let file_name = credential_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::PermissionDenied(credential_path.clone()))?;
+    let lock_path = credential_path.with_file_name(format!(".{file_name}.lock"));
+
+    tokio::task::spawn_blocking(move || {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+        let file = options.open(&lock_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::PermissionDenied(lock_path));
+        }
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+
+        let deadline = Instant::now() + CREDENTIAL_LOCK_TIMEOUT;
+        loop {
+            match file.try_lock_exclusive() {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out waiting for credential file lock",
+                        )));
+                    }
+                    std::thread::sleep(CREDENTIAL_LOCK_RETRY_INTERVAL);
+                }
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        Ok(CredentialFileLock(file))
+    })
+    .await
+    .map_err(|error| {
+        Error::Io(std::io::Error::other(format!(
+            "credential lock task failed: {error}"
+        )))
+    })?
 }
 
 /// Read credentials for an account, decrypting when necessary.
@@ -285,6 +374,22 @@ pub async fn write_credential_file(
     encrypted: bool,
     data: &[u8],
 ) -> Result<std::path::PathBuf> {
+    ensure_credentials_dirs(config).await?;
+    let path = credential_file_path(config, account_name, agent, encrypted)?;
+    if let Some(parent) = path.parent() {
+        create_dir_with_permissions(parent, 0o700).await?;
+    }
+    let _lock = lock_credential_file(&path).await?;
+    write_credential_file_while_locked(config, account_name, agent, encrypted, data).await
+}
+
+async fn write_credential_file_while_locked(
+    config: &CredentialsConfig,
+    account_name: &str,
+    agent: &crate::types::AgentSoftware,
+    encrypted: bool,
+    data: &[u8],
+) -> Result<std::path::PathBuf> {
     // Ensure directory structure exists
     ensure_credentials_dirs(config).await?;
 
@@ -297,15 +402,33 @@ pub async fn write_credential_file(
         create_dir_with_permissions(parent, 0o700).await?;
     }
 
-    reject_unsafe_existing_file(&path)?;
-    let temp_path = credential_temp_file_path(&path)?;
+    atomic_write_private_file(&path, data).await?;
+
+    Ok(path)
+}
+
+pub(crate) async fn atomic_write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+    reject_unsafe_existing_file(path)?;
+    let temp_path = credential_temp_file_path(path)?;
     write_private_temp_file(&temp_path, data).await?;
     if let Err(e) = async_fs::rename(&temp_path, &path).await {
         let _ = async_fs::remove_file(&temp_path).await;
         return Err(Error::Io(e));
     }
 
-    Ok(path)
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let parent = parent.to_path_buf();
+        tokio::task::spawn_blocking(move || fs::File::open(parent)?.sync_all())
+            .await
+            .map_err(|error| {
+                Error::Io(std::io::Error::other(format!(
+                    "credential directory sync task failed: {error}"
+                )))
+            })??;
+    }
+
+    Ok(())
 }
 
 fn credential_temp_file_path(path: &Path) -> Result<std::path::PathBuf> {
@@ -313,14 +436,15 @@ fn credential_temp_file_path(path: &Path) -> Result<std::path::PathBuf> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| Error::PermissionDenied(path.to_path_buf()))?;
-    let unique = std::time::SystemTime::now()
+    let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     Ok(path.with_file_name(format!(
-        ".{file_name}.{}.{}.tmp",
+        ".{file_name}.{}.{}.{:016x}.tmp",
         std::process::id(),
-        unique
+        timestamp,
+        rand::random::<u64>()
     )))
 }
 
@@ -338,21 +462,23 @@ fn reject_unsafe_existing_file(path: &Path) -> Result<()> {
 }
 
 async fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {
-    let mut file = async_fs::OpenOptions::new().write(true).create_new(true).open(path).await?;
-
+    let mut options = async_fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        let metadata = async_fs::metadata(path).await?;
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(0o600);
-        async_fs::set_permissions(path, permissions).await?;
+        options.mode(0o600).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     }
+    let mut file = options.open(path).await?;
 
     if let Err(e) = file.write_all(data).await {
         let _ = async_fs::remove_file(path).await;
         return Err(Error::Io(e));
     }
     if let Err(e) = file.flush().await {
+        let _ = async_fs::remove_file(path).await;
+        return Err(Error::Io(e));
+    }
+    if let Err(e) = file.sync_all().await {
         let _ = async_fs::remove_file(path).await;
         return Err(Error::Io(e));
     }
