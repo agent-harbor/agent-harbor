@@ -67,7 +67,7 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  expectedDependencyManifestFingerprint = "76842d42564df03856ad27ecd0360fd9d84bfe0ebd193da7ee3556506440280f";
+  expectedDependencyManifestFingerprint = "e7eb196ae5ecfad16bfe5ddd9633b526bcaa53a38288d0496bec6502f4b53c32";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -104,6 +104,7 @@ let
       # platform submodule workspace member manifest
       mkdir -p "$out/platform"
       cp ${inputs.platform}/package.json "$out/platform/package.json"
+      cp -a ${../.yarn} "$out/.yarn"
       chmod -R u+w "$out"
     '';
 
@@ -167,7 +168,7 @@ let
     # Hash of the populated yarn-berry cache for the whole workspace. Recompute
     # (set to lib.fakeHash, build, pin the reported value) whenever yarn.lock or
     # any workspace dependency set changes.
-    outputHash = "sha256-SRBkPgXTrskTEs1HW6lTDUOIx2zazUg11DN716zi+OM=";
+    outputHash = "sha256-AxVvo+Hc0gEdnNvl96ipoDYM0dPvz3dY/KAN1os2f6Y=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------

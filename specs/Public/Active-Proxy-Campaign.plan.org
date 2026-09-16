@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review the upstream synchronization, diagnose the existing macOS registration failure and qualify the current root/platform epoch. EX18c is published in PR546, not landed. Then implement authenticated persisted grants and install/runtime integration. Unix/full-suite gates remain open.
+  :next_steps: Finish the bounded upstream synchronization, then diagnose and fix the reproduced macOS publisher-registration ENOENT before typed Active Proxy Extra packaging and signed request projection. EX18c and SYNC3 are published in PR546, not landed. Authenticated persisted grants, atomic installation, runtime integration and current Unix/full-suite/CI acceptance remain open.
   :last_updated: 2026-09-17
-  :current_milestone: EX18c
+  :current_milestone: SYNC4
   :executive_summary: EX18c review: 112 Extras, 14 crypto, five consumers and nine mutant kills; full-suite/Unix/CI and grant integration remain open.
   :END:
 
@@ -63,6 +63,126 @@
 
 * Milestones
 
+** SYNC4: Bounded non-Rust upstream follow-up
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Integrate development =7732c6a740f5f653a2ebab2544c94a2b2884e3e1=
+      without conflicts, retaining the exact =85c20fd= platform checkout.
+    - [x] Independently review the twelve upstream paths and retained campaign
+      changes and qualify the applicable bounded native gates.
+    - [ ] Publish the accepted signed merge; required CI and landing remain open.
+
+*** Implementation Details
+    The upstream delta updates guarded test recipes, native development tools,
+    the pinned Mac Appium driver, Docker temporary-directory ownership and the
+    WebUI dependency source. It changes no Rust source, Cargo manifest/lock or
+    platform revision. SYNC3's exact Rust source evidence remains relevant;
+    it is not relabeled as a new full-suite execution. Do not repeat the broad
+    compilation merely for this non-Rust follow-up.
+
+    The initial upstream =b60c39069= deliberately set the WebUI dependency cache
+    hash and its source oracle to an all-zero placeholder to trigger a repin.
+    Its actual macOS package job =104995967352= failed with the expected mismatch
+    and reported =sha256-AxVvo+Hc0gEdnNvl96ipoDYM0dPvz3dY/KAN1os2f6Y==.
+    Upstream then committed exactly that measured pin and its oracle together
+    as =7732c6a74=. The parent preserved the complete reviewed ledger, restarted
+    only its own uncommitted merge onto this descendant, and restored the ledger.
+    The only additional upstream changes are those two hash literals; no
+    campaign source, user edits or earlier evidence were discarded. The full
+    remote evidence is =D:/ah/repro-support/upstream-b60-macos-package-104995967352-20260917.log=
+    (342195 bytes). A measured mismatch is not a successful full package build.
+    Actual current Nix builds, Mac Appium execution
+    and current required PR checks remain unqualified on this Windows host.
+    This integration does not change those gates or start a generic Nix repair
+    campaign. Checks recorded below initially ran against =b60c39069=; the final
+    repin receives its own affected source-oracle and hook review below, not a Rust rebuild.
+
+    Parent author gates pass through direct native Just: the identity contract
+    in =D:/ah/repro-support/sync4-author-identity-20260917.log= (72 bytes) and
+    all six real hook cases in =sync4-author-large-20260917.log= (69 bytes).
+    Independent review reruns pass in =sync4-review-identity-20260917.log=
+    (72 bytes) and =sync4-review-large-20260917.log= (69 bytes). The identity
+    gate executes 50 setup callers, 51 hostile mutations, seven Git-binding
+    cases and three argv cases; the large-file gate executes all six cases.
+
+    The independent merge probe verifies exact upstream blobs and file modes
+    for all eleven non-Just paths, and no Rust/Cargo/platform delta. Actual
+    Just parses all fourteen newly guarded recipes and the new Mac Appium
+    recipe. Removing only each added resource-wrapper prefix yields the exact
+    original commands and arguments; every other existing recipe is unchanged.
+    This is source/parser evidence, not GUI or PTY execution. Evidence:
+    =sync4-review-just-source-utf8-20260917.log= (1639 bytes). An initial probe
+    used the Windows default text encoding and failed decoding the Justfile;
+    that setup error is not coverage. Both changed shell files separately pass
+    actual Bash syntax checks in =sync4-review-shell-syntax-both-20260917.log=
+    (152 bytes); Mac Appium execution remains unqualified.
+
+    The changed WebUI source oracle passes and rejects its 25 built-in hostile
+    mutations. An additional real-file mutation removes the vendored Yarn copy
+    and fails with the intended missing-command assertion; exact restoration
+    passes again. Logs are =sync4-review-webui-source-20260917.log= (76 bytes),
+    =sync4-review-webui-yarn-mutant-20260917.log= (817 bytes) and
+    =sync4-review-webui-source-restored-20260917.log= (76 bytes). This runs only
+    the source component through qualified native Just command execution, not
+    the complete Nix contract, cache realization or offline runtime build.
+
+    Explicit native hooks on all thirteen staged paths pass in
+    =sync4-review-native-hooks-20260917.log= (1539 bytes), including real shell
+    formatting, the lock-refresher regression and the current CLI Org check.
+    Rust hooks have no applicable files; they are not new Rust test evidence.
+    The required full =just lint-specs= attempt still stops at the same three
+    vendor README MD009/MD047 errors in =sync4-review-full-specs-20260917.log=
+    (42791 bytes). No downstream spec-lint phase is claimed. Parent acceptance,
+    normal installed commit hooks and signed publication remain pending.
+
+    Final =7732c6a74= review independently matches both new literals to the
+    raw macOS mismatch log and confirms that they are the only upstream delta
+    from =b60c39069=. The exact upstream blob/mode and Just parser probe passes
+    again in =sync4-review-measured-just-source-20260917.log= (1639 bytes).
+    Measured-pin WebUI baseline and restored executions each reject 25 built-in
+    mutants and pass in =sync4-review-measured-webui-source-20260917.log= and
+    =sync4-review-measured-webui-restored-20260917.log= (76 bytes each).
+    Two additional real-file mutations independently fail the intended source
+    assertions: omitted vendored Yarn copy and reverted zero cache hash. Their
+    retained logs are =sync4-review-measured-yarn-mutant-20260917.log= (817 bytes)
+    and =sync4-review-measured-zero-mutant-20260917.log= (848 bytes). The earlier
+    missing-copy experiment at =b60c39069= is not another distinct mutation.
+    Exact restoration leaves no source delta beyond the intended merge and
+    ledger. Final explicit thirteen-path native hooks pass in
+    =sync4-review-measured-native-hooks-20260917.log= (1539 bytes), including
+    the current CLI Org check; no Rust hook is applicable. Parent acceptance
+    and normal signed commit hooks remain pending. Neither this source evidence
+    nor the remote mismatch qualifies the final Nix build.
+
+    PR546 CI at =0b96a7c2a= now provides the previously missing macOS diagnostic.
+    Job =105004822452= runs all 113 Extras tests: 112 pass, one fails, zero skip.
+    The unchanged concurrency assertion reports =same_account=true=,
+    =version=1.0.5= and =No such file or directory (os error 2)= at
+    =verified_payload.rs:758=. Complete evidence is
+    =D:/ah/repro-support/pr546-sync3-macos-105004822452-20260917.log= (547355 bytes).
+    This proves a current campaign regression, not its filesystem cause; no
+    speculative link-count relaxation or weakened assertion is authorized.
+    Diagnose and fix it in the next separate implementation/review pass before
+    proceeding to typed Active Proxy packaging. No full Rust-suite acceptance
+    is inferred from the other 112 passes.
+
+*** Verification
+    - test_name: just test-devops-modules-ci-contract
+      file: Justfile
+      description: Recheck the unchanged platform identity and effective CI wiring.
+      status: passing author and independent reviewer; no Nix realization claim
+    - test_name: just test-large-file-hook
+      file: Justfile
+      description: Preserve the reviewed native and POSIX hook policy after synchronization.
+      status: passing author and independent reviewer, six actual cases
+
+*** Outstanding Tasks
+    - [ ] Independent review and signed publication; required CI remains open.
+
 ** SYNC3: Upstream integration after EX18c
    :PROPERTIES:
    :status: in_progress
@@ -75,8 +195,8 @@
     - [x] Integrate fetched development mainline
       =3fe65780ae78bf29760558827ae93c204737693b= and its exact clean platform
       gitlink =85c20fd7248045480fc9f40b9ac4efe7a321459a=.
-    - [ ] Independently review merge resolutions and current-pin regression gates.
-    - [ ] Publish the accepted signed merge; required CI and mainline landing remain open.
+    - [x] Independently review merge resolutions and scoped current-pin regression gates.
+    - [x] Publish the accepted signed merge; required CI and mainline landing remain open.
 
 *** Implementation Details
     This integration includes upstream device identity/enrollment, platform
@@ -86,7 +206,8 @@
     Org-Team plan. The constants advance together with the gitlink/lock; legacy
     source identity and all rejecting assertions remain unchanged. Historical
     logs are not proof of this new pin. No campaign production source was
-    modified by the merge resolution. Current-pin review is pending; neither
+    modified by the merge resolution. Current-pin review was initially pending
+    and subsequently passed at the scoped postcommit boundary recorded below; neither
     the known macOS registration failure nor historical broad root failures
     are relabeled as fixed. No original campaign milestone is closed here.
 
@@ -185,10 +306,11 @@
     giving a format verdict. The full =just lint-specs= still fails at the same
     three unchanged vendor README MD009/MD047 errors; its 42791-byte evidence
     is =sync3-review-full-specs-20260917.log=. No later lint phase is qualified.
-    The real HEAD-bound identity gate correctly refuses the uncommitted merge
-    because =HEAD:platform= remains =7b31264= while the staged pin is =85c20fd=;
+    The real HEAD-bound identity gate correctly refused the uncommitted merge
+    because =HEAD:platform= remained =7b31264= while the staged pin was =85c20fd=;
     this is a setup mismatch, not a mutation kill or a passing identity gate.
-    It must run again on the signed provisional merge before publication.
+    It subsequently passed on the signed provisional merge before publication,
+    including the additional semantic stale-pin rejection recorded below.
     The native private-URL fake-Nix composite refuses its path fixture as
     non-adjacent (=sync3-review-private-url-precommit-20260917.log=), leaving
     that runtime composite and actual Nix realization unqualified here.
@@ -216,6 +338,29 @@
     This is focused M2 integration coverage, not an unfiltered platform or root
     workspace pass. The catalog timeout remains separately open.
 
+    Signed merge =0b96a7c2a4b30cb319407299ec7d7588cb508062= was independently
+    reviewed, parent-verified and published to PR546. Parents are =2bef8f39=
+    and =3fe65780=; tree =57aff9c98f86849f0eb97a5352ef26b4f4b5baed=.
+    Normal installed commit hooks passed with their merge-specific selection,
+    which is narrower than the earlier explicit 48-path run. The latter passed
+    real root/platform Clippy and freshly built CLI Org checks, retaining its
+    initial root-lockfile failure. The final actual configured size hook also
+    passed on the current lockfile and vendored release together in
+    =sync3-review-native-yarn-pair-20260917.log= (136 bytes).
+
+    After the commit, the real identity gate passed before and after an
+    additional stale-pin mutation: 50 setup callers, 51 built-in hostile
+    mutations, seven Git-binding cases and three argv cases. The extra mutation
+    changed the executable oracle's =PLATFORM_REV= and failed precisely with
+    an identity-drift assertion, not a setup error. Inner logs are
+    =.result/test-logs/devops-modules-ci-contract.nWomhL.log= (181 bytes),
+    =devops-modules-ci-contract.D8Z8PN.log= (93 bytes) and
+    =devops-modules-ci-contract.M3QmsG.log= (181 bytes). Exact restoration left
+    root and platform clean. The parent checked the signature, parents, tree,
+    file inventory and actual failure/pass logs before the non-force push.
+    A first push connection timeout was followed by a successful ordinary
+    retry; this is publication, not mainline landing or full-suite acceptance.
+
 *** Verification
     - test_name: just test-rust-package-focused ah-extras --locked --retries 0
       file: Justfile
@@ -224,7 +369,7 @@
     - test_name: just test-devops-modules-ci-contract
       file: Justfile
       description: Bind the merged gitlink, lock, checkout and executable platform oracles.
-      status: pending
+      status: passing on committed merge before and after genuine stale-pin rejection; actual Nix realization remains open
     - test_name: just test-large-file-hook
       file: Justfile
       description: Both registered hooks accept only reviewed oversized Yarn bytes and reject altered or misplaced copies and unrelated oversized files.
@@ -243,7 +388,7 @@
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Finish independent merge review, evidence update and signed publication.
+    - [x] Finish independent merge review, evidence update and signed publication.
     - [ ] Complete current required CI and full-suite acceptance before landing.
 
 ** EX18a: Canonical Capability and Atomic Update Decision Library

@@ -858,16 +858,21 @@
 
 ** M3.a: macOS current-user read/write
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1.a2 M1.b M1.e
    :END:
 
 *** Deliverables
-    - [ ] Pin and launch Appium Mac2 from the Electron-bundled Node runtime.
+    - [X] Pin and launch Appium Mac2 from the Electron-bundled Node runtime.
     - [ ] Implement the macOS current-user read and write tools against the AppKit fixture.
     - [ ] Reuse the Linux JSON contracts unchanged wherever possible.
 
 *** Verification
+    - test_name: just computer-use-macos-appium-mac2
+      description: Smoke test (=tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh=). Assert that the dev shell's =appium= resolves into the Nix store, that =appium-mac2-driver= is vendored inside that same store path, that the store-resident extension manifest registers the driver from that path, that =appium driver list --installed= reports =mac2= at the pinned version and install path while running under a =sandbox-exec= profile that denies all outbound network, that the same profile is first proven to actually block a request to the npm registry so the offline claim is not vacuous, that the projected APPIUM_HOME gains nothing but the manifest (a run-time driver download would land in its =node_modules=), and that a real Appium server started from the pinned package answers =/status= and logs =Mac2Driver has been successfully loaded= from the store install path.
+      status: passing
+      file: Justfile
+
     - test_name: e2e_macos_current_user_tree_query_against_appkit_fixture
       description: Integration test. On a managed macOS runner, launch the AppKit fixture in the current user session, call `desktop_get_tree`, and assert the normalized tree contains the expected root, labels, buttons, and role names. Construct by using the real Mac2 session end to end on the actual runner image.
       status: pending
@@ -882,9 +887,101 @@
 
 *** Implementation Details
 
+**** Deliverable 1: pinning and launching Appium Mac2 (done)
+
+     The Mac2 driver is now pinned exactly like the Appium server itself.
+     =nix/npm/appium/package.json= declares =appium-mac2-driver= 4.3.5 next to
+     =appium= 3.3.0, and the regenerated =package-lock.json= vendors the whole
+     transitive closure, so =buildNpmPackage= fetches it as ordinary
+     fixed-output npm deps. The alternative — Appium's own
+     =appium driver install mac2= — was rejected because it resolves and
+     downloads the driver on first use, which pins nothing and puts the network
+     on the path of every macOS desktop session.
+
+     *Why the lockfile is bigger than the driver.* =appium-mac2-driver= depends
+     on a newer =@appium/support= than the server does, so npm nests a second
+     copy of that subtree, including a second =sharp=. Regenerating the lockfile
+     incrementally on an arm64 Mac recorded only the =darwin-arm64= native
+     binaries of that nested =sharp=, which would have made the pin depend on
+     the machine that produced it. The committed lockfile carries all 23
+     platform-gated variants (darwin, linux, win32) instead, and it is a
+     fixpoint: re-running
+     =npm install --package-lock-only= against it is byte-identical. Relative to
+     the previous lockfile this adds the driver's closure and bumps exactly one
+     pre-existing transitive package (=@emnapi/runtime= 1.11.1 → 1.11.3, pulled
+     in by the newer =sharp=); nothing is removed and =appium= stays at 3.3.0.
+
+     *Registration happens at build time, not at run time.* Appium only loads a
+     driver that appears in the extension manifest
+     (=node_modules/.cache/appium/extensions.yaml= under APPIUM_HOME); having the
+     package on disk is not enough. The build therefore runs the freshly
+     installed Appium once with APPIUM_HOME set to its own output directory,
+     which makes Appium auto-discover the vendored driver and write the manifest
+     into the store path while it is still writable. On a sandboxing builder
+     (the Linux default, and CI) a driver that needed a download would fail the
+     build rather than quietly succeed later; =sandbox= is off by default on
+     Darwin, so that is a backstop rather than the guarantee, and the offline
+     property is asserted at run time by the smoke test instead. The build then
+     asserts that the manifest really
+     registers =mac2= at the version =nix/package-sets/computer-use.nix= declares,
+     so the Nix pin and the lockfile cannot drift apart silently.
+
+     *Why =bin/appium= became a launcher.* The obvious follow-on — point
+     APPIUM_HOME at the store path at run time — does not work: every Appium
+     subcommand except =server --no-perms-check= calls =requireDir(appiumHome,
+     true)= and aborts with "must be writeable for the current user account"
+     against a =/nix/store= path. =nix/package-sets/appium-launcher.sh= therefore
+     projects the pinned manifest into
+     =$XDG_CACHE_HOME/agent-harbor/appium-home/<appium-store-name>= and execs
+     Appium with APPIUM_HOME pointing there. The projection holds nothing but a
+     copy of the manifest — the driver is still loaded from the absolute
+     =/nix/store= =installPath= recorded inside it — and keying the directory by
+     the Appium store name means a rebuilt Appium gets a fresh directory instead
+     of inheriting stale registrations. APPIUM_HOME is set rather than defaulted
+     so an inherited value cannot silently swap the pinned driver set for
+     whatever =appium driver install= last wrote into a user's home directory.
+
+     *Measured, on macOS 26.5 / arm64 with Xcode 26.2 installed.* The dev shell's
+     =appium driver list --installed --json= reports
+     =mac2@4.3.5, installType npm, installed true=, with =installPath= inside the
+     Appium store path, and it does so under a =sandbox-exec= profile that denies
+     outbound network (the same profile makes a Node HTTPS request to
+     =registry.npmjs.org= fail with =EPERM=). A server started from the pinned
+     package logs =Requiring driver at <store>/lib/appium/node_modules/appium-mac2-driver/build/lib/index.js=,
+     =Mac2Driver has been successfully loaded=, =Available drivers: mac2@4.3.5=,
+     and answers =/status= with ={"ready":true}=. The same launch was repeated
+     under the Electron-bundled Node runtime
+     (=ELECTRON_RUN_AS_NODE=1 electron <appium>/index.js=, Electron 41.3.0 /
+     Node 24.15.0) with identical results, which is the runtime the deliverable
+     names.
+
+     *Known blocker for deliverables 2 and 3: XCTest is unreachable from the dev
+     shell.* Loading the driver is not the same as creating a Mac2 session —
+     Mac2 builds and runs the WebDriverAgentMac XCTest bundle through
+     =xcodebuild=. Inside the dev shell =nix/devshell.nix= exports
+     =DEVELOPER_DIR= as the SDK-only derivation =apple-sdk-15.5=, which contains
+     no toolchain, so =xcodebuild -version= fails with =error: tool 'xcodebuild'
+     not found= and =appium driver doctor mac2= reports two required fixes
+     ("Manually install Xcode and configure the active developer directory",
+     "Install Xcode 13+ or upgrade the existing setup"). Unsetting =DEVELOPER_DIR=
+     does not help, because the machine's =xcode-select= default is
+     =/Library/Developer/CommandLineTools=, which also has no =xcodebuild=. With
+     =DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer= the same doctor
+     run reports =0 required fixes= (=xcodebuild= 26.2 ≥ 13), leaving only the
+     optional =automationmodetool= item. So the toolchain exists on the host and
+     only the dev shell's =DEVELOPER_DIR= hides it; resolving that is a
+     =nix/devshell.nix= decision and was deliberately left out of this change.
+
 *** Key Source Files
+    - =nix/npm/appium/package.json= — vendored Appium runtime dependencies (=appium=, =appium-mac2-driver=)
+    - =nix/npm/appium/package-lock.json= — pinned, platform-complete dependency closure
+    - =nix/package-sets/computer-use.nix= — =appium= derivation, Mac2 version pin, build-time manifest generation
+    - =nix/package-sets/appium-launcher.sh= — APPIUM_HOME projection wrapper installed as =bin/appium=
+    - =tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh= — pin and offline-launch smoke test
+    - =Justfile= — =computer-use-macos-appium-mac2= target
 
 *** Outstanding Tasks
+    - [ ] Decide how Mac2 sessions reach a real =xcodebuild=; the dev shell's SDK-only =DEVELOPER_DIR= currently blocks WebDriverAgentMac.
     - [ ] Keep the current-user contract green before broadening macOS isolated-session features.
 
 ** M3.b1: macOS custom speech synthesis provider
