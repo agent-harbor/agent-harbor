@@ -55,7 +55,7 @@
 //! assert!(mock.calls_for("exec").len() == 1);
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -123,6 +123,8 @@ pub struct MethodCall {
 ///
 /// See the [module-level documentation](self) for usage examples.
 pub struct MockVmOrchestrator {
+    /// Stable backend identifier returned by [`VmOrchestrator::id`].
+    id: &'static str,
     /// VMs stored in memory, keyed by [`VmId`].
     vms: Arc<Mutex<HashMap<VmId, MockVm>>>,
     /// Available images that can be used with [`VmOrchestrator::create_vm`].
@@ -147,6 +149,12 @@ pub struct MockVmOrchestrator {
     start_error: Arc<Mutex<Option<String>>>,
     /// Optional VM inventory failure injected by tests.
     list_vms_error: Arc<Mutex<Option<String>>>,
+    /// Optional image inventory failure injected by tests.
+    list_images_error: Arc<Mutex<Option<String>>>,
+    /// Per-image existence probe failures injected by tests.
+    image_exists_errors: Arc<Mutex<HashMap<String, String>>>,
+    /// Per-image existence results consumed in FIFO order by race tests.
+    image_exists_results: Arc<Mutex<HashMap<String, VecDeque<bool>>>>,
     /// Per-VM image lookup behavior injected by tests.
     vm_image_lookups: Arc<Mutex<HashMap<VmId, MockVmImageLookup>>>,
     /// Per-VM deletion failures injected by tests.
@@ -173,6 +181,7 @@ impl MockVmOrchestrator {
     /// Create a new mock orchestrator with no images and no VMs.
     pub fn new() -> Self {
         Self {
+            id: "mock",
             vms: Arc::new(Mutex::new(HashMap::new())),
             images: Arc::new(Mutex::new(Vec::new())),
             image_created_at: Arc::new(Mutex::new(HashMap::new())),
@@ -183,6 +192,9 @@ impl MockVmOrchestrator {
             exec_responses: Arc::new(Mutex::new(Vec::new())),
             start_error: Arc::new(Mutex::new(None)),
             list_vms_error: Arc::new(Mutex::new(None)),
+            list_images_error: Arc::new(Mutex::new(None)),
+            image_exists_errors: Arc::new(Mutex::new(HashMap::new())),
+            image_exists_results: Arc::new(Mutex::new(HashMap::new())),
             vm_image_lookups: Arc::new(Mutex::new(HashMap::new())),
             delete_vm_errors: Arc::new(Mutex::new(HashMap::new())),
             delete_image_errors: Arc::new(Mutex::new(HashMap::new())),
@@ -193,6 +205,12 @@ impl MockVmOrchestrator {
             next_snapshot_id: AtomicU64::new(1),
             ssh_base_port: 2200,
         }
+    }
+
+    /// Use a specific static backend identifier for provider-scoping tests.
+    pub fn with_id(mut self, id: &'static str) -> Self {
+        self.id = id;
+        self
     }
 
     /// Add an image to the available images list (builder pattern).
@@ -287,6 +305,28 @@ impl MockVmOrchestrator {
     /// Configure VM inventory lookup to fail with the given message.
     pub fn set_list_vms_error(&self, message: &str) {
         *self.list_vms_error.lock().expect("lock poisoned") = Some(message.to_owned());
+    }
+
+    /// Configure image inventory lookup to fail with the given message.
+    pub fn set_list_images_error(&self, message: &str) {
+        *self.list_images_error.lock().expect("lock poisoned") = Some(message.to_owned());
+    }
+
+    /// Configure a provider-native image existence probe to fail.
+    pub fn set_image_exists_error(&self, image: &str, message: &str) {
+        self.image_exists_errors
+            .lock()
+            .expect("lock poisoned")
+            .insert(image.to_owned(), message.to_owned());
+    }
+
+    /// Configure deterministic provider-existence results for successive
+    /// probes of one image. Once exhausted, probes use the image inventory.
+    pub fn set_image_exists_results(&self, image: &str, results: impl IntoIterator<Item = bool>) {
+        self.image_exists_results
+            .lock()
+            .expect("lock poisoned")
+            .insert(image.to_owned(), results.into_iter().collect());
     }
 
     /// Set a VM's lifecycle state directly for state-sensitive tests.
@@ -475,7 +515,7 @@ impl Default for MockVmOrchestrator {
 
 impl VmOrchestrator for MockVmOrchestrator {
     fn id(&self) -> &'static str {
-        "mock"
+        self.id
     }
 
     fn name(&self) -> &'static str {
@@ -492,7 +532,29 @@ impl VmOrchestrator for MockVmOrchestrator {
 
     fn list_images(&self) -> Result<Vec<String>, VmError> {
         self.record("list_images", vec![]);
+        if let Some(message) = self.list_images_error.lock().expect("lock poisoned").clone() {
+            return Err(VmError::OperationFailed(message));
+        }
         Ok(self.images.lock().expect("lock poisoned").clone())
+    }
+
+    fn image_exists(&self, image: &str) -> Result<bool, VmError> {
+        self.record("image_exists", vec![image.to_owned()]);
+        if let Some(message) =
+            self.image_exists_errors.lock().expect("lock poisoned").get(image).cloned()
+        {
+            return Err(VmError::OperationFailed(message));
+        }
+        if let Some(result) = self
+            .image_exists_results
+            .lock()
+            .expect("lock poisoned")
+            .get_mut(image)
+            .and_then(VecDeque::pop_front)
+        {
+            return Ok(result);
+        }
+        self.list_images().map(|images| images.iter().any(|entry| entry == image))
     }
 
     fn import_image(&self, source: &std::path::Path, alias: &str) -> Result<String, VmError> {

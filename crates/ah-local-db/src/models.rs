@@ -10743,10 +10743,16 @@ impl StartingPointStore {
     ///
     /// The transition is refused when an active or resumable session in the
     /// same tenant references either this record ID or its immutable artifact
-    /// identity. GC must perform this transition before deleting provider
-    /// state: it serializes a concurrent launch's durable session insert
-    /// against artifact deletion, so exactly one side can proceed.
-    pub async fn claim_for_gc_if_not_in_use(&self, id: &str) -> crate::Result<Option<String>> {
+    /// identity, or when the persisted artifact identity no longer matches the
+    /// caller's inspected value. GC must perform this transition before
+    /// deleting provider state: it serializes a concurrent launch's durable
+    /// session insert against artifact deletion, so exactly one side can
+    /// proceed without acting on stale ownership metadata.
+    pub async fn claim_for_gc_if_not_in_use(
+        &self,
+        id: &str,
+        expected_artifact_identity: Option<&str>,
+    ) -> crate::Result<Option<String>> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string();
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
@@ -10757,6 +10763,7 @@ impl StartingPointStore {
             WHERE id = ?
               AND CAST(org_id AS TEXT) = ?
               AND status = 'active'
+              AND COALESCE(artifact_identity, '') = COALESCE(?, '')
               AND NOT EXISTS (
                   SELECT 1
                   FROM sessions
@@ -10781,6 +10788,7 @@ impl StartingPointStore {
             .bind(&now)
             .bind(id)
             .bind(self.tenant.org_id().as_str())
+            .bind(expected_artifact_identity)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
@@ -10810,6 +10818,35 @@ impl StartingPointStore {
         );
         let result = sqlx::query(&sql)
             .bind(&now)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(claim_token)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Hard-delete a starting point only while the caller still owns the exact
+    /// garbage-collection claim returned by [`Self::claim_for_gc_if_not_in_use`].
+    ///
+    /// Provider cleanup must use this compare-and-delete operation instead of
+    /// [`Self::delete`]. A record can change after provider state is inspected;
+    /// matching the tombstone token prevents a stale collector from deleting a
+    /// row whose ownership has since changed.
+    pub async fn delete_gc_claim(&self, id: &str, claim_token: &str) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            DELETE FROM starting_points
+            WHERE id = ?
+              AND CAST(org_id AS TEXT) = ?
+              AND status = 'tombstone'
+              AND tombstoned_at = ?
+            "#,
+        );
+        let result = sqlx::query(&sql)
             .bind(id)
             .bind(self.tenant.org_id().as_str())
             .bind(claim_token)
@@ -12482,12 +12519,9 @@ mod starting_point_store_tests {
 
     #[tokio::test]
     async fn image_usage_compare_and_update_rejects_stale_identity_and_tombstone() {
-        let log_path = std::env::temp_dir().join(format!(
-            "ah-local-db-image-usage-compare-{}.log",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::write(&log_path, "starting image usage compare-and-update test\n")
-            .expect("create unique test log");
+        let mut log = zfs_publication_log("image-usage-compare-and-update");
+        log.record("starting image usage compare-and-update test");
+        let log_path = &log.path;
         let db = Database::open_in_memory().await.unwrap();
         let tenant_ctx = TenantContext::default();
         let store = StartingPointStore::new(db.pool(), &tenant_ctx);
@@ -12584,7 +12618,16 @@ mod starting_point_store_tests {
         sessions.update(&session).await.unwrap();
 
         assert!(
-            store.claim_for_gc_if_not_in_use(id).await.unwrap().is_none(),
+            store
+                .claim_for_gc_if_not_in_use(id, Some("stale-artifact-identity"))
+                .await
+                .unwrap()
+                .is_none(),
+            "a collector must not claim ownership that changed after inspection; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.claim_for_gc_if_not_in_use(id, Some(identity)).await.unwrap().is_none(),
             "an active session must win the atomic GC claim race; log={}",
             log_path.display()
         );
@@ -12598,7 +12641,7 @@ mod starting_point_store_tests {
         session.status = "completed".to_string();
         sessions.update(&session).await.unwrap();
         let claim = store
-            .claim_for_gc_if_not_in_use(id)
+            .claim_for_gc_if_not_in_use(id, Some(identity))
             .await
             .unwrap()
             .expect("GC must claim the record after its session becomes terminal");
@@ -12618,7 +12661,7 @@ mod starting_point_store_tests {
             log_path.display()
         );
         let final_claim = store
-            .claim_for_gc_if_not_in_use(id)
+            .claim_for_gc_if_not_in_use(id, Some(identity))
             .await
             .unwrap()
             .expect("restored active record must be claimable again");
@@ -12631,6 +12674,26 @@ mod starting_point_store_tests {
         assert!(
             !store.record_image_usage_if_matches(id, identity).await.unwrap(),
             "tombstoned artifacts must not be launch-accounted; log={}",
+            log_path.display()
+        );
+        assert!(
+            !store.delete_gc_claim(id, "stale-gc-claim-token").await.unwrap(),
+            "a stale collector must not finalize another GC claim; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get_including_tombstoned(id).await.unwrap().is_some(),
+            "a rejected finalization must preserve the claimed row; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.delete_gc_claim(id, &final_claim).await.unwrap(),
+            "the exact collector must be able to finalize its claim; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get_including_tombstoned(id).await.unwrap().is_none(),
+            "exact claim finalization must remove the row; log={}",
             log_path.display()
         );
     }
