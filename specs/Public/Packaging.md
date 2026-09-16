@@ -430,6 +430,15 @@ ah-lib is included in **every** distribution format:
 | Docker image           | `/usr/share/agent-harbor/ah-lib/`         |
 | Rust binary (fallback) | Embedded via `rust-embed` at compile time |
 
+Packaged launchers expose the active copy as `AH_LIB_DIR`. When that variable
+is absent, the CLI also discovers the standard package layouts relative to
+`AH_RUNTIME_ROOT` or its own executable. This keeps activated native packages,
+portable tarballs, and the macOS app bundle relocatable. The embedded copy is a
+final fallback, not a substitute for a distribution's shipped runtime assets.
+An explicitly supplied `AH_LIB_DIR` is authoritative: if it is missing or
+incomplete, asset loading fails with that base path in the diagnostic rather
+than silently using executable-relative or embedded assets.
+
 ### Customization
 
 Users can override the standard library for project-specific needs:
@@ -443,6 +452,9 @@ Users can override the standard library for project-specific needs:
   everything.
 
 Both flags are also available as configuration keys (`ah-lib.path`, `ah-lib.overlay-path`).
+An explicit CLI or configuration base takes precedence over the packaged
+`AH_LIB_DIR` and remains a full replacement. An overlay is always additive on
+top of the selected base, whether that base is explicit, packaged, or embedded.
 
 ### Public Distribution
 

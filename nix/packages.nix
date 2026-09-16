@@ -135,6 +135,9 @@
         ../src
         ../assets
         ../resources
+        # ah-lib-loader's rust-embed fallback is part of the CLI runtime
+        # contract. Release source filtering must not silently compile it out.
+        ../ah-lib
         ../specs
         ../vendor/agent-client-protocol-schema
         ../ide-plugins/vscode/package.json
@@ -1888,6 +1891,7 @@
             };
             Env = [
               "PATH=/bin"
+              "AH_LIB_DIR=/usr/share/agent-harbor/ah-lib"
               # Standard location for the CA bundle provided by pkgs.cacert
               "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
             ];
@@ -1969,6 +1973,191 @@
         webui-csr-offline = webuiCsr.webui-csr;
       }
       // lib.optionalAttrs isLinux {
+        agent-harbor-ah-lib-runtime =
+          pkgs.runCommand "agent-harbor-ah-lib-runtime-check"
+            {
+              nativeBuildInputs = [ pkgs.gitMinimal ];
+            }
+            ''
+              set -eu
+
+              test_root="$(mktemp -d "$TMPDIR/agent-harbor-ah-lib-runtime.XXXXXX")"
+              runtime_root="$test_root/runtime"
+              explicit_root="$test_root/explicit-ah-lib"
+              overlay_root="$test_root/overlay"
+              repo_root="$test_root/repo"
+              state_root="$test_root/state"
+              default_log="$test_root/default-package.log"
+              runtime_log="$test_root/runtime-overlay.log"
+              activated_log="$test_root/activated-runtime.log"
+              explicit_cli_log="$test_root/explicit-cli-base.log"
+              explicit_config_log="$test_root/explicit-config-base.log"
+              corrupt_log="$test_root/corrupt-ah-lib-dir.log"
+              corrupt_root="$test_root/missing-ah-lib"
+              config_file="$test_root/explicit-ah-lib.toml"
+
+              fail_with_log() {
+                failed_log="$1"
+                size="$(wc -c < "$failed_log" 2>/dev/null || printf 0)"
+                printf 'agent-harbor ah-lib runtime check failed; full log: %s (%s bytes)\n' "$failed_log" "$size" >&2
+                exit 1
+              }
+
+              mkdir -p \
+                "$runtime_root/share/agent-harbor" \
+                "$overlay_root/review-agents/fragments" \
+                "$repo_root" \
+                "$state_root/home" \
+                "$state_root/config" \
+                "$state_root/state"
+              cp -r ${../ah-lib} "$runtime_root/share/agent-harbor/ah-lib"
+              cp -r ${../ah-lib} "$explicit_root"
+              chmod -R u+w "$runtime_root" "$explicit_root"
+              printf '\nPACKAGED_RUNTIME_HARNESS_SENTINEL\n' >> \
+                "$runtime_root/share/agent-harbor/ah-lib/review-agents/Shared-Review-Harness.md"
+              printf '\nEXPLICIT_BASE_HARNESS_SENTINEL\n' >> \
+                "$explicit_root/review-agents/Shared-Review-Harness.md"
+              printf 'PROJECT_OVERLAY_SENTINEL\n' > \
+                "$overlay_root/review-agents/fragments/Project-Instructions.md"
+              printf '[ah-lib]\npath = "%s"\n' "$explicit_root" > "$config_file"
+              printf 'tracked review fixture\n' > "$repo_root/README.md"
+              git -C "$repo_root" init -q
+              git -C "$repo_root" add README.md
+
+              # Reproduce the production invocation through the actual package
+              # wrapper before exercising activation-root and override cases.
+              unset AH_LIB_DIR AH_LIB_DIR_PACKAGE_DEFAULT AH_RUNTIME_ROOT
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/default-output"
+              ) >"$default_log" 2>&1; then
+                fail_with_log "$default_log"
+              fi
+              grep -Fq 'Defensive security work only' "$default_log" || fail_with_log "$default_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$default_log" || fail_with_log "$default_log"
+
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/runtime-output"
+              ) >"$runtime_log" 2>&1; then
+                fail_with_log "$runtime_log"
+              fi
+              grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$runtime_log" || fail_with_log "$runtime_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$runtime_log" || fail_with_log "$runtime_log"
+
+              # A successor wrapper inherits the previous wrapper's defaulted
+              # AH_LIB_DIR. It must move that generated default with the newly
+              # selected runtime instead of pinning prompts to the old package.
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                AH_LIB_DIR="${agent-harbor}/share/agent-harbor/ah-lib" \
+                AH_LIB_DIR_PACKAGE_DEFAULT="${agent-harbor}/share/agent-harbor/ah-lib" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/activated-output"
+              ) >"$activated_log" 2>&1; then
+                fail_with_log "$activated_log"
+              fi
+              grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$activated_log" || \
+                fail_with_log "$activated_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$activated_log" || fail_with_log "$activated_log"
+
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib "$explicit_root" \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/explicit-output"
+              ) >"$explicit_cli_log" 2>&1; then
+                fail_with_log "$explicit_cli_log"
+              fi
+              grep -Fq EXPLICIT_BASE_HARNESS_SENTINEL "$explicit_cli_log" || \
+                fail_with_log "$explicit_cli_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$explicit_cli_log" || \
+                fail_with_log "$explicit_cli_log"
+              if grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$explicit_cli_log"; then
+                fail_with_log "$explicit_cli_log"
+              fi
+
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                  ${agent-harbor}/bin/ah \
+                    --config "$config_file" \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/explicit-config-output"
+              ) >"$explicit_config_log" 2>&1; then
+                fail_with_log "$explicit_config_log"
+              fi
+              grep -Fq EXPLICIT_BASE_HARNESS_SENTINEL "$explicit_config_log" || \
+                fail_with_log "$explicit_config_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$explicit_config_log" || \
+                fail_with_log "$explicit_config_log"
+              if grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$explicit_config_log"; then
+                fail_with_log "$explicit_config_log"
+              fi
+
+              # An explicit launcher/operator contract must fail closed when
+              # its package payload is corrupt; embedded assets must not mask
+              # the bad path.
+              if (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_LIB_DIR="$corrupt_root" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/corrupt-output"
+              ) >"$corrupt_log" 2>&1; then
+                fail_with_log "$corrupt_log"
+              fi
+              grep -Fq 'asset not found: review-agents/Shared-Review-Harness.md' "$corrupt_log" || \
+                fail_with_log "$corrupt_log"
+              grep -Fq "$corrupt_root" "$corrupt_log" || fail_with_log "$corrupt_log"
+              if grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$corrupt_log" || \
+                 grep -Fq EXPLICIT_BASE_HARNESS_SENTINEL "$corrupt_log"; then
+                fail_with_log "$corrupt_log"
+              fi
+
+              mkdir -p "$out/test-logs"
+              cp "$default_log" "$out/test-logs/default-package.log"
+              cp "$runtime_log" "$out/test-logs/runtime-overlay.log"
+              cp "$activated_log" "$out/test-logs/activated-runtime.log"
+              cp "$explicit_cli_log" "$out/test-logs/explicit-cli-base.log"
+              cp "$explicit_config_log" "$out/test-logs/explicit-config-base.log"
+              cp "$corrupt_log" "$out/test-logs/corrupt-ah-lib-dir.log"
+              printf 'agent-harbor packaged ah-lib runtime check passed\n'
+            '';
         ah-platform-access-point-package = pkgs.runCommand "ah-platform-access-point-package-check" { } ''
           test -x "${ah-platform-access-point-binary}/bin/ah-platform-access-point"
           touch "$out"
