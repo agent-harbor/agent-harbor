@@ -35,17 +35,70 @@ a note, not a finding.
 
 ---
 
-## Why interpose mode is the right instrument
+## What ships, and what interpose mode is for
 
-Interpose mode is the more useful of the two Windows transports for this
-investigation, because it exercises **much of the same core code** as the WinFsp
-transport while splitting the work differently: a _small routing portion_ runs in
-user space, and the **kernel delivers most of the file I/O** on a real handle.
+**WinFsp is the Windows transport we intend to ship to end users. It is the thing
+that must be made fast.** Interpose mode is **not** a product path and **not** a
+fallback — it is a _measurement instrument_.
 
-That property is what makes it diagnostic. If interpose mode is slow, the cost is
-either (a) in the routing decisions, which are ours and cheap to fix, or (b) in
-traffic that is _not_ taking the intended kernel-delivered path — which is a
-divergence, not a cost.
+`PROVED` from the code: `crates/ah-cli/src/tui.rs:126-128` documents the
+`agentharborfs` value as auto-selecting "FSKit on macOS 15.4+, **WinFSP on
+Windows**, FUSE on Linux", and `:158` says the Detours interpose transport "has
+materially higher per-syscall cost than WinFSP — **prefer
+`agentharborfs-winfsp` on Windows**". So the shipping default is WinFsp, and
+interpose is explicitly not recommended for production on cost grounds.
+
+`PROVED`: interpose also carries documented functional limitations.
+`Windows-Interpose-Parity.milestones.org:422-435` records that MSYS2/Cygwin bash
+on x64 routes file ops through `msys-2.0.dll` straight to `ntdll`, bypassing
+kernel32 entirely, so the Win32 hooks were "correct but invisible to MSYS2" and
+writes leaked to the host workspace. M3.5 closed that with path-based NT hooks,
+but `:5` still records residual limitations (HANDLE inheritance via
+`CreateProcessW(bInheritHandles=TRUE)`, mitigated reactively) and `:537` a
+calling-convention gap (stdcall vs cdecl).
+
+### Why interpose is nonetheless the right instrument
+
+Because of how it splits the work: a _small routing portion_ runs in user space
+while the **kernel delivers most of the file I/O** on a forwarded handle
+(`AgentHarborFS-Core.md:41-56`). That isolates **FsCore's** cost from the
+**transport's** cost — which is the one number this campaign needs and nobody
+has yet.
+
+The programme is therefore:
+
+1. Use interpose to establish that **FsCore itself can run with low overhead**.
+2. Then work out how to run **that same FsCore under WinFsp** with similarly low
+   overhead.
+
+**Consequence for O1–O2:** those measurements were taken on traffic that transits
+the WinFsp host (the whole-drive device-map redirect puts it there), so they are
+best read as **WinFsp adapter per-operation cost** — i.e. a direct measurement of
+the very thing that must be made fast — rather than as an interpose defect.
+
+**Consequence for the instrument:** if interpose-mode traffic transits the WinFsp
+host, interpose is _contaminated_ as a measuring device — it would be reporting
+the transport it is supposed to factor out. Establishing whether that is
+happening is the prerequisite for everything else.
+
+### A correction, recorded so it is not repeated
+
+An earlier revision of this log framed WinFsp/KBP as "a fallback" and concluded
+the implementation had "diverged" by becoming mount-dominated. **That was wrong.**
+It came from reading `AgentHarborFS-Core.md:54` — "Fallback (KBP only, never real
+syscalls): when forwarding is unavailable, the shim falls back to the mounted
+AgentHarborFS volume **for that process**" — as a statement about the WinFsp
+_transport_. It is not: it describes a _local, per-file fallback inside interpose
+mode_, for the bounded case T8 names (big file, no reflink). The WinFsp transport
+is the product.
+
+`INFERRED`, and worth fixing in the specs: the confusion is easy to fall into
+because **"interpose mode" names two orthogonal axes**.
+`Local-Sandboxing-on-Windows.md:23-45` uses it for the _sandbox isolation_ mode
+(`--sandbox-mode interpose` vs `appcontainer`), while the AgentHarborFS specs use
+it for the _filesystem transport_ (`--fs-snapshots agentharborfs-interpose` vs
+`agentharborfs-winfsp`). A sandbox in `--sandbox-mode interpose` can perfectly
+well use the WinFsp transport — and by default does.
 
 ### Design intent, per the specs
 
@@ -58,10 +111,11 @@ divergence, not a cost.
 | Declining is a bounded, specific condition          | `AgentHarborFS-Core.md:47-50`                            | Forwarding is declined with `FORWARDING_UNAVAILABLE` only when the file exceeds `interpose-max-copy-bytes` **and** reflink is unavailable.                                                              |
 | The shim is the security boundary, not the redirect | `Local-Sandboxing-on-Windows.md:303`                     | "subst is NOT the primary isolation mechanism in `agentharborfs-interpose` mode — the shim's hook coverage is."                                                                                         |
 
-**Therefore the intended steady state is: most opens are forwarded handles served
-by the kernel; the WinFsp mount carries a small, measurable minority.** An
-overhead profile dominated by user-mode filesystem round-trips is, on its face,
-not the specified architecture.
+**Read correctly, these describe interpose mode's internals**, not a ranking of
+the two transports: within an interpose session, opens should be forwarded
+handles served by the kernel, and the mount should carry only the bounded T8 case.
+That is what makes interpose usable as an instrument. It says nothing about
+WinFsp-the-product, which is the shipping transport regardless.
 
 ### The spec already states the performance contract — and names it
 
@@ -168,10 +222,60 @@ kernel's metadata cache and drop cached sections on every handle cleanup.
 Relaxing them to `1000`/`false` recovers **22–33%** (stats 36905 → 24748 ms,
 spawns 14950 → 11727 ms) — and still leaves the redirected path ~30x slower.
 
-**Not shipped**, and correctly so: those settings guard a documented Cygwin
-fork/VM-layout failure. But it establishes that a meaningful slice of O2 is
-_cache policy_, not inherent transport cost. Revisiting it needs a way to keep
-Cygwin correct — that is an open lead, not a dead end.
+Those settings were left alone at the time because they are documented as
+guarding a Cygwin fork/VM-layout failure. **See O5 — that justification does not
+hold up.**
+
+### O5 — The justification for O4's settings is mechanically impossible
+
+`PROVED` by reading it. The rationale for disabling the kernel metadata cache
+appears in two places, and both rest on the same categorical error.
+
+`specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md:56-63` asserts: "The WinFsp
+file-system driver is **in-process**: when a Win32 process opens a file on a
+WinFsp volume, the driver makes synchronous up-calls to the user-mode FSP host
+(`agentharborfs-winfsp-host.exe`). The host maintains a request queue, a per-IRP
+buffer pool, and a set of large ancillary allocations whose effective addresses
+fall — in practice — near `0x210000000`, which is exactly the Cygwin factory
+ImageBase for `msys-2.0.dll` (`0x210040000`)."
+
+The code comment above `main.rs:3623` repeats it, reasoning about "user-mode VM
+in **our address space**. Any of those that are still alive when fork-replay runs
+can sit at the VA the child wants for `msys-2.0.dll`."
+
+**Both are wrong in the same way.** `agentharborfs-winfsp-host.exe` is a
+_separate process_. Its request queue, IRP buffers and ancillary allocations live
+in **its own** virtual address space and cannot occupy a VA in the forking
+bash/Cygwin process. And the WinFsp _driver_ is kernel-mode (`winfsp.sys`), not
+"in-process" — the two have been conflated. A plain Win32 file open on a WinFsp
+volume does not map `winfsp-x64.dll` into the client at all.
+
+`INFERRED`, and the obvious candidate: the thing that genuinely _is_ mapped into
+the client's address space at a chosen base, and genuinely does break Cygwin
+`fork()`'s section-replay equality check when it cannot be reproduced in the
+child, is **the injected Detours interpose shim DLL** — an _interpose_ concern,
+not a WinFsp one. "Cygwin binary rebasing" is the classic remedy for exactly that
+class of DLL base-address collision.
+
+`INFERRED`: the terminology got crossed because the benchmark scripts used
+"WinFsp" loosely for the whole AgentHarborFS sandbox, and the document inherited
+it. Note the empirical observation in that doc — ~70% of bash launches failing on
+a cold mount — may well be real; it is the _explanation_ that is unsound, and
+therefore the _attribution_ of the fix.
+
+**Why this matters more than the terminology:** O4's 22–33% is being paid to
+prevent a mechanism that cannot occur as described. If the Cygwin fork failure is
+an injected-DLL problem, then the kernel metadata cache can very likely be
+re-enabled for the WinFsp transport — which is the shipping path — with no Cygwin
+exposure at all.
+
+**Next experiment (cheap, high value):** relax `file_info_timeout` to `1000` and
+`flush_and_purge_on_cleanup` to `false`, then run the Cygwin fork reproducer
+(`bash` in a WinFsp-overlay branch issuing `$(uname -s)`) **with the interpose
+shim not injected**, repeated enough times to beat the quoted 70% rate. No
+failures ⇒ the settings are guarding the wrong mechanism and the 22–33% is
+recoverable. Failures ⇒ the mechanism is real but mis-explained, and the
+explanation still needs fixing.
 
 ---
 
