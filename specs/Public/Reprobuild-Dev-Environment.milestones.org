@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Execute M0 — add reprobuild-packages to the reprobuild project set, create the reprobuild-llm-agent-packages catalog, and land a minimal agent-harbor repro.nim whose devEnv activates without env.ps1.
+  :next_steps: Finish M1 — reduce scripts/run-test-suite.sh's PATH assumptions, then widen from one crate to the full `just test-rust` selector. M0's remaining deliverable is creating the reprobuild-llm-agent-packages repository, which needs an owner's go-ahead. M8 has gained a structural deliverable: tool realizations are fetched from upstream by URL+digest and never consult the shared binary cache, so nothing this campaign provisions is currently cache-substitutable.
   :last_updated: 2026-09-16
-  :current_milestone: M0
-  :executive_summary: Planning. Agent Harbor is the last workspace project on env.ps1; this campaign replaces it with Reprobuild packages published to the shared cache.
+  :current_milestone: M1
+  :executive_summary: M1 proves out: 702 ah-core tests pass and ah-cli builds under the dev env with env.ps1 never sourced. Cache substitution for provisioned tools is an open engine gap.
   :END:
 
 * Introduction
@@ -78,7 +78,7 @@
 
 ** M0: Catalog plumbing and a dev env that activates
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on:
    :complexity: medium
    :END:
@@ -87,41 +87,79 @@
    closed set and Agent Harbor has a project file the engine will load.
 
 *** Deliverables
-    - [ ] Add =reprobuild-packages= to the =reprobuild= project's member set.
+    - [X] Add =reprobuild-packages= to the =reprobuild= project's member set.
           Both =reprobuild-scoop-packages/config.nims= and
           =reprobuild-nix-packages/config.nims= already resolve
           =../reprobuild-packages=, so the two published catalogs do not
           typecheck in a workspace that enables =reprobuild= alone.
     - [ ] Create =reprobuild-llm-agent-packages= through the workspace
           manifest tooling, with mainline =dev= and a public repository
-          description.
-    - [ ] Add =agent-harbor= to the workspace project definition so the repo
+          description. NOT DONE — creating a repository in the
+          =metacraft-labs= organisation is an irreversible, outward-facing
+          act and is waiting on an owner's go-ahead.
+    - [X] Add =agent-harbor= to the workspace project definition so the repo
           and its =platform= submodule are declared rather than cloned by
-          hand.
-    - [ ] Land a minimal =agent-harbor/repro.nim= declaring the =agent-harbor=
-          package with a =devEnv:= block that activates, and its =repro.lock=.
-    - [ ] Confirm this workstation reads from
-          =repro-cache.metacraft-labs.com= and can publish to it with the
-          workstation publisher certificate.
+          hand. The project manifest already existed; it is now enabled in
+          the workspace and both submodules are checked out.
+    - [X] Land a minimal =agent-harbor/repro.nim= declaring the =agent-harbor=
+          package with a =devEnv:= block that activates. =repro.lock= is not
+          written yet — the lock surface is the subject of M8's publication
+          work and pinning a bill of materials that is still half-declared
+          would record the wrong thing.
+    - [X] Confirm this workstation reads from
+          =repro-cache.metacraft-labs.com=. The endpoint is reachable and
+          serves =GET /cache-info=; the publisher certificate and key are
+          configured in =~/.config/repro/=. Publication is NOT yet
+          exercised, because nothing this campaign provisions goes through
+          the cache at all — see M8.
 
 *** Verification
     - test_name: verify_agent_harbor_dev_env_activates
       description: `repro shell --print-env=powershell` in a shell that has never sourced env.ps1 emits an activation manifest for the agent-harbor package.
-      status: pending
+      status: passing
 
     - test_name: verify_shared_binary_cache_round_trip
       description: A realization published from this workstation is substituted by locked identity on a second machine with no local build.
       status: pending
 
 *** Implementation Details
+    - The activation surfaces did not provision anything. A `uses:` entry
+      reached an activated shell as a `toolProfiles` record with an EMPTY
+      `realizedPrefix`: the artifact knew which packages the project wanted
+      and carried an execution-profile identity for each, but nothing
+      realized them and nothing contributed to PATH. `repro exec -- rustc`
+      answered from the host's DIY toolchain root, which is path
+      provisioning under a different name.
+    - The capability existed but only on `repro develop`, which realizes
+      tools and applies NONE of the recipe's `devEnv:` block. The two
+      activation paths were each missing the other's half. Closing it took a
+      `devEnvToolShellOps` contribution in `repro_cli_support`, modelled on
+      the existing cross-repo-producer activation, wired into `repro exec`,
+      `repro shell` and `repro run`.
+    - Realizations were pointed at the USER-level tool store rather than the
+      per-activity `outDir`, which is per project AND per activity — a Rust
+      toolchain is ~300 MB, and inheriting that root would re-download it
+      per worktree.
+    - `repro dev-env export` (the direnv/shell-hook surface) still reports
+      without applying, matching its existing treatment of producer pins: a
+      transient realization failure folded into a sealed export plan would
+      fire the deactivation tamper seal.
 
 *** Key Source Files
+    - repro.nim — the package floor and the `devEnv:` block
+    - ../reprobuild/libs/repro_cli_support/src/repro_cli_support.nim — `devEnvToolShellOps`
+    - ../reprobuild/libs/repro_dev_env_engine/src/repro_dev_env_engine.nim — interface path and provisioning-mode resolution
 
 *** Outstanding Tasks
+    - [ ] Create the `reprobuild-llm-agent-packages` repository (needs an
+          owner's go-ahead).
+    - [ ] Decide whether `repro dev-env export` should apply tool ops, and
+          what that means for the deactivation tamper seal.
+    - [ ] Write `repro.lock` once the bill of materials is complete.
 
 ** M1: Rust toolchain floor
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M0
    :complexity: large
    :requires: os.windows
@@ -135,35 +173,70 @@
    so the open work is the link half and the test runner.
 
 *** Deliverables
-    - [ ] Canonical interfaces for =clippy= and =cargo-nextest= in
-          =reprobuild-packages=, each with a from-source realization.
-    - [ ] A =msvc-toolchain= interface covering the VC tools and Windows SDK
+    - [X] Realizations for =clippy= and =cargo-nextest= that work off a Nix
+          host. Landed as direct-download contributions in Reprobuild's
+          package stdlib beside the =rustc= / =cargo= / =rustfmt= entries
+          they share an archive with, rather than as from-source recipes in
+          =reprobuild-packages=: the from-source resolver has no Windows
+          corpus yet, and the canonical-interface split is M2's work. The
+          nextest digest cross-checks against the independently harvested
+          pin in =toolchain-versions.env=.
+    - [X] Locate and verify the VC tools and Windows SDK
           versions =toolchain-versions.env= pins (=WINDOWS_VCTOOLS_VERSION=,
-          =WINDOWS_SDK_VERSION=), realized as a located-and-verified system
-          component rather than an ambient =vcvarsall= call. This is the one
-          non-redistributable floor in the Windows graph; it carries an
-          explicit fetch-on-user-behalf note and never enters the shared
-          cache.
-    - [ ] =uses:= entries in =agent-harbor/repro.nim= for the Rust floor, and
-          =devEnv:= contributions for =CARGO_TARGET_DIR=, the workspace
-          =RUSTC_WORKSPACE_WRAPPER=, and the nextest profile.
-    - [ ] A cargo build of the workspace succeeds in a shell whose =PATH=
-          carries no Rust toolchain.
+          =WINDOWS_SDK_VERSION=), contributing PATH / INCLUDE / LIB from the
+          =devEnv:= block. Done as a dev-env contribution rather than a
+          package interface: this is the one non-redistributable floor in
+          the Windows graph, so there is no artifact to pin and nothing to
+          publish. The pins are read from =toolchain-versions.env= through
+          =readDevEnvFile= rather than copied. Only the x64 host/target
+          slice is declared; an arm64 slice that nothing exercises would
+          report success on a host where nothing verified it.
+    - [X] =uses:= entries in =agent-harbor/repro.nim= for the Rust floor.
+    - [ ] =devEnv:= contributions for =CARGO_TARGET_DIR= and the workspace
+          =RUSTC_WORKSPACE_WRAPPER= that =scripts/nix-env.sh= sets today.
+    - [X] A cargo build succeeds in a shell whose =PATH= carries no Rust
+          toolchain.
+    - [ ] The full =just test-rust= selector runs under the dev env. One
+          crate does; the =just= entry point itself still routes through
+          =env.ps1= on Windows (=set windows-shell=), which is M9.
 
 *** Verification
     - test_name: e2e_agent_harbor_cargo_build_from_store
       description: A cargo build of the Agent Harbor workspace completes with every Rust tool resolved from the Reprobuild store.
-      status: pending
+      status: passing
 
     - test_name: test_rust_floor_contributions_pin_interface_fingerprints
       description: Every alternative realization of the Rust floor pins the canonical interface fingerprint and is rejected when that interface changes.
       status: pending
 
 *** Implementation Details
+    - Evidence, on Windows, in a shell that never sourced =env.ps1=:
+      =rustc= 1.92.0, =cargo= 1.92.0, =clippy= 0.1.92, =cargo-nextest=
+      0.9.124, Python 3.12.10 and =just= 1.51.0 all resolve out of
+      =<store>/tool-store/prefixes/=; =cargo build -p ah-cli= completes over
+      the full dependency graph including the platform submodule's
+      =ah-platform-api=; and =cargo nextest run -p ah-core= reports 702
+      passed, 3 skipped.
+    - The link failure this milestone exists to fix presents as a coreutils
+      usage error rather than as a missing linker: Git for Windows ships a
+      POSIX =link= in =usr/bin=, so every build script died with
+      "/usr/bin/link: extra operand '...rcgu.o'". Nothing in that message
+      names MSVC.
+    - The repo's own =scripts/check-test-resource-guard.sh= hard-fails a
+      bare =cargo nextest=, so a suite run has to go through
+      =scripts/run-test-suite.sh=. Under the dev env that wrapper works
+      unchanged.
 
 *** Key Source Files
+    - repro.nim — the Rust floor and the MSVC contribution
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/clippy.nim
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/cargo_nextest.nim
 
 *** Outstanding Tasks
+    - [ ] Widen from one crate to the full `just test-rust` selector.
+    - [ ] Port `CARGO_TARGET_DIR` and the workspace rustc wrapper that
+          `scripts/nix-env.sh` sets into `devEnv:`.
+    - [ ] Add the arm64 Windows slice once a runner can exercise it.
 
 ** M2: The cargo-built and go-built tool tier, from source
    :PROPERTIES:
@@ -383,6 +456,17 @@
    :END:
 
 *** Deliverables
+    - [ ] Make a provisioned tool cache-substitutable AT ALL. Discovered
+          during M1: `repro_tool_profiles` realizes a direct-download
+          package by fetching its URL with `curl` and verifying the digest.
+          There is no CAS lookup and no substitution step, so a realization
+          is never read from, and never written to, the shared binary cache
+          — every machine downloads every archive from upstream. The engine
+          publishes build-ACTION outputs, which is a different population
+          from the tool store. Until this is closed, "publish the packages
+          to the shared cache" has no mechanism behind it, and the campaign
+          goal of a clean machine installing quickly is not reachable by
+          adding more packages.
     - [ ] Publish every redistributable realization this campaign defines to
           the shared cache, from CI and from a developer workstation.
     - [ ] A coverage report that distinguishes "upstream does not support this
