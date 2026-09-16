@@ -342,7 +342,17 @@ _BACKTICK_SUBSTITUTION = re.compile(r"`([^`]*)`")
 #: well as after a separator is deliberate: on a line this guard could not parse,
 #: over-reporting is the safe direction and the `# rust-gates-locked: allow`
 #: marker is the documented way out.
-_CARGO_WORD_FALLBACK = re.compile(r"""(?:^|[\s;&|(`'"])(?P<program>[^\s;&|(`'"]*cargo)(?=\s)""")
+#:
+#: The optional trailing extension keeps this path in step with `_program_name`:
+#: without it `cargo.cmd build` -- the Windows shim -- is invisible on any line
+#: the lexer refuses, even though the parsed path sees it. Widening cannot cost
+#: coverage (the group is optional, so everything that matched before still
+#: matches) and cannot manufacture findings either: the captured word is passed
+#: through `_program_name`, which only strips the executable suffixes, so
+#: `cargo.toml` stays `cargo.toml` and is discarded.
+_CARGO_WORD_FALLBACK = re.compile(
+    r"""(?:^|[\s;&|(`'"])(?P<program>[^\s;&|(`'"]*cargo(?:\.[A-Za-z0-9]+)?)(?=\s)"""
+)
 
 
 class Invocation(NamedTuple):
@@ -361,18 +371,43 @@ class CargoCall(NamedTuple):
     argv: list[str]
 
 
+#: Suffixes that make a Windows file directly executable, and are therefore not
+#: part of the program's identity.
+#:
+#: `.exe` alone is not enough, and the gap was concrete: `dev-bin/cargo.cmd` is
+#: the *intended* cargo intercept on Windows -- both environment scripts prepend
+#: `dev-bin` to PATH for exactly that reason (`env.ps1`, `windows-devenv/env.sh`)
+#: -- so a hook spelled `cargo.cmd build` reads as the program `cargo.cmd`, which
+#: is not `cargo`, and the whole invocation becomes invisible to this guard.
+#: `.bat` and `.com` are the remaining PATHEXT entries that name a program the
+#: same way.
+#:
+#: `.ps1` is included even though it is absent from the default PATHEXT: a
+#: PowerShell hook entry would spell the shim that way, and the direction of the
+#: error matters -- stripping a suffix can only make MORE commands visible to the
+#: guard, never fewer, and the guard fails closed on what it sees. Nothing is
+#: misclassified by it either, because only a basename that equals `cargo` (or
+#: `just`) is acted on: `cargo.toml` keeps its suffix and stays inert.
+#:
+#: https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/path
+_EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat", ".com", ".ps1")
+
+
 def _program_name(token: str) -> str:
     """Return the executable name a command-position token resolves to.
 
     Both `dev-bin/cargo build` (a wrapper script reached by relative path) and
     `/usr/bin/cargo build` are cargo invocations and are treated as such; the
-    basename is the only part that identifies the program. `.exe` is stripped so
-    the Windows hook config reads the same as the Nix one.
+    basename is the only part that identifies the program. A Windows executable
+    suffix is stripped so the Windows hook config reads the same as the Nix one
+    -- see `_EXECUTABLE_SUFFIXES`.
     """
 
     name = token.replace("\\", "/").rsplit("/", 1)[-1]
-    if name.lower().endswith(".exe"):
-        name = name[: -len(".exe")]
+    lowered = name.lower()
+    for suffix in _EXECUTABLE_SUFFIXES:
+        if lowered.endswith(suffix) and len(name) > len(suffix):
+            return name[: -len(suffix)]
     return name
 
 

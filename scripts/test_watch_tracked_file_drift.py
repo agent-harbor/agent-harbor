@@ -266,6 +266,111 @@ class WatcherPassivityTests(unittest.TestCase):
         # Non-git variables must survive, or the subprocesses lose their PATH.
         self.assertIn("PATH", scrubbed, self.context())
 
+    # -- the process listing -------------------------------------------
+    #
+    # The listing is the DIFF record's "what was running when this happened"
+    # field, i.e. the watcher's whole reason for existing. It is best-effort by
+    # design, which makes a *silent* best-effort failure the hazard: `ps` exiting
+    # non-zero raises nothing, leaves stdout empty, and renders as `<empty>` --
+    # indistinguishable from "nothing interesting was running".
+
+    def _canned_ps(self, *results: tuple[int, str, str]):
+        """Return a `subprocess.run` stand-in yielding ``results`` in order."""
+
+        recorded: list[list[str]] = []
+        pending = list(results)
+
+        def fake_run(command, **_kwargs):  # type: ignore[no-untyped-def]
+            recorded.append(list(command))
+            returncode, stdout, stderr = pending.pop(0)
+            return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+
+        return fake_run, recorded
+
+    def test_a_ps_that_exits_non_zero_is_reported_not_swallowed(self) -> None:
+        """procps-ng rejecting a BSD-only option must not read as `<empty>`.
+
+        `ps -axo …` is BSD syntax; procps-ng parses `-axo` in UNIX mode, where
+        `x` is not an option letter, and exits non-zero. Nothing is raised, so
+        the `except OSError` that used to be the only guard never fired.
+        """
+
+        fake_run, recorded = self._canned_ps(
+            (1, "", "error: unsupported SysV option\n"),
+            (1, "", "error: unsupported SysV option\n"),
+        )
+        with unittest.mock.patch.object(subprocess, "run", fake_run):
+            listing = watcher_module.process_listing()
+        self.record(f"listing={listing!r}\ntried={recorded}")
+
+        self.assertNotEqual(listing, "", self.context())
+        self.assertIn("unavailable", listing, self.context())
+        # The exit code and the tool's own complaint are what make the note
+        # actionable; a bare "unavailable" would not say which spelling failed.
+        self.assertIn("exit 1", listing, self.context())
+        self.assertIn("unsupported SysV option", listing, self.context())
+        self.assertEqual(len(recorded), 2, self.context())
+
+    def test_a_rejected_first_spelling_falls_back_to_the_second(self) -> None:
+        """One `ps` dialect failing must not cost the record its process list."""
+
+        fake_run, recorded = self._canned_ps(
+            (1, "", "error: unsupported SysV option\n"),
+            (0, "  PID  PPID ELAPSED COMMAND\n 42 1 00:01 cargo build\n 43 1 00:02 sleep 5\n", ""),
+        )
+        with unittest.mock.patch.object(subprocess, "run", fake_run):
+            listing = watcher_module.process_listing()
+        self.record(f"listing={listing!r}\ntried={recorded}")
+
+        self.assertEqual(listing, " 42 1 00:01 cargo build", self.context())
+        self.assertEqual(recorded[0][:2], ["ps", "-eo"], self.context())
+        self.assertEqual(recorded[1][:2], ["ps", "-axo"], self.context())
+
+    def test_a_ps_that_succeeds_with_no_output_is_reported(self) -> None:
+        """Exit 0 with an empty listing has not answered the question either."""
+
+        fake_run, _ = self._canned_ps((0, "", ""), (0, "  \n", ""))
+        with unittest.mock.patch.object(subprocess, "run", fake_run):
+            listing = watcher_module.process_listing()
+        self.record(f"listing={listing!r}")
+        self.assertIn("unavailable", listing, self.context())
+        self.assertIn("no listing", listing, self.context())
+
+    def test_a_missing_ps_is_still_reported_rather_than_raised(self) -> None:
+        """The original `OSError` guard, kept and now covered."""
+
+        def exploding_run(command, **_kwargs):  # type: ignore[no-untyped-def]
+            raise FileNotFoundError(2, "No such file or directory: 'ps'")
+
+        with unittest.mock.patch.object(subprocess, "run", exploding_run):
+            listing = watcher_module.process_listing()
+        self.record(f"listing={listing!r}")
+        self.assertIn("unavailable", listing, self.context())
+        self.assertIn("No such file or directory", listing, self.context())
+
+    def test_the_first_ps_spelling_works_on_this_host(self) -> None:
+        """The portability claim, tested against the real `ps` we are running on.
+
+        Only this host's `ps` is reachable from here, so this proves the primary
+        spelling on macOS and (when CI runs it) on Linux; the fallback above is
+        what covers the dialect this host is not.
+        """
+
+        completed = subprocess.run(
+            list(watcher_module.PS_COMMANDS[0]), capture_output=True, text=True, check=False
+        )
+        self.record(f"{watcher_module.PS_COMMANDS[0]} -> exit {completed.returncode}")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("PID", completed.stdout.splitlines()[0], self.context())
+        listing = watcher_module.process_listing()
+        self.record(f"live listing ({len(listing)} bytes):\n{listing}")
+        # `assertFalse`, not `assertNotIn`: the listing is kilobytes of live
+        # process text and must stay in the log file, not in the console.
+        self.assertFalse(
+            listing.startswith("<process listing unavailable"),
+            f"the live process listing failed; {self.context()}",
+        )
+
     # -- exit status ---------------------------------------------------
 
     def test_a_signal_killed_child_reports_128_plus_signal(self) -> None:

@@ -156,6 +156,26 @@ PROCESS_FILTERS = (
 MAX_PROCESS_LINES = 60
 MAX_STAT_LINES = 200
 
+#: Process-listing invocations, tried in order until one succeeds.
+#:
+#: There is no single `ps` spelling that every implementation accepts, and the
+#: watcher runs wherever `just prek-watched` runs -- macOS *and* Linux.
+#:
+#: * The first form is the UNIX/POSIX one: `-e` (all processes) plus `-o` with
+#:   the standard `args` keyword. procps-ng (Linux) documents it, and BSD `ps`
+#:   (macOS) accepts it too -- verified byte-identical to the second form here.
+#: * The second is the BSD spelling this script used exclusively. procps-ng
+#:   parses `-axo` in UNIX mode, where `x` is not a valid option letter, so it
+#:   can exit non-zero with `error: unsupported option`. It is kept as a
+#:   fallback for a `ps` that rejects `-e` instead (busybox-style builds).
+#:
+#: https://man7.org/linux/man-pages/man1/ps.1.html
+#: https://pubs.opengroup.org/onlinepubs/9699919799/utilities/ps.html
+PS_COMMANDS: tuple[tuple[str, ...], ...] = (
+    ("ps", "-eo", "pid,ppid,etime,args"),
+    ("ps", "-axo", "pid,ppid,etime,command"),
+)
+
 
 def repository_root() -> Path:
     """Locate the repository this script lives in, without trusting the cwd."""
@@ -185,6 +205,57 @@ def exit_status(returncode: int) -> int:
     """
 
     return 128 - returncode if returncode < 0 else returncode
+
+
+def _first_line(text: str) -> str:
+    """The first non-empty line of ``text``, for one-line failure notes."""
+
+    for line in (text or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def process_listing(commands: tuple[tuple[str, ...], ...] = PS_COMMANDS) -> str:
+    """Best-effort snapshot of the interesting live processes.
+
+    Degrades to a visible note rather than raising: losing the process list must
+    not cost us the drift record it annotates. But it degrades *loudly*. The
+    previous version only guarded against `OSError`, which covers a missing `ps`
+    and nothing else: a `ps` that ran and **exited non-zero** -- procps-ng
+    rejecting the BSD-only `-axo` was the case in point -- left `stdout` empty,
+    and the DIFF record then said `<empty>`. That reads as "nothing interesting
+    was running", which is precisely the opposite of what happened and the one
+    field the watcher exists to capture.
+
+    Each candidate must both exit 0 and produce output; a `ps` that succeeds
+    with an empty listing has not answered the question either.
+    """
+
+    failures: list[str] = []
+    for command in commands:
+        spelling = " ".join(command)
+        try:
+            completed = subprocess.run(
+                list(command), capture_output=True, text=True, check=False
+            )
+        except OSError as error:
+            failures.append(f"{spelling}: {error}")
+            continue
+        if completed.returncode != 0:
+            detail = _first_line(completed.stderr) or _first_line(completed.stdout)
+            failures.append(f"{spelling}: exit {completed.returncode}: {detail or 'no output'}")
+            continue
+        if not completed.stdout.strip():
+            failures.append(f"{spelling}: exit 0 but produced no listing")
+            continue
+        matching = [
+            line
+            for line in completed.stdout.splitlines()
+            if any(token in line for token in PROCESS_FILTERS)
+        ]
+        return "\n".join(matching[:MAX_PROCESS_LINES])
+    return f"<process listing unavailable: {'; '.join(failures)}>"
 
 
 class DriftLog:
@@ -398,28 +469,9 @@ class TrackedTreeWatcher(threading.Thread):
         return [entry.decode("utf-8", "replace") for entry in completed.stdout.split(b"\0") if entry]
 
     def _processes(self) -> str:
-        """Best-effort snapshot of the interesting live processes.
+        """See `process_listing`; kept as a method so the call site reads the same."""
 
-        Degrades to a note rather than failing: `ps` is absent or differently
-        shaped on some platforms, and losing the process list must not cost us
-        the drift record it annotates.
-        """
-
-        try:
-            completed = subprocess.run(
-                ["ps", "-axo", "pid,ppid,etime,command"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except OSError as error:  # pragma: no cover - platform dependent
-            return f"<process listing unavailable: {error}>"
-        matching = [
-            line
-            for line in completed.stdout.splitlines()
-            if any(token in line for token in PROCESS_FILTERS)
-        ]
-        return "\n".join(matching[:MAX_PROCESS_LINES])
+        return process_listing()
 
     @staticmethod
     def _sweep(root: Path, paths: list[str]) -> dict[str, tuple[int, int, int]]:
