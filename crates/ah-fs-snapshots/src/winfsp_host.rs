@@ -274,7 +274,11 @@ impl WinFspHost {
 
     /// Resolved control file path (`<mount_point>\.agentharborfs\control`).
     pub fn control_path(&self) -> PathBuf {
-        self.mount_point.join(".agentharborfs").join("control")
+        // See `control_path_for_mount` for why this is not a plain
+        // `mount_point.join(...)`: a bare `"Z:"` is a drive-RELATIVE
+        // root and the naive join silently produced
+        // `Z:.agentharborfs\control`.
+        control_path_for_mount(&self.mount_point)
     }
 
     /// Spawn a detached host at the canonical default mount point and wait
@@ -1122,8 +1126,82 @@ fn is_drive_letter(path: &Path) -> bool {
 /// stopped answering never returns, so the deadline check is never reached
 /// and the "60 s" wait becomes infinite. Each probe therefore gets its own
 /// slice of the remaining budget via [`crate::mount_probe`].
+/// Quote one argument for a `CreateProcessW` command line, following the
+/// documented `CommandLineToArgvW` rules.
+///
+/// The rule that matters and that a naive `"` + token + `"` gets wrong: a
+/// run of backslashes immediately preceding the closing quote must be
+/// doubled, because otherwise the last one escapes the quote. Interior
+/// backslashes (the common case for Windows paths) are literal and are
+/// left alone.
+///
+/// Embedded `"` is also escaped, for completeness — Windows forbids it in
+/// file names, but this helper is not the right place to rely on that.
+///
+/// <https://learn.microsoft.com/en-us/cpp/cpp/main-function-command-line-args#parsing-c-command-line-arguments>
+#[cfg(target_os = "windows")]
+fn quote_cmdline_arg(arg: &std::ffi::OsStr) -> OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const BACKSLASH: u16 = b'\\' as u16;
+    const QUOTE: u16 = b'"' as u16;
+
+    let units: Vec<u16> = arg.encode_wide().collect();
+    let mut out: Vec<u16> = Vec::with_capacity(units.len() + 8);
+    out.push(QUOTE);
+    let mut pending_backslashes = 0usize;
+    for unit in units {
+        match unit {
+            BACKSLASH => pending_backslashes += 1,
+            QUOTE => {
+                // Double the run, then escape the quote itself.
+                out.extend(std::iter::repeat_n(BACKSLASH, pending_backslashes * 2 + 1));
+                pending_backslashes = 0;
+                out.push(QUOTE);
+            }
+            other => {
+                out.extend(std::iter::repeat_n(BACKSLASH, pending_backslashes));
+                pending_backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    // Trailing run abuts the closing quote, so it must be doubled.
+    out.extend(std::iter::repeat_n(BACKSLASH, pending_backslashes * 2));
+    out.push(QUOTE);
+    OsString::from_wide(&out)
+}
+
+/// The control pseudo-file path for a mount point.
+///
+/// Single source of truth so [`WinFspHost::control_path`] and
+/// [`wait_for_control_file`] cannot disagree — they did, and the
+/// disagreement was invisible because both were wrong in the same way.
+///
+/// A bare drive-letter mount point (`"Z:"`) is a **drive-relative** path
+/// root, so `Path::new("Z:").join(".agentharborfs")` yields
+/// `Z:.agentharborfs` — ".agentharborfs under whatever the process's
+/// current directory on drive Z: happens to be" — not `Z:\.agentharborfs`.
+/// [`WinFspHost::start`] documents `"Z:"` as a supported mount point, so
+/// the normalization belongs here rather than in every caller. It
+/// resolves correctly by accident most of the time (a process that has
+/// never `cd`'d on Z: has `Z:\` as its per-drive current directory),
+/// which is what makes it a trap: it only breaks once something derives
+/// further paths from the result, and then the drive-relative spelling
+/// propagates into a malformed NT device target.
+#[cfg(target_os = "windows")]
+fn control_path_for_mount(mount_point: &Path) -> PathBuf {
+    let raw = mount_point.to_string_lossy();
+    let root = if matches!(raw.as_bytes(), [c, b':'] if c.is_ascii_alphabetic()) {
+        PathBuf::from(format!("{raw}\\"))
+    } else {
+        mount_point.to_path_buf()
+    };
+    root.join(".agentharborfs").join("control")
+}
+
 fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) -> Result<()> {
-    let control_path = mount_point.join(".agentharborfs").join("control");
+    let control_path = control_path_for_mount(mount_point);
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1246,20 +1324,26 @@ fn spawn_host_isolated(
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 
     // Build command line: quote the exe + mount arg + any extra args.
-    // WinFsp's host CLI is parsed by clap; double-quoting each token is
-    // sufficient because none of the args we pass contain embedded
-    // double-quotes (paths can contain spaces but not `"` — Windows
-    // forbids it in file names).
+    //
+    // Naive `"` + token + `"` is NOT sufficient, and the previous comment
+    // here justified it with the wrong invariant ("none of the args
+    // contain embedded double-quotes").  The breaking character is a
+    // **trailing backslash**: per `CommandLineToArgvW`, "a backslash is
+    // interpreted literally, unless it immediately precedes a double
+    // quotation mark", so `"Z:\"` escapes its own closing quote and the
+    // argument swallows everything that follows.  That is exactly what
+    // happened with a `Z:\` mount point — the host received one argument
+    // spelled `Z:" --workspace-root D:\…` and failed with "mount point …
+    // is unusable", naming a path nobody had asked for.
+    //
+    // <https://learn.microsoft.com/en-us/cpp/cpp/main-function-command-line-args#parsing-c-command-line-arguments>
     let mut cmdline: OsString = OsString::new();
-    cmdline.push("\"");
-    cmdline.push(host_exe.as_os_str());
-    cmdline.push("\" \"");
-    cmdline.push(mount_point_arg);
-    cmdline.push("\"");
+    cmdline.push(quote_cmdline_arg(host_exe.as_os_str()));
+    cmdline.push(" ");
+    cmdline.push(quote_cmdline_arg(mount_point_arg));
     for arg in extra_args {
-        cmdline.push(" \"");
-        cmdline.push(arg);
-        cmdline.push("\"");
+        cmdline.push(" ");
+        cmdline.push(quote_cmdline_arg(arg.as_os_str()));
     }
     let mut cmdline_w = to_wide(&cmdline);
 
@@ -2034,5 +2118,117 @@ mod stale_mount_point_tests {
             occupied.join("data.txt").exists(),
             "refusing a non-empty mount point must not delete anything"
         );
+    }
+}
+
+/// Regression tests for the two command-line / path-spelling defects the
+/// T4 acceptance test surfaced (2026-09-16). Both were silent: one
+/// resolved correctly by accident, the other produced an error message
+/// naming a path nobody had passed.
+#[cfg(all(test, target_os = "windows"))]
+mod mount_point_spelling_tests {
+    use super::{control_path_for_mount, quote_cmdline_arg};
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    /// A bare drive letter must yield an ABSOLUTE control path.
+    ///
+    /// `Path::new("Z:").join(".agentharborfs")` is `Z:.agentharborfs`,
+    /// which is drive-relative: it resolves against the process's
+    /// per-drive current directory on Z:. That happens to be `Z:\` in a
+    /// process that never `cd`'d there, which is why the bug survived —
+    /// it only bites once a caller derives further paths from the result.
+    #[test]
+    fn bare_drive_letter_mount_yields_an_absolute_control_path() {
+        let got = control_path_for_mount(Path::new("Z:"));
+        assert_eq!(got, PathBuf::from(r"Z:\.agentharborfs\control"));
+        // The property that actually matters, stated directly:
+        assert!(
+            got.has_root(),
+            "control path {} is drive-relative; anything derived from it \
+             will resolve against the per-drive CWD",
+            got.display()
+        );
+    }
+
+    /// `Z:\` and `Z:/` must agree with `Z:` — `mount_arg_is_drive_letter`
+    /// in `agentharborfs-winfsp-host` accepts all three.
+    #[test]
+    fn drive_letter_spellings_agree() {
+        let canonical = control_path_for_mount(Path::new("Z:"));
+        assert_eq!(control_path_for_mount(Path::new(r"Z:\")), canonical);
+    }
+
+    /// A directory mount point (the production default) is unaffected.
+    #[test]
+    fn directory_mount_point_is_not_rewritten() {
+        let got = control_path_for_mount(Path::new(
+            r"C:\Users\u\AppData\Local\AgentHarbor\agentharborfs",
+        ));
+        assert_eq!(
+            got,
+            PathBuf::from(
+                r"C:\Users\u\AppData\Local\AgentHarbor\agentharborfs\.agentharborfs\control"
+            )
+        );
+    }
+
+    /// The defect that broke the T4 run: a trailing backslash inside a
+    /// naively quoted argument escapes the closing quote, so the argument
+    /// swallows the rest of the command line.
+    ///
+    /// Per `CommandLineToArgvW`, the run of backslashes abutting the
+    /// closing quote must be doubled.
+    #[test]
+    fn trailing_backslash_is_doubled_so_it_cannot_escape_the_closing_quote() {
+        assert_eq!(
+            quote_cmdline_arg(OsStr::new(r"Z:\")),
+            OsStr::new(r#""Z:\\""#)
+        );
+        assert_eq!(
+            quote_cmdline_arg(OsStr::new(r"C:\mnt\")),
+            OsStr::new(r#""C:\mnt\\""#)
+        );
+    }
+
+    /// Interior backslashes are literal and must NOT be doubled — doing
+    /// so would corrupt every Windows path we pass.
+    #[test]
+    fn interior_backslashes_are_left_alone() {
+        assert_eq!(
+            quote_cmdline_arg(OsStr::new(r"D:\ah\dev\agent-harbor")),
+            OsStr::new(r#""D:\ah\dev\agent-harbor""#)
+        );
+    }
+
+    /// Spaces are the reason the arguments are quoted at all.
+    #[test]
+    fn spaces_survive_quoting() {
+        assert_eq!(
+            quote_cmdline_arg(OsStr::new(r"C:\Program Files\x")),
+            OsStr::new(r#""C:\Program Files\x""#)
+        );
+    }
+
+    /// Embedded quotes are escaped too. Windows forbids `"` in file
+    /// names, but this helper must not depend on that.
+    #[test]
+    fn embedded_quote_is_escaped() {
+        assert_eq!(
+            quote_cmdline_arg(OsStr::new(r#"a"b"#)),
+            OsStr::new(r#""a\"b""#)
+        );
+        // Backslashes before an embedded quote are doubled, then the
+        // quote gets its own escape.
+        assert_eq!(
+            quote_cmdline_arg(OsStr::new(r#"a\"b"#)),
+            OsStr::new(r#""a\\\"b""#)
+        );
+    }
+
+    /// An empty argument must still round-trip as one (empty) argument.
+    #[test]
+    fn empty_argument_stays_one_argument() {
+        assert_eq!(quote_cmdline_arg(OsStr::new("")), OsStr::new(r#""""#));
     }
 }
