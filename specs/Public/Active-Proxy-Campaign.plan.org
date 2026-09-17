@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Land completed EX18e properly in dev as newly requested, without starting another milestone. Complete the reviewed integration of published e1bdd with pinned dev022df/platform5df0808 through normal signed-commit hooks and actual committed-HEAD checks, then qualify any newer dev pin separately before protected landing. Required CI/landing, macOS lock-open ENOENT, persisted grants, atomic installation and runtime integration remain open.
+  :next_steps: Publish the independently reviewed root integration only after its normal signed merge and actual committed-HEAD source contracts pass, then satisfy PR546 required CI and protected dev landing. Final commit and HEAD-check results are recorded in the final-root-review evidence checkpoint. Landed platform50a2 has a fresh exact GitHub Nix attestation; no new milestone. Product CI/landing, macOS lock-open ENOENT, persisted grants, atomic installation and runtime integration remain open.
   :last_updated: 2026-09-18
   :current_milestone: EX18e
-  :executive_summary: EX18e is implemented and published as e1bdd, not landed. Reviewed dev022df integration passes 116 Extras, eight CLI/REST, 654 platform and 232 ah-lib tests; normal commit/current-HEAD and protected CI/landing qualification remain separate.
+  :executive_summary: EX18e is implemented and published as e1bdd, not yet landed in product dev. Platform repairs 0353738 and 50a2ed5 are reviewed, signed and landed; fresh actual GitHub Nix attestation confirms final50a2. Independent review accepts the nine-path root reconciliation and unchanged feature bytes. Normal signed-merge and actual HEAD-check verdicts are separate recorded publication gates; PR546 required CI and protected product landing remain open.
   :END:
 
 * Introduction
@@ -105,6 +105,235 @@
       status: passing
 
 *** Implementation Details
+    Final independent root review (2026-09-18) accepts the exact nine-path
+    =b06f7b8 + 02e7= integration against the landed =50a2ed5= GitHub source
+    attestation. All three independent revision/NAR/time oracles, product lock,
+    staged gitlink, clean checkout and current Org-Team marker agree; frozen
+    legacy identity and every source assertion remain unchanged. All 23
+    non-ledger EX18e feature files retain their signed =e1bdd= bytes. The
+    accepted real both-workspace Cargo regression and upstream research document
+    are preserved, with no extra implementation or test-policy changes.
+    Independent reruns reject 209 source mutants, 12 release-identity mutants
+    and the precise missing-marker control, then accept the restored staged
+    identity (823-byte =ex18e-final-root-review-source-20260918.log=). This is
+    explicitly source/staged evidence, not a committed-HEAD or Nix execution.
+    Genuine final hooks, expected-parent signed merge, real postcommit source
+    contracts and final signature/clean-tree checks are separately recorded in
+    =D:/ah/repro-support/ex18e-final-root-review-evidence-20260918.json= before
+    publication. No future verdict or protected CI success is assumed here.
+    Prior complete platform, lint and runtime mutation evidence retains its
+    original epoch; broad Rust/full-spec checks are not repeated for pin metadata.
+
+    Final root source-pin epoch (2026-09-18): parent verification and normal
+    fast-forward publication land signed platform hook repair
+    =035373870581f20c2b28686bf2eeb29c3094b843= followed by signed lock repair
+    =50a2ed524a1c3ef1b9b59d9e47e6554d034b7194= on platform =dev=. The exact
+    final revision has a fresh actual GitHub-type Nix fetchTree attestation:
+    NAR =sha256-u17zJ8RwlyxCUaBq4k8iHrlPHiFoW0PSOx6Ao+QlJb8==,
+    lastModified =1789688188=, with the NAR independently hashed and the
+    timestamp agreeing with the commit (458-byte
+    =ex18e-github-pin-landed-platform50a2-20260918.log=). This is new evidence,
+    not relabeled =806= attestation.
+
+    The open product merge still has =HEAD=b06f7b845= and =MERGE_HEAD=02e7a5f=.
+    The staged platform gitlink and clean checkout now name =50a2ed5=; only
+    the platform lock tuple, the three independent source-oracle literals and
+    current Org-Team identity/metadata are reconciled with it. Original
+    =platform.original.ref=dev= and the frozen legacy platform identity remain
+    unchanged. The upstream research document and reviewed root lock regression
+    are preserved. No feature implementation, source assertion, CI policy or
+    shared Git configuration changes; no broad Rust rebuild is repeated.
+    Historical source/runtime results below retain their original revisions.
+    Current source-only checks pass 109 source, 36 lint-source, 22 platform-shim
+    and 42 private-URL mutations, the actual staged identity, 12 release-source
+    identity mutations and the exact required-marker negative control (823-byte
+    =ex18e-final-pin-source-20260918.log=). These do not execute Nix or fake-Nix
+    runtime. Both complete workspace graphs and all eight targets each pass
+    actual locked metadata (2187-byte =ex18e-final-pin-metadata-20260918.log=).
+    The real =just test-devops-modules-ci-contract= rejects the still-old
+    committed gitlink, as required before a root commit (255-byte
+    =ex18e-final-pin-precommit-head-20260918.log=; exact 82-byte diagnostic in
+    =devops-modules-ci-contract.MA3kCc.log=). No HEAD substitution or weakened
+    identity assertion is used to manufacture a pre-commit pass.
+    Normal explicit nine-path hooks pass without rewrites (3815-byte
+    =ex18e-final-pin-nine-path-hooks-20260918.log=), including all 11 real lock
+    regressions in 40.857s, zero skips, and both current milestone files through
+    the freshly built CLI. No matching Rust lint/format work is counted as
+    executed. Only this gate-provenance paragraph is added after the run;
+    independent review owns final hooks. All author-owned processes exit.
+    Product PR546 still requires final root review/commit, actual committed-HEAD
+    source checks, current required CI and protected landing. Native staged
+    identity checks cannot stand in for the not-yet-created root commit.
+
+    Independent platform repair closure (2026-09-18): the real hook suite
+    passes 3/3 before mutation (7.180s) and after exact author-byte restoration
+    (7.012s), with no skips. Four serial semantic controls are rejected:
+    removing normalization reproduces valid-message =ENOENT=; deriving the
+    default message triggers its opposing actual =type-enum= policy; swallowing
+    commitlint failure falsely accepts invalid input; disabling =always_run=
+    returns a silent missing-file skip that the real-hook assertion catches.
+    No setup/compiler failure, empty selection or source-only assertion is
+    substituted for those behavioral failures. Complete unique fixture logs and
+    outer logs are retained in the external review evidence below.
+
+    Actual normal platform hooks pass both changed hook paths without rewrites
+    (1232-byte =ex18e-commitmsg-review-hooks-20260918.log=). Parent acceptance
+    authorized separate signed commits, both local and verified at that handoff:
+    =035373870581f20c2b28686bf2eeb29c3094b843= contains only hook config and its
+    regression; =50a2ed524a1c3ef1b9b59d9e47e6554d034b7194= contains only the
+    single =ah-local-db -> hex= lock insertion. Genuine normal pre-commit and
+    commit-msg hooks pass for both (2209-byte hook-commit log, 1659-byte lock-
+    commit log). The first partial commit preserves the lock through normal
+    Prek temporary-patch handling; its exact accepted hash is verified afterward.
+    Both signatures verify against the expected maintainer key, and platform
+    is clean. Review makes no root commit, push or remote change.
+
+    At that earlier handoff, the root merge was =b06f7b8 + 02e7= and its index
+    still deliberately named =806= while the clean platform checkout was the
+    new reviewed =50a2ed5=.
+    No final-revision NAR/time is invented. Parent publication/landing, actual
+    GitHub source attestation, product pin reconciliation and protected CI are
+    separate remaining gates. Earlier accepted 689-test platform and lint
+    evidence belongs to the unchanged Rust/lock inputs and is not rerun or
+    relabeled as new hook-only test execution. Final commit/signature/hash and
+    ledger-hook evidence is recorded in
+    =D:/ah/repro-support/ex18e-commitmsg-review-evidence-20260918.json=.
+
+    Bounded commit-message repair (2026-09-18): the platform hook now resolves
+    its received filename to a native absolute path before root Yarn changes
+    the working directory. It does not derive or substitute =COMMIT_EDITMSG=;
+    the same real commitlint configuration and failure propagation remain.
+    The permanent =contracts/test_commit_message_hook.py= installs genuine
+    Prek hooks in isolated Git fixtures with separate metadata and checks
+    relative/absolute spaced filenames, native Windows paths, an opposing
+    default message, real policy rejection and input-byte preservation.
+    The original entry rejects a valid selected message with the exact wrong-
+    directory =ENOENT= (877-byte =ex18e-commitmsg-author-red-20260918.log=;
+    unique complete test log 3255 bytes).
+
+    The first corrected run passes path/policy controls but exposes Prek's
+    missing-file filter returning success without executing commitlint. The
+    900-byte =ex18e-commitmsg-author-green-20260918.log= retains that genuine
+    two-of-three failure. Narrow =always_run: true= now sends a filtered-out
+    input to the explicit one-filename check, and the test rejects silent
+    skips. All three tests then pass in 9.166s (106-byte
+    =ex18e-commitmsg-author-green-final-20260918.log=), with unique full logs
+    under =platform/target/test-logs/commit-message-hook/=. The actual platform
+    checkout's generated Git hook accepts the valid supplied file and rejects
+    the invalid one for =type-enum= (763-byte
+    =ex18e-commitmsg-author-actual-hook-20260918.log=). The author creates no commit.
+    A scoped normal platform pre-commit lane runs this regression whenever its
+    config or test changes; fixture invocation is commit-msg-only, not recursive.
+    No CI workflow, Yarn policy, shared Git configuration or Rust source changes.
+    The accepted lock edge remains separate and unchanged; broad Rust gates
+    are not rerun. Final scoped normal hooks pass the root ledger and both
+    platform hook paths, then the actual generated platform Git hook again
+    accepts valid input and rejects invalid input for =type-enum= (4373-byte
+    =ex18e-commitmsg-author-final-hooks-20260918.log=, exit zero). No files are
+    rewritten. Only this result paragraph is added afterward; independent final
+    review remains pending. All author-owned processes exit. Hook qualification
+    is distinct from platform publication and source-pin reconciliation.
+
+    Bounded lock-repair epoch (2026-09-18): accepted signed local integration
+    =b06f7b845d1b56fea8cac2d5aa7d6a477b22d929= is the completed outcome of the
+    preceding =022df= review below, including normal commit hooks and actual
+    committed-HEAD contracts. The next normal no-commit merge is pinned to
+    product =02e7a5f7ba8bdfe4e4dc41d60371ed818b1feb2e= and platform dev
+    =806584cdb28bc6342363e5e0f1f3e4a2ddb1373f=, not platform default main.
+    It has no conflicts: the product delta contains only research documentation
+    and the platform gitlink. EX18e feature implementation remains unchanged.
+
+    Before any repair, actual native Repro Cargo metadata rejects the platform
+    lock with exit 101 (=ex18e-lock-repair-before-metadata-20260918.log=,
+    282 bytes). Both original lockfiles remain byte-identical. The permanent
+    =test_the_workspace_lock_satisfies_every_supported_target= now independently
+    requires both root and platform manifests, checks each returned Cargo
+    workspace identity and all eight production target labels plus the complete
+    graph, and preserves both lockfiles even on failure. It uses real Cargo,
+    not mocks, skips or a hard-coded dependency rule. Its first run against
+    untouched =806= fails precisely on the platform complete graph after all
+    nine root checks pass (=ex18e-lock-repair-regression-red-20260918.log=,
+    1213 bytes; unique full test log 72802769 bytes).
+
+    Configured =just refresh-cargo-locks= restores exactly the missing
+    =ah-local-db -> hex= edge in =platform/Cargo.lock=; the root lock and every
+    version and other edge are unchanged (422-byte
+    =ex18e-lock-repair-refresh-20260918.log=). Both-workspace locked metadata
+    subsequently passes all 18 graphs (2187-byte
+    =ex18e-lock-repair-metadata-green-20260918.log=). The entire real lock-guard
+    suite passes 11 tests, zero skips, in 25.721s (116-byte
+    =ex18e-lock-repair-regression-green-20260918.log=); the extended repository
+    test retains 93654555 bytes of full unique output under
+    =target/test-logs/cargo-lock-gate/=. Full platform qualification passes
+    689/689 tests, zero skips, in 116.393s through direct
+    =just test-platform --locked --retries 0= with two workers, unchanged resource
+    guards and real ephemeral PostgreSQL (228237-byte
+    =ex18e-lock-repair-platform-20260918.log=; retained JUnit 141100 bytes).
+    No broader root rebuild or environment/CI policy repair is part of this
+    bounded change. All external logs are under =D:/ah/repro-support/=.
+    Normal explicit changed-path hooks pass all 11 applicable checks, including
+    both-workspace metadata, the regression suite and the freshly built CLI
+    milestone linter (=ex18e-lock-repair-hooks-20260918.log=, 2378 bytes), with
+    no file rewrites. Only this provenance paragraph is added afterward; final
+    independent review hooks remain pending. All author-owned processes exit.
+
+    At the author handoff, the repaired platform commit does not exist yet. Product =flake.lock=,
+    source oracles and historical pin prose are intentionally not relabeled.
+    The parent's real GitHub-type Nix fetch and independent path hash establish
+    =806= only (=ex18e-github-pin-upstream806-20260918.log=, 458 bytes), not the
+    future lock-repair revision. Independent repair review, a real platform
+    commit/landing, fresh final-revision NAR/time, product source reconciliation
+    and required protected-branch CI/landing remain pending. The product merge
+    stays open at this author boundary; the author makes no commit or push.
+
+    Independent lock review preserves that exact one-edge production repair.
+    The complete real-Cargo regression suite passes 11/11, zero skips, before
+    mutation (27.086s) and after exact hash restoration (22.363s). Four serial
+    controls are killed for their intended reasons: removing the platform hex
+    edge causes actual Cargo exit 101 on its complete graph after nine root
+    passes; omitting platform from the production workspace tuple fails the
+    independent coverage invariant before Cargo; routing platform metadata to
+    the real root manifest fails the returned workspace identity; dropping only
+    platform's ARM64 Windows target fails the required graph tuple after 17
+    successful real metadata calls. No Cargo result is mocked, no test assertion
+    weakened, and the pre-Cargo coverage control is not called runtime evidence.
+    Unique full test logs and the four outer failure logs are retained; no
+    compiler/setup failure or empty selection is counted as a mutation kill.
+
+    Independent =just test-platform --locked --retries 0= passes all 689 tests,
+    zero skips, in 117.746s with two compile workers, unchanged resource guards,
+    real ephemeral PostgreSQL and normal shutdown (228072-byte
+    =ex18e-lock-review-platform-20260918.log=, retained JUnit 141100 bytes).
+    Review provenance is retained in
+    =D:/ah/repro-support/ex18e-lock-review-evidence-20260918.json=.
+    Configured both-workspace =just lint-rust= passes root (4m14s) and platform
+    (9.51s), with only the existing SQLx future-version advisory (16278-byte
+    =ex18e-lock-review-lint-rust-20260918.log=). Normal explicit four-staged-path
+    root hooks pass without rewrites (2378-byte
+    =ex18e-lock-review-root-hooks-20260918.log=), including the complete real
+    lock regression and freshly built CLI milestone gate. The direct metadata
+    hook has no matching file because this selection contains the platform
+    gitlink rather than nested =Cargo.lock=; that skip is not a metadata pass.
+
+    At the preceding lock-review boundary, the authorized platform-only commit
+    was blocked, not created. Its actual
+    platform pre-commit passes, but commit-msg tries to open the message under
+    =D:/ah/.repo/= instead of the actual =D:/ah/repro-support/.repo/=
+    (2316-byte =ex18e-lock-review-platform-commit-20260918.log=). Supplying the
+    absolute message to unchanged Prek and using canonical absolute Git-dir and
+    work-tree with real =git hook run commit-msg= reproduce the failure; the
+    latter log is 1159 bytes. Direct configured Yarn commitlint accepts the
+    actual absolute message, but this is diagnostic evidence, not a substitute
+    for normal hooks. Installed commitlint finds the Git root by walking from
+    its CWD, so Git-dir flags do not correct Yarn's top-level script directory.
+    No hook, source assertion, Git configuration or message rule is weakened.
+    At that boundary, the exact one-edge lock remained staged on dedicated
+    platform branch =fix/platform-local-db-lock-20260918= at =806= and the
+    product merge remained open. The separately authorized hook-path correction
+    and independent review above resolve this commit blocker.
+    Product commit/publication and fresh final-revision Nix attestation are not
+    supplied by these native tests. Earlier root/full-spec limitations remain.
+
     Landing integration epoch (2026-09-18): the user now requires landing EX18e
     in protected =dev=, not merely publishing PR546. Signed published feature
     =e1bddf837dba7f7111b8e55a1c56430bad141851= is merged without committing with

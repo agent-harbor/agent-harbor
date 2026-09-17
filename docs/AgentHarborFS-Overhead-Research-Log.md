@@ -35,6 +35,58 @@ a note, not a finding.
 
 ---
 
+## Terminology
+
+Defined here because this log uses these terms densely and a reader who greps
+into the middle will otherwise guess. Every one of them has already caused a
+wrong conclusion somewhere in this campaign.
+
+**The safety net** — the §5.8 per-process DOS device map. The sandbox installs a
+private device map that redirects the workspace's **drive letter** (`D:` on this
+host) so it resolves _into_ the AgentHarborFS branch. Its purpose is fail-closed
+defence-in-depth: a syscall that escapes the interpose shim's hooks still lands
+in the session overlay instead of the real host workspace.
+
+**net ON / net OFF** — whether that map is installed.
+
+|                                                      | map installed? | `D:` resolves to         | isolation rests on       | adapter in the path                    |
+| ---------------------------------------------------- | -------------- | ------------------------ | ------------------------ | -------------------------------------- |
+| **net ON** (default; ships)                          | yes            | the AgentHarborFS branch | shim hooks **+** the map | yes — for everything on `D:`           |
+| **net OFF** (`AGENTHARBORFS_INTERPOSE_SAFETY_NET=0`) | no             | the host volume          | shim hooks **only**      | **no** — 0 adapter operations measured |
+
+**net OFF is a measurement configuration, not a shippable posture.** With it off,
+a syscall escaping the hooks reaches the real host workspace. It exists to
+attribute cost, and `bench/ah_bench.py` prints that caveat beside the number in
+the HTML report so it cannot be quoted out of context. **The default is ON and
+was deliberately not changed.**
+
+**Why the net dominates every measurement in this log:** a DOS device map
+redirects a whole drive **letter** and can never express a subtree. So with the
+net on, _everything_ on `D:` — including the MinGW toolchain at
+`D:\blocksense-dev-deps\mingw-gcc\…` — resolves through the branch and is served
+by the user-mode WinFsp adapter, whether or not the sandbox wanted to mediate it.
+This is why net OFF is the instrument: it is the only configuration that
+separates **FsCore's** cost from the **transport's**.
+
+**KBP** — the mounted AgentHarborFS volume, i.e. the WinFsp-served filesystem.
+Inside the _interpose transport_ it is also the per-file fallback target when
+`fd_open` declines forwarding (the bounded T8 case). See the correction below:
+that local fallback is **not** a statement that the WinFsp transport is a
+fallback.
+
+**FD forwarding** — `fd_open` materialises an upper entry and returns a real
+handle, duplicated into the shim via `DuplicateHandle`. The **kernel** then
+serves I/O on that handle, with no adapter callback. T4 asserts exactly this.
+
+**FsCore vs adapter vs transport** — `FsCore` is the overlay engine (paths,
+branches, copy-up); the _adapter_ is `agentharborfs-winfsp-host` translating
+WinFsp callbacks into `FsCore` calls; the _transport_ is how a sandboxed process
+reaches `FsCore` at all (a WinFsp mount, or forwarded handles). The campaign's
+central result is that the 6.4x shipping penalty is **85% transport**, 15%
+everything else.
+
+---
+
 ## What ships, and what interpose mode is for
 
 **WinFsp is the Windows transport we intend to ship to end users. It is the thing
